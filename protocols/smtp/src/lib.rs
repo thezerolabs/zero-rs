@@ -40,15 +40,17 @@
 //!
 //! # AUTH
 //!
-//! AUTH PLAIN (RFC 4954, RFC 4616) is offered on a connection that is
-//! encrypted, as [`ConnInfo::is_secure`](zr_gateway::ConnInfo::is_secure)
-//! tells, and on no other. The password in it is the credential of the
-//! session: it goes with the request to store each message's content and
-//! with the message's command, where the gateway's checks judge it as they
-//! judge any credential. The names in the response are not used: who the
-//! client is, the checks find from the password.
+//! AUTH (RFC 4954) is offered on a connection that is encrypted, as
+//! [`ConnInfo::is_secure`](zr_gateway::ConnInfo::is_secure) tells, and on
+//! no other. Its mechanisms are PLAIN (RFC 4616), OAUTHBEARER (RFC 7628) and
+//! XOAUTH2, the older form of OAUTHBEARER that mail clients still use. The
+//! password of PLAIN, or the bearer token of the other two, is the
+//! credential of the session: it goes with the request to store each
+//! message's content and with the message's command, where the gateway's
+//! checks judge it as they judge any credential. The names in the response
+//! are not used: who the client is, the checks find from the credential.
 //!
-//! * The password is taken as it is, and AUTH is answered with 235. It is
+//! * The credential is taken as it is, and AUTH is answered with 235. It is
 //!   judged with each message, and a message the checks turn down is
 //!   answered as any refusal is. Nothing judges it before a message.
 //! * AUTH comes after HELO or EHLO, outside a mail transaction, and once a
@@ -57,13 +59,25 @@
 //! * The response may come on the AUTH line, `=` standing for an empty one.
 //!   If it does not, the server asks for it with `334 ` and the client may
 //!   give up with `*`, which is answered with 501. A response that is not
-//!   base64 is answered with `501 5.5.2`, one that is not a PLAIN message
-//!   with a user name and a password with `535 5.7.8`, and another
-//!   mechanism with 504. Each counts as a mistake.
+//!   base64 is answered with `501 5.5.2`, and a mechanism not offered with
+//!   504. A PLAIN response that is not a message with a user name and a
+//!   password is answered with `535 5.7.8`.
+//! * An OAUTHBEARER or XOAUTH2 response that holds no bearer token in the
+//!   form of its mechanism is answered with an error in a 334: `{"status":
+//!   "invalid_request"}` in base64, as RFC 7628 section 3.2.3 has it. The
+//!   client's next line, a lone `^A` or anything else, ends the exchange
+//!   with `535 5.7.8`, or with 501 if it is `*` or not base64. Each failed
+//!   exchange counts as one mistake.
+//! * The GS2 header of OAUTHBEARER must say that the channel is not bound,
+//!   with `n` or `y`. An identity to act as, `a=`, is checked and not used.
+//!   Of the key-value pairs after it only `auth` is read; it must hold
+//!   `Bearer` and a token (RFC 6750 section 2.1). XOAUTH2 is `user=`, a
+//!   name that is not used, and the same pairs.
 //! * An AUTH line, and a response after a 334, may be up to 12288 bytes
-//!   long, counting the CRLF: room for a password of 8 KiB. A MAIL line may
-//!   be 500 bytes longer than other commands, for its AUTH parameter, which
-//!   is checked as xtext and not kept: nothing is passed on from here.
+//!   long, counting the CRLF: room for a password or a token of 8 KiB. The
+//!   line that answers an error has the same limit. A MAIL line may be 500
+//!   bytes longer than other commands, for its AUTH parameter, which is
+//!   checked as xtext and not kept: nothing is passed on from here.
 //! * Where AUTH is not offered, it is answered with 502, MAIL has no AUTH
 //!   parameter, and every message goes with no credential.
 //!
@@ -71,12 +85,13 @@
 //!
 //! * The server greets with 220 and takes HELO, EHLO, MAIL, RCPT, DATA,
 //!   RSET, NOOP, QUIT and VRFY, and AUTH where it is offered. EHLO announces
-//!   SIZE with the limit, 8BITMIME, PIPELINING, AUTH PLAIN where it is
-//!   offered, and ENHANCEDSTATUSCODES. VRFY is answered with 252, a command
-//!   that is not offered (EXPN, HELP, STARTTLS, AUTH where the connection is
-//!   not encrypted, and the obsolete SEND, SOML, SAML and TURN) with 502, an
-//!   unknown one with 500, malformed arguments with 501, an unknown MAIL or
-//!   RCPT parameter with 555, and a command out of order with 503.
+//!   SIZE with the limit, 8BITMIME, PIPELINING, `AUTH PLAIN OAUTHBEARER
+//!   XOAUTH2` where AUTH is offered, and ENHANCEDSTATUSCODES. VRFY is
+//!   answered with 252, a command that is not offered (EXPN, HELP, STARTTLS,
+//!   AUTH where the connection is not encrypted, and the obsolete SEND,
+//!   SOML, SAML and TURN) with 502, an unknown one with 500, malformed
+//!   arguments with 501, an unknown MAIL or RCPT parameter with 555, and a
+//!   command out of order with 503.
 //! * STARTTLS is not offered. Encryption is the business of the listener
 //!   that hands the carrier its connection.
 //! * Every reply but the greeting, the replies to HELO and EHLO, the 354

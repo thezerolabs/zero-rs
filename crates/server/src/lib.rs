@@ -18,8 +18,9 @@
 //!   thread. HTTP/1.1 and HTTP/2 responses then advertise it with `alt-svc`.
 //! - [`Protocol::Native`]: the native protocol over plain TCP.
 //! - [`Protocol::Mqtt`] and [`Protocol::Smtp`].
-//! - [`Protocol::Smtps`]: SMTP over TLS from the first byte, with AUTH
-//!   PLAIN, whose password is the credential of the mail sent after it.
+//! - [`Protocol::Smtps`]: SMTP over TLS from the first byte, with AUTH. The
+//!   password of PLAIN, or the bearer token of OAUTHBEARER or XOAUTH2, is
+//!   the credential of the mail sent after it.
 //!
 //! Every HTTP request goes through the same bindings: `GET /healthz`, any
 //! bindings the product adds with [`ServerBuilder::binding`], such as JMAP,

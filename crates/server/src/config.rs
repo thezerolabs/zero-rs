@@ -38,7 +38,8 @@ pub enum Protocol {
     Smtp,
     /// SMTP over TLS from the first byte (RFC 8314), as for mail submission
     /// on port 465. The handshake chooses no protocol: the listener speaks
-    /// SMTP only, and offers AUTH PLAIN. Needs [`ServerConfig::tls`].
+    /// SMTP only, and offers AUTH with PLAIN, OAUTHBEARER and XOAUTH2.
+    /// Needs [`ServerConfig::tls`].
     Smtps,
 }
 

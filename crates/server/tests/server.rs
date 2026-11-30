@@ -635,14 +635,17 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
         assert_eq!(smtp_reply(&mut tls).0, 221);
     }
 
-    // Over TLS, EHLO announces AUTH PLAIN, and its password goes with the
-    // mail.
+    // Over TLS, EHLO announces AUTH, and the password of PLAIN goes with
+    // the mail.
     let mut tls = BufReader::new(tls_client(smtps, b"smtp"));
     assert_eq!(smtp_reply(&mut tls).0, 220);
     tls.get_mut().write_all(b"EHLO client.test\r\n").unwrap();
     let (code, text) = smtp_reply(&mut tls);
     assert_eq!(code, 250);
-    assert!(text.contains("250-AUTH PLAIN\r\n"), "{text}");
+    assert!(
+        text.contains("250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n"),
+        "{text}"
+    );
     for (line, code) in [
         (AUTH_PLAIN, 235),
         ("MAIL FROM:<smith@client.test>\r\n", 250),

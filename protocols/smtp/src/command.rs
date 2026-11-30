@@ -1,6 +1,7 @@
 //! Command lines: the verb and its arguments (RFC 5321 section 4.1.1).
 
 use crate::address::{self, PathKind};
+use crate::auth::Mechanism;
 
 /// A command line that was understood.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -28,8 +29,9 @@ pub(crate) enum Command<'a> {
     Quit,
     /// `VRFY`.
     Vrfy,
-    /// `AUTH PLAIN`, with the initial response if the client gave one.
-    Auth(Option<&'a [u8]>),
+    /// `AUTH`, with the mechanism and the initial response if the client
+    /// gave one.
+    Auth(Mechanism, Option<&'a [u8]>),
 }
 
 /// Why a command line was not understood.
@@ -134,7 +136,7 @@ pub(crate) fn parse(line: &[u8], offers_auth: bool) -> Result<Command<'_>, Comma
 
 /// Reads the arguments of AUTH (RFC 4954 section 4): the mechanism and, if
 /// the client gave one, the initial response, with one space before each.
-/// PLAIN is the only mechanism offered.
+/// PLAIN, OAUTHBEARER and XOAUTH2 are offered.
 fn auth(rest: Option<&[u8]>) -> Result<Command<'_>, CommandError> {
     let rest = rest.ok_or(CommandError::BadArguments)?;
     let (mechanism, initial) = match rest.iter().position(|&b| b == b' ') {
@@ -145,10 +147,8 @@ fn auth(rest: Option<&[u8]>) -> Result<Command<'_>, CommandError> {
     if mechanism.is_empty() || bad_initial {
         return Err(CommandError::BadArguments);
     }
-    if !mechanism.eq_ignore_ascii_case(b"PLAIN") {
-        return Err(CommandError::UnknownMechanism);
-    }
-    Ok(Command::Auth(initial))
+    let mechanism = Mechanism::named(mechanism).ok_or(CommandError::UnknownMechanism)?;
+    Ok(Command::Auth(mechanism, initial))
 }
 
 /// Whether `value` is xtext (RFC 3461 section 4): printable ASCII other than
@@ -499,15 +499,24 @@ mod tests {
 
     #[test]
     fn auth_where_it_is_offered() {
-        assert_eq!(with_auth("AUTH PLAIN"), Ok(Command::Auth(None)));
-        assert_eq!(with_auth("auth plain"), Ok(Command::Auth(None)));
+        let plain = |initial| Ok(Command::Auth(Mechanism::Plain, initial));
+        assert_eq!(with_auth("AUTH PLAIN"), plain(None));
+        assert_eq!(with_auth("auth plain"), plain(None));
         assert_eq!(
             with_auth("AUTH PLAIN AGFiYwBkZWY="),
-            Ok(Command::Auth(Some(b"AGFiYwBkZWY=")))
+            plain(Some(b"AGFiYwBkZWY="))
         );
-        assert_eq!(with_auth("AUTH PLAIN ="), Ok(Command::Auth(Some(b"="))));
+        assert_eq!(with_auth("AUTH PLAIN ="), plain(Some(b"=")));
         // The response is read later: here it is only a word.
-        assert_eq!(with_auth("AUTH PLAIN !"), Ok(Command::Auth(Some(b"!"))));
+        assert_eq!(with_auth("AUTH PLAIN !"), plain(Some(b"!")));
+        assert_eq!(
+            with_auth("AUTH OAUTHBEARER"),
+            Ok(Command::Auth(Mechanism::OAuthBearer, None))
+        );
+        assert_eq!(
+            with_auth("auth xoauth2 abc"),
+            Ok(Command::Auth(Mechanism::XOAuth2, Some(b"abc")))
+        );
         for line in [
             "AUTH",
             "AUTH ",
@@ -521,7 +530,8 @@ mod tests {
             "AUTH LOGIN",
             "AUTH CRAM-MD5 abc",
             "AUTH PLAINX",
-            "AUTH XOAUTH2 abc",
+            "AUTH XOAUTH abc",
+            "AUTH OAUTHBEARER-PLUS abc",
         ] {
             assert_eq!(
                 with_auth(line),

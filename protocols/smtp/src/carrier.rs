@@ -8,7 +8,7 @@ use zr_gateway::{
 };
 
 use crate::address;
-use crate::auth::{self, AuthError};
+use crate::auth::{self, AuthError, Mechanism};
 use crate::command::{self, Command, CommandError};
 use crate::config::SmtpConfig;
 use crate::data::{Body, Unstuffer};
@@ -61,6 +61,17 @@ enum Phase {
     Closing,
     /// Finished.
     Done,
+}
+
+/// Where an AUTH exchange stands while the client has the next word.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Exchange {
+    /// AUTH has been answered with 334: the next line is the client's
+    /// response.
+    Response(Mechanism),
+    /// The response was answered with an error in a 334, as the bearer
+    /// mechanisms do: the next line ends the exchange, whatever it says.
+    Failing,
 }
 
 /// Why output could not be sent.
@@ -155,8 +166,9 @@ impl Outbox {
 /// rules.
 ///
 /// STARTTLS is not offered: encryption is the business of the listener. AUTH
-/// PLAIN is offered on a connection that is encrypted, and its password is
-/// the credential of every message after it.
+/// is offered on a connection that is encrypted: the password of PLAIN, or
+/// the bearer token of OAUTHBEARER or XOAUTH2, is the credential of every
+/// message after it.
 pub struct SmtpCarrier {
     config: SmtpConfig,
     /// The name the server gives itself: the configured one, if it can
@@ -171,11 +183,12 @@ pub struct SmtpCarrier {
     /// The connection is encrypted, so AUTH is offered. Learnt at the first
     /// `drive`.
     offers_auth: bool,
-    /// AUTH has been answered with 334: the next line is the client's
-    /// response, not a command.
-    awaiting_auth: bool,
-    /// The password the client gave with AUTH, or nothing. It is the
-    /// credential of every message after it, to the end of the session.
+    /// The AUTH exchange under way, if the next line belongs to one rather
+    /// than being a command.
+    exchange: Option<Exchange>,
+    /// The password or the token the client gave with AUTH, or nothing. It
+    /// is the credential of every message after it, to the end of the
+    /// session.
     credential: Bytes,
     /// Bytes read and not yet handled, kept while reading is held back.
     carry: Vec<u8>,
@@ -232,7 +245,7 @@ impl SmtpCarrier {
             lines: LineReader::new(command_line),
             command_line,
             offers_auth: false,
-            awaiting_auth: false,
+            exchange: None,
             credential: Bytes::new(),
             config,
             host,
@@ -414,7 +427,7 @@ impl SmtpCarrier {
         };
         if !self.offers_auth {
             self.command_line
-        } else if self.awaiting_auth || verb(b"AUTH ") {
+        } else if self.exchange.is_some() || verb(b"AUTH ") {
             AUTH_LINE.max(self.command_line)
         } else if verb(b"MAIL ") {
             self.command_line.saturating_add(AUTH_ALLOWANCE)
@@ -432,7 +445,7 @@ impl SmtpCarrier {
     /// Turns down a line that is too long. A response to AUTH that is too
     /// long ends the exchange.
     fn too_long(&mut self, conn: &mut dyn Connection, now: Nanos) {
-        if std::mem::take(&mut self.awaiting_auth) {
+        if self.exchange.take().is_some() {
             self.fail(conn, reply::AUTH_LINE_TOO_LONG, now);
         } else {
             self.fail(conn, reply::LINE_TOO_LONG, now);
@@ -441,8 +454,12 @@ impl SmtpCarrier {
 
     /// Handles one command line.
     fn on_line(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
-        if std::mem::take(&mut self.awaiting_auth) {
-            return self.on_auth_response(line, false, conn, now);
+        match self.exchange.take() {
+            Some(Exchange::Response(mechanism)) => {
+                return self.on_auth_response(mechanism, line, false, conn, now);
+            }
+            Some(Exchange::Failing) => return self.on_auth_failing(line, conn, now),
+            None => {}
         }
         let command = match command::parse(line, self.offers_auth) {
             Ok(command) => command,
@@ -469,7 +486,7 @@ impl SmtpCarrier {
             Command::Ehlo(name) => {
                 self.hello(name);
                 let auth = if self.offers_auth {
-                    "250-AUTH PLAIN\r\n"
+                    "250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n"
                 } else {
                     ""
                 };
@@ -526,14 +543,16 @@ impl SmtpCarrier {
             Command::Vrfy => self.say(conn, reply::CANNOT_VERIFY, now),
             // AUTH comes after HELO or EHLO, outside a mail transaction, and
             // once a credential is taken there is no other (RFC 4954).
-            Command::Auth(_)
+            Command::Auth(..)
                 if self.helo.is_none() || self.from.is_some() || !self.credential.is_empty() =>
             {
                 self.fail(conn, reply::BAD_SEQUENCE, now);
             }
-            Command::Auth(Some(response)) => self.on_auth_response(response, true, conn, now),
-            Command::Auth(None) => {
-                self.awaiting_auth = true;
+            Command::Auth(mechanism, Some(response)) => {
+                self.on_auth_response(mechanism, response, true, conn, now);
+            }
+            Command::Auth(mechanism, None) => {
+                self.exchange = Some(Exchange::Response(mechanism));
                 self.say(conn, reply::AUTH_GO_AHEAD, now);
             }
             Command::Quit => {
@@ -547,25 +566,40 @@ impl SmtpCarrier {
         }
     }
 
-    /// Handles the client's response to AUTH PLAIN. `initial` says whether
-    /// it came on the AUTH line. The password in it is taken as it is: the
+    /// Handles the client's response to AUTH. `initial` says whether it
+    /// came on the AUTH line. The credential in it is taken as it is: the
     /// gateway's checks judge it with each message.
     fn on_auth_response(
         &mut self,
+        mechanism: Mechanism,
         response: &[u8],
         initial: bool,
         conn: &mut dyn Connection,
         now: Nanos,
     ) {
-        match auth::password(response, initial) {
-            Ok(password) => {
-                self.credential = password;
+        match auth::credential(mechanism, response, initial) {
+            Ok(credential) => {
+                self.credential = credential;
                 self.say(conn, reply::AUTH_TAKEN, now);
             }
-            Err(AuthError::Cancelled) => self.fail(conn, reply::AUTH_CANCELLED, now),
-            Err(AuthError::NotBase64) => self.fail(conn, reply::AUTH_NOT_BASE64, now),
-            Err(AuthError::Invalid) => self.fail(conn, reply::AUTH_INVALID, now),
+            // The error goes in a challenge, and the exchange fails once
+            // the client has answered it (RFC 7628 section 3.2.3).
+            Err(AuthError::Invalid) if mechanism.reports_errors() => {
+                self.exchange = Some(Exchange::Failing);
+                self.say(conn, reply::AUTH_BEARER_ERROR, now);
+            }
+            Err(error) => self.fail(conn, auth_failure(error), now),
         }
+    }
+
+    /// Ends an exchange whose response was answered with an error. The
+    /// client's answer is not looked at beyond what RFC 4954 asks: a `*`
+    /// gives up, and a line that is not base64 is answered as such.
+    fn on_auth_failing(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
+        let error = auth::decode(line, false)
+            .err()
+            .unwrap_or(AuthError::Invalid);
+        self.fail(conn, auth_failure(error), now);
     }
 
     /// Takes the client's name. A message being put together is dropped, as
@@ -768,7 +802,7 @@ impl SmtpCarrier {
     fn finished(&mut self) {
         self.phase = Phase::Done;
         self.lines = LineReader::new(0);
-        self.awaiting_auth = false;
+        self.exchange = None;
         self.credential = Bytes::new();
         self.carry = Vec::new();
         self.out = Outbox::default();
@@ -777,6 +811,15 @@ impl SmtpCarrier {
         self.to = Vec::new();
         self.body = Body::new(0);
         self.stall = None;
+    }
+}
+
+/// The reply to an AUTH exchange that failed.
+fn auth_failure(error: AuthError) -> &'static [u8] {
+    match error {
+        AuthError::Cancelled => reply::AUTH_CANCELLED,
+        AuthError::NotBase64 => reply::AUTH_NOT_BASE64,
+        AuthError::Invalid => reply::AUTH_INVALID,
     }
 }
 

@@ -19,6 +19,10 @@ pub(crate) const AUTH_TAKEN: &[u8] =
 /// The request for the client's response to AUTH: a challenge with nothing
 /// in it (RFC 4954 section 4).
 pub(crate) const AUTH_GO_AHEAD: &[u8] = b"334 \r\n";
+/// The error for an OAUTHBEARER or XOAUTH2 response of the wrong form: a
+/// challenge holding `{"status":"invalid_request"}` in base64, the status
+/// alone being all RFC 7628 section 3.2.2 asks for.
+pub(crate) const AUTH_BEARER_ERROR: &[u8] = b"334 eyJzdGF0dXMiOiJpbnZhbGlkX3JlcXVlc3QifQ==\r\n";
 pub(crate) const START_INPUT: &[u8] = b"354 Start mail input; end with <CRLF>.<CRLF>\r\n";
 pub(crate) const LOCAL_ERROR: &[u8] =
     b"451 4.3.0 Requested action aborted: local error in processing\r\n";
@@ -153,6 +157,7 @@ mod tests {
             UNKNOWN_PARAMETER,
             AUTH_TAKEN,
             AUTH_GO_AHEAD,
+            AUTH_BEARER_ERROR,
             AUTH_LINE_TOO_LONG,
             AUTH_NOT_BASE64,
             AUTH_CANCELLED,

@@ -1,4 +1,5 @@
-//! AUTH PLAIN, which is offered on connections that run over TLS.
+//! AUTH, which is offered on connections that run over TLS: PLAIN,
+//! OAUTHBEARER and XOAUTH2.
 
 mod support;
 
@@ -238,5 +239,135 @@ fn without_tls_auth_is_not_offered_and_lines_keep_their_limit() {
         h.say("MAIL FROM:<a@bar.example> AUTH=<>"),
         UNKNOWN_PARAMETER
     );
+    assert_eq!(send(&mut h), (String::new(), String::new()));
+}
+
+#[test]
+fn oauthbearer_and_xoauth2_take_the_bearer_token_as_the_credential() {
+    for line in [
+        format!(
+            "AUTH OAUTHBEARER {}",
+            oauthbearer("smith@bar.example", "ya29.token-1")
+        ),
+        format!(
+            "auth xoauth2 {}",
+            xoauth2("smith@bar.example", "ya29.token-1")
+        ),
+    ] {
+        let mut h = Harness::secure_greeted(config());
+        assert_eq!(h.say(&line), AUTH_TAKEN, "{line}");
+        let token = || String::from("ya29.token-1");
+        assert_eq!(send(&mut h), (token(), token()), "{line}");
+    }
+}
+
+#[test]
+fn a_bearer_token_can_follow_a_334_and_be_as_long_as_a_password() {
+    // As long as the gateway takes by default.
+    let token = "t".repeat(8 * 1024);
+    for (mechanism, response) in [
+        ("OAUTHBEARER", oauthbearer("smith@bar.example", &token)),
+        ("XOAUTH2", xoauth2("smith@bar.example", &token)),
+    ] {
+        let mut h = Harness::secure_greeted(config());
+        assert_eq!(h.say(&format!("AUTH {mechanism}")), AUTH_GO_AHEAD);
+        assert_eq!(h.say(&response), AUTH_TAKEN, "{mechanism}");
+        assert_eq!(send(&mut h), (token.clone(), token.clone()));
+        // The same as an initial response.
+        let mut h = Harness::secure_greeted(config());
+        let line = format!("AUTH {mechanism} {response}");
+        assert!(line.len() + 2 <= 12 * 1024);
+        assert_eq!(h.say(&line), AUTH_TAKEN, "{mechanism}");
+        assert_eq!(send(&mut h), (token.clone(), token.clone()));
+    }
+}
+
+#[test]
+fn a_bearer_response_of_the_wrong_form_gets_an_error_and_then_535() {
+    // The error is the least RFC 7628 asks for: its status, in JSON.
+    let error = AUTH_BEARER_ERROR.trim_start_matches("334 ").trim_end();
+    let json = STANDARD.decode(error).unwrap();
+    assert_eq!(json, br#"{"status":"invalid_request"}"#);
+    let bad = |raw: &str| STANDARD.encode(raw);
+    for (mechanism, response) in [
+        ("OAUTHBEARER", "=".to_string()),
+        ("OAUTHBEARER", bad("\x01")),
+        ("OAUTHBEARER", bad("n,,\x01\x01")),
+        (
+            "OAUTHBEARER",
+            bad("p=tls-unique,,\x01auth=Bearer abc\x01\x01"),
+        ),
+        ("OAUTHBEARER", bad("n,,\x01auth=Basic YTpi\x01\x01")),
+        ("OAUTHBEARER", bad("n,,\x01auth=Bearer abc\x01")),
+        ("OAUTHBEARER", xoauth2("smith@bar.example", "abc")),
+        ("XOAUTH2", "=".to_string()),
+        ("XOAUTH2", bad("user=\x01auth=Bearer abc\x01\x01")),
+        ("XOAUTH2", bad("user=smith@bar.example\x01\x01")),
+        ("XOAUTH2", oauthbearer("smith@bar.example", "abc")),
+    ] {
+        let mut h = Harness::secure_greeted(SmtpConfig {
+            max_errors: 1,
+            ..config()
+        });
+        let line = format!("AUTH {mechanism} {response}");
+        assert_eq!(h.say(&line), AUTH_BEARER_ERROR, "{line:?}");
+        // The client answers with a lone ^A, or an empty line as XOAUTH2
+        // clients do, and is turned down. That is one mistake.
+        assert_eq!(h.say("AQ=="), AUTH_INVALID, "{line:?}");
+        assert_eq!(h.say(&line), AUTH_BEARER_ERROR, "{line:?}");
+        assert_eq!(h.say(""), TOO_MANY_ERRORS, "{line:?}");
+        h.assert_ended();
+    }
+}
+
+#[test]
+fn a_bearer_exchange_ends_with_the_line_after_its_error() {
+    let mut h = Harness::secure_greeted(patient());
+    let token = oauthbearer("smith@bar.example", "token-3");
+    // The error also follows a response given after a 334.
+    assert_eq!(h.say("AUTH OAUTHBEARER"), AUTH_GO_AHEAD);
+    assert_eq!(h.say("AQ=="), AUTH_BEARER_ERROR);
+    // Whatever the client says next ends the exchange and is not taken,
+    // not even a good response or a command.
+    assert_eq!(h.say(&token), AUTH_INVALID);
+    assert_eq!(h.say("AUTH XOAUTH2 ="), AUTH_BEARER_ERROR);
+    assert_eq!(h.say("NOOP"), AUTH_INVALID);
+    // A star gives up, and a line that is not base64 is answered as one.
+    assert_eq!(h.say("AUTH XOAUTH2 ="), AUTH_BEARER_ERROR);
+    assert_eq!(h.say("*"), AUTH_CANCELLED);
+    assert_eq!(h.say("AUTH XOAUTH2 ="), AUTH_BEARER_ERROR);
+    assert_eq!(h.say("!!!!"), AUTH_NOT_BASE64);
+    // The line has the limit of any line of an AUTH exchange.
+    assert_eq!(h.say("AUTH XOAUTH2 ="), AUTH_BEARER_ERROR);
+    assert_eq!(h.say(&"A".repeat(13 * 1024)), AUTH_LINE_TOO_LONG);
+    assert_eq!(h.say("NOOP"), OK);
+    // The client is free to try again.
+    assert_eq!(h.say(&format!("AUTH OAUTHBEARER {token}")), AUTH_TAKEN);
+    assert_eq!(send(&mut h), ("token-3".into(), "token-3".into()));
+}
+
+#[test]
+fn a_shutdown_after_a_bearer_error_tells_the_client() {
+    let mut h = Harness::secure_greeted(config());
+    assert_eq!(h.say("AUTH OAUTHBEARER ="), AUTH_BEARER_ERROR);
+    assert!(h.shutdown());
+    assert_eq!(h.read(), SHUTTING_DOWN);
+    h.assert_ended();
+}
+
+#[test]
+fn without_tls_no_mechanism_is_offered() {
+    let mut h = Harness::greeted(patient());
+    for line in [
+        format!(
+            "AUTH OAUTHBEARER {}",
+            oauthbearer("smith@bar.example", "abc")
+        ),
+        format!("AUTH XOAUTH2 {}", xoauth2("smith@bar.example", "abc")),
+        "AUTH OAUTHBEARER".to_string(),
+        "AUTH XOAUTH2".to_string(),
+    ] {
+        assert_eq!(h.say(&line), NOT_IMPLEMENTED, "{line}");
+    }
     assert_eq!(send(&mut h), (String::new(), String::new()));
 }

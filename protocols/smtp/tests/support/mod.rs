@@ -103,7 +103,7 @@ pub const EHLO_SECURE_REPLY: &str = "250-mx.example\r\n\
                                      250-SIZE 16777216\r\n\
                                      250-8BITMIME\r\n\
                                      250-PIPELINING\r\n\
-                                     250-AUTH PLAIN\r\n\
+                                     250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n\
                                      250 ENHANCEDSTATUSCODES\r\n";
 
 /// Its reply to an AUTH whose credential it takes.
@@ -127,9 +127,25 @@ pub const AUTH_UNKNOWN_MECHANISM: &str = "504 5.5.4 Unrecognized authentication 
 /// Its reply to an AUTH response that is too long.
 pub const AUTH_LINE_TOO_LONG: &str = "500 5.5.6 Authentication exchange line is too long\r\n";
 
+/// Its error for an OAUTHBEARER or XOAUTH2 response of the wrong form: a
+/// 334 with `{"status":"invalid_request"}` in base64 (RFC 7628 section
+/// 3.2.2). The client's next line ends the exchange.
+pub const AUTH_BEARER_ERROR: &str = "334 eyJzdGF0dXMiOiJpbnZhbGlkX3JlcXVlc3QifQ==\r\n";
+
 /// An AUTH PLAIN response: the three parts, NUL between them, in base64.
 pub fn plain(authzid: &str, authcid: &str, passwd: &str) -> String {
     STANDARD.encode(format!("{authzid}\0{authcid}\0{passwd}"))
+}
+
+/// An OAUTHBEARER response (RFC 7628): the GS2 header with `user` as the
+/// identity to act as, and `token` as the bearer token, in base64.
+pub fn oauthbearer(user: &str, token: &str) -> String {
+    STANDARD.encode(format!("n,a={user},\x01auth=Bearer {token}\x01\x01"))
+}
+
+/// An XOAUTH2 response: `user` and the bearer `token`, in base64.
+pub fn xoauth2(user: &str, token: &str) -> String {
+    STANDARD.encode(format!("user={user}\x01auth=Bearer {token}\x01\x01"))
 }
 
 /// The default settings, under the name [`HOST`].
