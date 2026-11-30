@@ -85,6 +85,8 @@ enum EarlyOut {
 /// configuration. A session ticket works once, so early data cannot be
 /// replayed against the same configuration. Use one configuration for
 /// TLS over TCP and a separate one for QUIC.
+///
+/// It is built with the provider the [crate documentation](crate) describes.
 pub fn server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
@@ -112,6 +114,8 @@ pub fn server_config(
 /// `alpn` lists the application protocols to offer. Sessions are remembered
 /// in memory and resumed, and early data is sent on a resumed session when
 /// the server allows it.
+///
+/// It is built with the provider the [crate documentation](crate) describes.
 pub fn client_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     let config = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -126,6 +130,8 @@ pub fn client_config(roots: rustls::RootCertStore, alpn: &[&[u8]]) -> Arc<rustls
 /// For tests and local development only: a connection made with it is
 /// encrypted, but nothing proves who the server is, so anyone on the path
 /// can read and change the traffic.
+///
+/// It is built with the provider the [crate documentation](crate) describes.
 pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     let provider = provider();
     let verifier = Arc::new(AcceptAnyCertificate {
@@ -140,8 +146,12 @@ pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     Arc::new(tune_client(config, alpn))
 }
 
+/// The provider the configurations are built with: rustls's process-wide
+/// default when the application has installed one, otherwise *ring*'s.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }
 
 fn tune_client(mut config: rustls::ClientConfig, alpn: &[&[u8]]) -> rustls::ClientConfig {

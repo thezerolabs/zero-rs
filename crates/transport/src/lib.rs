@@ -22,9 +22,15 @@
 //! connection.
 //!
 //! The TLS configurations for all of this come from [`server_config`],
-//! [`client_config`] and [`insecure_client_config`]. The TLS library itself
-//! is re-exported as [`rustls`], and its certificate and key types as
-//! [`pki_types`].
+//! [`client_config`] and [`insecure_client_config`]. They are built with
+//! rustls's process-wide default provider when the application has
+//! installed one ([`rustls::crypto::CryptoProvider::install_default`]), and
+//! with *ring*'s otherwise. To run on aws-lc-rs, for example, an application
+//! depends on rustls with its `aws_lc_rs` feature and installs
+//! `rustls::crypto::aws_lc_rs::default_provider()` before it builds a
+//! configuration. QUIC needs a provider that has `TLS13_AES_128_GCM_SHA256`.
+//! The TLS library itself is re-exported as [`rustls`], and its certificate
+//! and key types as [`pki_types`].
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
