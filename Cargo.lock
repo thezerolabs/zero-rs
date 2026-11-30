@@ -1012,6 +1012,7 @@ dependencies = [
  "zero-rs-core",
  "zero-rs-engine",
  "zero-rs-io",
+ "zero-rs-store",
  "zero-rs-testkit",
  "zero-rs-wal",
 ]

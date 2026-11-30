@@ -9,8 +9,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub use zero_rs_sim::{
-    Checked, Failure, LOG_DIR, Plan, Recovery, Report, Rule, SimConfig, SimError, Workload, World,
-    drive, run,
+    Checked, Failure, LOG_DIR, Plan, Recovery, Report, Rule, SNAP_DIR, SimConfig, SimError,
+    Workload, World, drive, run,
 };
 pub use zr_base::Rng;
 pub use zr_core::record::RecordView;
@@ -169,6 +169,15 @@ pub fn world(cfg: SimConfig) -> World<Ledger> {
     let seed = cfg.seed;
     World::new(Ledger, cfg)
         .unwrap_or_else(|e| panic!("seed {seed}: the world could not start: {e}"))
+}
+
+/// The snapshots whose files read back intact, oldest first.
+#[track_caller]
+pub fn intact(world: &World<Ledger>) -> Vec<(Lsn, Vec<u8>)> {
+    match world.snapshots().intact() {
+        Ok(intact) => intact,
+        Err(e) => fail(world, format!("the snapshot files could not be read: {e}")),
+    }
 }
 
 /// Crashes and recovers, then checks.

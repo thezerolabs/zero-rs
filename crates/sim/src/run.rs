@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use zr_base::Rng;
-use zr_core::{App, Nanos};
+use zr_core::{App, Lsn, Nanos};
 use zr_engine::Outcome;
 use zr_io::SimStats;
 
@@ -68,11 +68,11 @@ pub struct Plan {
     /// The chance, at each step, that the next save of a snapshot is made to
     /// fail.
     pub fail_save: (u64, u64),
-    /// The chance, at a recovery with two snapshots held, that the newest
-    /// one is lost first.
+    /// The chance, at a recovery that the snapshot before the newest one
+    /// can start from, that the newest one is lost first.
     pub lose_snapshot: (u64, u64),
-    /// The chance, at a recovery with two snapshots held, that the newest
-    /// one is damaged first.
+    /// The chance, at a recovery that the snapshot before the newest one
+    /// can start from, that the newest one is damaged first.
     pub damage_snapshot: (u64, u64),
     /// How many steps a stopped engine is left stopped, with the workload
     /// still running, before it is recovered by a crash or a restart.
@@ -328,8 +328,15 @@ where
     W: Workload<A>,
 {
     // The log is kept from the snapshot before the newest one, so the
-    // newest can go only while that one is there to fall back on.
-    if world.snapshots().intact().len() >= 2 {
+    // newest can go only while that one is there to fall back on. Two
+    // intact files are not enough: after a recovery the newest is the one
+    // recovered from until the replica saves again, and an old file that a
+    // crash brought back is older than what the log reaches back to.
+    let held = world.snapshots().intact().unwrap_or_default();
+    let first = world.first_held().unwrap_or(Lsn(u64::MAX));
+    if let [.., (before, _), _] = &held[..]
+        && first <= before.next()
+    {
         let gone = if rng.chance(plan.lose_snapshot.0, plan.lose_snapshot.1) {
             world.snapshots().lose_newest().map(|at| (at, "lost"))
         } else if rng.chance(plan.damage_snapshot.0, plan.damage_snapshot.1) {

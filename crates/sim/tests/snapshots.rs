@@ -45,7 +45,7 @@ fn first_held(world: &mut World<Ledger>) -> Lsn {
 #[track_caller]
 fn until_released(world: &mut World<Ledger>, load: &mut Load, rng: &mut Rng) {
     let mut steps = 0;
-    while world.snapshots().intact().len() < 2 || first_held(world) == Lsn(1) {
+    while intact(world).len() < 2 || first_held(world) == Lsn(1) {
         steps += 1;
         if steps > 5_000 {
             fail(world, "the log was never released");
@@ -170,8 +170,10 @@ fn when_the_newest_snapshot_is_gone_recovery_starts_from_the_one_before() {
             busy(&mut world, &mut load, &mut rng);
         }
 
-        let held = world.snapshots().intact();
-        let [(older, _), (newest, _)] = &held[..] else {
+        // The newest two. An older one that a crash brought back may be
+        // there too.
+        let held = intact(&world);
+        let [.., (older, _), (newest, _)] = &held[..] else {
             fail(&world, format!("{} snapshots are held", held.len()));
         };
         let (older, newest) = (*older, *newest);

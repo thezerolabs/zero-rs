@@ -3,8 +3,9 @@
 //!
 //! A [`World`] owns one partition: a [`SimDisk`](zr_io::SimDisk), a
 //! [`SimClock`](zr_io::SimClock), the write-ahead log on that disk, the
-//! engine on that log, and a replica that takes snapshots. Nothing in it
-//! reads a real clock, touches a real file or starts a thread. Every random
+//! engine on that log, and a replica that saves snapshots on the same disk
+//! with the snapshot store that runs in production. Nothing in it reads a
+//! real clock, touches a real file or starts a thread. Every random
 //! choice comes from one seed, so a run that fails can be repeated exactly
 //! from its seed and the calls made.
 //!
@@ -24,16 +25,19 @@
 //! * A command sent again with its idempotency key is not decided again
 //!   ([`Rule::Duplicate`]).
 //! * Every request gets exactly one answer ([`Rule::Answers`]).
-//! * A stopped engine refuses everything and leaves the disk alone
+//! * A stopped engine refuses everything and leaves the log alone
 //!   ([`Rule::Stopped`]).
+//! * The snapshot the replica saved last and the one before it, which the
+//!   log is kept from, both read back intact ([`Rule::Fallback`]).
 //!
 //! The oracle holds the engine to these rules whatever its configuration
 //! says. An engine set to [`Durability::Relaxed`](zr_engine::Durability)
 //! breaks the first rule by design, and the check says so.
 //!
 //! [`run`] drives a world through a [`Plan`]: a [`Workload`] issues requests
-//! while time passes, the machine crashes, the process restarts, and writes
-//! and syncs fail, all at moments chosen from the seed.
+//! while time passes, the machine crashes, the process restarts, writes,
+//! syncs and snapshot saves fail, and snapshots are lost or damaged, all at
+//! moments chosen from the seed.
 //!
 //! # Example
 //!
@@ -64,14 +68,14 @@ mod world;
 
 use std::fmt;
 
-use zr_core::{LogError, Nanos};
+use zr_core::{LogError, Nanos, StoreError};
 use zr_engine::{EngineConfig, EngineError};
 use zr_io::Faults;
 
 pub use history::{Checked, Rule, Violation};
 pub use run::{Failure, Plan, Report, Workload, drive, run};
-pub use snapshots::SimSnapshots;
-pub use world::{LOG_DIR, Recovery, World, WorldStats};
+pub use snapshots::SnapshotFiles;
+pub use world::{LOG_DIR, Recovery, SNAP_DIR, World, WorldStats};
 
 /// How a [`World`] is set up.
 #[derive(Clone, Debug)]
@@ -129,12 +133,14 @@ pub enum SimError {
 
 impl SimError {
     /// Whether this is an I/O error from the simulated disk, such as an
-    /// injected failure that struck while the log was being opened. A
-    /// recovery that fails this way can be tried again.
+    /// injected failure that struck while the log or the snapshots were
+    /// being opened. A recovery that fails this way can be tried again.
     pub fn is_io(&self) -> bool {
         matches!(
             self,
-            SimError::Log(LogError::Io(_)) | SimError::Engine(EngineError::Log(LogError::Io(_)))
+            SimError::Log(LogError::Io(_))
+                | SimError::Engine(EngineError::Log(LogError::Io(_)))
+                | SimError::Engine(EngineError::Store(StoreError::Io(_)))
         )
     }
 

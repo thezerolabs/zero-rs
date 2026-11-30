@@ -1,7 +1,8 @@
 //! Rule 2: after a write or a sync fails, the engine stops. Nothing that was
 //! decided on records it cannot vouch for comes out, everything asked of it
-//! from then on is refused, and the disk is left alone until the log is
-//! opened again.
+//! from then on is refused, and the log is left alone until it is opened
+//! again. The replica may still save a snapshot of what is durable, in a
+//! directory of its own.
 
 mod common;
 
@@ -24,9 +25,9 @@ impl Failing {
         }
     }
 
-    /// How many failures of this kind the disk has dealt out.
+    /// How many failures of this kind the disk has dealt out to the log.
     fn struck(self, world: &World<Ledger>) -> u64 {
-        let stats = world.disk().stats();
+        let stats = world.disk().stats_in(LOG_DIR);
         match self {
             Failing::Sync => stats.failed_syncs,
             Failing::Write => stats.failed_writes,
@@ -267,7 +268,7 @@ fn one(seed: u64, failing: Failing) -> [u64; 7] {
         );
     }
 
-    let frozen = world.disk().stats();
+    let frozen = world.disk().stats_in(LOG_DIR);
     let state = world.snapshot_bytes();
 
     // One request of every kind: each is refused, and nothing else comes
@@ -332,12 +333,12 @@ fn one(seed: u64, failing: Failing) -> [u64; 7] {
             fail(&world, "the stopped engine holds on to an outcome");
         }
     }
-    let now = world.disk().stats();
+    let now = world.disk().stats_in(LOG_DIR);
     if (now.syncs, now.writes) != (frozen.syncs, frozen.writes) {
         fail(
             &world,
             format!(
-                "the disk was used after the engine stopped: {} syncs and {} writes became {} and {}",
+                "the log was used after the engine stopped: {} syncs and {} writes became {} and {}",
                 frozen.syncs, frozen.writes, now.syncs, now.writes
             ),
         );

@@ -4,18 +4,21 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use zr_base::Rng;
-use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, SnapshotStore};
+use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica};
 use zr_io::{Clock, SimClock, SimDisk};
 use zr_wal::{Wal, WalConfig};
 
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
-use crate::snapshots::SimSnapshots;
+use crate::snapshots::SnapshotFiles;
 use crate::tap::Tap;
 use crate::{SimConfig, SimError};
 
 /// The directory of the simulated disk that holds the log.
 pub const LOG_DIR: &str = "wal";
+
+/// The directory of the simulated disk that holds the snapshots.
+pub const SNAP_DIR: &str = "snap";
 
 /// The most steps [`World::settle`] takes before it gives up.
 const SETTLE_STEPS: usize = 100_000;
@@ -87,10 +90,11 @@ pub struct WorldStats {
 
 /// One partition on a simulated disk and clock.
 ///
-/// The engine and the log are the ones that run in production. The world
-/// gives them a [`SimDisk`] and a [`SimClock`], runs a [`Replica`] that
-/// takes snapshots into a [`SimSnapshots`] store, and keeps the history that
-/// [`World::check`] checks the rules against.
+/// The engine, the log and the snapshot store are the ones that run in
+/// production. The world gives them a [`SimDisk`] and a [`SimClock`], runs a
+/// [`Replica`] that saves snapshots on the same disk (see
+/// [`SnapshotFiles`]), and keeps the history that [`World::check`] checks
+/// the rules against.
 ///
 /// Requests made through the world get a token, a number that counts up
 /// from 1. Their outcomes come back from [`World::advance`] and
@@ -104,7 +108,7 @@ pub struct World<A: App> {
     clock: SimClock,
     disk: SimDisk,
     rng: Rng,
-    snapshots: SimSnapshots,
+    snapshots: SnapshotFiles,
     wrap: Option<Wrap>,
     engine: Option<Engine<A, u64>>,
     replica: Option<Replica<A>>,
@@ -118,7 +122,7 @@ pub struct World<A: App> {
     replica_busy: bool,
     /// The first position the log held when it was opened or last asked.
     first: Lsn,
-    /// The disk's sync and write counts when the engine was found stopped.
+    /// The log's sync and write counts when the engine was found stopped.
     frozen: Option<(u64, u64)>,
 }
 
@@ -194,13 +198,14 @@ where
         let disk = SimDisk::new(rng.next_u64(), clock.clone());
         disk.set_faults(cfg.faults.clone());
         let history = History::new(app.clone(), cfg.engine.clone());
+        let snapshots = SnapshotFiles::new(disk.clone());
         let mut world = World {
             app,
             cfg,
             clock,
             disk,
             rng,
-            snapshots: SimSnapshots::new(),
+            snapshots,
             wrap,
             engine: None,
             replica: None,
@@ -255,7 +260,8 @@ where
         &self.clock
     }
 
-    /// The disk. The log is in the directory [`LOG_DIR`].
+    /// The disk. The log is in the directory [`LOG_DIR`] and the snapshots
+    /// are in [`SNAP_DIR`].
     pub fn disk(&self) -> &SimDisk {
         &self.disk
     }
@@ -265,8 +271,8 @@ where
         &mut self.rng
     }
 
-    /// The snapshot store.
-    pub fn snapshots(&self) -> &SimSnapshots {
+    /// The snapshot files, and what can be done to them.
+    pub fn snapshots(&self) -> &SnapshotFiles {
         &self.snapshots
     }
 
@@ -296,6 +302,14 @@ where
         let mut bytes = Vec::new();
         self.engine().core().snapshot(&mut bytes);
         bytes
+    }
+
+    /// The first position the log still holds, or the one after its last if
+    /// it holds none.
+    pub fn first_held(&mut self) -> Result<Lsn, SimError> {
+        let reader = self.reader.as_mut().ok_or(SimError::Down)?;
+        self.first = first_held(reader.as_mut(), self.first);
+        Ok(self.first)
     }
 
     /// The records the log holds, in order, each with its position. They are
@@ -499,8 +513,10 @@ where
             self.history.nothing_held(stopped);
         }
         if stopped {
-            let disk = self.disk.stats();
-            let counts = (disk.syncs, disk.writes);
+            // Only the log: the replica may still save a snapshot of what
+            // is durable.
+            let log = self.disk.stats_in(LOG_DIR);
+            let counts = (log.syncs, log.writes);
             match self.frozen {
                 None => {
                     self.frozen = Some(counts);
@@ -514,7 +530,7 @@ where
                     self.history.violate(
                         Rule::Stopped,
                         format!(
-                            "the disk was written or synced after the engine stopped: {} syncs and {} writes became {} and {}",
+                            "the log was written or synced after the engine stopped: {} syncs and {} writes became {} and {}",
                             before.0, before.1, counts.0, counts.1
                         ),
                     );
@@ -594,18 +610,20 @@ where
 
     // ---- faults
 
-    /// Makes the next `n` syncs of the disk fail. The failure strikes the
-    /// next sync whatever it is for: an append, the preparation of a new
-    /// segment, or the opening of the log.
+    /// Makes the next `n` syncs of the log fail. The failure strikes the
+    /// next sync of a file of the log, whatever it is for: an append, the
+    /// preparation of a new segment, or the opening of the log. Saves of
+    /// snapshots are not struck; [`SnapshotFiles::fail_next_saves`] makes
+    /// those fail.
     pub fn fail_next_syncs(&mut self, n: u32) {
-        self.note(format!("the next {n} sync(s) will fail"));
-        self.disk.fail_next_syncs(n);
+        self.note(format!("the next {n} sync(s) of the log will fail"));
+        self.disk.fail_next_syncs_in(LOG_DIR, n);
     }
 
-    /// Makes the next `n` writes to the disk fail part of the way through.
+    /// Makes the next `n` writes to the log fail part of the way through.
     pub fn fail_next_writes(&mut self, n: u32) {
-        self.note(format!("the next {n} write(s) will fail"));
-        self.disk.fail_next_writes(n);
+        self.note(format!("the next {n} write(s) to the log will fail"));
+        self.disk.fail_next_writes_in(LOG_DIR, n);
     }
 
     /// Crashes the simulated machine and recovers: unsynced writes are kept,
@@ -706,11 +724,9 @@ where
         }
         let log: Box<dyn Log> = Box::new(Tap::new(log, self.history.written()));
 
-        let snapshot = self
-            .snapshots
-            .clone()
-            .latest()
-            .map_err(|e| SimError::Engine(EngineError::Store(e)))?;
+        let store_error = |e: StoreError| SimError::Engine(EngineError::Store(e));
+        let mut store = self.snapshots.open().map_err(store_error)?;
+        let snapshot = store.latest().map_err(store_error)?;
         let cfg = self.cfg.engine.clone();
         let mut engine = Engine::open(
             self.app.clone(),
@@ -746,7 +762,6 @@ where
             ),
         };
         let follower = engine.reader().map_err(SimError::Log)?;
-        let store = Box::new(self.snapshots.clone());
         self.replica = Some(Replica::new(core, follower, store, self.cfg.snapshot_every));
         self.engine = Some(engine);
         self.reader = Some(reader);
@@ -786,7 +801,9 @@ where
     ///   applied to it;
     /// * a remembered command sent again comes back at once as a duplicate,
     ///   with the position and the reply of the first time, and leaves the
-    ///   state as it was.
+    ///   state as it was;
+    /// * the snapshot the replica saved last, and the one before it that the
+    ///   log is kept from, both read back intact.
     ///
     /// The state is compared and commands are sent again only while the
     /// engine holds nothing that is not durable. [`Checked`] says what was
@@ -807,7 +824,32 @@ where
             && engine.assigned() == engine.durable()
             && engine.durable() == reader.last();
         let core = if quiet { Some(engine.core()) } else { None };
-        let snapshots = self.snapshots.intact();
+        let snapshots = match self.snapshots.intact() {
+            Ok(snapshots) => snapshots,
+            Err(e) => {
+                self.history.violate(
+                    Rule::Fallback,
+                    format!("the snapshot files could not be read: {e}"),
+                );
+                Vec::new()
+            }
+        };
+        if let Some(replica) = &self.replica {
+            for (which, lsn) in [
+                ("newest snapshot", replica.newest()),
+                ("snapshot the log is kept from", replica.settled()),
+            ] {
+                if lsn > Lsn::ZERO && !snapshots.iter().any(|(at, _)| *at == lsn) {
+                    let intact: Vec<Lsn> = snapshots.iter().map(|(at, _)| *at).collect();
+                    self.history.violate(
+                        Rule::Fallback,
+                        format!(
+                            "the replica's {which}, at {lsn}, does not read back intact; the snapshots that do are at {intact:?}"
+                        ),
+                    );
+                }
+            }
+        }
         let mut checked = self.history.check(reader.as_mut(), first, core, &snapshots);
 
         if quiet && engine.held() == 0 && !self.history.forgetful() {

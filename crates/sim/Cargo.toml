@@ -13,6 +13,7 @@ zr-base.workspace = true
 zr-io.workspace = true
 zr-engine.workspace = true
 zr-wal.workspace = true
+zr-store.workspace = true
 
 [dev-dependencies]
 zr-testkit.workspace = true

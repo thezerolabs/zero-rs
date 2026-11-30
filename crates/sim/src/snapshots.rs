@@ -1,143 +1,134 @@
-//! Snapshots kept on the simulated side.
+//! The snapshots of a world: files of the real snapshot store on the
+//! simulated disk.
 
-use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use zr_base::crc32c;
 use zr_core::{Lsn, SnapshotStore, StoreError};
+use zr_io::SimDisk;
+use zr_store::FileSnapshotStore;
 
-use crate::tap::lock;
-
-/// How many intact snapshots the store keeps.
-const KEPT: usize = 2;
-
-struct Kept {
-    lsn: Lsn,
-    bytes: Vec<u8>,
-    /// The checksum taken when it was saved.
-    crc: u32,
-}
-
-impl Kept {
-    fn intact(&self) -> bool {
-        crc32c(&self.bytes) == self.crc
-    }
-}
+use crate::world::SNAP_DIR;
 
 #[derive(Default)]
-struct Inner {
-    /// Oldest first.
-    kept: Vec<Kept>,
-    fail_saves: u32,
-    saved: u64,
-    failed: u64,
+struct Counts {
+    saved: AtomicU64,
+    failed: AtomicU64,
 }
 
-/// A snapshot store in memory that keeps the two newest snapshots.
+/// The snapshot files of a world, and what can be done to them.
 ///
-/// A snapshot counts as saved only once `save` has returned: a save that
-/// fails leaves nothing behind, and a crash of the simulated disk never
-/// takes a saved snapshot away. What can go wrong is switched on by hand: a
-/// save can be made to fail, and the newest snapshot can be lost or damaged
-/// so that recovery has to start from the one before it.
+/// The replica saves its snapshots with the [`FileSnapshotStore`] that runs
+/// in production, in the directory [`SNAP_DIR`] of the world's disk, and
+/// each recovery opens the store there again. A crash does to those files
+/// what it does to the log: a removal that was not synced can come back.
 ///
-/// Clones share the same store, which is how a snapshot outlives the engine
-/// that took it.
-#[derive(Clone, Default)]
-pub struct SimSnapshots {
-    inner: Arc<Mutex<Inner>>,
+/// What else can go wrong is switched on by hand: a save can be made to
+/// fail, and the newest snapshot can be lost or damaged, so that a recovery
+/// has to start from the one before it.
+///
+/// Clones look at the same files.
+#[derive(Clone)]
+pub struct SnapshotFiles {
+    disk: SimDisk,
+    counts: Arc<Counts>,
 }
 
-impl SimSnapshots {
-    /// An empty store.
-    pub fn new() -> SimSnapshots {
-        SimSnapshots::default()
+impl SnapshotFiles {
+    pub(crate) fn new(disk: SimDisk) -> SnapshotFiles {
+        SnapshotFiles {
+            disk,
+            counts: Arc::default(),
+        }
     }
 
-    /// Makes the next `n` saves fail.
+    /// Opens the store, as a process does when it starts, with its saves
+    /// counted.
+    pub(crate) fn open(&self) -> Result<Box<dyn SnapshotStore>, StoreError> {
+        let store = FileSnapshotStore::new(self.disk.dir(SNAP_DIR))?;
+        Ok(Box::new(Counted {
+            store,
+            counts: self.counts.clone(),
+        }))
+    }
+
+    /// Makes the next `n` saves that reach the disk fail at the sync of
+    /// their file. The store stops after such a failure, as it does after
+    /// any, and refuses every save until a recovery opens it again.
     pub fn fail_next_saves(&self, n: u32) {
-        lock(&self.inner).fail_saves = n;
+        self.disk.fail_next_syncs_in(SNAP_DIR, n);
     }
 
-    /// Removes the newest snapshot, as if its file had gone missing. Returns
-    /// the position it was taken at.
+    /// Removes the file of the newest snapshot that reads back intact, as
+    /// if it had gone missing, and syncs the directory so that a crash does
+    /// not bring it back. Returns the position it was taken at.
     ///
     /// The log is kept only from the snapshot before the newest one, so this
     /// is survivable once between two saves, and only if recovery follows
     /// before the running replica saves again. Use it right before a crash or
     /// a restart.
     pub fn lose_newest(&self) -> Option<Lsn> {
-        lock(&self.inner).kept.pop().map(|k| k.lsn)
+        let (lsn, _) = self.intact().ok()?.pop()?;
+        let dir = self.disk.dir(SNAP_DIR);
+        dir.remove(&FileSnapshotStore::file_name(lsn)).ok()?;
+        dir.sync().ok()?;
+        Some(lsn)
     }
 
-    /// Flips one bit in the newest snapshot, so that it no longer reads back
-    /// intact. Returns the position it was taken at. The same caution
-    /// applies as for [`SimSnapshots::lose_newest`].
+    /// Flips one bit in the middle of the file of the newest snapshot that
+    /// reads back intact, so that it no longer does. Returns the position it
+    /// was taken at. The same caution applies as for
+    /// [`SnapshotFiles::lose_newest`].
     pub fn damage_newest(&self) -> Option<Lsn> {
-        let mut inner = lock(&self.inner);
-        let newest = inner.kept.last_mut()?;
-        let middle = newest.bytes.len() / 2;
-        match newest.bytes.get_mut(middle) {
-            Some(byte) => *byte ^= 0x10,
-            // An empty snapshot has no byte to flip; its checksum is spoiled
-            // instead.
-            None => newest.crc ^= 1,
-        }
-        Some(newest.lsn)
+        let (lsn, _) = self.intact().ok()?.pop()?;
+        let name = FileSnapshotStore::file_name(lsn);
+        let len = self.disk.read_file(SNAP_DIR, &name)?.len() as u64;
+        self.disk
+            .corrupt(SNAP_DIR, &name, len / 2, 0x10)
+            .then_some(lsn)
     }
 
-    /// The snapshots that read back intact, oldest first, each with the
-    /// position it was taken at.
-    pub fn intact(&self) -> Vec<(Lsn, Vec<u8>)> {
-        let inner = lock(&self.inner);
-        inner
-            .kept
-            .iter()
-            .filter(|k| k.intact())
-            .map(|k| (k.lsn, k.bytes.clone()))
-            .collect()
+    /// The snapshots whose files read back intact, oldest first, each with
+    /// the position it was taken at. This includes an old one that a crash
+    /// brought back. Nothing on the disk is changed.
+    pub fn intact(&self) -> Result<Vec<(Lsn, Vec<u8>)>, StoreError> {
+        FileSnapshotStore::read_intact(&*self.disk.dir(SNAP_DIR))
     }
 
     /// The number of saves that succeeded.
     pub fn saved(&self) -> u64 {
-        lock(&self.inner).saved
+        self.counts.saved.load(Ordering::Relaxed)
     }
 
-    /// The number of saves that failed.
+    /// The number of saves that failed at the disk and stopped the store. A
+    /// save refused because the store had stopped already is not counted.
     pub fn failed(&self) -> u64 {
-        lock(&self.inner).failed
+        self.counts.failed.load(Ordering::Relaxed)
     }
 }
 
-impl SnapshotStore for SimSnapshots {
+/// The real store, with its saves counted.
+struct Counted {
+    store: FileSnapshotStore,
+    counts: Arc<Counts>,
+}
+
+impl SnapshotStore for Counted {
     fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
-        let mut inner = lock(&self.inner);
-        if inner.fail_saves > 0 {
-            inner.fail_saves -= 1;
-            inner.failed += 1;
-            return Err(StoreError::Io(io::Error::other(
-                "simulated snapshot failure",
-            )));
+        let stopped = self.store.is_failed();
+        let saved = self.store.save(lsn, bytes);
+        let count = match &saved {
+            Ok(()) => Some(&self.counts.saved),
+            Err(_) if !stopped && self.store.is_failed() => Some(&self.counts.failed),
+            Err(_) => None,
+        };
+        if let Some(count) = count {
+            count.fetch_add(1, Ordering::Relaxed);
         }
-        // A damaged snapshot is of no use, and must not push out the intact
-        // one before it.
-        inner.kept.retain(Kept::intact);
-        inner.kept.push(Kept {
-            lsn,
-            bytes: bytes.to_vec(),
-            crc: crc32c(bytes),
-        });
-        let extra = inner.kept.len().saturating_sub(KEPT);
-        inner.kept.drain(..extra);
-        inner.saved += 1;
-        Ok(())
+        saved
     }
 
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
-        let mut inner = lock(&self.inner);
-        // What does not read back intact is thrown away, as a store on disk
-        // would remove a file that fails its checksum.
-        inner.kept.retain(Kept::intact);
-        Ok(inner.kept.last().map(|k| (k.lsn, k.bytes.clone())))
+        self.store.latest()
     }
 }

@@ -37,6 +37,10 @@ pub enum Rule {
     Answers,
     /// A stopped engine did something other than refuse.
     Stopped,
+    /// The replica's newest snapshot, or the one before it that the log is
+    /// kept from, does not read back intact. Without the one before, a
+    /// damaged newest snapshot leaves nothing to recover from.
+    Fallback,
 }
 
 /// One broken rule.
