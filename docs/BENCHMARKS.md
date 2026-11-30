@@ -17,7 +17,7 @@ run had a new, empty directory, and none was deleted until the whole set had
 run. The tables give the first round; the output of every run is at the end.
 
 On the Mac the two rounds differed by at most 4.2% in throughput and 16% in
-the median, the largest differences being in medians of a few microseconds.
+the median (sixteen network clients, 152 against 131 µs).
 On the Linux server the cases with the log in memory differed by up to 34%
 in throughput (one caller, one command at a time), and the durable ones by
 more than three times: see [below](#a-durable-log-synced-with-fdatasync).
@@ -152,11 +152,17 @@ Latency in µs.
 
 Allocations: 8.50 per command.
 
-At 1,000,000 commands a second this machine fell behind: 54,505 commands,
-1.1%, were refused as overloaded, and the median was 56.6 ms. An earlier run
-on the same server, at an earlier commit, fell behind as well, to
-859,866/s over 5.81 s. The Mac answers the same load at a median of
-15.9 µs.
+At 1,000,000 commands a second the open loop fell behind on this machine:
+54,505 commands, 1.1%, were refused as overloaded, and the median was
+56.6 ms. Three later runs of this case alone, first in a job of their own
+on the quiet machine, fell behind too: 838,592 to 909,710/s, ending 0.5 to 1.0 s
+late, with medians of 294 to 856 ms and nothing refused. So did a run in an
+earlier session, at an earlier commit. At 500,000/s two runs kept up, with
+medians of 7.6 and 4.0 µs. The open loop sends every command and takes
+every answer on a single thread, so these runs do not show whether the
+engine or that thread sets the limit: the cause has not been established.
+The Mac answers 1,000,000/s at a median of 15.9 µs. The output of the later
+runs is [at the end](#the-linux-server-the-open-loop-alone).
 
 Each edge thread has a socket of its own and serves HTTP/3 (D210, D211),
 so with four edge threads the sixteen clients get 2.1 times as much as with
@@ -184,7 +190,9 @@ Latency in µs.
 Allocations: 7.00 per command.
 
 Every rate tried was accepted in full. At 1,000,000/s the median was 1.4 ms
-but the p90 92 ms, so that rate is close to the limit of this log.
+but the p90 92 ms. Two later runs of that case alone went 999,817/s at a
+median of 107 ms, and 740,697/s over 6.75 s, behind its rate: on this
+machine 1,000,000/s is past the limit of the open loop with either log.
 
 These throughputs varied from one run to the next far more than on the Mac.
 With 256 commands on their way, the closed loop gave 571,196/s in the first
@@ -235,8 +243,7 @@ Allocations: 7.00 per command.
   flush on the Mac and 31.7 µs for an `fsync`, and about 184 µs for an
   `fdatasync` on the Linux server's virtual disk. Group commit keeps the
   throughput: one flush acknowledges every command written before it, so
-  of 1,000,000 commands a second the Mac's full flushes took 995,630/s
-  and the Linux server's 999,669/s.
+  of 1,000,000 commands a second the Mac's full flushes took 995,630/s.
 - On macOS the full flushes of the partitions wait for one another, so
   under a closed load one partition does more than four (D142).
 - On Linux every edge thread has a socket of its own and serves HTTP/3
@@ -245,8 +252,10 @@ Allocations: 7.00 per command.
   edge threads share one socket per TCP listener and the first serves
   HTTP/3, so four give the native protocol 1.55 times as much and HTTP/3
   the same.
-- With the log in memory, the Linux server could not keep up with
-  1,000,000 commands a second, and the Mac could.
+- The Linux server's open loop kept up with 500,000 commands a second but
+  not always with 1,000,000, with either log; the Mac kept up with
+  1,000,000. Whether the engine or the benchmark's single sending thread
+  sets that limit has not been established.
 - Allocations per command with the log in memory, 10.68 on the
   Mac and 8.50 on the Linux server, are the clearest target
   for the allocator work that Rust 1.100 makes possible (D124). There are
@@ -645,4 +654,33 @@ h3: 16 HTTP/3 clients, one request each on its way, 10000 keys
   685158 commands in 5.00 s: 137008/s, 0 failed
   latency µs: min 25.4  p50 94.2  p90 184.3  p99 434.2  p99.9 2097.2  max 5200.3
 finished 2026-11-30 11:54:52 UTC
+```
+
+### The Linux server: the open loop alone
+
+Run after the set, one after another in a job of their own, with nothing
+else running and the same binary; each durable run in a new directory.
+
+```text
+=== memory open 1M, run 1
+  5000000 commands in 5.96 s: 838592/s, 0 failed
+  latency µs: min 65.1  p50 855638.0  p90 1241514.0  p99 1543503.9  p99.9 1644167.2  max 1645381.7
+=== memory open 1M, run 2
+  5000000 commands in 5.89 s: 848474/s, 0 failed
+  latency µs: min 0.8  p50 293601.3  p90 1006633.0  p99 1275068.4  p99.9 1368299.6  max 1368299.6
+=== memory open 1M, run 3
+  5000000 commands in 5.50 s: 909710/s, 0 failed
+  latency µs: min 22.9  p50 738197.5  p90 1040187.4  p99 1207959.6  p99.9 1269457.5  max 1269457.5
+=== full open 1M, run 1
+  5000000 commands in 5.00 s: 999817/s, 0 failed
+  latency µs: min 83.0  p50 106954.8  p90 394264.6  p99 511705.1  p99.9 570425.3  max 572097.7
+=== full open 1M, run 2
+  5000000 commands in 6.75 s: 740697/s, 0 failed
+  latency µs: min 201.8  p50 1375731.7  p90 2147483.6  p99 2415919.1  p99.9 2483028.0  max 2486059.4
+=== memory open 500k, run 1
+  2500000 commands in 5.00 s: 500000/s, 0 failed
+  latency µs: min 0.8  p50 7.6  p90 163.8  p99 7077.9  p99.9 34603.0  max 40660.9
+=== memory open 500k, run 2
+  2500000 commands in 5.00 s: 500000/s, 0 failed
+  latency µs: min 0.8  p50 4.0  p90 25.1  p99 4849.7  p99.9 7602.2  max 11217.3
 ```

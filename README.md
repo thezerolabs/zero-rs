@@ -171,7 +171,9 @@ about 4.3 ms on the Mac. Group commit lets every command written before a
 flush share it, so the throughput holds. On Linux each edge thread has
 sockets of its own and serves HTTP/3; on macOS the edge threads share one
 socket per TCP listener and the first serves HTTP/3, so there four edge
-threads give HTTP/3 no more than one.
+threads give HTTP/3 no more than one. The Linux server's open loop kept up
+with 500,000 commands a second, but not in every run with 1,000,000, with
+either log; why has not been established.
 
 ## License
 
