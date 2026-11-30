@@ -125,7 +125,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// projection and the store for that partition's part of the view.
     ///
     /// A view follows the log, so it is a little behind the partition. It
-    /// resumes where its store left off.
+    /// resumes where its store left off. A store that has got less far than
+    /// the first record the log still holds, as that of a view added after
+    /// the log was shortened has, makes [`Builder::start`] fail with
+    /// [`RuntimeError::Behind`].
     pub fn view(
         mut self,
         make: impl FnMut(
@@ -138,7 +141,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     }
 
     /// Adds a sink: something downstream that is given every durable record.
-    /// `make` is called once per partition.
+    /// `make` is called once per partition. A sink that says it has got less
+    /// far than the first record the log still holds makes
+    /// [`Builder::start`] fail with [`RuntimeError::Behind`].
     pub fn sink(mut self, make: impl FnMut(PartitionId) -> Box<dyn Sink> + 'static) -> Self {
         self.sinks.push(Box::new(make));
         self
@@ -195,6 +200,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         for partition in 0..cfg.partitions {
             let failed = |error| RuntimeError::Partition { partition, error };
             let log = storage.log(partition)?;
+            // Views and sinks have to start from where the log still
+            // reaches back to.
+            let first = log.first();
             let mut snapshots = storage.snapshots(partition)?;
             let snapshot = match &mut snapshots {
                 Some(store) => store.latest()?,
@@ -241,6 +249,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             drop(snapshot);
             for (at, make) in views.iter_mut().enumerate() {
                 let (projection, store) = make(partition)?;
+                reaches(
+                    partition,
+                    "view",
+                    projection.name(),
+                    store.checkpoint(),
+                    first,
+                )?;
                 if partition == 0 {
                     view_stores[at].0 = projection.name().to_string();
                 }
@@ -254,11 +269,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 )));
             }
             for make in sinks.iter_mut() {
-                part.others.push(Box::new(SinkFollower::new(
-                    partition,
-                    make(partition),
-                    reader()?,
-                )));
+                let mut sink = make(partition);
+                // A sink that cannot say yet how far it got is asked again by
+                // its follower. Nothing is released until it has answered.
+                if let Ok(at) = sink.position(partition) {
+                    reaches(partition, "sink", sink.name(), at, first)?;
+                }
+                part.others
+                    .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
             }
             engines.push(engine);
             followers.push(part);
@@ -443,6 +461,27 @@ impl<A: App> Drop for Runtime<A> {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Refuses a view or sink that has got less far than `first`, the first
+/// record its partition's log still holds: what it needs next is gone.
+fn reaches(
+    partition: PartitionId,
+    kind: &'static str,
+    name: &str,
+    at: Lsn,
+    first: Lsn,
+) -> Result<(), RuntimeError> {
+    if at.next() < first {
+        return Err(RuntimeError::Behind {
+            partition,
+            kind,
+            name: name.to_string(),
+            at,
+            first,
+        });
+    }
+    Ok(())
 }
 
 fn health<A: App>(shared: &Shared<A>) -> Health {

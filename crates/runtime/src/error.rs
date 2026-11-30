@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use zr_core::{LogError, PartitionId, StoreError};
+use zr_core::{LogError, Lsn, PartitionId, StoreError};
 use zr_engine::EngineError;
 
 /// Why a runtime could not start.
@@ -26,6 +26,22 @@ pub enum RuntimeError {
         /// What went wrong.
         error: EngineError,
     },
+    /// A view or sink has got less far than the first record its
+    /// partition's log still holds. The records it needs next are gone, so
+    /// it could never catch up. A view or sink can only start from where the
+    /// log still reaches back to.
+    Behind {
+        /// The partition.
+        partition: PartitionId,
+        /// `"view"` or `"sink"`.
+        kind: &'static str,
+        /// The name of the view or sink.
+        name: String,
+        /// The last position it has.
+        at: Lsn,
+        /// The first position the log still holds.
+        first: Lsn,
+    },
     /// A thread could not be started.
     Thread(std::io::Error),
 }
@@ -44,6 +60,17 @@ impl fmt::Display for RuntimeError {
             RuntimeError::Partition { partition, error } => {
                 write!(f, "partition {partition} cannot be opened: {error}")
             }
+            RuntimeError::Behind {
+                partition,
+                kind,
+                name,
+                at,
+                first,
+            } => write!(
+                f,
+                "the {kind} {name} of partition {partition} is at position {at}, but its log \
+                 now starts at position {first}, so it can never catch up"
+            ),
             RuntimeError::Thread(e) => write!(f, "a thread could not be started: {e}"),
         }
     }

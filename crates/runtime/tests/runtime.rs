@@ -1374,6 +1374,117 @@ fn views_and_sinks_follow_the_log_and_resume_where_they_were() {
     assert_eq!(seen.iter().filter(|r| r.2 == b"alice").count(), 23);
 }
 
+/// A view or sink that has got less far than the first record its log
+/// still holds could never catch up, so the runtime does not start with it.
+#[test]
+fn a_view_or_sink_the_log_no_longer_reaches_back_to_is_refused() {
+    let disk = disk();
+    let start = |view: MemViewStore, sink: Collected| {
+        Runtime::builder(Ledger)
+            .storage(DirStorage::new(disk.dir("data")).segment_size(16 << 10))
+            .configure(|cfg| cfg.snapshot_every = 200)
+            .view(move |_| {
+                Ok((
+                    Box::new(Deposits) as Box<dyn Projection<Ledger>>,
+                    Box::new(view.clone()) as _,
+                ))
+            })
+            .sink(move |_| Box::new(sink.clone()))
+            .start()
+    };
+    let (view, sink) = (MemViewStore::new(), Collected::default());
+    let runtime = start(view.clone(), sink.clone()).unwrap();
+    let handle = runtime.handle();
+    let mut calls = VecDeque::new();
+    let mut last = Position::default();
+    for i in 0..3_000u64 {
+        calls.push_back(handle.command(format!("account-{}", i % 7), Command::Deposit(i)));
+        if calls.len() == 64 {
+            calls
+                .drain(..)
+                .for_each(|call| last = accepted(call.wait()).0);
+        }
+    }
+    calls
+        .drain(..)
+        .for_each(|call| last = accepted(call.wait()).0);
+    let deposits = handle.view("deposits").expect("the view is there");
+    wait_for("the view to catch up", || {
+        deposits.checkpoint(0).unwrap() >= last.lsn
+    });
+    wait_for("the sink to catch up", || {
+        sink.0.lock().unwrap().iter().any(|r| r.1 == last.lsn)
+    });
+    runtime.shutdown();
+    let segments = disk.dir("data").subdir("p0000").unwrap();
+    let segments = segments.subdir("log").unwrap().list().unwrap();
+    assert!(
+        !segments.iter().any(|name| name == "0000000001.seg"),
+        "the start of the log was released: {segments:?}"
+    );
+
+    let refused = |view: MemViewStore, sink: Collected, what: &str, named: &str| {
+        let error = match start(view, sink) {
+            Ok(runtime) => {
+                runtime.shutdown();
+                panic!("the runtime started with a {what} that can never catch up");
+            }
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        match error {
+            RuntimeError::Behind {
+                partition,
+                kind,
+                name,
+                at,
+                first,
+            } => {
+                assert_eq!(
+                    (partition, kind, name.as_str(), at),
+                    (0, what, named, Lsn::ZERO)
+                );
+                assert!(first > Lsn(1), "{text}");
+            }
+            other => panic!("the wrong error: {other}"),
+        }
+        text
+    };
+    let error = refused(MemViewStore::new(), sink.clone(), "view", "deposits");
+    for part in [
+        "view deposits",
+        "partition 0",
+        "position 0",
+        "starts at position",
+    ] {
+        assert!(error.contains(part), "{part:?} is not in: {error}");
+    }
+    let error = refused(view.clone(), Collected::default(), "sink", "collected");
+    for part in [
+        "sink collected",
+        "partition 0",
+        "position 0",
+        "starts at position",
+    ] {
+        assert!(error.contains(part), "{part:?} is not in: {error}");
+    }
+
+    // The view and sink that kept up start as before.
+    let runtime = start(view, sink.clone()).unwrap();
+    let last = accepted(
+        runtime
+            .handle()
+            .command("alice", Command::Deposit(1))
+            .wait(),
+    )
+    .0;
+    wait_for("the sink to be given the new record", || {
+        sink.0.lock().unwrap().iter().any(|r| r.1 == last.lsn)
+    });
+    assert!(runtime.health().is_ok(), "{:?}", runtime.health());
+    runtime.shutdown();
+}
+
 /// An application that panics when it is asked to decide thirteen.
 struct Fragile;
 
