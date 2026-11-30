@@ -177,14 +177,25 @@ A server runs `edges` edge threads (D100). Each has:
 
 - its own `mio` poll;
 - its own edge port and gateway;
-- its own copy of every TCP listener, so the kernel spreads connections
-  across the edge threads.
+- on Linux, a socket of its own for every listener, bound with
+  `SO_REUSEPORT`, so the kernel spreads connections and HTTP/3 datagrams
+  across the edge threads by a hash of their addresses (D210, D211). On
+  Darwin and the BSDs the edge threads share one socket per TCP listener.
 
 A connection stays on the edge thread that accepted it.
 
-HTTP/3 is served by the first edge thread (D119). For each HTTP/3 listener
-it holds the UDP socket and one QUIC endpoint, which holds every connection
-made through that socket.
+On Linux every edge thread serves HTTP/3 (D211). For each HTTP/3 listener
+it holds a UDP socket and a QUIC endpoint of its own. The endpoints issue
+connection IDs that name them, so a datagram that lands on another edge, as
+after a client's address changes, is passed on to the edge that holds its
+connection. On Darwin and the BSDs the first edge thread serves HTTP/3
+(D119).
+
+The edge threads share one memory budget for what connections hold for
+their clients between calls: request bodies still arriving, HTTP/2 and
+HTTP/3 stream buffers, and output the client has not taken. Past it, a
+request whose body is arriving is answered 503 and output that does not fit
+is given up (D213).
 
 What a connection speaks is decided by its listener:
 
@@ -208,9 +219,10 @@ One turn of an edge thread's loop (D101):
 3. fire deadlines;
 4. serve each ready connection: read the socket into the link, drive the
    carrier, write the link's output;
-5. on the first edge, serve HTTP/3: read the datagrams into the endpoints,
-   drive the carriers of the connections that have something to do, and
-   send what the endpoints have (D122).
+5. serve HTTP/3: read the datagrams into the endpoints, several in one
+   call where the system allows (D212), and pass on those of other edges'
+   connections; drive the carriers of the connections that have something
+   to do, and send what the endpoints have (D122).
 
 The loop sleeps in the poll only after telling its edge port that it is
 about to. A partition with something for it wakes it through the poll's

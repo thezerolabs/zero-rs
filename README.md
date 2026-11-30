@@ -108,6 +108,10 @@ let server = Server::builder(&runtime)
     .start()?;
 ```
 
+`configure` also sets the server's limits, among them `max_connections` for
+each edge thread and `memory_budget`, one budget shared by every connection
+for what it holds for its client (1 GiB by default).
+
 With the plain binding, an application that decodes command and query names
 can be used over HTTP straight away:
 
@@ -120,7 +124,8 @@ curl --http2-prior-knowledge 'http://127.0.0.1:8080/q/balance?key=alice'
 ```
 
 `cargo run -p zero-rs-bench --release --bin zr-ledger` starts a server
-running the sample ledger, to try clients against.
+running the sample ledger, to try clients against, and `zr-bench h3`
+measures HTTP/3 clients against a server of its own.
 
 ## Features
 
