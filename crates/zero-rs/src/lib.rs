@@ -61,7 +61,6 @@
 #![cfg_attr(not(feature = "client"), doc = "[`client`]: #features")]
 #![cfg_attr(not(feature = "jmap"), doc = "[`jmap`]: #features")]
 #![cfg_attr(not(feature = "sim"), doc = "[`sim`]: #features")]
-
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

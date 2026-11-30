@@ -60,6 +60,13 @@ fn read_records(
     Ok(read?)
 }
 
+/// The largest snapshot buffer a replica keeps for its next snapshot. A
+/// larger one is released once its snapshot is saved: kept, it would hold
+/// another copy of the partition's state, up to twice its size, for as long
+/// as the follower runs, and allocating it again costs little beside
+/// serialising and syncing that many bytes.
+const KEEP_BUF: usize = 1 << 20;
+
 /// A second copy of a partition's state, kept up to date from the log on a
 /// follower thread and saved as a snapshot every so often.
 ///
@@ -75,6 +82,8 @@ pub struct Replica<A: App> {
     newest: Lsn,
     /// The position of the one before it.
     older: Lsn,
+    /// Kept for the next snapshot while it holds at most [`KEEP_BUF`]
+    /// bytes.
     buf: Vec<u8>,
     unsupported: bool,
 }
@@ -130,11 +139,20 @@ impl<A: App> Replica<A> {
         if self.unsupported || self.core.applied() == self.newest {
             return Ok(false);
         }
-        if !self.core.snapshot(&mut self.buf) {
+        let taken = self.core.snapshot(&mut self.buf);
+        let saved = if taken {
+            self.store.save(self.core.applied(), &self.buf)
+        } else {
+            Ok(())
+        };
+        if self.buf.capacity() > KEEP_BUF {
+            self.buf = Vec::new();
+        }
+        if !taken {
             self.unsupported = true;
             return Ok(false);
         }
-        self.store.save(self.core.applied(), &self.buf)?;
+        saved?;
         self.older = self.newest;
         self.newest = self.core.applied();
         Ok(true)

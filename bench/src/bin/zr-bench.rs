@@ -13,57 +13,21 @@
 //! while one caller keeps 64 commands on their way. The count includes the
 //! caller's own: the key it formats for each command.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use zero_rs_bench::{Args, closed_loop, network, open_loop};
+use zr_base::alloc::Counting;
 use zr_io::{StdOptions, SyncMode};
 use zr_runtime::Runtime;
 use zr_server::{Protocol, Server};
 use zr_testkit::Ledger;
 
-/// The system allocator, counting allocations while `COUNTING` is set. When
-/// it is not, the cost is one load of a flag that never changes.
-struct Counting;
-
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: every call is passed on to the system allocator unchanged.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: the caller's guarantees are passed on.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: the caller's guarantees are passed on.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-        // SAFETY: the caller's guarantees are passed on.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller's guarantees are passed on.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
+/// Counts allocations for the `allocs` run; otherwise the cost is one load
+/// of a flag that never changes.
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: Counting = Counting::new();
 
 fn main() {
     let args = Args::parse();
@@ -117,11 +81,9 @@ fn main() {
         println!("{}", open_loop(&handle, rate, keys, duration));
     }
     if what == "allocs" || what == "all" {
-        ALLOCATIONS.store(0, Ordering::Relaxed);
-        COUNTING.store(true, Ordering::Relaxed);
+        ALLOCATOR.start();
         let report = closed_loop(&handle, 1, 64, keys, duration.min(Duration::from_secs(2)));
-        COUNTING.store(false, Ordering::Relaxed);
-        let allocations = ALLOCATIONS.load(Ordering::Relaxed);
+        let allocations = ALLOCATOR.stop();
         println!("allocations: one caller x 64 on their way, {keys} keys");
         println!(
             "  {} allocations for {} commands: {:.2} per command",
