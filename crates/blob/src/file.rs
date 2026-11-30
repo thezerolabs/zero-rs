@@ -82,19 +82,32 @@
 //! sync of its subdirectory, so every subdirectory is synced. After opening,
 //! every blob the store reports as held is durable.
 //!
+//! # Handles
+//!
+//! [`FileBlobStore::handle`] gives another handle onto the same store, for
+//! another thread to use at the same time. The handles share the store's
+//! limits, the numbering of writes and the stop described under Failures. A
+//! write belongs to the handle that began it, and each handle keeps its own
+//! file open for reading. A finish gives a name in a subdirectory and syncs
+//! the subdirectory while no other handle looks a blob up there, so no
+//! handle reports a blob before its name is durable. When two handles
+//! finish the same content at once, both return its name and it is stored
+//! once.
+//!
 //! # Failures
 //!
 //! When a storage operation of `begin`, `write` or `finish` fails, the
-//! store stops: that call and every later `begin`, `write` and `finish`
-//! return an error, `contains` returns an error because the store can no
-//! longer vouch for what is durable, and the store changes nothing on the
-//! disk again. `read` keeps working. Opening the store again starts from
-//! what the directory really holds.
+//! store stops, on every handle: that call and every later `begin`, `write`
+//! and `finish` return an error, `contains` returns an error because the
+//! store can no longer vouch for what is durable, and no new name is given.
+//! `read` keeps working. Opening the store again starts from what the
+//! directory really holds.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use sha2::{Digest, Sha256};
 use zr_base::crc::crc32c_append;
@@ -267,6 +280,8 @@ struct OpenBlob {
     frame: Vec<u8>,
     /// The index of the chunk in `frame`, once it has been checked.
     loaded: Option<u64>,
+    /// How many blob files had been replaced when this one was opened.
+    replaced: u64,
 }
 
 impl OpenBlob {
@@ -305,6 +320,8 @@ enum PublishError {
     /// The content did not read back as written: this blob is lost, the
     /// store carries on.
     Damaged(String),
+    /// The store has stopped, after a failure on another handle.
+    Stopped,
 }
 
 impl From<io::Error> for PublishError {
@@ -313,18 +330,93 @@ impl From<io::Error> for PublishError {
     }
 }
 
-/// A [`BlobStore`] that keeps each blob as a file under a directory.
-///
-/// The module documentation describes the layout, the file format and what
-/// a crash or a damaged file leads to.
-pub struct FileBlobStore {
+/// What a finish found under the name of its blob.
+enum Found {
+    Nothing,
+    /// The blob, whole from the first byte to the last.
+    Whole,
+    /// A file that is damaged or could not be read.
+    Damaged,
+}
+
+/// What the handles onto one store share.
+struct Shared {
     root: Arc<dyn Dir>,
     /// The subdirectories `00` to `ff`, by first byte of the hash.
     shards: Vec<Arc<dyn Dir>>,
+    /// For each subdirectory, how many names have been given in it. A finish
+    /// holds it for writing from before it gives a name until the
+    /// subdirectory is synced, and a blob is looked up by name while it is
+    /// held for reading, so that no handle finds a name before it is
+    /// durable.
+    names: Vec<RwLock<u64>>,
     config: BlobConfig,
+    next_id: AtomicU64,
+    /// The writes in progress, on every handle.
+    open_writes: AtomicUsize,
+    handles: AtomicUsize,
+    failed: AtomicBool,
+    /// How many blob files a new copy has replaced. A handle that keeps a
+    /// file open opens it again when this has moved.
+    replaced: AtomicU64,
+}
+
+impl Shared {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+    }
+
+    fn names_read(&self, index: usize) -> RwLockReadGuard<'_, u64> {
+        self.names[index].read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn names_write(&self, index: usize) -> RwLockWriteGuard<'_, u64> {
+        self.names[index].write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Gives the file of write `id` the name of `blob` in its subdirectory,
+    /// over what `found` says is there, and syncs the subdirectory. `names`
+    /// is the count of that subdirectory, held for writing.
+    fn give_name(&self, blob: &BlobRef, id: u64, found: &Found, names: &mut u64) -> io::Result<()> {
+        let shard = &*self.shards[blob.hash[0] as usize];
+        let name = blob_name(blob);
+        let staged = staging_name(id);
+        if let Found::Nothing = found {
+            self.root.link_into(&staged, &shard_name(blob), &name)?;
+        } else {
+            // The copy there is damaged, or could not be read. The new one
+            // replaces it in one step, so that a crash leaves one or the
+            // other under the name: the old one may be whole after all.
+            self.root.link_into(&staged, &shard_name(blob), INCOMING)?;
+            shard.rename(INCOMING, &name)?;
+            self.replaced.fetch_add(1, Ordering::SeqCst);
+        }
+        *names += 1;
+        shard.sync()
+    }
+}
+
+/// Takes one of the places that `taken` counts, if fewer than `max` are
+/// taken. If none is left, returns how many are taken.
+fn take_place(taken: &AtomicUsize, max: usize) -> Result<usize, usize> {
+    taken.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        (n < max).then_some(n + 1)
+    })
+}
+
+/// A [`BlobStore`] that keeps each blob as a file under a directory.
+///
+/// The module documentation describes the layout, the file format, what a
+/// crash or a damaged file leads to, and what the handles onto one store
+/// share.
+pub struct FileBlobStore {
+    shared: Arc<Shared>,
+    /// The writes begun on this handle and neither finished nor aborted.
     writes: BTreeMap<u64, Staging>,
-    next_id: u64,
-    failed: bool,
     /// The blob file read last, kept open.
     open: RefCell<Option<OpenBlob>>,
     /// Scratch space for the part of a blob file being written or checked.
@@ -369,47 +461,66 @@ impl FileBlobStore {
             remove_if_present(&*dir, name)?;
         }
         dir.sync()?;
-        Ok(FileBlobStore {
+        Ok(FileBlobStore::with(Arc::new(Shared {
             root: dir,
             shards,
+            names: (0..SHARDS).map(|_| RwLock::new(0)).collect(),
             config,
+            next_id: AtomicU64::new(1),
+            open_writes: AtomicUsize::new(0),
+            handles: AtomicUsize::new(1),
+            failed: AtomicBool::new(false),
+            replaced: AtomicU64::new(0),
+        })))
+    }
+
+    fn with(shared: Arc<Shared>) -> FileBlobStore {
+        FileBlobStore {
+            shared,
             writes: BTreeMap::new(),
-            next_id: 1,
-            failed: false,
             open: RefCell::new(None),
             frame: Vec::new(),
-        })
+        }
+    }
+
+    /// Another handle onto the same store, for another thread to use at the
+    /// same time, or `None` if the store has as many handles as it allows
+    /// writes in progress ([`BlobConfig::max_open_writes`]): so each handle
+    /// can have a write in progress at the same time as the others.
+    ///
+    /// The module documentation describes what the handles share.
+    pub fn handle(&self) -> Option<FileBlobStore> {
+        take_place(&self.shared.handles, self.shared.config.max_open_writes).ok()?;
+        Some(FileBlobStore::with(self.shared.clone()))
     }
 
     /// The limits the store was opened with.
     pub fn config(&self) -> &BlobConfig {
-        &self.config
+        &self.shared.config
     }
 
-    /// The number of writes begun and neither finished nor aborted.
+    /// The number of writes begun, on any handle, and neither finished nor
+    /// aborted nor left behind by a handle that was dropped.
     pub fn open_writes(&self) -> usize {
-        self.writes.len()
+        self.shared.open_writes.load(Ordering::SeqCst)
     }
 
-    /// Whether a storage operation has failed, so that the store refuses
-    /// every further change until it is opened again.
+    /// Whether a storage operation has failed, on this handle or another,
+    /// so that the store refuses every further change until it is opened
+    /// again.
     pub fn is_failed(&self) -> bool {
-        self.failed
+        self.shared.failed()
     }
 
-    /// Whether the file `name` in `shard` holds `blob`, checked from the
-    /// first byte to the last. A file that cannot be read counts as not
-    /// holding it.
-    fn intact(&mut self, shard: &dyn Dir, name: &str, blob: &BlobRef) -> bool {
-        let Ok(file) = shard.open(name) else {
-            return false;
-        };
+    /// Whether `file` holds `blob`, checked from the first byte to the last.
+    /// A file that cannot be read counts as not holding it.
+    fn intact(&mut self, file: &dyn File, blob: &BlobRef) -> bool {
         if !matches!(file.len(), Ok(len) if len == file_len(blob.len)) {
             return false;
         }
         let expected = header(blob);
         let mut found = [0u8; HEADER];
-        if !matches!(read_full(&*file, 0, &mut found), Ok(true)) || found != expected {
+        if !matches!(read_full(file, 0, &mut found), Ok(true)) || found != expected {
             return false;
         }
         let header_crc = le_u32(&expected, 48);
@@ -417,7 +528,7 @@ impl FileBlobStore {
         for index in 0..chunk_count(blob.len) {
             let size = (blob.len - index * CHUNK as u64).min(CHUNK as u64) as usize;
             self.frame.resize(size + 4, 0);
-            if !matches!(read_full(&*file, at, &mut self.frame), Ok(true)) {
+            if !matches!(read_full(file, at, &mut self.frame), Ok(true)) {
                 return false;
             }
             let (data, stored) = self.frame.split_at(size);
@@ -427,6 +538,32 @@ impl FileBlobStore {
             at += self.frame.len() as u64;
         }
         true
+    }
+
+    /// What is under the name of `blob` now, with the count of names given
+    /// in its subdirectory at the time.
+    fn look(&mut self, blob: &BlobRef) -> Result<(Found, u64), PublishError> {
+        let shared = self.shared.clone();
+        let index = blob.hash[0] as usize;
+        let name = blob_name(blob);
+        let (file, given) = {
+            let names = shared.names_read(index);
+            if shared.failed() {
+                return Err(PublishError::Stopped);
+            }
+            if !shared.shards[index].exists(&name)? {
+                return Ok((Found::Nothing, *names));
+            }
+            (shared.shards[index].open(&name), *names)
+        };
+        // The file is open, so it is read through without holding up the
+        // lookups in its subdirectory. A name given there meanwhile shows in
+        // the count.
+        let found = match file {
+            Ok(file) if self.intact(&*file, blob) => Found::Whole,
+            _ => Found::Damaged,
+        };
+        Ok((found, given))
     }
 
     /// Completes the file `staged` of `blob`, written by write `id`, and
@@ -439,10 +576,8 @@ impl FileBlobStore {
         staged: &mut dyn File,
         staged_crc: u32,
     ) -> Result<(), PublishError> {
-        let shard = self.shards[blob.hash[0] as usize].clone();
-        let name = blob_name(blob);
-        let taken = shard.exists(&name)?;
-        if taken && self.intact(&*shard, &name, blob) {
+        let (mut found, mut given) = self.look(blob)?;
+        if let Found::Whole = found {
             return Ok(());
         }
         let head = header(blob);
@@ -470,30 +605,55 @@ impl FileBlobStore {
         }
         staged.write_at(0, &head)?;
         staged.sync()?;
-        if taken {
-            // The copy there is damaged, or could not be read. The new one
-            // replaces it in one step, so that a crash leaves one or the
-            // other under the name: the old one may be whole after all.
-            self.root
-                .link_into(&staging_name(id), &shard_name(blob), INCOMING)?;
-            shard.rename(INCOMING, &name)?;
-        } else {
-            self.root
-                .link_into(&staging_name(id), &shard_name(blob), &name)?;
+        let shared = self.shared.clone();
+        let index = blob.hash[0] as usize;
+        loop {
+            let mut names = shared.names_write(index);
+            if shared.failed() {
+                return Err(PublishError::Stopped);
+            }
+            if *names == given {
+                // No name has been given in the subdirectory since the look,
+                // so what it found is still there.
+                if let Err(e) = shared.give_name(blob, id, &found, &mut names) {
+                    // Before another finish can give a name there.
+                    shared.stop();
+                    return Err(e.into());
+                }
+                return Ok(());
+            }
+            drop(names);
+            // Another finish has given a name there, perhaps this one.
+            (found, given) = self.look(blob)?;
+            if let Found::Whole = found {
+                return Ok(());
+            }
         }
-        shard.sync()?;
-        // A file of this name may have been open for reading; it is gone now.
-        *self.open.get_mut() = None;
-        Ok(())
     }
 
-    /// Opens the file of `blob` and checks its length and header.
-    fn open_blob(&self, blob: &BlobRef) -> Result<OpenBlob, StoreError> {
+    /// Opens the file of `blob` and checks its length and header. When the
+    /// store must `vouch` that the blob is durable, a stopped store fails.
+    fn open_blob(
+        &self,
+        blob: &BlobRef,
+        vouch: bool,
+        replaced: u64,
+    ) -> Result<OpenBlob, StoreError> {
         if blob.len > MAX_BLOB_BYTES {
             return Err(StoreError::NotFound);
         }
         let name = blob_name(blob);
-        let file = match self.shards[blob.hash[0] as usize].open(&name) {
+        let index = blob.hash[0] as usize;
+        let opened = {
+            // No finish is giving a name in the subdirectory meanwhile, so a
+            // name found is durable.
+            let _names = self.shared.names_read(index);
+            if vouch && self.shared.failed() {
+                return Err(stopped());
+            }
+            self.shared.shards[index].open(&name)
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(StoreError::NotFound),
             Err(e) => return Err(e.into()),
@@ -539,20 +699,27 @@ impl FileBlobStore {
             header_crc: le_u32(&expected, 48),
             frame: Vec::new(),
             loaded: None,
+            replaced,
         })
     }
 
     /// Runs `f` on the open file of `blob`, opening it unless it is the one
-    /// already open.
+    /// already open and no file has been replaced since. `vouch` is as for
+    /// [`FileBlobStore::open_blob`].
     fn with_blob<R>(
         &self,
         blob: &BlobRef,
+        vouch: bool,
         f: impl FnOnce(&mut OpenBlob) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
         let mut slot = self.open.borrow_mut();
-        if slot.as_ref().is_none_or(|open| open.blob != *blob) {
+        let replaced = self.shared.replaced.load(Ordering::SeqCst);
+        if slot
+            .as_ref()
+            .is_none_or(|open| open.blob != *blob || open.replaced != replaced)
+        {
             *slot = None;
-            *slot = Some(self.open_blob(blob)?);
+            *slot = Some(self.open_blob(blob, vouch, replaced)?);
         }
         match slot.as_mut() {
             Some(open) => f(open),
@@ -561,28 +728,39 @@ impl FileBlobStore {
     }
 }
 
+impl Drop for FileBlobStore {
+    /// Changes nothing on the disk. What the writes in progress on this
+    /// handle wrote is removed when the store is opened again.
+    fn drop(&mut self) {
+        self.shared
+            .open_writes
+            .fetch_sub(self.writes.len(), Ordering::SeqCst);
+        self.shared.handles.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl BlobStore for FileBlobStore {
-    /// Starts a new blob. More writes in progress than `max_open_writes`
-    /// is [`StoreError::Invalid`].
+    /// Starts a new blob. More writes in progress than `max_open_writes`,
+    /// counted over every handle, is [`StoreError::Invalid`].
     fn begin(&mut self) -> Result<BlobWriteId, StoreError> {
-        if self.failed {
+        let shared = &*self.shared;
+        if shared.failed() {
             return Err(stopped());
         }
-        if self.writes.len() >= self.config.max_open_writes {
+        if let Err(open) = take_place(&shared.open_writes, shared.config.max_open_writes) {
             return Err(StoreError::Invalid(format!(
-                "{} blob writes are already in progress, the limit",
-                self.writes.len()
+                "{open} blob writes are already in progress, the limit"
             )));
         }
-        let id = self.next_id;
-        let file = match self.root.create(&staging_name(id)) {
+        let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+        let file = match shared.root.create(&staging_name(id)) {
             Ok(file) => file,
             Err(e) => {
-                self.failed = true;
+                shared.open_writes.fetch_sub(1, Ordering::SeqCst);
+                shared.stop();
                 return Err(e.into());
             }
         };
-        self.next_id += 1;
         self.writes.insert(
             id,
             Staging {
@@ -597,15 +775,15 @@ impl BlobStore for FileBlobStore {
 
     /// Appends `data` to a blob being written.
     ///
-    /// An id that is not in progress is [`StoreError::Invalid`]. So is a
-    /// write that would take the blob past `max_blob`; that blob is then
-    /// abandoned, as if aborted, so that it cannot be finished with a piece
-    /// missing.
+    /// An id that is not in progress on this handle is
+    /// [`StoreError::Invalid`]. So is a write that would take the blob past
+    /// `max_blob`; that blob is then abandoned, as if aborted, so that it
+    /// cannot be finished with a piece missing.
     fn write(&mut self, id: BlobWriteId, data: &[u8]) -> Result<(), StoreError> {
-        if self.failed {
+        if self.shared.failed() {
             return Err(stopped());
         }
-        let max = self.config.max_blob;
+        let max = self.shared.config.max_blob;
         let Some(staging) = self.writes.get_mut(&id.0) else {
             return Err(unknown(id));
         };
@@ -626,7 +804,7 @@ impl BlobStore for FileBlobStore {
             let room = CHUNK - (at % CHUNK as u64) as usize;
             let (piece, tail) = rest.split_at(room.min(rest.len()));
             if let Err(e) = staging.file.write_at(file_offset(at), piece) {
-                self.failed = true;
+                self.shared.stop();
                 return Err(e.into());
             }
             at += piece.len() as u64;
@@ -640,11 +818,12 @@ impl BlobStore for FileBlobStore {
 
     /// Makes the blob durable under its name and returns the name.
     ///
-    /// An id that is not in progress is [`StoreError::Invalid`]. If the
-    /// written bytes do not read back as they were written, the blob is
-    /// dropped with [`StoreError::Corrupt`] and the store carries on.
+    /// An id that is not in progress on this handle is
+    /// [`StoreError::Invalid`]. If the written bytes do not read back as
+    /// they were written, the blob is dropped with [`StoreError::Corrupt`]
+    /// and the store carries on.
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
-        if self.failed {
+        if self.shared.failed() {
             return Err(stopped());
         }
         let Some(mut staging) = self.writes.remove(&id.0) else {
@@ -656,31 +835,35 @@ impl BlobStore for FileBlobStore {
         };
         let published = self.publish(&blob, id.0, &mut *staging.file, staging.crc);
         drop(staging.file);
+        // The file of the write is closed, so its place is free.
+        self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
         match published {
             Ok(()) => {
                 // Best effort: a first name that stays is removed at the
                 // next open.
-                let _ = remove_if_present(&*self.root, &staging_name(id.0));
+                let _ = remove_if_present(&*self.shared.root, &staging_name(id.0));
                 Ok(blob)
             }
             Err(PublishError::Damaged(what)) => {
-                let _ = remove_if_present(&*self.root, &staging_name(id.0));
+                let _ = remove_if_present(&*self.shared.root, &staging_name(id.0));
                 Err(StoreError::Corrupt(what))
             }
+            Err(PublishError::Stopped) => Err(stopped()),
             Err(PublishError::Io(e)) => {
-                self.failed = true;
+                self.shared.stop();
                 Err(e.into())
             }
         }
     }
 
     /// Abandons a blob being written and removes what was written. An id
-    /// that is not in progress is ignored.
+    /// that is not in progress on this handle is ignored.
     fn abort(&mut self, id: BlobWriteId) {
         if let Some(staging) = self.writes.remove(&id.0) {
+            self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
             drop(staging.file);
-            if !self.failed {
-                let _ = remove_if_present(&*self.root, &staging_name(id.0));
+            if !self.shared.failed() {
+                let _ = remove_if_present(&*self.shared.root, &staging_name(id.0));
             }
         }
     }
@@ -688,10 +871,10 @@ impl BlobStore for FileBlobStore {
     /// Whether the store holds the blob durably. A file under the blob's
     /// name whose length or header is wrong is [`StoreError::Corrupt`].
     fn contains(&self, blob: &BlobRef) -> Result<bool, StoreError> {
-        if self.failed {
+        if self.shared.failed() {
             return Err(stopped());
         }
-        match self.with_blob(blob, |_| Ok(())) {
+        match self.with_blob(blob, true, |_| Ok(())) {
             Ok(()) => Ok(true),
             Err(StoreError::NotFound) => Ok(false),
             Err(e) => Err(e),
@@ -701,7 +884,7 @@ impl BlobStore for FileBlobStore {
     /// Reads from a stored blob at `offset`. Fills `buf` unless the blob
     /// ends first, and returns 0 at or past the end.
     fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
-        self.with_blob(blob, |open| {
+        self.with_blob(blob, false, |open| {
             if offset >= blob.len {
                 return Ok(0);
             }
@@ -719,12 +902,16 @@ impl BlobStore for FileBlobStore {
             Ok(want)
         })
     }
+
+    /// Another handle, from [`FileBlobStore::handle`].
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        Some(Box::new(self.handle()?))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use zr_base::Rng;
     use zr_io::{SimClock, SimDisk};
 
@@ -1199,5 +1386,135 @@ mod tests {
         let blob = put(&mut store, &content);
         assert_eq!(get(&store, &blob), content);
         assert!(!disk.dir(&shard_path(&blob)).exists(INCOMING).unwrap());
+    }
+
+    #[test]
+    fn a_store_gives_as_many_handles_as_writes_it_allows_at_once() {
+        let disk = disk();
+        let config = BlobConfig {
+            max_blob: 1 << 20,
+            max_open_writes: 3,
+        };
+        let store = FileBlobStore::open(disk.dir("b"), config).unwrap();
+        let second = store.handle().expect("a second handle");
+        let third = second.handle().expect("a third handle");
+        assert!(
+            store.handle().is_none(),
+            "three handles for three writes at once"
+        );
+        assert!(third.share().is_none());
+        drop(second);
+        assert!(
+            third.share().is_some(),
+            "a dropped handle makes room for another"
+        );
+    }
+
+    #[test]
+    fn handles_share_the_blobs_the_numbering_and_the_limit() {
+        let disk = disk();
+        let dir = disk.dir("b");
+        let config = BlobConfig {
+            max_blob: 1 << 20,
+            max_open_writes: 2,
+        };
+        let mut first = FileBlobStore::open(dir.clone(), config).unwrap();
+        let mut second = first.handle().unwrap();
+        let shared = put(&mut first, b"shared");
+        assert!(second.contains(&shared).unwrap());
+        assert_eq!(get(&second, &shared), b"shared");
+        let mine = first.begin().unwrap();
+        let theirs = second.begin().unwrap();
+        assert_ne!(mine, theirs);
+        assert_eq!(second.open_writes(), 2);
+        assert!(
+            matches!(first.begin(), Err(StoreError::Invalid(_))),
+            "the limit counts the writes of every handle"
+        );
+        assert!(
+            matches!(second.write(mine, b"x"), Err(StoreError::Invalid(_))),
+            "a write belongs to the handle that began it"
+        );
+        assert!(matches!(second.finish(mine), Err(StoreError::Invalid(_))));
+        second.abort(mine);
+        second.write(theirs, b"left behind").unwrap();
+        drop(second);
+        assert_eq!(
+            first.open_writes(),
+            1,
+            "a dropped handle gives up the places of its writes"
+        );
+        first.write(mine, b"mine").unwrap();
+        let blob = first.finish(mine).unwrap();
+        assert_eq!(get(&first, &blob), b"mine");
+        assert_eq!(
+            dir.list().unwrap(),
+            vec![staging_name(theirs.0)],
+            "what a dropped handle was writing stays until the store is opened again"
+        );
+        drop(first);
+        let store = FileBlobStore::new(dir.clone()).unwrap();
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        assert_eq!(get(&store, &shared), b"shared");
+    }
+
+    #[test]
+    fn a_failure_on_one_handle_stops_every_handle() {
+        let disk = disk();
+        let mut first = FileBlobStore::new(disk.dir("b")).unwrap();
+        let mut second = first.handle().unwrap();
+        let kept = put(&mut second, b"kept");
+        assert!(first.contains(&kept).unwrap());
+        let other = second.begin().unwrap();
+        let id = first.begin().unwrap();
+        first.write(id, b"lost").unwrap();
+        disk.fail_next_syncs(1);
+        assert!(matches!(first.finish(id), Err(StoreError::Io(_))));
+        assert!(second.is_failed());
+        let before = disk.stats();
+        assert!(matches!(second.begin(), Err(StoreError::Io(_))));
+        assert!(matches!(second.write(other, b"x"), Err(StoreError::Io(_))));
+        assert!(matches!(second.finish(other), Err(StoreError::Io(_))));
+        assert!(matches!(second.contains(&kept), Err(StoreError::Io(_))));
+        assert!(
+            matches!(first.contains(&kept), Err(StoreError::Io(_))),
+            "nor for a blob the handle has open"
+        );
+        second.abort(other);
+        let mut third = second.handle().expect("a third handle");
+        assert!(
+            matches!(third.begin(), Err(StoreError::Io(_))),
+            "a new handle onto a stopped store is stopped too"
+        );
+        assert_eq!(
+            disk.stats(),
+            before,
+            "a stopped store leaves the disk alone, on every handle"
+        );
+        assert_eq!(get(&second, &kept), b"kept", "reads still work");
+        assert_eq!(get(&third, &kept), b"kept", "reads still work");
+    }
+
+    #[test]
+    fn a_handle_reads_the_copy_another_handle_put_in_place_of_a_damaged_one() {
+        let disk = disk();
+        let mut first = FileBlobStore::new(disk.dir("b")).unwrap();
+        let second = first.handle().unwrap();
+        let content = pattern(150_000, 14);
+        let blob = put(&mut first, &content);
+        assert_eq!(get(&second, &blob), content);
+        assert!(disk.corrupt(&shard_path(&blob), &blob_name(&blob), 70_000, 0x10));
+        let mut buf = vec![0u8; 10];
+        assert!(matches!(
+            second.read(&blob, 70_000, &mut buf),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(put(&mut first, &content), blob);
+        assert_eq!(
+            second.read(&blob, 70_000, &mut buf).unwrap(),
+            10,
+            "the handle that kept the damaged copy open opens the new one"
+        );
+        assert_eq!(buf, content[70_000..70_010]);
     }
 }

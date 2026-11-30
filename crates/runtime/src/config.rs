@@ -51,8 +51,15 @@ pub struct RuntimeConfig {
     pub follower_threads: usize,
     /// How long a follower thread sleeps when it has caught up.
     pub follower_idle: Duration,
-    /// How many blob jobs may wait for the blob worker.
+    /// How many blob jobs may wait for the blob workers.
     pub blob_queue: usize,
+    /// How many threads do blob work. Each takes the next job when it is
+    /// free, so a large blob being stored holds up only the thread storing
+    /// it. Each thread has a handle of its own onto the blob store, from
+    /// [`BlobStore::share`](zr_core::BlobStore::share): a store that gives
+    /// fewer handles gets fewer threads, and one that gives none gets one.
+    /// At least one.
+    pub blob_workers: usize,
     /// The largest blob that may be stored or loaded through the runtime.
     pub max_blob: u64,
     /// How long shutdown waits for a write that is in flight before it gives
@@ -78,6 +85,7 @@ impl Default for RuntimeConfig {
             follower_threads: 0,
             follower_idle: Duration::from_millis(1),
             blob_queue: 1024,
+            blob_workers: 4,
             max_blob: 64 << 20,
             shutdown_grace: Duration::from_secs(5),
         }

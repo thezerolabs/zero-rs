@@ -2,6 +2,8 @@
 //! file-backed blob store on a simulated disk.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use zero_rs_blob::{BlobConfig, FileBlobStore, MAX_BLOB_BYTES};
@@ -1037,6 +1039,15 @@ fn put(store: &mut FileBlobStore, content: &[u8]) -> BlobRef {
     store.finish(id).expect("finish")
 }
 
+/// Stores `content` as [`put`] does, and returns what the store answered.
+fn try_put(store: &mut FileBlobStore, content: &[u8]) -> Result<BlobRef, StoreError> {
+    let id = store.begin()?;
+    for piece in content.chunks(30_000) {
+        store.write(id, piece)?;
+    }
+    store.finish(id)
+}
+
 /// Checks that asking for the blob and reading it both report damage.
 fn expect_corrupt(disk: &SimDisk, blob: &BlobRef, what: &str) {
     let store = open_on(disk);
@@ -1471,6 +1482,141 @@ fn a_crash_while_a_damaged_blob_is_replaced_leaves_the_old_copy_or_the_new() {
         }
     }
     assert!(old > 0 && new > 0, "old copies {old}, new copies {new}");
+}
+
+#[test]
+fn two_handles_that_store_the_same_content_at_once_both_get_its_name() {
+    let content = pattern(150_000, 23);
+    let blob = ref_of(&content);
+    for damaged in [false, true] {
+        let what = if damaged {
+            "over a damaged copy"
+        } else {
+            "with nothing there"
+        };
+        // The disk each run starts from.
+        let start = || {
+            let disk = disk(60);
+            if damaged {
+                let mut store = open_on(&disk);
+                assert_eq!(put(&mut store, &content), blob);
+                drop(store);
+                let offset = (HEADER + CHUNK + 4 + 1000) as u64;
+                assert!(disk.corrupt(&shard_of(&blob), &name_of(&blob), offset, 0x01));
+            }
+            disk
+        };
+        // The step at which the store syncs its copy, before naming it.
+        let file_sync = {
+            let disk = start();
+            let steps = IoSteps::new();
+            let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+            assert_eq!(put(&mut store, &content), blob, "{what}");
+            *steps_of(StepKind::FileSync, &steps.trace())
+                .last()
+                .expect("a file sync")
+        };
+
+        // Just before the first handle syncs its copy, a second handle
+        // stores the same content from beginning to end.
+        let disk = start();
+        let second: Arc<Mutex<Option<FileBlobStore>>> = Arc::default();
+        let stored_there: Arc<Mutex<Option<Result<BlobRef, StoreError>>>> = Arc::default();
+        let steps = {
+            let second = second.clone();
+            let stored_there = stored_there.clone();
+            let content = content.clone();
+            IoSteps::call_at(file_sync, move || {
+                let mut second = second.lock().unwrap();
+                let store = second.as_mut().expect("the second handle");
+                *stored_there.lock().unwrap() = Some(try_put(store, &content));
+            })
+        };
+        let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+        *second.lock().unwrap() = Some(store.handle().expect("a second handle"));
+        let stored_here = try_put(&mut store, &content);
+        let stored_there = stored_there
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the second handle stored the content");
+        assert_eq!(stored_there.expect("the second handle"), blob, "{what}");
+        assert_eq!(stored_here.expect("the first handle"), blob, "{what}");
+        assert!(!store.is_failed(), "{what}");
+        assert_eq!(read_all(&store, &blob).expect("read"), content, "{what}");
+        drop(second);
+        drop(store);
+        assert_eq!(
+            files(&disk),
+            BTreeSet::from([path_of(&blob)]),
+            "{what}: one copy is kept and no other file is left"
+        );
+        disk.crash();
+        expect_whole(&disk, &blob, &content, what);
+    }
+}
+
+#[test]
+fn no_handle_finds_a_blob_before_its_name_is_durable() {
+    let content = pattern(100_000, 24);
+    let blob = ref_of(&content);
+    // The step at which the store syncs the subdirectory it named the blob
+    // in: the last step but one, before the first name of the file goes.
+    let dir_sync = {
+        let disk = disk(61);
+        let steps = IoSteps::new();
+        let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+        assert_eq!(put(&mut store, &content), blob);
+        let trace = steps.trace();
+        assert_eq!(
+            trace[trace.len() - 3..],
+            [StepKind::Link, StepKind::DirSync, StepKind::Remove]
+        );
+        trace.len() as u64 - 1
+    };
+
+    // Once the blob has its name but before the name is durable, a second
+    // handle, on another thread, asks for the blob.
+    let disk = disk(61);
+    let second: Arc<Mutex<Option<FileBlobStore>>> = Arc::default();
+    type Asking = std::thread::JoinHandle<(Result<bool, StoreError>, bool)>;
+    let asking: Arc<Mutex<Option<Asking>>> = Arc::default();
+    let steps = {
+        let second = second.clone();
+        let asking = asking.clone();
+        let disk = disk.clone();
+        IoSteps::call_at(dir_sync, move || {
+            let second = second.lock().unwrap().take().expect("the second handle");
+            let disk = disk.clone();
+            *asking.lock().unwrap() = Some(std::thread::spawn(move || {
+                let found = second.contains(&blob);
+                // Whether the name was durable when the handle answered.
+                let durable = disk
+                    .durable_names(&shard_of(&blob))
+                    .contains(&name_of(&blob));
+                (found, durable)
+            }));
+            // Time for the second handle to answer, if it does not wait.
+            std::thread::sleep(Duration::from_millis(200));
+        })
+    };
+    let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+    *second.lock().unwrap() = Some(store.handle().expect("a second handle"));
+    assert_eq!(put(&mut store, &content), blob);
+    let asking = asking
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the second handle asked");
+    let (found, durable) = asking.join().expect("the second handle");
+    assert!(
+        matches!(found, Ok(true)),
+        "the second handle answered {found:?}"
+    );
+    assert!(
+        durable,
+        "the second handle found the blob before its name was durable"
+    );
 }
 
 #[test]

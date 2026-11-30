@@ -87,7 +87,7 @@ impl<A: App> Shared<A> {
         }
     }
 
-    /// Queues a job for the blob worker, or hands it back with the reason.
+    /// Queues a job for the blob workers, or hands it back with the reason.
     pub(crate) fn blob(&self, job: BlobJob) -> Result<(), (BlobJob, Refusal)> {
         let Some(blobs) = &self.blobs else {
             return Err((job, no_blobs()));

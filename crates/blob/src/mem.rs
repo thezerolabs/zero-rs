@@ -157,6 +157,17 @@ impl BlobStore for MemBlobStore {
         buf[..n].copy_from_slice(&content[start..start + n]);
         Ok(n)
     }
+
+    /// A clone, unless the store has as many clones as it allows writes in
+    /// progress: then `None`, as the file-backed store does, so that each
+    /// handle can have a write in progress at the same time.
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        let state = self.lock();
+        if Arc::strong_count(&self.state) >= state.config.max_open_writes {
+            return None;
+        }
+        Some(Box::new(self.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +221,29 @@ mod tests {
                 max_open_writes: 0,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn a_store_gives_as_many_handles_as_writes_it_allows_at_once() {
+        let config = BlobConfig {
+            max_blob: 8,
+            max_open_writes: 2,
+        };
+        let store = MemBlobStore::with_config(config).unwrap();
+        let mut other = store.share().expect("a second handle");
+        assert!(
+            store.share().is_none(),
+            "two handles for two writes at once"
+        );
+        let id = other.begin().unwrap();
+        other.write(id, b"abc").unwrap();
+        let blob = other.finish(id).unwrap();
+        assert_eq!(store.get(&blob), Some(b"abc".to_vec()));
+        drop(other);
+        assert!(
+            store.share().is_some(),
+            "a dropped handle makes room for another"
         );
     }
 

@@ -189,6 +189,16 @@ pub trait BlobStore: Send + 'static {
     /// Reads from a stored blob at `offset` into `buf`. Returns the number of
     /// bytes read, which is zero at the end.
     fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError>;
+    /// Another handle onto the same store, for another thread to use at the
+    /// same time as this one, or `None` if the store cannot give one. What
+    /// one handle stores, every other can read. A write in progress may
+    /// belong to the handle that began it.
+    ///
+    /// The default is `None`: a store that cannot be used from two threads
+    /// at once.
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        None
+    }
 }
 
 /// One committed record, as a sink sees it. Facts are in their encoded form.

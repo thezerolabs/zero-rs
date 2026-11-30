@@ -184,8 +184,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.edge_queue < 4 * (cfg.partitions as usize + 1) {
             return bad("edge_queue must be at least four times the number of partitions plus one");
         }
-        if cfg.intake_burst == 0 || cfg.max_edges == 0 {
-            return bad("intake_burst and max_edges must be at least one");
+        if cfg.intake_burst == 0 || cfg.max_edges == 0 || cfg.blob_workers == 0 {
+            return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
         let Some(storage) = storage else {
             return bad("no storage was given: call dir(), memory() or storage()");
@@ -295,19 +295,22 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             });
             queues.push(rx);
         }
-        let blob_queue = blobs.as_ref().map(|_| mpsc::channel(cfg.blob_queue));
-        let (blob_shared, blob_rx) = match blob_queue {
-            Some((tx, rx)) => (
-                Some(BlobShared {
-                    tx,
-                    sleeping: AtomicBool::new(false),
-                    thread: OnceLock::new(),
-                    max_blob: cfg.max_blob,
-                }),
-                Some(rx),
-            ),
-            None => (None, None),
-        };
+        // Each blob worker has a handle of its own onto the store, as many
+        // as the store gives, up to `blob_workers`.
+        let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
+        while blob_stores.len() < cfg.blob_workers {
+            match blob_stores.first().and_then(|first| first.share()) {
+                Some(more) => blob_stores.push(more),
+                None => break,
+            }
+        }
+        let blob_shared = (!blob_stores.is_empty()).then(|| {
+            BlobShared::new(
+                mpsc::channel(cfg.blob_queue),
+                blob_stores.len(),
+                cfg.max_blob,
+            )
+        });
         let shared = Arc::new(Shared {
             app,
             clock,
@@ -358,11 +361,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             .map_err(thread)?;
             runtime.workers.push(handle);
         }
-        if let (Some(blobs), Some(rx)) = (blobs, blob_rx) {
+        for (index, blobs) in blob_stores.into_iter().enumerate() {
             let shared = shared.clone();
-            let handle =
-                zr_io::thread::spawn("zr-blobs", None, move || blob::run(shared, blobs, rx))
-                    .map_err(thread)?;
+            let handle = zr_io::thread::spawn(&format!("zr-blobs-{index}"), None, move || {
+                blob::run(shared, index, blobs)
+            })
+            .map_err(thread)?;
             runtime.workers.push(handle);
         }
         Ok(runtime)

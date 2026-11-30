@@ -1,9 +1,10 @@
-//! The blob worker: one thread that does blob store work for everyone, so
-//! that no core that must not wait ever touches a file.
+//! The blob workers: a few threads that do blob store work for everyone, so
+//! that no core that must not wait ever touches a file. Each takes the next
+//! job when it is free, so a large blob being stored holds up only the
+//! worker storing it. Jobs may finish in any order.
 
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
 
@@ -30,22 +31,62 @@ pub(crate) enum BlobJob {
     Load { to: LoadTo, blob: BlobRef },
 }
 
-/// What callers need to reach the worker.
+/// Where one worker sleeps.
+#[derive(Default)]
+struct Sleeper {
+    sleeping: AtomicBool,
+    thread: OnceLock<Thread>,
+}
+
+/// What callers need to reach the workers.
 pub(crate) struct BlobShared {
     pub(crate) tx: mpsc::Sender<BlobJob>,
-    pub(crate) sleeping: AtomicBool,
-    pub(crate) thread: OnceLock<Thread>,
+    /// The workers take the jobs from here in turn.
+    rx: Mutex<mpsc::Receiver<BlobJob>>,
+    workers: Box<[Sleeper]>,
     pub(crate) max_blob: u64,
 }
 
 impl BlobShared {
+    /// The queue's two ends, for `workers` workers.
+    pub(crate) fn new(
+        (tx, rx): (mpsc::Sender<BlobJob>, mpsc::Receiver<BlobJob>),
+        workers: usize,
+        max_blob: u64,
+    ) -> BlobShared {
+        BlobShared {
+            tx,
+            rx: Mutex::new(rx),
+            workers: (0..workers).map(|_| Sleeper::default()).collect(),
+            max_blob,
+        }
+    }
+
+    /// Wakes a sleeping worker, if there is one, for a job just queued. The
+    /// caller claims the worker it wakes, so that jobs queued at the same
+    /// time wake different workers.
     pub(crate) fn wake(&self) {
         fence(Ordering::SeqCst);
-        if self.sleeping.load(Ordering::Relaxed)
-            && let Some(thread) = self.thread.get()
-        {
-            thread.unpark();
+        for worker in &self.workers {
+            if worker.sleeping.load(Ordering::Relaxed)
+                && worker.sleeping.swap(false, Ordering::SeqCst)
+            {
+                if let Some(thread) = worker.thread.get() {
+                    thread.unpark();
+                }
+                return;
+            }
         }
+    }
+
+    fn receiver(&self) -> MutexGuard<'_, mpsc::Receiver<BlobJob>> {
+        self.rx.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes the oldest job, if there is one. The queue is held only while
+    /// the job is taken, not while it is done.
+    fn pop(&self) -> Option<BlobJob> {
+        self.receiver().pop()
     }
 }
 
@@ -94,16 +135,14 @@ fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64) -> Result<Bytes, Refusa
     Ok(Bytes::from(data))
 }
 
-/// The worker's loop. Ends when the runtime stops its workers.
-pub(crate) fn run<A: App>(
-    shared: Arc<Shared<A>>,
-    mut blobs: Box<dyn BlobStore>,
-    mut rx: mpsc::Receiver<BlobJob>,
-) {
-    let me = shared
+/// The loop of worker `index`, with its own handle onto the store. Ends
+/// when the runtime stops its workers.
+pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<dyn BlobStore>) {
+    let pool = shared
         .blobs
         .as_ref()
-        .expect("the worker runs only when there is a blob store");
+        .expect("the workers run only when there is a blob store");
+    let me = &pool.workers[index];
     let _ = me.thread.set(std::thread::current());
     let mut handle = |job: BlobJob| match job {
         BlobJob::Store { to, data } => {
@@ -127,7 +166,7 @@ pub(crate) fn run<A: App>(
             }
         }
         BlobJob::Load { to, blob } => {
-            let result = load(blobs.as_ref(), &blob, me.max_blob);
+            let result = load(blobs.as_ref(), &blob, pool.max_blob);
             match to {
                 LoadTo::Slot(slot) => slot.fill(result),
                 LoadTo::Edge {
@@ -149,7 +188,7 @@ pub(crate) fn run<A: App>(
         }
     };
     loop {
-        while let Some(job) = rx.pop() {
+        while let Some(job) = pool.pop() {
             handle(job);
         }
         if shared.workers_stop.load(Ordering::SeqCst) {
@@ -157,14 +196,15 @@ pub(crate) fn run<A: App>(
         }
         me.sleeping.store(true, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        if rx.is_empty() && !shared.workers_stop.load(Ordering::SeqCst) {
+        if pool.receiver().is_empty() && !shared.workers_stop.load(Ordering::SeqCst) {
             std::thread::park_timeout(Duration::from_millis(100));
         }
         me.sleeping.store(false, Ordering::SeqCst);
     }
-    // Whatever is still queued is answered, not dropped.
+    // The first worker to stop closes the queue. Whatever is still queued is
+    // answered, not dropped; the other workers finish the job in hand.
     let shutting_down = || Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
-    rx.close(|job| match job {
+    pool.receiver().close(|job| match job {
         BlobJob::Store {
             to: StoreTo::Slot(slot),
             ..

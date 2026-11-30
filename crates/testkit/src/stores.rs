@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
 use zr_core::{
-    BlobRef, BlobStore, Lsn, SnapshotStore, StoreError, ViewBatch, ViewReader, ViewStore,
+    BlobRef, BlobStore, BlobWriteId, Lsn, SnapshotStore, StoreError, ViewBatch, ViewReader,
+    ViewStore,
 };
 use zr_io::{Dir, File, IoBuf, Pending, Ready};
 
@@ -783,6 +784,74 @@ fn store_blob(store: &mut dyn BlobStore, content: &[u8], pieces: &[usize]) -> Bl
     }
 }
 
+/// Checks two handles onto one store, `one` and the `other` it gave: what one
+/// stores the other reads, writes in progress on both at once do not mix,
+/// and the same content written through both at once gets one name. Returns
+/// the blobs stored, with their content.
+fn check_shared(one: &mut dyn BlobStore, other: &mut dyn BlobStore) -> Vec<(BlobRef, Vec<u8>)> {
+    let near = b"stored through a second handle".to_vec();
+    let near_ref = store_blob(other, &near, &[6]);
+    expect_content(
+        one,
+        &near_ref,
+        &near,
+        "what one handle stores, another reads",
+    );
+
+    // Four writes in progress at once, two on each handle: two of different
+    // content, and two of the same.
+    let same = pattern(150_000, 0x5a5e);
+    let contents = [
+        pattern(70_000, 0x0e1),
+        pattern(90_000, 0x0e2),
+        same.clone(),
+        same,
+    ];
+    let handles: [&mut dyn BlobStore; 2] = [one, other];
+    let mut ids: Vec<BlobWriteId> = Vec::new();
+    for index in 0..contents.len() {
+        match handles[index % 2].begin() {
+            Ok(id) => ids.push(id),
+            Err(e) => panic!("blob store: begin on one of two handles failed: {e}"),
+        }
+    }
+    for start in (0..150_000).step_by(40_000) {
+        for (index, content) in contents.iter().enumerate() {
+            let piece = &content[start.min(content.len())..(start + 40_000).min(content.len())];
+            if let Err(e) = handles[index % 2].write(ids[index], piece) {
+                panic!("blob store: a write on one of two handles failed: {e}");
+            }
+        }
+    }
+    let mut refs = vec![near_ref; contents.len()];
+    for index in [3, 0, 2, 1] {
+        refs[index] = match handles[index % 2].finish(ids[index]) {
+            Ok(blob) => blob,
+            Err(e) => panic!("blob store: a finish on one of two handles failed: {e}"),
+        };
+    }
+    if refs[2] != refs[3] {
+        panic!(
+            "blob store: the same content written through two handles at once gets one name: \
+             got {} and {}",
+            refs[2], refs[3]
+        );
+    }
+    for (index, content) in contents.iter().enumerate() {
+        for handle in &handles {
+            expect_content(
+                &**handle,
+                &refs[index],
+                content,
+                "writes in progress on two handles at once do not mix",
+            );
+        }
+    }
+    let mut stored = vec![(near_ref, near)];
+    stored.extend(refs.into_iter().zip(contents));
+    stored
+}
+
 /// Checks an implementation of [`BlobStore`].
 ///
 /// Each call to `open` must open the same underlying store again, as after a
@@ -795,7 +864,10 @@ fn store_blob(store: &mut dyn BlobStore, content: &[u8], pieces: &[usize]) -> Bl
 /// length of the content (against [`SHA256_EMPTY`] and [`SHA256_ABC`]); the
 /// same content gives the same name however it is written, and different
 /// content a different one; writes in progress do not mix; a finished or
-/// aborted write cannot be used again; everything survives reopening.
+/// aborted write cannot be used again; everything survives reopening. If
+/// the store gives a second handle ([`BlobStore::share`]): what one handle
+/// stores the other reads, writes in progress on both at once do not mix,
+/// and the same content written through both at once gets one name.
 pub fn check_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
     let empty = blob_ref(SHA256_EMPTY, 0);
     let abc = blob_ref(SHA256_ABC, 3);
@@ -948,8 +1020,21 @@ pub fn check_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
     }
     expect_contains(&*store, &unknown, false, "an unknown blob is not contained");
 
+    let shared = match store.share() {
+        Some(mut other) => check_shared(&mut *store, &mut *other),
+        None => Vec::new(),
+    };
+
     drop(store);
     let mut store = open();
+    for (blob, content) in &shared {
+        expect_content(
+            &*store,
+            blob,
+            content,
+            "a blob stored through a second handle survives reopening",
+        );
+    }
     expect_content(&*store, &empty, b"", "the empty blob survives reopening");
     expect_content(&*store, &abc, b"abc", "a small blob survives reopening");
     expect_content(

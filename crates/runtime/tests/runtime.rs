@@ -12,9 +12,9 @@ use zero_rs_runtime::{
     Storage,
 };
 use zr_core::{
-    App, ApplyCtx, BlobRef, CodecError, Committed, DecideCtx, IdemKey, Log, Lsn, PartitionId,
-    Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore, StoreError,
-    Timestamp, ViewBatch,
+    App, ApplyCtx, BlobRef, BlobStore, BlobWriteId, CodecError, Committed, DecideCtx, IdemKey, Log,
+    Lsn, PartitionId, Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore,
+    StoreError, Timestamp, ViewBatch,
 };
 use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
 use zr_store::{FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
@@ -1201,6 +1201,262 @@ fn blobs_are_stored_and_loaded_off_the_partition_cores() {
         handle.store_blob(data).wait().unwrap_err().code,
         RefusalCode::ShuttingDown
     );
+}
+
+/// Holds every write of more than a mebibyte, on every handle of a store,
+/// until it is opened.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+    /// How many writes have come to the gate.
+    held: AtomicUsize,
+}
+
+impl Gate {
+    fn pass(&self) {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+
+    /// Opens the gate after `timeout`, unless it is opened before.
+    fn open_after(self: &Arc<Gate>, timeout: Duration) -> std::thread::JoinHandle<()> {
+        let gate = self.clone();
+        std::thread::spawn(move || {
+            let open = gate.open.lock().unwrap();
+            let (mut open, _) = gate
+                .opened
+                .wait_timeout_while(open, timeout, |open| !*open)
+                .unwrap();
+            *open = true;
+            gate.opened.notify_all();
+        })
+    }
+}
+
+/// A blob store whose large writes wait at a gate.
+struct Gated {
+    inner: Box<dyn BlobStore>,
+    gate: Arc<Gate>,
+}
+
+impl BlobStore for Gated {
+    fn begin(&mut self) -> Result<BlobWriteId, StoreError> {
+        self.inner.begin()
+    }
+
+    fn write(&mut self, id: BlobWriteId, data: &[u8]) -> Result<(), StoreError> {
+        if data.len() > 1 << 20 {
+            self.gate.pass();
+        }
+        self.inner.write(id, data)
+    }
+
+    fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
+        self.inner.finish(id)
+    }
+
+    fn abort(&mut self, id: BlobWriteId) {
+        self.inner.abort(id)
+    }
+
+    fn contains(&self, blob: &BlobRef) -> Result<bool, StoreError> {
+        self.inner.contains(blob)
+    }
+
+    fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        self.inner.read(blob, offset, buf)
+    }
+
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        Some(Box::new(Gated {
+            inner: self.inner.share()?,
+            gate: self.gate.clone(),
+        }))
+    }
+}
+
+/// Holds a blob of 4 MiB at the gate while it is being stored, and loads a
+/// small blob meanwhile.
+fn load_while_a_large_blob_is_stored(store: Box<dyn BlobStore>, what: &str) {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: store,
+            gate: gate.clone(),
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let small = handle
+        .store_blob(Bytes::from_static(b"small"))
+        .wait()
+        .unwrap();
+    // The watchdog lets the large blob through in the end, so that a runtime
+    // that holds the load up behind it fails this test instead of hanging.
+    let watchdog = gate.open_after(Duration::from_secs(10));
+    let large = handle.store_blob(vec![7u8; 4 << 20]);
+    let deadline = Instant::now() + LONG;
+    while gate.held.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the large blob never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let asked = Instant::now();
+    let loaded = handle.load_blob(small).wait_timeout(Duration::from_secs(2));
+    let waited = asked.elapsed();
+    gate.open();
+    let Ok(loaded) = loaded else {
+        panic!("{what}: a load of 5 bytes waited {waited:?} behind a blob of 4 MiB being stored");
+    };
+    assert_eq!(&loaded.unwrap()[..], b"small", "{what}");
+    assert_eq!(large.wait().unwrap().len, 4 << 20, "{what}");
+    watchdog.join().unwrap();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_large_blob_being_stored_does_not_hold_up_a_small_load() {
+    load_while_a_large_blob_is_stored(Box::new(zr_blob::MemBlobStore::new()), "in memory");
+    let disk = SimDisk::new(1, SimClock::new(0));
+    let store = zr_blob::FileBlobStore::new(disk.dir("blobs")).unwrap();
+    load_while_a_large_blob_is_stored(Box::new(store), "in files");
+}
+
+/// A blob store that counts the handles onto it: those given, and those not
+/// yet dropped.
+struct Counted {
+    inner: Box<dyn BlobStore>,
+    /// Whether it gives more handles.
+    shares: bool,
+    given: Arc<AtomicUsize>,
+    alive: Arc<AtomicUsize>,
+}
+
+impl Counted {
+    fn new(inner: Box<dyn BlobStore>, shares: bool) -> Counted {
+        Counted {
+            inner,
+            shares,
+            given: Arc::new(AtomicUsize::new(1)),
+            alive: Arc::new(AtomicUsize::new(1)),
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl BlobStore for Counted {
+    fn begin(&mut self) -> Result<BlobWriteId, StoreError> {
+        self.inner.begin()
+    }
+
+    fn write(&mut self, id: BlobWriteId, data: &[u8]) -> Result<(), StoreError> {
+        self.inner.write(id, data)
+    }
+
+    fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
+        self.inner.finish(id)
+    }
+
+    fn abort(&mut self, id: BlobWriteId) {
+        self.inner.abort(id)
+    }
+
+    fn contains(&self, blob: &BlobRef) -> Result<bool, StoreError> {
+        self.inner.contains(blob)
+    }
+
+    fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
+        self.inner.read(blob, offset, buf)
+    }
+
+    fn share(&self) -> Option<Box<dyn BlobStore>> {
+        if !self.shares {
+            return None;
+        }
+        let inner = self.inner.share()?;
+        self.given.fetch_add(1, Ordering::SeqCst);
+        self.alive.fetch_add(1, Ordering::SeqCst);
+        Some(Box::new(Counted {
+            inner,
+            shares: true,
+            given: self.given.clone(),
+            alive: self.alive.clone(),
+        }))
+    }
+}
+
+#[test]
+fn each_blob_worker_has_a_handle_of_its_own() {
+    // Workers asked for, whether the store gives more handles, the writes it
+    // allows at once, and the handles, so the workers, there must be.
+    for (workers, shares, max_open_writes, expected) in [
+        (4, true, 64, 4),
+        (3, true, 64, 3),
+        (1, true, 64, 1),
+        (4, true, 2, 2),
+        (4, false, 64, 1),
+    ] {
+        let what = format!(
+            "{workers} workers asked for, from a store that {} and allows {max_open_writes} \
+             writes at once",
+            if shares { "shares" } else { "does not share" }
+        );
+        let config = zr_blob::BlobConfig {
+            max_open_writes,
+            ..zr_blob::BlobConfig::default()
+        };
+        let inner = zr_blob::MemBlobStore::with_config(config).unwrap();
+        let store = Counted::new(Box::new(inner), shares);
+        let (given, alive) = (store.given.clone(), store.alive.clone());
+        let runtime = Runtime::builder(Ledger)
+            .memory()
+            .blobs(store)
+            .configure(|cfg| cfg.blob_workers = workers)
+            .start()
+            .unwrap();
+        assert_eq!(given.load(Ordering::SeqCst), expected, "{what}");
+        assert_eq!(alive.load(Ordering::SeqCst), expected, "{what}");
+        let handle = runtime.handle();
+        let stored: Vec<_> = (0..8u8)
+            .map(|byte| handle.store_blob(vec![byte; 1000]))
+            .collect();
+        for (byte, stored) in stored.into_iter().enumerate() {
+            let blob = stored.wait().unwrap();
+            let loaded = handle.load_blob(blob).wait().unwrap();
+            assert_eq!(&loaded[..], &[byte as u8; 1000][..], "{what}");
+        }
+        runtime.shutdown();
+        assert_eq!(
+            alive.load(Ordering::SeqCst),
+            0,
+            "{what}: every handle is dropped at shutdown"
+        );
+    }
+    assert!(matches!(
+        Runtime::builder(Ledger)
+            .memory()
+            .blobs(zr_blob::MemBlobStore::new())
+            .configure(|cfg| cfg.blob_workers = 0)
+            .start(),
+        Err(RuntimeError::Config(_))
+    ));
 }
 
 #[test]

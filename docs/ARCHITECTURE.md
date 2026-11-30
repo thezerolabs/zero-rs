@@ -9,7 +9,7 @@ layers below it. Every decision named here as `Dn` is in
                                      │
    server        edge threads: socket → link → carrier → gateway → decode
                                      │      edge port (bounded queues)
-   runtime       partition threads · follower threads · blob worker
+   runtime       partition threads · follower threads · blob workers
                                      │
    engine        decide → apply → batch → write → sync → answer
                                      │
@@ -105,7 +105,8 @@ records:
 
 - one thread per partition, optionally pinned to a core;
 - follower threads (one by default, D87);
-- one blob worker (D88).
+- blob workers, four by default, each with its own handle onto the blob
+  store (D234).
 
 A key is routed to its partition by a hash. The number of partitions is
 recorded on disk and cannot change (D86).

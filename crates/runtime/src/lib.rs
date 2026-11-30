@@ -27,7 +27,8 @@
 //!   bounded queue, and when the queue is full the sender is refused.
 //! * Follower threads. They read the log behind the partitions and do the
 //!   work that may take time: snapshots, views, sinks.
-//! * One blob worker, when a blob store is configured.
+//! * Blob workers, when a blob store is configured: four by default, so
+//!   that a large blob being stored does not hold up the others.
 //!
 //! Callers are either threads of the embedding program, which use a
 //! [`Handle`], or threads that own connections, which use an [`EdgePort`].
