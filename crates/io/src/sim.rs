@@ -35,6 +35,12 @@ use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 /// The unit in which a write can be torn.
 const SECTOR: usize = 512;
 
+/// How many buffers of synced writes the disk keeps for later writes.
+const SPARE_BUFFERS: usize = 16;
+
+/// The largest buffer the disk keeps for a later write.
+const SPARE_BUFFER_BYTES: usize = 1 << 20;
+
 /// How often the simulated disk misbehaves. Chances are `(times, out of)`.
 #[derive(Clone, Debug)]
 pub struct Faults {
@@ -151,12 +157,25 @@ struct Disk {
     fail_syncs: u32,
     fail_writes: u32,
     stats: SimStats,
+    /// Buffers of synced writes, for later writes to copy into, so that a
+    /// steady stream of writes and syncs allocates nothing, as on a real
+    /// disk (DX0105). At most [`SPARE_BUFFERS`], none larger than
+    /// [`SPARE_BUFFER_BYTES`].
+    spare: Vec<Vec<u8>>,
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
     match pend {
         Pend::Write { offset, data } => write_into(content, *offset as usize, data),
         Pend::SetLen(len) => content.resize(*len as usize, 0),
+    }
+}
+
+/// Keeps the buffer of a synced write for a later write, if there is room.
+fn keep_spare(spare: &mut Vec<Vec<u8>>, mut buffer: Vec<u8>) {
+    if spare.len() < SPARE_BUFFERS && buffer.capacity() <= SPARE_BUFFER_BYTES {
+        buffer.clear();
+        spare.push(buffer);
     }
 }
 
@@ -211,9 +230,11 @@ impl Disk {
     /// A successful sync: everything pending becomes durable.
     fn sync_ok(&mut self, id: u64) {
         if let Some(f) = self.files.get_mut(&id) {
-            let pending = std::mem::take(&mut f.pending);
-            for p in &pending {
-                apply(&mut f.durable, p);
+            for p in f.pending.drain(..) {
+                apply(&mut f.durable, &p);
+                if let Pend::Write { data, .. } = p {
+                    keep_spare(&mut self.spare, data);
+                }
             }
         }
     }
@@ -310,10 +331,9 @@ impl Disk {
             && (take > 0 || !fail)
         {
             write_into(&mut f.current, offset as usize, &data[..take]);
-            f.pending.push(Pend::Write {
-                offset,
-                data: data[..take].to_vec(),
-            });
+            let mut copy = self.spare.pop().unwrap_or_default();
+            copy.extend_from_slice(&data[..take]);
+            f.pending.push(Pend::Write { offset, data: copy });
         }
         !fail
     }
@@ -445,6 +465,7 @@ impl SimDisk {
                 fail_syncs: 0,
                 fail_writes: 0,
                 stats: SimStats::default(),
+                spare: Vec::with_capacity(SPARE_BUFFERS),
             })),
         }
     }
@@ -875,6 +896,51 @@ mod tests {
         assert_eq!(f.read_at(0, &mut buf).unwrap(), 7);
         assert_eq!(&buf, b"durable");
         assert_eq!(disk.stats().crashes, 1);
+    }
+
+    #[test]
+    fn a_synced_write_hands_its_buffer_to_the_next_write() {
+        let (disk, _) = disk(1);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        dir.sync().unwrap();
+        f.write_at(0, &[1u8; 300]).unwrap();
+        assert!(disk.lock().spare.is_empty());
+        f.sync().unwrap();
+        let kept: Vec<*const u8> = disk.lock().spare.iter().map(|b| b.as_ptr()).collect();
+        assert_eq!(kept.len(), 1);
+        f.write_at(300, &[2u8; 200]).unwrap();
+        assert!(disk.lock().spare.is_empty(), "the write took the buffer");
+        f.sync().unwrap();
+        assert_eq!(
+            disk.lock().spare[0].as_ptr(),
+            kept[0],
+            "and the sync gave the same one back"
+        );
+        disk.crash();
+        let content = disk.read_file("p", "a").unwrap();
+        assert_eq!(content.len(), 500);
+        assert!(content[..300].iter().all(|b| *b == 1));
+        assert!(content[300..].iter().all(|b| *b == 2));
+    }
+
+    #[test]
+    fn the_disk_keeps_a_bounded_number_of_small_buffers() {
+        let (disk, _) = disk(1);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        for i in 0..SPARE_BUFFERS as u64 + 4 {
+            f.write_at(i * 10, &[3u8; 10]).unwrap();
+        }
+        f.sync().unwrap();
+        assert_eq!(disk.lock().spare.len(), SPARE_BUFFERS);
+        f.write_at(0, &vec![4u8; SPARE_BUFFER_BYTES + 1]).unwrap();
+        f.sync().unwrap();
+        assert_eq!(
+            disk.lock().spare.len(),
+            SPARE_BUFFERS - 1,
+            "a buffer larger than the limit is let go"
+        );
     }
 
     #[test]
