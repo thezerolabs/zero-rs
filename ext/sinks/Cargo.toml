@@ -13,4 +13,6 @@ zr-io.workspace = true
 
 [dev-dependencies]
 zr-base.workspace = true
+zr-sim.workspace = true
+zr-testkit.workspace = true
 serde_json.workspace = true

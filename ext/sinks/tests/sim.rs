@@ -12,14 +12,13 @@
 
 mod common;
 
-use std::io;
 use std::sync::Arc;
 
 use common::Rec;
 use zero_rs_sinks::{JsonlConfig, JsonlSink};
 use zr_base::Rng;
 use zr_core::{PartitionId, Sink};
-use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
 
 const SEEDS: u64 = 48;
 const PARTITIONS: usize = 3;
@@ -227,7 +226,7 @@ fn run(seed: u64, lie: bool) -> Result<Counts, String> {
     disk.set_faults(faulty.clone());
     let dir = match lie {
         false => disk.dir(DIR),
-        true => Arc::new(UnsyncedDir(disk.dir(DIR))) as Arc<dyn Dir>,
+        true => Arc::new(common::UnsyncedDir(disk.dir(DIR))) as Arc<dyn Dir>,
     };
     let mut config = JsonlConfig::new(DIR);
     config.max_file_bytes = 1_500;
@@ -317,81 +316,5 @@ fn every_acknowledged_record_is_in_the_files_once_and_in_order_whatever_the_disk
 fn a_disk_that_does_not_sync_what_is_appended_is_caught_at_every_seed() {
     for seed in 0..SEEDS {
         assert!(run(seed, true).is_err(), "seed {seed} passed");
-    }
-}
-
-/// A directory whose files, once opened again, say a sync succeeded
-/// without syncing. A file it creates is synced: the sink's headers reach
-/// the disk, and none of its records do.
-struct UnsyncedDir(Arc<dyn Dir>);
-
-impl Dir for UnsyncedDir {
-    fn list(&self) -> io::Result<Vec<String>> {
-        self.0.list()
-    }
-
-    fn exists(&self, name: &str) -> io::Result<bool> {
-        self.0.exists(name)
-    }
-
-    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
-        Ok(Box::new(UnsyncedFile(self.0.open(name)?)))
-    }
-
-    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
-        self.0.create(name)
-    }
-
-    fn remove(&self, name: &str) -> io::Result<()> {
-        self.0.remove(name)
-    }
-
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.0.rename(from, to)
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        self.0.sync()
-    }
-
-    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
-        self.0.subdir(name)
-    }
-
-    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
-        self.0.begin_prepare(name, len)
-    }
-}
-
-/// A file whose sync does nothing and says it succeeded.
-struct UnsyncedFile(Box<dyn File>);
-
-impl File for UnsyncedFile {
-    fn len(&self) -> io::Result<u64> {
-        self.0.len()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read_at(offset, buf)
-    }
-
-    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.0.write_at(offset, data)
-    }
-
-    fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.0.set_len(len)
-    }
-
-    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
-        self.0.begin_write_sync(offset, buf)
-    }
-
-    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
-        self.0.poll_write_sync()
     }
 }

@@ -1,16 +1,20 @@
 //! What the tests of the sinks share: records that own their bytes, fresh
-//! directories, and a writer and a reader of the file format that owe
-//! nothing to the sink's own.
+//! directories, a writer and a reader of the file format that owe nothing
+//! to the sink's own, and a directory that does not sync what it says it
+//! does.
 
 // Each test program uses its own part of this module.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value;
 use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, Timestamp};
+use zr_io::{Dir, File, IoBuf, Pending};
 
 /// A time to stamp on records: the start of the last day of November 2025.
 pub const TIME: u64 = 1_764_460_800_000_000_000;
@@ -338,4 +342,80 @@ pub fn of_partition(records: &[Rec], partition: PartitionId) -> Vec<Rec> {
         .filter(|record| record.partition == partition)
         .cloned()
         .collect()
+}
+
+/// A directory whose files, once opened again, say a sync succeeded
+/// without syncing. A file it creates is synced: the sink's headers reach
+/// the disk, and none of its records do.
+pub struct UnsyncedDir(pub Arc<dyn Dir>);
+
+impl Dir for UnsyncedDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.0.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.0.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(Box::new(UnsyncedFile(self.0.open(name)?)))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.0.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.0.begin_prepare(name, len)
+    }
+}
+
+/// A file whose sync does nothing and says it succeeded.
+pub struct UnsyncedFile(Box<dyn File>);
+
+impl File for UnsyncedFile {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.0.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.0.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.0.poll_write_sync()
+    }
 }
