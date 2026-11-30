@@ -146,6 +146,8 @@ struct Rule {
     who: Who,
     kinds: Kinds,
     names: Names,
+    /// The local port the rule holds on, or `None` for every port.
+    port: Option<u16>,
 }
 
 /// A static table of who may send which messages. Belongs in
@@ -167,6 +169,35 @@ struct Rule {
 /// as a query named `zr.blob.load`, so a table allows them only if a rule
 /// covers those names.
 ///
+/// A rule added with [`Acl::allow_on`] holds on one local port only: for
+/// messages that came in on a connection to that port, the port of
+/// [`ConnInfo::local`](zr_gateway::ConnInfo::local). That lets in what a
+/// listener needs that cannot authenticate its clients, without letting it
+/// in on every other listener. SMTP is one: its clients send no credential,
+/// so a server that takes mail must let anyone store a blob and send
+/// `smtp.message`, and should do so only on the port it takes mail on.
+///
+/// ```
+/// use zero_rs_auth::{Acl, Kinds, Names, Who};
+/// use zr_gateway::Kind;
+///
+/// let acl = Acl::new()
+///     .allow_on(25, Who::Anyone, Kinds::COMMAND, Names::exact("zr.blob.store"))
+///     .unwrap()
+///     .allow_on(25, Who::Anyone, Kinds::COMMAND, Names::exact("smtp.message"))
+///     .unwrap()
+///     .allow(Who::Authenticated, Kinds::ALL, Names::Any)
+///     .unwrap();
+/// assert!(acl.permits_on(25, b"", Kind::Command, b"zr.blob.store"));
+/// assert!(!acl.permits_on(443, b"", Kind::Command, b"zr.blob.store"));
+/// assert!(acl.permits_on(443, b"alice", Kind::Command, b"zr.blob.store"));
+/// ```
+///
+/// Only the port is compared, not the address: a QUIC listener bound to
+/// every address reports that address, not the one the client reached. So
+/// such a rule holds for every protocol the server serves on that port, and
+/// on every address. Connections that exist only in memory have port 0.
+///
 /// The table is fixed once built and holds at most [`MAX_RULES`] rules. A
 /// message is compared with each rule in turn. The table keeps no state
 /// between messages, so every edge core can have its own clone.
@@ -182,7 +213,31 @@ impl Acl {
     }
 
     /// Adds a rule: `who` may send messages of `kinds` named by `names`.
-    pub fn allow(mut self, who: Who, kinds: Kinds, names: Names) -> Result<Acl, AclError> {
+    pub fn allow(self, who: Who, kinds: Kinds, names: Names) -> Result<Acl, AclError> {
+        self.add(who, kinds, names, None)
+    }
+
+    /// Adds a rule that holds on one local port only: `who` may send
+    /// messages of `kinds` named by `names` when they come in on a
+    /// connection to `port`. It has the limits of [`Acl::allow`] and counts
+    /// towards [`MAX_RULES`].
+    pub fn allow_on(
+        self,
+        port: u16,
+        who: Who,
+        kinds: Kinds,
+        names: Names,
+    ) -> Result<Acl, AclError> {
+        self.add(who, kinds, names, Some(port))
+    }
+
+    fn add(
+        mut self,
+        who: Who,
+        kinds: Kinds,
+        names: Names,
+        port: Option<u16>,
+    ) -> Result<Acl, AclError> {
         if self.rules.len() >= MAX_RULES {
             return Err(AclError::Full);
         }
@@ -199,14 +254,34 @@ impl Acl {
         {
             return Err(AclError::TooLong);
         }
-        self.rules.push(Rule { who, kinds, names });
+        self.rules.push(Rule {
+            who,
+            kinds,
+            names,
+            port,
+        });
         Ok(self)
     }
 
-    /// Whether `principal` may send a message of `kind` named `name`.
+    /// Whether `principal` may send a message of `kind` named `name`,
+    /// whatever port it comes in on. Rules that hold on one port only do not
+    /// count; [`Acl::permits_on`] asks about a port.
     pub fn permits(&self, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
+        self.matches(None, principal, kind, name)
+    }
+
+    /// Whether `principal` may send a message of `kind` named `name` on a
+    /// connection to the local port `port`. This is what the check asks.
+    pub fn permits_on(&self, port: u16, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
+        self.matches(Some(port), principal, kind, name)
+    }
+
+    fn matches(&self, port: Option<u16>, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
         self.rules.iter().any(|rule| {
-            rule.kinds.contains(kind) && rule.who.covers(principal) && rule.names.covers(name)
+            rule.port.is_none_or(|want| port == Some(want))
+                && rule.kinds.contains(kind)
+                && rule.who.covers(principal)
+                && rule.names.covers(name)
         })
     }
 
@@ -226,8 +301,9 @@ impl Check for Acl {
         "acl"
     }
 
-    fn check(&mut self, message: &mut Message, _ctx: &CheckCtx<'_>) -> Verdict {
-        if self.permits(&message.principal, message.kind, &message.name) {
+    fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
+        let port = ctx.conn.local.port();
+        if self.permits_on(port, &message.principal, message.kind, &message.name) {
             Verdict::Pass
         } else {
             Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "not allowed"))
@@ -342,6 +418,55 @@ mod tests {
             .allow(Who::principal(fits.clone()), Kinds::ALL, Names::exact(fits))
             .unwrap();
         assert_eq!(acl.len(), 1);
+    }
+
+    #[test]
+    fn a_rule_for_one_port_counts_only_when_asked_about_that_port() {
+        let acl = Acl::new()
+            .allow_on(
+                25,
+                Who::Anyone,
+                Kinds::COMMAND,
+                Names::exact("smtp.message"),
+            )
+            .unwrap()
+            .allow(Who::Authenticated, Kinds::QUERY, Names::Any)
+            .unwrap();
+        assert!(acl.permits_on(25, b"", Kind::Command, b"smtp.message"));
+        assert!(!acl.permits_on(26, b"", Kind::Command, b"smtp.message"));
+        assert!(!acl.permits_on(0, b"", Kind::Command, b"smtp.message"));
+        // Asked about no port, only rules that hold on every port count.
+        assert!(!acl.permits(b"", Kind::Command, b"smtp.message"));
+        assert!(acl.permits(b"alice", Kind::Query, b"x"));
+        assert!(acl.permits_on(25, b"alice", Kind::Query, b"x"));
+        assert!(acl.permits_on(0, b"alice", Kind::Query, b"x"));
+    }
+
+    #[test]
+    fn a_rule_for_one_port_has_the_same_limits() {
+        let long = vec![b'x'; MAX_PATTERN_LEN + 1];
+        assert_eq!(
+            Acl::new()
+                .allow_on(25, Who::principal(""), Kinds::ALL, Names::Any)
+                .err(),
+            Some(AclError::EmptyPrincipal)
+        );
+        assert_eq!(
+            Acl::new()
+                .allow_on(25, Who::Anyone, Kinds::ALL, Names::prefix(long))
+                .err(),
+            Some(AclError::TooLong)
+        );
+        let mut acl = Acl::new();
+        for port in 0..MAX_RULES {
+            acl = acl
+                .allow_on(port as u16, Who::Anyone, Kinds::QUERY, Names::Any)
+                .unwrap();
+        }
+        assert_eq!(
+            acl.allow_on(1, Who::Anyone, Kinds::ALL, Names::Any).err(),
+            Some(AclError::Full)
+        );
     }
 
     #[test]

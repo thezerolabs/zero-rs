@@ -375,6 +375,75 @@ fn the_acl_allows_only_what_a_rule_covers() {
     }
 }
 
+/// Runs `check` on `message` as if it came in on a connection to the local
+/// port `port`.
+fn run_on(check: &mut dyn Check, message: &mut Message, port: u16) -> Verdict {
+    let mut conn = ConnInfo::memory(1);
+    conn.local.set_port(port);
+    let ctx = CheckCtx {
+        conn: &conn,
+        now: 0,
+        wall: NOW,
+    };
+    check.check(message, &ctx)
+}
+
+#[test]
+fn a_rule_for_one_port_holds_only_on_that_port() {
+    // Mail comes in on port 25 with no credential. It may store its blob and
+    // send its command there, and nowhere else.
+    let mut acl = Acl::new()
+        .allow_on(
+            25,
+            Who::Anyone,
+            Kinds::COMMAND,
+            Names::exact("zr.blob.store"),
+        )
+        .unwrap()
+        .allow_on(
+            25,
+            Who::Anyone,
+            Kinds::COMMAND,
+            Names::exact("smtp.message"),
+        )
+        .unwrap()
+        .allow_on(
+            8443,
+            Who::principal("admin"),
+            Kinds::COMMAND,
+            Names::exact("shutdown"),
+        )
+        .unwrap()
+        .allow(Who::Authenticated, Kinds::COMMAND, Names::prefix("orders."))
+        .unwrap();
+    let cases = [
+        (25, Kind::Command, "zr.blob.store", "", true),
+        (25, Kind::Command, "smtp.message", "", true),
+        (25, Kind::Command, "zr.blob.store", "alice", true),
+        (443, Kind::Command, "zr.blob.store", "", false),
+        (443, Kind::Command, "smtp.message", "", false),
+        (0, Kind::Command, "zr.blob.store", "", false),
+        (25, Kind::Query, "zr.blob.load", "", false),
+        (8443, Kind::Command, "shutdown", "admin", true),
+        (443, Kind::Command, "shutdown", "admin", false),
+        (8443, Kind::Command, "shutdown", "alice", false),
+        // A rule with no port holds on every port.
+        (25, Kind::Command, "orders.create", "alice", true),
+        (443, Kind::Command, "orders.create", "alice", true),
+        (0, Kind::Command, "orders.create", "alice", true),
+        (443, Kind::Command, "orders.create", "", false),
+    ];
+    for (port, kind, name, principal, allowed) in cases {
+        let mut m = message(kind, name, principal);
+        let verdict = run_on(&mut acl, &mut m, port);
+        assert_eq!(
+            verdict == Verdict::Pass,
+            allowed,
+            "{kind:?} {name:?} from {principal:?} on port {port}"
+        );
+    }
+}
+
 #[test]
 fn an_empty_acl_refuses_everything() {
     let mut acl = Acl::new();

@@ -346,7 +346,11 @@ impl<A: App> Edge<A> {
                 continue;
             }
             let _ = socket.set_nodelay(true);
-            let local = socket.local_addr().unwrap_or(peer);
+            // Checks may trust the port a connection came in on, so a
+            // connection whose own address is not known is not taken.
+            let Ok(local) = socket.local_addr() else {
+                continue;
+            };
             self.next_seq += 1;
             let id = ((self.index as u64) << 48) | self.next_seq;
             let tls = protocol == Protocol::Https;
