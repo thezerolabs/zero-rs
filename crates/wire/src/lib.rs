@@ -38,7 +38,8 @@
 //! A frame's length counts its type byte, so it is at least 1. It is at most
 //! the limit for the frame's type. The two limits that can be set are the
 //! frame limit, 1 MiB plus 64 bytes unless set otherwise, and the blob frame
-//! limit, 16 MiB plus 64 bytes unless set otherwise.
+//! limit, 16 MiB plus 65,599 bytes unless set otherwise: room for 16 MiB of
+//! content with the longest credential a blob frame can carry.
 //!
 //! Frames a client sends:
 //!

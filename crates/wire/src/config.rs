@@ -18,7 +18,8 @@ pub struct WireConfig {
     /// connection with a `GOAWAY`. Never taken to be less than 1024.
     pub max_frame: usize,
     /// The largest `STORE_BLOB` frame accepted, as the value of its length
-    /// field: the type byte, the request id and the blob. A larger frame ends
+    /// field: the type byte, the request id, the credential with its length
+    /// and the blob. A larger frame ends
     /// the connection with a `GOAWAY`. Never taken to be less than 1024.
     ///
     /// The larger of this and `max_frame` is also the largest `OUTBOUND`
@@ -57,7 +58,8 @@ pub struct WireConfig {
 }
 
 impl Default for WireConfig {
-    /// Frames of 1 MiB plus 64 bytes, blob frames of 16 MiB plus 64 bytes,
+    /// Frames of 1 MiB plus 64 bytes, blob frames of 16 MiB plus 65,599
+    /// bytes (room for the longest credential),
     /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
     /// 60 seconds idle, 5 seconds for the preface and 30 seconds for stalled
     /// output.
@@ -93,7 +95,7 @@ mod tests {
     fn defaults_are_as_documented() {
         let config = WireConfig::default();
         assert_eq!(config.max_frame, 1024 * 1024 + 64);
-        assert_eq!(config.max_blob_frame, 16 * 1024 * 1024 + 64);
+        assert_eq!(config.max_blob_frame, 16 * 1024 * 1024 + 65_599);
         assert_eq!(config.max_in_flight, 1024);
         assert_eq!(config.max_subscriptions, 1024);
         assert_eq!(config.max_pending_output, 4 * 1024 * 1024);

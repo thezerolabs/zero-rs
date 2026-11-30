@@ -1035,6 +1035,31 @@ fn early_data_is_marked_as_such() {
 }
 
 #[test]
+fn a_blob_of_the_default_size_fits_its_frame_with_the_longest_credential() {
+    let config = WireConfig::default();
+    let mut client = ClientCodec::new(ClientConfig::default());
+    let credential = vec![b't'; frame::MAX_BLOB_CREDENTIAL];
+    let data = Bytes::from(vec![7u8; 16 << 20]);
+    let mut bytes = PREFACE.to_vec();
+    frame::put_store_blob(
+        &mut bytes,
+        1,
+        &credential,
+        &data,
+        config.limits().max_blob_frame,
+    )
+    .unwrap();
+    client.set_credential(Bytes::from(credential.clone()));
+    client.store_blob(&data).unwrap();
+    let mut rig = Rig::new(config);
+    for piece in bytes.chunks(64 * 1024) {
+        rig.send(piece);
+    }
+    assert_eq!(rig.gateway.stored, vec![(1, data)]);
+    assert_eq!(rig.gateway.blob_asks[0].credential, Bytes::from(credential));
+}
+
+#[test]
 fn a_blob_request_brings_its_credential_and_early_data_mark_to_the_gateway() {
     let mut rig = Rig::new(WireConfig::default());
     rig.client.set_early(true);

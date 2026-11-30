@@ -62,8 +62,9 @@ pub const MAX_GOAWAY_DETAIL: usize = 1024;
 pub const DEFAULT_MAX_FRAME: usize = (1 << 20) + 64;
 
 /// The default limit on the length of a frame that may carry a blob: 16 MiB
-/// of content and 64 bytes for what surrounds it.
-pub const DEFAULT_MAX_BLOB_FRAME: usize = (16 << 20) + 64;
+/// of content, the longest credential a frame can carry and 64 bytes for
+/// what surrounds them.
+pub const DEFAULT_MAX_BLOB_FRAME: usize = (16 << 20) + MAX_BLOB_CREDENTIAL + 64;
 
 /// The length of a `LOAD_BLOB` frame without its credential: the type byte, a
 /// request id, a hash, a length and the length of the credential.
