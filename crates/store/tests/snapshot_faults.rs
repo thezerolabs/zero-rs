@@ -495,6 +495,8 @@ fn a_flipped_byte_anywhere_in_the_newest_snapshot_falls_back_to_the_one_before()
     let older_file = file_of(10, &older);
     let newer_file = file_of(20, &newer);
     assert_eq!(newer_file.len(), 32 + 700);
+    let intact = latest_over(&[(&name_of(10), &older_file), (&name_of(20), &newer_file)]);
+    assert!(intact.expect("latest") == Some((Lsn(20), newer.clone())));
     for offset in 0..newer_file.len() as u64 {
         let mask = 1u8 << (offset % 8);
         let disk = disk(offset);
@@ -502,6 +504,12 @@ fn a_flipped_byte_anywhere_in_the_newest_snapshot_falls_back_to_the_one_before()
         plant(&*dir, &name_of(10), &older_file);
         plant(&*dir, &name_of(20), &newer_file);
         assert!(disk.corrupt(DIR, &name_of(20), offset, mask));
+        // With the bit flipped back the file is the intact one, so the flip
+        // alone is the damage.
+        let mut flipped_back = disk.read_file(DIR, &name_of(20)).expect("the file exists");
+        flipped_back[offset as usize] ^= mask;
+        assert!(flipped_back == newer_file);
+
         let mut store = FileSnapshotStore::open(dir.clone(), 3).expect("open");
         let found = store
             .latest()
@@ -511,17 +519,121 @@ fn a_flipped_byte_anywhere_in_the_newest_snapshot_falls_back_to_the_one_before()
             "a flip at offset {offset} of the newest snapshot did not fall back to the older one"
         );
 
-        // The damaged file is left alone, and a newer save takes over.
-        assert_eq!(store.held(), vec![Lsn(10), Lsn(20)]);
-        store.save(Lsn(30), b"after the damage").expect("save");
+        // The damaged file is removed for good, and a save below its
+        // position is taken.
+        assert_eq!(store.held(), vec![Lsn(10)]);
+        assert_eq!(disk.durable_names(DIR), vec![name_of(10)]);
+        store.save(Lsn(15), b"after the damage").expect("save");
         let found = store.latest().expect("latest");
-        assert!(found == Some((Lsn(30), b"after the damage".to_vec())));
-
-        // With the bit flipped back the file is good again.
-        assert!(disk.corrupt(DIR, &name_of(20), offset, mask));
-        dir.remove(&name_of(30)).expect("remove");
+        assert!(found == Some((Lsn(15), b"after the damage".to_vec())));
+        disk.crash();
         let mut store = FileSnapshotStore::open(dir, 3).expect("open");
-        assert!(store.latest().expect("latest") == Some((Lsn(20), newer.clone())));
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(15)]);
+        let found = store.latest().expect("latest");
+        assert!(found == Some((Lsn(15), b"after the damage".to_vec())));
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_after_falling_back_past_damage_loses_nothing_acknowledged() {
+    let older = Saved {
+        lsn: 10,
+        bytes: pattern(300, 14),
+    };
+    let damaged = file_of(20, &pattern(700, 15));
+    // Both below and above the damaged snapshot. With two kept, the second
+    // save removes the snapshot fallen back to, and not the one after it.
+    let saves = [
+        Saved {
+            lsn: 15,
+            bytes: pattern(500, 16),
+        },
+        Saved {
+            lsn: 25,
+            bytes: pattern(900, 17),
+        },
+    ];
+    let mut kinds = BTreeSet::new();
+    let mut at = 1;
+    loop {
+        let what = format!("a crash at step {at}");
+        let disk = disk(at);
+        let dir = disk.dir(DIR);
+        plant(&*dir, &name_of(10), &file_of(10, &older.bytes));
+        plant(&*dir, &name_of(20), &damaged);
+        assert!(disk.corrupt(DIR, &name_of(20), 100, 0x10));
+        let steps = {
+            let disk = disk.clone();
+            IoSteps::crash_at(at, move || disk.crash())
+        };
+        let mut acked = Some(older.clone());
+        let mut in_doubt = None;
+        if let Ok(mut store) = FileSnapshotStore::open(steps.wrap(dir.clone()), 2) {
+            match store.latest() {
+                Ok(found) => assert!(found.is_some_and(|(lsn, _)| lsn == Lsn(10)), "{what}"),
+                Err(e) => assert!(steps.crashed(), "{what}: latest failed: {e}"),
+            }
+            for save in &saves {
+                match store.save(Lsn(save.lsn), &save.bytes) {
+                    Ok(()) => acked = Some(save.clone()),
+                    Err(e) => {
+                        assert!(steps.crashed(), "{what}: save failed without a crash: {e}");
+                        in_doubt = Some(save.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if !steps.crashed() {
+            // The run without a crash ends with the two newest snapshots,
+            // and nothing else, in the directory.
+            assert_eq!(
+                dir.list().expect("list"),
+                vec![name_of(15), name_of(25)],
+                "{what}"
+            );
+            break;
+        }
+        kinds.insert(format!("{:?}", steps.trace()[at as usize - 1]));
+
+        let mut store = FileSnapshotStore::open(dir.clone(), 2)
+            .unwrap_or_else(|e| panic!("{what}: opening again failed: {e}"));
+        let found = latest(&mut store, &what);
+        let (found, _) = settle(found, acked, in_doubt, &what);
+        let found = found.unwrap_or_else(|| panic!("{what}: no snapshot is left"));
+        assert!(!store.held().contains(&Lsn(20)), "{what}");
+
+        // The store carries on from there, below the damaged position too.
+        let next = Saved {
+            lsn: found.lsn + 1,
+            bytes: pattern(200, at),
+        };
+        store
+            .save(Lsn(next.lsn), &next.bytes)
+            .unwrap_or_else(|e| panic!("{what}: a save after recovery failed: {e}"));
+        drop(store);
+        disk.crash();
+        let mut store = FileSnapshotStore::open(dir, 2)
+            .unwrap_or_else(|e| panic!("{what}: opening after the crash failed: {e}"));
+        let after = latest(&mut store, &what);
+        assert!(
+            after.as_ref() == Some(&next),
+            "{what}: after a save and a crash the store holds {}",
+            describe(&after)
+        );
+        // Removing the oldest is not synced, so a crash may bring it back.
+        let held = store.held();
+        assert!(
+            held.ends_with(&[Lsn(found.lsn), Lsn(next.lsn)]) && !held.contains(&Lsn(20)),
+            "{what}: the store holds {held:?}"
+        );
+        at += 1;
+    }
+    for kind in ["Remove", "DirSync", "Create", "Write", "FileSync", "Rename"] {
+        assert!(
+            kinds.contains(kind),
+            "no crash fell on a step of kind {kind}: {kinds:?}"
+        );
     }
 }
 

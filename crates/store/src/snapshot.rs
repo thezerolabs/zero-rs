@@ -40,7 +40,16 @@
 //! first that is intact. A file is damaged when it is shorter than a header,
 //! its magic or header checksum is wrong, the position in its header is not
 //! the one in its name, its length does not match its header, or its payload
-//! fails its checksum. A damaged file is skipped and left where it is.
+//! fails its checksum.
+//!
+//! A damaged file is skipped and no longer held: it does not stand in the
+//! way of a save at a lower position, and it does not count among the
+//! snapshots kept, so it cannot push out the one fallen back to. When an
+//! intact snapshot is found, the damaged files skipped on the way are
+//! removed and the directory is synced. This is best effort, as removing
+//! old snapshots is: a file that stays, or that a crash brings back, is
+//! found damaged again when it is next read. When no file is intact, none
+//! is removed, so that a person can still look at them.
 //!
 //! Two things are not treated as damage, because skipping past a snapshot
 //! that may be good is worse than stopping: a header that checks out but
@@ -183,8 +192,9 @@ impl FileSnapshotStore {
         self.keep
     }
 
-    /// The positions of the snapshot files in the directory, oldest first.
-    /// A file counts whether or not it is intact.
+    /// The positions of the snapshots held, oldest first: the snapshot files
+    /// in the directory, less those `latest` found damaged. A file that has
+    /// not been read counts whether or not it is intact.
     pub fn held(&self) -> Vec<Lsn> {
         self.held.iter().map(|&lsn| Lsn(lsn)).collect()
     }
@@ -277,10 +287,9 @@ impl FileSnapshotStore {
 impl SnapshotStore for FileSnapshotStore {
     /// Saves a snapshot taken at `lsn` and returns once it is durable.
     ///
-    /// A position below the newest snapshot file in the directory is
-    /// [`StoreError::Invalid`], as is a snapshot over the size limit; neither
-    /// stops the store. Saving again at the newest position replaces that
-    /// snapshot atomically.
+    /// A position below the newest snapshot held is [`StoreError::Invalid`],
+    /// as is a snapshot over the size limit; neither stops the store. Saving
+    /// again at the newest position replaces that snapshot atomically.
     fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
         if self.failed {
             return Err(stopped("snapshot"));
@@ -310,16 +319,38 @@ impl SnapshotStore for FileSnapshotStore {
 
     /// The newest snapshot that reads back intact, falling back to older
     /// ones past damaged files. `None` if no file is intact.
+    ///
+    /// The damaged files passed on the way are no longer held, and when an
+    /// intact snapshot is found they are removed.
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         if self.failed {
             return Err(stopped("snapshot"));
         }
+        let mut damaged = Vec::new();
+        let mut found = None;
         for &lsn in self.held.iter().rev() {
             if let Some(bytes) = self.read(lsn)? {
-                return Ok(Some((Lsn(lsn), bytes)));
+                found = Some((Lsn(lsn), bytes));
+                break;
+            }
+            damaged.push(lsn);
+        }
+        for lsn in &damaged {
+            self.held.remove(lsn);
+        }
+        if found.is_some() {
+            // Best effort, as pruning is. A file that is not removed, or
+            // that a crash brings back, is found damaged again the next
+            // time, and the next save syncs the directory anyway.
+            let mut removed = false;
+            for &lsn in &damaged {
+                removed |= remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok();
+            }
+            if removed {
+                let _ = self.dir.sync();
             }
         }
-        Ok(None)
+        Ok(found)
     }
 }
 
@@ -489,6 +520,89 @@ mod tests {
         let mut store = FileSnapshotStore::new(dir).unwrap();
         assert_eq!(store.held(), vec![Lsn(1), Lsn(8)]);
         assert_eq!(store.latest().unwrap(), Some((Lsn(1), b"one".to_vec())));
+    }
+
+    /// Saves at 10 and 20, damages the one at 20 and opens the store again,
+    /// which falls back to the one at 10.
+    fn fallen_back(disk: &SimDisk) -> FileSnapshotStore {
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        store.save(Lsn(20), b"twenty").unwrap();
+        drop(store);
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        let mut store = FileSnapshotStore::open(dir, 2).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+        store
+    }
+
+    #[test]
+    fn after_falling_back_past_a_damaged_snapshot_a_save_below_it_is_taken() {
+        let disk = disk();
+        let mut store = fallen_back(&disk);
+        // The damaged file is gone, and its removal is durable.
+        assert_eq!(store.held(), vec![Lsn(10)]);
+        assert_eq!(disk.durable_names("s"), vec![snapshot_name(10)]);
+        // A replica restored from 10 saves before it gets as far as 20.
+        store.save(Lsn(15), b"fifteen").unwrap();
+        assert_eq!(
+            store.latest().unwrap(),
+            Some((Lsn(15), b"fifteen".to_vec()))
+        );
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(15)]);
+        disk.crash();
+        let mut store = FileSnapshotStore::open(disk.dir("s"), 2).unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(15)]);
+        assert_eq!(
+            store.latest().unwrap(),
+            Some((Lsn(15), b"fifteen".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_damaged_snapshot_does_not_push_out_the_one_it_fell_back_to() {
+        let disk = disk();
+        let mut store = fallen_back(&disk);
+        store.save(Lsn(30), b"thirty").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(30)]);
+        drop(store);
+        // The new snapshot turns out damaged too: the one before it is still
+        // there to fall back on.
+        assert!(disk.corrupt("s", &snapshot_name(30), 3, 0x20));
+        let mut store = FileSnapshotStore::open(disk.dir("s"), 2).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+    }
+
+    #[test]
+    fn when_no_snapshot_is_intact_the_files_stay_but_do_not_stand_in_the_way() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        store.save(Lsn(20), b"twenty").unwrap();
+        drop(store);
+        assert!(disk.corrupt("s", &snapshot_name(10), 34, 0x08));
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        let mut store = FileSnapshotStore::open(dir, 2).unwrap();
+        assert_eq!(store.latest().unwrap(), None);
+        // Nothing is left to fall back on, so the files are kept for a
+        // person to look at. They are no longer counted.
+        assert_eq!(store.held(), vec![]);
+        assert_eq!(
+            disk.durable_names("s"),
+            vec![snapshot_name(10), snapshot_name(20)]
+        );
+        // A state rebuilt from the whole log is saved below them.
+        store.save(Lsn(5), b"five").unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(5), b"five".to_vec())));
+        assert_eq!(store.held(), vec![Lsn(5)]);
+        drop(store);
+        // Once there is an intact snapshot to fall back on, they go.
+        let mut store = FileSnapshotStore::open(disk.dir("s"), 2).unwrap();
+        assert_eq!(store.held(), vec![Lsn(5), Lsn(10), Lsn(20)]);
+        assert_eq!(store.latest().unwrap(), Some((Lsn(5), b"five".to_vec())));
+        assert_eq!(store.held(), vec![Lsn(5)]);
+        assert_eq!(disk.durable_names("s"), vec![snapshot_name(5)]);
     }
 
     #[test]
