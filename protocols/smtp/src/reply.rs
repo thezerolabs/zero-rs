@@ -1,8 +1,8 @@
 //! The replies the server sends.
 //!
 //! Each is a three-digit code and, except for the greeting, the replies to
-//! HELO and EHLO and the 354, an enhanced status code (RFC 3463) before the
-//! text.
+//! HELO and EHLO, the 354 and the 334, an enhanced status code (RFC 3463)
+//! before the text.
 
 use zr_core::{Position, Refusal, RefusalCode};
 
@@ -14,6 +14,11 @@ pub(crate) const SENDER_OK: &[u8] = b"250 2.1.0 OK\r\n";
 pub(crate) const RECIPIENT_OK: &[u8] = b"250 2.1.5 OK\r\n";
 pub(crate) const CANNOT_VERIFY: &[u8] =
     b"252 2.5.0 Cannot VRFY user, but will accept message and attempt delivery\r\n";
+pub(crate) const AUTH_TAKEN: &[u8] =
+    b"235 2.7.0 Credential accepted, checked with each message\r\n";
+/// The request for the client's response to AUTH: a challenge with nothing
+/// in it (RFC 4954 section 4).
+pub(crate) const AUTH_GO_AHEAD: &[u8] = b"334 \r\n";
 pub(crate) const START_INPUT: &[u8] = b"354 Start mail input; end with <CRLF>.<CRLF>\r\n";
 pub(crate) const LOCAL_ERROR: &[u8] =
     b"451 4.3.0 Requested action aborted: local error in processing\r\n";
@@ -21,11 +26,17 @@ pub(crate) const TOO_MANY_RECIPIENTS: &[u8] = b"452 4.5.3 Too many recipients\r\
 pub(crate) const UNRECOGNIZED: &[u8] = b"500 5.5.2 Syntax error, command unrecognized\r\n";
 pub(crate) const BAD_CHARACTER: &[u8] = b"500 5.5.2 Syntax error, invalid character\r\n";
 pub(crate) const LINE_TOO_LONG: &[u8] = b"500 5.5.2 Line too long\r\n";
+pub(crate) const AUTH_LINE_TOO_LONG: &[u8] =
+    b"500 5.5.6 Authentication exchange line is too long\r\n";
 pub(crate) const BAD_ARGUMENTS: &[u8] = b"501 5.5.4 Syntax error in parameters or arguments\r\n";
 pub(crate) const BAD_SENDER: &[u8] = b"501 5.1.7 Bad sender address syntax\r\n";
 pub(crate) const BAD_RECIPIENT: &[u8] = b"501 5.1.3 Bad recipient address syntax\r\n";
+pub(crate) const AUTH_NOT_BASE64: &[u8] = b"501 5.5.2 Cannot decode the response\r\n";
+pub(crate) const AUTH_CANCELLED: &[u8] = b"501 5.7.0 Authentication cancelled\r\n";
 pub(crate) const NOT_IMPLEMENTED: &[u8] = b"502 5.5.1 Command not implemented\r\n";
 pub(crate) const BAD_SEQUENCE: &[u8] = b"503 5.5.1 Bad sequence of commands\r\n";
+pub(crate) const UNKNOWN_MECHANISM: &[u8] = b"504 5.5.4 Unrecognized authentication type\r\n";
+pub(crate) const AUTH_INVALID: &[u8] = b"535 5.7.8 Authentication credentials invalid\r\n";
 pub(crate) const TOO_BIG: &[u8] = b"552 5.3.4 Message size exceeds fixed maximum message size\r\n";
 pub(crate) const UNKNOWN_PARAMETER: &[u8] =
     b"555 5.5.4 MAIL FROM/RCPT TO parameters not recognized or not implemented\r\n";
@@ -140,11 +151,18 @@ mod tests {
             BAD_SEQUENCE,
             TOO_BIG,
             UNKNOWN_PARAMETER,
+            AUTH_TAKEN,
+            AUTH_GO_AHEAD,
+            AUTH_LINE_TOO_LONG,
+            AUTH_NOT_BASE64,
+            AUTH_CANCELLED,
+            UNKNOWN_MECHANISM,
+            AUTH_INVALID,
         ] {
             let reply = std::str::from_utf8(reply).unwrap();
             assert!(well_formed(reply), "{reply:?}");
             // The enhanced status code has the class of the reply code.
-            if !reply.starts_with("354") {
+            if !reply.starts_with("354") && !reply.starts_with("334") {
                 let class = &reply[..1];
                 assert_eq!(&reply[4..5], class, "{reply:?}");
                 assert_eq!(&reply[5..6], ".", "{reply:?}");

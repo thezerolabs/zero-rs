@@ -2,10 +2,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{Protocol, Server, TlsSettings};
 use zr_client::{Client, IdemKey, Reply};
+use zr_gateway::{BLOB_STORE, Check, CheckCtx, Checks, Slot, Verdict};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 use zr_transport::pki_types::ServerName;
@@ -585,6 +587,111 @@ fn smtp_takes_a_message_and_hands_it_to_the_application() {
     runtime.shutdown();
 }
 
+/// A check that keeps the name and the credential of each message it sees,
+/// and lets every one through.
+struct Seen(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Check for Seen {
+    fn name(&self) -> &'static str {
+        "seen"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let entry = (text(&message.name), text(&message.credential));
+        self.0.lock().unwrap().push(entry);
+        Verdict::Pass
+    }
+}
+
+/// AUTH PLAIN for the user `smith@client.test` with the password `token-1`.
+const AUTH_PLAIN: &str = "AUTH PLAIN AHNtaXRoQGNsaWVudC50ZXN0AHRva2VuLTE=\r\n";
+
+#[test]
+fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let shared = seen.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtps, local())
+        .listen(Protocol::Smtp, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(Seen(shared.clone()))))
+        .start()
+        .unwrap();
+    let smtps = server.addr(Protocol::Smtps).unwrap();
+
+    // Whatever protocol the client asks for, the listener speaks SMTP.
+    for alpn in [&b"h2"[..], b"smtp"] {
+        let mut tls = BufReader::new(tls_client(smtps, alpn));
+        let (code, text) = smtp_reply(&mut tls);
+        assert_eq!(code, 220, "{alpn:?}: {text}");
+        assert_eq!(tls.get_ref().conn.alpn_protocol(), None);
+        tls.get_mut().write_all(b"QUIT\r\n").unwrap();
+        assert_eq!(smtp_reply(&mut tls).0, 221);
+    }
+
+    // Over TLS, EHLO announces AUTH PLAIN, and its password goes with the
+    // mail.
+    let mut tls = BufReader::new(tls_client(smtps, b"smtp"));
+    assert_eq!(smtp_reply(&mut tls).0, 220);
+    tls.get_mut().write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut tls);
+    assert_eq!(code, 250);
+    assert!(text.contains("250-AUTH PLAIN\r\n"), "{text}");
+    for (line, code) in [
+        (AUTH_PLAIN, 235),
+        ("MAIL FROM:<smith@client.test>\r\n", 250),
+        ("RCPT TO:<b@server.test>\r\n", 250),
+        ("DATA\r\n", 354),
+    ] {
+        tls.get_mut().write_all(line.as_bytes()).unwrap();
+        let (got, text) = smtp_reply(&mut tls);
+        assert_eq!(got, code, "{line:?} got {text:?}");
+    }
+    tls.get_mut()
+        .write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+        .unwrap();
+    // The sample application has no command for mail: the message is
+    // stored and then turned down.
+    let (code, text) = smtp_reply(&mut tls);
+    assert!((400..600).contains(&code), "{code} {text}");
+    tls.get_mut().write_all(b"QUIT\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut tls).0, 221);
+
+    // Without TLS, AUTH is neither announced nor taken.
+    let stream = connect(server.addr(Protocol::Smtp).unwrap());
+    let mut writer = stream.try_clone().unwrap();
+    let mut plain = BufReader::new(stream);
+    assert_eq!(smtp_reply(&mut plain).0, 220);
+    writer.write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut plain);
+    assert_eq!(code, 250);
+    assert!(!text.contains("AUTH"), "{text}");
+    writer.write_all(AUTH_PLAIN.as_bytes()).unwrap();
+    assert_eq!(smtp_reply(&mut plain).0, 502);
+    writer.write_all(b"QUIT\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut plain).0, 221);
+
+    server.shutdown();
+    runtime.shutdown();
+    // The checks saw the content being stored and the command for the
+    // message, each with the password.
+    let password = || String::from("token-1");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            (BLOB_STORE.to_string(), password()),
+            (String::from("smtp.message"), password()),
+        ]
+    );
+}
+
 #[test]
 fn shutdown_closes_idle_connections_and_returns() {
     let runtime = runtime(1);
@@ -628,13 +735,13 @@ fn a_configuration_that_cannot_work_is_refused() {
     let runtime = runtime(1);
     let none = Server::builder(&runtime).start();
     assert!(none.is_err());
-    let no_cert = Server::builder(&runtime)
-        .listen(Protocol::Https, local())
-        .start();
-    assert!(matches!(
-        no_cert,
-        Err(zero_rs_server::ServerError::Config(_))
-    ));
+    for protocol in [Protocol::Https, Protocol::Http3, Protocol::Smtps] {
+        let no_cert = Server::builder(&runtime).listen(protocol, local()).start();
+        assert!(
+            matches!(no_cert, Err(zero_rs_server::ServerError::Config(_))),
+            "{protocol:?}"
+        );
+    }
     runtime.shutdown();
 }
 

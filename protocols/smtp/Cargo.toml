@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 zr-gateway.workspace = true
 zr-core.workspace = true
+base64.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

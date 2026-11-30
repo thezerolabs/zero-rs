@@ -33,6 +33,12 @@ impl LineReader {
         }
     }
 
+    /// Changes the longest line kept, counting its CRLF. It applies from the
+    /// next line on.
+    pub(crate) fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Reads `input` up to the end of the line. Returns how much of `input`
     /// was read and how the line ended, if it did. After an end, call
     /// [`LineReader::take`] before feeding more.

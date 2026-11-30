@@ -28,6 +28,8 @@ pub(crate) enum Command<'a> {
     Quit,
     /// `VRFY`.
     Vrfy,
+    /// `AUTH PLAIN`, with the initial response if the client gave one.
+    Auth(Option<&'a [u8]>),
 }
 
 /// Why a command line was not understood.
@@ -47,10 +49,14 @@ pub(crate) enum CommandError {
     BadRecipient,
     /// A MAIL or RCPT parameter this server does not have.
     UnknownParameter,
+    /// AUTH with a mechanism that is not offered.
+    UnknownMechanism,
 }
 
 /// Reads one command line. `line` is the line without its CRLF.
-pub(crate) fn parse(line: &[u8]) -> Result<Command<'_>, CommandError> {
+/// `offers_auth` says whether the connection offers AUTH. Where it does not,
+/// AUTH is a command that is not offered and MAIL has no AUTH parameter.
+pub(crate) fn parse(line: &[u8], offers_auth: bool) -> Result<Command<'_>, CommandError> {
     if !line.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err(CommandError::BadCharacter);
     }
@@ -76,7 +82,7 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command<'_>, CommandError> {
     if is("MAIL") {
         let rest = strip_keyword(rest, b"FROM:").ok_or(CommandError::BadArguments)?;
         let path = address::parse_path(rest, PathKind::Reverse).ok_or(CommandError::BadSender)?;
-        let size = mail_parameters(&rest[path.len..])?;
+        let size = mail_parameters(&rest[path.len..], offers_auth)?;
         return Ok(Command::Mail {
             from: path.mailbox,
             size,
@@ -114,6 +120,9 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command<'_>, CommandError> {
             _ => Err(CommandError::BadArguments),
         };
     }
+    if is("AUTH") && offers_auth {
+        return auth(rest);
+    }
     let not_offered = [
         "EXPN", "HELP", "STARTTLS", "AUTH", "SEND", "SOML", "SAML", "TURN",
     ];
@@ -121,6 +130,40 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command<'_>, CommandError> {
         return Err(CommandError::NotImplemented);
     }
     Err(CommandError::Unknown)
+}
+
+/// Reads the arguments of AUTH (RFC 4954 section 4): the mechanism and, if
+/// the client gave one, the initial response, with one space before each.
+/// PLAIN is the only mechanism offered.
+fn auth(rest: Option<&[u8]>) -> Result<Command<'_>, CommandError> {
+    let rest = rest.ok_or(CommandError::BadArguments)?;
+    let (mechanism, initial) = match rest.iter().position(|&b| b == b' ') {
+        Some(space) => (&rest[..space], Some(&rest[space + 1..])),
+        None => (rest, None),
+    };
+    let bad_initial = initial.is_some_and(|initial| initial.is_empty() || initial.contains(&b' '));
+    if mechanism.is_empty() || bad_initial {
+        return Err(CommandError::BadArguments);
+    }
+    if !mechanism.eq_ignore_ascii_case(b"PLAIN") {
+        return Err(CommandError::UnknownMechanism);
+    }
+    Ok(Command::Auth(initial))
+}
+
+/// Whether `value` is xtext (RFC 3461 section 4): printable ASCII other than
+/// `+` and `=`, and `+` followed by two upper-case hex digits.
+fn is_xtext(value: &[u8]) -> bool {
+    let hex = |b: &u8| b.is_ascii_digit() || (b'A'..=b'F').contains(b);
+    let mut rest = value;
+    while let Some((&first, tail)) = rest.split_first() {
+        rest = match first {
+            b'+' if tail.len() >= 2 && tail[..2].iter().all(hex) => &tail[2..],
+            b'!'..=b'~' if first != b'+' && first != b'=' => tail,
+            _ => return false,
+        };
+    }
+    true
 }
 
 /// Takes `FROM:` or `TO:` off the front of a command's arguments, in any
@@ -171,11 +214,12 @@ fn parameters(tail: &[u8]) -> Result<impl Iterator<Item = (&[u8], Option<&[u8]>)
         .map(split_parameter))
 }
 
-/// Reads the parameters of MAIL. Returns the declared size, if one was
-/// given.
-fn mail_parameters(tail: &[u8]) -> Result<Option<u64>, CommandError> {
+/// Reads the parameters of MAIL. `offers_auth` says whether AUTH is one.
+/// Returns the declared size, if one was given.
+fn mail_parameters(tail: &[u8], offers_auth: bool) -> Result<Option<u64>, CommandError> {
     let mut size = None;
     let mut body = false;
+    let mut auth = false;
     for (keyword, value) in parameters(tail)? {
         if keyword.eq_ignore_ascii_case(b"SIZE") {
             let digits = value.ok_or(CommandError::BadArguments)?;
@@ -197,6 +241,14 @@ fn mail_parameters(tail: &[u8]) -> Result<Option<u64>, CommandError> {
                 return Err(CommandError::BadArguments);
             }
             body = true;
+        } else if offers_auth && keyword.eq_ignore_ascii_case(b"AUTH") {
+            // Who first sent the message (RFC 4954 section 5). Nothing is
+            // passed on from here, so its form is checked and that is all.
+            let sender = value.ok_or(CommandError::BadArguments)?;
+            if !is_xtext(sender) || auth {
+                return Err(CommandError::BadArguments);
+            }
+            auth = true;
         } else {
             return Err(CommandError::UnknownParameter);
         }
@@ -208,15 +260,22 @@ fn mail_parameters(tail: &[u8]) -> Result<Option<u64>, CommandError> {
 mod tests {
     use super::*;
 
+    /// The command on a connection that does not offer AUTH.
     fn ok(line: &str) -> Command<'_> {
-        parse(line.as_bytes()).unwrap_or_else(|e| panic!("{line}: {e:?}"))
+        parse(line.as_bytes(), false).unwrap_or_else(|e| panic!("{line}: {e:?}"))
     }
 
+    /// The error on a connection that does not offer AUTH.
     fn err(line: &str) -> CommandError {
-        match parse(line.as_bytes()) {
+        match parse(line.as_bytes(), false) {
             Ok(command) => panic!("{line}: {command:?}"),
             Err(e) => e,
         }
+    }
+
+    /// The outcome on a connection that offers AUTH.
+    fn with_auth(line: &str) -> Result<Command<'_>, CommandError> {
+        parse(line.as_bytes(), true)
     }
 
     #[test]
@@ -439,6 +498,94 @@ mod tests {
     }
 
     #[test]
+    fn auth_where_it_is_offered() {
+        assert_eq!(with_auth("AUTH PLAIN"), Ok(Command::Auth(None)));
+        assert_eq!(with_auth("auth plain"), Ok(Command::Auth(None)));
+        assert_eq!(
+            with_auth("AUTH PLAIN AGFiYwBkZWY="),
+            Ok(Command::Auth(Some(b"AGFiYwBkZWY=")))
+        );
+        assert_eq!(with_auth("AUTH PLAIN ="), Ok(Command::Auth(Some(b"="))));
+        // The response is read later: here it is only a word.
+        assert_eq!(with_auth("AUTH PLAIN !"), Ok(Command::Auth(Some(b"!"))));
+        for line in [
+            "AUTH",
+            "AUTH ",
+            "AUTH  PLAIN",
+            "AUTH PLAIN ",
+            "AUTH PLAIN a b",
+        ] {
+            assert_eq!(with_auth(line), Err(CommandError::BadArguments), "{line:?}");
+        }
+        for line in [
+            "AUTH LOGIN",
+            "AUTH CRAM-MD5 abc",
+            "AUTH PLAINX",
+            "AUTH XOAUTH2 abc",
+        ] {
+            assert_eq!(
+                with_auth(line),
+                Err(CommandError::UnknownMechanism),
+                "{line}"
+            );
+        }
+        // The other commands read as they do anywhere else.
+        assert_eq!(with_auth("STARTTLS"), Err(CommandError::NotImplemented));
+        assert_eq!(with_auth("NOOP"), Ok(Command::Noop));
+    }
+
+    #[test]
+    fn mail_takes_an_auth_parameter_where_auth_is_offered() {
+        let plain = Ok(Command::Mail {
+            from: b"a@b.example",
+            size: None,
+        });
+        for line in [
+            "MAIL FROM:<a@b.example> AUTH=<>",
+            "MAIL FROM:<a@b.example> auth=a+2Bb@b.example",
+            "MAIL FROM:<a@b.example> AUTH=+2B+3D",
+        ] {
+            assert_eq!(with_auth(line), plain, "{line}");
+        }
+        assert_eq!(
+            with_auth("MAIL FROM:<a@b.example> SIZE=7 AUTH=<> BODY=7BIT"),
+            Ok(Command::Mail {
+                from: b"a@b.example",
+                size: Some(7),
+            })
+        );
+        for line in [
+            "MAIL FROM:<a@b.example> AUTH",
+            "MAIL FROM:<a@b.example> AUTH=a+2b",
+            "MAIL FROM:<a@b.example> AUTH=a+2",
+            "MAIL FROM:<a@b.example> AUTH=a+",
+            "MAIL FROM:<a@b.example> AUTH=<> AUTH=<>",
+        ] {
+            assert_eq!(with_auth(line), Err(CommandError::BadArguments), "{line}");
+        }
+        // Where AUTH is not offered, neither is the parameter.
+        assert_eq!(
+            err("MAIL FROM:<a@b.example> AUTH=<>"),
+            CommandError::UnknownParameter
+        );
+        // RCPT has no parameter either way.
+        assert_eq!(
+            with_auth("RCPT TO:<a@b.example> AUTH=<>"),
+            Err(CommandError::UnknownParameter)
+        );
+    }
+
+    #[test]
+    fn xtext() {
+        for good in ["", "<>", "a@b.example", "+2B", "a+3Db", "!~"] {
+            assert!(is_xtext(good.as_bytes()), "{good}");
+        }
+        for bad in ["+", "+2", "+2b", "+G0", "a=b", "a b", "caf\u{e9}"] {
+            assert!(!is_xtext(bad.as_bytes()), "{bad}");
+        }
+    }
+
+    #[test]
     fn unknown_commands() {
         for line in [
             "",
@@ -467,7 +614,16 @@ mod tests {
             b"\xff\xfe",
             b"QUIT\x7f",
         ] {
-            assert_eq!(parse(line), Err(CommandError::BadCharacter), "{line:?}");
+            assert_eq!(
+                parse(line, false),
+                Err(CommandError::BadCharacter),
+                "{line:?}"
+            );
+            assert_eq!(
+                parse(line, true),
+                Err(CommandError::BadCharacter),
+                "{line:?}"
+            );
         }
     }
 
@@ -480,16 +636,17 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let pieces: [&[u8]; 16] = [
+        let pieces: [&[u8]; 19] = [
             b"MAIL", b"RCPT", b" ", b"FROM:", b"TO:", b"<", b">", b"@", b"a", b".", b"SIZE", b"=",
-            b"1", b"BODY", b"7BIT", b"EHLO",
+            b"1", b"BODY", b"7BIT", b"EHLO", b"AUTH", b"PLAIN", b"+",
         ];
         for _ in 0..50_000 {
             let mut line = Vec::new();
             for _ in 0..next() % 10 {
-                line.extend_from_slice(pieces[(next() % 16) as usize]);
+                line.extend_from_slice(pieces[(next() % 19) as usize]);
             }
-            let _ = parse(&line);
+            let _ = parse(&line, false);
+            let _ = parse(&line, true);
         }
     }
 }

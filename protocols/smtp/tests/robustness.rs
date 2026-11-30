@@ -457,6 +457,63 @@ fn random_input_never_panics_and_is_answered_in_well_formed_lines() {
 }
 
 #[test]
+fn random_input_over_tls_never_panics_and_is_answered_in_well_formed_lines() {
+    const LINES: [&[u8]; 12] = [
+        b"EHLO bar.example\r\n",
+        b"AUTH PLAIN\r\n",
+        b"AUTH PLAIN AG1lAHRva2Vu\r\n",
+        b"AUTH PLAIN =\r\n",
+        b"AUTH LOGIN\r\n",
+        b"AG1lAHRva2Vu\r\n",
+        b"*\r\n",
+        b"MAIL FROM:<a@bar.example> AUTH=<>\r\n",
+        b"RCPT TO:<b@foo.example>\r\n",
+        b"DATA\r\n",
+        b".\r\n",
+        b"RSET\r\n",
+    ];
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    for round in 0..600 {
+        let mut h = Harness::secure(SmtpConfig {
+            max_errors: rng.below(60),
+            max_command_line: rng.below(600),
+            ..config()
+        });
+        let len = rng.below(6000);
+        let mut input = Vec::new();
+        while input.len() < len {
+            match rng.below(5) {
+                0 => {
+                    let n = rng.below(40);
+                    input.extend(any_bytes(&mut rng, n));
+                }
+                1 => input.extend(near_smtp(&mut rng, 40)),
+                2 if rng.below(10) == 0 => {
+                    // An AUTH exchange line longer than any is taken.
+                    input.extend(std::iter::repeat_n(b'A', 13 * 1024));
+                    input.extend_from_slice(b"\r\n");
+                }
+                _ => input.extend_from_slice(LINES[rng.below(LINES.len())]),
+            }
+        }
+        let mut output = String::new();
+        let mut open = Vec::new();
+        for piece in pieces(&mut rng, &input, 400) {
+            feed(&mut h, piece);
+            answer_at_random(&mut h, &mut rng, &mut open);
+            output.push_str(&h.read());
+            if rng.below(8) == 0 {
+                h.now += rng.next() % (120 * SECOND);
+                h.drive();
+            }
+        }
+        wind_down(&mut h, &mut open, &mut output);
+        reply_lines(&output);
+        assert!(output.starts_with(GREETING), "round {round}");
+    }
+}
+
+#[test]
 fn damaged_sessions_never_panic() {
     let mut rng = Rng(0x0123_4567_89ab_cdef);
     for round in 0..600 {

@@ -3,15 +3,15 @@
 //! ```text
 //! zr-ledger [--http 127.0.0.1:8080] [--https 127.0.0.1:8443]
 //!           [--h3 127.0.0.1:8443] [--native 127.0.0.1:7070] [--mqtt 127.0.0.1:1883]
-//!           [--smtp 127.0.0.1:2525] [--partitions 4] [--edges 2]
-//!           [--dir PATH] [--seconds N]
+//!           [--smtp 127.0.0.1:2525] [--smtps 127.0.0.1:4465] [--partitions 4]
+//!           [--edges 2] [--dir PATH] [--seconds N]
 //! ```
 //!
 //! Each listener is opened only when its option is given; with none, HTTP
-//! and the native protocol are opened on their default addresses. HTTPS and
-//! HTTP/3 use a self-signed certificate for `localhost`; HTTP/3 listens on
-//! UDP, so it can share a port number with HTTPS. Without `--dir`
-//! everything is kept in memory. It runs until it is killed, or for
+//! and the native protocol are opened on their default addresses. HTTPS,
+//! HTTP/3 and SMTPS use a self-signed certificate for `localhost`; HTTP/3
+//! listens on UDP, so it can share a port number with HTTPS. Without
+//! `--dir` everything is kept in memory. It runs until it is killed, or for
 //! `--seconds`.
 //!
 //! ```text
@@ -54,6 +54,7 @@ fn main() {
         ("native", Protocol::Native),
         ("mqtt", Protocol::Mqtt),
         ("smtp", Protocol::Smtp),
+        ("smtps", Protocol::Smtps),
     ] {
         if let Some(text) = args.get(option) {
             listeners.push((protocol, addr(text)));

@@ -34,8 +34,9 @@ pub(crate) enum Choice {
 pub(crate) enum Phase {
     /// Plain HTTP: waiting for enough bytes to tell HTTP/1.1 from HTTP/2.
     Sniff(Vec<u8>),
-    /// TLS: waiting for the handshake to choose a protocol.
-    Handshake,
+    /// TLS: waiting for the handshake. It chooses the protocol by ALPN, or
+    /// the listener has chosen it already.
+    Handshake(Option<Choice>),
     /// A carrier runs the connection.
     Running(Box<dyn Carrier>),
     /// No carrier runs it. Waiting for the link to flush and close.
@@ -269,7 +270,7 @@ impl Conn {
             Phase::Running(carrier) => carrier.is_done(),
             Phase::Closing => true,
             Phase::Sniff(_) => self.read_eof,
-            Phase::Handshake => false,
+            Phase::Handshake(_) => false,
         }
     }
 }

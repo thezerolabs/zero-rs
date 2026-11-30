@@ -3,13 +3,15 @@
 
 #![allow(dead_code)]
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use zero_rs_smtp::{SmtpCarrier, SmtpConfig};
 use zr_core::{BlobRef, Lsn, Nanos, Position, Refusal, RefusalCode, hash64};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
     Carrier, CloseReason, ConnEvent, Connection, Message, Outbound, Read, Reply, RequestId,
-    StreamId,
+    StreamId, Transport,
 };
 
 /// One second, in nanoseconds.
@@ -95,6 +97,41 @@ pub const NOT_IMPLEMENTED: &str = "502 5.5.1 Command not implemented\r\n";
 pub const UNKNOWN_PARAMETER: &str =
     "555 5.5.4 MAIL FROM/RCPT TO parameters not recognized or not implemented\r\n";
 
+/// Its reply to EHLO on a connection that runs over TLS, with the default
+/// limits.
+pub const EHLO_SECURE_REPLY: &str = "250-mx.example\r\n\
+                                     250-SIZE 16777216\r\n\
+                                     250-8BITMIME\r\n\
+                                     250-PIPELINING\r\n\
+                                     250-AUTH PLAIN\r\n\
+                                     250 ENHANCEDSTATUSCODES\r\n";
+
+/// Its reply to an AUTH whose credential it takes.
+pub const AUTH_TAKEN: &str = "235 2.7.0 Credential accepted, checked with each message\r\n";
+
+/// Its request for the client's response to AUTH.
+pub const AUTH_GO_AHEAD: &str = "334 \r\n";
+
+/// Its reply to a client that gives up on AUTH.
+pub const AUTH_CANCELLED: &str = "501 5.7.0 Authentication cancelled\r\n";
+
+/// Its reply to an AUTH response that is not base64.
+pub const AUTH_NOT_BASE64: &str = "501 5.5.2 Cannot decode the response\r\n";
+
+/// Its reply to an AUTH PLAIN response of the wrong form.
+pub const AUTH_INVALID: &str = "535 5.7.8 Authentication credentials invalid\r\n";
+
+/// Its reply to AUTH with a mechanism it does not offer.
+pub const AUTH_UNKNOWN_MECHANISM: &str = "504 5.5.4 Unrecognized authentication type\r\n";
+
+/// Its reply to an AUTH response that is too long.
+pub const AUTH_LINE_TOO_LONG: &str = "500 5.5.6 Authentication exchange line is too long\r\n";
+
+/// An AUTH PLAIN response: the three parts, NUL between them, in base64.
+pub fn plain(authzid: &str, authcid: &str, passwd: &str) -> String {
+    STANDARD.encode(format!("{authzid}\0{authcid}\0{passwd}"))
+}
+
 /// The default settings, under the name [`HOST`].
 pub fn config() -> SmtpConfig {
     SmtpConfig {
@@ -150,6 +187,24 @@ impl Harness {
             tail: Tail::Open,
             closed: None,
         }
+    }
+
+    /// A carrier on a new connection that runs over TLS. Nothing has been
+    /// driven yet.
+    pub fn secure(config: SmtpConfig) -> Harness {
+        let (client, mut server) = MemConn::pair_single();
+        server.info_mut().transport = Transport::Tls;
+        Harness::on(config, (client, server))
+    }
+
+    /// The same, once the client has been greeted, has said EHLO and has
+    /// read the reply.
+    pub fn secure_greeted(config: SmtpConfig) -> Harness {
+        let mut h = Harness::secure(config);
+        h.drive();
+        assert!(h.read().starts_with("220 "));
+        assert!(h.say("EHLO client.example").starts_with("250-"));
+        h
     }
 
     /// A carrier that has greeted its client.

@@ -28,8 +28,10 @@ pub(crate) struct Shared {
     /// is advertised.
     pub(crate) h1: H1Config,
     pub(crate) h2: H2Config,
-    /// TLS over TCP.
+    /// TLS over TCP, for HTTPS.
     pub(crate) tls_tcp: Option<Arc<rustls::ServerConfig>>,
+    /// TLS over TCP, for SMTPS.
+    pub(crate) tls_smtp: Option<Arc<rustls::ServerConfig>>,
     /// The HTTP bindings, in the order they are asked.
     pub(crate) router: Arc<Router>,
     /// Set when the server is to stop.
@@ -65,7 +67,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         self
     }
 
-    /// Sets the certificate for HTTPS and HTTP/3.
+    /// Sets the certificate for HTTPS, HTTP/3 and SMTPS.
     pub fn tls(mut self, tls: TlsSettings) -> Self {
         self.config.tls = Some(tls);
         self
@@ -97,7 +99,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         }
         if config.listeners.iter().any(|l| l.protocol.needs_tls()) && config.tls.is_none() {
             return Err(ServerError::Config(
-                "HTTPS and HTTP/3 listeners need a certificate: call tls()".into(),
+                "HTTPS, HTTP/3 and SMTPS listeners need a certificate: call tls()".into(),
             ));
         }
 
@@ -175,6 +177,26 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             _ => None,
         };
 
+        // SMTPS has one of its own too: it chooses no protocol, so a client
+        // that asks for one is not turned away, and nothing else is spoken
+        // on it.
+        let tls_smtp = match (
+            &config.tls,
+            config
+                .listeners
+                .iter()
+                .any(|l| l.protocol == Protocol::Smtps),
+        ) {
+            (Some(tls), true) => {
+                let tls = tls.clone();
+                Some(
+                    zr_transport::server_config(tls.cert_chain, tls.key, &[], false)
+                        .map_err(|e| ServerError::Tls(e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+
         let handle = self.runtime.handle();
         let mut router = Router::new().mount(Arc::new(HealthBinding::new(move || handle.health())));
         for binding in self.bindings.drain(..) {
@@ -187,6 +209,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h2,
             config,
             tls_tcp,
+            tls_smtp,
             router: Arc::new(router),
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),

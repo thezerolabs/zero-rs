@@ -1029,6 +1029,7 @@ dependencies = [
 name = "zero-rs-smtp"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "bytes",
  "serde_json",
  "zero-rs-core",

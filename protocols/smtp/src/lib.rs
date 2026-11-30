@@ -38,21 +38,50 @@
 //!
 //! The same goes for a refusal to store the content.
 //!
+//! # AUTH
+//!
+//! AUTH PLAIN (RFC 4954, RFC 4616) is offered on a connection that is
+//! encrypted, as [`ConnInfo::is_secure`](zr_gateway::ConnInfo::is_secure)
+//! tells, and on no other. The password in it is the credential of the
+//! session: it goes with the request to store each message's content and
+//! with the message's command, where the gateway's checks judge it as they
+//! judge any credential. The names in the response are not used: who the
+//! client is, the checks find from the password.
+//!
+//! * The password is taken as it is, and AUTH is answered with 235. It is
+//!   judged with each message, and a message the checks turn down is
+//!   answered as any refusal is. Nothing judges it before a message.
+//! * AUTH comes after HELO or EHLO, outside a mail transaction, and once a
+//!   session: otherwise it is answered with 503. The credential lasts to the
+//!   end of the session, through RSET and another EHLO.
+//! * The response may come on the AUTH line, `=` standing for an empty one.
+//!   If it does not, the server asks for it with `334 ` and the client may
+//!   give up with `*`, which is answered with 501. A response that is not
+//!   base64 is answered with `501 5.5.2`, one that is not a PLAIN message
+//!   with a user name and a password with `535 5.7.8`, and another
+//!   mechanism with 504. Each counts as a mistake.
+//! * An AUTH line, and a response after a 334, may be up to 12288 bytes
+//!   long, counting the CRLF: room for a password of 8 KiB. A MAIL line may
+//!   be 500 bytes longer than other commands, for its AUTH parameter, which
+//!   is checked as xtext and not kept: nothing is passed on from here.
+//! * Where AUTH is not offered, it is answered with 502, MAIL has no AUTH
+//!   parameter, and every message goes with no credential.
+//!
 //! # How it behaves
 //!
 //! * The server greets with 220 and takes HELO, EHLO, MAIL, RCPT, DATA,
-//!   RSET, NOOP, QUIT and VRFY. EHLO announces SIZE with the limit,
-//!   8BITMIME, PIPELINING and ENHANCEDSTATUSCODES. VRFY is answered with
-//!   252, a command that is not offered (EXPN, HELP, STARTTLS, AUTH and the
-//!   obsolete SEND, SOML, SAML and TURN) with 502, an unknown one with 500,
-//!   malformed arguments with 501, an unknown MAIL or RCPT parameter with
-//!   555, and a command out of order with 503.
-//! * STARTTLS and AUTH are not offered. Encryption is the business of the
-//!   listener that hands the carrier its connection, and no credential is
-//!   stamped on the command.
-//! * Every reply but the greeting, the replies to HELO and EHLO, and the
-//!   354 carries an enhanced status code, whether the client said EHLO or
-//!   HELO.
+//!   RSET, NOOP, QUIT and VRFY, and AUTH where it is offered. EHLO announces
+//!   SIZE with the limit, 8BITMIME, PIPELINING, AUTH PLAIN where it is
+//!   offered, and ENHANCEDSTATUSCODES. VRFY is answered with 252, a command
+//!   that is not offered (EXPN, HELP, STARTTLS, AUTH where the connection is
+//!   not encrypted, and the obsolete SEND, SOML, SAML and TURN) with 502, an
+//!   unknown one with 500, malformed arguments with 501, an unknown MAIL or
+//!   RCPT parameter with 555, and a command out of order with 503.
+//! * STARTTLS is not offered. Encryption is the business of the listener
+//!   that hands the carrier its connection.
+//! * Every reply but the greeting, the replies to HELO and EHLO, the 354
+//!   and the 334 carries an enhanced status code, whether the client said
+//!   EHLO or HELO.
 //! * HELO or EHLO must come before MAIL, MAIL before RCPT, and at least one
 //!   accepted RCPT before DATA. EHLO, HELO and RSET drop a message that is
 //!   being put together.
@@ -126,6 +155,7 @@
 #![warn(missing_docs)]
 
 mod address;
+mod auth;
 mod carrier;
 mod command;
 mod config;

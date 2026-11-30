@@ -8,6 +8,7 @@ use zr_gateway::{
 };
 
 use crate::address;
+use crate::auth::{self, AuthError};
 use crate::command::{self, Command, CommandError};
 use crate::config::SmtpConfig;
 use crate::data::{Body, Unstuffer};
@@ -25,6 +26,15 @@ const ABANDONED: u64 = 1;
 /// By how many bytes the SIZE and 8BITMIME extensions let a MAIL command
 /// grow: 26 and 17.
 const EXTENSION_ALLOWANCE: usize = 26 + 17;
+
+/// By how many more bytes the AUTH parameter lets a MAIL command grow, where
+/// AUTH is offered (RFC 4954 section 5).
+const AUTH_ALLOWANCE: usize = 500;
+
+/// The longest line of an AUTH exchange, counting its CRLF: the AUTH command
+/// with its initial response, or a response sent after a 334. RFC 4954 holds
+/// 12288 bytes to be enough for the mechanisms in use.
+const AUTH_LINE: usize = 12 * 1024;
 
 /// The most output that may wait for the connection to take it. No command
 /// is read while a reply waits, so only a few replies can ever wait at once
@@ -144,9 +154,9 @@ impl Outbox {
 /// reply to the message. See the [crate documentation](crate) for its
 /// rules.
 ///
-/// STARTTLS and AUTH are not offered. Encryption is the business of the
-/// listener: a carrier is given a connection and cannot tell, and does not
-/// need to know, whether it runs over TLS.
+/// STARTTLS is not offered: encryption is the business of the listener. AUTH
+/// PLAIN is offered on a connection that is encrypted, and its password is
+/// the credential of every message after it.
 pub struct SmtpCarrier {
     config: SmtpConfig,
     /// The name the server gives itself: the configured one, if it can
@@ -155,7 +165,18 @@ pub struct SmtpCarrier {
     phase: Phase,
     /// `drive` has been called at least once.
     started: bool,
+    /// The longest command line taken, counting its CRLF.
+    command_line: usize,
     lines: LineReader,
+    /// The connection is encrypted, so AUTH is offered. Learnt at the first
+    /// `drive`.
+    offers_auth: bool,
+    /// AUTH has been answered with 334: the next line is the client's
+    /// response, not a command.
+    awaiting_auth: bool,
+    /// The password the client gave with AUTH, or nothing. It is the
+    /// credential of every message after it, to the end of the session.
+    credential: Bytes,
     /// Bytes read and not yet handled, kept while reading is held back.
     carry: Vec<u8>,
     /// Whether the bytes in `carry` arrived as early data.
@@ -206,9 +227,13 @@ impl SmtpCarrier {
         } else {
             String::from(FALLBACK_HOSTNAME)
         };
-        let longest_line = config.max_command_line.saturating_add(EXTENSION_ALLOWANCE);
+        let command_line = config.max_command_line.saturating_add(EXTENSION_ALLOWANCE);
         SmtpCarrier {
-            lines: LineReader::new(longest_line),
+            lines: LineReader::new(command_line),
+            command_line,
+            offers_auth: false,
+            awaiting_auth: false,
+            credential: Bytes::new(),
             config,
             host,
             phase: Phase::Greeting,
@@ -362,12 +387,16 @@ impl SmtpCarrier {
             match end {
                 Some(LineEnd::Complete) => {
                     let line = self.lines.take();
-                    self.on_line(&line, conn, now);
+                    if line.len() + 2 > self.longest(&line) {
+                        self.too_long(conn, now);
+                    } else {
+                        self.on_line(&line, conn, now);
+                    }
                     self.lines.give_back(line);
                 }
                 Some(LineEnd::TooLong) => {
                     self.lines.take();
-                    self.fail(conn, reply::LINE_TOO_LONG, now);
+                    self.too_long(conn, now);
                 }
                 None => {}
             }
@@ -375,9 +404,47 @@ impl SmtpCarrier {
         used
     }
 
+    /// The longest that `line` may be, counting its CRLF. Where AUTH is
+    /// offered the reader keeps lines as long as an AUTH exchange needs, and
+    /// this holds every other line to its own limit.
+    fn longest(&self, line: &[u8]) -> usize {
+        let verb = |name: &[u8]| {
+            line.get(..name.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(name))
+        };
+        if !self.offers_auth {
+            self.command_line
+        } else if self.awaiting_auth || verb(b"AUTH ") {
+            AUTH_LINE.max(self.command_line)
+        } else if verb(b"MAIL ") {
+            self.command_line.saturating_add(AUTH_ALLOWANCE)
+        } else {
+            self.command_line
+        }
+    }
+
+    /// The longest any line may be.
+    fn longest_any(&self) -> usize {
+        let mail = self.command_line.saturating_add(AUTH_ALLOWANCE);
+        AUTH_LINE.max(mail)
+    }
+
+    /// Turns down a line that is too long. A response to AUTH that is too
+    /// long ends the exchange.
+    fn too_long(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if std::mem::take(&mut self.awaiting_auth) {
+            self.fail(conn, reply::AUTH_LINE_TOO_LONG, now);
+        } else {
+            self.fail(conn, reply::LINE_TOO_LONG, now);
+        }
+    }
+
     /// Handles one command line.
     fn on_line(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
-        let command = match command::parse(line) {
+        if std::mem::take(&mut self.awaiting_auth) {
+            return self.on_auth_response(line, false, conn, now);
+        }
+        let command = match command::parse(line, self.offers_auth) {
             Ok(command) => command,
             Err(error) => {
                 let reply = match error {
@@ -388,6 +455,7 @@ impl SmtpCarrier {
                     CommandError::BadSender => reply::BAD_SENDER,
                     CommandError::BadRecipient => reply::BAD_RECIPIENT,
                     CommandError::UnknownParameter => reply::UNKNOWN_PARAMETER,
+                    CommandError::UnknownMechanism => reply::UNKNOWN_MECHANISM,
                 };
                 return self.fail(conn, reply, now);
             }
@@ -400,11 +468,17 @@ impl SmtpCarrier {
             }
             Command::Ehlo(name) => {
                 self.hello(name);
+                let auth = if self.offers_auth {
+                    "250-AUTH PLAIN\r\n"
+                } else {
+                    ""
+                };
                 let reply = format!(
                     "250-{}\r\n\
                      250-SIZE {}\r\n\
                      250-8BITMIME\r\n\
                      250-PIPELINING\r\n\
+                     {auth}\
                      250 ENHANCEDSTATUSCODES\r\n",
                     self.host, self.config.max_message_size
                 );
@@ -450,6 +524,18 @@ impl SmtpCarrier {
             }
             Command::Noop => self.say(conn, reply::OK, now),
             Command::Vrfy => self.say(conn, reply::CANNOT_VERIFY, now),
+            // AUTH comes after HELO or EHLO, outside a mail transaction, and
+            // once a credential is taken there is no other (RFC 4954).
+            Command::Auth(_)
+                if self.helo.is_none() || self.from.is_some() || !self.credential.is_empty() =>
+            {
+                self.fail(conn, reply::BAD_SEQUENCE, now);
+            }
+            Command::Auth(Some(response)) => self.on_auth_response(response, true, conn, now),
+            Command::Auth(None) => {
+                self.awaiting_auth = true;
+                self.say(conn, reply::AUTH_GO_AHEAD, now);
+            }
             Command::Quit => {
                 let reply = format!(
                     "221 2.0.0 {} Service closing transmission channel\r\n",
@@ -458,6 +544,27 @@ impl SmtpCarrier {
                 self.say(conn, reply.as_bytes(), now);
                 self.close();
             }
+        }
+    }
+
+    /// Handles the client's response to AUTH PLAIN. `initial` says whether
+    /// it came on the AUTH line. The password in it is taken as it is: the
+    /// gateway's checks judge it with each message.
+    fn on_auth_response(
+        &mut self,
+        response: &[u8],
+        initial: bool,
+        conn: &mut dyn Connection,
+        now: Nanos,
+    ) {
+        match auth::password(response, initial) {
+            Ok(password) => {
+                self.credential = password;
+                self.say(conn, reply::AUTH_TAKEN, now);
+            }
+            Err(AuthError::Cancelled) => self.fail(conn, reply::AUTH_CANCELLED, now),
+            Err(AuthError::NotBase64) => self.fail(conn, reply::AUTH_NOT_BASE64, now),
+            Err(AuthError::Invalid) => self.fail(conn, reply::AUTH_INVALID, now),
         }
     }
 
@@ -483,9 +590,11 @@ impl SmtpCarrier {
             return self.conclude(conn, reply::TOO_BIG, now);
         };
         let request = self.next_request();
-        // The mail is stored as any blob is: the gateway's checks see a
-        // request with no credential, as they see the command that follows.
+        // The mail is stored as any blob is: the gateway's checks see the
+        // request with the client's credential, or none, as they see the
+        // command that follows.
         let mut ask = Message::store_blob(request);
+        ask.credential = self.credential.clone();
         ask.early = self.early;
         match gateway.store_blob(ask, Bytes::from(content)) {
             Ok(()) => {
@@ -514,6 +623,7 @@ impl SmtpCarrier {
             envelope::payload(&from, &self.to, &helo, &blob),
         )
         .with_idem(envelope::idem_key(&blob, &from, &self.to));
+        message.credential = self.credential.clone();
         message.early = self.early;
         match gateway.submit(message) {
             Ok(()) => {
@@ -658,6 +768,8 @@ impl SmtpCarrier {
     fn finished(&mut self) {
         self.phase = Phase::Done;
         self.lines = LineReader::new(0);
+        self.awaiting_auth = false;
+        self.credential = Bytes::new();
         self.carry = Vec::new();
         self.out = Outbox::default();
         self.helo = None;
@@ -676,6 +788,10 @@ impl Carrier for SmtpCarrier {
         if !self.started {
             self.started = true;
             self.heard = now;
+            if conn.info().is_secure() {
+                self.offers_auth = true;
+                self.lines.set_limit(self.longest_any());
+            }
             if conn.is_multi_stream() {
                 // The client has to open the stream before anything can be
                 // said on it.

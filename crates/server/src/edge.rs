@@ -393,7 +393,7 @@ impl<A: App> Edge<A> {
             let Ok(local) = socket.local_addr() else {
                 continue;
             };
-            let tls = protocol == Protocol::Https;
+            let tls = matches!(protocol, Protocol::Https | Protocol::Smtps);
             let info = ConnInfo {
                 id,
                 peer,
@@ -404,7 +404,12 @@ impl<A: App> Edge<A> {
             };
             let limits = self.shared.config.link;
             let link: Box<dyn ByteLink + Send> = if tls {
-                let Some(config) = self.shared.tls_tcp.clone() else {
+                let config = if protocol == Protocol::Smtps {
+                    &self.shared.tls_smtp
+                } else {
+                    &self.shared.tls_tcp
+                };
+                let Some(config) = config.clone() else {
                     continue;
                 };
                 match TlsLink::with_limits(config, info, limits) {
@@ -416,7 +421,8 @@ impl<A: App> Edge<A> {
             };
             let phase = match protocol {
                 Protocol::Http => Phase::Sniff(Vec::new()),
-                Protocol::Https => Phase::Handshake,
+                Protocol::Https => Phase::Handshake(None),
+                Protocol::Smtps => Phase::Handshake(Some(Choice::Smtp)),
                 _ => Phase::Running(make_carrier(
                     &self.shared,
                     choice_for(protocol),
@@ -554,7 +560,7 @@ impl<A: App> Edge<A> {
                 conn.phase = Phase::Running(carrier);
                 conn.hard_deadline = None;
             }
-            if matches!(conn.phase, Phase::Handshake) {
+            if let Phase::Handshake(chosen) = conn.phase {
                 while let Some(event) = conn.link.poll_event() {
                     let decided = match &event {
                         ConnEvent::Connected => Some(true),
@@ -566,7 +572,7 @@ impl<A: App> Edge<A> {
                         Some(true) => {
                             let info = conn.link.info().clone();
                             *conn.state.info_mut() = info.clone();
-                            let choice = alpn_choice(&info.alpn);
+                            let choice = chosen.unwrap_or_else(|| alpn_choice(&info.alpn));
                             conn.phase = Phase::Running(make_carrier(&self.shared, choice, &info));
                             conn.hard_deadline = None;
                             break;
@@ -983,7 +989,7 @@ fn choice_for(protocol: Protocol) -> Choice {
     match protocol {
         Protocol::Native => Choice::Native,
         Protocol::Mqtt => Choice::Mqtt,
-        Protocol::Smtp => Choice::Smtp,
+        Protocol::Smtp | Protocol::Smtps => Choice::Smtp,
         Protocol::Http | Protocol::Https | Protocol::Http3 => Choice::H1,
     }
 }

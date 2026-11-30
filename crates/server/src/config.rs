@@ -36,6 +36,10 @@ pub enum Protocol {
     Mqtt,
     /// SMTP over plain TCP.
     Smtp,
+    /// SMTP over TLS from the first byte (RFC 8314), as for mail submission
+    /// on port 465. The handshake chooses no protocol: the listener speaks
+    /// SMTP only, and offers AUTH PLAIN. Needs [`ServerConfig::tls`].
+    Smtps,
 }
 
 impl Protocol {
@@ -46,7 +50,7 @@ impl Protocol {
 
     /// Whether the listener needs a certificate.
     pub fn needs_tls(self) -> bool {
-        matches!(self, Protocol::Https | Protocol::Http3)
+        matches!(self, Protocol::Https | Protocol::Http3 | Protocol::Smtps)
     }
 }
 
@@ -128,7 +132,7 @@ pub struct ServerConfig {
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
-    /// The certificate, for HTTPS and HTTP/3.
+    /// The certificate, for HTTPS, HTTP/3 and SMTPS.
     pub tls: Option<TlsSettings>,
     /// The gateway's limits.
     pub limits: Limits,
