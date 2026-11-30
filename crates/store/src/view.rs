@@ -141,8 +141,10 @@
 //! exactly the right place, bytes that form a record header for that place,
 //! and a crash tears that batch's record, the leftover bytes look like a
 //! record after a damaged one and opening reports corruption instead of
-//! cutting the tail. Nothing is lost by that, and a view can always be
-//! rebuilt from the log.
+//! cutting the tail. Nothing is lost by that: the files stay as they are.
+//! A view can be rebuilt from the log only while the log still holds its
+//! first record, and once there are snapshots the start of the log can be
+//! released.
 //!
 //! # Failures
 //!
