@@ -13,7 +13,7 @@ use zr_h2::H2Config;
 use zr_http::HttpBinding;
 use zr_io::SystemClock;
 use zr_runtime::Runtime;
-use zr_transport::{QuicEndpoint, rustls};
+use zr_transport::{QuicEndpoint, QuicGroup, rustls};
 use zr_web::{PlainBinding, Router};
 
 use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
@@ -21,6 +21,7 @@ use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
 use crate::health::HealthBinding;
 use crate::listen;
+use crate::steer::Steer;
 
 /// What every edge thread of a server shares.
 pub(crate) struct Shared {
@@ -111,17 +112,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let mut addrs = Vec::new();
         for (i, listener) in config.listeners.iter().enumerate() {
             if listener.protocol.is_udp() {
-                let socket = std::net::UdpSocket::bind(listener.addr).map_err(|e| {
+                let sockets = listen::udp(listener.addr, config.edges).map_err(|e| {
                     ServerError::io(format!("could not listen on {} (UDP)", listener.addr), e)
                 })?;
-                socket
-                    .set_nonblocking(true)
-                    .map_err(|e| ServerError::io("could not make a UDP socket non-blocking", e))?;
-                let addr = socket
+                let addr = sockets[0]
                     .local_addr()
                     .map_err(|e| ServerError::io("could not read a UDP socket's address", e))?;
                 addrs.push((listener.protocol, addr));
-                udp.push((i, socket, addr));
+                let sockets: Vec<_> = sockets.into_iter().map(Some).collect();
+                udp.push((i, sockets, addr));
                 continue;
             }
             let sockets = listen::tcp(listener.addr, config.edges).map_err(|e| {
@@ -213,18 +212,40 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             clock: SystemClock::new(),
         });
 
+        // Where every edge has a UDP socket of its own, every edge serves
+        // HTTP/3, each with a QUIC endpoint of its own in one group, and
+        // passes on the datagrams of the others' connections. Otherwise the
+        // first edge serves it alone.
+        let edges = shared.config.edges;
+        let group = if udp.iter().any(|(_, sockets, _)| sockets.len() > 1) {
+            Some(QuicGroup::new(edges).map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?)
+        } else {
+            None
+        };
+        let mut polls = Vec::with_capacity(edges);
+        let mut wakers = Vec::with_capacity(edges);
+        for _ in 0..edges {
+            let poll = Poll::new().map_err(|e| ServerError::io("could not make a poll", e))?;
+            let waker = Arc::new(
+                Waker::new(poll.registry(), WAKER)
+                    .map_err(|e| ServerError::io("could not make a waker", e))?,
+            );
+            polls.push(poll);
+            wakers.push(waker);
+        }
+        let mut steers: Vec<Option<Steer>> = match &group {
+            Some(group) => Steer::all(group, &wakers).into_iter().map(Some).collect(),
+            None => (0..edges).map(|_| None).collect(),
+        };
+
         let mut server = Server {
             shared: shared.clone(),
             wakers: Vec::new(),
             threads: Vec::new(),
             addrs,
         };
-        for index in 0..shared.config.edges {
-            let poll = Poll::new().map_err(|e| ServerError::io("could not make a poll", e))?;
-            let waker = Arc::new(
-                Waker::new(poll.registry(), WAKER)
-                    .map_err(|e| ServerError::io("could not make a waker", e))?,
-            );
+        for (index, poll) in polls.into_iter().enumerate() {
+            let waker = wakers[index].clone();
             let wake = waker.clone();
             let port = self.runtime.edge(move || {
                 let _ = wake.wake();
@@ -243,22 +264,28 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                     .map_err(|e| ServerError::io("could not watch a listener", e))?;
                 listeners[*i] = Some((*protocol, listener));
             }
-            // A QUIC connection is known by the addresses of its datagrams
-            // and by its connection IDs, so one endpoint holds all of a
-            // socket's connections: the first edge serves HTTP/3.
             let mut quic = Vec::new();
-            if index == 0
-                && let Some(tls) = &tls_quic
-            {
-                for (i, socket, addr) in udp.drain(..) {
+            if let Some(tls) = &tls_quic {
+                for (i, sockets, addr) in &mut udp {
+                    let (i, addr) = (*i, *addr);
+                    // The edge's own socket, or the one there is, on the
+                    // first edge.
+                    let Some(socket) = sockets.get_mut(index).and_then(Option::take) else {
+                        continue;
+                    };
                     let mut seed = [0u8; 32];
                     rustls::crypto::ring::default_provider()
                         .secure_random
                         .fill(&mut seed)
                         .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;
-                    let mut endpoint =
-                        QuicEndpoint::new(shared.config.quic.clone(), Some(tls.clone()), seed)
-                            .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
+                    let cfg = shared.config.quic.clone();
+                    let mut endpoint = match &group {
+                        Some(group) => {
+                            QuicEndpoint::in_group(cfg, Some(tls.clone()), seed, group, index)
+                        }
+                        None => QuicEndpoint::new(cfg, Some(tls.clone()), seed),
+                    }
+                    .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
                     endpoint.set_local_addr(addr);
                     let mut socket = mio::net::UdpSocket::from_std(socket);
                     poll.registry()
@@ -277,6 +304,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 checks: (self.checks)(index),
                 listeners,
                 quic,
+                steer: steers[index].take(),
                 shared: shared.clone(),
             };
             let core = shared.config.pin_from.map(|first| first + index);

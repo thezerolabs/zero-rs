@@ -3,13 +3,14 @@
 //! Where the kernel spreads the connections of one port over several
 //! sockets, each edge gets a socket of its own for every listener, bound
 //! with `SO_REUSEPORT`. Linux picks the socket by a hash of a connection's
-//! addresses, so each edge takes its share without waking the others.
-//! Darwin and the other BSDs do not spread: they give every connection to
-//! one of the sockets, the oldest or the newest. There the edges share one
-//! socket, as copies of its descriptor.
+//! addresses, so each edge takes its share without waking the others. It
+//! hands out UDP datagrams the same way. Darwin and the other BSDs do not
+//! spread: they give every connection to one of the sockets, the oldest or
+//! the newest. There the edges share one TCP socket, as copies of its
+//! descriptor, and one UDP socket serves HTTP/3 on the first edge.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, UdpSocket};
 
 use socket2::{Domain, Protocol as IpProtocol, SockAddr, Socket, Type};
 
@@ -32,25 +33,49 @@ pub(crate) fn tcp(addr: SocketAddr, edges: usize) -> io::Result<Vec<TcpListener>
         listener.set_nonblocking(true)?;
         return Ok(vec![listener]);
     }
-    let addr = free_port(addr)?;
+    let addr = free_port(addr, Type::STREAM)?;
     (0..copies)
-        .map(|_| shared_socket(addr).map(TcpListener::from))
+        .map(|_| shared_socket(addr, Type::STREAM).map(TcpListener::from))
         .collect()
 }
 
+/// Binds `addr` for UDP, without blocking, as [`tcp`] does for TCP.
+pub(crate) fn udp(addr: SocketAddr, edges: usize) -> io::Result<Vec<UdpSocket>> {
+    let copies = if SPREADS { edges } else { 1 };
+    if copies <= 1 {
+        let socket = UdpSocket::bind(addr)?;
+        socket.set_nonblocking(true)?;
+        return Ok(vec![socket]);
+    }
+    let addr = free_port(addr, Type::DGRAM)?;
+    (0..copies)
+        .map(|_| shared_socket(addr, Type::DGRAM).map(UdpSocket::from))
+        .collect()
+}
+
+/// A socket for TCP or UDP, by `ty`.
+fn socket(addr: SocketAddr, ty: Type) -> io::Result<Socket> {
+    let protocol = if ty == Type::STREAM {
+        IpProtocol::TCP
+    } else {
+        IpProtocol::UDP
+    };
+    Socket::new(Domain::for_address(addr), ty, Some(protocol))
+}
+
 /// One of the sockets bound to `addr` with `SO_REUSEPORT`.
-fn shared_socket(addr: SocketAddr) -> io::Result<Socket> {
-    let socket = Socket::new(
-        Domain::for_address(addr),
-        Type::STREAM,
-        Some(IpProtocol::TCP),
-    )?;
-    // As the standard library does, so that a port whose earlier
-    // connections are still in TIME_WAIT can be listened on again.
-    socket.set_reuse_address(true)?;
+fn shared_socket(addr: SocketAddr, ty: Type) -> io::Result<Socket> {
+    let socket = socket(addr, ty)?;
+    if ty == Type::STREAM {
+        // As the standard library does, so that a port whose earlier
+        // connections are still in TIME_WAIT can be listened on again.
+        socket.set_reuse_address(true)?;
+    }
     reuse_port(&socket)?;
     socket.bind(&SockAddr::from(addr))?;
-    socket.listen(BACKLOG)?;
+    if ty == Type::STREAM {
+        socket.listen(BACKLOG)?;
+    }
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
@@ -71,13 +96,11 @@ fn reuse_port(_: &Socket) -> io::Result<()> {
 /// holds the port. A socket with `SO_REUSEPORT` would otherwise join the
 /// sockets another server of the same user bound there, and the two would
 /// share the connections without a word.
-fn free_port(addr: SocketAddr) -> io::Result<SocketAddr> {
-    let probe = Socket::new(
-        Domain::for_address(addr),
-        Type::STREAM,
-        Some(IpProtocol::TCP),
-    )?;
-    probe.set_reuse_address(true)?;
+fn free_port(addr: SocketAddr, ty: Type) -> io::Result<SocketAddr> {
+    let probe = socket(addr, ty)?;
+    if ty == Type::STREAM {
+        probe.set_reuse_address(true)?;
+    }
     probe.bind(&SockAddr::from(addr))?;
     probe
         .local_addr()?
@@ -96,11 +119,17 @@ mod tests {
     #[test]
     fn every_socket_of_a_listener_has_the_same_address() {
         for edges in [1, 3] {
+            let want = if SPREADS { edges } else { 1 };
             let tcp = tcp(local(), edges).unwrap();
-            assert_eq!(tcp.len(), if SPREADS { edges } else { 1 });
+            assert_eq!(tcp.len(), want);
             let first = tcp[0].local_addr().unwrap();
             assert_ne!(first.port(), 0);
             assert!(tcp.iter().all(|s| s.local_addr().unwrap() == first));
+            let udp = udp(local(), edges).unwrap();
+            assert_eq!(udp.len(), want);
+            let first = udp[0].local_addr().unwrap();
+            assert_ne!(first.port(), 0);
+            assert!(udp.iter().all(|s| s.local_addr().unwrap() == first));
         }
     }
 
@@ -113,6 +142,13 @@ mod tests {
             // Another server's shared sockets too.
             let other = tcp(local(), edges).unwrap();
             let err = tcp(other[0].local_addr().unwrap(), edges).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
+
+            let held = std::net::UdpSocket::bind(local()).unwrap();
+            let err = udp(held.local_addr().unwrap(), edges).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
+            let other = udp(local(), edges).unwrap();
+            let err = udp(other[0].local_addr().unwrap(), edges).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{edges}: {err}");
         }
     }

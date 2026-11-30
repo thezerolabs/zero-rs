@@ -14,6 +14,7 @@ zr-base.workspace = true
 bytes.workspace = true
 rustls.workspace = true
 quinn-proto.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

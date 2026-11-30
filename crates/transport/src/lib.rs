@@ -10,7 +10,8 @@
 //!   One stream.
 //! - [`QuicEndpoint`]: QUIC, as server, client or both. It holds every
 //!   connection made through one UDP socket; each is a [`QuicConn`] with
-//!   many streams.
+//!   many streams. Endpoints on several threads can share a UDP port as a
+//!   [`QuicGroup`].
 //!
 //! The three single-stream transports are driven through [`ByteLink`]; the
 //! QUIC endpoint has its own calls, described on [`QuicEndpoint`].
@@ -37,12 +38,14 @@
 
 mod buffer;
 mod error;
+mod group;
 mod link;
 mod quic;
 mod tcp;
 mod tls;
 
 pub use error::TransportError;
+pub use group::QuicGroup;
 pub use link::{ByteLink, LinkLimits};
 pub use quic::{QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
 pub use rustls;

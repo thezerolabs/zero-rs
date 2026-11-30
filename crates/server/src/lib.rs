@@ -14,8 +14,9 @@
 //!   that starts with the HTTP/2 preface.
 //! - [`Protocol::Https`]: HTTP/2 or HTTP/1.1 over TLS, as ALPN chooses, and
 //!   the native protocol for ALPN `zr1`.
-//! - [`Protocol::Http3`]: HTTP/3 over QUIC, on UDP, served by the first edge
-//!   thread. HTTP/1.1 and HTTP/2 responses then advertise it with `alt-svc`.
+//! - [`Protocol::Http3`]: HTTP/3 over QUIC, on UDP. On Linux every edge
+//!   thread serves it, elsewhere the first. HTTP/1.1 and HTTP/2 responses
+//!   then advertise it with `alt-svc`.
 //! - [`Protocol::Native`]: the native protocol over plain TCP.
 //! - [`Protocol::Mqtt`].
 //! - [`Protocol::Smtp`]: SMTP over plain TCP. Where the server has a
@@ -57,6 +58,7 @@ mod error;
 mod health;
 mod listen;
 mod server;
+mod steer;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;

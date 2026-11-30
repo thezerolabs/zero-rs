@@ -7,8 +7,11 @@
 //! sleeps in the operating system's poll, and a partition with something
 //! for it wakes it through the poll's waker.
 //!
-//! The first edge also serves HTTP/3: for each HTTP/3 listener it holds a
-//! UDP socket and the QUIC endpoint of every connection made through it.
+//! HTTP/3 is served by every edge where each has UDP sockets of its own,
+//! and otherwise by the first: for each HTTP/3 listener an edge holds a UDP
+//! socket and the QUIC endpoint of every connection made through it. An
+//! edge that reads a datagram of another edge's connection passes it on
+//! (see [`Steer`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -40,6 +43,7 @@ use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::server::Shared;
+use crate::steer::Steer;
 
 /// The poll token of the waker.
 pub(crate) const WAKER: Token = Token(usize::MAX);
@@ -89,6 +93,9 @@ pub(crate) struct EdgeParts<A: App> {
     pub(crate) listeners: Vec<Option<(Protocol, TcpListener)>>,
     /// The HTTP/3 listeners this edge serves.
     pub(crate) quic: Vec<QuicSide>,
+    /// How datagrams are passed between edges, where every edge serves
+    /// HTTP/3.
+    pub(crate) steer: Option<Steer>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -158,6 +165,7 @@ struct Edge<A: App> {
     conns: Slab<Entry>,
     /// The HTTP/3 sockets and endpoints.
     quic: Vec<QuicSide>,
+    steer: Option<Steer>,
     /// HTTP/3 connections to drive before datagrams are sent.
     qready: Vec<u64>,
     /// Whether a UDP socket may hold more datagrams than were read.
@@ -190,6 +198,7 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         checks,
         listeners,
         quic,
+        steer,
         shared,
     } = parts;
     let app = port.app().clone();
@@ -202,6 +211,7 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         app,
         conns,
         quic,
+        steer,
         qready: Vec::new(),
         quic_more: false,
         tx: Vec::new(),
@@ -766,6 +776,23 @@ impl<A: App> Edge<A> {
     /// those with something to do and sends what they wrote.
     fn serve_quic(&mut self, now: Nanos) {
         self.quic_more = false;
+        if let Some(steer) = &self.steer
+            && steer.knocked()
+        {
+            let mut taken = 0;
+            while let Some(passed) = steer.take() {
+                if let Some(side) = self.quic.iter_mut().find(|s| s.index == passed.listener) {
+                    side.endpoint
+                        .handle_datagram(now, passed.peer, None, None, &passed.data);
+                }
+                taken += 1;
+                if taken == DATAGRAM_BURST {
+                    steer.knock_again();
+                    self.quic_more = true;
+                    break;
+                }
+            }
+        }
         for s in 0..self.quic.len() {
             // What is left of the edge's limit is the room this endpoint
             // has for new clients.
@@ -786,8 +813,11 @@ impl<A: App> Edge<A> {
                 taken += 1;
                 match side.socket.recv_from(&mut self.buf) {
                     Ok((n, peer)) => {
-                        side.endpoint
-                            .handle_datagram(now, peer, None, None, &self.buf[..n]);
+                        let data = &self.buf[..n];
+                        match self.steer.as_ref().map(|s| (s, s.elsewhere(data))) {
+                            Some((steer, Some(to))) => steer.pass(to, side.index, peer, data),
+                            _ => side.endpoint.handle_datagram(now, peer, None, None, data),
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => side.readable = false,
                     // An error the network reported for an earlier datagram,

@@ -134,7 +134,13 @@ pub struct ServerConfig {
     /// every TCP listener. On Linux each edge listens on a socket of its own,
     /// bound with `SO_REUSEPORT`, and the system spreads new connections
     /// over the edges by a hash of their addresses. Elsewhere the edges share
-    /// one socket for each listener. QUIC is served by the first edge.
+    /// one socket for each listener.
+    ///
+    /// HTTP/3 is spread the same way on Linux: each edge has a UDP socket
+    /// and a QUIC endpoint of its own. A client whose address changes has
+    /// its datagrams handed to another edge, which passes them on to the
+    /// edge that holds its connection, known by its connection IDs.
+    /// Elsewhere the first edge serves HTTP/3.
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
@@ -144,10 +150,10 @@ pub struct ServerConfig {
     pub limits: Limits,
     /// Buffer limits of each TCP connection.
     pub link: LinkLimits,
-    /// The most connections one edge thread holds: TCP connections and, on
-    /// the first edge, HTTP/3 connections, handshakes included, counted
-    /// together. Past it, a new TCP connection is closed as soon as it is
-    /// accepted and a new HTTP/3 client is refused.
+    /// The most connections one edge thread holds: TCP connections and the
+    /// HTTP/3 connections it serves, handshakes included, counted together.
+    /// Past it, a new TCP connection is closed as soon as it is accepted and
+    /// a new HTTP/3 client is refused.
     pub max_connections: usize,
     /// How long a new connection may take to send its first bytes or finish
     /// its TLS handshake. It also bounds the handshake that STARTTLS starts
@@ -167,9 +173,9 @@ pub struct ServerConfig {
     /// HTTP/3.
     pub h3: H3Config,
     /// QUIC, under HTTP/3. Its `max_connections` bounds the connections of
-    /// each HTTP/3 listener on its own, within
-    /// [`ServerConfig::max_connections`]. Its `retry_above` says when a new
-    /// client has to prove its address first.
+    /// each HTTP/3 listener on each edge on its own, within
+    /// [`ServerConfig::max_connections`]. Its `retry_above` says, for each
+    /// edge, when a new client has to prove its address first.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,

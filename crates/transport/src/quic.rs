@@ -24,6 +24,7 @@ use zr_gateway::{
 };
 
 use crate::error::TransportError;
+use crate::group::QuicGroup;
 
 /// The largest payload a UDP datagram can have.
 const MAX_DATAGRAM: usize = 65_535;
@@ -1352,15 +1353,51 @@ impl QuicEndpoint {
         server: Option<Arc<rustls::ServerConfig>>,
         seed: [u8; 32],
     ) -> Result<QuicEndpoint, TransportError> {
+        QuicEndpoint::build(cfg, server, seed, None)
+    }
+
+    /// Makes `member` of `group`: an endpoint as [`new`](QuicEndpoint::new)
+    /// makes one, whose connection IDs name it and whose stateless resets
+    /// and address tokens are those of the group.
+    pub fn in_group(
+        cfg: QuicConfig,
+        server: Option<Arc<rustls::ServerConfig>>,
+        seed: [u8; 32],
+        group: &QuicGroup,
+        member: usize,
+    ) -> Result<QuicEndpoint, TransportError> {
+        if member >= group.members() {
+            return Err(TransportError::Config(format!(
+                "member {member} of a group of {}",
+                group.members()
+            )));
+        }
+        QuicEndpoint::build(cfg, server, seed, Some((group, member)))
+    }
+
+    fn build(
+        cfg: QuicConfig,
+        server: Option<Arc<rustls::ServerConfig>>,
+        seed: [u8; 32],
+        group: Option<(&QuicGroup, usize)>,
+    ) -> Result<QuicEndpoint, TransportError> {
         cfg.check()?;
         let transport = Arc::new(cfg.transport());
         let clock = Arc::new(AtomicU64::new(0));
+        let token_key = group.map(|(group, _)| group.token_key());
         let server = match server {
-            Some(tls) => Some(Arc::new(server_side(&cfg, &tls, &transport, &clock)?)),
+            Some(tls) => Some(Arc::new(server_side(
+                &cfg, &tls, &transport, &clock, token_key,
+            )?)),
             None => None,
         };
         let mut endpoint = quinn::EndpointConfig::default();
         endpoint.rng_seed(Some(seed));
+        if let Some((group, member)) = group {
+            endpoint.reset_key(group.reset_key());
+            let group = group.clone();
+            endpoint.cid_generator(move || Box::new(group.ids(member)));
+        }
         let inner = quinn::Endpoint::new(Arc::new(endpoint), server, cfg.mtu_discovery, Some(seed));
         let base = Instant::now();
         Ok(QuicEndpoint {
@@ -2025,6 +2062,7 @@ fn server_side(
     tls: &rustls::ServerConfig,
     transport: &Arc<quinn::TransportConfig>,
     clock: &Arc<AtomicU64>,
+    token_key: Option<Arc<ring::hkdf::Prk>>,
 ) -> Result<quinn::ServerConfig, TransportError> {
     let unusable = |why: String| TransportError::Config(why);
     if tls.alpn_protocols.is_empty() {
@@ -2046,7 +2084,10 @@ fn server_side(
     rustls::quic::ServerConnection::new(tls.clone(), rustls::quic::Version::V1, Vec::new())
         .map_err(|error| unusable(error.to_string()))?;
     let crypto = QuicServerConfig::try_from(tls).map_err(|error| unusable(error.to_string()))?;
-    let mut server = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut server = match token_key {
+        Some(key) => quinn::ServerConfig::new(Arc::new(crypto), key),
+        None => quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+    };
     server.transport_config(transport.clone());
     server.time_source(Arc::new(InjectedClock(clock.clone())));
     Ok(server)

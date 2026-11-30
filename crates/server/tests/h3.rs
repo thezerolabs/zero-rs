@@ -1,12 +1,14 @@
 //! HTTP/3 end to end: a QUIC client on a real UDP socket, talking to the
-//! server's first edge.
+//! server.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Protocol, Server, TlsSettings};
+use zero_rs_server::{Check, CheckCtx, Checks, Protocol, Server, Slot, TlsSettings, Verdict};
 use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamId, StreamKind};
 use zr_h3::error::H3_NO_ERROR;
 use zr_h3::{frame, qpack, varint};
@@ -114,6 +116,14 @@ impl H3 {
 
     fn now(&self) -> u64 {
         self.start.elapsed().as_nanos() as u64
+    }
+
+    /// Moves to a new socket, with another port, as a client behind a NAT
+    /// does when the NAT gives it another port. The connection stays.
+    fn rebind(&mut self) {
+        let socket = UdpSocket::bind(local()).unwrap();
+        self.endpoint.set_local_addr(socket.local_addr().unwrap());
+        self.socket = socket;
     }
 
     fn conn(&mut self) -> &mut dyn Connection {
@@ -487,6 +497,97 @@ fn one_connection_limit_counts_tcp_and_http3_together() {
         String::from_utf8_lossy(&response)
     );
 
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// A check that counts the messages each edge sees.
+struct Count(Arc<Vec<AtomicUsize>>, usize);
+
+impl Check for Count {
+    fn name(&self) -> &'static str {
+        "count"
+    }
+
+    fn check(&mut self, _: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0[self.1].fetch_add(1, Ordering::Relaxed);
+        Verdict::Pass
+    }
+}
+
+/// A server with `edges` edges whose checks count the messages each edge
+/// sees.
+fn counting_h3_server(runtime: &Runtime<Ledger>, edges: usize) -> (Server, Arc<Vec<AtomicUsize>>) {
+    let counts: Arc<Vec<AtomicUsize>> = Arc::new((0..edges).map(|_| AtomicUsize::new(0)).collect());
+    let shared = counts.clone();
+    let server = Server::builder(runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(|cfg| cfg.edges = edges)
+        .checks(move |edge| {
+            Checks::new().with(Slot::Authenticate, Box::new(Count(shared.clone(), edge)))
+        })
+        .start()
+        .unwrap();
+    (server, counts)
+}
+
+#[test]
+fn http3_connections_are_served_by_every_edge() {
+    const EDGES: usize = 4;
+    const CLIENTS: usize = 64;
+    let runtime = runtime(2);
+    let (server, counts) = counting_h3_server(&runtime, EDGES);
+    let addr = server.addr(Protocol::Http3).unwrap();
+    // Each client has a socket of its own, so a port of its own.
+    let mut clients: Vec<H3> = (0..CLIENTS).map(|_| H3::connect(addr)).collect();
+    for (i, h3) in clients.iter_mut().enumerate() {
+        let response = h3.request("POST", &format!("/c/deposit?key=m{i}"), "1");
+        assert_eq!(response.status, 200, "{response:?}");
+    }
+    let served: Vec<usize> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    assert_eq!(served.iter().sum::<usize>(), CLIENTS, "{served:?}");
+    // Where every edge has a socket of its own, the system spreads the
+    // clients over them by a hash of their addresses: the chance that one
+    // edge gets none of 64 is about 4 in 100 million.
+    if cfg!(target_os = "linux") {
+        assert!(served.iter().all(|&n| n > 0), "{served:?}");
+    }
+    // Shutting down closes the clients' connections.
+    drop(clients);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn an_http3_client_whose_port_changes_keeps_its_connection() {
+    const EDGES: usize = 4;
+    let runtime = runtime(2);
+    let (server, counts) = counting_h3_server(&runtime, EDGES);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let response = h3.request("POST", "/c/deposit?key=nora", "1");
+    assert_eq!((response.status, response.text()), (200, "1"));
+    let home = counts
+        .iter()
+        .position(|n| n.load(Ordering::Relaxed) == 1)
+        .unwrap();
+    // Each new port lands on one of the four edges by its hash, most of
+    // them on another edge than the one that holds the connection. That
+    // edge passes the datagrams on.
+    for moved in 2..=12 {
+        h3.rebind();
+        let response = h3.request("POST", "/c/deposit?key=nora", "1");
+        assert_eq!(
+            (response.status, response.text()),
+            (200, moved.to_string().as_str()),
+            "after {} moves",
+            moved - 1
+        );
+    }
+    // The connection never left its edge.
+    let served: Vec<usize> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    assert_eq!(served[home], 12, "{served:?}");
     h3.close();
     server.shutdown();
     runtime.shutdown();
