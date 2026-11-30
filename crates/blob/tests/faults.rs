@@ -508,7 +508,7 @@ fn a_crash_at_any_step_leaves_every_finished_blob_whole() {
     assert!(tally.crashed_while_opening > 0);
     assert!(tally.wary_openings > 0);
     for kind in [
-        "Subdir", "Create", "Write", "FileSync", "Rename", "DirSync", "Remove",
+        "Subdir", "Create", "Write", "FileSync", "Link", "DirSync", "Remove",
     ] {
         assert!(
             tally.kinds.contains(kind),
@@ -925,8 +925,44 @@ fn a_finish_whose_directory_sync_failed_is_settled_by_opening_again() {
     }
     assert_eq!(
         kept, SEEDS,
-        "a blob renamed before the failed sync is in place when the store is opened again"
+        "a blob linked before the failed sync is in place when the store is opened again"
     );
+}
+
+#[test]
+fn a_finish_completes_and_syncs_the_file_before_it_gives_it_its_name() {
+    let disk = disk(9);
+    let steps = IoSteps::new();
+    let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+    for len in [0, 1, CHUNK, 2 * CHUNK + 1] {
+        let content = pattern(len, len as u64 + 3);
+        let id = store.begin().expect("begin");
+        store.write(id, &content).expect("write");
+        let before = steps.count() as usize;
+        let blob = store.finish(id).expect("finish");
+        // One write for the checksum of each chunk and one for the header;
+        // the content is where it belongs already. Then the file is synced,
+        // gets its name, the name is made durable, and the first name goes.
+        let mut expected = vec![StepKind::Write; len.div_ceil(CHUNK) + 1];
+        expected.extend([
+            StepKind::FileSync,
+            StepKind::Link,
+            StepKind::DirSync,
+            StepKind::Remove,
+        ]);
+        assert_eq!(steps.trace()[before..], expected, "a blob of {len} bytes");
+        assert!(
+            disk.durable_names(&shard_of(&blob))
+                .contains(&name_of(&blob)),
+            "a blob of {len} bytes"
+        );
+        let file = disk.read_file(&shard_of(&blob), &name_of(&blob));
+        assert!(
+            file.is_some_and(|file| file == file_of(&blob, &content)),
+            "a blob of {len} bytes"
+        );
+    }
+    assert_eq!(disk.dir(DIR).list().expect("list"), Vec::<String>::new());
 }
 
 /// Puts a file with exactly these bytes in `dir`, replacing any there.
@@ -1370,6 +1406,71 @@ fn a_damaged_blob_is_replaced_by_storing_its_content_again() {
         let expected = BTreeSet::from([path_of(&blob), path_of(&small)]);
         assert_eq!(files(&disk), expected, "{what}");
     }
+}
+
+#[test]
+fn a_crash_while_a_damaged_blob_is_replaced_leaves_the_old_copy_or_the_new() {
+    let content = pattern(150_000, 13);
+    let blob = ref_of(&content);
+    // The disk each run starts from: the blob stored, then damaged.
+    let damaged = |seed: u64| {
+        let disk = disk(seed);
+        let mut store = open_on(&disk);
+        assert_eq!(put(&mut store, &content), blob);
+        drop(store);
+        let offset = (HEADER + CHUNK + 4 + 1000) as u64;
+        assert!(disk.corrupt(&shard_of(&blob), &name_of(&blob), offset, 0x01));
+        disk
+    };
+    let store_again = |store: &mut FileBlobStore| -> Result<BlobRef, StoreError> {
+        let id = store.begin()?;
+        for piece in content.chunks(30_000) {
+            store.write(id, piece)?;
+        }
+        store.finish(id)
+    };
+    let disk = damaged(40);
+    let steps = IoSteps::new();
+    let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+    let opening = steps.count();
+    assert_eq!(store_again(&mut store).expect("store again"), blob);
+    let trace = steps.trace();
+
+    let (mut old, mut new) = (0, 0);
+    for at in opening + 1..=trace.len() as u64 {
+        for seed in 0..8 {
+            let disk = damaged(41 + seed);
+            let steps = {
+                let disk = disk.clone();
+                IoSteps::crash_at(at, move || disk.crash())
+            };
+            let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+            // A crash at the last step, the removal of the first name of the
+            // new file, does not stop the finish.
+            let stored = store_again(&mut store);
+            assert!(steps.crashed());
+            drop(store);
+
+            let what = format!(
+                "a crash at step {at} ({:?}) of storing a damaged blob again, seed {seed}",
+                trace[at as usize - 1]
+            );
+            match read_all(&open_on(&disk), &blob) {
+                Ok(found) => {
+                    assert!(found == content, "{what}: wrong bytes");
+                    new += 1;
+                }
+                Err(StoreError::Corrupt(_)) => {
+                    assert!(stored.is_err(), "{what}: the blob was reported stored");
+                    old += 1;
+                }
+                Err(e) => panic!("{what} left neither copy: {e:?}"),
+            }
+            let expected = BTreeSet::from([path_of(&blob)]);
+            assert_eq!(files(&disk), expected, "{what}");
+        }
+    }
+    assert!(old > 0 && new > 0, "old copies {old}, new copies {new}");
 }
 
 #[test]

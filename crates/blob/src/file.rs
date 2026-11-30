@@ -8,15 +8,21 @@
 //! content as 64 lowercase hex digits, a dash, and the length of the content
 //! in decimal.
 //!
-//! Two kinds of temporary file exist. A blob being written is gathered in
-//! `write-<id>.tmp` in the store's own directory, where `<id>` is the number
-//! of the write as twenty decimal digits. A blob being finished is written
-//! in its subdirectory as `incoming.tmp` and renamed when it is complete.
-//! The store touches no other file.
+//! A blob being written is a file called `write-<id>.tmp` in the store's
+//! own directory, where `<id>` is the number of the write as twenty decimal
+//! digits. It is laid out as a blob file from its first byte on. When it is
+//! complete it is given its final name in its subdirectory as a second
+//! name, a hard link, and then loses its first name. A blob that replaces a
+//! damaged copy is given the second name `incoming.tmp` and renamed over
+//! the copy. The store touches no other file.
 //!
-//! The content is gathered in the store's directory and then copied into
-//! the subdirectory because the name is not known until the last byte has
-//! been hashed, and a file can only be renamed within one directory.
+//! The blob is written in the store's directory because its name, and so
+//! its subdirectory, is not known until the last byte has been hashed. It is
+//! linked into the subdirectory rather than moved there so that its first
+//! name stays until the subdirectory has been synced: as long as it is
+//! there, a finish may have been cut short (see Opening). The store
+//! therefore needs a directory that can link files, see
+//! [`Dir::link_into`].
 //!
 //! # Format
 //!
@@ -43,13 +49,16 @@
 //!
 //! # Writing
 //!
-//! `write` appends to the gathering file and feeds the hash. `finish`
-//! copies the gathered bytes into `incoming.tmp` in the right subdirectory,
-//! checking that they read back as they were written, syncs that file,
-//! renames it to its final name and syncs the subdirectory. Only then does
-//! it return the name. If a file of that name is already there and reads
-//! back intact from end to end, the new copy is dropped; a damaged one is
-//! replaced by the new copy.
+//! `write` puts each piece of content where it belongs in the file, and
+//! feeds the hash. `finish` reads the content back, checking that it reads
+//! back as it was written, and writes the checksum of each chunk and then
+//! the header, which need the hash. It syncs the file, links it into the
+//! right subdirectory under its final name, syncs the subdirectory and
+//! removes the file's first name. Only then does it return the name. Every
+//! byte of the file is written once. If a file of that name is already
+//! there and reads back intact from end to end, the new copy is dropped; a
+//! damaged one is replaced by the new copy, by a rename, so that a crash
+//! leaves one or the other.
 //!
 //! # Reading
 //!
@@ -68,8 +77,8 @@
 //! # Opening
 //!
 //! Opening obtains the 256 subdirectories, removes temporary files left
-//! behind and syncs the store's directory. If a gathering file was left
-//! behind, a `finish` may have been cut short between its rename and the
+//! behind and syncs the store's directory. If a blob being written was left
+//! behind, a `finish` may have been cut short between its link and the
 //! sync of its subdirectory, so every subdirectory is synced. After opening,
 //! every blob the store reports as held is durable.
 //!
@@ -102,7 +111,9 @@ const VERSION: u32 = 1;
 const HEADER: usize = 52;
 /// The number of content bytes that share one checksum.
 const CHUNK: usize = 65536;
-/// The name of a blob file being written in its subdirectory.
+/// The name a new blob file is given in its subdirectory when it replaces a
+/// damaged one, until it is renamed over it. Opening removes a file of this
+/// name.
 const INCOMING: &str = "incoming.tmp";
 const SHARDS: usize = 256;
 
@@ -207,6 +218,16 @@ fn file_len(len: u64) -> u64 {
     HEADER as u64 + len + 4 * chunk_count(len)
 }
 
+/// Where content byte `at` is in a blob file.
+fn file_offset(at: u64) -> u64 {
+    HEADER as u64 + at + 4 * (at / CHUNK as u64)
+}
+
+/// The name of the subdirectory that holds a blob.
+fn shard_name(blob: &BlobRef) -> String {
+    format!("{:02x}", blob.hash[0])
+}
+
 fn header(blob: &BlobRef) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
     header[0..4].copy_from_slice(&MAGIC);
@@ -232,7 +253,8 @@ struct Staging {
     file: Box<dyn File>,
     len: u64,
     hasher: Sha256,
-    /// CRC-32C of everything written so far, to check the copy against.
+    /// CRC-32C of the content written so far, to check what reads back
+    /// against.
     crc: u32,
 }
 
@@ -280,8 +302,8 @@ impl OpenBlob {
 enum PublishError {
     /// A storage operation failed: the store stops.
     Io(io::Error),
-    /// The gathered bytes did not read back as written: this blob is lost,
-    /// the store carries on.
+    /// The content did not read back as written: this blob is lost, the
+    /// store carries on.
     Damaged(String),
 }
 
@@ -328,8 +350,8 @@ impl FileBlobStore {
             .into_iter()
             .filter(|name| is_staging_name(name))
             .collect();
-        // A gathering file still there means a finish may have been cut
-        // short after its rename, before the sync of its subdirectory.
+        // A blob being written still there means a finish may have been cut
+        // short after its link, before the sync of its subdirectory.
         let unsettled = !left_over.is_empty();
         let mut shards = Vec::with_capacity(SHARDS);
         for index in 0..SHARDS {
@@ -407,57 +429,58 @@ impl FileBlobStore {
         true
     }
 
-    /// Puts the gathered bytes of `blob` in place under its final name and
-    /// makes them durable. `staged_crc` is the checksum of what was written
-    /// to `staged`.
+    /// Completes the file `staged` of `blob`, written by write `id`, and
+    /// puts it in place under its final name, durably. `staged_crc` is the
+    /// checksum of the content written to it.
     fn publish(
         &mut self,
         blob: &BlobRef,
-        staged: &dyn File,
+        id: u64,
+        staged: &mut dyn File,
         staged_crc: u32,
     ) -> Result<(), PublishError> {
         let shard = self.shards[blob.hash[0] as usize].clone();
         let name = blob_name(blob);
-        if shard.exists(&name)? && self.intact(&*shard, &name, blob) {
+        let taken = shard.exists(&name)?;
+        if taken && self.intact(&*shard, &name, blob) {
             return Ok(());
         }
-        let mut file = shard.create(INCOMING)?;
         let head = header(blob);
         let header_crc = le_u32(&head, 48);
-        self.frame.clear();
-        self.frame.extend_from_slice(&head);
-        let mut offset = 0;
-        let mut copied = 0;
+        let mut done = 0;
         let mut check = 0;
         for index in 0..chunk_count(blob.len) {
-            let size = (blob.len - copied).min(CHUNK as u64) as usize;
-            let start = self.frame.len();
-            self.frame.resize(start + size, 0);
-            if !read_full(staged, copied, &mut self.frame[start..])? {
+            let size = (blob.len - done).min(CHUNK as u64) as usize;
+            let at = file_offset(done);
+            self.frame.resize(size, 0);
+            if !read_full(staged, at, &mut self.frame)? {
                 return Err(PublishError::Damaged(format!(
-                    "the gathered bytes of blob {blob} end after {copied} bytes"
+                    "the written bytes of blob {blob} end after {done} bytes"
                 )));
             }
-            check = crc32c_append(check, &self.frame[start..]);
-            let crc = chunk_crc(header_crc, index, &self.frame[start..]);
-            self.frame.extend_from_slice(&crc.to_le_bytes());
-            file.write_at(offset, &self.frame)?;
-            offset += self.frame.len() as u64;
-            copied += size as u64;
-            self.frame.clear();
-        }
-        if !self.frame.is_empty() {
-            file.write_at(offset, &self.frame)?;
-            self.frame.clear();
+            check = crc32c_append(check, &self.frame);
+            let crc = chunk_crc(header_crc, index, &self.frame);
+            staged.write_at(at + size as u64, &crc.to_le_bytes())?;
+            done += size as u64;
         }
         if check != staged_crc {
             return Err(PublishError::Damaged(format!(
-                "the gathered bytes of blob {blob} did not read back as they were written"
+                "the written bytes of blob {blob} did not read back as they were written"
             )));
         }
-        file.sync()?;
-        drop(file);
-        shard.rename(INCOMING, &name)?;
+        staged.write_at(0, &head)?;
+        staged.sync()?;
+        if taken {
+            // The copy there is damaged, or could not be read. The new one
+            // replaces it in one step, so that a crash leaves one or the
+            // other under the name: the old one may be whole after all.
+            self.root
+                .link_into(&staging_name(id), &shard_name(blob), INCOMING)?;
+            shard.rename(INCOMING, &name)?;
+        } else {
+            self.root
+                .link_into(&staging_name(id), &shard_name(blob), &name)?;
+        }
         shard.sync()?;
         // A file of this name may have been open for reading; it is gone now.
         *self.open.get_mut() = None;
@@ -595,9 +618,19 @@ impl BlobStore for FileBlobStore {
         if data.is_empty() {
             return Ok(());
         }
-        if let Err(e) = staging.file.write_at(staging.len, data) {
-            self.failed = true;
-            return Err(e.into());
+        // Each piece goes where it will stay: around the checksums of the
+        // chunks, which `finish` fills in.
+        let mut at = staging.len;
+        let mut rest = data;
+        while !rest.is_empty() {
+            let room = CHUNK - (at % CHUNK as u64) as usize;
+            let (piece, tail) = rest.split_at(room.min(rest.len()));
+            if let Err(e) = staging.file.write_at(file_offset(at), piece) {
+                self.failed = true;
+                return Err(e.into());
+            }
+            at += piece.len() as u64;
+            rest = tail;
         }
         staging.hasher.update(data);
         staging.crc = crc32c_append(staging.crc, data);
@@ -608,31 +641,29 @@ impl BlobStore for FileBlobStore {
     /// Makes the blob durable under its name and returns the name.
     ///
     /// An id that is not in progress is [`StoreError::Invalid`]. If the
-    /// gathered bytes do not read back as they were written, the blob is
+    /// written bytes do not read back as they were written, the blob is
     /// dropped with [`StoreError::Corrupt`] and the store carries on.
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
         if self.failed {
             return Err(stopped());
         }
-        let Some(staging) = self.writes.remove(&id.0) else {
+        let Some(mut staging) = self.writes.remove(&id.0) else {
             return Err(unknown(id));
         };
         let blob = BlobRef {
             hash: staging.hasher.finalize().into(),
             len: staging.len,
         };
-        let published = self.publish(&blob, &*staging.file, staging.crc);
+        let published = self.publish(&blob, id.0, &mut *staging.file, staging.crc);
         drop(staging.file);
         match published {
             Ok(()) => {
-                // Best effort: a gathering file that stays is removed at the
+                // Best effort: a first name that stays is removed at the
                 // next open.
                 let _ = remove_if_present(&*self.root, &staging_name(id.0));
                 Ok(blob)
             }
             Err(PublishError::Damaged(what)) => {
-                let shard = &self.shards[blob.hash[0] as usize];
-                let _ = remove_if_present(&**shard, INCOMING);
                 let _ = remove_if_present(&*self.root, &staging_name(id.0));
                 Err(StoreError::Corrupt(what))
             }
@@ -643,7 +674,7 @@ impl BlobStore for FileBlobStore {
         }
     }
 
-    /// Abandons a blob being written and removes what was gathered. An id
+    /// Abandons a blob being written and removes what was written. An id
     /// that is not in progress is ignored.
     fn abort(&mut self, id: BlobWriteId) {
         if let Some(staging) = self.writes.remove(&id.0) {
@@ -693,6 +724,7 @@ impl BlobStore for FileBlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use zr_base::Rng;
     use zr_io::{SimClock, SimDisk};
 
@@ -794,6 +826,133 @@ mod tests {
         covered.extend_from_slice(&1u64.to_le_bytes());
         covered.extend_from_slice(second);
         assert_eq!(file[second_at + 100..], crc32c(&covered).to_le_bytes());
+    }
+
+    /// A directory that adds up the bytes written to its files and to the
+    /// files of its subdirectories.
+    struct Counting {
+        inner: Arc<dyn Dir>,
+        written: Arc<AtomicU64>,
+    }
+
+    impl Counting {
+        fn file(&self, inner: Box<dyn File>) -> Box<dyn File> {
+            Box::new(CountingFile {
+                inner,
+                written: self.written.clone(),
+            })
+        }
+    }
+
+    impl Dir for Counting {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.file(self.inner.open(name)?))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.file(self.inner.create(name)?))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+            self.inner.link_into(name, subdir, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(Arc::new(Counting {
+                inner: self.inner.subdir(name)?,
+                written: self.written.clone(),
+            }))
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+    }
+
+    struct CountingFile {
+        inner: Box<dyn File>,
+        written: Arc<AtomicU64>,
+    }
+
+    impl File for CountingFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.written.fetch_add(data.len() as u64, Ordering::SeqCst);
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: zr_io::IoBuf) -> io::Result<()> {
+            self.written.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+    }
+
+    #[test]
+    fn each_byte_of_a_blob_is_written_once() {
+        let disk = disk();
+        let written = Arc::new(AtomicU64::new(0));
+        let dir = Arc::new(Counting {
+            inner: disk.dir("b"),
+            written: written.clone(),
+        });
+        let mut store = FileBlobStore::new(dir).unwrap();
+        for len in [3 * CHUNK + 500, CHUNK, CHUNK - 1, 1, 0] {
+            let content = pattern(len, len as u64);
+            let before = written.load(Ordering::SeqCst);
+            let blob = put(&mut store, &content);
+            let bytes = written.load(Ordering::SeqCst) - before;
+            assert_eq!(
+                bytes,
+                file_len(blob.len),
+                "a blob of {len} bytes, whose file is {} bytes long, took {bytes} bytes of writes",
+                file_len(blob.len)
+            );
+            assert_eq!(get(&store, &blob), content);
+            assert_eq!(
+                disk.read_file(&shard_path(&blob), &blob_name(&blob))
+                    .map(|file| file.len() as u64),
+                Some(file_len(blob.len))
+            );
+        }
     }
 
     #[test]

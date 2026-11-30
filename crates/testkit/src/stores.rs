@@ -1011,6 +1011,8 @@ pub enum StepKind {
     Remove,
     /// `Dir::rename`.
     Rename,
+    /// `Dir::link_into`.
+    Link,
     /// `Dir::sync`.
     DirSync,
     /// `Dir::subdir`.
@@ -1051,11 +1053,11 @@ struct StepState {
 /// Counts the operations that change storage, made through the directories
 /// it wraps, and can interfere at a chosen one.
 ///
-/// A step is one call of `Dir::create`, `remove`, `rename`, `sync`, `subdir`
-/// or `begin_prepare`, or of `File::write_at`, `sync`, `set_len` or
-/// `begin_write_sync`, on a wrapped directory or on a file or directory
-/// obtained from one. Steps are numbered from 1. Calls that only read are
-/// not counted.
+/// A step is one call of `Dir::create`, `remove`, `rename`, `link_into`,
+/// `sync`, `subdir` or `begin_prepare`, or of `File::write_at`, `sync`,
+/// `set_len` or `begin_write_sync`, on a wrapped directory or on a file or
+/// directory obtained from one. Steps are numbered from 1. Calls that only
+/// read are not counted.
 ///
 /// Clones share the same count. A typical crash test runs a scenario once
 /// under [`IoSteps::new`] to learn how many steps it takes, then runs it
@@ -1236,6 +1238,11 @@ impl Dir for StepDir {
         self.inner.rename(from, to)
     }
 
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.steps.step(StepKind::Link)?;
+        self.inner.link_into(name, subdir, to)
+    }
+
     fn sync(&self) -> io::Result<()> {
         self.steps.step(StepKind::DirSync)?;
         self.inner.sync()
@@ -1324,6 +1331,8 @@ mod tests {
         assert_eq!(dir.list().unwrap(), vec!["b".to_string()]);
         let sub = dir.subdir("inner").unwrap();
         drop(sub.create("c").unwrap());
+        dir.link_into("b", "inner", "d").unwrap();
+        assert!(sub.exists("d").unwrap());
         dir.remove("b").unwrap();
         assert_eq!(
             steps.trace(),
@@ -1336,10 +1345,11 @@ mod tests {
                 StepKind::DirSync,
                 StepKind::Subdir,
                 StepKind::Create,
+                StepKind::Link,
                 StepKind::Remove,
             ]
         );
-        assert_eq!(steps.count(), 9);
+        assert_eq!(steps.count(), 10);
         assert!(!steps.crashed());
     }
 

@@ -10,9 +10,9 @@ pub type IoBuf = Vec<u8>;
 
 /// A flat directory of files.
 ///
-/// Changes to the directory itself (creating, removing and renaming files)
-/// are durable only after [`Dir::sync`] returns. File names are single path
-/// components; see [`check_name`].
+/// Changes to the directory itself (creating, removing, renaming and
+/// linking files) are durable only after [`Dir::sync`] returns. File names
+/// are single path components; see [`check_name`].
 pub trait Dir: Send + Sync + 'static {
     /// The names of the files in the directory, in no particular order.
     fn list(&self) -> io::Result<Vec<String>>;
@@ -32,7 +32,24 @@ pub trait Dir: Send + Sync + 'static {
     /// Renames a file, replacing any file already at `to` atomically.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
 
-    /// Makes creations, removals and renames so far durable.
+    /// Gives the file `name` a second name, `to`, in `subdir`, a
+    /// subdirectory of this directory: a hard link. Both names stand for the
+    /// same file until one of them is removed. Fails if `name` or `subdir`
+    /// does not exist, and if `to` is taken. The new name is durable only
+    /// after `subdir` is synced.
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], for a
+    /// directory that cannot give a file a second name.
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        let _ = (name, subdir, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory cannot give a file a second name",
+        ))
+    }
+
+    /// Makes the changes to this directory so far durable: files created,
+    /// removed, renamed, or linked into it.
     fn sync(&self) -> io::Result<()>;
 
     /// A directory inside this one, created if it does not exist.

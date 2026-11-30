@@ -243,6 +243,13 @@ impl Dir for StdDir {
         fs::rename(self.path.join(from), self.path.join(to))
     }
 
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        check_name(name)?;
+        check_name(subdir)?;
+        check_name(to)?;
+        fs::hard_link(self.path.join(name), self.path.join(subdir).join(to))
+    }
+
     fn sync(&self) -> io::Result<()> {
         sync_dir(&self.path, self.opts.sync)
     }
@@ -573,6 +580,41 @@ mod tests {
         assert!(dir.open("b").is_err());
         assert!(dir.open("../escape").is_err());
         drop(a);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_gets_a_second_name_in_a_subdirectory() {
+        let root = temp_dir("link");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let sub = dir.subdir("inner").unwrap();
+        let mut a = dir.create("a").unwrap();
+        a.write_at(0, b"shared").unwrap();
+        a.sync().unwrap();
+        dir.link_into("a", "inner", "b").unwrap();
+        sub.sync().unwrap();
+        a.write_at(0, b"S").unwrap();
+        let b = sub.open("b").unwrap();
+        let mut buf = [0u8; 6];
+        assert_eq!(b.read_at(0, &mut buf).unwrap(), 6);
+        assert_eq!(&buf, b"Shared", "both names stand for the same file");
+        dir.remove("a").unwrap();
+        assert_eq!(b.len().unwrap(), 6);
+        assert!(sub.exists("b").unwrap());
+        drop(dir.create("c").unwrap());
+        assert_eq!(
+            dir.link_into("c", "inner", "b").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            dir.link_into("a", "inner", "d").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(dir.link_into("c", "missing", "d").is_err());
+        assert!(dir.link_into("c", "..", "d").is_err());
+        assert!(dir.link_into("c", "inner", "../d").is_err());
+        assert_eq!(sub.list().unwrap(), vec!["b".to_string()]);
+        drop((a, b));
         fs::remove_dir_all(&root).unwrap();
     }
 

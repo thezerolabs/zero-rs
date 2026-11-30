@@ -663,6 +663,32 @@ impl Dir for SimDir {
         Ok(())
     }
 
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        check_name(name)?;
+        check_name(subdir)?;
+        check_name(to)?;
+        let mut d = self.disk.lock();
+        let Some(id) = d
+            .dirs
+            .get(&self.path)
+            .and_then(|x| x.current.get(name))
+            .copied()
+        else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let Some(dir) = d.dirs.get_mut(&format!("{}/{}", self.path, subdir)) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        if dir.current.contains_key(to) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // The new name is a change of the subdirectory, made durable by its
+        // sync, and the file lives on while any durable name stands for it.
+        dir.current.insert(to.to_string(), id);
+        dir.ops.push(DirOp::Create(to.to_string(), id));
+        Ok(())
+    }
+
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
         d.stats.dir_syncs += 1;
@@ -971,6 +997,71 @@ mod tests {
             }
         }
         assert_eq!(outcomes, every);
+    }
+
+    #[test]
+    fn a_second_name_in_a_subdirectory_stands_for_the_same_file() {
+        let (disk, _) = disk(6);
+        let dir = disk.dir("p");
+        let sub = dir.subdir("s").unwrap();
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, b"shared").unwrap();
+        dir.link_into("a", "s", "b").unwrap();
+        assert_eq!(disk.read_file("p/s", "b").as_deref(), Some(&b"shared"[..]));
+        f.write_at(0, b"S").unwrap();
+        assert_eq!(disk.read_file("p/s", "b").as_deref(), Some(&b"Shared"[..]));
+        dir.remove("a").unwrap();
+        assert_eq!(disk.read_file("p/s", "b").as_deref(), Some(&b"Shared"[..]));
+        assert_eq!(
+            dir.link_into("a", "s", "c").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        drop(dir.create("d").unwrap());
+        assert_eq!(
+            dir.link_into("d", "s", "b").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists,
+            "a name that is taken stays as it was"
+        );
+        assert_eq!(
+            dir.link_into("d", "missing", "b").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(dir.link_into("d", "s", "../b").is_err());
+        assert_eq!(sub.list().unwrap(), vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn a_second_name_survives_a_crash_on_its_own_and_keeps_the_file_alive() {
+        let mut outcomes = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let sub = dir.subdir("s").unwrap();
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, b"content").unwrap();
+            f.sync().unwrap();
+            dir.link_into("a", "s", "b").unwrap();
+            let synced = seed % 2 == 0;
+            if synced {
+                sub.sync().unwrap();
+                assert_eq!(disk.durable_names("p/s"), vec!["b".to_string()]);
+            }
+            disk.crash();
+            let a = disk.read_file("p", "a");
+            let b = disk.read_file("p/s", "b");
+            for found in [&a, &b].into_iter().flatten() {
+                assert_eq!(found, b"content", "seed {seed}");
+            }
+            if synced {
+                assert!(b.is_some(), "seed {seed}: a synced link survives");
+            }
+            outcomes.insert((a.is_some(), b.is_some()));
+        }
+        assert_eq!(
+            outcomes.len(),
+            4,
+            "each name survives on its own: {outcomes:?}"
+        );
     }
 
     #[test]
