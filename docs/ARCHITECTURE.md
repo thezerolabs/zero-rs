@@ -194,9 +194,11 @@ connection. On Darwin and the BSDs the first edge thread serves HTTP/3
 
 The edge threads share one memory budget for what connections hold for
 their clients between calls: request bodies still arriving, HTTP/2 and
-HTTP/3 stream buffers, and output the client has not taken. Past it, a
-request whose body is arriving is answered 503 and output that does not fit
-is given up (D213).
+HTTP/3 stream buffers, WebSocket messages and MQTT packets still arriving,
+the content of mail being received, and output the client has not taken.
+Past it, a request whose body is arriving is answered 503, output that does
+not fit is given up, a WebSocket is closed with 1013, a mail message is
+answered 452 and an MQTT connection is closed (D213, D242).
 
 What a connection speaks is decided by its listener:
 

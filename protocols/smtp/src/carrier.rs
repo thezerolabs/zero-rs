@@ -3,15 +3,15 @@
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos};
 use zr_gateway::{
-    Carrier, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId, StreamId,
-    StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId,
+    StreamId, StreamKind,
 };
 
 use crate::address;
 use crate::auth::{self, AuthError, Mechanism};
 use crate::command::{self, Command, CommandError, Offers};
 use crate::config::SmtpConfig;
-use crate::data::{Body, Unstuffer};
+use crate::data::{Body, Dropped, Unstuffer};
 use crate::envelope;
 use crate::line::{LineEnd, LineReader};
 use crate::reply;
@@ -22,6 +22,10 @@ const READ_CHUNK: usize = 8 * 1024;
 /// The code given to `Connection::close` when the connection is given up
 /// rather than ended cleanly.
 const ABANDONED: u64 = 1;
+
+/// Why a connection is given up when the server's memory budget has no
+/// room for what it holds, once the content of a message is let go.
+const SHORT_OF_MEMORY: &[u8] = b"the server is short of memory";
 
 /// By how many bytes the SIZE and 8BITMIME extensions let a MAIL command
 /// grow: 26 and 17.
@@ -231,6 +235,9 @@ pub struct SmtpCarrier {
     /// The request the gateway has yet to answer, while a message is being
     /// stored or decided.
     waiting: RequestId,
+    /// What the carrier holds for the client between calls, charged to the
+    /// server's memory budget (D213, D242).
+    charge: Charge,
     /// The server is shutting down while the gateway has a message. The
     /// client is told so once it has the reply to that message.
     leaving: bool,
@@ -276,6 +283,7 @@ impl SmtpCarrier {
             stall: None,
             requests: 0,
             waiting: 0,
+            charge: Charge::new(),
             leaving: false,
         }
     }
@@ -701,8 +709,10 @@ impl SmtpCarrier {
     /// Handles the end of the mail data: the message is complete.
     fn on_message(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         let body = std::mem::replace(&mut self.body, Body::new(0));
-        let Some(content) = body.into_content() else {
-            return self.conclude(conn, reply::TOO_BIG, now);
+        let content = match body.into_content() {
+            Ok(content) => content,
+            Err(Dropped::TooBig) => return self.conclude(conn, reply::TOO_BIG, now),
+            Err(Dropped::NoRoom) => return self.conclude(conn, reply::NO_ROOM, now),
         };
         let request = self.next_request();
         // The mail is stored as any blob is: the gateway's checks see the
@@ -874,6 +884,28 @@ impl SmtpCarrier {
         }
     }
 
+    /// The bytes the carrier holds for the client: the content of the
+    /// message being read, the command line so far, input kept while
+    /// reading is held back, and output the connection has not taken.
+    fn holds(&self) -> usize {
+        self.body.held() + self.lines.held() + self.carry.len() + self.out.pending()
+    }
+
+    /// Charges what the carrier holds to the server's memory budget, at the
+    /// end of each call. If the budget has no room, the content of the
+    /// message being read is let go, and the message is turned down at its
+    /// end with a 452 reply. If that is not enough, the connection is given
+    /// up.
+    fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
+        if self.phase == Phase::Done || self.charge.hold(gateway.budget(), self.holds()) {
+            return;
+        }
+        self.body.starve();
+        if !self.charge.hold(gateway.budget(), self.holds()) {
+            self.abandon(conn, SHORT_OF_MEMORY);
+        }
+    }
+
     /// Gives the connection up, without sending what is queued.
     fn abandon(&mut self, conn: &mut dyn Connection, why: &[u8]) {
         if self.phase != Phase::Done {
@@ -895,6 +927,7 @@ impl SmtpCarrier {
         self.to = Vec::new();
         self.body = Body::new(0);
         self.stall = None;
+        self.charge.shrink(0);
     }
 }
 
@@ -974,6 +1007,7 @@ impl Carrier for SmtpCarrier {
         }
         self.expire(conn, now);
         self.pump(conn, gateway, now);
+        self.charge_held(conn, gateway);
     }
 
     fn deliver(
@@ -1012,6 +1046,7 @@ impl Carrier for SmtpCarrier {
             self.leave(conn, now);
         }
         self.pump(conn, gateway, now);
+        self.charge_held(conn, gateway);
     }
 
     fn next_timeout(&self) -> Option<Nanos> {
@@ -1059,6 +1094,7 @@ impl Carrier for SmtpCarrier {
                 self.started = true;
                 self.leave(conn, now);
                 self.pump(conn, gateway, now);
+                self.charge_held(conn, gateway);
                 true
             }
         }

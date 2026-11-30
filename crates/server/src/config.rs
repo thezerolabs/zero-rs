@@ -155,14 +155,17 @@ pub struct ServerConfig {
     /// Past it, a new TCP connection is closed as soon as it is accepted and
     /// a new HTTP/3 client is refused.
     pub max_connections: usize,
-    /// The most bytes the HTTP and native connections may hold together for
-    /// their clients, across every edge: the bodies of requests still
-    /// arriving, uploads among them, and output waiting for clients that
+    /// The most bytes the connections may hold together for their clients,
+    /// across every edge: the bodies of requests still arriving, uploads
+    /// among them, WebSocket messages and MQTT packets still arriving, the
+    /// content of mail being received, and output waiting for clients that
     /// read slowly. What would take the total past it is refused in its
     /// protocol's words: a request whose body is arriving is answered 503,
     /// an HTTP/2 or HTTP/3 stream that would hold more is reset, an
-    /// HTTP/1.1 connection whose output does not fit is closed, and a native
-    /// connection is told `Overloaded` and closed. Connections give the
+    /// HTTP/1.1 connection whose output does not fit is closed, a native
+    /// connection is told `Overloaded` and closed, a WebSocket is closed
+    /// with 1013 (try again later), a mail message is answered 452 at its
+    /// end, and an MQTT connection is closed. Connections give the
     /// bytes back as they send them and when they end. What a connection
     /// holds only while its edge works on it is not counted, so each edge
     /// may go past the budget by what one connection takes in or is given

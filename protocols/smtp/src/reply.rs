@@ -30,6 +30,8 @@ pub(crate) const START_INPUT: &[u8] = b"354 Start mail input; end with <CRLF>.<C
 pub(crate) const LOCAL_ERROR: &[u8] =
     b"451 4.3.0 Requested action aborted: local error in processing\r\n";
 pub(crate) const TOO_MANY_RECIPIENTS: &[u8] = b"452 4.5.3 Too many recipients\r\n";
+/// The server's memory budget had no room for the content of a message.
+pub(crate) const NO_ROOM: &[u8] = b"452 4.3.1 Insufficient system storage\r\n";
 pub(crate) const UNRECOGNIZED: &[u8] = b"500 5.5.2 Syntax error, command unrecognized\r\n";
 pub(crate) const BAD_CHARACTER: &[u8] = b"500 5.5.2 Syntax error, invalid character\r\n";
 pub(crate) const LINE_TOO_LONG: &[u8] = b"500 5.5.2 Line too long\r\n";

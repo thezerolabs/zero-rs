@@ -11,6 +11,18 @@ pub(crate) struct Body {
     limit: usize,
     /// The content outgrew the limit and was dropped.
     over: bool,
+    /// The server's memory budget had no room for the content, so it was
+    /// dropped.
+    starved: bool,
+}
+
+/// Why the content of a message was not kept.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// It outgrew the limit on the size of a message.
+    TooBig,
+    /// The server's memory budget had no room for it.
+    NoRoom,
 }
 
 impl Body {
@@ -20,13 +32,29 @@ impl Body {
             data: Vec::new(),
             limit,
             over: false,
+            starved: false,
         }
+    }
+
+    /// The bytes of content kept so far.
+    pub(crate) fn held(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Drops the content kept so far, and keeps nothing more: the server
+    /// has no room for it. The rest of the message is still read, to find
+    /// its end, where it is turned down.
+    pub(crate) fn starve(&mut self) {
+        if !self.over {
+            self.starved = true;
+        }
+        self.data = Vec::new();
     }
 
     /// Adds content. Once the content is longer than the limit, what was
     /// kept is dropped and nothing more is kept.
     fn push(&mut self, bytes: &[u8]) {
-        if self.over {
+        if self.over || self.starved {
             return;
         }
         let needed = self.data.len() + bytes.len();
@@ -45,9 +73,15 @@ impl Body {
         self.data.extend_from_slice(bytes);
     }
 
-    /// The content, or `None` if it outgrew the limit.
-    pub(crate) fn into_content(self) -> Option<Vec<u8>> {
-        (!self.over).then_some(self.data)
+    /// The content, or why it was not kept.
+    pub(crate) fn into_content(self) -> Result<Vec<u8>, Dropped> {
+        if self.over {
+            Err(Dropped::TooBig)
+        } else if self.starved {
+            Err(Dropped::NoRoom)
+        } else {
+            Ok(self.data)
+        }
     }
 }
 
@@ -282,7 +316,7 @@ mod tests {
         assert_eq!(reader.feed(&[b'x'; 1000], &mut body), (1000, false));
         assert_eq!(body.data.capacity(), 0);
         assert_eq!(reader.feed(b"\r\n.\r\nNOOP\r\n", &mut body), (5, true));
-        assert_eq!(body.into_content(), None);
+        assert_eq!(body.into_content(), Err(Dropped::TooBig));
 
         // Stuffed dots do not count.
         let mut body = Body::new(4);
@@ -294,6 +328,29 @@ mod tests {
         let mut reader = Unstuffer::new();
         assert_eq!(reader.feed(b".\r\n", &mut body), (3, true));
         assert_eq!(body.into_content().unwrap(), b"");
+    }
+
+    #[test]
+    fn content_the_server_has_no_room_for_is_dropped_and_its_end_still_found() {
+        let mut body = Body::new(100);
+        let mut reader = Unstuffer::new();
+        assert_eq!(reader.feed(b"12345678\r\n", &mut body), (10, false));
+        assert_eq!(body.held(), 10);
+        body.starve();
+        assert_eq!(body.held(), 0);
+        assert_eq!(body.data.capacity(), 0);
+        assert_eq!(reader.feed(b"more\r\n", &mut body), (6, false));
+        assert_eq!(body.held(), 0);
+        assert_eq!(reader.feed(b".\r\n", &mut body), (3, true));
+        assert_eq!(body.into_content(), Err(Dropped::NoRoom));
+
+        // Content that is already too big stays too big.
+        let mut body = Body::new(4);
+        let mut reader = Unstuffer::new();
+        assert_eq!(reader.feed(b"12345678\r\n", &mut body), (10, false));
+        body.starve();
+        assert_eq!(reader.feed(b".\r\n", &mut body), (3, true));
+        assert_eq!(body.into_content(), Err(Dropped::TooBig));
     }
 
     #[test]

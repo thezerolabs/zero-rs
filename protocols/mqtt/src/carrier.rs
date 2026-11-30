@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use zr_core::{Nanos, RefusalCode};
 use zr_gateway::{
-    Carrier, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId, StreamId,
-    StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId,
+    StreamId, StreamKind,
 };
 
 use crate::binding::{self, Target};
@@ -27,6 +27,10 @@ const KEEP_CAPACITY: usize = 64 * 1024;
 /// The code given to `Connection::close` when the connection is given up
 /// rather than ended cleanly.
 const ABANDONED: u64 = 1;
+
+/// Why a connection is given up when the server's memory budget has no
+/// room for what it holds.
+const SHORT_OF_MEMORY: &[u8] = b"the server is short of memory";
 
 /// The low bits of a request id say what kind of request it is, so a reply
 /// finds its handling without a lookup.
@@ -248,6 +252,9 @@ pub struct MqttCarrier {
     /// SUBSCRIBE packets waiting for outcomes.
     subacks: BTreeMap<u64, PendingSuback>,
     next_suback: u64,
+    /// What the carrier holds for the client between calls, charged to the
+    /// server's memory budget (D213, D242).
+    charge: Charge,
 }
 
 impl MqttCarrier {
@@ -277,6 +284,7 @@ impl MqttCarrier {
             by_key: BTreeMap::new(),
             subacks: BTreeMap::new(),
             next_suback: 0,
+            charge: Charge::new(),
         }
     }
 
@@ -864,6 +872,22 @@ impl MqttCarrier {
         message
     }
 
+    /// The bytes the carrier holds for the client: the part of a packet
+    /// that has arrived, input kept while reading is held back, and output
+    /// the connection has not taken.
+    fn holds(&self) -> usize {
+        self.decoder.held() + self.carry.len() + self.out.pending()
+    }
+
+    /// Charges what the carrier holds to the server's memory budget, at the
+    /// end of each call. If the budget has no room, the connection is given
+    /// up: MQTT 3.1.1 has no way to tell a client to slow down.
+    fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
+        if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
+            self.abandon(conn, SHORT_OF_MEMORY);
+        }
+    }
+
     /// Gives the connection up, without sending what is queued.
     fn abandon(&mut self, conn: &mut dyn Connection, why: &[u8]) {
         if self.phase != Phase::Done {
@@ -885,6 +909,7 @@ impl MqttCarrier {
         self.subscriptions.clear();
         self.by_key.clear();
         self.subacks.clear();
+        self.charge.shrink(0);
     }
 }
 
@@ -935,6 +960,7 @@ impl Carrier for MqttCarrier {
         }
         self.expire(conn, now);
         self.pump(conn, gateway, now);
+        self.charge_held(conn, gateway);
     }
 
     fn deliver(
@@ -962,6 +988,7 @@ impl Carrier for MqttCarrier {
             self.last_heard = now;
         }
         self.pump(conn, gateway, now);
+        self.charge_held(conn, gateway);
     }
 
     fn next_timeout(&self) -> Option<Nanos> {

@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_core::{Nanos, Refusal, RefusalCode};
-use zr_gateway::{ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
+use zr_gateway::{Charge, ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
 use zr_http::{
     HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step, Version, WsAction,
     WsSession,
@@ -49,6 +49,10 @@ const SECOND: Nanos = 1_000_000_000;
 /// or the requests one WebSocket message leads to, before the handler gives
 /// up on a binding or session that keeps asking.
 const MAX_REFUSALS: usize = 1024;
+
+/// The reason a WebSocket is closed with when the server's memory budget
+/// has no room for what it holds.
+const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
 /// Limits and settings of one connection's handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -291,6 +295,9 @@ struct Events {
 /// An open WebSocket.
 struct Socket {
     socket: ServerSocket,
+    /// What the socket holds of a message that has not all arrived,
+    /// charged to the server's memory budget (D213, D242).
+    charge: Charge,
     session: Box<dyn WsSession>,
     /// The gateway request behind each request the session has open, by the
     /// session's own id.
@@ -574,6 +581,7 @@ impl GatewayHandler {
         out.push(HttpOut::Tunnel { stream, response });
         let socket = Socket {
             socket: ServerSocket::new(self.limits.max_ws_message),
+            charge: Charge::new(),
             session,
             open: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
@@ -920,6 +928,15 @@ impl HttpHandler for GatewayHandler {
                 }
                 Some(Received::Closed { .. }) => closed = true,
             }
+        }
+        // What is left of a message that has not all arrived is held until
+        // the next read. If the budget has no room for it, the client is
+        // told to try again later.
+        if !closed && !socket.charge.hold(gateway.budget(), socket.socket.held()) {
+            socket
+                .socket
+                .close(ws::close::TRY_AGAIN_LATER, SHORT_OF_MEMORY, &mut frames);
+            closed = true;
         }
         self.settle_socket(stream, socket, frames, closed, gateway, out);
     }

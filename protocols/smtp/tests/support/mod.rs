@@ -56,6 +56,10 @@ pub const TOO_MANY_ERRORS: &str =
 pub const SHUTTING_DOWN: &str =
     "421 4.3.2 mx.example Service not available, closing transmission channel\r\n";
 
+/// Its reply to a message whose content did not fit the server's memory
+/// budget.
+pub const NO_ROOM: &str = "452 4.3.1 Insufficient system storage\r\n";
+
 /// Its reply to DATA.
 pub const GO_AHEAD: &str = "354 Start mail input; end with <CRLF>.<CRLF>\r\n";
 

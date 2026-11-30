@@ -8,7 +8,9 @@ use support::*;
 use zero_rs_smtp::{COMMAND_NAME, SmtpConfig, idem_key};
 use zr_core::{BlobRef, Lsn, Position, RefusalCode};
 use zr_gateway::testing::MemConn;
-use zr_gateway::{Carrier, ConnEvent, Connection, Kind, Message, Reply, StreamId, StreamKind};
+use zr_gateway::{
+    Budget, Carrier, ConnEvent, Connection, Kind, Message, Reply, StreamId, StreamKind,
+};
 
 /// The payload of a command, parsed.
 fn payload(message: &Message) -> serde_json::Value {
@@ -1077,6 +1079,37 @@ fn what_is_turned_down_without_being_a_mistake_does_not_count() {
 // ---------------------------------------------------------------------
 // The size limit
 // ---------------------------------------------------------------------
+
+#[test]
+fn the_content_that_has_arrived_is_charged_and_answered_452_past_the_budget() {
+    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    h.gateway.budget = Budget::new(1000);
+    let line = format!("{}\r\n", "x".repeat(398));
+    h.write(line.as_bytes());
+    // What has arrived of the message is held until its end, and charged.
+    assert!(h.gateway.budget.used() >= 400);
+    h.write(line.as_bytes());
+    assert!(h.gateway.budget.used() >= 800);
+    // A third line does not fit. The content is let go, and the client is
+    // told at the end of the data, when it listens.
+    h.write(line.as_bytes());
+    assert!(h.gateway.budget.used() < 400);
+    assert_eq!(h.read(), "");
+    h.write(b".\r\n");
+    assert_eq!(h.read(), NO_ROOM);
+    assert!(h.gateway.stored.is_empty());
+    assert_eq!(h.gateway.budget.used(), 0);
+
+    // The session goes on, and the next message that fits is taken.
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    h.write(line.as_bytes());
+    h.write(b".\r\n");
+    assert_eq!(h.read(), "");
+    let (content, _) = h.settle(accepted());
+    assert_eq!(content.len(), 400);
+    assert_eq!(h.read(), ACCEPTED);
+    assert_eq!(h.gateway.budget.used(), 0);
+}
 
 #[test]
 fn a_message_over_the_limit_is_answered_552() {

@@ -13,7 +13,7 @@ use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode, Will, e
 use zero_rs_mqtt::{MqttCarrier, MqttConfig, idem_key};
 use zr_core::{IdemKey, RefusalCode, hash64};
 use zr_gateway::testing::{MemConn, Recorder};
-use zr_gateway::{Carrier, ConnEvent, Connection, Message, Reply, StreamId, StreamKind};
+use zr_gateway::{Budget, Carrier, ConnEvent, Connection, Message, Reply, StreamId, StreamKind};
 
 /// A harness with one subscription to `t/room` in place. Returns the request
 /// of the subscription too.
@@ -1143,6 +1143,38 @@ fn a_client_that_does_not_read_is_disconnected() {
     // 256 bytes fit the connection and 1024 may wait; a push is 210 bytes.
     assert!((5..=8).contains(&sent), "{sent} pushes");
     h.assert_closed("client is not reading");
+}
+
+#[test]
+fn a_packet_that_arrives_in_parts_is_charged_and_the_client_dropped_past_the_budget() {
+    let mut h = Harness::connected(MqttConfig::default());
+    h.gateway.budget = Budget::new(1000);
+    let packet = encoded(&publish("t/room", &"x".repeat(1500)));
+    // The first part of the publish is held until the rest comes, and
+    // charged.
+    h.write(&packet[..600]);
+    assert!(!h.carrier.is_done());
+    assert!(h.gateway.budget.used() >= 590);
+    // More than the budget has room for: the client is disconnected and
+    // what its connection held is let go.
+    h.write(&packet[600..1200]);
+    h.assert_closed("the server is short of memory");
+    assert_eq!(h.gateway.budget.used(), 0);
+    assert!(h.gateway.messages.is_empty());
+}
+
+#[test]
+fn output_waiting_for_a_slow_reader_is_charged() {
+    let (mut h, request) = subscribed_to_room(MqttConfig::default());
+    h.gateway.budget = Budget::new(1000);
+    h.server.set_window(100);
+    let body = "y".repeat(600);
+    h.deliver(request, push("room", &body));
+    let waiting = h.gateway.budget.used();
+    assert!(waiting >= 400, "{waiting} bytes charged");
+    h.deliver(request, push("room", &body));
+    h.assert_closed("the server is short of memory");
+    assert_eq!(h.gateway.budget.used(), 0);
 }
 
 #[test]

@@ -345,6 +345,14 @@ impl Decoder {
         matches!(self.state, State::Start)
     }
 
+    /// The bytes of the body of a packet that has not all arrived.
+    pub fn held(&self) -> usize {
+        match &self.state {
+            State::Body { body, .. } => body.len(),
+            _ => 0,
+        }
+    }
+
     /// Takes bytes from the front of `input` until they complete a packet or
     /// run out.
     ///

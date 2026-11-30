@@ -45,6 +45,9 @@ pub mod close {
     pub const MESSAGE_TOO_BIG: u16 = 1009;
     /// The endpoint met a condition it did not expect.
     pub const INTERNAL_ERROR: u16 = 1011;
+    /// The endpoint is overloaded: the other end may try again later (in
+    /// the IANA registry of close codes, not in RFC 6455 itself).
+    pub const TRY_AGAIN_LATER: u16 = 1013;
 }
 
 /// The value of `Sec-WebSocket-Accept` for a `Sec-WebSocket-Key`.
@@ -225,6 +228,12 @@ impl Decoder {
     /// nothing more will come out.
     pub fn is_closed(&self) -> bool {
         self.closed || self.failed.is_some()
+    }
+
+    /// The bytes of payload the decoder holds: the part of a message, or of
+    /// a control frame, that has arrived and is not yet complete.
+    pub fn held(&self) -> usize {
+        self.message.len() + self.control.len()
     }
 
     /// Reads from `input`, moving it past what was used, until one thing is
@@ -675,6 +684,13 @@ impl ServerSocket {
     /// Whether this end has sent a Close frame.
     pub fn close_sent(&self) -> bool {
         self.close_sent
+    }
+
+    /// The bytes the client sent that are held until a message is
+    /// complete. Frames for the client are not held here: they are appended
+    /// to the caller's buffer as they are made.
+    pub fn held(&self) -> usize {
+        self.decoder.held()
     }
 
     /// Whether the WebSocket is over: the client's Close was read, or it

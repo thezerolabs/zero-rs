@@ -39,6 +39,11 @@ impl LineReader {
         self.limit = limit;
     }
 
+    /// The bytes of the line so far.
+    pub(crate) fn held(&self) -> usize {
+        self.buf.len()
+    }
+
     /// Reads `input` up to the end of the line. Returns how much of `input`
     /// was read and how the line ended, if it did. After an end, call
     /// [`LineReader::take`] before feeding more.

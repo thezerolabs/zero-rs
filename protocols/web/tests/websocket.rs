@@ -10,7 +10,7 @@ use support::*;
 use zero_rs_web::ws::{self, Opcode, WsEvent};
 use zero_rs_web::{Router, WebLimits};
 use zr_core::{IdemKey, Refusal, RefusalCode};
-use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
+use zr_gateway::{Budget, ConnInfo, Kind, Message, Outbound, Reply, codec};
 use zr_http::{
     HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step, Version, WsAction,
     WsSession,
@@ -842,6 +842,54 @@ fn pings_are_answered_and_fragments_joined_however_the_bytes_arrive() {
     }
     check(bytes.chunks(1).collect());
     check(bytes.chunks(7).collect());
+}
+
+#[test]
+fn a_message_that_arrives_in_parts_is_charged_until_it_is_whole() {
+    let mut f = Fixture::plain();
+    f.gateway.budget = Budget::new(1000);
+    open(&mut f, 1);
+    let mut first = Vec::new();
+    ws::encode_frame(&mut first, false, Opcode::Binary, &[7; 600], Some(MASK));
+    assert!(f.tunnel(1, &first).is_empty());
+    // The part the server holds until the rest comes is charged.
+    assert_eq!(f.gateway.budget.used(), 600);
+
+    // With a second part the message would not fit: the WebSocket is
+    // closed, as one whose client should try again later, and what it
+    // held is let go.
+    let mut second = Vec::new();
+    ws::encode_frame(
+        &mut second,
+        false,
+        Opcode::Continuation,
+        &[7; 600],
+        Some(MASK),
+    );
+    let out = f.tunnel(1, &second);
+    assert_eq!(closed_with(&out, 1).0, Some(ws::close::TRY_AGAIN_LATER));
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn a_whole_message_holds_nothing_once_it_is_handed_on() {
+    let mut f = Fixture::plain();
+    f.gateway.budget = Budget::new(1000);
+    open(&mut f, 1);
+    let command = Message::command(7, "open", "acct-1", "a payload");
+    let wire = wire(&command);
+    let (head, tail) = wire.split_at(wire.len() / 2);
+    assert!(f.tunnel(1, head).is_empty());
+    assert!(f.gateway.budget.used() > 0);
+    assert!(f.tunnel(1, tail).is_empty());
+    assert_eq!(f.gateway.budget.used(), 0);
+    assert_eq!(f.gateway.take().len(), 1);
+    // The charge goes when the WebSocket does.
+    assert!(f.tunnel(1, head).is_empty());
+    assert!(f.gateway.budget.used() > 0);
+    f.closed(1);
+    assert_eq!(f.gateway.budget.used(), 0);
 }
 
 #[test]
