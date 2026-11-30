@@ -42,8 +42,9 @@ The log holds facts, not commands (fixed rule 6). Replay is `apply` over the
 facts, so a change to `decide` never changes the past.
 
 This crate also defines the interfaces of everything that stores something:
-`Log`, `LogReader`, `SnapshotStore`, `ViewStore`, `BlobStore` and `Sink`. It
-does no I/O and reads no clock.
+`Log`, `LogReader`, `SnapshotStore`, `ViewStore` and the `ViewReader` that
+reads a view while it is written, `BlobStore` and `Sink`. It does no I/O and
+reads no clock.
 
 ## Below the engine
 
