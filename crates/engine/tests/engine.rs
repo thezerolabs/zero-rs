@@ -689,10 +689,64 @@ fn a_full_engine_says_so_and_refuses() {
     log.hold(false);
     let out = settle(&mut e);
     assert_eq!(out.len(), 5);
-    assert_eq!(out[3], (4, Outcome::Refused(Refusal::overloaded(7))));
-    assert_eq!(out[4], (5, Outcome::Refused(Refusal::overloaded(7))));
+    // The refusals rest on nothing that is not durable, so they come out
+    // ahead of the commands that wait for the disk (D158).
+    assert_eq!(out[0], (4, Outcome::Refused(Refusal::overloaded(7))));
+    assert_eq!(out[1], (5, Outcome::Refused(Refusal::overloaded(7))));
     assert!(e.can_accept());
     assert_eq!(e.stats().refused, 2);
+}
+
+#[test]
+fn a_refusal_does_not_wait_for_the_disk_but_a_repeat_does() {
+    let log = MemLog::new();
+    let cfg = EngineConfig {
+        max_waiting: 2,
+        retry_after_ms: 7,
+        ..EngineConfig::default()
+    };
+    let mut e = open_with(&log, cfg);
+    let key = Some(IdemKey(9));
+    e.command(1, &Caller::key(b"a"), key, Command::Deposit(5));
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, 5))]);
+    // The next command waits for a sync that does not come yet.
+    log.hold(true);
+    deposit(&mut e, 2, b"a", 1);
+    e.tick();
+    // A command refused for want of room says nothing about the state and
+    // comes out at once. A repeat of the first command is an answer, so it
+    // waits for the command decided before it, though its own is durable.
+    e.command(3, &Caller::key(b"a"), key, Command::Deposit(5));
+    deposit(&mut e, 4, b"a", 1);
+    assert_eq!(
+        drain(&mut e),
+        vec![(4, Outcome::Refused(Refusal::overloaded(7)))]
+    );
+    log.hold(false);
+    assert_eq!(
+        settle(&mut e),
+        vec![(2, accepted(2, 6)), (3, duplicate(1, 5))]
+    );
+}
+
+#[test]
+fn a_subscription_that_is_cut_gets_none_of_what_was_held_for_it() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    e.subscribe(1, b"a");
+    e.subscribe(2, b"a");
+    assert_eq!(settle(&mut e).len(), 2);
+    log.hold(true);
+    deposit(&mut e, 3, b"a", 5);
+    e.tick();
+    assert!(e.cut_subscription(&1, b"a"));
+    assert!(!e.cut_subscription(&1, b"a"), "it is cut already");
+    log.hold(false);
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[0], (3, accepted(1, 5)));
+    assert_eq!(out[1].0, 2, "the other subscriber still gets its item");
+    assert!(matches!(out[1].1, Outcome::Push { .. }));
 }
 
 #[test]
@@ -761,8 +815,11 @@ fn a_position_the_partition_has_not_reached_is_refused() {
     e.query(2, &a, Some(Lsn(1)), &Query::Balance);
     e.query(3, &a, Some(Lsn(2)), &Query::Balance);
     let out = settle(&mut e);
+    // The refusal waits for nothing, so it comes out first (D158).
+    assert_eq!(out[0].0, 3);
+    assert!(refused(&out[0].1, RefusalCode::BadMessage));
     assert_eq!(
-        out[1],
+        out[2],
         (
             2,
             Outcome::Answer {
@@ -771,7 +828,6 @@ fn a_position_the_partition_has_not_reached_is_refused() {
             }
         )
     );
-    assert!(refused(&out[2].1, RefusalCode::BadMessage));
 }
 
 // ---- timers
@@ -1062,11 +1118,13 @@ fn subscriptions_are_bounded() {
     e.subscribe(3, b"a");
     let out = drain(&mut e);
     assert_eq!(out.len(), 4);
+    // The refusal waits for nothing, so it comes out first (D158).
+    assert_eq!(out[0].0, 3);
+    assert!(refused(&out[0].1, RefusalCode::Overloaded));
     assert!(
-        matches!(out[2].1, Outcome::Subscribed { .. }),
+        matches!(out[3].1, Outcome::Subscribed { .. }),
         "subscribing again is the same subscription"
     );
-    assert!(refused(&out[3].1, RefusalCode::Overloaded));
     assert_eq!(e.stats().subscriptions, 2);
 }
 

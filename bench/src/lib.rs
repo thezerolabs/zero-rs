@@ -188,7 +188,10 @@ pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Durati
     // partition wait in a queue of their own and only its front is looked
     // at: a pass costs the same however many calls are waiting, and the
     // sender does not fall behind its rate when the engine does. A call
-    // answered at once, as a refusal at the door is, is taken at once.
+    // answered at once, as a refusal at the door is, is taken at once. A
+    // refusal from the engine may overtake the commands ahead of it (D158);
+    // it is then taken with them, so its time is counted as if it had
+    // waited, which only overstates it.
     let mut waiting: Vec<VecDeque<(Instant, Call<Outcome<Ledger>>)>> =
         (0..handle.partitions()).map(|_| VecDeque::new()).collect();
     let mut outstanding = 0usize;

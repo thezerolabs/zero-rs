@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use zr_base::mpsc;
 use zr_core::{App, Hooks, PartitionId, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, Outcome};
@@ -25,19 +24,6 @@ use crate::stream::Offer;
 /// disk and nothing else is happening.
 const FLIGHT_NAP: Duration = Duration::from_micros(50);
 
-/// A subscription of an edge that the partition ended because the edge was
-/// not keeping up. Items for it that the engine had already produced are
-/// dropped, so that nothing follows the item that was lost.
-struct Cut {
-    edge: u32,
-    conn: u64,
-    request: u64,
-    key: Bytes,
-    /// How many of the outcomes the engine held when the subscription was
-    /// cut are still to come out. At zero there can be no more items.
-    left: usize,
-}
-
 pub(crate) struct Partition<A: App, H: Hooks<A>> {
     id: PartitionId,
     shared: Arc<Shared<A>>,
@@ -45,7 +31,6 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     rx: mpsc::Receiver<Request<A>>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
-    cuts: Vec<Cut>,
     /// The edge request being decided, so that it still gets an answer if
     /// the application panics while deciding it.
     current: Option<(u32, u64, u64)>,
@@ -75,7 +60,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             engine,
             rx,
             touched: Vec::new(),
-            cuts: Vec::new(),
             current: None,
             reported_stop: false,
         }
@@ -169,16 +153,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let mut any = false;
         while let Some((token, outcome)) = self.engine.next_outcome() {
             any = true;
-            let cut = !self.cuts.is_empty() && self.is_cut(&token, &outcome);
-            if !self.cuts.is_empty() {
-                self.cuts.retain_mut(|c| {
-                    c.left = c.left.saturating_sub(1);
-                    c.left > 0
-                });
-            }
-            if !cut {
-                self.deliver(token, outcome);
-            }
+            self.deliver(token, outcome);
         }
         for edge in self.touched.drain(..) {
             if let Some(port) = self.shared.edge(edge) {
@@ -186,23 +161,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
         }
         any
-    }
-
-    fn is_cut(&self, token: &Token<A>, outcome: &Outcome<A>) -> bool {
-        let (
-            Token::Edge {
-                edge,
-                conn,
-                request,
-            },
-            Outcome::Push { key, .. },
-        ) = (token, outcome)
-        else {
-            return false;
-        };
-        self.cuts
-            .iter()
-            .any(|c| c.edge == *edge && c.conn == *conn && c.request == *request && c.key == *key)
     }
 
     fn offer(&mut self, request: Request<A>) {
@@ -331,8 +289,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             return;
                         };
                         // The edge is not keeping up. The subscription ends
-                        // here and its subscriber is told so.
-                        self.engine.drop_subscription(
+                        // here, and the items the engine holds for it go,
+                        // so that nothing follows the one that was lost.
+                        // Its subscriber is told so.
+                        self.engine.cut_subscription(
                             &Token::Edge {
                                 edge,
                                 conn,
@@ -340,16 +300,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             },
                             &key,
                         );
-                        let left = self.engine.held();
-                        if left > 0 {
-                            self.cuts.push(Cut {
-                                edge,
-                                conn,
-                                request,
-                                key: key.clone(),
-                                left,
-                            });
-                        }
                         port.spill(EdgeEvent::Outcome {
                             conn,
                             request,

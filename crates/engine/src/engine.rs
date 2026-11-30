@@ -22,7 +22,8 @@ const FORMAT_LIMIT: usize = (1 << 28) - 1;
 /// When an outcome is released to the caller.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
-    /// Only once every record decided before it is durable. The default.
+    /// Only once every record decided before it is durable. The default. A
+    /// refusal, which says nothing about the state, comes out at once.
     #[default]
     Strict,
     /// As soon as it is decided. The log still syncs every batch, but a
@@ -420,6 +421,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
+    /// Refusals. A refusal says nothing about the state, so it comes out
+    /// ahead of `held`.
+    ready: VecDeque<Held<A, T>>,
     held: VecDeque<Held<A, T>>,
     waiting: usize,
     pushes: usize,
@@ -506,6 +510,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             durable: last,
             building: Records::new(),
             flying: None,
+            ready: VecDeque::new(),
             held: VecDeque::new(),
             waiting: 0,
             pushes: 0,
@@ -595,7 +600,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// waiting to be released. An idle engine needs no ticks until the next
     /// message or [`Engine::next_timer`].
     pub fn is_idle(&self) -> bool {
-        self.flying.is_none() && self.building.is_empty() && self.held.is_empty()
+        self.flying.is_none()
+            && self.building.is_empty()
+            && self.ready.is_empty()
+            && self.held.is_empty()
     }
 
     /// When the earliest timer is due.
@@ -668,6 +676,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 )),
             };
             self.stats.duplicates += 1;
+            // An answer like any other: under `Strict` it waits for every
+            // record decided before it, even when its own is durable.
             return self.hold(token, outcome);
         }
 
@@ -821,6 +831,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.subs.remove(key, token)
     }
 
+    /// Ends a subscription as [`Engine::drop_subscription`] does, and also
+    /// discards the items for it that are waiting to come out, so that
+    /// nothing more comes out for it. For a subscriber that is told it fell
+    /// behind: that notice must be the last thing it gets. Returns whether
+    /// the subscription was there.
+    ///
+    /// Costs a pass over the outcomes held, so it is for the rare case; an
+    /// ordinary end of a subscription is a drop.
+    pub fn cut_subscription(&mut self, token: &T, key: &[u8]) -> bool {
+        let found = self.subs.remove(key, token);
+        if self.pushes > 0 {
+            let before = self.held.len();
+            self.held.retain(|h| {
+                !(matches!(h.class, Class::Push)
+                    && h.token == *token
+                    && matches!(&h.outcome, Outcome::Push { key: k, .. } if k.as_ref() == key))
+            });
+            self.pushes -= before - self.held.len();
+        }
+        found
+    }
+
     // ---- progress
 
     /// Moves things along: collects the append in flight, fires due timers,
@@ -872,11 +904,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         progress
     }
 
-    /// How many outcomes the engine holds, released or not: answers, items
-    /// for subscribers and notices. An outcome produced from now on comes out
-    /// after all of these.
+    /// How many outcomes the engine holds, waiting or ready to come out:
+    /// answers, items for subscribers and notices.
     pub fn held(&self) -> usize {
-        self.held.len()
+        self.ready.len() + self.held.len()
     }
 
     /// Ends every subscription, telling each subscriber once with
@@ -900,14 +931,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// The next outcome that may be released, with the token it is for.
     ///
-    /// Outcomes come out in the order they were produced, and none comes out
-    /// before every record decided before it is durable.
+    /// A refusal says nothing about the state, so it comes out at once,
+    /// ahead of whatever waits for the log. Everything else comes out in the
+    /// order it was produced; under [`Durability::Strict`], none of it before
+    /// every record decided before it is durable.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
-        let front = self.held.front()?;
-        if self.stopped.is_none() && front.gate > self.durable {
-            return None;
-        }
-        let held = self.held.pop_front()?;
+        let held = match self.ready.pop_front() {
+            Some(ready) => ready,
+            None => {
+                let front = self.held.front()?;
+                if self.stopped.is_none() && front.gate > self.durable {
+                    return None;
+                }
+                self.held.pop_front()?
+            }
+        };
         match held.class {
             Class::Request => self.waiting -= 1,
             Class::Push => self.pushes -= 1,
@@ -959,12 +997,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         });
     }
 
-    /// A refusal says nothing about the state, so it waits for nothing but
-    /// its turn.
+    /// A refusal says nothing about the state, so it waits for nothing: it
+    /// comes out ahead of whatever waits for the log.
     fn refuse(&mut self, token: T, refusal: Refusal) {
         self.stats.refused += 1;
         self.waiting += 1;
-        self.held.push_back(Held {
+        self.ready.push_back(Held {
             gate: Lsn::ZERO,
             class: Class::Request,
             token,
@@ -1170,7 +1208,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         let stopped = || Refusal::new(RefusalCode::Stopped, reason.clone());
         let held = std::mem::take(&mut self.held);
-        self.waiting = 0;
+        // The refusals that are ready come out as they are.
+        self.waiting = self.ready.len();
         self.pushes = 0;
         for mut h in held {
             if h.gate > self.durable {
