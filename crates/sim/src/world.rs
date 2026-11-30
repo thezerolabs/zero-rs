@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use zr_base::Rng;
 use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
-use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica};
+use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
 use zr_io::{Clock, SimClock, SimDisk};
 use zr_wal::{Wal, WalConfig};
 
+use crate::follow::{Followers, Held, Slot};
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
 use crate::snapshots::SnapshotFiles;
-use crate::tap::Tap;
+use crate::tap::{Tap, lock};
 use crate::{SimConfig, SimError};
 
 /// The directory of the simulated disk that holds the log.
@@ -82,8 +83,14 @@ pub struct WorldStats {
     pub kept: u64,
     /// Steps of the replica that failed.
     pub replica_errors: u64,
-    /// Times the replica let the log drop what its snapshots cover.
+    /// Times the log was let go of further: up to what the replica's
+    /// snapshots cover, or less if a view or a sink still needed records.
     pub releases: u64,
+    /// Snapshots saved while a view or a sink kept the log from being let
+    /// go of as far as the snapshots allow.
+    pub held_back: u64,
+    /// Steps of views and sinks that failed.
+    pub follower_errors: u64,
     /// Checks made.
     pub checks: u64,
 }
@@ -94,7 +101,8 @@ pub struct WorldStats {
 /// production. The world gives them a [`SimDisk`] and a [`SimClock`], runs a
 /// [`Replica`] that saves snapshots on the same disk (see
 /// [`SnapshotFiles`]), and keeps the history that [`World::check`] checks
-/// the rules against.
+/// the rules against. Views and sinks can follow the log too (see
+/// [`World::with_followers`]).
 ///
 /// Requests made through the world get a token, a number that counts up
 /// from 1. Their outcomes come back from [`World::advance`] and
@@ -124,6 +132,21 @@ pub struct World<A: App> {
     first: Lsn,
     /// The log's sync and write counts when the engine was found stopped.
     frozen: Option<(u64, u64)>,
+    /// The views, then the sinks.
+    slots: Vec<Slot<A>>,
+    /// How far the log has been released since the last recovery.
+    released: Lsn,
+}
+
+/// Which followers take a step after an advance.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Follow {
+    /// None.
+    No,
+    /// The replica, and each view and sink as the seed decides.
+    Some,
+    /// All of them.
+    All,
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -174,7 +197,7 @@ where
     /// Fails only if the log cannot be created, which takes a fault setting
     /// that makes syncs fail by chance.
     pub fn new(app: impl Into<Arc<A>>, cfg: SimConfig) -> Result<World<A>, SimError> {
-        World::build(app.into(), cfg, None)
+        World::build(app.into(), cfg, None, Followers::new())
     }
 
     /// A world whose engine writes to the log through `wrap`.
@@ -189,10 +212,33 @@ where
         cfg: SimConfig,
         wrap: impl FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log> + 'static,
     ) -> Result<World<A>, SimError> {
-        World::build(app.into(), cfg, Some(Box::new(wrap)))
+        World::build(app.into(), cfg, Some(Box::new(wrap)), Followers::new())
     }
 
-    fn build(app: Arc<A>, cfg: SimConfig, wrap: Option<Wrap>) -> Result<World<A>, SimError> {
+    /// A world in which views and sinks follow the log besides the replica.
+    ///
+    /// Each keeps its files in a directory of its own on the simulated
+    /// disk: the views in [`VIEW_DIR`](crate::VIEW_DIR)`/0`, `/1` and on, in
+    /// the order they were added, and the sinks likewise in
+    /// [`SINK_DIR`](crate::SINK_DIR). Every recovery opens them there again;
+    /// one that cannot be opened fails the recovery. They take their steps
+    /// when the replica does, each as the seed decides, and the log is let
+    /// go of only up to the slowest of them. [`World::check`] holds each to
+    /// the log.
+    pub fn with_followers(
+        app: impl Into<Arc<A>>,
+        cfg: SimConfig,
+        followers: Followers<A>,
+    ) -> Result<World<A>, SimError> {
+        World::build(app.into(), cfg, None, followers)
+    }
+
+    fn build(
+        app: Arc<A>,
+        cfg: SimConfig,
+        wrap: Option<Wrap>,
+        followers: Followers<A>,
+    ) -> Result<World<A>, SimError> {
         let clock = SimClock::new(cfg.wall_base);
         let mut rng = Rng::new(cfg.seed);
         let disk = SimDisk::new(rng.next_u64(), clock.clone());
@@ -217,6 +263,8 @@ where
             replica_busy: false,
             first: Lsn(1),
             frozen: None,
+            slots: followers.into_slots(),
+            released: Lsn::ZERO,
         };
         world.note(format!("world with seed {}", world.cfg.seed));
         world.recover()?;
@@ -253,6 +301,18 @@ where
     /// The replica that takes the snapshots, if the world is up.
     pub fn replica(&self) -> Option<&Replica<A>> {
         self.replica.as_ref()
+    }
+
+    /// The store of the view added `i`-th, while the world is up.
+    pub fn view(&self, i: usize) -> Option<&SharedView> {
+        self.slots.get(i).and_then(Slot::store)
+    }
+
+    /// The directories of the views and then of the sinks, as
+    /// [`World::with_followers`] gives them out. Empty for a world without
+    /// any.
+    pub fn follower_dirs(&self) -> Vec<String> {
+        self.slots.iter().map(|slot| slot.dir.clone()).collect()
     }
 
     /// The clock. The world moves it in [`World::advance`].
@@ -480,17 +540,22 @@ where
     ///
     /// The replica runs at its own pace, as it does on a thread of its own:
     /// it takes a step after one advance in three, as the seed decides, so
-    /// its snapshots lag the engine by a varying amount.
+    /// its snapshots lag the engine by a varying amount. Each view and sink
+    /// then takes one too in half of those, again as the seed decides.
     ///
     /// Every outcome is looked at as it comes out, and what breaks a rule is
     /// kept for [`World::check`]. If the world is down only the clock moves.
     pub fn advance(&mut self, nanos: Nanos) -> Vec<(u64, Outcome<A>)> {
-        let follow = self.rng.chance(1, 3);
+        let follow = if self.rng.chance(1, 3) {
+            Follow::Some
+        } else {
+            Follow::No
+        };
         self.step(nanos, follow)
     }
 
-    /// One advance, with or without a step of the replica.
-    fn step(&mut self, nanos: Nanos, follow: bool) -> Vec<(u64, Outcome<A>)> {
+    /// One advance, and then the steps of the followers that `follow` says.
+    fn step(&mut self, nanos: Nanos, follow: Follow) -> Vec<(u64, Outcome<A>)> {
         self.clock.advance(nanos);
         let now = self.clock.now();
         let mut released = Vec::new();
@@ -538,15 +603,16 @@ where
                 Some(_) => {}
             }
         }
-        if follow {
-            self.follow();
+        if follow != Follow::No {
+            self.follow(follow);
         }
         released
     }
 
-    /// One step of the replica: read what is durable, save a snapshot when
-    /// one is due, and let the log go of what the snapshots cover.
-    fn follow(&mut self) {
+    /// One step of the replica, which reads what is durable and saves a
+    /// snapshot when one is due, and of the views and sinks that `follow`
+    /// says. Then the log is let go of what none of them needs any more.
+    fn follow(&mut self, follow: Follow) {
         let Some(replica) = self.replica.as_mut() else {
             return;
         };
@@ -562,32 +628,73 @@ where
             }
         }
         let newest = replica.newest();
-        if newest == before {
+        let saved = newest != before;
+        if saved {
+            self.transcript
+                .push(format!("{now:>12} snapshot at {newest}"));
+        }
+        for slot in &mut self.slots {
+            if follow == Follow::Some && !self.rng.chance(1, 2) {
+                continue;
+            }
+            if let Some(e) = slot.step() {
+                self.stats.follower_errors += 1;
+                self.transcript
+                    .push(format!("{now:>12} {} failed: {e}", slot.name));
+            }
+        }
+        self.release(saved);
+    }
+
+    /// Lets the log drop what neither the replica nor any view or sink
+    /// needs any more, as the runtime does: up to the snapshot before the
+    /// replica's newest, or less if a view or a sink is further behind.
+    /// `saved` says whether the replica has just saved a snapshot.
+    fn release(&mut self, saved: bool) {
+        let Some(replica) = self.replica.as_mut() else {
+            return;
+        };
+        if !self.cfg.release {
             return;
         }
-        self.transcript
-            .push(format!("{now:>12} snapshot at {newest}"));
-        if self.cfg.release {
-            match replica.release(Lsn(u64::MAX)) {
-                Ok(()) => self.stats.releases += 1,
-                Err(e) => self
-                    .transcript
-                    .push(format!("{now:>12} the log was not released: {e}")),
+        let others = self
+            .slots
+            .iter()
+            .filter_map(Slot::position)
+            .min()
+            .unwrap_or(Lsn(u64::MAX));
+        let settled = replica.settled();
+        if saved && others < settled {
+            self.stats.held_back += 1;
+        }
+        let upto = settled.min(others);
+        if upto <= self.released {
+            return;
+        }
+        match replica.release(others) {
+            Ok(()) => {
+                self.released = upto;
+                self.stats.releases += 1;
             }
+            Err(e) => self.transcript.push(format!(
+                "{:>12} the log was not released: {e}",
+                self.clock.now()
+            )),
         }
     }
 
     /// Advances by [`SimConfig::step`] until the engine has nothing in
-    /// flight, nothing to write and nothing held, and the replica has read
-    /// everything, or until the engine has stopped and said so to everyone.
-    /// The replica takes a step each time. Returns the outcomes released on
-    /// the way.
+    /// flight, nothing to write and nothing held, and the replica, the views
+    /// and the sinks have read everything, or until the engine has stopped
+    /// and said so to everyone. Each of them takes a step each time. One
+    /// whose last step failed is not waited for. Returns the outcomes
+    /// released on the way.
     ///
     /// Timers that are not due yet are not waited for.
     pub fn settle(&mut self) -> Vec<(u64, Outcome<A>)> {
         let mut released = Vec::new();
         for _ in 0..SETTLE_STEPS {
-            released.extend(self.step(self.cfg.step, true));
+            released.extend(self.step(self.cfg.step, Follow::All));
             if self.is_settled() {
                 return released;
             }
@@ -605,7 +712,7 @@ where
         } else {
             engine.is_idle()
         };
-        quiet && !self.replica_busy
+        quiet && !self.replica_busy && self.slots.iter().all(|slot| !slot.busy)
     }
 
     // ---- faults
@@ -624,6 +731,21 @@ where
     pub fn fail_next_writes(&mut self, n: u32) {
         self.note(format!("the next {n} write(s) to the log will fail"));
         self.disk.fail_next_writes_in(LOG_DIR, n);
+    }
+
+    /// Makes the next `n` syncs of files in the directory `dir` fail. A
+    /// test aims failures at one view or sink this way, with a directory
+    /// from [`World::follower_dirs`].
+    pub fn fail_next_syncs_in(&mut self, dir: &str, n: u32) {
+        self.note(format!("the next {n} sync(s) in {dir} will fail"));
+        self.disk.fail_next_syncs_in(dir, n);
+    }
+
+    /// Makes the next `n` writes to files in the directory `dir` fail part
+    /// of the way through, as [`World::fail_next_syncs_in`] does for syncs.
+    pub fn fail_next_writes_in(&mut self, dir: &str, n: u32) {
+        self.note(format!("the next {n} write(s) in {dir} will fail"));
+        self.disk.fail_next_writes_in(dir, n);
     }
 
     /// Crashes the simulated machine and recovers: unsynced writes are kept,
@@ -673,6 +795,9 @@ where
         self.engine = None;
         self.replica = None;
         self.reader = None;
+        for slot in &mut self.slots {
+            slot.close();
+        }
         self.replica_busy = false;
         self.frozen = None;
         self.history.went_down();
@@ -704,6 +829,17 @@ where
                 Err(e)
             }
         }
+    }
+
+    /// Opens every view and sink, each with a reader of its own of the log
+    /// of `engine`.
+    fn open_followers(&mut self, engine: &Engine<A, u64>) -> Result<(), SimError> {
+        let partition = self.cfg.engine.partition;
+        for slot in &mut self.slots {
+            let reader = engine.reader().map_err(SimError::Log)?;
+            slot.open(&self.app, partition, self.disk.dir(&slot.dir), reader)?;
+        }
+        Ok(())
     }
 
     fn open(&mut self) -> Result<Recovery, SimError> {
@@ -762,11 +898,19 @@ where
             ),
         };
         let follower = engine.reader().map_err(SimError::Log)?;
-        self.replica = Some(Replica::new(core, follower, store, self.cfg.snapshot_every));
+        let replica = Replica::new(core, follower, store, self.cfg.snapshot_every);
+        if let Err(e) = self.open_followers(&engine) {
+            for slot in &mut self.slots {
+                slot.close();
+            }
+            return Err(e);
+        }
+        self.replica = Some(replica);
         self.engine = Some(engine);
         self.reader = Some(reader);
         self.replica_busy = false;
         self.frozen = None;
+        self.released = Lsn::ZERO;
         Ok(Recovery {
             snapshot: snapshot.map(|(lsn, _)| lsn),
             first,
@@ -803,7 +947,14 @@ where
     ///   with the position and the reply of the first time, and leaves the
     ///   state as it was;
     /// * the snapshot the replica saved last, and the one before it that the
-    ///   log is kept from, both read back intact.
+    ///   log is kept from, both read back intact;
+    /// * every view holds what a fresh copy of its projection makes of the
+    ///   records up to its checkpoint, and its checkpoint has not gone back
+    ///   past one it committed;
+    /// * every sink holds the records of the log from the first, each once
+    ///   and in order, up to at least the last position it was delivered or
+    ///   said it held;
+    /// * the log still holds the record each view and sink needs next.
     ///
     /// The state is compared and commands are sent again only while the
     /// engine holds nothing that is not durable. [`Checked`] says what was
@@ -850,7 +1001,31 @@ where
                 }
             }
         }
+        let last = reader.last();
         let mut checked = self.history.check(reader.as_mut(), first, core, &snapshots);
+        let mut bad = Vec::new();
+        {
+            let written = self.history.written();
+            let written = lock(&written);
+            let log = Held {
+                written: &written,
+                first,
+                last,
+            };
+            let partition = self.cfg.engine.partition;
+            for slot in &mut self.slots {
+                let dir = self.disk.dir(&slot.dir);
+                if slot.check(&self.app, partition, dir, &log, &mut bad) {
+                    match slot.store() {
+                        Some(_) => checked.views += 1,
+                        None => checked.sinks += 1,
+                    }
+                }
+            }
+        }
+        for (rule, detail) in bad {
+            self.history.violate(rule, detail);
+        }
 
         if quiet && engine.held() == 0 && !self.history.forgetful() {
             let known: Vec<Probe<A::Command>> = {

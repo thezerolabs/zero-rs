@@ -4,10 +4,11 @@
 //! A [`World`] owns one partition: a [`SimDisk`](zr_io::SimDisk), a
 //! [`SimClock`](zr_io::SimClock), the write-ahead log on that disk, the
 //! engine on that log, and a replica that saves snapshots on the same disk
-//! with the snapshot store that runs in production. Nothing in it reads a
-//! real clock, touches a real file or starts a thread. Every random
-//! choice comes from one seed, so a run that fails can be repeated exactly
-//! from its seed and the calls made.
+//! with the snapshot store that runs in production. Views and sinks can
+//! follow the log as well, each with its store or its files on the same
+//! disk ([`Followers`]). Nothing in it reads a real clock, touches a real
+//! file or starts a thread. Every random choice comes from one seed, so a
+//! run that fails can be repeated exactly from its seed and the calls made.
 //!
 //! The world also keeps a history of the run: every request made through it,
 //! every outcome the engine released, and every record the engine handed to
@@ -29,6 +30,10 @@
 //!   ([`Rule::Stopped`]).
 //! * The snapshot the replica saved last and the one before it, which the
 //!   log is kept from, both read back intact ([`Rule::Fallback`]).
+//! * A view holds what its projection makes of the log up to its
+//!   checkpoint ([`Rule::View`]), and a sink holds every record of the log
+//!   once, in order ([`Rule::Sink`]). Neither loses what it committed or was
+//!   delivered, and the log keeps what each needs next.
 //!
 //! The oracle holds the engine to these rules whatever its configuration
 //! says. An engine set to [`Durability::Relaxed`](zr_engine::Durability)
@@ -60,6 +65,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod follow;
 mod history;
 mod run;
 mod snapshots;
@@ -72,6 +78,7 @@ use zr_core::{LogError, Nanos, StoreError};
 use zr_engine::{EngineConfig, EngineError};
 use zr_io::Faults;
 
+pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};
 pub use run::{Failure, Plan, Report, Workload, drive, run};
 pub use snapshots::SnapshotFiles;
@@ -92,8 +99,8 @@ pub struct SimConfig {
     /// The replica saves a snapshot once this many records have been applied
     /// since the last one. Zero means it never does.
     pub snapshot_every: u64,
-    /// Whether the replica lets the log drop what its snapshots cover, each
-    /// time it has saved one.
+    /// Whether the log is let go of what the replica's snapshots cover and
+    /// no view or sink still needs.
     pub release: bool,
     /// The wall-clock time at the start, in nanoseconds since the Unix
     /// epoch.
@@ -124,6 +131,13 @@ pub enum SimError {
     Log(LogError),
     /// The log opened, and the engine could not be started on it.
     Engine(EngineError),
+    /// The engine started, and a view or a sink could not be opened.
+    Follower {
+        /// Which one: `view 0`, `sink 1` and so on.
+        name: String,
+        /// Why.
+        error: EngineError,
+    },
     /// The world is down: its last recovery failed. Call [`World::crash`] or
     /// [`World::restart`] to try again.
     Down,
@@ -133,14 +147,20 @@ pub enum SimError {
 
 impl SimError {
     /// Whether this is an I/O error from the simulated disk, such as an
-    /// injected failure that struck while the log or the snapshots were
-    /// being opened. A recovery that fails this way can be tried again.
+    /// injected failure that struck while the log, the snapshots, a view or
+    /// a sink were being opened. A recovery that fails this way can be
+    /// tried again. A sink's error does not say what kind it is, so every
+    /// sink that fails to open counts.
     pub fn is_io(&self) -> bool {
         matches!(
             self,
             SimError::Log(LogError::Io(_))
                 | SimError::Engine(EngineError::Log(LogError::Io(_)))
                 | SimError::Engine(EngineError::Store(StoreError::Io(_)))
+                | SimError::Follower {
+                    error: EngineError::Store(StoreError::Io(_)) | EngineError::Sink(_),
+                    ..
+                }
         )
     }
 
@@ -163,6 +183,7 @@ impl fmt::Display for SimError {
         match self {
             SimError::Log(e) => write!(f, "the log could not be opened: {e}"),
             SimError::Engine(e) => write!(f, "the engine could not be started: {e}"),
+            SimError::Follower { name, error } => write!(f, "{name} could not be opened: {error}"),
             SimError::Down => f.write_str("the world is down"),
             SimError::Broken(list) => {
                 write!(f, "{} rule violation(s)", list.len())?;

@@ -68,6 +68,12 @@ pub struct Plan {
     /// The chance, at each step, that the next save of a snapshot is made to
     /// fail.
     pub fail_save: (u64, u64),
+    /// The chance, at each step, that the next sync in the directory of a
+    /// view or a sink is made to fail. Which one is chosen at random. A
+    /// world without views or sinks draws nothing for this.
+    pub fail_follower_sync: (u64, u64),
+    /// The same for the next write in such a directory.
+    pub fail_follower_write: (u64, u64),
     /// The chance, at a recovery that the snapshot before the newest one
     /// can start from, that the newest one is lost first.
     pub lose_snapshot: (u64, u64),
@@ -95,6 +101,8 @@ impl Plan {
             fail_sync: (0, 1),
             fail_write: (0, 1),
             fail_save: (0, 1),
+            fail_follower_sync: (0, 1),
+            fail_follower_write: (0, 1),
             lose_snapshot: (0, 1),
             damage_snapshot: (0, 1),
             stopped_steps: 4,
@@ -112,6 +120,8 @@ impl Default for Plan {
             fail_sync: (1, 60),
             fail_write: (1, 90),
             fail_save: (1, 40),
+            fail_follower_sync: (1, 40),
+            fail_follower_write: (1, 60),
             lose_snapshot: (1, 5),
             damage_snapshot: (1, 5),
             ..Plan::calm(200)
@@ -250,6 +260,17 @@ where
                 world.note("the next save of a snapshot will fail");
                 world.snapshots().fail_next_saves(1);
             }
+            let dirs = world.follower_dirs();
+            if !dirs.is_empty() {
+                if rng.chance(plan.fail_follower_sync.0, plan.fail_follower_sync.1) {
+                    let dir = &dirs[rng.below(dirs.len() as u64) as usize];
+                    world.fail_next_syncs_in(dir, 1);
+                }
+                if rng.chance(plan.fail_follower_write.0, plan.fail_follower_write.1) {
+                    let dir = &dirs[rng.below(dirs.len() as u64) as usize];
+                    world.fail_next_writes_in(dir, 1);
+                }
+            }
             let nanos = rng.range(plan.advance.0.min(plan.advance.1), plan.advance.1);
             for (token, outcome) in world.advance(nanos) {
                 workload.outcome(token, &outcome);
@@ -331,7 +352,9 @@ where
     // newest can go only while that one is there to fall back on. Two
     // intact files are not enough: after a recovery the newest is the one
     // recovered from until the replica saves again, and an old file that a
-    // crash brought back is older than what the log reaches back to.
+    // crash brought back is older than what the log reaches back to. Views
+    // and sinks can keep more of the log, never less, so what it holds is
+    // asked of the log itself.
     let held = world.snapshots().intact().unwrap_or_default();
     let first = world.first_held().unwrap_or(Lsn(u64::MAX));
     if let [.., (before, _), _] = &held[..]

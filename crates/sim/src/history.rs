@@ -41,6 +41,14 @@ pub enum Rule {
     /// kept from, does not read back intact. Without the one before, a
     /// damaged newest snapshot leaves nothing to recover from.
     Fallback,
+    /// A view does not hold what its projection makes of the log up to its
+    /// checkpoint, its checkpoint went back past one it had committed, or
+    /// the log no longer holds the record it needs next.
+    View,
+    /// A sink does not hold the log's records from the first, once each and
+    /// in order, up to the last position it was delivered, or the log no
+    /// longer holds the record it needs next.
+    Sink,
 }
 
 /// One broken rule.
@@ -74,6 +82,10 @@ pub struct Checked {
     pub snapshots: u64,
     /// Remembered commands sent again to see that they are duplicates.
     pub duplicates: u64,
+    /// Views compared with what their projection makes of the log.
+    pub views: u64,
+    /// Sinks whose records were read back and compared with the log.
+    pub sinks: u64,
 }
 
 impl Checked {
@@ -84,6 +96,8 @@ impl Checked {
         self.replays += other.replays;
         self.snapshots += other.snapshots;
         self.duplicates += other.duplicates;
+        self.views += other.views;
+        self.sinks += other.sinks;
     }
 }
 
