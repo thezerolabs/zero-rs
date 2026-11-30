@@ -124,6 +124,56 @@ fn header(lsn: u64, payload: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// Reads the snapshot at `lsn` in `dir`. `None` means the file is damaged or
+/// gone.
+fn read(dir: &dyn Dir, lsn: u64, max_bytes: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    let name = snapshot_name(lsn);
+    let file = match dir.open(&name) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.len()?;
+    let mut header = [0u8; HEADER];
+    if len < HEADER as u64 || !read_full(&*file, 0, &mut header)? {
+        return Ok(None);
+    }
+    if header[0..4] != MAGIC || le_u32(&header, 28) != crc32c(&header[..28]) {
+        return Ok(None);
+    }
+    let version = le_u32(&header, 4);
+    if version != VERSION {
+        return Err(StoreError::Corrupt(format!(
+            "snapshot file {name} has format version {version}; this code reads version \
+             {VERSION}"
+        )));
+    }
+    let payload_len = le_u64(&header, 16);
+    if le_u64(&header, 8) != lsn || payload_len != len - HEADER as u64 {
+        return Ok(None);
+    }
+    if payload_len > max_bytes {
+        return Err(StoreError::Corrupt(format!(
+            "snapshot file {name} holds {payload_len} bytes, over the limit of {} bytes",
+            max_bytes
+        )));
+    }
+    let Ok(size) = usize::try_from(payload_len) else {
+        return Err(StoreError::Corrupt(format!(
+            "snapshot file {name} holds {payload_len} bytes, more than this machine can \
+             address"
+        )));
+    };
+    let mut bytes = zeroed(size)?;
+    if !read_full(&*file, HEADER as u64, &mut bytes)? {
+        return Ok(None);
+    }
+    if crc32c(&bytes) != le_u32(&header, 24) {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 /// A [`SnapshotStore`] that keeps each snapshot as a file in a directory.
 ///
 /// The module documentation describes the files, their format and what a
@@ -199,6 +249,40 @@ impl FileSnapshotStore {
         self.held.iter().map(|&lsn| Lsn(lsn)).collect()
     }
 
+    /// The name of the file that holds the snapshot taken at `lsn`.
+    pub fn file_name(lsn: Lsn) -> String {
+        snapshot_name(lsn.0)
+    }
+
+    /// Every snapshot in `dir` that reads back intact, oldest first, each
+    /// with the position it was taken at.
+    ///
+    /// This reads the files without opening a store, and changes nothing in
+    /// the directory: damaged and temporary files stay where they are. A
+    /// check or a tool can use it on a directory that a store is using. A
+    /// file that `latest` would report as [`StoreError::Corrupt`] is
+    /// reported here too, with the size limit at
+    /// [`DEFAULT_MAX_SNAPSHOT_BYTES`]. Every snapshot read is held in memory
+    /// at once.
+    pub fn read_intact(dir: &dyn Dir) -> Result<Vec<(Lsn, Vec<u8>)>, StoreError> {
+        let mut positions: Vec<u64> = dir
+            .list()?
+            .iter()
+            .filter_map(|name| match parse_name(name) {
+                Some((lsn, Kind::Snapshot)) => Some(lsn),
+                _ => None,
+            })
+            .collect();
+        positions.sort_unstable();
+        let mut intact = Vec::new();
+        for lsn in positions {
+            if let Some(bytes) = read(dir, lsn, DEFAULT_MAX_SNAPSHOT_BYTES)? {
+                intact.push((Lsn(lsn), bytes));
+            }
+        }
+        Ok(intact)
+    }
+
     /// Whether a storage operation has failed, so that the store refuses
     /// every further call until it is opened again.
     pub fn is_failed(&self) -> bool {
@@ -232,55 +316,6 @@ impl FileSnapshotStore {
             }
             self.held.remove(&oldest);
         }
-    }
-
-    /// Reads the snapshot at `lsn`. `None` means the file is damaged or gone.
-    fn read(&self, lsn: u64) -> Result<Option<Vec<u8>>, StoreError> {
-        let name = snapshot_name(lsn);
-        let file = match self.dir.open(&name) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let len = file.len()?;
-        let mut header = [0u8; HEADER];
-        if len < HEADER as u64 || !read_full(&*file, 0, &mut header)? {
-            return Ok(None);
-        }
-        if header[0..4] != MAGIC || le_u32(&header, 28) != crc32c(&header[..28]) {
-            return Ok(None);
-        }
-        let version = le_u32(&header, 4);
-        if version != VERSION {
-            return Err(StoreError::Corrupt(format!(
-                "snapshot file {name} has format version {version}; this code reads version \
-                 {VERSION}"
-            )));
-        }
-        let payload_len = le_u64(&header, 16);
-        if le_u64(&header, 8) != lsn || payload_len != len - HEADER as u64 {
-            return Ok(None);
-        }
-        if payload_len > self.max_bytes {
-            return Err(StoreError::Corrupt(format!(
-                "snapshot file {name} holds {payload_len} bytes, over the limit of {} bytes",
-                self.max_bytes
-            )));
-        }
-        let Ok(size) = usize::try_from(payload_len) else {
-            return Err(StoreError::Corrupt(format!(
-                "snapshot file {name} holds {payload_len} bytes, more than this machine can \
-                 address"
-            )));
-        };
-        let mut bytes = zeroed(size)?;
-        if !read_full(&*file, HEADER as u64, &mut bytes)? {
-            return Ok(None);
-        }
-        if crc32c(&bytes) != le_u32(&header, 24) {
-            return Ok(None);
-        }
-        Ok(Some(bytes))
     }
 }
 
@@ -329,7 +364,7 @@ impl SnapshotStore for FileSnapshotStore {
         let mut damaged = Vec::new();
         let mut found = None;
         for &lsn in self.held.iter().rev() {
-            if let Some(bytes) = self.read(lsn)? {
+            if let Some(bytes) = read(&*self.dir, lsn, self.max_bytes)? {
                 found = Some((Lsn(lsn), bytes));
                 break;
             }
@@ -603,6 +638,43 @@ mod tests {
         assert_eq!(store.latest().unwrap(), Some((Lsn(5), b"five".to_vec())));
         assert_eq!(store.held(), vec![Lsn(5)]);
         assert_eq!(disk.durable_names("s"), vec![snapshot_name(5)]);
+    }
+
+    #[test]
+    fn the_intact_snapshots_are_read_without_opening_a_store() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        store.save(Lsn(2), b"two").unwrap();
+        store.save(Lsn(3), b"three").unwrap();
+        assert_eq!(FileSnapshotStore::file_name(Lsn(2)), snapshot_name(2));
+        assert!(disk.corrupt("s", &snapshot_name(2), 33, 0x01));
+        drop(dir.create(&temp_name(4)).unwrap());
+        drop(dir.create("unrelated.txt").unwrap());
+        let before = (names(&dir), disk.durable_names("s"), disk.stats());
+        assert_eq!(
+            FileSnapshotStore::read_intact(&*dir).unwrap(),
+            vec![(Lsn(1), b"one".to_vec()), (Lsn(3), b"three".to_vec())]
+        );
+        // The damaged and the temporary file are still there, and nothing
+        // was written or synced.
+        assert_eq!((names(&dir), disk.durable_names("s"), disk.stats()), before);
+        assert_eq!(store.held(), vec![Lsn(1), Lsn(2), Lsn(3)]);
+
+        // A version this code does not know is reported, as `latest` does.
+        let mut newer = header(3, b"three");
+        newer[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let crc = crc32c(&newer[..28]);
+        newer[28..32].copy_from_slice(&crc.to_le_bytes());
+        dir.open(&snapshot_name(3))
+            .unwrap()
+            .write_at(0, &newer)
+            .unwrap();
+        assert!(matches!(
+            FileSnapshotStore::read_intact(&*dir),
+            Err(StoreError::Corrupt(_))
+        ));
     }
 
     #[test]
