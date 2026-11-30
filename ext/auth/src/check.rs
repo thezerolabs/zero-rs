@@ -40,6 +40,68 @@ const SCHEME: &[u8] = b"bearer ";
 /// The time a token is checked against is [`CheckCtx::wall`]; this check
 /// never reads a clock. It keeps no state between messages, so every edge
 /// core can have its own clone.
+///
+/// # Expiry
+///
+/// Saying "expired credential" gives nothing away. The expiry is written in
+/// the token in the clear, so whoever holds a token can read it. The
+/// signature is checked first, so the detail is never given for a token that
+/// was not issued, and it tells a client that a new token will do.
+///
+/// # Services
+///
+/// A token names no service: it is good wherever its key verifies tokens.
+/// Give each service its own secrets, and a token issued for one is refused
+/// by the others. A field naming the service would do less. With HMAC, a
+/// service that verifies tokens can also make them, so services that share
+/// a secret could each make tokens for the other, whatever the field said.
+///
+/// # Revoking tokens
+///
+/// A token is good until it expires. A key removed from [`Keys`] no longer
+/// verifies any token it signed. To refuse a single token or principal
+/// before then, add a check of your own to
+/// [`Slot::Authenticate`](zr_gateway::Slot::Authenticate) after this one.
+/// Checks in one slot run in the order they were added, so it sees the
+/// principal and tenant this check set, and the credential itself. Like
+/// every check, it must decide from memory and never wait.
+///
+/// ```
+/// use zero_rs_auth::{Claims, Keys, TokenAuth, issue};
+/// use zr_core::{Refusal, RefusalCode, Timestamp};
+/// use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Message, Slot, Verdict};
+///
+/// /// Refuses the principals on a list.
+/// struct Revoked(Vec<&'static str>);
+///
+/// impl Check for Revoked {
+///     fn name(&self) -> &'static str {
+///         "revoked"
+///     }
+///
+///     fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+///         if self.0.iter().any(|p| p.as_bytes() == &message.principal[..]) {
+///             let refusal = Refusal::new(RefusalCode::Unauthorized, "revoked credential");
+///             return Verdict::Refuse(refusal);
+///         }
+///         Verdict::Pass
+///     }
+/// }
+///
+/// let keys = Keys::new(1, &[7u8; 32]).unwrap();
+/// let mut checks = Checks::new()
+///     .with(Slot::Authenticate, Box::new(TokenAuth::new(keys.clone())))
+///     .with(Slot::Authenticate, Box::new(Revoked(vec!["mallory"])));
+/// let conn = ConnInfo::memory(1);
+/// let ctx = CheckCtx { conn: &conn, now: 0, wall: Timestamp(1_000) };
+/// let mut send = |name: &str| {
+///     let token = issue(&keys, &Claims::new(name, Timestamp(2_000)).unwrap());
+///     let mut message = Message::query(1, "q", "key", "").with_credential(token);
+///     checks.run(&mut message, &ctx)
+/// };
+/// assert_eq!(send("alice"), Verdict::Pass);
+/// assert!(matches!(send("mallory"), Verdict::Refuse(_)));
+/// ```
 #[derive(Clone, Debug)]
 pub struct TokenAuth {
     keys: Keys,

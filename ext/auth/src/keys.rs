@@ -59,7 +59,8 @@ impl std::error::Error for KeyError {}
 ///    expired.
 ///
 /// Key ids are not secret; they travel in the clear inside every token. Each
-/// secret should be used for this purpose only.
+/// secret should be used for this purpose only, and by one service only: a
+/// token is good wherever its key is held.
 #[derive(Clone)]
 pub struct Keys {
     keys: Vec<(u32, hmac::Key)>,
