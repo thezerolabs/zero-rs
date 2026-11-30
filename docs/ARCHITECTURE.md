@@ -189,11 +189,13 @@ What a connection speaks is decided by its listener:
 
 - **Plain HTTP** is told apart from HTTP/2 prior knowledge by its first four
   bytes (D103).
-- **TLS** is decided by ALPN when the handshake completes.
+- **TLS** is decided by ALPN when the handshake completes, except on an
+  SMTPS listener, which speaks SMTP whatever the client offers (D185).
 - **HTTP/3** has its own TLS configuration, with ALPN `h3` and early data
   on (D120). HTTP/1.1 and HTTP/2 responses advertise it with `alt-svc`
   (D121).
-- **The native protocol, MQTT and SMTP** each have listeners of their own.
+- **The native protocol, MQTT, SMTP and SMTPS** each have listeners of their
+  own.
 
 One turn of an edge thread's loop (D101):
 
