@@ -166,7 +166,9 @@ pub struct ServerConfig {
     /// bytes back as they send them and when they end. What a connection
     /// holds only while its edge works on it is not counted, so each edge
     /// may go past the budget by what one connection takes in or is given
-    /// at a time. The default is 1 GiB.
+    /// at a time. Nor are a TCP connection's buffers between its socket and
+    /// its carrier: those of its link, which [`ServerConfig::link`] bounds,
+    /// and up to 64 KiB on its way to the socket. The default is 1 GiB.
     pub memory_budget: usize,
     /// How long a new connection may take to send its first bytes or finish
     /// its TLS handshake. It also bounds the handshake that STARTTLS starts

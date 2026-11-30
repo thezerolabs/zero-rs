@@ -5,10 +5,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The most bytes the connections of a server may hold together in the
-/// buffers that grow with what their clients do: request bodies still
-/// arriving, uploads among them, and output waiting for clients that read
-/// slowly.
+/// The most bytes the carriers of a server's connections may hold together
+/// in the buffers that grow with what their clients do: request bodies
+/// still arriving, uploads among them, and output waiting for clients that
+/// read slowly.
 ///
 /// A carrier keeps a [`Charge`] for what it holds between calls, and makes
 /// it larger as that grows. When the budget has no room, the carrier sheds
