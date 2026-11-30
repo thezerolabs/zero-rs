@@ -831,10 +831,13 @@ dependencies = [
  "zero-rs-blob",
  "zero-rs-client",
  "zero-rs-core",
+ "zero-rs-gateway",
+ "zero-rs-h3",
  "zero-rs-io",
  "zero-rs-runtime",
  "zero-rs-server",
  "zero-rs-testkit",
+ "zero-rs-transport",
 ]
 
 [[package]]

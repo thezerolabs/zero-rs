@@ -11,11 +11,14 @@
 //!   it was sent, so a stall is counted against every command it delays.
 //! - **network**: `clients` connections of the native protocol, each with
 //!   one command on its way, against a server on the loopback interface.
+//! - **h3**: the same over HTTP/3, each command a POST.
 //!
 //! Every command is a deposit of 1 into the sample ledger, spread over
 //! `keys` keys.
 
 #![forbid(unsafe_code)]
+
+mod h3;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -295,6 +298,59 @@ pub fn network(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) 
         report.latency.merge(&latency);
     }
     stop.store(true, Ordering::Relaxed);
+    report.elapsed = started.elapsed();
+    report
+}
+
+/// Runs `clients` HTTP/3 connections against `addr`, each with one request
+/// on its way, for `duration`. Each request is a deposit, sent as a POST.
+/// The server must take the name `localhost`; its certificate is not
+/// checked.
+pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Report {
+    let started = Instant::now();
+    let deadline = started + duration;
+    let workers: Vec<_> = (0..clients.max(1))
+        .map(|c| {
+            std::thread::spawn(move || {
+                let mut latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut client =
+                    h3::H3Client::connect(addr, c as u8).expect("could not connect over HTTP/3");
+                let mut next = c as u64 * 1_000_003;
+                while Instant::now() < deadline {
+                    next += 1;
+                    let path = format!("/c/deposit?key={}", key(next, keys));
+                    let sent = Instant::now();
+                    let status = client.post(&path, b"1");
+                    latency.record(sent.elapsed().as_nanos() as u64);
+                    ops += 1;
+                    match status {
+                        Ok(200) => {}
+                        Ok(_) => failed += 1,
+                        Err(_) => {
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+                (ops, failed, latency)
+            })
+        })
+        .collect();
+    let mut report = Report {
+        name: format!("h3: {clients} HTTP/3 clients, one request each on its way, {keys} keys"),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed: Duration::ZERO,
+        latency: Histogram::new(),
+    };
+    for worker in workers {
+        let (ops, failed, latency) = worker.join().expect("a client thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+    }
     report.elapsed = started.elapsed();
     report
 }

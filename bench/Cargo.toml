@@ -17,6 +17,9 @@ zr-blob.workspace = true
 zr-server.workspace = true
 zr-client.workspace = true
 zr-testkit.workspace = true
+zr-gateway.workspace = true
+zr-transport.workspace = true
+zr-h3.workspace = true
 
 [[bin]]
 name = "zr-bench"

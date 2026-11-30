@@ -1,13 +1,15 @@
 //! Runs the benchmarks.
 //!
 //! ```text
-//! zr-bench [closed|open|network|allocs|all] [--partitions 4] [--seconds 5]
+//! zr-bench [closed|open|network|h3|allocs|all] [--partitions 4] [--seconds 5]
 //!          [--threads 4] [--depth 64] [--rate 100000] [--clients 16]
-//!          [--keys 10000] [--dir PATH] [--sync full|os]
+//!          [--edges 1] [--keys 10000] [--dir PATH] [--sync full|os]
 //! ```
 //!
 //! Without `--dir` the log is kept in memory, which measures the engine
 //! alone. With it, every acknowledgement waits for the disk.
+//!
+//! `h3` is run only when it is asked for: `all` leaves it out.
 //!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. The count includes the
@@ -17,11 +19,11 @@
 
 use std::time::Duration;
 
-use zero_rs_bench::{Args, closed_loop, network, open_loop};
+use zero_rs_bench::{Args, closed_loop, h3, network, open_loop};
 use zr_base::alloc::Counting;
 use zr_io::{StdOptions, SyncMode};
 use zr_runtime::Runtime;
-use zr_server::{Protocol, Server};
+use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
 /// Counts allocations for the `allocs` run; otherwise the cost is one load
@@ -103,6 +105,20 @@ fn main() {
         let _ = network(addr, 1, keys, Duration::from_millis(300));
         println!("{}", network(addr, 1, keys, duration));
         println!("{}", network(addr, clients, keys, duration));
+        server.shutdown();
+    }
+    if what == "h3" {
+        let clients = args.num("clients", 16);
+        let server = Server::builder(&runtime)
+            .tls(TlsSettings::self_signed(&["localhost"]).expect("a certificate"))
+            .listen(Protocol::Http3, "127.0.0.1:0".parse().expect("address"))
+            .configure(|c| c.edges = args.num("edges", 1))
+            .start()
+            .expect("the server did not start");
+        let addr = server.addr(Protocol::Http3).expect("an HTTP/3 listener");
+        let _ = h3(addr, 1, keys, Duration::from_millis(300));
+        println!("{}", h3(addr, 1, keys, duration));
+        println!("{}", h3(addr, clients, keys, duration));
         server.shutdown();
     }
     drop(handle);
