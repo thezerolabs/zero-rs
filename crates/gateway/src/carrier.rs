@@ -80,7 +80,9 @@ pub trait Dispatch {
     /// Stores `data` as a blob. `ask` says who asks: a message made with
     /// [`Message::store_blob`] that carries the request's id, credential and
     /// early-data mark. The gateway's limits, bookkeeping and check slots
-    /// apply to it as to any command. The outcome arrives as
+    /// apply to it as to any command, and so does the early-data rule: a
+    /// store that arrived as early data is refused as
+    /// [`TooEarly`](zr_core::RefusalCode::TooEarly). The outcome arrives as
     /// [`Reply::BlobStored`](crate::Reply::BlobStored) or a refusal.
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal>;
 

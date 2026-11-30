@@ -18,8 +18,9 @@
 //! A request to store or load a blob passes the size limits, the
 //! connection's bookkeeping and the check slots too, as a command named
 //! [`BLOB_STORE`] or a query named [`BLOB_LOAD`] with no key. The early-data
-//! rule lets both through: a blob is named by its content, so storing the
-//! same bytes again changes nothing.
+//! rule takes a load, which is a read, and refuses a store: storing the same
+//! bytes again holds them once, but each replay would write them and read
+//! them back again.
 //!
 //! Every step runs in memory and returns at once. A refusal is returned to
 //! the carrier, and nothing is queued.
@@ -541,6 +542,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         let max = self.gateway.limits.max_blob;
         self.gateway.refuse_size("blob", data.len(), max)?;
+        if ask.early {
+            self.gateway.stats.too_early += 1;
+            return Err(Refusal::new(
+                RefusalCode::TooEarly,
+                "a blob cannot be stored from early data; send it again after the handshake",
+            ));
+        }
         let request = self
             .gateway
             .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE)?;

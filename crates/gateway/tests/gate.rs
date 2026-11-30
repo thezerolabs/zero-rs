@@ -754,7 +754,7 @@ fn blob_requests_pass_the_checks_like_any_message() {
 }
 
 #[test]
-fn a_blob_may_be_stored_or_loaded_in_early_data() {
+fn a_blob_is_stored_only_after_the_handshake_but_may_be_loaded_in_early_data() {
     let mut g = gateway(Checks::new(), Limits::default());
     let mut c = ConnState::new(ConnInfo::memory(8));
     let mut store = Message::store_blob(1);
@@ -762,8 +762,12 @@ fn a_blob_may_be_stored_or_loaded_in_early_data() {
     let mut load = Message::load_blob(2);
     load.early = true;
     let mut d = g.conn(&mut c);
-    // A blob is named by its content, so storing it twice is storing it once.
-    d.store_blob(store, Bytes::from_static(b"abc")).unwrap();
+    // Storing the same bytes twice holds them once, but each replay of the
+    // early data would write and read them again (D241).
+    assert_eq!(
+        code(d.store_blob(store, Bytes::from_static(b"abc"))),
+        RefusalCode::TooEarly
+    );
     d.load_blob(
         load,
         BlobRef {
@@ -772,7 +776,14 @@ fn a_blob_may_be_stored_or_loaded_in_early_data() {
         },
     )
     .unwrap();
-    assert_eq!(g.stats().too_early, 0);
+    assert_eq!(g.stats().too_early, 1);
+    assert!(g.backend().stored.is_empty());
+    assert_eq!(g.backend().loaded.len(), 1);
+    // After the handshake the same store is taken.
+    let mut d = g.conn(&mut c);
+    d.store_blob(Message::store_blob(3), Bytes::from_static(b"abc"))
+        .unwrap();
+    assert_eq!(g.backend().stored.len(), 1);
 }
 
 #[test]
