@@ -13,7 +13,8 @@
 //!   (each kept, lost or torn), and a later sync that succeeds says nothing
 //!   about them. That is how real kernels behave, and why a failed sync must
 //!   never be retried.
-//! * A write can fail part of the way through.
+//! * A write can fail part of the way through, leaving some first part of
+//!   its bytes, which need not end at a sector.
 //! * Creating, removing and renaming files is durable only after the
 //!   directory is synced. At a crash, each directory change since then
 //!   survives or is forgotten on its own, except that a change to a name
@@ -299,9 +300,9 @@ impl Disk {
     fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> bool {
         let fail = self.roll_write_failure(id);
         let take = if fail {
-            // Some whole sectors made it before the failure.
-            let sectors = data.len() / SECTOR;
-            self.rng.below(sectors as u64 + 1) as usize * SECTOR
+            // Some first part made it before the failure. Like a short
+            // write, it can stop at any byte, not only at a sector.
+            self.rng.below(data.len() as u64 + 1) as usize
         } else {
             data.len()
         };
@@ -1110,6 +1111,27 @@ mod tests {
             }
         }
         assert!(lost > 0, "the sync was done, not abandoned");
+    }
+
+    #[test]
+    fn a_failed_write_leaves_some_first_part_of_its_bytes() {
+        let mut landed = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            disk.fail_next_writes(1);
+            // Shorter than a sector, as the header of a small file is.
+            assert!(f.write_at(0, &[7u8; 32]).is_err());
+            let content = disk.read_file("p", "a").unwrap();
+            assert!(content.iter().all(|b| *b == 7));
+            landed.insert(content.len());
+        }
+        assert!(landed.contains(&0), "{landed:?}");
+        assert!(
+            landed.iter().any(|n| (1..32).contains(n)),
+            "a short write can stop at any byte: {landed:?}"
+        );
     }
 
     #[test]
