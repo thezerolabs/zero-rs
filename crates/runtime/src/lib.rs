@@ -42,6 +42,9 @@
 //!   refused from then on, and [`Runtime::health`] says so.
 //! * Nothing queues without bound. A slow subscriber is cut off and told so
 //!   rather than held for.
+//! * A partition's counters are read without asking it
+//!   ([`Handle::stats_snapshot`]), so a full queue, a full engine or a
+//!   stopped partition does not keep anyone from reading them.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -56,6 +59,7 @@ mod request;
 mod runtime;
 mod shared;
 mod slot;
+mod stats;
 mod storage;
 mod stream;
 
@@ -64,6 +68,7 @@ pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
 pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use slot::Call;
+pub use stats::PartitionStats;
 pub use storage::{DirStorage, Storage};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;

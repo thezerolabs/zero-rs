@@ -1100,6 +1100,8 @@ fn a_drop_that_finds_the_queue_full_is_sent_once_there_is_room() {
         "the queue is full"
     );
     assert_eq!(port.undropped(), 1);
+    // The drop waits for room; nobody was refused.
+    assert_eq!(handle.stats_snapshot(0).unwrap().queue_refused, 0);
     assert!(port.poll().is_none());
     assert_eq!(port.undropped(), 1, "still no room");
 
@@ -2326,4 +2328,122 @@ fn a_runtime_shut_down_in_order_opens_its_logs_without_writing_them() {
             "{log}: the record of the close outlived the start"
         );
     }
+}
+
+#[test]
+fn the_counters_answer_at_once_and_exactly_while_the_queue_is_full() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger)
+        .storage(storage)
+        .configure(|cfg| {
+            cfg.request_queue = 8;
+            cfg.engine.max_waiting = 4;
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    // With the disk held up the engine fills, one command at a time, each
+    // seen in the counters before the next is sent. Then, since the engine
+    // takes nothing more, the queue in front of it fills, and every command
+    // after that is turned away at the door.
+    log.hold(true);
+    let mut calls = Vec::new();
+    for waiting in 1..=4 {
+        calls.push(handle.command("alice", Command::Deposit(1)));
+        wait_for("the engine to take the command", || {
+            handle.stats_snapshot(0).unwrap().engine.waiting == waiting
+        });
+    }
+    for _ in 0..8 {
+        let call = handle.command("alice", Command::Deposit(1));
+        assert!(!call.is_ready(), "the queue is full already");
+        calls.push(call);
+    }
+    let turned_away = 5;
+    for _ in 0..turned_away {
+        assert_eq!(
+            refused(handle.command("alice", Command::Deposit(1)).wait()),
+            RefusalCode::Overloaded
+        );
+    }
+
+    let started = Instant::now();
+    let stats = handle.stats_snapshot(0).unwrap();
+    let snapshot_took = started.elapsed();
+    let started = Instant::now();
+    let engine = handle.stats(0).wait().unwrap();
+    let stats_took = started.elapsed();
+    println!(
+        "MEASURE saturated runtime: stats_snapshot {} ns, stats {} ns",
+        snapshot_took.as_nanos(),
+        stats_took.as_nanos()
+    );
+    assert_eq!(stats.engine.commands, 4);
+    assert_eq!(stats.engine.waiting, 4);
+    assert_eq!(stats.engine.refused, 0, "the engine never saw the others");
+    assert_eq!(stats.queued, 8);
+    assert_eq!(stats.queue_capacity, 8);
+    assert_eq!(stats.queue_refused, turned_away);
+    assert_eq!(engine, stats.engine);
+    // Nothing here waits for the partition. The bound only catches a call
+    // that does; the figures printed above are the real measure.
+    assert!(snapshot_took < Duration::from_secs(2), "{snapshot_took:?}");
+    assert!(stats_took < Duration::from_secs(2), "{stats_took:?}");
+
+    log.hold(false);
+    for call in calls {
+        accepted(call.wait());
+    }
+    let stats = handle.stats_snapshot(0).unwrap();
+    assert_eq!(stats.engine.commands, 12);
+    assert_eq!(stats.engine.accepted, 12);
+    assert_eq!(stats.engine.waiting, 0);
+    assert_eq!(stats.engine.durable, stats.engine.assigned);
+    assert_eq!(stats.queued, 0);
+    assert_eq!(stats.queue_refused, turned_away);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_stopped_partition_still_shows_its_counters() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger).storage(storage).start().unwrap();
+    let handle = runtime.handle();
+    assert_eq!(handle.stats_snapshot(1), None);
+    assert_eq!(
+        handle.stats(1).wait().unwrap_err().code,
+        RefusalCode::NotFound
+    );
+    accepted(handle.command("alice", Command::Deposit(10)).wait());
+    log.fail_next_appends(1);
+    assert_eq!(
+        refused(handle.command("alice", Command::Deposit(5)).wait()),
+        RefusalCode::Stopped
+    );
+    wait_for("the stop to show in health", || !runtime.health().is_ok());
+    // The health report showed the stop, so the counters show it too.
+    let stats = handle.stats_snapshot(0).unwrap();
+    assert!(stats.engine.stopped);
+    assert_eq!(stats.engine.commands, 2);
+
+    // What a stopped partition refuses is counted as it is refused.
+    assert_eq!(
+        refused(handle.command("alice", Command::Deposit(1)).wait()),
+        RefusalCode::Stopped
+    );
+    let after = handle.stats_snapshot(0).unwrap();
+    assert_eq!(after.engine.commands, 3);
+    assert_eq!(after.engine.refused, stats.engine.refused + 1);
+    assert_eq!(handle.stats(0).wait().unwrap(), after.engine);
+
+    // Once the runtime has shut down the counters can still be read, though
+    // `stats` refuses as every other request does.
+    runtime.shutdown();
+    assert!(handle.stats_snapshot(0).unwrap().engine.stopped);
+    assert_eq!(
+        handle.stats(0).wait().unwrap_err().code,
+        RefusalCode::ShuttingDown
+    );
 }

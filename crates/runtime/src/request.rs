@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use zr_base::SmallBytes;
 use zr_core::{App, IdemKey, Lsn, Refusal, RefusalCode};
-use zr_engine::{EngineStats, Outcome};
+use zr_engine::Outcome;
 
 use crate::slot::{Abandoned, SlotTx};
 use crate::stream::StreamTx;
@@ -99,7 +99,6 @@ pub(crate) enum Request<A: App> {
         to: Token<A>,
         key: SmallBytes,
     },
-    Stats(SlotTx<Result<EngineStats, Refusal>>),
 }
 
 fn gone() -> Refusal {

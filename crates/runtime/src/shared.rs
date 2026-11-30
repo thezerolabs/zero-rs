@@ -1,10 +1,10 @@
 //! What every thread of a runtime can see.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
-use zr_base::mpsc;
+use zr_base::{CachePadded, mpsc};
 use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
 use zr_engine::SharedView;
 use zr_io::Clock;
@@ -13,6 +13,7 @@ use crate::blob::{BlobJob, BlobShared};
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs};
 use crate::request::Request;
+use crate::stats::{AtomicEngineStats, PartitionStats};
 
 /// One partition, as other threads see it.
 pub(crate) struct PartShared<A: App> {
@@ -21,9 +22,38 @@ pub(crate) struct PartShared<A: App> {
     pub(crate) thread: OnceLock<Thread>,
     pub(crate) stopped: AtomicBool,
     pub(crate) reason: Mutex<Option<String>>,
+    /// The engine's counters as the partition last published them
+    /// (DX0801). Only the partition's thread writes them, and it does so
+    /// often, so they keep off the line senders read `sleeping` from.
+    pub(crate) stats: CachePadded<AtomicEngineStats>,
+    /// Requests refused because the queue was full. Senders write it, so it
+    /// has a line of its own too.
+    pub(crate) queue_refused: CachePadded<AtomicU64>,
 }
 
 impl<A: App> PartShared<A> {
+    pub(crate) fn new(tx: mpsc::Sender<Request<A>>) -> PartShared<A> {
+        PartShared {
+            tx,
+            sleeping: AtomicBool::new(false),
+            thread: OnceLock::new(),
+            stopped: AtomicBool::new(false),
+            reason: Mutex::new(None),
+            stats: CachePadded::default(),
+            queue_refused: CachePadded::default(),
+        }
+    }
+
+    /// The partition's counters, read without asking it.
+    pub(crate) fn snapshot(&self) -> PartitionStats {
+        PartitionStats {
+            engine: self.stats.load(),
+            queued: self.tx.len(),
+            queue_capacity: self.tx.capacity(),
+            queue_refused: self.queue_refused.load(Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn wake(&self) {
         // The partition sets `sleeping` and then looks at its queue; a
         // sender queues and then looks at `sleeping`. The fence makes sure
@@ -80,6 +110,11 @@ impl<A: App> Shared<A> {
                 let refusal = if part.tx.is_closed() {
                     shutting_down()
                 } else {
+                    // A drop is not answered, so it is not counted: its
+                    // sender keeps it, or lets it go, and nobody is refused.
+                    if !matches!(request, Request::Drop { .. }) {
+                        part.queue_refused.fetch_add(1, Ordering::Relaxed);
+                    }
                     Refusal::overloaded(self.cfg.engine.retry_after_ms)
                 };
                 Err((request, refusal))

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use zr_base::mpsc;
 use zr_core::{App, Hooks, PartitionId, Refusal, RefusalCode};
-use zr_engine::{Caller, Engine, Outcome};
+use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 use crate::edge::EdgeEvent;
 use crate::request::{Request, Token};
@@ -39,6 +39,8 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// disk, since the engine was last idle. Then more are likely to come
     /// in, and the thread waits where their senders can wake it.
     arriving: bool,
+    /// The engine's counters as last published (DX0801).
+    published: EngineStats,
 }
 
 fn panic_text(payload: &(dyn Any + Send)) -> String {
@@ -67,6 +69,17 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             current: None,
             reported_stop: false,
             arriving: false,
+            published: EngineStats::default(),
+        }
+    }
+
+    /// Publishes the engine's counters for other threads, if they have
+    /// changed since they were last published (DX0801).
+    fn publish(&mut self) {
+        let stats = self.engine.stats();
+        if stats != self.published {
+            self.shared.parts[self.id as usize].stats.store(&stats);
+            self.published = stats;
         }
     }
 
@@ -75,6 +88,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
+        // What the engine recovered shows before the first request.
+        self.publish();
         let spin = shared.cfg.spin.max(1);
         let mut idle: u32 = 0;
         let mut panics = 0;
@@ -163,7 +178,16 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             worked |= taken > 0;
         }
         worked |= self.engine.tick();
-        worked |= self.release();
+        if worked {
+            // Before anything is handed out, so that whoever has an answer
+            // reads counters that count its request.
+            self.publish();
+        }
+        if self.release() {
+            // Handing out can end subscriptions.
+            self.publish();
+            worked = true;
+        }
         worked
     }
 
@@ -226,7 +250,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             Request::Drop { to, key } => {
                 self.engine.drop_subscription(&to, &key);
             }
-            Request::Stats(slot) => slot.fill(Ok(self.engine.stats())),
         }
         self.current = None;
     }
@@ -259,6 +282,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                     // after its last item, so no later item slips through.
                     self.engine
                         .drop_subscription(&Token::Stream(tx.clone()), &key);
+                    // The subscriber who hears of it sees it counted.
+                    self.publish();
                     tx.stream.end(Outcome::Lagged { key, position });
                 }
                 Offer::Gone(Outcome::Push { key, .. }) => {
@@ -320,6 +345,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                             },
                             &key,
                         );
+                        self.publish();
                         port.spill(EdgeEvent::Outcome {
                             conn,
                             request,
@@ -347,7 +373,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             | Request::Subscribe { to, .. }
             | Request::Unsubscribe { to, .. } => self.deliver(to, Outcome::Refused(refusal)),
             Request::Drop { .. } => {}
-            Request::Stats(slot) => slot.fill(Err(refusal)),
         }
     }
 
@@ -374,6 +399,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             return;
         }
         self.reported_stop = true;
+        // Whoever learns of the stop from the health report finds it in the
+        // counters too.
+        self.publish();
         let me = &self.shared.parts[self.id as usize];
         let reason = self.engine.stop_reason().unwrap_or("stopped").to_string();
         *me.reason
@@ -413,6 +441,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 let _ = self.engine.close();
             }
         }));
+        self.publish();
         self.report_stop();
         for edge in self.touched.drain(..) {
             if let Some(port) = self.shared.edge(edge) {

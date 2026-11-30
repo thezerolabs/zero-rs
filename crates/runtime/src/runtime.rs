@@ -24,8 +24,9 @@ use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::partition::Partition;
 use crate::request::{Request, Token};
-use crate::shared::{PartShared, Shared};
+use crate::shared::{PartShared, Shared, shutting_down};
 use crate::slot::{self, Call};
+use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
 use crate::stream::Subscription;
 
@@ -286,13 +287,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut queues = Vec::new();
         for _ in 0..cfg.partitions {
             let (tx, rx) = mpsc::channel(cfg.request_queue);
-            parts.push(PartShared {
-                tx,
-                sleeping: AtomicBool::new(false),
-                thread: OnceLock::new(),
-                stopped: AtomicBool::new(false),
-                reason: Mutex::new(None),
-            });
+            parts.push(PartShared::new(tx));
             queues.push(rx);
         }
         // Each blob worker has a handle of its own onto the store, as many
@@ -743,22 +738,31 @@ impl<A: App> Handle<A> {
             .map_or(0, |part| part.tx.len())
     }
 
-    /// The counters of one partition's engine.
+    /// One partition's counters, read at once from what the partition last
+    /// published, without asking it (DX0801). It answers while the
+    /// partition's queue is full, while its engine is full, and after it has
+    /// stopped or the runtime has shut down. `None` for a partition that
+    /// does not exist.
+    ///
+    /// See [`PartitionStats`] for how fresh each figure is.
+    pub fn stats_snapshot(&self, partition: PartitionId) -> Option<PartitionStats> {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map(PartShared::snapshot)
+    }
+
+    /// The counters of one partition's engine, from
+    /// [`Handle::stats_snapshot`]: the answer is there at once. A partition
+    /// that does not exist is refused as `NotFound`, and every partition as
+    /// `ShuttingDown` once the runtime has shut down.
     pub fn stats(&self, partition: PartitionId) -> Call<Result<EngineStats, Refusal>> {
-        let (tx, call) = slot::pair();
-        if partition as usize >= self.shared.parts.len() {
-            tx.fill(Err(Refusal::new(
-                RefusalCode::NotFound,
-                "no such partition",
-            )));
-            return call;
-        }
-        if let Err((request, refusal)) = self.shared.send(partition, Request::Stats(tx))
-            && let Request::Stats(tx) = request
-        {
-            tx.fill(Err(refusal));
-        }
-        call
+        let answer = match self.shared.parts.get(partition as usize) {
+            None => Err(Refusal::new(RefusalCode::NotFound, "no such partition")),
+            Some(part) if part.tx.is_closed() => Err(shutting_down()),
+            Some(part) => Ok(part.stats.load()),
+        };
+        slot::done(answer)
     }
 
     /// A view by the name of its projection.
