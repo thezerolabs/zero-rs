@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use zr_core::record::RecordView;
 use zr_core::{
     App, Committed, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SnapshotStore,
-    StoreError, ViewBatch, ViewStore,
+    StoreError, ViewBatch, ViewReader, ViewStore,
 };
 
 use crate::error::EngineError;
@@ -198,10 +198,32 @@ impl<A: App> Follower for Replica<A> {
 
 /// A view store shared between the follower that writes it and the callers
 /// that read it.
-pub type SharedView = Arc<Mutex<Box<dyn ViewStore>>>;
+///
+/// The follower commits to the store under a lock. Reads go through the
+/// store's [`ViewStore::reader`] when it has one, so they do not wait for
+/// the follower's writes and syncs. A store without one is read under the
+/// follower's lock.
+#[derive(Clone)]
+pub struct SharedView {
+    store: Arc<Mutex<Box<dyn ViewStore>>>,
+    reader: Option<Arc<dyn ViewReader>>,
+}
+
+impl SharedView {
+    /// Shares `store` between its follower and its readers.
+    pub fn new(store: Box<dyn ViewStore>) -> SharedView {
+        let reader = store.reader();
+        SharedView {
+            store: Arc::new(Mutex::new(store)),
+            reader,
+        }
+    }
+}
 
 fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
-    view.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    view.store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Feeds a projection from the log into a view store.
@@ -443,21 +465,32 @@ impl Follower for SinkFollower {
 
 /// Reads a value from a shared view.
 pub fn view_get(view: &SharedView, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-    lock(view).get(key)
+    match &view.reader {
+        Some(reader) => reader.get(key),
+        None => lock(view).get(key),
+    }
 }
 
 /// Visits the entries of a shared view whose keys start with `prefix`, in
-/// key order, until `visit` returns false.
+/// key order, until `visit` returns false. The view's follower may wait for
+/// `visit` to finish before it can show its next batch, so `visit` should be
+/// quick, and it must not read the same view.
 pub fn view_scan(
     view: &SharedView,
     prefix: &[u8],
     visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
 ) -> Result<(), StoreError> {
-    lock(view).scan(prefix, visit)
+    match &view.reader {
+        Some(reader) => reader.scan(prefix, visit),
+        None => lock(view).scan(prefix, visit),
+    }
 }
 
 /// The checkpoint of a shared view: the position up to which facts have been
 /// projected into it.
 pub fn view_checkpoint(view: &SharedView) -> Lsn {
-    lock(view).checkpoint()
+    match &view.reader {
+        Some(reader) => reader.checkpoint(),
+        None => lock(view).checkpoint(),
+    }
 }

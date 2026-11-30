@@ -8,7 +8,7 @@
 //! store or sink there again.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use zr_core::record::RecordView;
 use zr_core::{
@@ -206,7 +206,7 @@ impl<A: App> Slot<A> {
                 store,
             } => {
                 let opened = open(dir).map_err(|e| failed(EngineError::Store(e)))?;
-                let shared: SharedView = Arc::new(Mutex::new(opened));
+                let shared = SharedView::new(opened);
                 *store = Some(shared.clone());
                 Box::new(ViewFollower::new(app.clone(), projection(), shared, reader))
             }

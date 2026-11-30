@@ -20,5 +20,5 @@ pub use ids::{IdemKey, Lsn, Nanos, PartitionId, Position, Timestamp, hash64, par
 pub use log::{Log, LogReader, Records};
 pub use store::{
     BlobRef, BlobStore, BlobWriteId, Committed, Projection, Sink, SnapshotStore, ViewBatch,
-    ViewStore,
+    ViewReader, ViewStore,
 };

@@ -340,10 +340,10 @@ fn view_follower(log: &MemLog, store: &SharedView, shown: &Arc<AtomicU64>) -> Vi
 fn a_view_is_built_from_the_log_and_resumes_without_repeating_or_skipping() {
     let log = MemLog::new();
     let fail = Arc::new(AtomicU32::new(0));
-    let store: SharedView = Arc::new(Mutex::new(Box::new(View {
+    let store = SharedView::new(Box::new(View {
         fail: fail.clone(),
         ..View::default()
-    })));
+    }));
     let shown = Arc::new(AtomicU64::new(0));
     let mut e = open(&log, None);
     let mut rng = Rng::new(6);
@@ -405,10 +405,10 @@ fn a_view_is_built_from_the_log_and_resumes_without_repeating_or_skipping() {
 fn a_view_that_nothing_changes_still_moves_its_checkpoint_now_and_then() {
     let log = MemLog::new();
     let commits = Arc::new(AtomicU64::new(0));
-    let store: SharedView = Arc::new(Mutex::new(Box::new(View {
+    let store = SharedView::new(Box::new(View {
         commits: commits.clone(),
         ..View::default()
-    })));
+    }));
     let shown = Arc::new(AtomicU64::new(0));
     let mut e = open(&log, None);
     // Reminders change nothing in this view.
@@ -464,7 +464,7 @@ impl Projection<Ledger> for Reminders {
 #[test]
 fn a_key_that_one_fact_removes_and_a_later_one_puts_back_is_kept() {
     let log = MemLog::new();
-    let store: SharedView = Arc::new(Mutex::new(Box::new(View::default())));
+    let store = SharedView::new(Box::new(View::default()));
     let mut e = open(&log, None);
     let account = Caller::key(b"a");
     let remind = |id, after, note: &[u8]| Command::Remind {

@@ -1,6 +1,7 @@
 //! Storage interfaces beside the log: snapshots, views, blobs and sinks.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::app::App;
 use crate::error::{SinkError, StoreError};
@@ -77,6 +78,37 @@ pub trait ViewStore: Send + 'static {
 
     /// Calls `visit` with every entry whose key starts with `prefix`, in key
     /// order, until it returns `false`.
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError>;
+
+    /// A reader of this view for other threads, which a commit does not hold
+    /// up while it writes and syncs. It sees a batch, together with its
+    /// checkpoint, only once the batch is durable, as the store's own reads
+    /// do.
+    ///
+    /// The default is none. The view is then read under the same lock as its
+    /// commits, so a read waits for any commit in progress.
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        None
+    }
+}
+
+/// Reads a view from any thread while its store goes on taking commits. A
+/// store hands one out with [`ViewStore::reader`].
+pub trait ViewReader: Send + Sync + 'static {
+    /// The position up to which facts have been applied.
+    fn checkpoint(&self) -> Lsn;
+
+    /// The value for `key`, if any.
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Calls `visit` with every entry whose key starts with `prefix`, in key
+    /// order, until it returns `false`. A commit that is ready to show its
+    /// batch may wait until `visit` is done, so `visit` should be quick, and
+    /// it must not read the same view.
     fn scan(
         &self,
         prefix: &[u8],

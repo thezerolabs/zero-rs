@@ -1,6 +1,7 @@
 //! The runtime, driven the way an embedding program and a server drive it.
 
 use std::collections::VecDeque;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -15,8 +16,8 @@ use zr_core::{
     Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore, StoreError,
     Timestamp, ViewBatch,
 };
-use zr_io::{Faults, SimClock, SimDisk};
-use zr_store::{MemSnapshotStore, MemViewStore};
+use zr_io::{Dir, Faults, File, IoBuf, Pending, SimClock, SimDisk};
+use zr_store::{FileViewStore, MemSnapshotStore, MemViewStore, ViewConfig};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
 
@@ -1483,6 +1484,316 @@ fn a_view_or_sink_the_log_no_longer_reaches_back_to_is_refused() {
     });
     assert!(runtime.health().is_ok(), "{:?}", runtime.health());
     runtime.shutdown();
+}
+
+/// How long a call waits at a shut [`Gate`] before the gate opens by itself,
+/// so that a test whose reads are held up fails instead of hanging.
+const GATE_GIVES_UP: Duration = Duration::from_secs(3);
+
+/// How long one read of a view may take while its follower waits on the
+/// disk.
+const QUICK: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct GateState {
+    shut: bool,
+    /// The calls that have come to the gate while it was shut.
+    arrived: u64,
+    /// How many of those may go on.
+    allowed: u64,
+    /// Whether a call waited so long that the gate opened by itself.
+    gave_up: bool,
+}
+
+/// Holds up, one at a time while it is shut, the calls that change the
+/// directories it wraps: a create, remove, rename or sync of a directory, and
+/// a write, sync or resize of a file in one. Calls that only read go through.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<GateState>, Condvar)>);
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shut(&self) {
+        self.lock().shut = true;
+    }
+
+    fn open(&self) {
+        self.lock().shut = false;
+        self.0.1.notify_all();
+    }
+
+    /// Lets the first `n` calls that came to the shut gate go on.
+    fn allow(&self, n: u64) {
+        let mut state = self.lock();
+        state.allowed = state.allowed.max(n);
+        drop(state);
+        self.0.1.notify_all();
+    }
+
+    fn arrived(&self) -> u64 {
+        self.lock().arrived
+    }
+
+    /// Whether call `n` is still held at the gate.
+    fn holds(&self, n: u64) -> bool {
+        let state = self.lock();
+        state.shut && state.arrived >= n && state.allowed < n
+    }
+
+    fn gave_up(&self) -> bool {
+        self.lock().gave_up
+    }
+
+    /// Waits, while the gate is shut, until this call is allowed to go on.
+    fn pass(&self) {
+        let mut state = self.lock();
+        if !state.shut {
+            return;
+        }
+        state.arrived += 1;
+        let ticket = state.arrived;
+        self.0.1.notify_all();
+        let deadline = Instant::now() + GATE_GIVES_UP;
+        while state.shut && state.allowed < ticket {
+            let now = Instant::now();
+            if now >= deadline {
+                state.gave_up = true;
+                state.shut = false;
+                self.0.1.notify_all();
+                break;
+            }
+            state = self
+                .0
+                .1
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn wrap(&self, dir: Arc<dyn Dir>) -> Arc<dyn Dir> {
+        Arc::new(GatedDir {
+            inner: dir,
+            gate: self.clone(),
+        })
+    }
+}
+
+struct GatedDir {
+    inner: Arc<dyn Dir>,
+    gate: Gate,
+}
+
+impl GatedDir {
+    fn file(&self, file: Box<dyn File>) -> Box<dyn File> {
+        Box::new(GatedFile {
+            inner: file,
+            gate: self.gate.clone(),
+        })
+    }
+}
+
+impl Dir for GatedDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(self.file(self.inner.open(name)?))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.gate.pass();
+        Ok(self.file(self.inner.create(name)?))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.gate.pass();
+        Ok(self.gate.wrap(self.inner.subdir(name)?))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.gate.pass();
+        self.inner.begin_prepare(name, len)
+    }
+}
+
+struct GatedFile {
+    inner: Box<dyn File>,
+    gate: Gate,
+}
+
+impl File for GatedFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.write_at(offset, data)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.sync()
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.gate.pass();
+        self.inner.begin_write_sync(offset, buf)
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        self.inner.poll_write_sync()
+    }
+
+    fn wait_write_sync(&mut self, timeout: Duration) {
+        self.inner.wait_write_sync(timeout)
+    }
+}
+
+/// Runs the deposits view on a [`FileViewStore`] in `disk`'s directory
+/// `view`, behind a gate, and has it take one deposit. Then it shuts the gate
+/// and makes a second deposit. At every call the follower is held at, the
+/// test's thread reads the view: each read must come back at once and show
+/// the view as it was before the second deposit. Returns the number of calls
+/// the follower was held at.
+fn read_while_the_follower_waits(disk: &SimDisk, config: ViewConfig) -> u64 {
+    let gate = Gate::default();
+    let dir = gate.wrap(disk.dir("view"));
+    let runtime = Runtime::builder(Ledger)
+        .partitions(1)
+        .storage(DirStorage::new(disk.dir("data")))
+        .view(move |_| {
+            Ok((
+                Box::new(Deposits) as Box<dyn Projection<Ledger>>,
+                Box::new(FileViewStore::open(dir.clone(), config.clone())?) as _,
+            ))
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let view = handle.view("deposits").expect("the view is there");
+    let first = accepted(handle.command("alice", Command::Deposit(7)).wait()).0;
+    wait_for("the view to take the first deposit", || {
+        view.checkpoint(0).unwrap() >= first.lsn
+    });
+    let mut key = b"alice/".to_vec();
+    key.extend_from_slice(&first.lsn.0.to_be_bytes());
+
+    gate.shut();
+    let second = accepted(handle.command("alice", Command::Deposit(8)).wait()).0;
+    let mut held = 0;
+    loop {
+        wait_for("the follower to reach the disk or be done", || {
+            gate.arrived() > held || view.checkpoint(0).unwrap() >= second.lsn
+        });
+        if gate.arrived() == held {
+            break;
+        }
+        held += 1;
+        let timed = |what: &str, read: &mut dyn FnMut()| {
+            let started = Instant::now();
+            read();
+            let took = started.elapsed();
+            assert!(
+                took < QUICK,
+                "{what} took {took:?} while the follower was held at call {held}"
+            );
+        };
+        let mut value = None;
+        timed("a get", &mut || value = view.get(0, &key).unwrap());
+        let mut keys = Vec::new();
+        timed("a scan", &mut || {
+            view.scan(0, b"alice/", |key, _| {
+                keys.push(key.to_vec());
+                true
+            })
+            .unwrap()
+        });
+        let mut checkpoint = Lsn::ZERO;
+        timed("a checkpoint", &mut || {
+            checkpoint = view.checkpoint(0).unwrap()
+        });
+        assert!(
+            gate.holds(held),
+            "call {held} went on while the view was read"
+        );
+        assert_eq!(value, Some(7u64.to_le_bytes().to_vec()));
+        assert_eq!(keys, vec![key.clone()]);
+        assert_eq!(checkpoint, first.lsn);
+        gate.allow(held);
+    }
+    gate.open();
+    assert!(!gate.gave_up(), "the gate had to open by itself");
+    let mut deposits = 0;
+    view.scan(0, b"alice/", |_, _| {
+        deposits += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(deposits, 2);
+    runtime.shutdown();
+    held
+}
+
+/// The follower of a view holds its store while it commits a batch, which
+/// writes a record and syncs it. Reads of the view do not wait for that.
+#[test]
+fn a_view_can_be_read_while_its_follower_syncs() {
+    let disk = disk();
+    let held = read_while_the_follower_waits(&disk, ViewConfig::default());
+    assert_eq!(held, 2, "a commit is one write and one sync");
+}
+
+/// A commit that compacts first writes and syncs a whole base file and a new
+/// journal. Reads of the view do not wait for any of that either.
+#[test]
+fn a_view_can_be_read_while_its_follower_compacts() {
+    let disk = disk();
+    let compact_always = ViewConfig {
+        compact_min_bytes: 0,
+        compact_ratio: 0,
+        ..ViewConfig::default()
+    };
+    let held = read_while_the_follower_waits(&disk, compact_always);
+    assert!(held > 2, "only {held} calls: the commit did not compact");
+    let names = disk.dir("view").list().unwrap();
+    assert!(
+        names.contains(&"view-00000000000000000001.base".to_string()),
+        "no base file of generation 1 in {names:?}"
+    );
 }
 
 /// An application that panics when it is asked to decide thirteen.

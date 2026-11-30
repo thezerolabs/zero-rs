@@ -88,6 +88,11 @@
 //! nothing that can be read. A batch that is empty and repeats the current
 //! checkpoint changes nothing and writes nothing.
 //!
+//! The map is shared with the store's readers (see `ViewStore::reader`),
+//! which read it from other threads under a read lock. A commit takes the
+//! write lock only to change the map once the sync has succeeded, and a
+//! compaction only reads the map, so no read waits for a write or a sync.
+//!
 //! # Compaction
 //!
 //! Before a commit appends its record, it checks the journal. If the
@@ -157,11 +162,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zr_base::crc::crc32c_append;
 use zr_base::crc32c;
-use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
+use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
 use zr_io::{Dir, File};
 
 use crate::util::{
@@ -286,6 +291,30 @@ impl State {
             self.live_bytes -= entry_size(key.len(), old.len());
         }
     }
+
+    fn scan(&self, prefix: &[u8], visit: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+        let from = (Bound::Included(prefix), Bound::Unbounded);
+        for (key, value) in self.entries.range::<[u8], _>(from) {
+            if !key.starts_with(prefix) || !visit(key, value) {
+                break;
+            }
+        }
+    }
+}
+
+/// The state as the store and its readers share it.
+type Shared = Arc<RwLock<State>>;
+
+fn read(state: &RwLock<State>) -> RwLockReadGuard<'_, State> {
+    state
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write(state: &RwLock<State>) -> RwLockWriteGuard<'_, State> {
+    state
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn journal_header(generation: u64) -> [u8; JOURNAL_HEADER] {
@@ -682,7 +711,8 @@ fn load_base(dir: &dyn Dir, generation: u64) -> Result<State, StoreError> {
 pub struct FileViewStore {
     dir: Arc<dyn Dir>,
     config: ViewConfig,
-    state: State,
+    /// Changed only by this store, and only under the write lock.
+    state: Shared,
     generation: u64,
     journal: Box<dyn File>,
     /// The length of the journal file, which is where the next record goes.
@@ -762,7 +792,7 @@ impl FileViewStore {
         Ok(FileViewStore {
             dir,
             config,
-            state,
+            state: Arc::new(RwLock::new(state)),
             generation,
             journal,
             journal_len,
@@ -790,17 +820,17 @@ impl FileViewStore {
     /// The size of the live entries, where an entry counts as 8 bytes plus
     /// its key and value. This is what a compaction writes.
     pub fn live_bytes(&self) -> u64 {
-        self.state.live_bytes
+        read(&self.state).live_bytes
     }
 
     /// The number of entries.
     pub fn len(&self) -> usize {
-        self.state.entries.len()
+        read(&self.state).entries.len()
     }
 
     /// Whether the view has no entries.
     pub fn is_empty(&self) -> bool {
-        self.state.entries.is_empty()
+        read(&self.state).entries.is_empty()
     }
 
     /// Whether a storage operation has failed, so that the store refuses
@@ -831,7 +861,8 @@ impl FileViewStore {
     /// record is appended.
     fn compaction_due(&self) -> bool {
         let records = self.journal_bytes();
-        let relative = (self.config.compact_ratio as u64).saturating_mul(self.state.live_bytes);
+        let live = read(&self.state).live_bytes;
+        let relative = (self.config.compact_ratio as u64).saturating_mul(live);
         records > 0
             && records >= self.config.compact_min_bytes.max(relative)
             && self.generation < u64::MAX
@@ -840,7 +871,9 @@ impl FileViewStore {
     /// Moves to the next generation. The caller has checked there is one.
     fn next_generation(&mut self) -> io::Result<()> {
         let next = self.generation + 1;
-        write_base(&*self.dir, next, &self.state, &mut self.buf)?;
+        // Readers share the read lock, so they go on while the base file is
+        // written and synced.
+        write_base(&*self.dir, next, &read(&self.state), &mut self.buf)?;
         // The base file is durable before the journal gets its name: a
         // journal is never found without the base file it builds on.
         self.dir.sync()?;
@@ -901,7 +934,7 @@ impl FileViewStore {
 
 impl ViewStore for FileViewStore {
     fn checkpoint(&self) -> Lsn {
-        Lsn(self.state.checkpoint)
+        Lsn(read(&self.state).checkpoint)
     }
 
     /// Applies `batch` and moves the checkpoint, durably and as one.
@@ -914,14 +947,14 @@ impl ViewStore for FileViewStore {
         if self.failed {
             return Err(stopped("view"));
         }
-        if checkpoint.0 < self.state.checkpoint {
+        let current = read(&self.state).checkpoint;
+        if checkpoint.0 < current {
             return Err(StoreError::Invalid(format!(
-                "a commit at checkpoint {checkpoint} is behind the current checkpoint {}",
-                self.state.checkpoint
+                "a commit at checkpoint {checkpoint} is behind the current checkpoint {current}"
             )));
         }
         let size = self.check(batch)?;
-        if batch.is_empty() && checkpoint.0 == self.state.checkpoint {
+        if batch.is_empty() && checkpoint.0 == current {
             return Ok(());
         }
         if self.compaction_due()
@@ -950,13 +983,18 @@ impl ViewStore for FileViewStore {
             return Err(e.into());
         }
         self.journal_len += self.buf.len() as u64;
-        for (key, value) in &batch.puts {
-            self.state.put(key.clone(), value.clone());
+        // The batch is copied before the write lock is taken, so readers wait
+        // only while the map changes.
+        let puts = batch.puts.clone();
+        let mut state = write(&self.state);
+        for (key, value) in puts {
+            state.put(key, value);
         }
         for key in &batch.deletes {
-            self.state.delete(key);
+            state.delete(key);
         }
-        self.state.checkpoint = checkpoint.0;
+        state.checkpoint = checkpoint.0;
+        drop(state);
         if self.buf.capacity() > WRITE_BUFFER {
             self.buf = Vec::new();
         }
@@ -964,7 +1002,7 @@ impl ViewStore for FileViewStore {
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self.state.entries.get(key).cloned())
+        Ok(read(&self.state).entries.get(key).cloned())
     }
 
     fn scan(
@@ -972,12 +1010,36 @@ impl ViewStore for FileViewStore {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        let from = (Bound::Included(prefix), Bound::Unbounded);
-        for (key, value) in self.state.entries.range::<[u8], _>(from) {
-            if !key.starts_with(prefix) || !visit(key, value) {
-                break;
-            }
-        }
+        read(&self.state).scan(prefix, visit);
+        Ok(())
+    }
+
+    /// A reader that shares the store's map. It answers from the batches
+    /// known to be durable, also while a commit writes, syncs or compacts,
+    /// and after the store has failed or been dropped.
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        Some(Arc::new(FileViewReader(self.state.clone())))
+    }
+}
+
+/// Reads a [`FileViewStore`] from other threads.
+struct FileViewReader(Shared);
+
+impl ViewReader for FileViewReader {
+    fn checkpoint(&self) -> Lsn {
+        Lsn(read(&self.0).checkpoint)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(read(&self.0).entries.get(key).cloned())
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        read(&self.0).scan(prefix, visit);
         Ok(())
     }
 }
@@ -1490,6 +1552,109 @@ mod tests {
             "a stopped store leaves the disk alone"
         );
         assert_eq!(store.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    fn compact_always() -> ViewConfig {
+        ViewConfig {
+            compact_min_bytes: 0,
+            compact_ratio: 0,
+            ..ViewConfig::default()
+        }
+    }
+
+    /// The checkpoint and every entry, as a reader sees them.
+    fn read_back(reader: &dyn ViewReader) -> (Lsn, Vec<(String, String)>) {
+        let mut found = Vec::new();
+        reader
+            .scan(b"", &mut |key, value| {
+                found.push((
+                    String::from_utf8(key.to_vec()).unwrap(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                ));
+                true
+            })
+            .unwrap();
+        (reader.checkpoint(), found)
+    }
+
+    #[test]
+    fn a_reader_shows_what_is_durable_through_failures_and_after_the_store() {
+        // A failed sync of a plain commit, then of a commit that compacts.
+        for config in [ViewConfig::default(), compact_always()] {
+            let disk = disk();
+            let mut store = FileViewStore::open(disk.dir("v"), config).unwrap();
+            let reader = store.reader().expect("a file view store has a reader");
+            store
+                .commit(&batch(&[("a", "1"), ("b", "2")], &[]), Lsn(1))
+                .unwrap();
+            let durable = (Lsn(1), pairs(&[("a", "1"), ("b", "2")]));
+            assert_eq!(read_back(&*reader), durable);
+            disk.fail_next_syncs(1);
+            assert!(matches!(
+                store.commit(&batch(&[("c", "3")], &["a"]), Lsn(2)),
+                Err(StoreError::Io(_))
+            ));
+            assert!(store.is_failed());
+            assert_eq!(read_back(&*reader), durable);
+            assert_eq!(reader.get(b"a").unwrap(), Some(b"1".to_vec()));
+            assert_eq!(reader.get(b"c").unwrap(), None);
+            drop(store);
+            assert_eq!(read_back(&*reader), durable);
+        }
+    }
+
+    #[test]
+    fn a_reader_never_sees_part_of_a_batch() {
+        let disk = disk();
+        let config = ViewConfig {
+            compact_min_bytes: 2048,
+            compact_ratio: 0,
+            ..ViewConfig::default()
+        };
+        let mut store = FileViewStore::open(disk.dir("v"), config).unwrap();
+        let reader = store.reader().expect("a file view store has a reader");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let watcher = {
+            let done = done.clone();
+            let started = started.clone();
+            std::thread::spawn(move || {
+                started.wait();
+                let mut reads = 0u64;
+                let mut last = 0u64;
+                while !done.load(std::sync::atomic::Ordering::SeqCst) || reads == 0 {
+                    // Every batch puts the same value, its checkpoint, under
+                    // all ten keys.
+                    let mut values = Vec::new();
+                    reader
+                        .scan(b"k/", &mut |_, value| {
+                            values.push(u64::from_le_bytes(value.try_into().unwrap()));
+                            true
+                        })
+                        .unwrap();
+                    if let Some(&first) = values.first() {
+                        assert_eq!(values.len(), 10, "a batch was seen in part");
+                        assert!(values.iter().all(|&v| v == first), "{values:?}");
+                        assert!(first >= last, "the view went back from {last} to {first}");
+                        last = first;
+                    }
+                    reads += 1;
+                }
+                reads
+            })
+        };
+        started.wait();
+        for checkpoint in 1..=300u64 {
+            let mut batch = ViewBatch::new();
+            for k in 0..10 {
+                batch.put(format!("k/{k}"), checkpoint.to_le_bytes());
+            }
+            store.commit(&batch, Lsn(checkpoint)).unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reads = watcher.join().expect("the reader saw every batch whole");
+        assert!(reads > 0);
+        assert!(store.generation() > 10, "the store did not compact");
     }
 
     #[test]

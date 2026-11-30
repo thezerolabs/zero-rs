@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Lsn, SnapshotStore, StoreError, ViewBatch, ViewStore};
+use zr_core::{Lsn, SnapshotStore, StoreError, ViewBatch, ViewReader, ViewStore};
 
 use crate::snapshot::DEFAULT_KEEP;
 
@@ -205,6 +205,32 @@ impl ViewStore for MemViewStore {
             }
         }
         Ok(())
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        Some(Arc::new(MemViewReader(self.clone())))
+    }
+}
+
+/// Reads a [`MemViewStore`] from other threads. It is a clone of the store,
+/// and a commit holds the store's lock only while it changes the map.
+struct MemViewReader(MemViewStore);
+
+impl ViewReader for MemViewReader {
+    fn checkpoint(&self) -> Lsn {
+        ViewStore::checkpoint(&self.0)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        ViewStore::get(&self.0, key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        ViewStore::scan(&self.0, prefix, visit)
     }
 }
 

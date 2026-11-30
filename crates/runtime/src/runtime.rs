@@ -259,7 +259,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 if partition == 0 {
                     view_stores[at].0 = projection.name().to_string();
                 }
-                let store: SharedView = Arc::new(Mutex::new(store));
+                let store = SharedView::new(store);
                 view_stores[at].1.push(store.clone());
                 part.others.push(Box::new(ViewFollower::new(
                     app.clone(),
@@ -768,7 +768,9 @@ impl View {
     }
 
     /// Visits the entries of one partition's part of the view whose keys
-    /// start with `prefix`, in key order, until `visit` returns false.
+    /// start with `prefix`, in key order, until `visit` returns false. The
+    /// part's follower may wait for `visit` to finish before it can show its
+    /// next batch, so `visit` should be quick, and it must not read the view.
     pub fn scan(
         &self,
         partition: PartitionId,

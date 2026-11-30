@@ -18,7 +18,9 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
-use zr_core::{BlobRef, BlobStore, Lsn, SnapshotStore, ViewBatch, ViewStore};
+use zr_core::{
+    BlobRef, BlobStore, Lsn, SnapshotStore, StoreError, ViewBatch, ViewReader, ViewStore,
+};
 use zr_io::{Dir, File, IoBuf, Pending, Ready};
 
 /// The SHA-256 of the empty string, as 64 hex digits.
@@ -306,6 +308,104 @@ fn expect_scan(store: &dyn ViewStore, model: &ViewModel, prefix: &[u8]) {
     }
 }
 
+/// A store under test and the reader it gave out when it was opened, if it
+/// has one. Every read is made through both, and they must agree.
+struct Agreed {
+    store: Box<dyn ViewStore>,
+    reader: Option<Arc<dyn ViewReader>>,
+}
+
+impl Agreed {
+    fn open(open: &mut dyn FnMut() -> Box<dyn ViewStore>) -> Agreed {
+        let store = open();
+        let reader = store.reader();
+        Agreed { store, reader }
+    }
+}
+
+fn disagree(what: &str, store: String, reader: String) -> ! {
+    panic!(
+        "view store: a reader agrees with its store at every read: {what} gave {store} from the \
+         store and {reader} from the reader it gave out when it was opened"
+    )
+}
+
+impl ViewStore for Agreed {
+    fn checkpoint(&self) -> Lsn {
+        let checkpoint = self.store.checkpoint();
+        if let Some(reader) = &self.reader
+            && reader.checkpoint() != checkpoint
+        {
+            disagree(
+                "the checkpoint",
+                checkpoint.to_string(),
+                reader.checkpoint().to_string(),
+            );
+        }
+        checkpoint
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.store.commit(batch, checkpoint)
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let got = self.store.get(key);
+        if let Some(reader) = &self.reader {
+            let read = reader.get(key);
+            let show = |result: &Result<Option<Vec<u8>>, StoreError>| match result {
+                Ok(Some(value)) => describe(value),
+                Ok(None) => "nothing".to_string(),
+                Err(e) => format!("an error ({e})"),
+            };
+            let same = match (&got, &read) {
+                (Ok(a), Ok(b)) => a == b,
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            if !same {
+                disagree(
+                    &format!("get of key {}", describe(key)),
+                    show(&got),
+                    show(&read),
+                );
+            }
+        }
+        got
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        if let Some(reader) = &self.reader {
+            let mut from_store = Vec::new();
+            let mut from_reader = Vec::new();
+            let scanned = self.store.scan(prefix, &mut |key, value| {
+                from_store.push((key.to_vec(), value.to_vec()));
+                true
+            });
+            let read = reader.scan(prefix, &mut |key, value| {
+                from_reader.push((key.to_vec(), value.to_vec()));
+                true
+            });
+            if scanned.is_ok() != read.is_ok() || from_store != from_reader {
+                disagree(
+                    &format!("a scan of prefix {}", describe(prefix)),
+                    format!("{} entries", from_store.len()),
+                    format!("{} entries", from_reader.len()),
+                );
+            }
+        }
+        self.store.scan(prefix, visit)
+    }
+
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        self.reader.clone()
+    }
+}
+
 /// Checks an implementation of [`ViewStore`].
 ///
 /// Each call to `open` must open the same underlying store again, as after a
@@ -316,19 +416,21 @@ fn expect_scan(store: &dyn ViewStore, model: &ViewModel, prefix: &[u8]) {
 /// batches; the deletes of a batch apply after its puts; the checkpoint
 /// moves with each batch, may stay where it is, and never goes back; a
 /// refused commit changes nothing; a scan visits the entries with a prefix
-/// in key order and stops when told to; everything survives reopening.
+/// in key order and stops when told to; everything survives reopening. A
+/// store that gives out a [`ViewReader`] is read through the one it gave out
+/// when it was opened as well, at every read, and the two must agree.
 pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
-    let mut store = open();
+    let mut store = Agreed::open(open);
     let mut model = ViewModel {
         entries: Entries::new(),
         checkpoint: 0,
     };
     expect_view(
-        &*store,
+        &store,
         &model,
         "an empty store has checkpoint zero and no entries",
     );
-    expect_absent(&*store, b"missing", "an empty store has no entries");
+    expect_absent(&store, b"missing", "an empty store has no entries");
 
     let mut batch = ViewBatch::new();
     batch.put("a", "1");
@@ -337,7 +439,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     batch.put("", "the empty key");
     batch.put("empty value", "");
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         5,
@@ -354,7 +456,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     batch.put("k", "old");
     batch.put("k", "new");
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         6,
@@ -364,7 +466,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     let mut batch = ViewBatch::new();
     batch.put("a", "changed");
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         7,
@@ -378,28 +480,28 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     batch.delete("b");
     batch.delete("never there");
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         8,
         "the deletes of a batch apply after its puts",
     );
     expect_absent(
-        &*store,
+        &store,
         b"gone",
         "the deletes of a batch apply after its puts",
     );
-    expect_absent(&*store, b"b", "the deletes of a batch apply after its puts");
+    expect_absent(&store, b"b", "the deletes of a batch apply after its puts");
 
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &ViewBatch::new(),
         9,
         "an empty batch moves the checkpoint and nothing else",
     );
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &ViewBatch::new(),
         9,
@@ -412,7 +514,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     if store.commit(&batch, Lsn(3)).is_ok() {
         panic!("view store: a commit whose checkpoint is behind the current one must be refused");
     }
-    expect_view(&*store, &model, "a refused commit changes nothing");
+    expect_view(&store, &model, "a refused commit changes nothing");
 
     let mut batch = ViewBatch::new();
     for key in [
@@ -433,7 +535,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
         batch.put(key, [b"value of ", key].concat());
     }
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         10,
@@ -455,7 +557,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
         &[0xff, 0xff],
         &[0xff, 0xff, 0xff, 0xff],
     ] {
-        expect_scan(&*store, &model, prefix);
+        expect_scan(&store, &model, prefix);
     }
 
     for stop_after in [1usize, 2] {
@@ -484,8 +586,8 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     }
 
     drop(store);
-    let mut store = open();
-    expect_view(&*store, &model, "everything survives reopening");
+    let mut store = Agreed::open(open);
+    expect_view(&store, &model, "everything survives reopening");
 
     // One batch with many entries and one large value.
     let mut rng = Rng::new(0x51e5);
@@ -496,7 +598,7 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     }
     batch.put("bulk/large", pattern(300 * 1024, 77));
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         20,
@@ -523,17 +625,17 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
         }
         model.apply(&batch, checkpoint);
         if round % 40 == 39 {
-            expect_view(&*store, &model, "a series of small batches reads back");
+            expect_view(&store, &model, "a series of small batches reads back");
         }
     }
-    expect_view(&*store, &model, "a series of small batches reads back");
-    expect_scan(&*store, &model, b"small/0");
-    expect_scan(&*store, &model, b"bulk/0049");
+    expect_view(&store, &model, "a series of small batches reads back");
+    expect_scan(&store, &model, b"small/0");
+    expect_scan(&store, &model, b"bulk/0049");
 
     drop(store);
-    let mut store = open();
+    let mut store = Agreed::open(open);
     expect_view(
-        &*store,
+        &store,
         &model,
         "a large batch and a series of small ones survive reopening",
     );
@@ -542,16 +644,16 @@ pub fn check_view_store(open: &mut dyn FnMut() -> Box<dyn ViewStore>) {
     batch.put("after", "reopening");
     batch.delete("bulk/large");
     commit(
-        &mut *store,
+        &mut store,
         &mut model,
         &batch,
         checkpoint + 1,
         "a reopened store takes new batches",
     );
     drop(store);
-    let store = open();
+    let store = Agreed::open(open);
     expect_view(
-        &*store,
+        &store,
         &model,
         "a batch committed after reopening survives the next reopening",
     );
