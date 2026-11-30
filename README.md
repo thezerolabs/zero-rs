@@ -154,15 +154,15 @@ raw output. They show where the engine stands, and are not a promise.
 
 | Load | Log | Mac | p50 | p99 | Linux | p50 | p99 |
 |---|---|--:|--:|--:|--:|--:|--:|
-| one caller, one command at a time | memory | 280,912/s | 2.2 µs | 21.0 µs | 280,008/s | 1.2 µs | 20.0 µs |
-| four callers, 64 commands each on their way | memory | 2,067,306/s | 111 µs | 287 µs | 1,827,843/s | 123 µs | 336 µs |
-| 1,000,000 commands a second, open loop | memory | 999,992/s | 15.9 µs | 467 µs | 992,631/s, 54,505 refused | 56.6 ms | 403 ms |
-| sixteen native clients over loopback | memory | 87,284/s | 152 µs | 524 µs | 75,325/s | 201 µs | 377 µs |
-| the same, four edge threads | memory | 135,304/s | 96 µs | 369 µs | 158,877/s | 82 µs | 508 µs |
-| sixteen HTTP/3 clients, four edge threads | memory | 73,336/s | 205 µs | 451 µs | 137,008/s | 94 µs | 434 µs |
-| one caller, one command at a time | disk, `fsync` | 24,540/s | 31.7 µs | 100 µs | 4,667/s | 197 µs | 516 µs |
-| one caller, one command at a time | disk, full flush | 217/s | 4.3 ms | 6.0 ms | 4,968/s | 184 µs | 508 µs |
-| 1,000,000 commands a second, open loop | disk, full flush | 995,630/s | 22.0 ms | 40.9 ms | 999,669/s | 1.4 ms | 193 ms |
+| one caller, one command at a time | memory | 282,475/s | 2.2 µs | 23.0 µs | 184,787/s | 1.8 µs | 22.5 µs |
+| four callers, 64 commands each on their way | memory | 1,985,798/s | 113 µs | 320 µs | 1,490,014/s | 135 µs | 983 µs |
+| 1,000,000 commands a second, open loop | memory | 999,977/s | 30.7 µs | 483 µs | 999,992/s, 2,426 refused | 254 µs | 55.6 ms |
+| sixteen native clients over loopback | memory | 99,469/s | 135 µs | 451 µs | 58,243/s | 229 µs | 1.2 ms |
+| the same, four edge threads | memory | 119,131/s | 115 µs | 385 µs | 158,721/s | 81.9 µs | 467 µs |
+| sixteen HTTP/3 clients, four edge threads | memory | 68,630/s | 205 µs | 557 µs | 150,785/s | 90.1 µs | 369 µs |
+| one caller, one command at a time | disk, `fsync` | 24,485/s | 31.7 µs | 102 µs | 4,635/s | 197 µs | 541 µs |
+| one caller, one command at a time | disk, full flush | 221/s | 4.3 ms | 6.2 ms | 4,613/s | 188 µs | 688 µs |
+| 1,000,000 commands a second, open loop | disk, full flush | 995,677/s | 25.2 ms | 48.2 ms | 999,574/s | 1.1 ms | 3.9 ms |
 
 A full flush, the default, is `F_FULLFSYNC` on macOS and `fdatasync` on
 Linux. With the log on disk every acknowledgement waits for the disk, so the
@@ -171,9 +171,12 @@ about 4.3 ms on the Mac. Group commit lets every command written before a
 flush share it, so the throughput holds. On Linux each edge thread has
 sockets of its own and serves HTTP/3; on macOS the edge threads share one
 socket per TCP listener and the first serves HTTP/3, so there four edge
-threads give HTTP/3 no more than one. The Linux server's open loop kept up
-with 500,000 commands a second, but not in every run with 1,000,000, with
-either log; why has not been established.
+threads give HTTP/3 no more than one. The open loop sends from two threads:
+from one, the Linux server's loop fell behind at 1,000,000 commands a
+second, and from two it kept that rate with either log. In the set above
+0.05% of its commands in memory were refused as overloaded; three runs
+alone after the set refused none, at medians of 12.8 to 17.4 µs. On the
+Mac one sending thread gives the lower median, 17 to 19 µs.
 
 ## License
 
