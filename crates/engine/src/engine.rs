@@ -23,7 +23,9 @@ const FORMAT_LIMIT: usize = (1 << 28) - 1;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
     /// Only once every record decided before it is durable. The default. A
-    /// refusal, which says nothing about the state, comes out at once.
+    /// refusal, which says nothing about the state, and the stored reply to
+    /// a repeat of a command that is already durable, which reveals nothing
+    /// else, come out at once.
     #[default]
     Strict,
     /// As soon as it is decided. The log still syncs every batch, but a
@@ -421,8 +423,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
-    /// Refusals. A refusal says nothing about the state, so it comes out
-    /// ahead of `held`.
+    /// Outcomes that reveal nothing that is not durable: refusals, and the
+    /// replies to repeats of durable commands. They come out ahead of
+    /// `held`.
     ready: VecDeque<Held<A, T>>,
     held: VecDeque<Held<A, T>>,
     waiting: usize,
@@ -661,6 +664,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if let Some(key) = idem
             && let Some(entry) = self.core.idem.get(key, caller.key)
         {
+            let lsn = entry.lsn;
             let outcome = match self.core.app.decode_reply(&entry.reply) {
                 Ok(reply) => Outcome::Accepted {
                     position: Position {
@@ -676,8 +680,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 )),
             };
             self.stats.duplicates += 1;
-            // An answer like any other: under `Strict` it waits for every
-            // record decided before it, even when its own is durable.
+            // The reply rests on the first command alone. Once that is
+            // durable the reply reveals nothing that is not, so it waits for
+            // nothing (D161).
+            if lsn <= self.durable {
+                return self.ready_now(token, outcome);
+            }
             return self.hold(token, outcome);
         }
 
@@ -931,10 +939,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// The next outcome that may be released, with the token it is for.
     ///
-    /// A refusal says nothing about the state, so it comes out at once,
-    /// ahead of whatever waits for the log. Everything else comes out in the
-    /// order it was produced; under [`Durability::Strict`], none of it before
-    /// every record decided before it is durable.
+    /// A refusal says nothing about the state, and the reply to a repeat of
+    /// a durable command reveals only durable facts, so these come out at
+    /// once, ahead of whatever waits for the log. Everything else comes out
+    /// in the order it was produced; under [`Durability::Strict`], none of it
+    /// before every record decided before it is durable.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
         let held = match self.ready.pop_front() {
             Some(ready) => ready,
@@ -997,16 +1006,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         });
     }
 
-    /// A refusal says nothing about the state, so it waits for nothing: it
-    /// comes out ahead of whatever waits for the log.
+    /// A refusal says nothing about the state, so it waits for nothing.
     fn refuse(&mut self, token: T, refusal: Refusal) {
         self.stats.refused += 1;
+        self.ready_now(token, Outcome::Refused(refusal));
+    }
+
+    /// Queues the outcome of a request that reveals nothing that is not
+    /// durable, to come out ahead of whatever waits for the log.
+    fn ready_now(&mut self, token: T, outcome: Outcome<A>) {
         self.waiting += 1;
         self.ready.push_back(Held {
             gate: Lsn::ZERO,
             class: Class::Request,
             token,
-            outcome: Outcome::Refused(refusal),
+            outcome,
         });
     }
 
@@ -1208,7 +1222,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         let stopped = || Refusal::new(RefusalCode::Stopped, reason.clone());
         let held = std::mem::take(&mut self.held);
-        // The refusals that are ready come out as they are.
+        // What is ready reveals nothing that is not durable, and comes out
+        // as it is.
         self.waiting = self.ready.len();
         self.pushes = 0;
         for mut h in held {

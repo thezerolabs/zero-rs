@@ -41,8 +41,10 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
   (fixed rule 7).
-- **A refusal is not held back.** It says nothing about the state, so it
-  comes out at once, ahead of the answers that wait for a sync (D158).
+- **A refusal is not held back, nor is the repeat of a durable command.** A
+  refusal says nothing about the state, and the stored reply to a repeat
+  whose first command is durable reveals nothing that is not. Both come out
+  at once, ahead of the answers that wait for a sync (D158, D161).
 
 ## Order and consistency
 

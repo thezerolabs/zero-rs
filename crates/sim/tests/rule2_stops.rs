@@ -119,6 +119,11 @@ fn sort(world: &World<Ledger>, seen: &Seen, durable: u64) -> Was {
         Outcome::Refused(_) if !seen.asked_stopped => Was::NoRoom,
         Outcome::Ended { refusal, .. } if refusal.code == RefusalCode::Stopped => Was::Ended,
         Outcome::Push { .. } | Outcome::Lagged { .. } if !beyond => Was::Durable,
+        // A repeat's reply rests on its first command alone, whatever was
+        // decided before the repeat came (D161).
+        Outcome::Accepted {
+            duplicate: true, ..
+        } if !beyond && !seen.asked_stopped => Was::Durable,
         outcome
             if outcome.is_answer()
                 && outcome.refusal().is_none()

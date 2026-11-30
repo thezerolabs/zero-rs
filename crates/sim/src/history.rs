@@ -353,7 +353,17 @@ impl<A: App> History<A> {
                 ),
             );
         }
-        if refusal.is_none() && asked.gate > durable {
+        // A repeat's reply rests on its first command alone, and `released`
+        // holds it to that command's position. Any other answer may rest on
+        // whatever was decided before it was asked for.
+        let repeat = matches!(
+            outcome,
+            Outcome::Accepted {
+                duplicate: true,
+                ..
+            }
+        );
+        if refusal.is_none() && !repeat && asked.gate > durable {
             self.violate(
                 Rule::Early,
                 format!(

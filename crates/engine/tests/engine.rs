@@ -525,9 +525,11 @@ fn routing_keys_that_share_a_hash_still_scope_their_commands_apart() {
     // A replay of the log and a snapshot remember the same.
     e.command(3, &Caller::key(&two), key, Command::Deposit(3));
     e.command(4, &Caller::key(&one), key, Command::Deposit(5));
+    // The repeat rests on a durable record, so it does not wait for the
+    // command before it (D161).
     assert_eq!(
         settle(&mut e),
-        vec![(3, accepted(3, 6)), (4, duplicate(1, 5))]
+        vec![(4, duplicate(1, 5)), (3, accepted(3, 6))]
     );
     let mut e = open(&log);
     e.command(5, &Caller::key(&one), key, Command::Deposit(5));
@@ -563,9 +565,11 @@ fn a_command_with_a_key_and_no_facts_is_remembered_too() {
     );
     deposit(&mut e, 3, b"a", 4);
     e.command(4, &a, Some(IdemKey(1)), Command::Touch);
+    // The repeat rests on a durable record, so it does not wait for the
+    // command before it (D161).
     assert_eq!(
         settle(&mut e),
-        vec![(3, accepted(3, 8)), (4, duplicate(2, 4))],
+        vec![(4, duplicate(2, 4)), (3, accepted(3, 8))],
         "the repeat gets the reply of the first time, not the balance of now"
     );
 }
@@ -698,7 +702,7 @@ fn a_full_engine_says_so_and_refuses() {
 }
 
 #[test]
-fn a_refusal_does_not_wait_for_the_disk_but_a_repeat_does() {
+fn a_refusal_and_the_repeat_of_a_durable_command_do_not_wait_for_the_disk() {
     let log = MemLog::new();
     let cfg = EngineConfig {
         max_waiting: 2,
@@ -713,19 +717,38 @@ fn a_refusal_does_not_wait_for_the_disk_but_a_repeat_does() {
     log.hold(true);
     deposit(&mut e, 2, b"a", 1);
     e.tick();
-    // A command refused for want of room says nothing about the state and
-    // comes out at once. A repeat of the first command is an answer, so it
-    // waits for the command decided before it, though its own is durable.
+    // A repeat of the first, durable command, and a command refused for
+    // want of room: neither reveals anything that is not durable.
     e.command(3, &Caller::key(b"a"), key, Command::Deposit(5));
     deposit(&mut e, 4, b"a", 1);
     assert_eq!(
         drain(&mut e),
-        vec![(4, Outcome::Refused(Refusal::overloaded(7)))]
+        vec![
+            (3, duplicate(1, 5)),
+            (4, Outcome::Refused(Refusal::overloaded(7)))
+        ]
+    );
+    log.hold(false);
+    assert_eq!(settle(&mut e), vec![(2, accepted(2, 6))]);
+}
+
+#[test]
+fn the_repeat_of_a_command_not_yet_durable_waits_for_it() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    let key = Some(IdemKey(9));
+    log.hold(true);
+    e.command(1, &Caller::key(b"a"), key, Command::Deposit(5));
+    e.tick();
+    e.command(2, &Caller::key(b"a"), key, Command::Deposit(5));
+    assert!(
+        drain(&mut e).is_empty(),
+        "the repeat would reveal a fact that is not durable"
     );
     log.hold(false);
     assert_eq!(
         settle(&mut e),
-        vec![(2, accepted(2, 6)), (3, duplicate(1, 5))]
+        vec![(1, accepted(1, 5)), (2, duplicate(1, 5))]
     );
 }
 
