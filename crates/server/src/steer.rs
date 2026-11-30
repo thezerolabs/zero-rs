@@ -20,9 +20,9 @@ use zr_transport::QuicGroup;
 /// the network drops datagrams, and QUIC sends them again.
 const WAITING: usize = 1024;
 
-/// The longest datagram passed on: the protocol library tells peers to send
+/// The longest datagram passed on: every endpoint tells its peers to send
 /// none longer.
-const LONGEST: usize = 1472;
+const LONGEST: usize = zr_transport::LONGEST_DATAGRAM as usize;
 
 /// What the edge that read a datagram knows of it.
 #[derive(Clone, Copy, Debug)]

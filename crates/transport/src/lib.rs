@@ -47,7 +47,7 @@ mod tls;
 pub use error::TransportError;
 pub use group::QuicGroup;
 pub use link::{ByteLink, LinkLimits};
-pub use quic::{QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
+pub use quic::{LONGEST_DATAGRAM, QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
 pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;

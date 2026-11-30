@@ -29,6 +29,15 @@ use crate::group::QuicGroup;
 /// The largest payload a UDP datagram can have.
 const MAX_DATAGRAM: usize = 65_535;
 
+/// The longest UDP payload an endpoint tells its peers it takes: the
+/// `max_udp_payload_size` transport parameter (RFC 9000 section 18.2), an
+/// Ethernet frame less the IPv4 and UDP headers. A peer sends nothing
+/// longer once it has the endpoint's transport parameters, which it has
+/// before it sends any packet a group steers to another member (D211,
+/// D244). Set here rather than left to the protocol library's default, so
+/// that the two cannot drift apart.
+pub const LONGEST_DATAGRAM: u16 = 1472;
+
 /// How many answers that belong to no connection (refusals, stateless
 /// resets, version negotiation) may wait to be sent. More are dropped.
 const MAX_RESPONSES: usize = 256;
@@ -1391,13 +1400,7 @@ impl QuicEndpoint {
             )?)),
             None => None,
         };
-        let mut endpoint = quinn::EndpointConfig::default();
-        endpoint.rng_seed(Some(seed));
-        if let Some((group, member)) = group {
-            endpoint.reset_key(group.reset_key());
-            let group = group.clone();
-            endpoint.cid_generator(move || Box::new(group.ids(member)));
-        }
+        let endpoint = endpoint_config(seed, group);
         let inner = quinn::Endpoint::new(Arc::new(endpoint), server, cfg.mtu_discovery, Some(seed));
         let base = Instant::now();
         Ok(QuicEndpoint {
@@ -2093,9 +2096,38 @@ fn server_side(
     Ok(server)
 }
 
+/// The protocol library's settings for an endpoint: its seed, the longest
+/// datagram it takes and, in a group, the group's reset key and connection
+/// IDs.
+fn endpoint_config(seed: [u8; 32], group: Option<(&QuicGroup, usize)>) -> quinn::EndpointConfig {
+    let mut endpoint = quinn::EndpointConfig::default();
+    endpoint.rng_seed(Some(seed));
+    endpoint
+        .max_udp_payload_size(LONGEST_DATAGRAM)
+        .expect("RFC 9000 allows payloads from 1,200 to 65,527 bytes");
+    if let Some((group, member)) = group {
+        endpoint.reset_key(group.reset_key());
+        let group = group.clone();
+        endpoint.cid_generator(move || Box::new(group.ids(member)));
+    }
+    endpoint
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_are_told_to_send_no_datagram_longer_than_a_group_passes_on() {
+        let group = QuicGroup::new(2).unwrap();
+        for group in [None, Some((&group, 1))] {
+            let endpoint = endpoint_config([0; 32], group);
+            assert_eq!(
+                endpoint.get_max_udp_payload_size(),
+                u64::from(LONGEST_DATAGRAM)
+            );
+        }
+    }
 
     #[test]
     fn the_default_settings_are_usable() {
