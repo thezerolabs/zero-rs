@@ -15,8 +15,10 @@
 //!   never be retried.
 //! * A write can fail part of the way through.
 //! * Creating, removing and renaming files is durable only after the
-//!   directory is synced. At a crash, some first part of the directory
-//!   changes since then survives and the rest is forgotten.
+//!   directory is synced. At a crash, each directory change since then
+//!   survives or is forgotten on its own, except that a change to a name
+//!   survives only if every earlier change to that name did: a file is
+//!   never renamed before it was created.
 //! * After a crash every handle from before it is dead.
 
 use std::collections::{BTreeMap, HashMap};
@@ -110,6 +112,17 @@ enum DirOp {
     Create(String, u64),
     Remove(String),
     Rename(String, String),
+}
+
+impl DirOp {
+    /// The names the change is to.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let (first, second) = match self {
+            DirOp::Create(name, _) | DirOp::Remove(name) => (name, None),
+            DirOp::Rename(from, to) => (from, Some(to)),
+        };
+        std::iter::once(first.as_str()).chain(second.map(String::as_str))
+    }
 }
 
 #[derive(Default)]
@@ -364,9 +377,23 @@ impl Disk {
         let names: Vec<String> = self.dirs.keys().cloned().collect();
         for name in names {
             let ops = std::mem::take(&mut self.dirs.get_mut(&name).expect("listed").ops);
-            let keep = self.rng.below(ops.len() as u64 + 1) as usize;
+            // Each change survives on its own, with odds from none to all
+            // that differ from one crash to the next. Once a change to a
+            // name is forgotten, so is every later change to that name, and
+            // so every change that survives finds its names as they were
+            // when it was made.
+            let odds = if ops.is_empty() { 0 } else { self.rng.below(5) };
+            let mut forgotten: std::collections::HashSet<String> = Default::default();
+            let mut kept = Vec::new();
+            for op in ops {
+                if op.names().all(|n| !forgotten.contains(n)) && self.rng.chance(odds, 4) {
+                    kept.push(op);
+                } else {
+                    forgotten.extend(op.names().map(str::to_string));
+                }
+            }
             let dir = self.dirs.get_mut(&name).expect("listed");
-            for op in ops.into_iter().take(keep) {
+            for op in kept {
                 match op {
                     DirOp::Create(n, id) => {
                         dir.durable.insert(n, id);
@@ -908,6 +935,69 @@ mod tests {
         dir.sync().unwrap();
         disk.crash();
         assert!(disk.dir("p").list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsynced_directory_changes_survive_a_crash_each_on_its_own() {
+        // "old" is durable. Then, with no sync, "a" is created, "old" is
+        // removed, and "t" is created and renamed to "b".
+        let mut outcomes = std::collections::BTreeSet::new();
+        for seed in 0..400 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            drop(dir.create("old").unwrap());
+            dir.sync().unwrap();
+            drop(dir.create("a").unwrap());
+            dir.remove("old").unwrap();
+            drop(dir.create("t").unwrap());
+            dir.rename("t", "b").unwrap();
+            disk.crash();
+            outcomes.insert(disk.dir("p").list().unwrap().join(" "));
+        }
+        // Any of the three can survive without the others, but "t" is never
+        // renamed before it was created.
+        let mut every = std::collections::BTreeSet::new();
+        for a in [false, true] {
+            for old in [false, true] {
+                for t in [None, Some("t"), Some("b")] {
+                    let mut names: Vec<&str> = Vec::new();
+                    names.extend(a.then_some("a"));
+                    names.extend(t);
+                    names.extend(old.then_some("old"));
+                    names.sort_unstable();
+                    every.insert(names.join(" "));
+                }
+            }
+        }
+        assert_eq!(outcomes, every);
+    }
+
+    #[test]
+    fn a_change_to_a_name_survives_a_crash_only_after_the_changes_before_it() {
+        for seed in 0..200 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, b"first").unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            // The first "a" moves aside and a new, empty one takes its name.
+            dir.rename("a", "b").unwrap();
+            drop(dir.create("a").unwrap());
+            disk.crash();
+            let names = disk.dir("p").list().unwrap();
+            let a = disk.read_file("p", "a");
+            match &names[..] {
+                [a_name] if a_name == "a" => {
+                    assert_eq!(a.as_deref(), Some(&b"first"[..]), "seed {seed}");
+                }
+                [b] if b == "b" => {}
+                [a_name, b] if a_name == "a" && b == "b" => {
+                    assert_eq!(a.as_deref(), Some(&b""[..]), "seed {seed}");
+                }
+                other => panic!("seed {seed}: the directory holds {other:?}"),
+            }
+        }
     }
 
     #[test]
