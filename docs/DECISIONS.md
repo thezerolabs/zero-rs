@@ -346,3 +346,11 @@ Gateway:
 | D144 | No fuzz targets are built in this version. Each parser is tested in the normal suite with malformed input instead: cut short, split across reads, or replaced by seeded random bytes, in `wire`, `gateway`, `transport`, `h1`, `h2`, `h3`, `hcodec`, `web`, `mqtt`, `smtp` and `jmap`. This changes the design's rule that every parser has a fuzz target. | These tests run on the stable toolchain in every test run; cargo-fuzz needs a nightly toolchain and a build of its own. What they do not give is a search guided by coverage, which fuzz targets would add next. |
 | D145 | This refines D10. The benchmark binary `zr-bench` holds the only `unsafe` code outside `base` and `io`: the counting allocator of D130, because `GlobalAlloc` can only be implemented unsafely. Every library crate other than `base` and `io` keeps `#![forbid(unsafe_code)]`. | The allocator passes every call to the system allocator unchanged, and no library contains it. |
 | D146 | The server does not count connections or requests per protocol version, and does not publish the gateway's counts (`GatewayStats`), in this version. `GET /healthz` says only whether a partition has stopped (D105). | Publishing counts needs a metrics interface for the server, which is not designed yet. The design's aim of knowing the real share of HTTP/3 waits for it. |
+
+### From the review of 0.2.0
+
+Decisions taken on the findings of an outside review of 0.2.0. Each names the finding it answers.
+
+| # | Decision | Why |
+|---|---|---|
+| D147 | A reply larger than `idem_bytes` is not remembered, and nothing else is forgotten to make room for it. An older entry for the same key goes, since it would be stale. Before, such a reply emptied the whole table, its own entry included (BUG-04). | One large reply must not take away the protection of every other recent command on its partition. Keeping it would break the bound, and refusing its repeats would need a new kind of entry in the snapshot. |

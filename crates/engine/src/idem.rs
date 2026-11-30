@@ -53,6 +53,15 @@ impl IdemTable {
             return;
         }
         let k = (key, scope);
+        if reply.len() > self.max_bytes {
+            // A reply that can never fit is not remembered, and nothing else
+            // is forgotten to make room for it. An older reply for the same
+            // key would be stale, so it goes.
+            if let Some(old) = self.map.remove(&k) {
+                self.bytes -= old.reply.len();
+            }
+            return;
+        }
         if let Some(old) = self.map.insert(
             k,
             Entry {
@@ -116,12 +125,30 @@ mod tests {
         }
         assert_eq!(t.len(), 2);
         t.insert(IdemKey(9), 0, Lsn(9), &[0u8; 100]);
+        assert!(
+            t.get(IdemKey(9), 0).is_none(),
+            "a reply over the limit is not kept"
+        );
         assert_eq!(
             t.len(),
-            0,
-            "a reply over the limit is not kept, and nothing is left over"
+            2,
+            "nothing else is forgotten to make room for a reply that cannot fit"
         );
-        assert_eq!(t.bytes, 0);
+        assert!(t.get(IdemKey(3), 0).is_some() && t.get(IdemKey(4), 0).is_some());
+        assert_eq!(t.bytes, 20);
+    }
+
+    #[test]
+    fn a_key_whose_new_reply_cannot_fit_is_forgotten() {
+        let mut t = IdemTable::new(100, 25);
+        t.insert(IdemKey(1), 0, Lsn(1), &[0u8; 10]);
+        t.insert(IdemKey(2), 0, Lsn(2), &[0u8; 10]);
+        t.insert(IdemKey(1), 0, Lsn(3), &[0u8; 100]);
+        assert!(t.get(IdemKey(1), 0).is_none(), "no stale reply is left");
+        assert!(t.get(IdemKey(2), 0).is_some());
+        assert_eq!(t.bytes, 10);
+        let keys: Vec<u128> = t.entries().map(|((k, _), _)| k.0).collect();
+        assert_eq!(keys, vec![2]);
     }
 
     #[test]

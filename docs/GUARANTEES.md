@@ -62,14 +62,17 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 
 ## Idempotency
 
-- **A command with an idempotency key is decided at most once.** Sending it
-  again returns the first reply, marked as a repeat, also after a restart
-  (D42).
+- **A command with an idempotency key is decided at most once while it is
+  remembered.** Sending it again returns the first reply, marked as a
+  repeat, also after a restart (D42).
 - **A key is scoped to its routing key** (D43). The same idempotency key
   under two routing keys means two commands.
 - **The memory is bounded.** The table holds a limited number of entries
   and bytes, and forgets the oldest first (`idem_entries`, `idem_bytes`). A
   repeat that comes after its entry was forgotten is decided again.
+- **A reply larger than `idem_bytes` is never remembered,** so a repeat of
+  its command is always decided again. Nothing else is forgotten to make
+  room for it (D147).
 - **Callers who do not trust each other need unguessable keys.** Anyone who
   can send to a routing key, and who knows or guesses an idempotency key used
   with it, gets that command's reply. Use 128 random bits, or put the
