@@ -42,6 +42,13 @@ impl Kind {
     }
 }
 
+/// The name the checks see on a request to store a blob. It comes as a
+/// command, since it adds to what the server holds.
+pub const BLOB_STORE: &str = "zr.blob.store";
+
+/// The name the checks see on a request to load a blob. It comes as a query.
+pub const BLOB_LOAD: &str = "zr.blob.load";
+
 /// A message on its way in. The embedded handle takes the same thing, typed
 /// and without the connection details.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +156,26 @@ impl Message {
         Message {
             key: key.into(),
             ..Message::new(Kind::Unsubscribe, request)
+        }
+    }
+
+    /// What the checks see of a request to store a blob: a command named
+    /// [`BLOB_STORE`], with no key and no payload. The carrier gives it the
+    /// credential and the early-data mark the request came with.
+    pub fn store_blob(request: RequestId) -> Message {
+        Message {
+            name: Bytes::from_static(BLOB_STORE.as_bytes()),
+            ..Message::new(Kind::Command, request)
+        }
+    }
+
+    /// What the checks see of a request to load a blob: a query named
+    /// [`BLOB_LOAD`], with no key and no payload. The carrier gives it the
+    /// credential and the early-data mark the request came with.
+    pub fn load_blob(request: RequestId) -> Message {
+        Message {
+            name: Bytes::from_static(BLOB_LOAD.as_bytes()),
+            ..Message::new(Kind::Query, request)
         }
     }
 

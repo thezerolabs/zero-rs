@@ -284,8 +284,8 @@ impl Client {
     }
 
     /// Sets the credential, such as a bearer token, that every message from
-    /// now on carries, unless the message brings its own. An empty
-    /// credential stamps nothing.
+    /// now on carries, unless the message brings its own, and that every
+    /// blob request carries. An empty credential stamps nothing.
     pub fn set_credential(&mut self, credential: impl Into<Bytes>) {
         self.codec.set_credential(credential);
     }

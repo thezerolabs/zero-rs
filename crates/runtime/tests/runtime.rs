@@ -1063,6 +1063,52 @@ fn an_edge_port_can_unsubscribe_and_be_dropped() {
 }
 
 #[test]
+fn a_drop_that_finds_the_queue_full_is_sent_once_there_is_room() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger)
+        .storage(storage)
+        .configure(|cfg| {
+            cfg.request_queue = 8;
+            cfg.engine.max_waiting = 4;
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let mut port = runtime.edge(|| {}).unwrap();
+    let key = Bytes::from_static(b"alice");
+    port.subscribe(7, 1, key.clone()).unwrap();
+    poll_n(&mut port, 1);
+    assert_eq!(handle.stats(0).wait().unwrap().subscriptions, 1);
+
+    // With the disk held up the engine fills, then the queue in front of it.
+    log.hold(true);
+    let calls: Vec<_> = (0..64)
+        .map(|_| handle.command("alice", Command::Deposit(1)))
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !port.drop_subscription(7, 1, key.clone()),
+        "the queue is full"
+    );
+    assert_eq!(port.undropped(), 1);
+    assert!(port.poll().is_none());
+    assert_eq!(port.undropped(), 1, "still no room");
+
+    log.hold(false);
+    for call in calls {
+        call.wait();
+    }
+    wait_for("the drop to be sent", || {
+        while port.poll().is_some() {}
+        port.undropped() == 0
+    });
+    wait_for("the subscription to go", || {
+        handle.stats(0).wait().unwrap().subscriptions == 0
+    });
+}
+
+#[test]
 fn only_so_many_edge_ports_are_given_out() {
     let runtime = Runtime::builder(Ledger)
         .memory()

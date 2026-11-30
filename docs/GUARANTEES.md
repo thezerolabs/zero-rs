@@ -32,6 +32,12 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
     `ShuttingDown`, or `Internal` when the application panicked.
   - A subscription gets `Subscribed`, then pushes, then one final notice:
     `Unsubscribed`, `Lagged` or a refusal.
+  - An unsubscribe is a request like any other and counts against the
+    connection until it is answered. It is taken even when the connection
+    is at its limit, so a client can always end a subscription (D148).
+- **A subscription whose client has gone is let go of.** If its partition's
+  queue is full, the drop is kept and sent again until the queue takes it
+  (D150).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
   (fixed rule 7).
@@ -120,8 +126,18 @@ it (D48).
 - **Only a check can say who sent a message.** Principal and tenant are
   cleared before the checks run (D95). Whatever a client writes there is
   ignored.
+- **Blob requests pass the checks too** (D151). A store is checked as a
+  command named `zr.blob.store`, a load as a query named `zr.blob.load`,
+  each with the credential it came with.
+- **A blob's name works as a capability.** Blobs are not kept apart by
+  tenant: whoever knows a blob's name and passes the checks for
+  `zr.blob.load` can read it (D153).
+- **A subscription keeps the key the client sent.** A check may change the
+  key a subscription is routed by, as the tenant check does. The client
+  still ends it with the key it sent, and its pushes name that key (D149).
 - **Early data (0-RTT) is taken only for what is safe to repeat:** queries,
-  subscriptions, unsubscriptions and commands with an idempotency key.
+  subscriptions, unsubscriptions, commands with an idempotency key, and
+  blob requests, since storing the same bytes again changes nothing (D152).
   Anything else is answered `TooEarly`, which is HTTP 425 (gateway fixed
   rule 4). Over TLS on TCP, early data is off altogether (D103).
 - **Every parser is bounded,** in size, depth and time (gateway fixed rule

@@ -15,6 +15,12 @@
 //!    key;
 //! 6. the backend, which queues the message for its partition.
 //!
+//! A request to store or load a blob passes the size limits, the
+//! connection's bookkeeping and the check slots too, as a command named
+//! [`BLOB_STORE`] or a query named [`BLOB_LOAD`] with no key. The early-data
+//! rule lets both through: a blob is named by its content, so storing the
+//! same bytes again changes nothing.
+//!
 //! Every step runs in memory and returns at once. A refusal is returned to
 //! the carrier, and nothing is queued.
 
@@ -26,7 +32,7 @@ use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 use crate::carrier::Dispatch;
 use crate::check::{CheckCtx, Checks, Verdict};
 use crate::conn::ConnInfo;
-use crate::message::{Kind, Message, Outbound, Reply, RequestId};
+use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 
 /// Where admitted messages go: in a server, the queues to the partitions.
 ///
@@ -107,7 +113,12 @@ pub struct GatewayStats {
 /// One subscription a connection holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sub {
+    /// The key it was made with, after the checks: a tenant check may have
+    /// put the tenant in front of it.
     key: Bytes,
+    /// The key the client sent. The client ends the subscription with it,
+    /// and pushes and lag notices name it.
+    sent: Bytes,
     /// An unsubscribe for it has been queued.
     ending: bool,
 }
@@ -226,14 +237,21 @@ impl<B: Backend> Gateway<B> {
     /// the carrier should be given it.
     ///
     /// A push or a lag notice for a subscription the connection does not
-    /// hold is dropped. A reply that ends a subscription removes it.
-    pub fn outgoing(&mut self, state: &mut ConnState, out: &Outbound) -> bool {
+    /// hold is dropped. One for a subscription it holds is given the key the
+    /// client sent, if a check rewrote it. A reply that ends a subscription
+    /// removes it.
+    pub fn outgoing(&mut self, state: &mut ConnState, out: &mut Outbound) -> bool {
         let is_answer = !matches!(out.reply, Reply::Push { .. } | Reply::Lagged { .. });
         if is_answer {
             state.in_flight = state.in_flight.saturating_sub(1);
         }
         match state.subs.get(&out.request) {
-            Some(_) => {
+            Some(sub) => {
+                if let Reply::Push { topic, .. } | Reply::Lagged { topic, .. } = &mut out.reply
+                    && *topic == sub.key
+                {
+                    *topic = sub.sent.clone();
+                }
                 if !matches!(out.reply, Reply::Subscribed { .. } | Reply::Push { .. }) {
                     state.subs.remove(&out.request);
                 }
@@ -318,8 +336,10 @@ impl<B: Backend> Gateway<B> {
             ));
         }
 
-        // The connection's own bookkeeping.
-        let mut ending = false;
+        // The connection's own bookkeeping. A check may rewrite the key, so
+        // the one the client sent is kept.
+        let sent = message.key.clone();
+        let mut ending = None;
         match message.kind {
             Kind::Subscribe => {
                 if state.subs.contains_key(&message.request) {
@@ -348,7 +368,7 @@ impl<B: Backend> Gateway<B> {
                         "this connection holds no subscription with that request id",
                     ));
                 }
-                Some(sub) if sub.key != message.key => {
+                Some(sub) if sub.sent != message.key => {
                     self.stats.bookkeeping += 1;
                     return Err(Refusal::new(
                         RefusalCode::BadMessage,
@@ -362,11 +382,14 @@ impl<B: Backend> Gateway<B> {
                         "this subscription is already being ended",
                     ));
                 }
-                Some(_) => ending = true,
+                Some(sub) => ending = Some(sub.key.clone()),
             },
             _ => {}
         }
-        if !ending && state.in_flight >= self.limits.max_in_flight {
+        // An unsubscribe is taken even from a connection at its limit, since
+        // it can only reduce work. At most one can wait per subscription, so
+        // the count stays under `max_in_flight + max_subscriptions`.
+        if ending.is_none() && state.in_flight >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             let mut refusal = Refusal::overloaded(1);
             refusal.detail = format!(
@@ -381,7 +404,11 @@ impl<B: Backend> Gateway<B> {
         // the connection has shown it holds the subscription.
         message.principal = Bytes::new();
         message.tenant = Bytes::new();
-        if !ending {
+        if let Some(key) = ending {
+            // The unsubscribe goes under the key the subscription was made
+            // with.
+            message.key = key;
+        } else {
             let ctx = CheckCtx {
                 conn: &state.info,
                 now: self.now,
@@ -415,14 +442,18 @@ impl<B: Backend> Gateway<B> {
             return Err(refusal);
         }
         self.stats.routed += 1;
-        // An unsubscribe is answered under the subscribe's request id, which
-        // is already counted.
-        if !ending {
-            state.in_flight += 1;
-        }
+        // Every request is answered once. A subscribe is answered by
+        // `Subscribed` or a refusal, and its unsubscribe, under the same
+        // request id, by `Unsubscribed` or a refusal of its own.
+        state.in_flight += 1;
         match kind {
             Kind::Subscribe => {
-                state.subs.insert(request, Sub { key, ending: false });
+                let sub = Sub {
+                    key,
+                    sent,
+                    ending: false,
+                };
+                state.subs.insert(request, sub);
             }
             Kind::Unsubscribe => {
                 if let Some(sub) = state.subs.get_mut(&request) {
@@ -434,18 +465,46 @@ impl<B: Backend> Gateway<B> {
         Ok(())
     }
 
-    fn blob_admitted(&mut self, state: &mut ConnState) -> Result<(), Refusal> {
+    /// Takes a request to store or load a blob through the connection's
+    /// bookkeeping and the check slots, as a message of `kind` named `name`
+    /// with no key and no payload. Returns its request id.
+    fn blob_admitted(
+        &mut self,
+        state: &mut ConnState,
+        mut ask: Message,
+        kind: Kind,
+        name: &'static str,
+    ) -> Result<RequestId, Refusal> {
         if state.closed {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
                 "the connection is closed",
             ));
         }
+        let max_credential = self.limits.max_credential;
+        self.refuse_size("credential", ask.credential.len(), max_credential)?;
         if state.in_flight >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             return Err(Refusal::overloaded(1));
         }
-        Ok(())
+        ask.kind = kind;
+        ask.name = Bytes::from_static(name.as_bytes());
+        ask.key = Bytes::new();
+        ask.payload = Bytes::new();
+        ask.idem = None;
+        ask.after = None;
+        ask.principal = Bytes::new();
+        ask.tenant = Bytes::new();
+        let ctx = CheckCtx {
+            conn: &state.info,
+            now: self.now,
+            wall: self.wall,
+        };
+        if let Verdict::Refuse(refusal) = self.checks.run(&mut ask, &ctx) {
+            self.stats.checks += 1;
+            return Err(refusal);
+        }
+        Ok(ask.request)
     }
 }
 
@@ -468,10 +527,12 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         self.gateway.submit(self.state, message)
     }
 
-    fn store_blob(&mut self, request: RequestId, data: Bytes) -> Result<(), Refusal> {
+    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         let max = self.gateway.limits.max_blob;
         self.gateway.refuse_size("blob", data.len(), max)?;
-        self.gateway.blob_admitted(self.state)?;
+        let request = self
+            .gateway
+            .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE)?;
         if let Err(refusal) = self
             .gateway
             .backend
@@ -485,11 +546,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         Ok(())
     }
 
-    fn load_blob(&mut self, request: RequestId, blob: BlobRef) -> Result<(), Refusal> {
+    fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
         let max = self.gateway.limits.max_blob;
         self.gateway
             .refuse_size("blob", usize::try_from(blob.len).unwrap_or(usize::MAX), max)?;
-        self.gateway.blob_admitted(self.state)?;
+        let request = self
+            .gateway
+            .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD)?;
         if let Err(refusal) = self
             .gateway
             .backend
@@ -501,6 +564,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         self.gateway.stats.routed += 1;
         self.state.in_flight += 1;
         Ok(())
+    }
+
+    fn drop_subscription(&mut self, request: RequestId) {
+        if let Some(sub) = self.state.subs.remove(&request) {
+            let id = self.state.info.id;
+            self.gateway.backend.drop_subscription(id, request, sub.key);
+        }
     }
 
     fn wall(&self) -> Timestamp {

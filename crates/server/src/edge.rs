@@ -304,6 +304,11 @@ impl<A: App> Edge<A> {
                 wait = wait.min(Duration::from_nanos(at.saturating_sub(now)));
             }
         }
+        if self.gateway.backend().port.undropped() > 0 {
+            // A drop is waiting for room in a partition's queue, and is sent
+            // again when the port is polled.
+            wait = wait.min(Duration::from_millis(1));
+        }
         if let Some(at) = self.draining {
             // While draining, look at the connections often.
             wait = wait
@@ -831,7 +836,7 @@ fn to_send<A: App>(
 ) -> Option<Outbound> {
     match delivery {
         Delivery::Ended(request, refusal) => gateway.ended(state, request, refusal),
-        Delivery::Out(out) => gateway.outgoing(state, &out).then_some(out),
+        Delivery::Out(mut out) => gateway.outgoing(state, &mut out).then_some(out),
     }
 }
 

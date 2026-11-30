@@ -483,7 +483,11 @@ impl SmtpCarrier {
             return self.conclude(conn, reply::TOO_BIG, now);
         };
         let request = self.next_request();
-        match gateway.store_blob(request, Bytes::from(content)) {
+        // The mail is stored as any blob is: the gateway's checks see a
+        // request with no credential, as they see the command that follows.
+        let mut ask = Message::store_blob(request);
+        ask.early = self.early;
+        match gateway.store_blob(ask, Bytes::from(content)) {
             Ok(()) => {
                 self.phase = Phase::Storing;
                 self.waiting = request;

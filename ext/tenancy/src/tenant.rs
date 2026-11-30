@@ -61,6 +61,10 @@ const DETAIL_INVALID: &str = "invalid tenant";
 /// [`split_key`](crate::split_key) gives the two parts back. The key grows
 /// by the length of the tenant name plus one byte.
 ///
+/// The gateway keeps the key a client subscribed with: the client ends the
+/// subscription with that key, and the pushes and lag notices it gets name
+/// it, not the rewritten one.
+///
 /// The check must run once for each message: running it twice puts the
 /// tenant in front twice.
 ///

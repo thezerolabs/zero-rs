@@ -73,7 +73,9 @@ impl<A: App> Backend for EdgeBackend<A> {
     }
 
     fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes) {
-        self.port.drop_subscription(conn, request, key);
+        // A drop that finds the queue full is kept by the port and sent
+        // again, so it is never lost.
+        let _sent_now = self.port.drop_subscription(conn, request, key);
     }
 
     fn store_blob(&mut self, conn: u64, request: RequestId, data: Bytes) -> Result<(), Refusal> {

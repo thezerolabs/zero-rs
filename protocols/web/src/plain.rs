@@ -271,6 +271,7 @@ impl HttpBinding for PlainBinding {
             Route::Blobs => match method {
                 "POST" => Ok(Step::StoreBlob {
                     data: request.body.clone(),
+                    credential: bearer_token(&request.headers),
                     state: Box::new(()),
                 }),
                 _ => Err(not_allowed("POST")),
@@ -278,6 +279,7 @@ impl HttpBinding for PlainBinding {
             Route::Blob(id) if reading => match parse_blob_id(id) {
                 Some(blob) => Ok(Step::LoadBlob {
                     blob,
+                    credential: bearer_token(&request.headers),
                     state: Box::new(()),
                 }),
                 None => Err(bad_request(

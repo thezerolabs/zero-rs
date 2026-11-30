@@ -10,8 +10,8 @@ use zero_rs_wire::{
 use zr_core::{BlobRef, IdemKey, Lsn, Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    Carrier, CloseReason, ConnEvent, Connection, Kind, Message, Outbound, Read, Reply, RequestId,
-    StreamError, StreamId, StreamKind,
+    BLOB_LOAD, BLOB_STORE, Carrier, CloseReason, ConnEvent, Connection, Kind, Message, Outbound,
+    Read, Reply, RequestId, StreamError, StreamId, StreamKind,
 };
 
 const SECOND: Nanos = 1_000_000_000;
@@ -280,8 +280,8 @@ fn every_frame_type_travels_both_ways() {
     for message in [&deposit, &balance, &typing, &subscribe] {
         bytes.extend_from_slice(&message_frame(message));
     }
-    frame::put_store_blob(&mut bytes, 5, b"hello", usize::MAX).unwrap();
-    frame::put_load_blob(&mut bytes, 6, &blob);
+    frame::put_store_blob(&mut bytes, 5, b"", b"hello", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 6, b"", &blob).unwrap();
     frame::put_ping(&mut bytes, b"12345678").unwrap();
     rig.send(&bytes);
 
@@ -452,8 +452,8 @@ fn sample_stream() -> Vec<u8> {
     let mut bytes = PREFACE.to_vec();
     bytes.extend_from_slice(&message_frame(&command(1)));
     frame::put_ping(&mut bytes, b"a").unwrap();
-    frame::put_store_blob(&mut bytes, 2, &[0x5a; 300], usize::MAX).unwrap();
-    frame::put_load_blob(&mut bytes, 3, &sample_blob());
+    frame::put_store_blob(&mut bytes, 2, b"", &[0x5a; 300], usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 3, b"", &sample_blob()).unwrap();
     bytes.extend_from_slice(&message_frame(&query(4)));
     frame::put_ping(&mut bytes, b"").unwrap();
     bytes.extend_from_slice(&message_frame(&Message::subscribe(5, "topic")));
@@ -507,7 +507,7 @@ fn a_frame_larger_than_the_connection_holds_arrives_in_pieces() {
     let mut rig = Rig::open(WireConfig::default());
     let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
     let mut bytes = Vec::new();
-    frame::put_store_blob(&mut bytes, 1, &data, usize::MAX).unwrap();
+    frame::put_store_blob(&mut bytes, 1, b"", &data, usize::MAX).unwrap();
     bytes.extend_from_slice(&message_frame(&command(2)));
     let mut rest = &bytes[..];
     let mut rounds = 0;
@@ -1035,6 +1035,54 @@ fn early_data_is_marked_as_such() {
 }
 
 #[test]
+fn a_blob_request_brings_its_credential_and_early_data_mark_to_the_gateway() {
+    let mut rig = Rig::new(WireConfig::default());
+    rig.client.set_early(true);
+    let blob = BlobRef {
+        hash: [9; 32],
+        len: 5,
+    };
+    let mut bytes = PREFACE.to_vec();
+    frame::put_store_blob(&mut bytes, 1, b"token-1", b"hello", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 2, b"token-2", &blob).unwrap();
+    rig.send(&bytes);
+    let asks: Vec<_> = rig
+        .gateway
+        .blob_asks
+        .iter()
+        .map(|m| {
+            (
+                m.request,
+                m.kind,
+                m.name_str().to_string(),
+                m.credential.clone(),
+                m.early,
+            )
+        })
+        .collect();
+    assert_eq!(
+        asks,
+        vec![
+            (
+                1,
+                Kind::Command,
+                BLOB_STORE.to_string(),
+                Bytes::from_static(b"token-1"),
+                true
+            ),
+            (
+                2,
+                Kind::Query,
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"token-2"),
+                true
+            ),
+        ]
+    );
+    assert_eq!(rig.gateway.stored, vec![(1, Bytes::from_static(b"hello"))]);
+}
+
+#[test]
 fn anything_but_the_preface_closes_the_connection_at_once() {
     let cases: [&[u8]; 7] = [
         b"GET / HTTP/1.1\r\n\r\n",
@@ -1074,7 +1122,7 @@ fn an_oversize_frame_is_refused_from_its_header_alone() {
     let cases = [
         (header(2001, frame::MESSAGE), "over the limit of 2000"),
         (header(5001, frame::STORE_BLOB), "over the limit of 5000"),
-        (header(50, frame::LOAD_BLOB), "over the limit of 49"),
+        (header(65587, frame::LOAD_BLOB), "over the limit of 65586"),
         (header(18, frame::PING), "over the limit of 17"),
         (header(u32::MAX, frame::MESSAGE), "over the limit of 2000"),
     ];
@@ -1088,7 +1136,7 @@ fn an_oversize_frame_is_refused_from_its_header_alone() {
     // The largest frames allowed are still fine.
     let mut rig = Rig::open(config);
     let mut bytes = Vec::new();
-    frame::put_store_blob(&mut bytes, 1, &[1u8; 5000 - 9], usize::MAX).unwrap();
+    frame::put_store_blob(&mut bytes, 1, b"", &[1u8; 5000 - 11], usize::MAX).unwrap();
     let mut message = Message::command(2, "n", "k", Vec::new());
     let overhead = message_frame(&message).len() - 4;
     message.payload = Bytes::from(vec![2u8; 2000 - overhead - 1]);
@@ -1276,8 +1324,8 @@ fn a_refusal_from_the_gateway_goes_back_at_once() {
         .refuse
         .push_back(Refusal::new(RefusalCode::Unauthorized, "who are you"));
     let mut bytes = message_frame(&command(1));
-    frame::put_store_blob(&mut bytes, 2, b"x", usize::MAX).unwrap();
-    frame::put_load_blob(&mut bytes, 3, &blob);
+    frame::put_store_blob(&mut bytes, 2, b"", b"x", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 3, b"", &blob).unwrap();
     bytes.extend_from_slice(&message_frame(&command(4)));
     rig.send(&bytes);
 

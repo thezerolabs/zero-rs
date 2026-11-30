@@ -257,6 +257,16 @@ impl Subscription {
     }
 }
 
+/// Ends a subscription nobody waits on any more, because its exchange has
+/// gone. If the unsubscribe is refused, as when the partition's queue is
+/// full, the subscription is let go of without an answer instead, so it does
+/// not live on until the connection closes.
+fn end_subscription(gateway: &mut dyn Dispatch, subscription: &Subscription, request: RequestId) {
+    if gateway.submit(subscription.end(request)).is_err() {
+        gateway.drop_subscription(request);
+    }
+}
+
 /// An exchange that is waiting for the reply to a step of its binding.
 struct Call {
     binding: Arc<dyn HttpBinding>,
@@ -433,9 +443,15 @@ impl GatewayHandler {
                     });
                     (state, asked)
                 }
-                Step::StoreBlob { data, state } => {
+                Step::StoreBlob {
+                    data,
+                    credential,
+                    state,
+                } => {
                     let asked = self.reserve(stream).and_then(|request| {
-                        match gateway.store_blob(request, data) {
+                        let mut ask = Message::store_blob(request).with_credential(credential);
+                        ask.early = origin.early;
+                        match gateway.store_blob(ask, data) {
                             Ok(()) => Ok((request, None)),
                             Err(refusal) => {
                                 self.requests.remove(&request);
@@ -445,9 +461,15 @@ impl GatewayHandler {
                     });
                     (state, asked)
                 }
-                Step::LoadBlob { blob, state } => {
+                Step::LoadBlob {
+                    blob,
+                    credential,
+                    state,
+                } => {
                     let asked = self.reserve(stream).and_then(|request| {
-                        match gateway.load_blob(request, blob) {
+                        let mut ask = Message::load_blob(request).with_credential(credential);
+                        ask.early = origin.early;
+                        match gateway.load_blob(ask, blob) {
                             Ok(()) => Ok((request, None)),
                             Err(refusal) => {
                                 self.requests.remove(&request);
@@ -585,7 +607,7 @@ impl GatewayHandler {
         } = call;
         if let Some(subscription) = subscription.filter(|_| !reply.is_final()) {
             // A step that is answered once cannot keep a subscription open.
-            let _ = gateway.submit(subscription.end(request));
+            end_subscription(gateway, &subscription, request);
         }
         let step = binding.resume(state, reply);
         self.advance(stream, binding, step, origin, gateway, out);
@@ -816,7 +838,7 @@ impl GatewayHandler {
     fn release_socket(&mut self, socket: &Socket, gateway: &mut dyn Dispatch) {
         for (request, subscription) in &socket.subscriptions {
             if !subscription.ending {
-                let _ = gateway.submit(subscription.end(*request));
+                end_subscription(gateway, subscription, *request);
             }
         }
         for request in socket.open.values() {
@@ -908,12 +930,12 @@ impl HttpHandler for GatewayHandler {
             Some(Exchange::Call(call)) => {
                 self.requests.remove(&call.request);
                 if let Some(subscription) = &call.subscription {
-                    let _ = gateway.submit(subscription.end(call.request));
+                    end_subscription(gateway, subscription, call.request);
                 }
             }
             Some(Exchange::Events(events)) => {
                 self.requests.remove(&events.request);
-                let _ = gateway.submit(events.subscription.end(events.request));
+                end_subscription(gateway, &events.subscription, events.request);
                 self.long_lived_closed();
             }
             Some(Exchange::Socket(socket)) => self.release_socket(&socket, gateway),

@@ -47,9 +47,12 @@
 //! 1     MESSAGE     a gateway message, as                   the frame limit
 //!                   zr_gateway::codec::encode_message
 //!                   writes it
-//! 2     STORE_BLOB  u64 request id, then the blob's bytes   the blob frame limit
-//! 3     LOAD_BLOB   u64 request id, 32 bytes of hash,       49, and no less
-//!                   u64 length of the blob
+//! 2     STORE_BLOB  u64 request id, u16 length of the       the blob frame limit
+//!                   credential, the credential, then the
+//!                   blob's bytes
+//! 3     LOAD_BLOB   u64 request id, 32 bytes of hash,       51 and the length of
+//!                   u64 length of the blob, u16 length of   the credential, so
+//!                   the credential, the credential          at most 65586
 //! 4     PING        0 to 16 bytes of the client's choosing  17
 //! ```
 //!
@@ -86,6 +89,10 @@
 //! The fields of a message that say who sent it and whether it arrived as
 //! early data are never read from the wire. The server sets the early-data
 //! mark itself.
+//!
+//! A blob request carries a credential as a message does, and the server's
+//! checks see it as a command named `zr.blob.store` or a query named
+//! `zr.blob.load`.
 //!
 //! ## Limits and what happens at them
 //!

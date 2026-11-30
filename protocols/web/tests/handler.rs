@@ -9,7 +9,7 @@ use bytes::Bytes;
 use support::*;
 use zero_rs_web::{Router, WebLimits};
 use zr_core::{BlobRef, IdemKey, Refusal, RefusalCode};
-use zr_gateway::{ConnInfo, Message, Reply};
+use zr_gateway::{BLOB_LOAD, BLOB_STORE, ConnInfo, Kind, Message, Reply};
 use zr_http::{HttpBinding, HttpHandler, HttpRequest, HttpResponse, State, Step, Version};
 
 const REFUSALS: [(RefusalCode, u16, &str); 12] = [
@@ -63,9 +63,14 @@ impl Batch {
             },
             "store" => Step::StoreBlob {
                 data: Bytes::from_static(b"blob content"),
+                credential: Bytes::new(),
                 state,
             },
-            "load" => Step::LoadBlob { blob: BLOB, state },
+            "load" => Step::LoadBlob {
+                blob: BLOB,
+                credential: Bytes::new(),
+                state,
+            },
             "subscribe" => Step::Submit {
                 message: Message::subscribe(0, "k").with_credential("t"),
                 state,
@@ -269,6 +274,52 @@ fn a_signal_is_accepted_when_it_has_been_passed_on() {
     assert_eq!(response.status, 202);
     assert!(response.body.is_empty());
     assert!(f.is_idle());
+}
+
+#[test]
+fn a_blob_request_carries_its_bearer_credential_and_early_data_mark() {
+    let mut f = Fixture::plain();
+    let mut store = with(
+        post("/blobs", b"blob content"),
+        &[("authorization", "Bearer s3cret")],
+    );
+    store.early = true;
+    assert!(f.request(1, store).is_empty());
+    let load = with(
+        get(&format!("/blobs/{}", blob_id())),
+        &[("authorization", "Bearer other")],
+    );
+    assert!(f.request(3, load).is_empty());
+    let asks: Vec<_> = f
+        .gateway
+        .blob_asks
+        .iter()
+        .map(|m| {
+            (
+                m.kind,
+                m.name_str().to_string(),
+                m.credential.clone(),
+                m.early,
+            )
+        })
+        .collect();
+    assert_eq!(
+        asks,
+        vec![
+            (
+                Kind::Command,
+                BLOB_STORE.to_string(),
+                Bytes::from_static(b"s3cret"),
+                true
+            ),
+            (
+                Kind::Query,
+                BLOB_LOAD.to_string(),
+                Bytes::from_static(b"other"),
+                false
+            ),
+        ]
+    );
 }
 
 #[test]

@@ -76,13 +76,23 @@ pub trait Dispatch {
     /// returned here and nothing else happens.
     fn submit(&mut self, message: Message) -> Result<(), Refusal>;
 
-    /// Stores `data` as a blob. The outcome arrives as
+    /// Stores `data` as a blob. `ask` says who asks: a message made with
+    /// [`Message::store_blob`] that carries the request's id, credential and
+    /// early-data mark. The gateway's limits, bookkeeping and check slots
+    /// apply to it as to any command. The outcome arrives as
     /// [`Reply::BlobStored`](crate::Reply::BlobStored) or a refusal.
-    fn store_blob(&mut self, request: RequestId, data: Bytes) -> Result<(), Refusal>;
+    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal>;
 
-    /// Loads a stored blob. The outcome arrives as
+    /// Loads a stored blob. `ask` is a message made with
+    /// [`Message::load_blob`], checked as a query. The outcome arrives as
     /// [`Reply::Blob`](crate::Reply::Blob) or a refusal.
-    fn load_blob(&mut self, request: RequestId, blob: BlobRef) -> Result<(), Refusal>;
+    fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal>;
+    /// Lets go of the subscription made under `request`, without an answer,
+    /// for a carrier that no longer wants it: the stream it was made on has
+    /// gone, and an unsubscribe was refused. Never refused itself; the
+    /// partition is told as soon as its queue has room. Does nothing if the
+    /// connection holds no subscription under `request`.
+    fn drop_subscription(&mut self, request: RequestId);
 
     /// The wall-clock time, for protocol fields such as a `Date` header.
     fn wall(&self) -> Timestamp;

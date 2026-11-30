@@ -702,6 +702,21 @@ fn closing_ends_every_subscription_that_is_still_open() {
 }
 
 #[test]
+fn a_subscription_whose_unsubscribe_is_refused_is_let_go_of() {
+    let mut f = Fixture::plain();
+    open_h2(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    assert!(say(&mut f, 1, &Message::subscribe(2, "b")).is_empty());
+    f.gateway.take();
+    // The partition's queue is full when the stream goes.
+    f.gateway.refuse.push_back(Refusal::overloaded(1));
+    f.closed(1);
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(2, "b")]);
+    assert_eq!(f.gateway.dropped, vec![1]);
+    assert!(f.is_idle());
+}
+
+#[test]
 fn a_client_that_vanishes_ends_its_subscriptions() {
     let mut f = Fixture::plain();
     open_h2(&mut f, 1);

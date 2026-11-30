@@ -218,7 +218,8 @@ impl ClientCodec {
     }
 
     /// Sets the credential that every message from now on carries, unless
-    /// the message brings its own. An empty credential stamps nothing.
+    /// the message brings its own, and that every blob request carries. An
+    /// empty credential stamps nothing.
     pub fn set_credential(&mut self, credential: impl Into<Bytes>) {
         self.credential = credential.into();
     }
@@ -250,8 +251,14 @@ impl ClientCodec {
     pub fn store_blob(&mut self, data: &[u8]) -> Result<RequestId, ClientError> {
         self.ready()?;
         let request = self.next_request;
-        frame::put_store_blob(&mut self.out, request, data, self.limits.max_blob_frame)
-            .map_err(ClientError::Request)?;
+        frame::put_store_blob(
+            &mut self.out,
+            request,
+            &self.credential,
+            data,
+            self.limits.max_blob_frame,
+        )
+        .map_err(ClientError::Request)?;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
     }
@@ -261,7 +268,8 @@ impl ClientCodec {
     pub fn load_blob(&mut self, blob: &BlobRef) -> Result<RequestId, ClientError> {
         self.ready()?;
         let request = self.next_request;
-        frame::put_load_blob(&mut self.out, request, blob);
+        frame::put_load_blob(&mut self.out, request, &self.credential, blob)
+            .map_err(ClientError::Request)?;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
     }
@@ -500,13 +508,47 @@ mod tests {
                 ClientFrame::Message(Message::query(2, "read", "acct", "")),
                 ClientFrame::StoreBlob {
                     request: 3,
+                    credential: Bytes::new(),
                     data: Bytes::from_static(b"blob"),
                 },
-                ClientFrame::LoadBlob { request: 4, blob },
+                ClientFrame::LoadBlob {
+                    request: 4,
+                    credential: Bytes::new(),
+                    blob
+                },
                 ClientFrame::Ping(Bytes::from_static(b"hi")),
             ]
         );
         assert!(codec.output().is_empty());
+    }
+
+    #[test]
+    fn blob_requests_carry_the_connection_credential() {
+        let mut codec = ClientCodec::new(small());
+        codec.output();
+        codec.set_credential("token");
+        let blob = BlobRef {
+            hash: [3; 32],
+            len: 4,
+        };
+        codec.store_blob(b"blob").unwrap();
+        codec.load_blob(&blob).unwrap();
+        let frames = server_view(&drain(&mut codec));
+        assert_eq!(
+            frames,
+            vec![
+                ClientFrame::StoreBlob {
+                    request: 1,
+                    credential: Bytes::from_static(b"token"),
+                    data: Bytes::from_static(b"blob"),
+                },
+                ClientFrame::LoadBlob {
+                    request: 2,
+                    credential: Bytes::from_static(b"token"),
+                    blob
+                },
+            ]
+        );
     }
 
     #[test]
@@ -572,7 +614,7 @@ mod tests {
         assert!(codec.error().is_none());
         // The ids that were not used are still the next ones.
         assert_eq!(codec.request(Message::query(0, "q", "k", "")).unwrap(), 1);
-        assert_eq!(codec.store_blob(&[0u8; 4096 - 9]).unwrap(), 2);
+        assert_eq!(codec.store_blob(&[0u8; 4096 - 11]).unwrap(), 2);
     }
 
     #[test]

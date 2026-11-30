@@ -23,13 +23,18 @@ pub const HEADER_LEN: usize = 5;
 pub const MESSAGE: u8 = 1;
 
 /// Client to server: a blob to store. The body is the request id as eight
-/// little-endian bytes, then the blob.
+/// little-endian bytes, the length of the credential as two little-endian
+/// bytes, the credential, then the blob.
 pub const STORE_BLOB: u8 = 2;
 
 /// Client to server: a request for a stored blob. The body is the request id
-/// as eight little-endian bytes, the 32-byte hash, and the length as eight
-/// little-endian bytes.
+/// as eight little-endian bytes, the 32-byte hash, the length as eight
+/// little-endian bytes, the length of the credential as two little-endian
+/// bytes, and the credential.
 pub const LOAD_BLOB: u8 = 3;
+
+/// The longest credential a `STORE_BLOB` or `LOAD_BLOB` frame can carry.
+pub const MAX_BLOB_CREDENTIAL: usize = u16::MAX as usize;
 
 /// Client to server: a ping. The body is opaque and at most [`MAX_PING`]
 /// bytes.
@@ -59,6 +64,10 @@ pub const DEFAULT_MAX_FRAME: usize = (1 << 20) + 64;
 /// The default limit on the length of a frame that may carry a blob: 16 MiB
 /// of content and 64 bytes for what surrounds it.
 pub const DEFAULT_MAX_BLOB_FRAME: usize = (16 << 20) + 64;
+
+/// The length of a `LOAD_BLOB` frame without its credential: the type byte, a
+/// request id, a hash, a length and the length of the credential.
+const LOAD_BLOB_MIN: usize = LOAD_BLOB_LEN + 2;
 
 /// The length of a `LOAD_BLOB` frame: the type byte, a request id, a hash and
 /// a length.
@@ -112,7 +121,7 @@ fn limit_for(direction: Direction, limits: &FrameLimits, kind: u8) -> Option<usi
     Some(match (direction, kind) {
         (Direction::ToServer, MESSAGE) => limits.max_frame,
         (Direction::ToServer, STORE_BLOB) => limits.max_blob_frame,
-        (Direction::ToServer, LOAD_BLOB) => LOAD_BLOB_LEN,
+        (Direction::ToServer, LOAD_BLOB) => LOAD_BLOB_MIN + MAX_BLOB_CREDENTIAL,
         (Direction::ToServer, PING) => 1 + MAX_PING,
         (Direction::ToClient, OUTBOUND) => limits.max_outbound(),
         (Direction::ToClient, PONG) => 1 + MAX_PING,
@@ -320,6 +329,8 @@ pub enum ClientFrame {
     StoreBlob {
         /// The request id the outcome will carry.
         request: RequestId,
+        /// The credential presented with it, for the gateway's checks.
+        credential: Bytes,
         /// The blob's content.
         data: Bytes,
     },
@@ -327,6 +338,8 @@ pub enum ClientFrame {
     LoadBlob {
         /// The request id the outcome will carry.
         request: RequestId,
+        /// The credential presented with it, for the gateway's checks.
+        credential: Bytes,
         /// The blob asked for.
         blob: BlobRef,
     },
@@ -343,28 +356,43 @@ impl ClientFrame {
                 .map(ClientFrame::Message)
                 .map_err(|e| FrameError::bad_body("MESSAGE", e.0)),
             STORE_BLOB => {
-                if body.len() < 8 {
+                if body.len() < 10 {
                     return Err(FrameError::bad_body(
                         "STORE_BLOB",
-                        "shorter than a request id",
+                        "shorter than a request id and a credential length",
+                    ));
+                }
+                let end = 10 + u16_at(&body, 8);
+                if body.len() < end {
+                    return Err(FrameError::bad_body(
+                        "STORE_BLOB",
+                        "shorter than its credential",
                     ));
                 }
                 Ok(ClientFrame::StoreBlob {
                     request: u64_at(&body, 0),
-                    data: body.slice(8..),
+                    credential: body.slice(10..end),
+                    data: body.slice(end..),
                 })
             }
             LOAD_BLOB => {
-                if body.len() != LOAD_BLOB_LEN - 1 {
+                let fixed = LOAD_BLOB_MIN - 1;
+                let want = if body.len() < fixed {
+                    fixed
+                } else {
+                    fixed + u16_at(&body, fixed - 2)
+                };
+                if body.len() != want {
                     return Err(FrameError::bad_body(
                         "LOAD_BLOB",
-                        format!("body is {} bytes, not {}", body.len(), LOAD_BLOB_LEN - 1),
+                        format!("body is {} bytes, not {want}", body.len()),
                     ));
                 }
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&body[8..40]);
                 Ok(ClientFrame::LoadBlob {
                     request: u64_at(&body, 0),
+                    credential: body.slice(fixed..),
                     blob: BlobRef {
                         hash,
                         len: u64_at(&body, 40),
@@ -387,6 +415,10 @@ impl ClientFrame {
 
 /// Reads eight little-endian bytes at `at`. The caller has checked that they
 /// are there.
+fn u16_at(body: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([body[at], body[at + 1]]))
+}
+
 fn u64_at(body: &[u8], at: usize) -> u64 {
     let mut raw = [0u8; 8];
     raw.copy_from_slice(&body[at..at + 8]);
@@ -436,24 +468,57 @@ pub fn put_message(out: &mut Vec<u8>, message: &Message, max: usize) -> Result<(
 pub fn put_store_blob(
     out: &mut Vec<u8>,
     request: RequestId,
+    credential: &[u8],
     data: &[u8],
     max: usize,
 ) -> Result<(), FrameError> {
-    let len = data.len().saturating_add(1 + 8);
+    check_credential(STORE_BLOB, credential)?;
+    let len = data.len().saturating_add(1 + 8 + 2 + credential.len());
     check_len(STORE_BLOB, len, max)?;
     let start = begin(out, STORE_BLOB);
     out.extend_from_slice(&request.to_le_bytes());
+    out.extend_from_slice(&(credential.len() as u16).to_le_bytes());
+    out.extend_from_slice(credential);
     out.extend_from_slice(data);
     end(out, start, max)
 }
 
-/// Appends a `LOAD_BLOB` frame to `out`.
-pub fn put_load_blob(out: &mut Vec<u8>, request: RequestId, blob: &BlobRef) {
-    out.extend_from_slice(&(LOAD_BLOB_LEN as u32).to_le_bytes());
+/// Appends a `LOAD_BLOB` frame to `out`. If the credential is longer than
+/// [`MAX_BLOB_CREDENTIAL`], `out` is left as it was.
+pub fn put_load_blob(
+    out: &mut Vec<u8>,
+    request: RequestId,
+    credential: &[u8],
+    blob: &BlobRef,
+) -> Result<(), FrameError> {
+    check_credential(LOAD_BLOB, credential)?;
+    out.extend_from_slice(&((LOAD_BLOB_MIN + credential.len()) as u32).to_le_bytes());
     out.push(LOAD_BLOB);
     out.extend_from_slice(&request.to_le_bytes());
     out.extend_from_slice(&blob.hash);
     out.extend_from_slice(&blob.len.to_le_bytes());
+    out.extend_from_slice(&(credential.len() as u16).to_le_bytes());
+    out.extend_from_slice(credential);
+    Ok(())
+}
+
+/// Checks that a blob frame's credential fits its length field.
+fn check_credential(kind: u8, credential: &[u8]) -> Result<(), FrameError> {
+    if credential.len() > MAX_BLOB_CREDENTIAL {
+        let name = if kind == STORE_BLOB {
+            "STORE_BLOB"
+        } else {
+            "LOAD_BLOB"
+        };
+        return Err(FrameError::bad_body(
+            name,
+            format!(
+                "the credential is {} bytes, more than the {MAX_BLOB_CREDENTIAL} a frame can carry",
+                credential.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Appends a `PING` frame to `out`. The body may be at most [`MAX_PING`]
@@ -543,26 +608,35 @@ mod tests {
             .with_credential("token");
         let mut bytes = Vec::new();
         put_message(&mut bytes, &message, 256).unwrap();
-        put_store_blob(&mut bytes, 8, b"blob bytes", 4096).unwrap();
-        put_load_blob(&mut bytes, 9, &blob());
+        put_store_blob(&mut bytes, 8, b"token", b"blob bytes", 4096).unwrap();
+        put_load_blob(&mut bytes, 9, b"token", &blob()).unwrap();
         put_ping(&mut bytes, b"0123456789abcdef").unwrap();
         put_ping(&mut bytes, b"").unwrap();
-        put_store_blob(&mut bytes, 10, b"", 4096).unwrap();
+        put_store_blob(&mut bytes, 10, b"", b"", 4096).unwrap();
+        put_load_blob(&mut bytes, 11, b"", &blob()).unwrap();
         let frames = vec![
             ClientFrame::Message(message),
             ClientFrame::StoreBlob {
                 request: 8,
+                credential: Bytes::from_static(b"token"),
                 data: Bytes::from_static(b"blob bytes"),
             },
             ClientFrame::LoadBlob {
                 request: 9,
+                credential: Bytes::from_static(b"token"),
                 blob: blob(),
             },
             ClientFrame::Ping(Bytes::from_static(b"0123456789abcdef")),
             ClientFrame::Ping(Bytes::new()),
             ClientFrame::StoreBlob {
                 request: 10,
+                credential: Bytes::new(),
                 data: Bytes::new(),
+            },
+            ClientFrame::LoadBlob {
+                request: 11,
+                credential: Bytes::new(),
+                blob: blob(),
             },
         ];
         (bytes, frames)
@@ -727,8 +801,8 @@ mod tests {
         assert!(!accepts(ToServer, 257, MESSAGE));
         assert!(accepts(ToServer, 4096, STORE_BLOB));
         assert!(!accepts(ToServer, 4097, STORE_BLOB));
-        assert!(accepts(ToServer, 49, LOAD_BLOB));
-        assert!(!accepts(ToServer, 50, LOAD_BLOB));
+        assert!(accepts(ToServer, 51 + 65535, LOAD_BLOB));
+        assert!(!accepts(ToServer, 51 + 65536, LOAD_BLOB));
         assert!(accepts(ToServer, 17, PING));
         assert!(!accepts(ToServer, 18, PING));
         assert!(accepts(ToClient, 4096, OUTBOUND));
@@ -776,12 +850,12 @@ mod tests {
     fn a_body_that_arrives_in_pieces_ends_exactly_sized() {
         let data: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
         let mut bytes = Vec::new();
-        put_store_blob(&mut bytes, 1, &data, 4096).unwrap();
+        put_store_blob(&mut bytes, 1, b"", &data, 4096).unwrap();
         for size in [1, 7, 100, 1023, 1024, 1025, 2999] {
             let pieces: Vec<&[u8]> = bytes.chunks(size).collect();
             let (frames, _) = decode_pieces(Direction::ToServer, small(), &pieces).unwrap();
             assert_eq!(frames.len(), 1);
-            assert_eq!(&frames[0].body[8..], &data[..], "pieces of {size}");
+            assert_eq!(&frames[0].body[10..], &data[..], "pieces of {size}");
         }
     }
 
@@ -844,7 +918,10 @@ mod tests {
             })
         ));
         assert_eq!(out, b"keep");
-        assert!(put_store_blob(&mut out, 1, &[0u8; 4096], 4096).is_err());
+        assert!(put_store_blob(&mut out, 1, b"", &[0u8; 4096], 4096).is_err());
+        let long = vec![b'c'; MAX_BLOB_CREDENTIAL + 1];
+        assert!(put_store_blob(&mut out, 1, &long, b"", usize::MAX).is_err());
+        assert!(put_load_blob(&mut out, 1, &long, &blob()).is_err());
         assert_eq!(out, b"keep");
         assert!(put_ping(&mut out, &[0u8; 17]).is_err());
         assert!(put_pong(&mut out, &[0u8; 17]).is_err());
@@ -858,8 +935,39 @@ mod tests {
         assert!(put_outbound(&mut out, &outbound, 256).is_err());
         assert_eq!(out, b"keep");
         // Exactly at the limit is fine.
-        put_store_blob(&mut out, 1, &[0u8; 4096 - 9], 4096).unwrap();
+        put_store_blob(&mut out, 1, b"", &[0u8; 4096 - 11], 4096).unwrap();
         assert_eq!(out.len(), 4 + 4 + 4096);
+    }
+
+    #[test]
+    fn a_blob_frame_whose_credential_does_not_fit_its_body_is_refused() {
+        let parse = |kind: u8, body: Vec<u8>| {
+            ClientFrame::parse(Frame {
+                kind,
+                body: Bytes::from(body),
+            })
+        };
+        let mut store = 1u64.to_le_bytes().to_vec();
+        store.extend_from_slice(&5u16.to_le_bytes());
+        store.extend_from_slice(b"tok");
+        assert!(matches!(
+            parse(STORE_BLOB, store),
+            Err(FrameError::BadBody {
+                frame: "STORE_BLOB",
+                ..
+            })
+        ));
+        assert!(parse(STORE_BLOB, vec![0u8; 9]).is_err());
+        let mut load = Vec::new();
+        put_load_blob(&mut load, 1, b"tok", &blob()).unwrap();
+        let body = load[5..].to_vec();
+        assert!(parse(LOAD_BLOB, body.clone()).is_ok());
+        // One byte short, one byte over, and no credential length at all.
+        assert!(parse(LOAD_BLOB, body[..body.len() - 1].to_vec()).is_err());
+        let mut over = body.clone();
+        over.push(0);
+        assert!(parse(LOAD_BLOB, over).is_err());
+        assert!(parse(LOAD_BLOB, body[..48].to_vec()).is_err());
     }
 
     #[test]

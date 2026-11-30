@@ -198,6 +198,9 @@ pub struct EdgePort<A: App> {
     rx: mpsc::Receiver<EdgeEvent<A>>,
     outstanding: usize,
     limit: usize,
+    /// Drops that found their partition's queue full, oldest first. They
+    /// are sent again whenever `poll` finds nothing waiting.
+    undropped: VecDeque<(PartitionId, Request<A>)>,
 }
 
 impl<A: App> EdgePort<A> {
@@ -230,6 +233,7 @@ impl<A: App> EdgePort<A> {
                 rx,
                 outstanding: 0,
                 limit,
+                undropped: VecDeque::new(),
             },
             me,
         )
@@ -384,13 +388,46 @@ impl<A: App> EdgePort<A> {
     }
 
     /// Ends a subscription without an answer, for a connection that is gone.
-    /// Returns false if the partition's queue was full; try again later.
+    ///
+    /// If the partition's queue is full, the port keeps the drop and sends
+    /// it again each time [`EdgePort::poll`] finds nothing waiting, until
+    /// the partition takes it; [`EdgePort::undropped`] counts those kept.
+    /// Returns whether it was sent at once.
     pub fn drop_subscription(&mut self, conn: u64, request: u64, key: Bytes) -> bool {
         let to = self.token(conn, request);
         let partition = self.shared.partition_of(&key);
-        self.shared
-            .send(partition, Request::Drop { to, key })
-            .is_ok()
+        self.send_drop(partition, Request::Drop { to, key })
+    }
+
+    /// How many drops are waiting for room in their partition's queue. While
+    /// there are any, poll again soon even if nothing arrives.
+    pub fn undropped(&self) -> usize {
+        self.undropped.len()
+    }
+
+    /// Sends a drop, or keeps it if the queue is full. A drop for a
+    /// partition whose queue has closed is let go, since the partition and
+    /// its subscriptions are going away.
+    fn send_drop(&mut self, partition: PartitionId, request: Request<A>) -> bool {
+        match self.shared.send(partition, request) {
+            Ok(()) => true,
+            Err((request, _)) => {
+                if !self.shared.parts[partition as usize].tx.is_closed() {
+                    self.undropped.push_back((partition, request));
+                }
+                false
+            }
+        }
+    }
+
+    /// Sends again each drop that found its queue full.
+    fn send_undropped(&mut self) {
+        for _ in 0..self.undropped.len() {
+            let Some((partition, request)) = self.undropped.pop_front() else {
+                break;
+            };
+            self.send_drop(partition, request);
+        }
     }
 
     /// Stores `data` as a blob. Answered with [`EdgeEvent::BlobStored`].
@@ -423,8 +460,17 @@ impl<A: App> EdgePort<A> {
         Ok(())
     }
 
-    /// The next event, if one is waiting.
+    /// The next event, if one is waiting. When none is, the drops that
+    /// found their queue full are sent again.
     pub fn poll(&mut self) -> Option<EdgeEvent<A>> {
+        let event = self.next_event();
+        if event.is_none() && !self.undropped.is_empty() {
+            self.send_undropped();
+        }
+        event
+    }
+
+    fn next_event(&mut self) -> Option<EdgeEvent<A>> {
         let event = match self.rx.pop() {
             Some(event) => event,
             None => {

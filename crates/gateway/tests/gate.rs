@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use zero_rs_gateway::{
-    Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch, Gateway, Limits, Message,
-    Outbound, Reply, RequestId, Slot, Verdict,
+    BLOB_LOAD, BLOB_STORE, Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch,
+    Gateway, Kind, Limits, Message, Outbound, Reply, RequestId, Slot, Verdict,
 };
 use zr_core::{BlobRef, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
 
@@ -114,6 +114,25 @@ fn answer(request: RequestId) -> Outbound {
     }
 }
 
+fn subscribed(request: RequestId) -> Outbound {
+    Outbound {
+        request,
+        reply: Reply::Subscribed {
+            position: Position {
+                partition: 0,
+                lsn: Lsn(1),
+            },
+        },
+    }
+}
+
+fn unsubscribed(request: RequestId) -> Outbound {
+    Outbound {
+        request,
+        reply: Reply::Unsubscribed,
+    }
+}
+
 #[test]
 fn each_size_limit_refuses_before_anything_is_queued() {
     let limits = Limits {
@@ -144,14 +163,17 @@ fn each_size_limit_refuses_before_anything_is_queued() {
         RefusalCode::TooLarge
     );
     assert_eq!(
-        code(d.store_blob(2, Bytes::from_static(b"toolong"))),
+        code(d.store_blob(Message::store_blob(2), Bytes::from_static(b"toolong"))),
         RefusalCode::TooLarge
     );
     let big = BlobRef {
         hash: [0; 32],
         len: 5,
     };
-    assert_eq!(code(d.load_blob(3, big)), RefusalCode::TooLarge);
+    assert_eq!(
+        code(d.load_blob(Message::load_blob(3), big)),
+        RefusalCode::TooLarge
+    );
     // Exactly at the limit is fine.
     d.submit(Message::command(4, "nnnn", "kkkk", "pppp").with_credential("cccc"))
         .unwrap();
@@ -241,7 +263,7 @@ fn a_subscription_is_tracked_until_something_ends_it() {
         RefusalCode::BadMessage
     );
 
-    let subscribed = Outbound {
+    let mut subscribed = Outbound {
         request: 10,
         reply: Reply::Subscribed {
             position: Position {
@@ -250,9 +272,9 @@ fn a_subscription_is_tracked_until_something_ends_it() {
             },
         },
     };
-    assert!(g.outgoing(&mut c, &subscribed));
-    assert!(g.outgoing(&mut c, &push(10, 2)));
-    let lagged = Outbound {
+    assert!(g.outgoing(&mut c, &mut subscribed));
+    assert!(g.outgoing(&mut c, &mut push(10, 2)));
+    let mut lagged = Outbound {
         request: 10,
         reply: Reply::Lagged {
             topic: Bytes::from_static(b"k"),
@@ -262,11 +284,11 @@ fn a_subscription_is_tracked_until_something_ends_it() {
             },
         },
     };
-    assert!(g.outgoing(&mut c, &lagged));
+    assert!(g.outgoing(&mut c, &mut lagged));
     assert_eq!(c.subscriptions(), 0);
     // Nothing for it is passed on after that.
-    assert!(!g.outgoing(&mut c, &push(10, 4)));
-    assert!(!g.outgoing(&mut c, &lagged));
+    assert!(!g.outgoing(&mut c, &mut push(10, 4)));
+    assert!(!g.outgoing(&mut c, &mut lagged));
     assert_eq!(g.stats().dropped, 2);
     // The id can be used again.
     g.conn(&mut c).submit(Message::subscribe(10, "k")).unwrap();
@@ -285,6 +307,7 @@ fn an_unsubscribe_must_name_a_subscription_the_connection_holds() {
     );
     let mut g = gateway(Checks::new(), Limits::default());
     g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
     let mut d = g.conn(&mut c);
     assert_eq!(
         code(d.submit(Message::unsubscribe(2, "k"))),
@@ -301,19 +324,13 @@ fn an_unsubscribe_must_name_a_subscription_the_connection_holds() {
         "twice"
     );
     // Pushes still reach it until the answer comes.
-    assert!(g.outgoing(&mut c, &push(1, 5)));
-    assert!(g.outgoing(
-        &mut c,
-        &Outbound {
-            request: 1,
-            reply: Reply::Unsubscribed
-        }
-    ));
+    assert!(g.outgoing(&mut c, &mut push(1, 5)));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
     assert_eq!(c.subscriptions(), 0);
     assert_eq!(
         c.in_flight(),
         0,
-        "the subscribe was answered once, by the unsubscribe"
+        "the subscribe and the unsubscribe were each answered once"
     );
 }
 
@@ -372,19 +389,24 @@ fn a_connection_holds_only_so_many_subscriptions_and_requests() {
         (RefusalCode::Overloaded, 1)
     );
     assert_eq!(
-        code(g.conn(&mut c).store_blob(6, Bytes::new())),
+        code(
+            g.conn(&mut c)
+                .store_blob(Message::store_blob(6), Bytes::new())
+        ),
         RefusalCode::Overloaded
     );
-    // An unsubscribe is answered under a request that is already counted, so
-    // a full connection can still end a subscription.
+    // A full connection can still end a subscription, since that can only
+    // reduce work. The unsubscribe is counted until it is answered.
     g.conn(&mut c).submit(Message::unsubscribe(1, "a")).unwrap();
-    // An answer makes room.
-    assert!(g.outgoing(&mut c, &answer(4)));
+    assert_eq!(c.in_flight(), 4);
+    // Answers make room.
+    assert!(g.outgoing(&mut c, &mut answer(4)));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
     g.conn(&mut c)
         .submit(Message::query(5, "n", "k", ""))
         .unwrap();
     // Pushes are not answers.
-    assert!(g.outgoing(&mut c, &push(2, 1)));
+    assert!(g.outgoing(&mut c, &mut push(2, 1)));
     assert_eq!(c.in_flight(), 3);
 }
 
@@ -453,14 +475,317 @@ fn blobs_go_to_the_backend_with_the_connection_id_and_the_wall_clock_is_given() 
     let mut g = gateway(Checks::new(), Limits::default());
     let mut c = ConnState::new(ConnInfo::memory(8));
     let mut d = g.conn(&mut c);
-    d.store_blob(1, Bytes::from_static(b"abc")).unwrap();
+    d.store_blob(Message::store_blob(1), Bytes::from_static(b"abc"))
+        .unwrap();
     let blob = BlobRef {
         hash: [1; 32],
         len: 3,
     };
-    d.load_blob(2, blob).unwrap();
+    d.load_blob(Message::load_blob(2), blob).unwrap();
     assert_eq!(d.wall(), Timestamp(5));
     assert_eq!(g.backend().stored, vec![(8, 1, 3)]);
     assert_eq!(g.backend().loaded, vec![(8, 2, blob)]);
     assert_eq!(c.in_flight(), 2);
+}
+
+#[test]
+fn a_subscribe_and_its_unsubscribe_are_each_counted_until_answered() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    assert_eq!(c.in_flight(), 0, "the subscribe was answered");
+    g.conn(&mut c)
+        .submit(Message::query(2, "n", "k", ""))
+        .unwrap();
+    g.conn(&mut c).submit(Message::unsubscribe(1, "k")).unwrap();
+    assert_eq!(c.in_flight(), 2, "the query and the unsubscribe wait");
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
+    assert_eq!(c.in_flight(), 1, "the query still waits");
+
+    // Many rounds leave the count where it was.
+    for request in 10..110 {
+        g.conn(&mut c)
+            .submit(Message::subscribe(request, "k"))
+            .unwrap();
+        assert!(g.outgoing(&mut c, &mut subscribed(request)));
+        g.conn(&mut c)
+            .submit(Message::unsubscribe(request, "k"))
+            .unwrap();
+        assert!(g.outgoing(&mut c, &mut unsubscribed(request)));
+    }
+    assert_eq!(c.in_flight(), 1);
+
+    // An unsubscribe sent before the subscribe is answered.
+    g.conn(&mut c).submit(Message::subscribe(3, "k")).unwrap();
+    g.conn(&mut c).submit(Message::unsubscribe(3, "k")).unwrap();
+    assert_eq!(c.in_flight(), 3);
+    assert!(g.outgoing(&mut c, &mut subscribed(3)));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(3)));
+    assert_eq!(c.in_flight(), 1);
+
+    // The subscription lags before the unsubscribe is answered. The answer
+    // still comes, and still counts.
+    g.conn(&mut c).submit(Message::subscribe(4, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(4)));
+    g.conn(&mut c).submit(Message::unsubscribe(4, "k")).unwrap();
+    let mut lagged = Outbound {
+        request: 4,
+        reply: Reply::Lagged {
+            topic: Bytes::from_static(b"k"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(2),
+            },
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut lagged));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 2));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(4)));
+    assert_eq!(c.in_flight(), 1);
+
+    assert!(g.outgoing(&mut c, &mut answer(2)));
+    assert_eq!(c.in_flight(), 0);
+}
+
+/// Puts `t/` in front of every key, the way a tenant check isolates keys.
+struct Prefix;
+
+impl Check for Prefix {
+    fn name(&self) -> &'static str {
+        "prefix"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        let mut key = b"t/".to_vec();
+        key.extend_from_slice(&message.key);
+        message.key = key.into();
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn a_subscription_whose_key_a_check_rewrote_is_ended_and_pushed_under_the_key_the_client_sent() {
+    let mut g = gateway(
+        Checks::new().with(Slot::Tenant, Box::new(Prefix)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(5));
+    g.conn(&mut c)
+        .submit(Message::subscribe(1, "room"))
+        .unwrap();
+    g.conn(&mut c)
+        .submit(Message::subscribe(2, "hall"))
+        .unwrap();
+    assert_eq!(&g.backend().routed[0].1.key[..], b"t/room");
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+
+    // What comes back for the subscription names the key the client sent.
+    let mut out = Outbound {
+        request: 1,
+        reply: Reply::Push {
+            topic: Bytes::from_static(b"t/room"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(2),
+            },
+            body: Bytes::from_static(b"hi"),
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut out));
+    let Reply::Push { topic, .. } = &out.reply else {
+        panic!("not a push: {out:?}");
+    };
+    assert_eq!(&topic[..], b"room");
+
+    // The client ends it with the key it sent; the backend is given the key
+    // the subscription was made with.
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(1, "room"))
+        .unwrap();
+    let (_, sent) = g.backend().routed.last().unwrap();
+    assert_eq!(
+        (sent.kind, &sent.key[..]),
+        (Kind::Unsubscribe, &b"t/room"[..])
+    );
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::unsubscribe(2, "t/hall"))),
+        RefusalCode::BadMessage,
+        "the rewritten key is not the client's"
+    );
+    let mut lagged = Outbound {
+        request: 2,
+        reply: Reply::Lagged {
+            topic: Bytes::from_static(b"t/hall"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(3),
+            },
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut subscribed(2)));
+    g.conn(&mut c)
+        .submit(Message::subscribe(3, "yard"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut lagged));
+    let Reply::Lagged { topic, .. } = &lagged.reply else {
+        panic!("not a lag notice: {lagged:?}");
+    };
+    assert_eq!(&topic[..], b"hall");
+
+    // A closed connection drops what it holds under the rewritten key.
+    g.closed(&mut c);
+    let dropped: Vec<_> = g
+        .backend()
+        .dropped
+        .iter()
+        .map(|(_, r, k)| (*r, k.clone()))
+        .collect();
+    assert_eq!(
+        dropped,
+        vec![
+            (1, Bytes::from_static(b"t/room")),
+            (3, Bytes::from_static(b"t/yard"))
+        ]
+    );
+}
+
+#[test]
+fn a_carrier_can_let_go_of_a_subscription_without_an_answer() {
+    let mut g = gateway(
+        Checks::new().with(Slot::Tenant, Box::new(Prefix)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(6));
+    g.conn(&mut c)
+        .submit(Message::subscribe(1, "room"))
+        .unwrap();
+    g.conn(&mut c).drop_subscription(1);
+    g.conn(&mut c).drop_subscription(1);
+    g.conn(&mut c).drop_subscription(9);
+    assert_eq!(
+        g.backend().dropped,
+        vec![(6, 1, Bytes::from_static(b"t/room"))],
+        "once, under the key the subscription was made with"
+    );
+    assert_eq!(c.subscriptions(), 0);
+    // The subscribe is still answered, and the answer still counts; what
+    // follows it is not passed on.
+    assert_eq!(c.in_flight(), 1);
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    assert_eq!(c.in_flight(), 0);
+    assert!(!g.outgoing(&mut c, &mut push(1, 2)));
+}
+
+/// Records what each check saw, and refuses whatever has no credential.
+#[derive(Default)]
+struct Seen(std::sync::Arc<std::sync::Mutex<Vec<Message>>>);
+
+impl Check for Seen {
+    fn name(&self) -> &'static str {
+        "seen"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0.lock().unwrap().push(message.clone());
+        if message.credential.is_empty() {
+            return Verdict::Refuse(Refusal::new(RefusalCode::Unauthorized, "who are you"));
+        }
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn blob_requests_pass_the_checks_like_any_message() {
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(seen)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(8));
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    let mut d = g.conn(&mut c);
+    // Without a credential, the check refuses both, and nothing is queued.
+    assert_eq!(
+        code(d.store_blob(Message::store_blob(1), Bytes::from_static(b"abc"))),
+        RefusalCode::Unauthorized
+    );
+    assert_eq!(
+        code(d.load_blob(Message::load_blob(2), blob)),
+        RefusalCode::Unauthorized
+    );
+    assert!(g.backend().stored.is_empty() && g.backend().loaded.is_empty());
+    assert_eq!((c.in_flight(), g.stats().checks), (0, 2));
+
+    // With one they pass. The checks see a command and a query under the
+    // blob names, with no key or payload, whatever the carrier put there.
+    let mut sneaky = Message::command(3, "orders.create", "k", "p").with_credential("t");
+    sneaky.principal = Bytes::from_static(b"root");
+    let mut d = g.conn(&mut c);
+    d.store_blob(sneaky, Bytes::from_static(b"abc")).unwrap();
+    d.load_blob(Message::load_blob(4).with_credential("t"), blob)
+        .unwrap();
+    assert_eq!(g.backend().stored, vec![(8, 3, 3)]);
+    assert_eq!(g.backend().loaded, vec![(8, 4, blob)]);
+    let log = log.lock().unwrap();
+    let seen: Vec<_> = log[2..]
+        .iter()
+        .map(|m| {
+            (
+                m.kind,
+                m.name_str().to_string(),
+                m.key.is_empty(),
+                m.payload.is_empty(),
+                m.principal.is_empty(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (Kind::Command, BLOB_STORE.to_string(), true, true, true),
+            (Kind::Query, BLOB_LOAD.to_string(), true, true, true),
+        ]
+    );
+}
+
+#[test]
+fn a_blob_may_be_stored_or_loaded_in_early_data() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(8));
+    let mut store = Message::store_blob(1);
+    store.early = true;
+    let mut load = Message::load_blob(2);
+    load.early = true;
+    let mut d = g.conn(&mut c);
+    // A blob is named by its content, so storing it twice is storing it once.
+    d.store_blob(store, Bytes::from_static(b"abc")).unwrap();
+    d.load_blob(
+        load,
+        BlobRef {
+            hash: [1; 32],
+            len: 3,
+        },
+    )
+    .unwrap();
+    assert_eq!(g.stats().too_early, 0);
+}
+
+#[test]
+fn a_blob_request_with_a_credential_over_the_limit_is_refused() {
+    let limits = Limits {
+        max_credential: 4,
+        ..Limits::default()
+    };
+    let mut g = gateway(Checks::new(), limits);
+    let mut c = ConnState::new(ConnInfo::memory(8));
+    let ask = Message::store_blob(1).with_credential("toolong");
+    assert_eq!(
+        code(g.conn(&mut c).store_blob(ask, Bytes::new())),
+        RefusalCode::TooLarge
+    );
 }

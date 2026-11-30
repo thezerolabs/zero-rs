@@ -36,6 +36,8 @@ pub enum Step {
     StoreBlob {
         /// The content.
         data: Bytes,
+        /// The credential the request presented, for the gateway's checks.
+        credential: Bytes,
         /// Handed back to `resume`.
         state: State,
     },
@@ -43,6 +45,8 @@ pub enum Step {
     LoadBlob {
         /// The blob.
         blob: BlobRef,
+        /// The credential the request presented, for the gateway's checks.
+        credential: Bytes,
         /// Handed back to `resume`.
         state: State,
     },

@@ -396,6 +396,10 @@ pub struct Recorder {
     pub stored: Vec<(RequestId, Bytes)>,
     /// Blobs asked for.
     pub loaded: Vec<(RequestId, BlobRef)>,
+    /// Subscriptions let go of without an answer.
+    pub dropped: Vec<RequestId>,
+    /// What came with each blob request, in order.
+    pub blob_asks: Vec<Message>,
     /// Refusals to hand out, one per call, before anything is recorded.
     pub refuse: VecDeque<Refusal>,
     /// The time `wall` reports.
@@ -423,20 +427,26 @@ impl Dispatch for Recorder {
         Ok(())
     }
 
-    fn store_blob(&mut self, request: RequestId, data: Bytes) -> Result<(), Refusal> {
+    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         if let Some(r) = self.refuse.pop_front() {
             return Err(r);
         }
-        self.stored.push((request, data));
+        self.stored.push((ask.request, data));
+        self.blob_asks.push(ask);
         Ok(())
     }
 
-    fn load_blob(&mut self, request: RequestId, blob: BlobRef) -> Result<(), Refusal> {
+    fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
         if let Some(r) = self.refuse.pop_front() {
             return Err(r);
         }
-        self.loaded.push((request, blob));
+        self.loaded.push((ask.request, blob));
+        self.blob_asks.push(ask);
         Ok(())
+    }
+
+    fn drop_subscription(&mut self, request: RequestId) {
+        self.dropped.push(request);
     }
 
     fn wall(&self) -> Timestamp {
@@ -605,7 +615,8 @@ mod tests {
         r.refuse.push_back(Refusal::overloaded(10));
         assert!(r.submit(Message::subscribe(1, "k")).is_err());
         r.submit(Message::subscribe(2, "k")).unwrap();
-        r.store_blob(3, Bytes::from_static(b"b")).unwrap();
+        r.store_blob(Message::store_blob(3), Bytes::from_static(b"b"))
+            .unwrap();
         assert_eq!(r.take().len(), 1);
         assert_eq!(r.stored.len(), 1);
     }

@@ -620,9 +620,10 @@ impl MqttCarrier {
 
     /// Asks the gateway to end a subscription.
     ///
-    /// If the gateway refuses, the subscription lives on there until the
-    /// connection closes. The client has been told it is over, so its entry
-    /// stays, counted against the limit, and its pushes are dropped.
+    /// If the gateway refuses, as when the partition's queue is full, the
+    /// subscription is let go of without an answer instead, and its entry
+    /// goes at once: the client has been told it is over, and no answer will
+    /// come to end it.
     fn end_subscription(
         &mut self,
         request: RequestId,
@@ -631,7 +632,10 @@ impl MqttCarrier {
         gateway: &mut dyn Dispatch,
     ) {
         let message = self.stamp(Message::unsubscribe(request, key), conn.in_early_data());
-        let _ = gateway.submit(message);
+        if gateway.submit(message).is_err() {
+            gateway.drop_subscription(request);
+            self.subscriptions.remove(&request);
+        }
     }
 
     /// Handles a reply to a QoS 0 publish. Only a refusal matters.

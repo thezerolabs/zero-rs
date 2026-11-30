@@ -162,7 +162,10 @@ struct Rule {
 /// The principal compared is the one an authentication check put on the
 /// message; an empty principal means nobody was authenticated. A name is the
 /// message's `name`, compared as bytes. Subscriptions usually have an empty
-/// name, which [`Names::Any`] and an empty prefix cover.
+/// name, which [`Names::Any`] and an empty prefix cover. A request to store a
+/// blob comes as a command named `zr.blob.store`, and a request to load one
+/// as a query named `zr.blob.load`, so a table allows them only if a rule
+/// covers those names.
 ///
 /// The table is fixed once built and holds at most [`MAX_RULES`] rules. A
 /// message is compared with each rule in turn. The table keeps no state

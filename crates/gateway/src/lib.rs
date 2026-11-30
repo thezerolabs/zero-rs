@@ -24,4 +24,4 @@ pub use conn::{
     Transport,
 };
 pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits};
-pub use message::{Kind, Message, Outbound, Reply, RequestId};
+pub use message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};

@@ -679,6 +679,26 @@ fn unsubscribe_names_the_request_of_its_subscribe() {
 }
 
 #[test]
+fn an_unsubscribe_the_gateway_refuses_lets_the_subscription_go_without_an_answer() {
+    let (mut h, request) = subscribed_to_room(MqttConfig::default());
+    h.gateway.refuse.push_back(refusal(RefusalCode::Overloaded));
+    h.send(&unsubscribe(2, &["t/room"]));
+    assert_eq!(h.packets(), [Packet::Unsuback { packet_id: 2 }]);
+    assert!(h.gateway.messages.is_empty());
+    assert_eq!(h.gateway.dropped, [request]);
+    // Its entry has gone: nothing late for it is sent, and its end is no
+    // reason to close.
+    h.deliver(request, push("room", "late"));
+    h.deliver(request, Reply::Unsubscribed);
+    assert_eq!(h.read(), []);
+    assert!(!h.carrier.is_done());
+    // The key can be subscribed to afresh.
+    h.send(&subscribe(3, &[("t/room", 1)]));
+    let again = h.gateway.take();
+    assert_eq!(again, [Message::subscribe(again[0].request, "room")]);
+}
+
+#[test]
 fn a_key_can_be_subscribed_to_again_before_its_old_subscription_is_gone() {
     let (mut h, old) = subscribed_to_room(MqttConfig::default());
     h.send(&unsubscribe(2, &["t/room"]));

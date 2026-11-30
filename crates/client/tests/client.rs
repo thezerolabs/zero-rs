@@ -344,12 +344,20 @@ fn every_kind_of_request_reaches_the_server_and_gets_its_reply() {
             peer.frame(),
             ClientFrame::StoreBlob {
                 request: 6,
+                credential: Bytes::new(),
                 data: Bytes::from_static(b"hello"),
             }
         );
         peer.reply(6, Reply::BlobStored { blob });
 
-        assert_eq!(peer.frame(), ClientFrame::LoadBlob { request: 7, blob });
+        assert_eq!(
+            peer.frame(),
+            ClientFrame::LoadBlob {
+                request: 7,
+                credential: Bytes::new(),
+                blob
+            }
+        );
         peer.reply(
             7,
             Reply::Blob {

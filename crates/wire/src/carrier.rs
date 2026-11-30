@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
-    Carrier, ConnEvent, Connection, Dispatch, Kind, Outbound, Read, Reply, RequestId, StreamError,
-    StreamId, StreamKind,
+    Carrier, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply, RequestId,
+    StreamError, StreamId, StreamKind,
 };
 
 use crate::PREFACE;
@@ -390,14 +390,30 @@ impl WireCarrier {
                     Err(refusal) => self.refuse(request, refusal),
                 }
             }
-            ClientFrame::StoreBlob { request, data } => match gateway.store_blob(request, data) {
-                Ok(()) => self.in_flight += 1,
-                Err(refusal) => self.refuse(request, refusal),
-            },
-            ClientFrame::LoadBlob { request, blob } => match gateway.load_blob(request, blob) {
-                Ok(()) => self.in_flight += 1,
-                Err(refusal) => self.refuse(request, refusal),
-            },
+            ClientFrame::StoreBlob {
+                request,
+                credential,
+                data,
+            } => {
+                let mut ask = Message::store_blob(request).with_credential(credential);
+                ask.early = early;
+                match gateway.store_blob(ask, data) {
+                    Ok(()) => self.in_flight += 1,
+                    Err(refusal) => self.refuse(request, refusal),
+                }
+            }
+            ClientFrame::LoadBlob {
+                request,
+                credential,
+                blob,
+            } => {
+                let mut ask = Message::load_blob(request).with_credential(credential);
+                ask.early = early;
+                match gateway.load_blob(ask, blob) {
+                    Ok(()) => self.in_flight += 1,
+                    Err(refusal) => self.refuse(request, refusal),
+                }
+            }
             ClientFrame::Ping(body) => {
                 // A ping's body is never longer than a pong's may be.
                 let _ = frame::put_pong(&mut self.out, &body);
