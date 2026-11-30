@@ -256,7 +256,8 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         shared,
     } = parts;
     let app = port.app().clone();
-    let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone());
+    let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone())
+        .with_budget(shared.budget.clone());
     let conns = Slab::new(table_limit(shared.config.max_connections));
     let rx = if quic.is_empty() {
         Vec::new()

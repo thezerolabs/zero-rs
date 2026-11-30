@@ -75,6 +75,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 continue;
             }
             let held = std::mem::take(&mut stream.held);
+            stream.charge.shrink(stream.holds());
             self.credit_stream(id, held.len() as u32);
             self.handler
                 .tunnel_data(u64::from(id), &held, gateway, outs);
@@ -282,6 +283,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         stream.end = true;
         stream.active = false;
         stream.discard_input();
+        self.settle(id);
         self.wake(id);
         self.watch(id);
     }
@@ -317,6 +319,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         stream.sending = Sending::Body;
         stream.bodiless = bodiless;
         stream.discard_input();
+        self.settle(id);
         self.wake(id);
         self.watch(id);
         self.queue_data(id, body);
@@ -357,6 +360,9 @@ impl<H: HttpHandler> H2Carrier<H> {
         if stream.queued > self.config.max_pending_output {
             self.over.push(id);
         }
+        if stream.holds() > stream.charge.bytes() {
+            self.uncharged.push(id);
+        }
         self.wake(id);
         self.watch(id);
     }
@@ -370,8 +376,23 @@ impl<H: HttpHandler> H2Carrier<H> {
         stream.end = true;
         stream.active = false;
         stream.discard_input();
+        self.settle(id);
         self.wake(id);
         self.watch(id);
+    }
+
+    /// Gives back what a stream's charge covers beyond what the stream
+    /// holds now. A stream that holds more than its charge covers is charged
+    /// after the next attempt to send.
+    fn settle(&mut self, id: u32) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let holds = stream.holds();
+        stream.charge.shrink(holds);
+        if holds > stream.charge.bytes() {
+            self.uncharged.push(id);
+        }
     }
 
     /// Gives a stream a turn to send, if it has something to send and is
@@ -463,9 +484,10 @@ impl<H: HttpHandler> H2Carrier<H> {
     }
 
     /// Looks at what is still waiting after an attempt to send it. A stream
-    /// with more output pending than is allowed is reset, and a client that
-    /// leaves too many acknowledgements unread loses the connection.
-    /// Returns true if that put anything in the output.
+    /// with more streamed output pending than is allowed, or that holds more
+    /// than the server's budget has room for, is reset, and a client that
+    /// leaves too many acknowledgements unread loses the connection. Returns
+    /// true if that put anything in the output.
     pub(super) fn enforce_output_limits(&mut self, gateway: &mut dyn Dispatch) -> bool {
         let before = self.out.len();
         while let Some(id) = self.over.pop() {
@@ -475,6 +497,15 @@ impl<H: HttpHandler> H2Carrier<H> {
                 .get(&id)
                 .is_some_and(|stream| stream.queued > limit)
             {
+                self.reset_stream(id, error::CANCEL, gateway);
+            }
+        }
+        while let Some(id) = self.uncharged.pop() {
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            let holds = stream.holds();
+            if !stream.charge.hold(gateway.budget(), holds) {
                 self.reset_stream(id, error::CANCEL, gateway);
             }
         }
@@ -532,6 +563,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 stream.queue.pop_front();
             }
             stream.queued -= chunk.len();
+            stream.charge.shrink(stream.holds());
             stream.send_window -= chunk.len() as i64;
             self.send_window -= chunk.len() as i64;
             ended = stream.end && stream.queue.is_empty();

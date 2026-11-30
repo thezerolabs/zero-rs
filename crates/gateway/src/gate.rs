@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
+use crate::budget::Budget;
 use crate::carrier::Dispatch;
 use crate::check::{CheckCtx, Checks, Verdict};
 use crate::conn::ConnInfo;
@@ -180,22 +181,32 @@ pub struct Gateway<B: Backend> {
     backend: B,
     checks: Checks,
     limits: Limits,
+    budget: Budget,
     now: Nanos,
     wall: Timestamp,
     stats: GatewayStats,
 }
 
 impl<B: Backend> Gateway<B> {
-    /// A gateway in front of `backend`.
+    /// A gateway in front of `backend`, with no budget for what connections
+    /// hold: see [`Gateway::with_budget`].
     pub fn new(backend: B, checks: Checks, limits: Limits) -> Gateway<B> {
         Gateway {
             backend,
             checks,
             limits,
+            budget: Budget::unlimited(),
             now: 0,
             wall: Timestamp::default(),
             stats: GatewayStats::default(),
         }
+    }
+
+    /// Gives the carriers `budget` to charge what their connections hold,
+    /// usually a budget every edge of the server shares.
+    pub fn with_budget(mut self, budget: Budget) -> Gateway<B> {
+        self.budget = budget;
+        self
     }
 
     /// The backend.
@@ -575,5 +586,9 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
 
     fn wall(&self) -> Timestamp {
         self.gateway.wall
+    }
+
+    fn budget(&self) -> &Budget {
+        &self.gateway.budget
     }
 }

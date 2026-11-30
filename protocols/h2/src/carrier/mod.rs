@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use zr_core::Nanos;
-use zr_gateway::{Carrier, ConnEvent, Connection, Dispatch, Outbound, StreamId};
+use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, StreamId};
 use zr_http::{HttpHandler, HttpOut, HttpRequest};
 
 use crate::config::H2Config;
@@ -43,6 +43,10 @@ const CLOSED_MEMORY: usize = 256;
 /// The code given to `Connection::close` when the connection is given up
 /// rather than ended cleanly.
 const ABANDONED: u64 = 1;
+
+/// Why a request is answered 503 when the server's budget for what
+/// connections hold has no room for its body.
+const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
 /// What the carrier is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -166,6 +170,8 @@ struct Stream {
     turn: Turn,
     /// When the wait for the client runs out.
     deadline: Option<Nanos>,
+    /// What is taken from the server's budget for what the stream holds.
+    charge: Charge,
 }
 
 impl Stream {
@@ -187,7 +193,19 @@ impl Stream {
             end: false,
             turn: Turn::None,
             deadline: None,
+            charge: Charge::new(),
         }
+    }
+
+    /// The bytes the stream holds for the client: the part of a request
+    /// body that has arrived, tunnel data the handler has not taken yet,
+    /// and output that waits to be sent.
+    fn holds(&self) -> usize {
+        let body = self
+            .incoming
+            .as_ref()
+            .map_or(0, |incoming| incoming.body.len());
+        body + self.held.len() + self.queued
     }
 
     /// Whether anything waits to be sent.
@@ -296,6 +314,9 @@ pub struct H2Carrier<H: HttpHandler> {
     /// Streams that had more output waiting than is allowed when they were
     /// last given some. They are looked at again after an attempt to send.
     over: Vec<u32>,
+    /// Streams that held more than their charge covers when they were last
+    /// given output. They are charged after an attempt to send.
+    uncharged: Vec<u32>,
     /// The streams closed last, oldest first.
     closed: VecDeque<(u32, Closed)>,
     /// The highest stream id the client has used.
@@ -382,6 +403,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             stalled: Vec::new(),
             held: Vec::new(),
             over: Vec::new(),
+            uncharged: Vec::new(),
             closed: VecDeque::new(),
             highest_seen: 0,
             last_handled: 0,
@@ -621,6 +643,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.stalled.clear();
         self.held.clear();
         self.over.clear();
+        self.uncharged.clear();
         self.scan_at = None;
     }
 
@@ -649,6 +672,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.stalled = Vec::new();
         self.held = Vec::new();
         self.over = Vec::new();
+        self.uncharged = Vec::new();
         self.closed = VecDeque::new();
         self.handshake_deadline = None;
         self.idle_deadline = None;

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use support::{DATE, Harness, SECOND, Tail, ok, read_all};
 use zero_rs_h1::H1Config;
 use zr_core::{Lsn, Position};
-use zr_gateway::{Carrier, CloseReason, ConnEvent, Connection, Reply, StreamId, Transport};
+use zr_gateway::{Budget, Carrier, CloseReason, ConnEvent, Connection, Reply, StreamId, Transport};
 
 fn answer(body: &'static str) -> Reply {
     Reply::Answer {
@@ -932,4 +932,112 @@ fn the_handler_is_ticked_when_its_time_comes() {
     assert_eq!(h.recv(), b"5\r\ntick;\r\n");
     h.advance(5 * SECOND);
     assert_eq!(h.recv(), b"5\r\ntick;\r\n");
+}
+
+/// A connection whose request has 40,000 of its 50,000 bytes of body in,
+/// against `budget`.
+fn part_upload(budget: &Budget) -> Harness {
+    let mut h = Harness::new();
+    h.gateway.budget = budget.clone();
+    h.send(
+        [
+            &b"POST /hello HTTP/1.1\r\nHost: h\r\ncontent-length: 50000\r\n\r\n"[..],
+            &[b'x'; 40_000][..],
+        ]
+        .concat(),
+    );
+    h
+}
+
+/// Whether the connection was closed under the client, as the carrier
+/// does when it gives up, for this reason.
+fn abandoned_for(h: &mut Harness, why: &str) -> bool {
+    h.client.events().iter().any(|e| {
+        matches!(
+            e,
+            ConnEvent::Closed { reason: CloseReason::Peer { code, reason } }
+                if *code != 0 && reason[..] == *why.as_bytes()
+        )
+    })
+}
+
+#[test]
+fn bodies_past_the_memory_budget_are_refused_until_others_end() {
+    // Eight connections with bodies arriving, and room for four of them.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let mut harnesses: Vec<Harness> = (0..8).map(|_| part_upload(&budget)).collect();
+    for (i, h) in harnesses.iter_mut().enumerate() {
+        let got = String::from_utf8(h.recv()).unwrap();
+        if i < 4 {
+            assert_eq!(got, "", "{i}");
+            assert!(!h.carrier.is_done(), "{i}");
+        } else {
+            assert!(got.starts_with("HTTP/1.1 503 "), "{i}: {got}");
+            assert!(got.contains("connection: close\r\n"), "{i}: {got}");
+            assert!(h.carrier.is_done(), "{i}");
+        }
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+    assert!(harnesses.iter().all(|h| h.script().requests.is_empty()));
+
+    // A request that arrives whole is handed on at once, and holds nothing
+    // between calls, however little room is left.
+    let mut whole = Harness::new();
+    whole.gateway.budget = budget.clone();
+    let request = [
+        &b"POST /hello HTTP/1.1\r\nHost: h\r\ncontent-length: 2000\r\n\r\n"[..],
+        &[b'y'; 2000][..],
+    ]
+    .concat();
+    assert_eq!(whole.roundtrip(request), ok("hello"));
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A body that is complete goes to the handler, and its part is free.
+    harnesses[0].send([b'x'; 10_000]);
+    assert_eq!(String::from_utf8(harnesses[0].recv()).unwrap(), ok("hello"));
+    assert_eq!(budget.used(), 3 * 40_000);
+    // Connections that end give back what they held, and then as many
+    // parts fit as before.
+    harnesses.clear();
+    assert_eq!(budget.used(), 0);
+    let harnesses: Vec<Harness> = (0..4).map(|_| part_upload(&budget)).collect();
+    assert!(harnesses.iter().all(|h| !h.carrier.is_done()));
+    assert_eq!(budget.used(), 4 * 40_000);
+}
+
+#[test]
+fn output_past_the_memory_budget_closes_connections_until_others_end() {
+    // Eight clients that read 1000 bytes of a 40,000-byte response and no
+    // more, and room for four of the rest.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let start = |budget: &Budget| {
+        let mut h = Harness::new();
+        h.gateway.budget = budget.clone();
+        h.client.set_window(1000);
+        h.send("GET /big?n=40000 HTTP/1.1\r\nHost: h\r\n\r\n");
+        h
+    };
+    let mut harnesses: Vec<Harness> = (0..8).map(|_| start(&budget)).collect();
+    for (i, h) in harnesses.iter_mut().enumerate() {
+        assert_eq!(h.carrier.is_done(), i >= 4, "{i}");
+        assert_eq!(
+            abandoned_for(h, "the server is short of memory"),
+            i >= 4,
+            "{i}"
+        );
+    }
+    let held = budget.used();
+    assert!(held > 4 * 39_000 && held <= 4 * 40_000, "{held}");
+
+    // A client that takes its response gives its part back.
+    let (got, tail) = harnesses[0].recv_until_quiet();
+    assert_eq!(tail, Tail::Open);
+    assert!(got.ends_with(&[b'x'; 1000]));
+    assert_eq!(budget.used(), held / 4 * 3);
+    // So do clients that leave, and then as many responses fit as before.
+    harnesses.clear();
+    assert_eq!(budget.used(), 0);
+    let harnesses: Vec<Harness> = (0..4).map(|_| start(&budget)).collect();
+    assert!(harnesses.iter().all(|h| !h.carrier.is_done()));
+    assert_eq!(budget.used(), held);
 }

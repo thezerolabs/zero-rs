@@ -22,13 +22,19 @@
 //!   `Content-Length` together with `Transfer-Encoding`, differing or
 //!   malformed `Content-Length` values, a `Transfer-Encoding` that does not
 //!   end in `chunked`, and `Transfer-Encoding` in an HTTP/1.0 request.
-//! * A request the carrier turns down gets 400, 408, 413, 414, 431, 501 or
-//!   505 and the connection is closed after the response.
+//! * A request the carrier turns down gets 400, 408, 413, 414, 431, 501,
+//!   503 or 505 and the connection is closed after the response.
 //! * Every buffer is bounded and every wait has a deadline. A client that
 //!   stops reading a streamed body or a tunnel is cut off once
 //!   [`H1Config::max_pending_output`] bytes are waiting, and any unsent
 //!   output that makes no progress for [`H1Config::write_timeout`] closes the
 //!   connection.
+//! * What a connection holds when the carrier returns, the part of a request
+//!   body that has arrived and output the client has not taken, is charged
+//!   to the server's budget that [`Dispatch`](zr_gateway::Dispatch) gives.
+//!   When there is no room, a request whose body is arriving is answered
+//!   503, and otherwise the connection is given up. A request that arrives
+//!   whole and a response that is written at once are never charged.
 //!
 //! # Choices worth knowing
 //!

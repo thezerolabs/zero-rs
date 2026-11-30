@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod budget;
 pub mod carrier;
 pub mod check;
 pub mod codec;
@@ -17,6 +18,7 @@ pub mod gate;
 pub mod message;
 pub mod testing;
 
+pub use budget::{Budget, Charge};
 pub use carrier::{Carrier, Dispatch};
 pub use check::{Check, CheckCtx, Checks, Slot, Verdict};
 pub use conn::{

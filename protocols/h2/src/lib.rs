@@ -55,6 +55,14 @@
 //!   output the connection does not take for [`H2Config::write_timeout`]
 //!   closes it, and a connection with no stream for
 //!   [`H2Config::idle_timeout`] is shut down.
+//! * What a stream holds for the client is charged to the server's budget
+//!   that [`Dispatch`](zr_gateway::Dispatch) gives: the part of a request
+//!   body that has arrived and tunnel data the handler has not taken, as
+//!   each DATA frame comes, and output, after each attempt to send it. When
+//!   there is no room, a request whose body is arriving is answered 503, and
+//!   a stream whose output or tunnel data does not fit is reset with CANCEL.
+//!   A body that comes whole in the DATA frame that ends its stream, and
+//!   output that is sent at once, are never charged.
 //! * Clients that are out to waste the server's work are cut off with
 //!   ENHANCE_YOUR_CALM: too many stream resets in a window of time, a header
 //!   block that grows too large or takes too long across CONTINUATION

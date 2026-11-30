@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_core::App;
-use zr_gateway::Checks;
+use zr_gateway::{Budget, Checks};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
@@ -41,6 +41,9 @@ pub(crate) struct Shared {
     pub(crate) stop: AtomicBool,
     /// One clock for every edge, so their times compare.
     pub(crate) clock: SystemClock,
+    /// What the connections of every edge hold for their clients, against
+    /// [`ServerConfig::memory_budget`].
+    pub(crate) budget: Budget,
 }
 
 /// Sets up a server over a runtime.
@@ -205,6 +208,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let shared = Arc::new(Shared {
             h1,
             h2,
+            budget: Budget::new(config.memory_budget),
             config,
             tls_tcp,
             tls_smtp,
@@ -360,6 +364,12 @@ impl Server {
     /// The configuration the server runs with.
     pub fn config(&self) -> &ServerConfig {
         &self.shared.config
+    }
+
+    /// The bytes the connections hold for their clients now, against
+    /// [`ServerConfig::memory_budget`].
+    pub fn memory_held(&self) -> usize {
+        self.shared.budget.used()
     }
 
     /// Stops taking connections, closes each one once it has nothing on its

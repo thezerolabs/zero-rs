@@ -10,8 +10,8 @@ use zero_rs_wire::{
 use zr_core::{BlobRef, IdemKey, Lsn, Nanos, Position, Refusal, RefusalCode};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    BLOB_LOAD, BLOB_STORE, Carrier, CloseReason, ConnEvent, Connection, Kind, Message, Outbound,
-    Read, Reply, RequestId, StreamError, StreamId, StreamKind,
+    BLOB_LOAD, BLOB_STORE, Budget, Carrier, CloseReason, ConnEvent, Connection, Kind, Message,
+    Outbound, Read, Reply, RequestId, StreamError, StreamId, StreamKind,
 };
 
 const SECOND: Nanos = 1_000_000_000;
@@ -2125,4 +2125,103 @@ fn the_client_side_and_the_server_side_understand_each_other() {
     };
     assert_eq!(codec.end_of_stream(), over);
     assert_eq!(codec.request(command(0)), Err(over));
+}
+
+/// A client that has sent 40,000 bytes of a 50,000-byte blob, against
+/// `budget`. Also returns the whole frame.
+fn part_blob(budget: &Budget) -> (Rig, Vec<u8>) {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.gateway.budget = budget.clone();
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, 1, b"", &[b'b'; 50_000], usize::MAX).unwrap();
+    rig.send(&bytes[..40_000]);
+    (rig, bytes)
+}
+
+#[test]
+fn frames_past_the_memory_budget_close_connections_until_others_end() {
+    // Eight clients with blobs arriving, and room for four of them.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let mut rigs: Vec<(Rig, Vec<u8>)> = (0..8).map(|_| part_blob(&budget)).collect();
+    for (i, (rig, _)) in rigs.iter_mut().enumerate() {
+        if i < 4 {
+            assert!(!rig.carrier.is_done(), "{i}");
+            assert!(rig.nothing_to_read(), "{i}");
+        } else {
+            let (events, detail) = expect_goaway(rig, RefusalCode::Overloaded);
+            assert!(events.is_empty(), "{i}: {events:?}");
+            assert_eq!(detail, "the server is short of memory");
+        }
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A frame that arrives whole is handed on at once, and holds nothing
+    // between calls, however little room is left.
+    let mut whole = Rig::open(WireConfig::default());
+    whole.gateway.budget = budget.clone();
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, 1, b"", &[b'w'; 2000], usize::MAX).unwrap();
+    whole.send(&bytes);
+    assert_eq!(whole.gateway.stored.len(), 1);
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A frame that is complete goes to the gateway, and its part is free.
+    let (rig, bytes) = &mut rigs[0];
+    let rest = bytes.split_off(40_000);
+    rig.send(&rest);
+    assert_eq!(rig.gateway.stored.len(), 1);
+    assert_eq!(budget.used(), 3 * 40_000);
+    // Connections that end give back what they held, and then as many
+    // parts fit as before.
+    rigs.clear();
+    assert_eq!(budget.used(), 0);
+    let rigs: Vec<(Rig, Vec<u8>)> = (0..4).map(|_| part_blob(&budget)).collect();
+    assert!(rigs.iter().all(|(rig, _)| !rig.carrier.is_done()));
+    assert_eq!(budget.used(), 4 * 40_000);
+}
+
+#[test]
+fn output_past_the_memory_budget_closes_connections_until_others_end() {
+    // Eight clients that ask four questions each and take 100 bytes of the
+    // answers, and room for four clients' worth of the rest.
+    let budget = Budget::new(162_000);
+    let start = |budget: &Budget| {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.gateway.budget = budget.clone();
+        let mut bytes = Vec::new();
+        for request in 1..=4 {
+            bytes.extend_from_slice(&message_frame(&query(request)));
+        }
+        rig.send(&bytes);
+        rig.client.set_window(100);
+        for request in 1..=4 {
+            rig.deliver(request, answer(10_000));
+        }
+        rig
+    };
+    let mut rigs: Vec<Rig> = (0..8).map(|_| start(&budget)).collect();
+    for (i, rig) in rigs.iter_mut().enumerate() {
+        if i < 4 {
+            assert!(!rig.carrier.is_done(), "{i}");
+        } else {
+            assert!(rig.carrier.is_done(), "{i}");
+            assert_eq!(
+                rig.closed(),
+                abandoned("the server is short of memory"),
+                "{i}"
+            );
+        }
+    }
+    let held = budget.used();
+    assert!(held > 4 * 39_000 && held <= 162_000, "{held}");
+
+    // A client that reads its answers gives its part back.
+    assert_eq!(rigs[0].read_all().len(), 4);
+    assert_eq!(budget.used(), held / 4 * 3);
+    // So do clients that leave, and then as many fit as before.
+    rigs.clear();
+    assert_eq!(budget.used(), 0);
+    let rigs: Vec<Rig> = (0..4).map(|_| start(&budget)).collect();
+    assert!(rigs.iter().all(|rig| !rig.carrier.is_done()));
+    assert_eq!(budget.used(), held);
 }

@@ -6,7 +6,7 @@ use bytes::{Bytes, BytesMut};
 use zr_gateway::Dispatch;
 use zr_http::{HttpHandler, HttpResponse};
 
-use super::{Action, H2Carrier, Incoming, PendingHead, Recv, Sending, Stream};
+use super::{Action, H2Carrier, Incoming, PendingHead, Recv, SHORT_OF_MEMORY, Sending, Stream};
 use crate::frame::{self, error};
 use crate::request::{self, Head, Kind};
 
@@ -262,6 +262,13 @@ impl<H: HttpHandler> H2Carrier<H> {
                 incoming.received = received;
                 incoming.body.extend_from_slice(data);
                 if !end_stream {
+                    // The part that has arrived is held until the rest
+                    // does, and it has to fit in the server's budget.
+                    let holds = stream.holds();
+                    if !stream.charge.hold(gateway.budget(), holds) {
+                        self.reject(id, 503, SHORT_OF_MEMORY, gateway);
+                        return;
+                    }
                     self.credit_stream(id, length);
                     if !data.is_empty() {
                         self.progress(id);
@@ -287,8 +294,14 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // The handler has not said yet whether it takes the
                     // tunnel. The bytes are kept until it does, and their
                     // room is not given back before then, so the client can
-                    // send no more than one window of them.
+                    // send no more than one window of them. They have to fit
+                    // in the server's budget too.
                     stream.held.extend_from_slice(data);
+                    let holds = stream.holds();
+                    if !stream.charge.hold(gateway.budget(), holds) {
+                        self.reset_stream(id, error::CANCEL, gateway);
+                        return;
+                    }
                     self.credit_stream(id, length - data.len() as u32);
                 }
                 if end_stream {
@@ -326,6 +339,8 @@ impl<H: HttpHandler> H2Carrier<H> {
         let Some(incoming) = stream.incoming.take() else {
             return;
         };
+        // The body goes to the handler now, so the stream holds it no more.
+        stream.charge.shrink(stream.holds());
         stream.recv = Recv::Ended;
         stream.active = true;
         let Incoming {

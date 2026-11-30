@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use zr_core::{BlobRef, Refusal, Timestamp};
 
+use crate::budget::Budget;
 use crate::carrier::Dispatch;
 use crate::conn::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
@@ -467,6 +468,8 @@ pub struct Recorder {
     pub refuse: VecDeque<Refusal>,
     /// The time `wall` reports.
     pub now: Timestamp,
+    /// The budget `budget` reports: unlimited unless a test sets one.
+    pub budget: Budget,
 }
 
 impl Recorder {
@@ -514,6 +517,10 @@ impl Dispatch for Recorder {
 
     fn wall(&self) -> Timestamp {
         self.now
+    }
+
+    fn budget(&self) -> &Budget {
+        &self.budget
     }
 }
 

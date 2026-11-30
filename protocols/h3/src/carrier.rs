@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bytes::{Buf, Bytes};
 use zr_core::Nanos;
 use zr_gateway::{
-    Carrier, ConnEvent, Connection, Dispatch, Outbound, Read, StreamError, StreamId, StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Read, StreamError, StreamId,
+    StreamKind,
 };
 use zr_http::{Headers, HttpHandler, HttpOut};
 
@@ -136,6 +137,8 @@ struct Exchange {
     out: VecDeque<Bytes>,
     /// The number of bytes in `out`.
     pending: usize,
+    /// What is taken from the server's budget for what the stream holds.
+    charge: Charge,
 }
 
 impl Exchange {
@@ -158,7 +161,15 @@ impl Exchange {
             send: Send::Idle,
             out: VecDeque::new(),
             pending: 0,
+            charge: Charge::new(),
         }
+    }
+
+    /// The bytes the stream holds for the client: the content of a request
+    /// that is still arriving, what was read for a tunnel the handler has not
+    /// accepted yet, and output the connection has not taken.
+    fn holds(&self) -> usize {
+        self.body.len() + self.held.len() + self.pending
     }
 
     /// Whether the request is still arriving.
@@ -698,12 +709,12 @@ impl<H: HttpHandler> H3Carrier<H> {
                 return Ok(());
             };
             if !x.is_read() {
-                return Ok(());
+                break;
             }
             match conn.read(StreamId(id), buf) {
                 // A read never reports zero bytes. If one did, going round
                 // again would never end.
-                Ok(Read::Blocked) | Ok(Read::Data(0)) => return Ok(()),
+                Ok(Read::Blocked) | Ok(Read::Data(0)) => break,
                 Ok(Read::Data(n)) => {
                     if x.is_partial() {
                         let deadline = self.now.checked_add(self.config.request_idle_timeout);
@@ -724,6 +735,27 @@ impl<H: HttpHandler> H3Carrier<H> {
                     return Ok(());
                 }
             }
+        }
+        self.charge_input(conn, gateway, id);
+        Ok(())
+    }
+
+    /// Charges the server's budget for what a request stream holds until
+    /// more arrives: the content of a request that is still arriving, and
+    /// what was read for a tunnel the handler has not accepted. A request
+    /// that does not fit is answered 503, and a tunnel is given up.
+    fn charge_input(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let holds = x.holds();
+        if x.charge.hold(gateway.budget(), holds) {
+            return;
+        }
+        if x.is_partial() {
+            self.refuse(conn, gateway, id, 503);
+        } else {
+            self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
         }
     }
 
@@ -893,6 +925,9 @@ impl<H: HttpHandler> H3Carrier<H> {
                     return Ok(());
                 };
                 let body = std::mem::take(&mut x.body);
+                // The content goes to the handler now, so the stream holds
+                // it no more.
+                x.charge.shrink(x.holds());
                 if head.content_length.is_some_and(|n| n != body.len() as u64) {
                     self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
                     return Ok(());
@@ -1231,7 +1266,9 @@ impl<H: HttpHandler> H3Carrier<H> {
     }
 
     /// Writes as much of an exchange's output as the stream takes, and
-    /// finishes the stream when that was all of it.
+    /// finishes the stream when that was all of it. What the stream does not
+    /// take is charged to the server's budget, and if it does not fit, the
+    /// exchange is given up.
     fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
         let Some(x) = self.requests.get_mut(&id) else {
             return;
@@ -1246,7 +1283,12 @@ impl<H: HttpHandler> H3Carrier<H> {
                     if n < front.len() {
                         // The stream is full. A `Writable` event follows.
                         front.advance(n);
-                        return;
+                        let holds = x.holds();
+                        if x.charge.hold(gateway.budget(), holds) {
+                            return;
+                        }
+                        failed = Some(H3_REQUEST_CANCELLED);
+                        break;
                     }
                     x.out.pop_front();
                 }
@@ -1266,6 +1308,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             self.abandon(conn, gateway, id, code);
             return;
         }
+        x.charge.shrink(x.holds());
         if x.send != Send::Closing {
             return;
         }

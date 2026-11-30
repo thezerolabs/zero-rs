@@ -1201,3 +1201,85 @@ fn a_sealed_application_sends_clients_its_replies_in_the_clear() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// Uploads that wait for the rest of their bodies hold memory. Past the
+/// server's budget for that, which every edge shares, more are refused with
+/// 503. Once the clients leave, the budget is whole again and uploads are
+/// taken.
+#[test]
+fn uploads_past_the_memory_budget_are_refused_until_others_end() {
+    // Four parts fit in the budget, and so do four whole bodies, so the
+    // parts that fit can always be finished.
+    const BUDGET: usize = 256 * 1024;
+    const BODY: usize = 64_000;
+    const SENT: usize = 60_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|c| {
+            c.edges = 2;
+            c.memory_budget = BUDGET;
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    // The head of an upload and part of its body.
+    let start = || {
+        let mut stream = connect(addr);
+        let head = format!("POST /blobs HTTP/1.1\r\nhost: test\r\ncontent-length: {BODY}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&[b'x'; SENT]).unwrap();
+        stream
+    };
+
+    // Eight parts are sent and no more than four fit, so at least four
+    // uploads are refused.
+    let mut streams: Vec<TcpStream> = (0..8).map(|_| start()).collect();
+    let mut got = vec![Vec::new(); streams.len()];
+    for stream in &streams {
+        stream.set_nonblocking(true).unwrap();
+    }
+    let refused = |got: &[Vec<u8>]| {
+        got.iter()
+            .filter(|g| g.starts_with(b"HTTP/1.1 503 "))
+            .count()
+    };
+    wait_for("four uploads refused", || {
+        for (stream, got) in streams.iter_mut().zip(&mut got) {
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = stream.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        refused(&got) >= 4
+    });
+    let held = server.memory_held();
+    assert!(held <= BUDGET, "{held}");
+    // The others are still waiting for their bodies, unanswered.
+    for got in &got {
+        assert!(
+            got.is_empty() || got.starts_with(b"HTTP/1.1 503 "),
+            "{got:?}"
+        );
+    }
+
+    // The clients leave, and what their uploads held comes back.
+    drop(streams);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    let mut streams: Vec<TcpStream> = (0..4).map(|_| start()).collect();
+    wait_for("four parts held", || server.memory_held() == 4 * SENT);
+    for stream in &mut streams {
+        stream.write_all(&[b'x'; BODY - SENT]).unwrap();
+    }
+    for stream in streams {
+        let response = read_response(&mut BufReader::new(stream));
+        assert_eq!(response.status, 201, "{response:?}");
+    }
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}

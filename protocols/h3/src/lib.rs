@@ -72,6 +72,15 @@
 //!   [`H3Config::max_pending_output`] bytes may wait: a client that reads
 //!   more slowly than that has its stream reset, and the handler is told
 //!   through `stream_closed`.
+//! * What a stream holds when the carrier stops reading or writing it, the
+//!   content of a request that is still arriving, what was read for a
+//!   tunnel the handler has not accepted and output the connection has not
+//!   taken, is charged to the server's budget that
+//!   [`Dispatch`](zr_gateway::Dispatch) gives. When there is no room, a
+//!   request that is still arriving is answered 503, and any other exchange
+//!   has its stream reset with `H3_REQUEST_CANCELLED`. A request that
+//!   arrives whole and a response the connection takes at once are never
+//!   charged.
 //! * No more than [`H3Config::max_request_streams`] request streams are
 //!   open at once, and no more than [`H3Config::max_partial_requests`] of
 //!   them may hold a request that is still arriving. A stream beyond either

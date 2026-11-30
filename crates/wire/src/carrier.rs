@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
-    Carrier, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply, RequestId,
-    StreamError, StreamId, StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply,
+    RequestId, StreamError, StreamId, StreamKind,
 };
 
 use crate::PREFACE;
@@ -30,6 +30,10 @@ const READ_CHUNK: usize = 16 * 1024;
 
 /// How much room the output buffer keeps once it has been emptied.
 const KEEP_OUTPUT: usize = 64 * 1024;
+
+/// Why a connection is closed when the server's budget for what
+/// connections hold has no room for what it holds.
+const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
 /// How far along the connection is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -65,6 +69,10 @@ enum Sub {
 /// [`WireConfig::max_in_flight`] requests are unanswered or
 /// [`WireConfig::max_pending_output`] bytes are waiting to be sent, and it
 /// closes a connection whose client does not keep up with its subscriptions.
+/// What it holds when it returns, part of a frame that is arriving and
+/// output the client has not taken, is charged to the server's budget that
+/// [`Dispatch`] gives. When that has no room, the client is told
+/// `Overloaded` and the connection closes.
 ///
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
@@ -102,6 +110,9 @@ pub struct WireCarrier {
     idle_at: Option<Nanos>,
     stall_at: Option<Nanos>,
     closing_at: Option<Nanos>,
+    /// What is taken from the server's budget for what the connection
+    /// holds.
+    charge: Charge,
 }
 
 impl WireCarrier {
@@ -131,6 +142,7 @@ impl WireCarrier {
             idle_at: None,
             stall_at: None,
             closing_at: None,
+            charge: Charge::new(),
         }
     }
 
@@ -199,7 +211,30 @@ impl WireCarrier {
     /// to the gateway.
     fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         while self.send(conn, now) && self.take_input(conn, gateway, now) {}
+        self.charge_held(conn, gateway, now);
         self.settle(conn, now);
+    }
+
+    /// The bytes the connection holds for the client: part of a frame that
+    /// is arriving, and output the client has not taken.
+    fn holds(&self) -> usize {
+        self.decoder.buffered() + self.pending_output()
+    }
+
+    /// Charges the server's budget for what the connection holds until the
+    /// client acts again. If that does not fit, the client is told
+    /// `Overloaded` and the connection starts closing, which lets go of the
+    /// frame that is arriving. If what is left to send still does not fit,
+    /// the connection is given up.
+    fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done || self.charge.hold(gateway.budget(), self.holds()) {
+            return;
+        }
+        self.begin_closing(RefusalCode::Overloaded, SHORT_OF_MEMORY, now);
+        self.send(conn, now);
+        if self.phase != Phase::Done && !self.charge.hold(gateway.budget(), self.holds()) {
+            self.abandon(conn, SHORT_OF_MEMORY.as_bytes());
+        }
     }
 
     /// Sends what is queued, and ends the stream if the carrier is closing
@@ -587,6 +622,7 @@ impl WireCarrier {
     /// Enters the final state and lets go of every buffer.
     fn finished(&mut self) {
         self.phase = Phase::Done;
+        self.charge.shrink(0);
         self.out = Vec::new();
         self.sent = 0;
         self.kept = Vec::new();

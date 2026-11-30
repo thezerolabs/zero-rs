@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use zero_rs_h2::H2Config;
-use zr_gateway::CloseReason;
+use zr_gateway::{Budget, CloseReason};
 use zr_http::{HttpOut, HttpResponse};
 
 use crate::script::{Answer, Script};
@@ -720,4 +720,106 @@ fn only_so_many_closed_streams_are_remembered() {
     s.send(&wire::data(1, b"late", false));
     s.expect_reset(1, code::STREAM_CLOSED);
     s.expect_alive();
+}
+
+/// The fields of a POST of 50,000 bytes.
+const POST_50K: [(&str, &str); 5] = [
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+    ("content-length", "50000"),
+];
+
+#[test]
+fn bodies_past_the_memory_budget_are_refused_until_others_end() {
+    // Eight connections, each with a request whose body is still arriving.
+    // The budget they share has room for four of the parts.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let mut sessions: Vec<Session> = (0..8).map(|_| Session::open_held()).collect();
+    for (i, s) in sessions.iter_mut().enumerate() {
+        s.gateway.budget = budget.clone();
+        s.request(1, &POST_50K, false);
+        s.upload(1, &[b'x'; 40_000], false);
+        let got = s.exchange(1);
+        if i < 4 {
+            assert!(got.is_empty(), "{i}: {got:?}");
+        } else {
+            assert_eq!(got.status(), 503, "{i}: {got:?}");
+        }
+        s.expect_alive();
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+    assert!(sessions.iter().all(|s| s.script().requests.is_empty()));
+
+    // A request that arrives whole is handed on at once, and holds nothing
+    // between calls, however little room is left.
+    sessions[4].post(3, "/", &[b'y'; 2000]);
+    assert_eq!(sessions[4].script().requests.len(), 1);
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A body that is complete goes to the handler, and its part is free.
+    sessions[0].upload(1, &[b'x'; 10_000], true);
+    assert_eq!(sessions[0].script().requests.len(), 1);
+    assert_eq!(budget.used(), 3 * 40_000);
+    // Connections that end give back what they held, and then the parts
+    // that were refused fit.
+    sessions.drain(..4).for_each(drop);
+    assert_eq!(budget.used(), 0);
+    for s in &mut sessions {
+        s.request(5, &POST_50K, false);
+        s.upload(5, &[b'x'; 40_000], false);
+        assert!(s.exchange(5).is_empty());
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+    // So does a stream the client resets.
+    sessions[0].send(&wire::rst_stream(5, code::CANCEL));
+    assert_eq!(budget.used(), 3 * 40_000);
+}
+
+#[test]
+fn output_past_the_memory_budget_is_given_up_until_clients_take_it() {
+    let budget = Budget::new(4 * 40_000 + 1000);
+    // The clients allow no data on their streams.
+    let mut sessions: Vec<Session> = (0..8)
+        .map(|_| {
+            let mut s = Session::open_with(
+                H2Config::default(),
+                Script::new(Answer::Hold),
+                &[(setting::INITIAL_WINDOW_SIZE, 0)],
+            );
+            s.gateway.budget = budget.clone();
+            s
+        })
+        .collect();
+    let answer = |s: &mut Session, stream: u64| {
+        s.get(stream as u32, "/");
+        s.reply(vec![HttpOut::Response {
+            stream,
+            response: HttpResponse::new(200).body(vec![0u8; 40_000]),
+        }]);
+        s.exchange(stream as u32)
+    };
+    for (i, s) in sessions.iter_mut().enumerate() {
+        let got = answer(s, 1);
+        // The head goes out before the body waits.
+        assert_eq!(got.status(), 200, "{i}: {got:?}");
+        let reset = if i < 4 { None } else { Some(code::CANCEL) };
+        assert_eq!(got.reset, reset, "{i}: {got:?}");
+        s.expect_alive();
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A client that takes its response gives its part back.
+    sessions[0].grant(1, 40_000);
+    assert_eq!(sessions[0].exchange(1).body.len(), 40_000);
+    assert_eq!(budget.used(), 3 * 40_000);
+    // So do clients that leave.
+    sessions.drain(..4).for_each(drop);
+    assert_eq!(budget.used(), 0);
+    for s in &mut sessions {
+        let got = answer(s, 3);
+        assert_eq!((got.status(), got.reset), (200, None), "{got:?}");
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
 }

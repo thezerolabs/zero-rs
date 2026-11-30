@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, Refusal, Timestamp};
 
+use crate::budget::Budget;
 use crate::conn::Connection;
 use crate::message::{Message, Outbound, RequestId};
 
@@ -96,4 +97,9 @@ pub trait Dispatch {
 
     /// The wall-clock time, for protocol fields such as a `Date` header.
     fn wall(&self) -> Timestamp;
+
+    /// The server's budget for what connections hold for their clients.
+    /// Carriers charge against it what they hold between calls: the bodies
+    /// of requests still arriving, and output the client has not taken.
+    fn budget(&self) -> &Budget;
 }

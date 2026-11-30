@@ -8,7 +8,7 @@ use zero_rs_h3::error::*;
 use zero_rs_h3::{H3Carrier, H3Config, frame};
 use zr_core::Nanos;
 use zr_gateway::testing::{MemConn, Recorder};
-use zr_gateway::{Carrier, CloseReason, ConnEvent, Connection, StreamId};
+use zr_gateway::{Budget, Carrier, CloseReason, ConnEvent, Connection, StreamId};
 use zr_http::{HttpOut, HttpResponse};
 
 fn respond(stream: StreamId, body: &'static str) -> HttpOut {
@@ -522,4 +522,128 @@ fn a_tunnel_keeps_a_connection_that_is_shutting_down_open_until_it_ends() {
     assert!(h.carrier.is_done());
     assert_eq!(h.read(tunnel).tail, Tail::Finished);
     assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+}
+
+// The memory budget.
+
+/// A connection with a request whose body has 40,000 of its 50,000 bytes
+/// in, against `budget`.
+fn part_upload(budget: &Budget) -> (Harness, StreamId) {
+    let mut h = Harness::new();
+    h.gateway.budget = budget.clone();
+    let mut bytes = request("POST", "/hello", &[("content-length", "50000")]);
+    bytes.extend(int(frame::DATA));
+    bytes.extend(int(50_000));
+    bytes.extend([b'x'; 40_000]);
+    let stream = h.begin(&bytes);
+    (h, stream)
+}
+
+/// Sends the client's last bytes on a stream together with its end, as one
+/// packet would bring them.
+fn end_with(h: &mut Harness, stream: StreamId, bytes: &[u8]) {
+    assert_eq!(h.client.write(stream, bytes), Ok(bytes.len()));
+    h.client.finish(stream).unwrap();
+    h.drive();
+}
+
+#[test]
+fn bodies_past_the_memory_budget_are_refused_until_others_end() {
+    // Eight connections with bodies arriving, and room for four of them.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let mut started: Vec<(Harness, StreamId)> = (0..8).map(|_| part_upload(&budget)).collect();
+    for (i, (h, stream)) in started.iter_mut().enumerate() {
+        let inbox = h.read(*stream);
+        if i < 4 {
+            assert_eq!(
+                (&inbox.bytes[..], inbox.tail),
+                (&b""[..], Tail::Open),
+                "{i}"
+            );
+        } else {
+            assert_eq!(inbox.tail, Tail::Finished, "{i}");
+            assert_eq!(message(&inbox.bytes).status, 503, "{i}");
+            assert_eq!(h.stops(*stream), [H3_NO_ERROR], "{i}");
+        }
+        h.expect_open();
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+    assert!(started.iter().all(|(h, _)| h.script().requests.is_empty()));
+
+    // A request that arrives whole is handed on at once, and holds nothing
+    // between calls, however little room is left.
+    let (h, _) = &mut started[4];
+    let whole = h.open();
+    let mut bytes = request("POST", "/hello", &[("content-length", "2000")]);
+    bytes.extend(data(&[b'y'; 2000]));
+    end_with(h, whole, &bytes);
+    assert_eq!(h.reply(whole).text(), "hello");
+    assert_eq!(budget.used(), 4 * 40_000);
+
+    // A body that is complete goes to the handler, and its part is free.
+    let (h, stream) = &mut started[0];
+    end_with(h, *stream, &[b'x'; 10_000]);
+    assert_eq!(h.reply(*stream).text(), "hello");
+    assert_eq!(budget.used(), 3 * 40_000);
+    // Connections that end give back what they held, and then the parts
+    // that were refused fit.
+    started.drain(..4).for_each(drop);
+    assert_eq!(budget.used(), 0);
+    let mut streams = Vec::new();
+    for (h, _) in &mut started {
+        let mut bytes = request("POST", "/hello", &[("content-length", "50000")]);
+        bytes.extend(int(frame::DATA));
+        bytes.extend(int(50_000));
+        bytes.extend([b'x'; 40_000]);
+        let stream = h.begin(&bytes);
+        assert_eq!(h.read(stream).bytes, b"");
+        streams.push(stream);
+    }
+    assert_eq!(budget.used(), 4 * 40_000);
+    // So does a stream the client resets.
+    let (h, _) = &mut started[0];
+    h.client.reset(streams[0], H3_REQUEST_CANCELLED);
+    h.drive();
+    assert_eq!(budget.used(), 3 * 40_000);
+}
+
+#[test]
+fn output_past_the_memory_budget_is_given_up_until_clients_take_it() {
+    // Eight clients that read 1000 bytes of a 40,000-byte response and no
+    // more, and room for four of the rest.
+    let budget = Budget::new(4 * 40_000 + 1000);
+    let mut started: Vec<(Harness, StreamId)> = (0..8)
+        .map(|_| {
+            let mut h = Harness::new();
+            h.gateway.budget = budget.clone();
+            h.client.set_window(1000);
+            let stream = h.send(&get("/big?n=40000"));
+            (h, stream)
+        })
+        .collect();
+    for (i, (h, stream)) in started.iter_mut().enumerate() {
+        let resets = if i < 4 {
+            vec![]
+        } else {
+            vec![H3_REQUEST_CANCELLED]
+        };
+        assert_eq!(h.resets(*stream), resets, "{i}");
+        h.expect_open();
+    }
+    let held = budget.used();
+    assert!(held > 4 * 39_000 && held <= 4 * 40_000, "{held}");
+
+    // A client that takes its response gives its part back.
+    let (h, stream) = &mut started[0];
+    assert_eq!(h.reply(*stream).body, pattern(40_000));
+    assert_eq!(budget.used(), held / 4 * 3);
+    // So do clients that leave, and then the responses that were given up
+    // fit.
+    started.drain(..4).for_each(drop);
+    assert_eq!(budget.used(), 0);
+    for (h, _) in &mut started {
+        let stream = h.send(&get("/big?n=40000"));
+        assert_eq!(h.resets(stream), []);
+    }
+    assert_eq!(budget.used(), held);
 }

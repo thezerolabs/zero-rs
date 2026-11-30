@@ -5,7 +5,7 @@ use std::io::Write as _;
 
 use bytes::{Buf, Bytes, BytesMut};
 use zr_core::Nanos;
-use zr_gateway::{Carrier, ConnEvent, Connection, Dispatch, Outbound, Read, StreamId};
+use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Read, StreamId};
 use zr_http::{Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, reason};
 
 use crate::config::H1Config;
@@ -23,6 +23,10 @@ const COALESCE: usize = 16 * 1024;
 /// The code given to `Connection::close` when the connection is given up
 /// rather than ended cleanly.
 const ABANDONED: u64 = 1;
+
+/// Why a request or a connection is turned away when the server's budget
+/// for what connections hold has no room.
+const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
 /// What the carrier is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,6 +127,10 @@ pub struct H1Carrier<H: HttpHandler> {
     scratch: Vec<HttpOut>,
     /// The last `Date` value formatted, and the second it is for.
     date: Option<(u64, [u8; DATE_LEN])>,
+    /// What is taken from the server's budget for the body that is arriving
+    /// and the output that waits, as they stood when the carrier last
+    /// returned.
+    charge: Charge,
 }
 
 impl<H: HttpHandler> H1Carrier<H> {
@@ -149,6 +157,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             stall: None,
             scratch: Vec::new(),
             date: None,
+            charge: Charge::new(),
         }
     }
 
@@ -203,10 +212,33 @@ impl<H: HttpHandler> H1Carrier<H> {
                 }
                 Phase::Handling | Phase::Done => false,
             };
-            if !again {
+            if !again && self.charge_held(conn, gateway) {
                 return;
             }
         }
+    }
+
+    /// Charges the server's budget for what the connection holds until the
+    /// client or the handler acts again: the part of a request body that has
+    /// arrived, and output the client has not taken. Returns whether that
+    /// fits. If it does not, a request whose body is arriving is answered 503
+    /// and the connection closed after it, and otherwise the connection is
+    /// given up; the caller goes round again.
+    fn charge_held(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+        let body = self
+            .incoming
+            .as_ref()
+            .map_or(0, |incoming| incoming.body.len());
+        if self.charge.hold(gateway.budget(), self.pending + body) {
+            return true;
+        }
+        if self.phase == Phase::Body {
+            let head_only = self.exchange.head_only;
+            self.reject(Reject::new(503, SHORT_OF_MEMORY), head_only, gateway);
+        } else {
+            self.abandon(conn, gateway, SHORT_OF_MEMORY.as_bytes());
+        }
+        false
     }
 
     /// Makes progress on a request head. Returns whether to go round again.
@@ -900,6 +932,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.incoming = None;
         self.deadline = None;
         self.stall = None;
+        self.charge.shrink(0);
     }
 }
 
