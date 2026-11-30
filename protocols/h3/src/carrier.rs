@@ -1,6 +1,6 @@
 //! The connection state machine.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::{Buf, Bytes};
 use zr_core::Nanos;
@@ -353,6 +353,11 @@ pub struct H3Carrier<H: HttpHandler> {
     peer_goaway: Option<u64>,
     /// The request streams that are open.
     requests: BTreeMap<u64, Exchange>,
+    /// How many of them hold a request that is still arriving.
+    partial: usize,
+    /// When each request still arriving is given up on, earliest first, with
+    /// its stream.
+    deadlines: BTreeSet<(Nanos, u64)>,
     /// The lowest id of a request stream the client has not opened yet.
     next_request: u64,
     /// Tunnels whose streams are to be read without waiting for an event.
@@ -361,6 +366,38 @@ pub struct H3Carrier<H: HttpHandler> {
     outs: Vec<HttpOut>,
     /// The last `date` value formatted, and the second it is for.
     date: Option<(u64, [u8; DATE_LEN])>,
+}
+
+/// Moves a request stream on to `recv`, and keeps `partial`, the count of
+/// requests still arriving, in step.
+fn set_recv(x: &mut Exchange, partial: &mut usize, recv: Recv) {
+    let was = x.is_partial();
+    x.recv = recv;
+    match (was, x.is_partial()) {
+        (true, false) => *partial -= 1,
+        (false, true) => *partial += 1,
+        _ => {}
+    }
+}
+
+/// Changes when the request on stream `id` is given up on, and keeps
+/// `deadlines` in step.
+fn set_deadline(
+    x: &mut Exchange,
+    id: u64,
+    deadlines: &mut BTreeSet<(Nanos, u64)>,
+    deadline: Option<Nanos>,
+) {
+    if x.deadline == deadline {
+        return;
+    }
+    if let Some(at) = x.deadline {
+        deadlines.remove(&(at, id));
+    }
+    if let Some(at) = deadline {
+        deadlines.insert((at, id));
+    }
+    x.deadline = deadline;
 }
 
 impl<H: HttpHandler> H3Carrier<H> {
@@ -396,6 +433,8 @@ impl<H: HttpHandler> H3Carrier<H> {
             peer_settings: None,
             peer_goaway: None,
             requests: BTreeMap::new(),
+            partial: 0,
+            deadlines: BTreeSet::new(),
             next_request: 0,
             resume: VecDeque::new(),
             outs: Vec::new(),
@@ -619,10 +658,9 @@ impl<H: HttpHandler> H3Carrier<H> {
             return;
         }
         self.next_request = id.saturating_add(4);
-        let partial = self.requests.values().filter(|x| x.is_partial()).count();
         let refuse = self.goaway.is_some()
             || self.requests.len() >= self.config.max_request_streams
-            || partial >= self.config.max_partial_requests;
+            || self.partial >= self.config.max_partial_requests;
         if refuse {
             // Nothing of the request was looked at, so the client may send
             // it again, here or on another connection.
@@ -631,7 +669,11 @@ impl<H: HttpHandler> H3Carrier<H> {
             return;
         }
         let deadline = self.now.checked_add(self.config.request_idle_timeout);
+        if let Some(at) = deadline {
+            self.deadlines.insert((at, id));
+        }
         self.requests.insert(id, Exchange::new(deadline));
+        self.partial += 1;
     }
 
     /// Reads a request stream until it has nothing more, or until what is
@@ -664,7 +706,8 @@ impl<H: HttpHandler> H3Carrier<H> {
                 Ok(Read::Blocked) | Ok(Read::Data(0)) => return Ok(()),
                 Ok(Read::Data(n)) => {
                     if x.is_partial() {
-                        x.deadline = self.now.checked_add(self.config.request_idle_timeout);
+                        let deadline = self.now.checked_add(self.config.request_idle_timeout);
+                        set_deadline(x, id, &mut self.deadlines, deadline);
                     }
                     let n = n.min(buf.len());
                     self.request_bytes(conn, gateway, id, &buf[..n])?;
@@ -753,7 +796,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         if trailers {
             // Trailers are checked and then dropped.
             match request::check_trailers(fields) {
-                Ok(()) => x.recv = Recv::Trailers,
+                Ok(()) => set_recv(x, &mut self.partial, Recv::Trailers),
                 Err(_) => self.abandon(conn, gateway, id, H3_MESSAGE_ERROR),
             }
             return Ok(());
@@ -769,10 +812,10 @@ impl<H: HttpHandler> H3Carrier<H> {
             // A CONNECT request is complete with its header section. What
             // follows on the stream belongs to the tunnel, if the handler
             // accepts one.
-            x.recv = Recv::Held;
+            set_recv(x, &mut self.partial, Recv::Held);
             x.connect = true;
             x.live = true;
-            x.deadline = None;
+            set_deadline(x, id, &mut self.deadlines, None);
             let mut request = head.request;
             request.early = conn.in_early_data();
             self.handler.request(id, request, gateway, &mut self.outs);
@@ -787,7 +830,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         x.body_limit = body_limit;
         x.head_method = head.head_method;
         x.head = Some(head);
-        x.recv = Recv::Content;
+        set_recv(x, &mut self.partial, Recv::Content);
         Ok(())
     }
 
@@ -838,8 +881,10 @@ impl<H: HttpHandler> H3Carrier<H> {
                 "stream ended inside a frame",
             ));
         }
-        x.deadline = None;
-        match std::mem::replace(&mut x.recv, Recv::Closed) {
+        set_deadline(x, id, &mut self.deadlines, None);
+        let was = x.recv;
+        set_recv(x, &mut self.partial, Recv::Closed);
+        match was {
             // Not even a header section: there is nothing to answer.
             Recv::Head => self.abandon(conn, gateway, id, H3_REQUEST_INCOMPLETE),
             Recv::Content | Recv::Trailers => {
@@ -890,7 +935,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         } else {
             H3_REQUEST_CANCELLED
         };
-        x.recv = Recv::Closed;
+        set_recv(x, &mut self.partial, Recv::Closed);
         self.abandon(conn, gateway, id, code);
     }
 
@@ -1082,7 +1127,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 if x.recv != Recv::Closed {
                     // A CONNECT request that is not given a tunnel.
                     conn.stop(stream, H3_NO_ERROR);
-                    x.recv = Recv::Closed;
+                    set_recv(x, &mut self.partial, Recv::Closed);
                     x.held = Vec::new();
                 }
                 self.flush(conn, gateway, id);
@@ -1105,7 +1150,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 x.bodiless = x.head_method || never_has_content(status);
                 if x.recv != Recv::Closed {
                     conn.stop(stream, H3_NO_ERROR);
-                    x.recv = Recv::Closed;
+                    set_recv(x, &mut self.partial, Recv::Closed);
                     x.held = Vec::new();
                 }
                 self.send_data(conn, gateway, id, response.body);
@@ -1127,7 +1172,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 encode_response(status, &response.headers, length, &date, &mut head);
                 x.queue(head, Bytes::new());
                 x.send = Send::Tunnel;
-                x.recv = Recv::Tunnel;
+                set_recv(x, &mut self.partial, Recv::Tunnel);
                 // The stream may hold bytes that no event will announce
                 // again.
                 self.resume.push_back(id);
@@ -1150,7 +1195,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 if x.recv != Recv::Closed {
                     // The client may still be sending into the tunnel.
                     conn.stop(stream, H3_NO_ERROR);
-                    x.recv = Recv::Closed;
+                    set_recv(x, &mut self.partial, Recv::Closed);
                 }
                 self.flush(conn, gateway, id);
             }
@@ -1230,7 +1275,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         if x.recv != Recv::Closed {
             conn.stop(stream, H3_NO_ERROR);
         }
-        self.requests.remove(&id);
+        self.remove_request(id);
     }
 
     /// Answers a request the handler is not given with a response of the
@@ -1250,14 +1295,28 @@ impl<H: HttpHandler> H3Carrier<H> {
             // The rest of the request is of no use. This is not an error:
             // the response that follows is complete.
             conn.stop(StreamId(id), H3_NO_ERROR);
-            x.recv = Recv::Closed;
+            set_recv(x, &mut self.partial, Recv::Closed);
         }
+        set_deadline(x, id, &mut self.deadlines, None);
         x.forget_request();
         let mut head = Vec::with_capacity(64);
         encode_response(status, &Headers::new(), Length::Set(0), &date, &mut head);
         x.queue(head, Bytes::new());
         x.send = Send::Closing;
         self.flush(conn, gateway, id);
+    }
+
+    /// Takes a request stream out of the table, and out of the count and the
+    /// deadlines kept beside it.
+    fn remove_request(&mut self, id: u64) -> Option<Exchange> {
+        let x = self.requests.remove(&id)?;
+        if x.is_partial() {
+            self.partial -= 1;
+        }
+        if let Some(at) = x.deadline {
+            self.deadlines.remove(&(at, id));
+        }
+        Some(x)
     }
 
     /// Gives up an exchange: resets the stream, asks the client to stop
@@ -1269,7 +1328,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         id: u64,
         code: u64,
     ) {
-        let Some(x) = self.requests.remove(&id) else {
+        let Some(x) = self.remove_request(id) else {
             return;
         };
         conn.reset(StreamId(id), code);
@@ -1284,17 +1343,12 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// Does what has come due: gives up requests that stopped arriving, and
     /// lets the handler do its timed work.
     fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
-        let due = |x: &Exchange| x.deadline.is_some_and(|at| at <= now);
-        if self.requests.values().any(due) {
-            let late: Vec<u64> = self
-                .requests
-                .iter()
-                .filter(|(_, x)| due(x))
-                .map(|(&id, _)| id)
-                .collect();
-            for id in late {
-                self.refuse(conn, gateway, id, 408);
+        while let Some(&(at, id)) = self.deadlines.first() {
+            if at > now {
+                break;
             }
+            self.deadlines.pop_first();
+            self.refuse(conn, gateway, id, 408);
         }
         if self.handler.next_timeout().is_some_and(|at| at <= now) {
             self.handler.tick(now, gateway, &mut self.outs);
@@ -1328,11 +1382,34 @@ impl<H: HttpHandler> H3Carrier<H> {
         }
     }
 
+    /// Checks, in builds with debug assertions, that the count of requests
+    /// still arriving and the deadlines agree with the requests themselves.
+    fn check_books(&self) {
+        debug_assert_eq!(
+            self.partial,
+            self.requests.values().filter(|x| x.is_partial()).count()
+        );
+        debug_assert!(self.deadlines.iter().all(|&(at, id)| {
+            self.requests
+                .get(&id)
+                .is_some_and(|x| x.deadline == Some(at))
+        }));
+        debug_assert_eq!(
+            self.deadlines.len(),
+            self.requests
+                .values()
+                .filter(|x| x.deadline.is_some())
+                .count()
+        );
+    }
+
     /// Forgets everything about a connection that is over, and tells the
     /// handler about each exchange it still holds.
     fn teardown(&mut self, gateway: &mut dyn Dispatch) {
         self.done = true;
         self.wake = false;
+        self.partial = 0;
+        self.deadlines.clear();
         for (id, x) in std::mem::take(&mut self.requests) {
             if x.live {
                 self.handler.stream_closed(id, gateway);
@@ -1357,6 +1434,7 @@ impl<H: HttpHandler> Carrier for H3Carrier<H> {
         if let Err(error) = self.run(conn, gateway, now) {
             self.fail(conn, gateway, error);
         }
+        self.check_books();
     }
 
     fn deliver(
@@ -1378,6 +1456,7 @@ impl<H: HttpHandler> Carrier for H3Carrier<H> {
         if let Err(error) = result {
             self.fail(conn, gateway, error);
         }
+        self.check_books();
     }
 
     fn next_timeout(&self) -> Option<Nanos> {
@@ -1388,11 +1467,8 @@ impl<H: HttpHandler> Carrier for H3Carrier<H> {
             // A time that has always passed: `drive` is wanted at once.
             return Some(0);
         }
-        self.requests
-            .values()
-            .filter_map(|x| x.deadline)
-            .chain(self.handler.next_timeout())
-            .min()
+        let first = self.deadlines.first().map(|&(at, _)| at);
+        first.into_iter().chain(self.handler.next_timeout()).min()
     }
 
     fn is_done(&self) -> bool {

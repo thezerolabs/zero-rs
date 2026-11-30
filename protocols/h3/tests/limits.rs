@@ -271,6 +271,86 @@ fn requests_still_arriving_have_a_limit_of_their_own() {
 }
 
 #[test]
+fn every_way_a_request_stops_arriving_makes_room_for_another() {
+    let config = H3Config {
+        max_partial_requests: 1,
+        max_field_section_size: 1000,
+        request_idle_timeout: SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let wire = get("/hello");
+    // While one request is arriving, a stream for another is refused.
+    let is_full = |h: &mut Harness| {
+        let extra = h.begin(&[]);
+        h.resets(extra) == [H3_REQUEST_REJECTED]
+    };
+
+    // It is answered 408.
+    let slow = h.begin(&wire[..3]);
+    assert!(is_full(&mut h));
+    h.advance(SECOND);
+    assert_eq!(h.reply(slow).status, 408);
+
+    // The client resets it.
+    let reset = h.begin(&wire[..3]);
+    assert!(h.resets(reset).is_empty());
+    assert!(is_full(&mut h));
+    h.client.reset(reset, H3_REQUEST_CANCELLED);
+    h.drive();
+
+    // Its header section is too large: 431. It took the one place for a
+    // moment, and gave it back.
+    let large = h.begin(&[0x01, 0x43, 0xe9]);
+    assert_eq!(h.reply(large).status, 431);
+    assert!(h.resets(large).is_empty());
+
+    // It is a CONNECT request, which the handler holds.
+    let held = h.begin(&connect("/later"));
+    assert!(h.resets(held).is_empty());
+    assert_eq!(h.script().paths(), ["/later"]);
+
+    // It is complete.
+    let whole = h.begin(&request("POST", "/echo", &[]));
+    assert!(h.resets(whole).is_empty());
+    assert!(is_full(&mut h));
+    h.finish(whole);
+    assert_eq!(h.reply(whole).status, 200);
+
+    // There is room for one more.
+    let last = h.begin(&wire[..3]);
+    assert!(h.resets(last).is_empty());
+    assert!(is_full(&mut h));
+    h.write(last, &wire[3..]);
+    h.finish(last);
+    assert_eq!(h.reply(last).status, 200);
+    assert_eq!(h.carrier.open_requests(), 1);
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.expect_open();
+}
+
+#[test]
+fn requests_that_stop_arriving_together_are_answered_together() {
+    let config = H3Config {
+        request_idle_timeout: SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    // Opened at the same moment, so their deadlines are the same.
+    let streams: Vec<StreamId> = (0..3).map(|_| h.open()).collect();
+    h.drive();
+    assert_eq!(h.carrier.open_requests(), 3);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + SECOND));
+    h.advance(SECOND);
+    for stream in streams {
+        assert_eq!(h.reply(stream).status, 408);
+    }
+    assert_eq!(h.carrier.open_requests(), 0);
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.expect_open();
+}
+
+#[test]
 fn a_transport_with_one_stream_cannot_carry_http3() {
     let (mut client, mut server) = MemConn::pair_single();
     let mut gateway = Recorder::new();
