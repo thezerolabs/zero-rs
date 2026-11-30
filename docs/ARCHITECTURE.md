@@ -49,8 +49,9 @@ reads no clock.
 ## Below the engine
 
 - **`zero-rs-base`** holds the building blocks: bounded single- and
-  multi-producer queues, a slab, a histogram, CRC-32C and a seeded random
-  number generator.
+  multi-producer queues, a slab, a histogram, CRC-32C, a seeded random
+  number generator, and `SmallBytes`, the byte string that keys travel in,
+  which holds a short key inline.
 - **`zero-rs-io`** holds files with a completion interface (`Pending`, then
   `Ready`), the real directory (`StdDir`, with io_uring on Linux when
   available), a simulated disk with fault injection (`SimDisk`), clocks, and

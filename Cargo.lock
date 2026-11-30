@@ -840,6 +840,9 @@ dependencies = [
 [[package]]
 name = "zero-rs-base"
 version = "0.2.0"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "zero-rs-bench"
