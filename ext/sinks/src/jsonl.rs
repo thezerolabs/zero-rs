@@ -103,7 +103,10 @@
 //! the last length it knows to be durable, reads the files again, and
 //! checks that they hold exactly what it delivered. The engine delivers the
 //! batch again, and the sink carries on from there. While the files cannot
-//! be put right, every call returns an error.
+//! be put right, every call returns an error. Each try cuts the file again,
+//! even when it already looks cut: a failed sync can leave the cut itself
+//! off the disk. A start cuts the newest file back to its last whole line
+//! for the same reason.
 //!
 //! Reading is strict. A header counts only if it is exactly as this sink
 //! writes one, and a complete line only if it is exactly as this sink
@@ -739,10 +742,12 @@ fn cut_back(dir: &dyn Dir, config: &JsonlConfig, number: u64, len: u64) -> Resul
             path.display()
         )));
     }
-    if actual > len {
-        file.set_len(len)
-            .map_err(|error| failed("cut back", &path, error))?;
-    }
+    // The cut is made even when the file is no longer than that. A cut
+    // that a failed sync covered may not have reached the disk, and a sync
+    // that succeeds later says nothing about it. Made again, it is synced
+    // like any other change.
+    file.set_len(len)
+        .map_err(|error| failed("cut back", &path, error))?;
     file.sync().map_err(|error| failed("sync", &path, error))
 }
 
@@ -779,10 +784,14 @@ fn recover(
         at: 0,
     };
     let scanned = scan(reader, &path, config.max_partitions)?;
-    if scanned.torn {
-        file.set_len(scanned.len)
-            .map_err(|error| failed("cut the torn end off", &path, error))?;
-    }
+    // A torn end is cut off. The cut is made when there is none too: what
+    // an earlier start cut off may still be on the disk, as in `cut_back`.
+    let cut = match scanned.torn {
+        true => "cut the torn end off",
+        false => "cut back",
+    };
+    file.set_len(scanned.len)
+        .map_err(|error| failed(cut, &path, error))?;
     // Lines found here may come from a process that stopped before it
     // synced them. From now on they count as delivered, so they are made
     // durable first, and so is the file's name.

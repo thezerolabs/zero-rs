@@ -252,15 +252,27 @@ pub fn decode_header(line: &str) -> BTreeMap<PartitionId, u64> {
 /// What one file of a sink holds: the positions in its header, and its
 /// records. The file must be whole: text, every line ended.
 pub fn read_file(path: &Path) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
-    let text = fs::read_to_string(path).unwrap();
-    assert!(
-        text.ends_with('\n'),
-        "{} ends in a whole line",
-        path.display()
-    );
+    parse_file(&fs::read(path).unwrap(), &path.display().to_string())
+}
+
+/// What a file of a sink holds, from its bytes, as [`read_file`] reads it.
+/// `what` names the file in a failure.
+pub fn parse_file(bytes: &[u8], what: &str) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
+    let text = std::str::from_utf8(bytes).unwrap_or_else(|error| panic!("{what}: {error}"));
+    assert!(text.ends_with('\n'), "{what} ends in a whole line");
     let mut lines = text.lines();
     let header = decode_header(lines.next().expect("a file has a header"));
     (header, lines.map(decode).collect())
+}
+
+/// The number in the name of a file of the sink called `name`, if it is
+/// one.
+pub fn number_of(name: &str, file: &str) -> Option<u64> {
+    let digits = file
+        .strip_prefix(name)?
+        .strip_prefix('-')?
+        .strip_suffix(".jsonl")?;
+    digits.parse().ok()
 }
 
 /// The numbers and paths of the files of the sink called `name` in a
@@ -268,14 +280,7 @@ pub fn read_file(path: &Path) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
 pub fn numbered(dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
     let mut files: Vec<(u64, PathBuf)> = names(dir)
         .into_iter()
-        .filter_map(|file| {
-            let digits = file
-                .strip_prefix(name)?
-                .strip_prefix('-')?
-                .strip_suffix(".jsonl")?;
-            let number = digits.parse().ok()?;
-            Some((number, dir.join(&file)))
-        })
+        .filter_map(|file| Some((number_of(name, &file)?, dir.join(&file))))
         .collect();
     files.sort();
     files
@@ -289,13 +294,24 @@ pub fn numbered(dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
 pub fn read_sink(dir: &Path, name: &str) -> Vec<Rec> {
     let files = numbered(dir, name);
     assert!(!files.is_empty(), "no files of {name} in {}", dir.display());
+    let files: Vec<(u64, Vec<u8>)> = files
+        .iter()
+        .map(|(number, path)| (*number, fs::read(path).unwrap()))
+        .collect();
+    read_files(&files)
+}
+
+/// Every record in these files of a sink, given by number and content,
+/// lowest number first. Checks what [`read_sink`] checks.
+pub fn read_files(files: &[(u64, Vec<u8>)]) -> Vec<Rec> {
+    assert!(!files.is_empty(), "a sink has a file");
     let mut positions: Option<BTreeMap<PartitionId, u64>> = None;
     let mut records = Vec::new();
-    for (expected_number, (number, path)) in (files[0].0..).zip(&files) {
+    for (expected_number, (number, bytes)) in (files[0].0..).zip(files) {
         assert_eq!(*number, expected_number, "files are numbered in turn");
-        let (header, found) = read_file(path);
+        let (header, found) = parse_file(bytes, &format!("file {number}"));
         match &positions {
-            Some(positions) => assert_eq!(&header, positions, "header of {}", path.display()),
+            Some(positions) => assert_eq!(&header, positions, "header of file {number}"),
             None if *number == 1 => assert!(header.is_empty(), "the first header is empty"),
             None => {}
         }
