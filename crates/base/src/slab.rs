@@ -11,6 +11,13 @@ fn make(index: u32, generation: u32) -> Key {
     ((generation as u64) << 32) | index as u64
 }
 
+/// The slot number in `key`. A table that can hold only a small number for
+/// a value, such as a poll's token, can hold this and get the key back with
+/// [`Slab::key_at`].
+pub fn slot(key: Key) -> u32 {
+    key as u32
+}
+
 enum Entry<T> {
     Full { generation: u32, value: T },
     Free { generation: u32, next: u32 },
@@ -75,6 +82,13 @@ impl<T> Slab<T> {
         Some(key)
     }
 
+    /// The key the next insert will get, or `None` if the table is full. A
+    /// value that has to know its key, and whose making can fail, can be
+    /// made with it before it is stored.
+    pub fn vacant_key(&self) -> Option<Key> {
+        (!self.is_full()).then(|| self.next_key())
+    }
+
     /// The key the next insert will get.
     fn next_key(&self) -> Key {
         if self.free != NONE {
@@ -117,6 +131,14 @@ impl<T> Slab<T> {
             Some(Entry::Full { generation, value }) if *generation == (key >> 32) as u32 => {
                 Some(value)
             }
+            _ => None,
+        }
+    }
+
+    /// The key of the value in slot `slot`, if the slot holds one.
+    pub fn key_at(&self, slot: u32) -> Option<Key> {
+        match self.entries.get(slot as usize) {
+            Some(Entry::Full { generation, .. }) => Some(make(slot, *generation)),
             _ => None,
         }
     }
@@ -204,6 +226,25 @@ mod tests {
             slab.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
             vec!["c", "B"]
         );
+    }
+
+    #[test]
+    fn a_slot_number_leads_to_the_key_its_slot_holds_now() {
+        let mut slab = Slab::new(2);
+        let promised = slab.vacant_key().unwrap();
+        let a = slab.insert("a").unwrap();
+        assert_eq!(a, promised);
+        assert_eq!(slab.key_at(slot(a)), Some(a));
+        assert_eq!(slab.key_at(slot(a) + 1), None, "a slot never used");
+        slab.remove(a);
+        assert_eq!(slab.key_at(slot(a)), None, "a slot emptied");
+        let promised = slab.vacant_key().unwrap();
+        let b = slab.insert("b").unwrap();
+        assert_eq!(b, promised);
+        assert_eq!(slot(b), slot(a));
+        assert_eq!(slab.key_at(slot(a)), Some(b), "the new value's key");
+        slab.insert("c").unwrap();
+        assert_eq!(slab.vacant_key(), None, "full");
     }
 
     #[test]

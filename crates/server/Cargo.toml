@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zr-base.workspace = true
 zr-core.workspace = true
 zr-io.workspace = true
 zr-runtime.workspace = true

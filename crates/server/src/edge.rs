@@ -19,6 +19,8 @@ use std::time::Duration;
 
 use mio::net::{TcpListener, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
+use zr_base::Slab;
+use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
     Carrier, Checks, ConnEvent, ConnInfo, ConnState, Connection, Gateway, Outbound, Transport,
@@ -51,15 +53,34 @@ const OUTCOME_BURST: usize = 4096;
 /// How many datagrams are read from one UDP socket before the rest of the
 /// loop gets a turn.
 const DATAGRAM_BURST: usize = 1024;
+/// The most connections an edge's table holds, whatever the configuration
+/// says. A TCP connection's poll token is its slot number, so this keeps
+/// every such token below 2^31: whole on a 32-bit target, and clear of the
+/// waker's and the listeners' tokens at the top.
+const MOST_SLOTS: usize = (1 << 31) - 1;
 
 /// The poll token of listener `i`.
 pub(crate) fn listener_token(i: usize) -> Token {
     Token(usize::MAX - 1 - i)
 }
 
+/// The poll token of the TCP connection `id`: its slot in the edge's table.
+fn conn_token(id: u64) -> Token {
+    Token(slot(id) as usize)
+}
+
+/// The TCP connection whose poll token is `token`, if there is one.
+fn token_conn<T>(conns: &Slab<T>, token: Token) -> Option<u64> {
+    u32::try_from(token.0).ok().and_then(|at| conns.key_at(at))
+}
+
+/// How many connections the edge's table may hold.
+fn table_limit(max_connections: usize) -> usize {
+    max_connections.min(MOST_SLOTS)
+}
+
 /// What an edge thread is started with. Everything here can cross threads.
 pub(crate) struct EdgeParts<A: App> {
-    pub(crate) index: usize,
     pub(crate) poll: Poll,
     pub(crate) port: EdgePort<A>,
     pub(crate) checks: Checks,
@@ -105,6 +126,12 @@ impl QuicSide {
     }
 }
 
+/// A connection in the edge's table.
+enum Entry {
+    Tcp(Conn),
+    Quic(QConn),
+}
+
 /// One HTTP/3 connection: its carrier and what the gateway keeps for it.
 /// The connection itself is in its endpoint.
 struct QConn {
@@ -122,16 +149,15 @@ struct QConn {
 
 /// An edge thread's loop.
 struct Edge<A: App> {
-    index: usize,
     poll: Poll,
     listeners: Vec<Option<(Protocol, TcpListener)>>,
     gateway: Gateway<EdgeBackend<A>>,
     app: Arc<A>,
-    conns: HashMap<u64, Conn>,
+    /// Every connection the edge holds, TCP and HTTP/3. A connection's key
+    /// is its id, and a TCP connection's slot number is its poll token.
+    conns: Slab<Entry>,
     /// The HTTP/3 sockets and endpoints.
     quic: Vec<QuicSide>,
-    /// HTTP/3 connections, by id.
-    qconns: HashMap<u64, QConn>,
     /// HTTP/3 connections to drive before datagrams are sent.
     qready: Vec<u64>,
     /// Whether a UDP socket may hold more datagrams than were read.
@@ -142,12 +168,13 @@ struct Edge<A: App> {
     timers: BTreeSet<(Nanos, u64)>,
     /// Connections to serve before the loop sleeps again.
     ready: Vec<u64>,
-    next_seq: u64,
     shared: Arc<Shared>,
     buf: Vec<u8>,
     reply_buf: Vec<u8>,
     /// The time shutdown gives up waiting, once it has begun.
     draining: Option<Nanos>,
+    /// While shutting down, the connections not yet asked to close.
+    to_close: Vec<u64>,
     /// Whether the edge port may hold more outcomes than were delivered.
     more_outcomes: bool,
     /// When accepting may be tried again after the system ran out of
@@ -158,7 +185,6 @@ struct Edge<A: App> {
 /// Runs an edge thread until the server stops.
 pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
     let EdgeParts {
-        index,
         poll,
         port,
         checks,
@@ -168,25 +194,24 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
     } = parts;
     let app = port.app().clone();
     let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone());
+    let conns = Slab::new(table_limit(shared.config.max_connections));
     let mut edge = Edge {
-        index,
         poll,
         listeners,
         gateway,
         app,
-        conns: HashMap::new(),
+        conns,
         quic,
-        qconns: HashMap::new(),
         qready: Vec::new(),
         quic_more: false,
         tx: Vec::new(),
         timers: BTreeSet::new(),
         ready: Vec::new(),
-        next_seq: 0,
         shared,
         buf: vec![0; READ_CHUNK],
         reply_buf: Vec::new(),
         draining: None,
+        to_close: Vec::new(),
         more_outcomes: false,
         accept_again: None,
     };
@@ -207,7 +232,7 @@ impl<A: App> Edge<A> {
             }
             if let Some(deadline) = self.draining {
                 self.drain_step(now);
-                if self.conns.is_empty() && self.qconns.is_empty() || now >= deadline {
+                if self.conns.is_empty() || now >= deadline {
                     break;
                 }
             }
@@ -252,8 +277,13 @@ impl<A: App> Edge<A> {
                     self.accept(i, now);
                     continue;
                 }
-                let id = token.0 as u64;
-                if let Some(conn) = self.conns.get_mut(&id) {
+                // A token carries only a slot number. The slot's present
+                // connection is the one the event is for: a connection's
+                // socket leaves the poll before its slot is emptied.
+                let Some(id) = token_conn(&self.conns, token) else {
+                    continue;
+                };
+                if let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) {
                     if event.is_readable() || event.is_read_closed() || event.is_error() {
                         conn.readable = true;
                     }
@@ -278,13 +308,9 @@ impl<A: App> Edge<A> {
             self.serve_quic(now);
         }
         let now = self.now();
-        let ids: Vec<u64> = self.conns.keys().copied().collect();
-        for id in ids {
+        // Each HTTP/3 peer is told once that its connection is closed.
+        for id in self.conns.keys() {
             self.drop_conn(id, now);
-        }
-        // Each peer is told once that its connection is closed.
-        let ids: Vec<u64> = self.qconns.keys().copied().collect();
-        for id in ids {
             self.remove_quic(id);
         }
         self.send_quic(now);
@@ -318,15 +344,16 @@ impl<A: App> Edge<A> {
         wait
     }
 
-    /// How many connections the edge holds: TCP connections, and HTTP/3
-    /// connections with the handshakes in progress. They share one limit.
+    /// How many connections the edge holds: those in its table, and the
+    /// HTTP/3 connections too early in their handshake to be in it yet. TCP
+    /// and HTTP/3 share one limit.
     fn held(&self) -> usize {
-        let quic: usize = self
+        let early: usize = self
             .quic
             .iter()
-            .map(|side| side.endpoint.connections())
+            .map(|side| side.endpoint.connections().saturating_sub(side.ids.len()))
             .sum();
-        self.conns.len() + quic
+        self.conns.len() + early
     }
 
     fn listener_index(&self, token: Token) -> Option<usize> {
@@ -356,14 +383,16 @@ impl<A: App> Edge<A> {
                 drop(socket);
                 continue;
             }
+            let Some(id) = self.conns.vacant_key() else {
+                drop(socket);
+                continue;
+            };
             let _ = socket.set_nodelay(true);
             // Checks may trust the port a connection came in on, so a
             // connection whose own address is not known is not taken.
             let Ok(local) = socket.local_addr() else {
                 continue;
             };
-            self.next_seq += 1;
-            let id = ((self.index as u64) << 48) | self.next_seq;
             let tls = protocol == Protocol::Https;
             let info = ConnInfo {
                 id,
@@ -404,7 +433,7 @@ impl<A: App> Edge<A> {
                 .registry()
                 .register(
                     &mut conn.socket,
-                    Token(id as usize),
+                    conn_token(id),
                     Interest::READABLE | Interest::WRITABLE,
                 )
                 .is_err()
@@ -412,7 +441,8 @@ impl<A: App> Edge<A> {
                 continue;
             }
             conn.queued = true;
-            self.conns.insert(id, conn);
+            let taken = self.conns.insert(Entry::Tcp(conn));
+            debug_assert_eq!(taken.ok(), Some(id));
             self.ready.push(id);
         }
     }
@@ -424,24 +454,25 @@ impl<A: App> Edge<A> {
                 return;
             };
             let (id, delivery) = delivery(&*self.app, event, &mut self.reply_buf);
-            if let Some(q) = self.qconns.get_mut(&id) {
-                let Some(out) = to_send(&mut self.gateway, &mut q.state, delivery) else {
-                    continue;
-                };
-                if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
-                    q.carrier
-                        .deliver(conn, &mut self.gateway.conn(&mut q.state), out, now);
-                }
-                if !q.queued {
-                    q.queued = true;
-                    self.qready.push(id);
-                }
-                continue;
-            }
             // Answers for a connection that is gone are dropped: the port has
             // counted them already.
-            let Some(conn) = self.conns.get_mut(&id) else {
-                continue;
+            let conn = match self.conns.get_mut(id) {
+                Some(Entry::Tcp(conn)) => conn,
+                Some(Entry::Quic(q)) => {
+                    let Some(out) = to_send(&mut self.gateway, &mut q.state, delivery) else {
+                        continue;
+                    };
+                    if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                        q.carrier
+                            .deliver(conn, &mut self.gateway.conn(&mut q.state), out, now);
+                    }
+                    if !q.queued {
+                        q.queued = true;
+                        self.qready.push(id);
+                    }
+                    continue;
+                }
+                None => continue,
             };
             let Some(out) = to_send(&mut self.gateway, &mut conn.state, delivery) else {
                 continue;
@@ -467,18 +498,22 @@ impl<A: App> Edge<A> {
                 break;
             }
             self.timers.pop_first();
-            if let Some(conn) = self.conns.get_mut(&id) {
-                conn.filed = None;
-                if !conn.queued {
-                    conn.queued = true;
-                    self.ready.push(id);
+            match self.conns.get_mut(id) {
+                Some(Entry::Tcp(conn)) => {
+                    conn.filed = None;
+                    if !conn.queued {
+                        conn.queued = true;
+                        self.ready.push(id);
+                    }
                 }
-            } else if let Some(q) = self.qconns.get_mut(&id) {
-                q.filed = None;
-                if !q.queued {
-                    q.queued = true;
-                    self.qready.push(id);
+                Some(Entry::Quic(q)) => {
+                    q.filed = None;
+                    if !q.queued {
+                        q.queued = true;
+                        self.qready.push(id);
+                    }
                 }
+                None => {}
             }
         }
     }
@@ -492,7 +527,7 @@ impl<A: App> Edge<A> {
 
     /// Reads, drives and writes one connection.
     fn serve(&mut self, id: u64, now: Nanos) {
-        let Some(conn) = self.conns.get_mut(&id) else {
+        let Some(Entry::Tcp(conn)) = self.conns.get_mut(id) else {
             return;
         };
         conn.queued = false;
@@ -589,7 +624,10 @@ impl<A: App> Edge<A> {
     }
 
     fn drop_conn(&mut self, id: u64, _now: Nanos) {
-        let Some(mut conn) = self.conns.remove(&id) else {
+        if !matches!(self.conns.get(id), Some(Entry::Tcp(_))) {
+            return;
+        }
+        let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
         if let Some(at) = conn.filed.take() {
@@ -603,6 +641,9 @@ impl<A: App> Edge<A> {
     fn begin_drain(&mut self, now: Nanos) {
         let grace = self.shared.config.shutdown_grace.as_nanos() as u64;
         self.draining = Some(now + grace);
+        // The listeners stop here and new HTTP/3 clients are turned away,
+        // so these are all the connections there will be.
+        self.to_close = self.conns.keys();
         for slot in &mut self.listeners {
             if let Some((_, mut listener)) = slot.take() {
                 let _ = self.poll.registry().deregister(&mut listener);
@@ -610,18 +651,27 @@ impl<A: App> Edge<A> {
         }
     }
 
-    /// Closes every connection that has nothing on its way, and those still
-    /// choosing a protocol.
+    /// Asks every connection that has nothing on its way to close, and those
+    /// still choosing a protocol. Only those not asked yet are looked at.
     fn drain_step(&mut self, now: Nanos) {
+        let mut left = std::mem::take(&mut self.to_close);
+        left.retain(|&id| !self.ask_to_close(id, now));
+        self.to_close = left;
+    }
+
+    /// Asks a connection to close if it has nothing on its way. Returns
+    /// whether it needs no more asking: it was asked, or is closing or gone.
+    fn ask_to_close(&mut self, id: u64, now: Nanos) -> bool {
         let linger = self.shared.config.linger.as_nanos() as u64;
-        let mut close = Vec::new();
-        for (id, conn) in &self.conns {
-            if !conn.closing && conn.state.in_flight() == 0 && conn.flushed() {
-                close.push(*id);
-            }
-        }
-        for id in close {
-            if let Some(conn) = self.conns.get_mut(&id) {
+        match self.conns.get_mut(id) {
+            None => true,
+            Some(Entry::Tcp(conn)) => {
+                if conn.closing {
+                    return true;
+                }
+                if conn.state.in_flight() != 0 || !conn.flushed() {
+                    return false;
+                }
                 conn.closing = true;
                 // A protocol that can say it is shutting down says so;
                 // otherwise the connection is closed.
@@ -643,25 +693,30 @@ impl<A: App> Edge<A> {
                     conn.queued = true;
                     self.ready.push(id);
                 }
+                true
             }
-        }
-        for (id, q) in &mut self.qconns {
-            if q.closing || q.state.in_flight() != 0 {
-                continue;
-            }
-            q.closing = true;
-            if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
-                let told = q
-                    .carrier
-                    .shutdown(conn, &mut self.gateway.conn(&mut q.state), now);
-                if !told {
-                    conn.close(0, b"the server is shutting down");
+            Some(Entry::Quic(q)) => {
+                if q.closing {
+                    return true;
                 }
-            }
-            q.hard_deadline = Some(now + linger);
-            if !q.queued {
-                q.queued = true;
-                self.qready.push(*id);
+                if q.state.in_flight() != 0 {
+                    return false;
+                }
+                q.closing = true;
+                if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                    let told = q
+                        .carrier
+                        .shutdown(conn, &mut self.gateway.conn(&mut q.state), now);
+                    if !told {
+                        conn.close(0, b"the server is shutting down");
+                    }
+                }
+                q.hard_deadline = Some(now + linger);
+                if !q.queued {
+                    q.queued = true;
+                    self.qready.push(id);
+                }
+                true
             }
         }
     }
@@ -710,30 +765,33 @@ impl<A: App> Edge<A> {
                 let Some(conn) = side.endpoint.conn(handle) else {
                     continue;
                 };
-                self.next_seq += 1;
-                let id = ((self.index as u64) << 48) | self.next_seq;
-                conn.set_id(id);
-                let info = conn.info().clone();
-                let carrier = make_h3_carrier(&self.shared, &info);
-                side.ids.insert(handle.raw(), id);
-                let q = QConn {
-                    side: s,
-                    handle,
-                    carrier,
-                    state: ConnState::new(info),
-                    closing: false,
-                    hard_deadline: None,
-                    filed: None,
-                    queued: true,
+                let shared = &self.shared;
+                let made = self.conns.insert_with(|id| {
+                    conn.set_id(id);
+                    let info = conn.info().clone();
+                    Entry::Quic(QConn {
+                        side: s,
+                        handle,
+                        carrier: make_h3_carrier(shared, &info),
+                        state: ConnState::new(info),
+                        closing: false,
+                        hard_deadline: None,
+                        filed: None,
+                        queued: true,
+                    })
+                });
+                let Some(id) = made else {
+                    side.endpoint.remove(handle);
+                    continue;
                 };
-                self.qconns.insert(id, q);
+                side.ids.insert(handle.raw(), id);
                 self.qready.push(id);
             }
             while let Some(handle) = side.endpoint.poll_ready() {
                 let Some(&id) = side.ids.get(&handle.raw()) else {
                     continue;
                 };
-                if let Some(q) = self.qconns.get_mut(&id)
+                if let Some(Entry::Quic(q)) = self.conns.get_mut(id)
                     && !q.queued
                 {
                     q.queued = true;
@@ -750,7 +808,7 @@ impl<A: App> Edge<A> {
 
     /// Lets an HTTP/3 connection's carrier take what happened to it.
     fn drive_quic(&mut self, id: u64, now: Nanos) {
-        let Some(q) = self.qconns.get_mut(&id) else {
+        let Some(Entry::Quic(q)) = self.conns.get_mut(id) else {
             return;
         };
         q.queued = false;
@@ -838,7 +896,10 @@ impl<A: App> Edge<A> {
     /// Forgets an HTTP/3 connection. One that is not over yet is closed on
     /// the spot.
     fn remove_quic(&mut self, id: u64) {
-        let Some(mut q) = self.qconns.remove(&id) else {
+        if !matches!(self.conns.get(id), Some(Entry::Quic(_))) {
+            return;
+        }
+        let Some(Entry::Quic(mut q)) = self.conns.remove(id) else {
             return;
         };
         if let Some(at) = q.filed.take() {
@@ -941,6 +1002,51 @@ mod tests {
         assert_eq!(sniff(b"P", false), None);
         assert_eq!(sniff(b"POST", false), Some(Choice::H1));
         assert_eq!(sniff(b"G", false), Some(Choice::H1));
+    }
+
+    #[test]
+    fn connection_tokens_fit_in_32_bits_and_stay_clear_of_the_others() {
+        // The tokens a 32-bit target keeps for the waker and the listeners.
+        let reserved = |token: usize| (0..=64).any(|i| token == (u32::MAX - i) as usize);
+        // The first and the last slot the table can give, each holding its
+        // first and its last value. A key is the slot's generation over the
+        // slot's number.
+        let last = table_limit(usize::MAX) as u64 - 1;
+        for at in [0, last] {
+            for generation in [0, u64::from(u32::MAX)] {
+                let id = generation << 32 | at;
+                let token = conn_token(id);
+                assert!(
+                    u32::try_from(token.0).is_ok(),
+                    "connection {id:#x} has token {token:?}, which a 32-bit target cuts short"
+                );
+                assert!(
+                    !reserved(token.0),
+                    "connection {id:#x} has token {token:?}, which a 32-bit target keeps"
+                );
+                assert_ne!(token, WAKER, "connection {id:#x}");
+                assert!(
+                    (0..64).all(|i| token != listener_token(i)),
+                    "connection {id:#x}"
+                );
+            }
+        }
+        // A token leads to the connection now in its slot, never to the one
+        // before it.
+        let mut conns = Slab::new(table_limit(4));
+        let before = conns.insert(()).unwrap();
+        assert_eq!(token_conn(&conns, conn_token(before)), Some(before));
+        conns.remove(before);
+        assert_eq!(token_conn(&conns, conn_token(before)), None);
+        let now = conns.insert(()).unwrap();
+        assert_eq!(
+            conn_token(now),
+            conn_token(before),
+            "the slot is used again"
+        );
+        assert_eq!(token_conn(&conns, conn_token(before)), Some(now));
+        assert_eq!(token_conn(&conns, WAKER), None);
+        assert_eq!(token_conn(&conns, listener_token(0)), None);
     }
 
     #[test]

@@ -248,7 +248,6 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 }
             }
             let parts = EdgeParts {
-                index,
                 poll,
                 port,
                 checks: (self.checks)(index),

@@ -141,9 +141,6 @@ const READ_BUF: usize = 64 * 1024;
 /// taken.
 const STALL_TICK: Duration = Duration::from_millis(5);
 
-/// How long a read that only collects what is already there may wait.
-const READ_AHEAD_WAIT: Duration = Duration::from_millis(1);
-
 /// Why the connection can no longer be used, or no longer be written to,
 /// kept so that later calls can say so again.
 #[derive(Clone, Debug)]
@@ -879,19 +876,35 @@ impl Client {
     /// that a server which has stopped reading until its replies are taken
     /// can go on. Returns whether there was room for all of it.
     fn read_ahead(&mut self) -> io::Result<bool> {
+        if self.read_end.is_some() {
+            return Ok(true);
+        }
+        if !self.read_room() {
+            return Ok(false);
+        }
+        // The socket does not wait while this reads; it waits again for the
+        // reads that do.
+        self.stream.set_nonblocking(true)?;
+        let room = self.read_what_is_there();
+        self.stream.set_nonblocking(false)?;
+        Ok(room)
+    }
+
+    /// The reading for [`Client::read_ahead`], on a socket that does not
+    /// wait.
+    fn read_what_is_there(&mut self) -> bool {
         loop {
             if self.read_end.is_some() {
-                return Ok(true);
+                return true;
             }
             if !self.read_room() {
-                return Ok(false);
+                return false;
             }
-            self.set_socket_read_timeout(Some(READ_AHEAD_WAIT))?;
             match self.stream.read(&mut self.rbuf[self.rlen..]) {
                 Ok(0) => self.read_end = Some(ReadEnd::Eof),
                 Ok(n) => self.rlen += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if is_timeout(&error) => return Ok(true),
+                Err(error) if is_timeout(&error) => return true,
                 Err(error) => self.read_end = Some(ReadEnd::Failed(Failure::from_io(&error))),
             }
         }
@@ -1002,5 +1015,55 @@ fn nonzero(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
             "a timeout of zero is not allowed; `None` means no timeout",
         )),
         other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// A client, and the server's end of its connection.
+    fn pair() -> (Client, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (
+            Client::from_stream(stream, ClientConfig::default()).unwrap(),
+            server,
+        )
+    }
+
+    #[test]
+    fn reading_ahead_takes_what_is_there_without_waiting_for_more() {
+        let (mut client, mut server) = pair();
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(client.read_ahead().unwrap());
+        }
+        let spent = started.elapsed();
+        assert!(
+            spent < Duration::from_millis(50),
+            "reading ahead of nothing 100 times took {spent:?}"
+        );
+
+        server.write_all(b"pong").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while client.rlen - client.rpos < 4 {
+            assert!(Instant::now() < deadline, "the bytes never came");
+            assert!(client.read_ahead().unwrap());
+        }
+        assert_eq!(&client.rbuf[client.rpos..client.rlen], b"pong");
+
+        // The socket waits again for the calls that do wait.
+        client
+            .set_socket_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 16];
+        let error = client.stream.read(&mut buf).unwrap_err();
+        assert!(is_timeout(&error), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(15));
     }
 }

@@ -983,6 +983,7 @@ dependencies = [
  "mio",
  "rcgen",
  "serde_json",
+ "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-client",
  "zero-rs-core",
