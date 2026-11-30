@@ -73,6 +73,15 @@ struct H3 {
 
 impl H3 {
     fn connect(server: SocketAddr) -> H3 {
+        match H3::try_connect(server) {
+            Ok(h3) => h3,
+            Err(reason) => panic!("closed waiting for the handshake: {reason:?}"),
+        }
+    }
+
+    /// Connects, or says why the connection closed before the handshake
+    /// was through.
+    fn try_connect(server: SocketAddr) -> Result<H3, CloseReason> {
         let socket = UdpSocket::bind(local()).unwrap();
         let mut endpoint = QuicEndpoint::new(QuicConfig::default(), None, [7; 32]).unwrap();
         endpoint.set_local_addr(socket.local_addr().unwrap());
@@ -89,7 +98,10 @@ impl H3 {
             ended: HashSet::new(),
             buf: vec![0; 65_536],
         };
-        h3.until("the handshake", |h3| h3.connected);
+        h3.until("the handshake", |h3| h3.connected || h3.closed.is_some());
+        if let Some(reason) = h3.closed.take() {
+            return Err(reason);
+        }
         // The control stream, with empty settings: no dynamic table.
         let conn = h3.conn();
         let control = conn.open(StreamKind::Uni).unwrap();
@@ -97,7 +109,7 @@ impl H3 {
         varint::encode(frame::stream_type::CONTROL, &mut out);
         frame::encode_frame(frame::SETTINGS, &[], &mut out);
         h3.write_all(control, &out);
-        h3
+        Ok(h3)
     }
 
     fn now(&self) -> u64 {
@@ -178,7 +190,7 @@ impl H3 {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(self) {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            if !matches!(what, "the close") {
+            if !matches!(what, "the close" | "the handshake") {
                 assert!(
                     self.closed.is_none(),
                     "closed waiting for {what}: {:?}",
@@ -412,5 +424,70 @@ fn http3_clients_are_told_with_goaway_that_the_server_is_shutting_down() {
         other => panic!("closed with {other:?}"),
     }
     stopping.join().unwrap();
+    runtime.shutdown();
+}
+
+/// Sends a request on a TCP connection and reads until the server closes
+/// it. Returns what came back, which is nothing for a connection closed as
+/// soon as it was accepted.
+fn tcp_turned_away(addr: SocketAddr) -> Vec<u8> {
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // A server that has closed may make the write or the read fail.
+    let _ = tcp.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n");
+    let mut response = Vec::new();
+    let _ = tcp.read_to_end(&mut response);
+    response
+}
+
+#[test]
+fn one_connection_limit_counts_tcp_and_http3_together() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Http3, local())
+        .configure(|config| config.max_connections = 1)
+        .start()
+        .unwrap();
+    let http = server.addr(Protocol::Http).unwrap();
+    let http3 = server.addr(Protocol::Http3).unwrap();
+
+    // A TCP connection that is being served takes the one place, so a new
+    // HTTP/3 client is refused.
+    let mut tcp = TcpStream::connect(http).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut head = [0u8; 12];
+    tcp.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+    assert!(
+        H3::try_connect(http3).is_err(),
+        "an HTTP/3 connection was taken in past the limit"
+    );
+
+    // Once the TCP connection is gone, an HTTP/3 connection gets the place.
+    drop(tcp);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut h3 = loop {
+        if let Ok(h3) = H3::try_connect(http3) {
+            break h3;
+        }
+        assert!(Instant::now() < deadline, "the place never came free");
+    };
+    let response = h3.request("GET", "/healthz", "");
+    assert_eq!(response.status, 200, "{response:?}");
+
+    // And while it holds it, a new TCP connection is closed at once.
+    let response = tcp_turned_away(http);
+    assert!(
+        response.is_empty(),
+        "a TCP connection was served past the limit: {}",
+        String::from_utf8_lossy(&response)
+    );
+
+    h3.close();
+    server.shutdown();
     runtime.shutdown();
 }

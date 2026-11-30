@@ -79,8 +79,17 @@ pub struct QuicConfig {
     /// well.
     pub zero_rtt: bool,
     /// How many connections the endpoint holds, handshakes included. When
-    /// it is full, new clients are refused and `connect` fails.
+    /// it is full, new clients are refused and `connect` fails. The owner
+    /// may lower it while the endpoint runs: see
+    /// [`QuicEndpoint::set_max_connections`].
     pub max_connections: usize,
+    /// How many clients' handshakes may be in progress at once before a new
+    /// client has to prove its address, by answering a Retry, to be taken
+    /// in. A client that gave an address not its own never answers, so a
+    /// flood of them holds no more places than this. The Retry costs the
+    /// client one more round trip. `Some(0)` asks it of every client and
+    /// `None` of none.
+    pub retry_above: Option<usize>,
     /// How many streams opened from this side a connection keeps track of
     /// at a time. `open` answers [`StreamError::Limit`] beyond that.
     pub max_local_streams: usize,
@@ -114,6 +123,7 @@ impl Default for QuicConfig {
             send_window: 1024 * 1024,
             zero_rtt: true,
             max_connections: 65_536,
+            retry_above: Some(1024),
             max_local_streams: 1024,
             close_linger: 10 * SECOND,
             close_linger_idle: 3 * SECOND,
@@ -1234,6 +1244,9 @@ struct Entry {
     announced: bool,
     /// Whether the caller has been told the connection is drained.
     drain_told: bool,
+    /// Whether it counts as a handshake in progress: a client's connection
+    /// that has neither finished its handshake nor ended.
+    handshaking: bool,
     /// When the connection next needs `handle_timeout`.
     timer: Option<Nanos>,
 }
@@ -1269,6 +1282,10 @@ struct Entry {
 /// Everything has a limit: the number of connections, the streams and
 /// buffered bytes of each (see [`QuicConfig`]), and the answers waiting to
 /// be sent to strangers. Datagrams that make no sense are dropped.
+///
+/// Once [`QuicConfig::retry_above`] clients' handshakes are in progress, a
+/// new client is sent a Retry, which keeps nothing for it, and is taken in
+/// when it comes back with the token from the same address.
 pub struct QuicEndpoint {
     inner: quinn::Endpoint,
     config: QuicConfig,
@@ -1282,6 +1299,10 @@ pub struct QuicEndpoint {
     instant: Instant,
     local: Option<SocketAddr>,
     conns: Slab<Box<Entry>>,
+    /// How many connections the endpoint holds at the most for now.
+    limit: usize,
+    /// How many of them are clients' handshakes in progress.
+    handshakes: usize,
     /// The table key for each of the protocol library's connection names.
     by_quinn: Vec<Option<u64>>,
     /// When each connection next needs `handle_timeout`.
@@ -1345,6 +1366,8 @@ impl QuicEndpoint {
         Ok(QuicEndpoint {
             inner,
             conns: Slab::new(cfg.max_connections),
+            limit: cfg.max_connections,
+            handshakes: 0,
             config: cfg,
             transport,
             base,
@@ -1380,13 +1403,27 @@ impl QuicEndpoint {
         self.conns.len()
     }
 
+    /// Sets how many connections the endpoint holds at the most from now
+    /// on, handshakes included: never more than
+    /// [`QuicConfig::max_connections`]. Connections it holds past a lowered
+    /// limit stay. Until enough of them are gone, new clients are refused
+    /// and `connect` fails.
+    ///
+    /// This is for an owner that shares one limit between endpoints, or
+    /// with connections of other kinds.
+    pub fn set_max_connections(&mut self, max: usize) {
+        self.limit = max.min(self.config.max_connections);
+    }
+
     /// Takes in one datagram read from the socket.
     ///
     /// `local_ip` is the address it arrived on, if the socket tells, and
     /// `ecn` the congestion notification bits of its IP header, if it tells
     /// those. A datagram that belongs to no connection and starts none is
     /// dropped, or answered with a stateless reset or a refusal that
-    /// `poll_transmit` hands out.
+    /// `poll_transmit` hands out. So is one that would start a connection
+    /// while the endpoint is full, and one that is answered with a Retry
+    /// instead.
     pub fn handle_datagram(
         &mut self,
         now: Nanos,
@@ -1424,9 +1461,23 @@ impl QuicEndpoint {
             }
             Some(quinn::DatagramEvent::NewConnection(incoming)) => {
                 self.scratch.clear();
-                if self.conns.is_full() {
+                if self.is_full() {
                     let refusal = self.inner.refuse(incoming, &mut self.scratch);
                     self.respond(&refusal);
+                    return;
+                }
+                // The Retry is answered from the same address with a token
+                // only this endpoint can make, so the client that comes
+                // back with it has shown that the address is its own.
+                let asks = self
+                    .config
+                    .retry_above
+                    .is_some_and(|most| self.handshakes >= most);
+                if asks && !incoming.remote_address_validated() {
+                    match self.inner.retry(incoming, &mut self.scratch) {
+                        Ok(retry) => self.respond(&retry),
+                        Err(error) => self.inner.ignore(error.into_incoming()),
+                    }
                     return;
                 }
                 match self
@@ -1465,7 +1516,7 @@ impl QuicEndpoint {
         server_name: &str,
     ) -> Result<QuicHandle, TransportError> {
         let instant = self.advance(now);
-        if self.conns.is_full() {
+        if self.is_full() {
             return Err(TransportError::Limit);
         }
         let config = self.client_side(client)?;
@@ -1631,6 +1682,9 @@ impl QuicEndpoint {
         let Some(mut entry) = self.conns.remove(key) else {
             return;
         };
+        if entry.handshaking {
+            self.handshakes -= 1;
+        }
         if let Some(timer) = entry.timer.take() {
             self.timers.remove(&(timer, key));
         }
@@ -1667,6 +1721,11 @@ impl QuicEndpoint {
                 .handle_event(entry.ch, quinn::EndpointEvent::drained());
         }
         self.unmap(entry.ch, key);
+    }
+
+    /// Whether the endpoint holds as many connections as it may.
+    fn is_full(&self) -> bool {
+        self.conns.len() >= self.limit || self.conns.is_full()
     }
 
     /// Follows the caller's clock, which may not go back, and returns the
@@ -1754,6 +1813,7 @@ impl QuicEndpoint {
                 in_endpoint: true,
                 announced: !server,
                 drain_told: false,
+                handshaking: server,
                 timer: None,
             })
         });
@@ -1761,6 +1821,9 @@ impl QuicEndpoint {
             self.inner.handle_event(ch, quinn::EndpointEvent::drained());
             return None;
         };
+        if server {
+            self.handshakes += 1;
+        }
         if self.by_quinn.len() <= ch.0 {
             self.by_quinn.resize(ch.0 + 1, None);
         }
@@ -1883,6 +1946,10 @@ impl QuicEndpoint {
             }
         }
         let drained = entry.conn.inner.is_drained();
+        if entry.handshaking && (entry.conn.connected || entry.conn.closed || drained) {
+            entry.handshaking = false;
+            self.handshakes -= 1;
+        }
         if drained && entry.in_endpoint {
             entry.in_endpoint = false;
             self.inner
@@ -1994,6 +2061,7 @@ mod tests {
         let cfg = QuicConfig::default();
         assert_eq!(cfg.check(), Ok(()));
         assert_eq!(cfg.max_bidi_streams, 128);
+        assert_eq!(cfg.retry_above, Some(1024));
         assert!(cfg.max_uni_streams >= 3);
         assert!(cfg.stream_receive_window >= 1024);
         assert!(QuicEndpoint::new(cfg, None, [0; 32]).is_ok());

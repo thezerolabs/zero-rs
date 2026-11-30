@@ -318,6 +318,17 @@ impl<A: App> Edge<A> {
         wait
     }
 
+    /// How many connections the edge holds: TCP connections, and HTTP/3
+    /// connections with the handshakes in progress. They share one limit.
+    fn held(&self) -> usize {
+        let quic: usize = self
+            .quic
+            .iter()
+            .map(|side| side.endpoint.connections())
+            .sum();
+        self.conns.len() + quic
+    }
+
     fn listener_index(&self, token: Token) -> Option<usize> {
         let i = usize::MAX - 1 - token.0;
         (token.0 < usize::MAX && i < self.listeners.len()).then_some(i)
@@ -341,7 +352,7 @@ impl<A: App> Edge<A> {
                     return;
                 }
             };
-            if self.conns.len() >= self.shared.config.max_connections {
+            if self.held() >= self.shared.config.max_connections {
                 drop(socket);
                 continue;
             }
@@ -660,7 +671,16 @@ impl<A: App> Edge<A> {
     fn serve_quic(&mut self, now: Nanos) {
         self.quic_more = false;
         for s in 0..self.quic.len() {
+            // What is left of the edge's limit is the room this endpoint
+            // has for new clients.
+            let room = self
+                .shared
+                .config
+                .max_connections
+                .saturating_sub(self.held());
             let side = &mut self.quic[s];
+            let held = side.endpoint.connections();
+            side.endpoint.set_max_connections(held.saturating_add(room));
             let mut taken = 0;
             while side.readable {
                 if taken == DATAGRAM_BURST {

@@ -655,3 +655,195 @@ fn datagrams_that_are_not_quic_do_no_harm() {
     assert_eq!(net.ends[server].connections(), 0);
     assert_eq!(net.next_wake(), None);
 }
+
+/// The first flight of a new connection from `flood`, which is never
+/// carried on: what a client sends that does not wait for an answer, or
+/// that gave an address that is not its own.
+fn first_flight(
+    flood: &mut QuicEndpoint,
+    client: &std::sync::Arc<zero_rs_transport::rustls::ClientConfig>,
+    now: u64,
+    to: SocketAddr,
+) -> Vec<Vec<u8>> {
+    flood.connect(now, client.clone(), to, "localhost").unwrap();
+    let mut datagrams = Vec::new();
+    let mut buf = Vec::new();
+    while flood.poll_transmit(now, &mut buf).is_some() {
+        datagrams.push(std::mem::take(&mut buf));
+    }
+    assert!(!datagrams.is_empty());
+    datagrams
+}
+
+/// An address of its own for each of the first 65 536 strangers.
+fn stranger(i: usize) -> SocketAddr {
+    let ip = Ipv4Addr::new(198, 51, (i >> 8) as u8, i as u8);
+    SocketAddr::new(IpAddr::V4(ip), 40_000)
+}
+
+/// Whether a datagram is a Retry of QUIC version 1: a long header of type
+/// three.
+fn is_retry(datagram: &[u8]) -> bool {
+    datagram.len() > 5 && datagram[0] & 0xf0 == 0xf0 && datagram[1..5] == 1u32.to_be_bytes()
+}
+
+#[test]
+fn past_a_thousand_handshakes_a_new_client_proves_its_address_first() {
+    let tls = Tls::new();
+    let mut net = Net::pair(&tls, QuicConfig::default(), QuicConfig::default());
+    let to = net.addrs[SERVER];
+    let mut flood = QuicEndpoint::new(QuicConfig::default(), None, [9; 32]).unwrap();
+    let client = tls.new_client();
+
+    // A thousand handshakes begun from addresses that never answer, as a
+    // flood with forged source addresses begins them, are taken in.
+    for i in 0..1024 {
+        for datagram in first_flight(&mut flood, &client, net.now, to) {
+            net.ends[SERVER].handle_datagram(net.now, stranger(i), Some(to.ip()), None, &datagram);
+        }
+    }
+    assert_eq!(net.ends[SERVER].connections(), 1024);
+    net.take(SERVER);
+    net.flush();
+
+    // The next one is asked to prove its address, and nothing is kept for
+    // it until it does.
+    for datagram in first_flight(&mut flood, &client, net.now, to) {
+        net.ends[SERVER].handle_datagram(net.now, stranger(1024), Some(to.ip()), None, &datagram);
+    }
+    assert_eq!(
+        net.ends[SERVER].connections(),
+        1024,
+        "a client was taken in before it proved its address"
+    );
+    let mut answers = Vec::new();
+    let mut buf = Vec::new();
+    while let Some(t) = net.ends[SERVER].poll_transmit(net.now, &mut buf) {
+        if t.peer == stranger(1024) {
+            answers.push(buf[buf.len() - t.len..].to_vec());
+        }
+        buf.clear();
+    }
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(is_retry(&answers[0]), "{:x?}", &answers[0][..8]);
+
+    // A client that can answer goes through the Retry and gets in, past
+    // the handshakes in progress.
+    let made = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    net.flush();
+    net.now += net.latency;
+    net.deliver();
+    assert_eq!(net.ends[SERVER].connections(), 1024);
+    let mut connected = false;
+    net.run_until("the handshake through a Retry", |net| {
+        net.take(SERVER);
+        if let Some(conn) = net.ends[CLIENT].conn(made) {
+            while let Some(event) = conn.poll_event() {
+                assert_eq!(event, ConnEvent::Connected);
+                connected = true;
+            }
+        }
+        while net.ends[CLIENT].poll_ready().is_some() {}
+        connected
+    });
+    assert_eq!(net.ends[SERVER].connections(), 1025);
+}
+
+#[test]
+fn a_client_asked_for_a_retry_every_time_still_sends_early_data() {
+    let tls = Tls::new();
+    let always = QuicConfig {
+        retry_above: Some(0),
+        ..QuicConfig::default()
+    };
+    let mut net = Net::pair(&tls, QuicConfig::default(), always);
+
+    // The first visit goes through a Retry and leaves the client with a
+    // ticket.
+    let (first, _) = establish(&mut net, &tls);
+    settle(&mut net, 200 * MS);
+    net.conn(CLIENT, first).close(0, b"");
+    net.run_until("the first visit to end", |net| {
+        net.take(CLIENT);
+        net.take(SERVER);
+        net.ends[CLIENT].connections() == 0 && net.ends[SERVER].connections() == 0
+    });
+
+    // On the second visit the early data is turned away with the first
+    // datagram and sent again after the Retry.
+    let to = net.addrs[SERVER];
+    let second = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    let conn = net.conn(CLIENT, second);
+    let stream = conn.open(StreamKind::Bi).unwrap();
+    assert_eq!(conn.write(stream, b"early request"), Ok(13));
+    conn.finish(stream).unwrap();
+    net.flush();
+    net.now += net.latency;
+    net.deliver();
+    assert_eq!(net.ends[SERVER].connections(), 0, "no Retry was asked for");
+
+    let mut request = Vec::new();
+    let mut early = None;
+    let mut at_client = Sink::default();
+    net.run_until("the answer", |net| {
+        net.pump(SERVER, |_, conn, event| {
+            if *event == (ConnEvent::Readable { stream }) {
+                early.get_or_insert(conn.in_early_data());
+                let (data, last) = read_available(conn, stream);
+                request.extend_from_slice(&data);
+                assert_eq!(last, Ok(Read::End));
+                assert_eq!(conn.write(stream, b"answer"), Ok(6));
+                conn.finish(stream).unwrap();
+            }
+        });
+        net.pump(CLIENT, |_, conn, event| at_client.on_event(conn, event));
+        at_client.ended.contains(&stream.0)
+    });
+    assert_eq!(request, b"early request");
+    assert_eq!(early, Some(true), "the request did not come as early data");
+    assert_eq!(at_client.data[&stream.0], b"answer");
+}
+
+#[test]
+fn a_lowered_limit_refuses_new_clients_and_keeps_the_ones_held() {
+    let tls = Tls::new();
+    let mut net = Net::pair(&tls, QuicConfig::default(), QuicConfig::default());
+    let (held, _) = establish(&mut net, &tls);
+
+    net.ends[SERVER].set_max_connections(1);
+    let to = net.addrs[SERVER];
+    let refused = net.ends[CLIENT]
+        .connect(net.now, tls.client.clone(), to, "localhost")
+        .unwrap();
+    let mut closed = false;
+    net.run_until("the refusal", |net| {
+        net.take(SERVER);
+        for (handle, event) in net.take(CLIENT) {
+            assert_eq!(handle, refused, "{event:?}");
+            assert!(matches!(event, ConnEvent::Closed { .. }), "{event:?}");
+            closed = true;
+        }
+        closed
+    });
+    assert_eq!(net.ends[SERVER].connections(), 1);
+    assert!(net.conn(CLIENT, held).open(StreamKind::Bi).is_ok());
+
+    // The client side is held to its limit as well.
+    net.ends[CLIENT].set_max_connections(1);
+    assert!(
+        net.ends[CLIENT]
+            .connect(net.now, tls.client.clone(), to, "localhost")
+            .is_err()
+    );
+
+    // The limit never goes past the configured one, and room comes back
+    // when it is raised.
+    net.ends[SERVER].set_max_connections(usize::MAX);
+    net.ends[CLIENT].set_max_connections(usize::MAX);
+    establish(&mut net, &tls);
+    assert_eq!(net.ends[SERVER].connections(), 2);
+}

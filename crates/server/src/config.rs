@@ -134,8 +134,10 @@ pub struct ServerConfig {
     pub limits: Limits,
     /// Buffer limits of each TCP connection.
     pub link: LinkLimits,
-    /// The most TCP connections one edge thread holds. Past it, a new
-    /// connection is closed as soon as it is accepted.
+    /// The most connections one edge thread holds: TCP connections and, on
+    /// the first edge, HTTP/3 connections, handshakes included, counted
+    /// together. Past it, a new TCP connection is closed as soon as it is
+    /// accepted and a new HTTP/3 client is refused.
     pub max_connections: usize,
     /// How long a new connection may take to send its first bytes or finish
     /// its TLS handshake.
@@ -153,8 +155,10 @@ pub struct ServerConfig {
     pub h2: H2Config,
     /// HTTP/3.
     pub h3: H3Config,
-    /// QUIC, under HTTP/3. Its `max_connections` is the bound for HTTP/3
-    /// connections; [`ServerConfig::max_connections`] is for TCP.
+    /// QUIC, under HTTP/3. Its `max_connections` bounds the connections of
+    /// each HTTP/3 listener on its own, within
+    /// [`ServerConfig::max_connections`]. Its `retry_above` says when a new
+    /// client has to prove its address first.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,
