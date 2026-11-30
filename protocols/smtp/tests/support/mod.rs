@@ -30,6 +30,18 @@ pub const EHLO_REPLY: &str = "250-mx.example\r\n\
                               250-PIPELINING\r\n\
                               250 ENHANCEDSTATUSCODES\r\n";
 
+/// Its reply to EHLO on a plain connection that can start TLS, with the
+/// default limits.
+pub const EHLO_STARTTLS_REPLY: &str = "250-mx.example\r\n\
+                                       250-SIZE 16777216\r\n\
+                                       250-8BITMIME\r\n\
+                                       250-PIPELINING\r\n\
+                                       250-STARTTLS\r\n\
+                                       250 ENHANCEDSTATUSCODES\r\n";
+
+/// Its reply to STARTTLS.
+pub const TLS_READY: &str = "220 2.0.0 Ready to start TLS\r\n";
+
 /// Its reply to QUIT.
 pub const BYE: &str = "221 2.0.0 mx.example Service closing transmission channel\r\n";
 
@@ -221,6 +233,21 @@ impl Harness {
         assert!(h.read().starts_with("220 "));
         assert!(h.say("EHLO client.example").starts_with("250-"));
         h
+    }
+
+    /// A carrier on a new plain connection that can start TLS, as on an
+    /// SMTP listener that has a certificate. Nothing has been driven yet.
+    pub fn tls_offered(config: SmtpConfig) -> Harness {
+        let (client, mut server) = MemConn::pair_single();
+        server.offer_tls();
+        Harness::on(config, (client, server))
+    }
+
+    /// Plays the client's part of the TLS handshake that STARTTLS began,
+    /// and drives the carrier.
+    pub fn finish_tls(&mut self) {
+        self.server.finish_tls();
+        self.drive();
     }
 
     /// A carrier that has greeted its client.

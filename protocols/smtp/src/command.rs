@@ -32,6 +32,17 @@ pub(crate) enum Command<'a> {
     /// `AUTH`, with the mechanism and the initial response if the client
     /// gave one.
     Auth(Mechanism, Option<&'a [u8]>),
+    /// `STARTTLS`.
+    StartTls,
+}
+
+/// What a connection offers beyond the commands every connection has.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Offers {
+    /// AUTH, and the AUTH parameter of MAIL.
+    pub(crate) auth: bool,
+    /// STARTTLS.
+    pub(crate) start_tls: bool,
 }
 
 /// Why a command line was not understood.
@@ -55,10 +66,11 @@ pub(crate) enum CommandError {
     UnknownMechanism,
 }
 
-/// Reads one command line. `line` is the line without its CRLF.
-/// `offers_auth` says whether the connection offers AUTH. Where it does not,
-/// AUTH is a command that is not offered and MAIL has no AUTH parameter.
-pub(crate) fn parse(line: &[u8], offers_auth: bool) -> Result<Command<'_>, CommandError> {
+/// Reads one command line. `line` is the line without its CRLF. `offers`
+/// says what the connection offers: where it does not offer AUTH, AUTH is a
+/// command that is not offered and MAIL has no AUTH parameter, and where it
+/// does not offer STARTTLS, STARTTLS is not offered either.
+pub(crate) fn parse(line: &[u8], offers: Offers) -> Result<Command<'_>, CommandError> {
     if !line.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return Err(CommandError::BadCharacter);
     }
@@ -84,7 +96,7 @@ pub(crate) fn parse(line: &[u8], offers_auth: bool) -> Result<Command<'_>, Comma
     if is("MAIL") {
         let rest = strip_keyword(rest, b"FROM:").ok_or(CommandError::BadArguments)?;
         let path = address::parse_path(rest, PathKind::Reverse).ok_or(CommandError::BadSender)?;
-        let size = mail_parameters(&rest[path.len..], offers_auth)?;
+        let size = mail_parameters(&rest[path.len..], offers.auth)?;
         return Ok(Command::Mail {
             from: path.mailbox,
             size,
@@ -122,7 +134,10 @@ pub(crate) fn parse(line: &[u8], offers_auth: bool) -> Result<Command<'_>, Comma
             _ => Err(CommandError::BadArguments),
         };
     }
-    if is("AUTH") && offers_auth {
+    if is("STARTTLS") && offers.start_tls {
+        return bare(Command::StartTls);
+    }
+    if is("AUTH") && offers.auth {
         return auth(rest);
     }
     let not_offered = [
@@ -260,14 +275,26 @@ fn mail_parameters(tail: &[u8], offers_auth: bool) -> Result<Option<u64>, Comman
 mod tests {
     use super::*;
 
-    /// The command on a connection that does not offer AUTH.
+    /// What a connection that runs over TLS offers.
+    const AUTH: Offers = Offers {
+        auth: true,
+        start_tls: false,
+    };
+
+    /// What a plain connection that can start TLS offers.
+    const TLS: Offers = Offers {
+        auth: false,
+        start_tls: true,
+    };
+
+    /// The command on a connection that offers neither AUTH nor STARTTLS.
     fn ok(line: &str) -> Command<'_> {
-        parse(line.as_bytes(), false).unwrap_or_else(|e| panic!("{line}: {e:?}"))
+        parse(line.as_bytes(), Offers::default()).unwrap_or_else(|e| panic!("{line}: {e:?}"))
     }
 
-    /// The error on a connection that does not offer AUTH.
+    /// The error on a connection that offers neither.
     fn err(line: &str) -> CommandError {
-        match parse(line.as_bytes(), false) {
+        match parse(line.as_bytes(), Offers::default()) {
             Ok(command) => panic!("{line}: {command:?}"),
             Err(e) => e,
         }
@@ -275,7 +302,7 @@ mod tests {
 
     /// The outcome on a connection that offers AUTH.
     fn with_auth(line: &str) -> Result<Command<'_>, CommandError> {
-        parse(line.as_bytes(), true)
+        parse(line.as_bytes(), AUTH)
     }
 
     #[test]
@@ -614,6 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn starttls_where_it_is_offered() {
+        assert_eq!(parse(b"STARTTLS", TLS), Ok(Command::StartTls));
+        assert_eq!(parse(b"starttls", TLS), Ok(Command::StartTls));
+        // It takes no parameters (RFC 3207 section 4).
+        for line in ["STARTTLS ", "STARTTLS now", "STARTTLS  "] {
+            assert_eq!(
+                parse(line.as_bytes(), TLS),
+                Err(CommandError::BadArguments),
+                "{line:?}"
+            );
+        }
+        // Elsewhere it is a command that is not offered, and on a plain
+        // connection AUTH is not offered with it.
+        assert_eq!(err("STARTTLS"), CommandError::NotImplemented);
+        assert_eq!(with_auth("STARTTLS"), Err(CommandError::NotImplemented));
+        assert_eq!(parse(b"AUTH PLAIN", TLS), Err(CommandError::NotImplemented));
+    }
+
+    #[test]
     fn bytes_that_are_not_printable_ascii() {
         for line in [
             &b"NOOP\t"[..],
@@ -624,16 +670,13 @@ mod tests {
             b"\xff\xfe",
             b"QUIT\x7f",
         ] {
-            assert_eq!(
-                parse(line, false),
-                Err(CommandError::BadCharacter),
-                "{line:?}"
-            );
-            assert_eq!(
-                parse(line, true),
-                Err(CommandError::BadCharacter),
-                "{line:?}"
-            );
+            for offers in [Offers::default(), AUTH, TLS] {
+                assert_eq!(
+                    parse(line, offers),
+                    Err(CommandError::BadCharacter),
+                    "{line:?}"
+                );
+            }
         }
     }
 
@@ -646,17 +689,36 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let pieces: [&[u8]; 19] = [
-            b"MAIL", b"RCPT", b" ", b"FROM:", b"TO:", b"<", b">", b"@", b"a", b".", b"SIZE", b"=",
-            b"1", b"BODY", b"7BIT", b"EHLO", b"AUTH", b"PLAIN", b"+",
+        let pieces: [&[u8]; 20] = [
+            b"MAIL",
+            b"RCPT",
+            b" ",
+            b"FROM:",
+            b"TO:",
+            b"<",
+            b">",
+            b"@",
+            b"a",
+            b".",
+            b"SIZE",
+            b"=",
+            b"1",
+            b"BODY",
+            b"7BIT",
+            b"EHLO",
+            b"AUTH",
+            b"PLAIN",
+            b"+",
+            b"STARTTLS",
         ];
         for _ in 0..50_000 {
             let mut line = Vec::new();
             for _ in 0..next() % 10 {
-                line.extend_from_slice(pieces[(next() % 19) as usize]);
+                line.extend_from_slice(pieces[(next() % 20) as usize]);
             }
-            let _ = parse(&line, false);
-            let _ = parse(&line, true);
+            for offers in [Offers::default(), AUTH, TLS] {
+                let _ = parse(&line, offers);
+            }
         }
     }
 }

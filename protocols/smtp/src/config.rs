@@ -24,7 +24,9 @@ pub struct SmtpConfig {
     /// How long the client may take to send a whole command, counted from
     /// the reply to the one before, and how long it may go without sending
     /// any mail data while a message is being read. A client that takes
-    /// longer is answered with 421 and the connection is closed.
+    /// longer is answered with 421 and the connection is closed. It also
+    /// bounds the TLS handshake after STARTTLS, which is given up with
+    /// nothing said.
     pub command_timeout: Nanos,
     /// The longest command line accepted, in bytes, counting its CRLF. The
     /// carrier adds to it the 43 bytes by which the SIZE and 8BITMIME

@@ -30,7 +30,7 @@ pub(crate) struct Shared {
     pub(crate) h2: H2Config,
     /// TLS over TCP, for HTTPS.
     pub(crate) tls_tcp: Option<Arc<rustls::ServerConfig>>,
-    /// TLS over TCP, for SMTPS.
+    /// TLS over TCP, for SMTPS and for STARTTLS on plain SMTP.
     pub(crate) tls_smtp: Option<Arc<rustls::ServerConfig>>,
     /// The HTTP bindings, in the order they are asked.
     pub(crate) router: Arc<Router>,
@@ -177,15 +177,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             _ => None,
         };
 
-        // SMTPS has one of its own too: it chooses no protocol, so a client
-        // that asks for one is not turned away, and nothing else is spoken
-        // on it.
+        // SMTP has one of its own too, for SMTPS and for STARTTLS: it
+        // chooses no protocol, so a client that asks for one is not turned
+        // away, and nothing else is spoken on it.
         let tls_smtp = match (
             &config.tls,
             config
                 .listeners
                 .iter()
-                .any(|l| l.protocol == Protocol::Smtps),
+                .any(|l| matches!(l.protocol, Protocol::Smtp | Protocol::Smtps)),
         ) {
             (Some(tls), true) => {
                 let tls = tls.clone();

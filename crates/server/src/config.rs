@@ -34,7 +34,9 @@ pub enum Protocol {
     Native,
     /// MQTT 3.1.1 over plain TCP.
     Mqtt,
-    /// SMTP over plain TCP.
+    /// SMTP over plain TCP. With [`ServerConfig::tls`] set, it offers
+    /// STARTTLS (RFC 3207), and once that has turned the connection into
+    /// TLS, AUTH as [`Protocol::Smtps`] does.
     Smtp,
     /// SMTP over TLS from the first byte (RFC 8314), as for mail submission
     /// on port 465. The handshake chooses no protocol: the listener speaks
@@ -133,7 +135,7 @@ pub struct ServerConfig {
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
-    /// The certificate, for HTTPS, HTTP/3 and SMTPS.
+    /// The certificate, for HTTPS, HTTP/3, SMTPS and STARTTLS.
     pub tls: Option<TlsSettings>,
     /// The gateway's limits.
     pub limits: Limits,
@@ -145,7 +147,8 @@ pub struct ServerConfig {
     /// accepted and a new HTTP/3 client is refused.
     pub max_connections: usize,
     /// How long a new connection may take to send its first bytes or finish
-    /// its TLS handshake.
+    /// its TLS handshake. It also bounds the handshake that STARTTLS starts
+    /// on a plain SMTP connection, counted from the STARTTLS.
     pub handshake_timeout: Duration,
     /// How long a closing connection may take to flush what it was sent.
     pub linger: Duration,

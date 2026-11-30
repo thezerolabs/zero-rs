@@ -266,4 +266,25 @@ pub trait Connection {
 
     /// Closes the connection. Zero is a clean close.
     fn close(&mut self, code: u64, reason: &[u8]);
+
+    /// Whether [`start_tls`](Connection::start_tls) can turn this
+    /// connection into TLS: it is plain TCP and the host has a certificate
+    /// for it.
+    fn can_start_tls(&self) -> bool {
+        false
+    }
+
+    /// Turns this plain connection into the server side of a TLS session on
+    /// the same transport, as STARTTLS asks (RFC 3207). The handshake starts
+    /// once everything written before has been sent. What was received and
+    /// not read is thrown away, never read: it came before TLS. Nothing can
+    /// be read until [`ConnEvent::Connected`], and from then on `info` says
+    /// the transport is TLS. Write nothing until then either. A handshake
+    /// that fails closes the connection.
+    ///
+    /// Returns false, and changes nothing, if the connection cannot start
+    /// TLS.
+    fn start_tls(&mut self) -> bool {
+        false
+    }
 }

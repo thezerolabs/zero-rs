@@ -16,6 +16,7 @@ use zr_core::{BlobRef, Refusal, Timestamp};
 use crate::carrier::Dispatch;
 use crate::conn::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
+    Transport,
 };
 use crate::message::{Message, RequestId};
 
@@ -49,6 +50,9 @@ struct Shared {
     opened: [[u64; 2]; 2],
     closed: [bool; 2],
     early: bool,
+    /// Side `s` has started TLS and its handshake has not finished. Bytes
+    /// sent to it are dropped, as the handshake would take them.
+    starting_tls: [bool; 2],
 }
 
 /// One end of an in-memory connection.
@@ -58,6 +62,8 @@ struct Shared {
 pub struct MemConn {
     side: usize,
     info: ConnInfo,
+    /// This end can start TLS, and has not.
+    tls_offered: bool,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -87,15 +93,18 @@ impl MemConn {
             opened: [[0; 2]; 2],
             closed: [false; 2],
             early: false,
+            starting_tls: [false; 2],
         }));
         let client = MemConn {
             side: 0,
             info: ConnInfo::memory(1),
+            tls_offered: false,
             shared: shared.clone(),
         };
         let server = MemConn {
             side: 1,
             info: ConnInfo::memory(1),
+            tls_offered: false,
             shared,
         };
         (client, server)
@@ -138,6 +147,31 @@ impl MemConn {
     /// The connection details, to change for a test.
     pub fn info_mut(&mut self) -> &mut ConnInfo {
         &mut self.info
+    }
+
+    /// Lets this end start TLS with [`Connection::start_tls`], as the
+    /// server of a plain TCP connection whose listener has a certificate
+    /// can.
+    pub fn offer_tls(&mut self) {
+        self.tls_offered = true;
+    }
+
+    /// Whether this end has started TLS and its handshake has not finished.
+    pub fn is_starting_tls(&self) -> bool {
+        self.shared.lock().unwrap().starting_tls[self.side]
+    }
+
+    /// Finishes the handshake that [`Connection::start_tls`] began: the
+    /// transport is now TLS, what is sent to this end reaches it again, and
+    /// [`ConnEvent::Connected`] is queued for it. Panics if no handshake was
+    /// begun.
+    pub fn finish_tls(&mut self) {
+        let mut s = self.shared.lock().unwrap();
+        assert!(s.starting_tls[self.side], "TLS was not started");
+        s.starting_tls[self.side] = false;
+        s.events[self.side].push_back(ConnEvent::Connected);
+        drop(s);
+        self.info.transport = Transport::Tls;
     }
 
     /// Takes every queued event.
@@ -273,6 +307,7 @@ impl Connection for MemConn {
             return Err(StreamError::Closed);
         }
         let window = s.window;
+        let handshake = s.starting_tls[peer];
         let st = s.streams.get_mut(&stream.0).ok_or(StreamError::Unknown)?;
         let pipe = st.pipes[peer].as_mut().ok_or(StreamError::Unknown)?;
         if let Some(code) = pipe.stopped {
@@ -280,6 +315,9 @@ impl Connection for MemConn {
         }
         if pipe.fin || pipe.reset.is_some() {
             return Err(StreamError::Finished);
+        }
+        if handshake {
+            return Ok(data.len());
         }
         let room = window.saturating_sub(pipe.buf.len());
         let n = room.min(data.len());
@@ -384,6 +422,31 @@ impl Connection for MemConn {
                 reason: Bytes::copy_from_slice(reason),
             },
         });
+    }
+
+    fn can_start_tls(&self) -> bool {
+        self.tls_offered
+    }
+
+    /// Starts the handshake, which [`MemConn::finish_tls`] finishes. What
+    /// this end has not read is dropped, and so is whatever is sent to it
+    /// until then.
+    fn start_tls(&mut self) -> bool {
+        if !self.tls_offered {
+            return false;
+        }
+        self.tls_offered = false;
+        let me = self.side;
+        let mut s = self.shared.lock().unwrap();
+        s.starting_tls[me] = true;
+        if let Some(pipe) = s
+            .streams
+            .get_mut(&StreamId::SINGLE.0)
+            .and_then(|stream| stream.pipes[me].as_mut())
+        {
+            pipe.buf.clear();
+        }
+        true
     }
 }
 
@@ -607,6 +670,34 @@ mod tests {
         c.set_early(false);
         assert!(!s.in_early_data());
         assert_eq!(s.events(), vec![ConnEvent::Connected]);
+    }
+
+    #[test]
+    fn tls_started_on_a_stream_drops_what_came_before_and_during_the_handshake() {
+        let (mut c, mut s) = MemConn::pair_single();
+        assert!(!s.can_start_tls());
+        assert!(!s.start_tls());
+        s.offer_tls();
+        assert!(s.can_start_tls());
+        c.write_all(StreamId::SINGLE, b"before");
+        assert!(s.start_tls());
+        assert!(!s.can_start_tls());
+        assert!(s.is_starting_tls());
+        // The handshake takes what is sent while it runs.
+        c.write_all(StreamId::SINGLE, b"during");
+        let mut buf = [0u8; 16];
+        assert_eq!(s.read(StreamId::SINGLE, &mut buf), Ok(Read::Blocked));
+        s.events();
+        s.finish_tls();
+        assert!(!s.is_starting_tls());
+        assert_eq!(s.events(), vec![ConnEvent::Connected]);
+        assert_eq!(s.info().transport, Transport::Tls);
+        assert!(!s.start_tls());
+        c.write_all(StreamId::SINGLE, b"after");
+        assert_eq!(
+            s.read_available(StreamId::SINGLE),
+            Ok((b"after".to_vec(), false))
+        );
     }
 
     #[test]

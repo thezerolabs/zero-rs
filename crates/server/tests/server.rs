@@ -1,6 +1,6 @@
 //! The server end to end, over real sockets on the loopback interface.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -564,6 +564,13 @@ fn smtp_takes_a_message_and_hands_it_to_the_application() {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     assert_eq!(smtp_reply(&mut reader).0, 220);
+    // Without a certificate, STARTTLS is neither announced nor taken.
+    writer.write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut reader);
+    assert_eq!(code, 250);
+    assert!(!text.contains("STARTTLS"), "{text}");
+    writer.write_all(b"STARTTLS\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut reader).0, 502);
     for (line, code) in [
         ("EHLO client.test\r\n", 250),
         ("MAIL FROM:<a@client.test>\r\n", 250),
@@ -646,7 +653,10 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
         text.contains("250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n"),
         "{text}"
     );
+    // TLS is there from the start: STARTTLS is not offered.
+    assert!(!text.contains("STARTTLS"), "{text}");
     for (line, code) in [
+        ("STARTTLS\r\n", 502),
         (AUTH_PLAIN, 235),
         ("MAIL FROM:<smith@client.test>\r\n", 250),
         ("RCPT TO:<b@server.test>\r\n", 250),
@@ -666,7 +676,8 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
     tls.get_mut().write_all(b"QUIT\r\n").unwrap();
     assert_eq!(smtp_reply(&mut tls).0, 221);
 
-    // Without TLS, AUTH is neither announced nor taken.
+    // Without TLS, AUTH is neither announced nor taken. STARTTLS is, as
+    // the server has a certificate.
     let stream = connect(server.addr(Protocol::Smtp).unwrap());
     let mut writer = stream.try_clone().unwrap();
     let mut plain = BufReader::new(stream);
@@ -675,6 +686,7 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
     let (code, text) = smtp_reply(&mut plain);
     assert_eq!(code, 250);
     assert!(!text.contains("AUTH"), "{text}");
+    assert!(text.contains("250-STARTTLS\r\n"), "{text}");
     writer.write_all(AUTH_PLAIN.as_bytes()).unwrap();
     assert_eq!(smtp_reply(&mut plain).0, 502);
     writer.write_all(b"QUIT\r\n").unwrap();
@@ -693,6 +705,144 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
             (String::from("smtp.message"), password()),
         ]
     );
+}
+
+/// AUTH OAUTHBEARER for the user `smith@client.test` with the token
+/// `token-2`.
+const AUTH_OAUTHBEARER: &str =
+    "AUTH OAUTHBEARER bixhPXNtaXRoQGNsaWVudC50ZXN0LAFhdXRoPUJlYXJlciB0b2tlbi0yAQE=\r\n";
+
+/// A plain SMTP connection to `addr`, greeted, whose EHLO announced
+/// STARTTLS, and which has sent `starttls` and been told to go ahead. The
+/// reader has nothing buffered.
+fn starttls(addr: SocketAddr, starttls: &[u8]) -> TcpStream {
+    let stream = connect(addr);
+    let mut writer = stream.try_clone().unwrap();
+    let mut plain = BufReader::new(stream);
+    assert_eq!(smtp_reply(&mut plain).0, 220);
+    writer.write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut plain);
+    assert_eq!(code, 250);
+    assert!(text.contains("250-STARTTLS\r\n"), "{text}");
+    assert!(!text.contains("AUTH"), "{text}");
+    writer.write_all(starttls).unwrap();
+    let (code, text) = smtp_reply(&mut plain);
+    assert_eq!(code, 220, "{text}");
+    // Nothing more comes in the clear.
+    assert!(plain.buffer().is_empty(), "{:?}", plain.buffer());
+    plain.into_inner()
+}
+
+#[test]
+fn starttls_turns_an_smtp_connection_into_tls_and_its_mail_carries_the_auth_token() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let shared = seen.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtp, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(Seen(shared.clone()))))
+        .start()
+        .unwrap();
+    // A command sent after STARTTLS in the same packet is never taken as
+    // one (CVE-2011-0411).
+    let stream = starttls(
+        server.addr(Protocol::Smtp).unwrap(),
+        b"STARTTLS\r\nMAIL FROM:<evil@attacker.test>\r\n",
+    );
+    let config = zr_transport::insecure_client_config(&[]);
+    let name = ServerName::try_from("localhost").unwrap();
+    let conn = ClientConnection::new(config, name).unwrap();
+    let mut tls = BufReader::new(StreamOwned::new(conn, stream));
+    // Over TLS the client speaks first, and EHLO announces AUTH and not
+    // STARTTLS.
+    tls.get_mut().write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut tls);
+    assert_eq!(code, 250, "{text}");
+    assert!(
+        text.contains("250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n"),
+        "{text}"
+    );
+    assert!(!text.contains("STARTTLS"), "{text}");
+    for (line, code) in [
+        ("STARTTLS\r\n", 503),
+        (AUTH_OAUTHBEARER, 235),
+        ("MAIL FROM:<smith@client.test>\r\n", 250),
+        ("RCPT TO:<b@server.test>\r\n", 250),
+        ("DATA\r\n", 354),
+    ] {
+        tls.get_mut().write_all(line.as_bytes()).unwrap();
+        let (got, text) = smtp_reply(&mut tls);
+        assert_eq!(got, code, "{line:?} got {text:?}");
+    }
+    tls.get_mut()
+        .write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+        .unwrap();
+    // The sample application has no command for mail: the message is
+    // stored and then turned down.
+    let (code, text) = smtp_reply(&mut tls);
+    assert!((400..600).contains(&code), "{code} {text}");
+    tls.get_mut().write_all(b"QUIT\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut tls).0, 221);
+
+    server.shutdown();
+    runtime.shutdown();
+    // The checks saw the content being stored and the command for the
+    // message, each with the token.
+    let token = || String::from("token-2");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            (BLOB_STORE.to_string(), token()),
+            (String::from("smtp.message"), token()),
+        ]
+    );
+}
+
+#[test]
+fn a_client_that_does_not_start_tls_after_starttls_is_cut_off() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtp, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .start()
+        .unwrap();
+    let mut stream = starttls(server.addr(Protocol::Smtp).unwrap(), b"STARTTLS\r\n");
+    // Commands in the clear go to the handshake, which fails on them.
+    stream.write_all(b"EHLO client.test\r\n").unwrap();
+    let mut received = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            // Waiting out the read timeout means the server kept the
+            // connection open.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                panic!("the connection stayed open: {e}, {received:?}")
+            }
+            // The connection may be reset rather than closed.
+            Err(_) => break,
+        }
+    }
+    // What came back, if anything, is a TLS alert, not a reply.
+    assert!(
+        received.first().is_none_or(|&b| b == 0x15),
+        "{:?}",
+        String::from_utf8_lossy(&received)
+    );
+    server.shutdown();
+    runtime.shutdown();
 }
 
 #[test]

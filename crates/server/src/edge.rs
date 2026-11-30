@@ -38,7 +38,7 @@ use zr_wire::WireCarrier;
 
 use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
-use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK};
+use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::server::Shared;
 
 /// The poll token of the waker.
@@ -434,6 +434,13 @@ impl<A: App> Edge<A> {
             if matches!(conn.phase, Phase::Running(_)) {
                 conn.hard_deadline = None;
             }
+            // A plain SMTP connection can turn into TLS where the server has
+            // a certificate.
+            if protocol == Protocol::Smtp
+                && let Some(config) = &self.shared.tls_smtp
+            {
+                conn.upgrade = Upgrade::Offered(config.clone());
+            }
             if self
                 .poll
                 .registry()
@@ -487,6 +494,7 @@ impl<A: App> Edge<A> {
                 let mut held = Held {
                     link: &mut *conn.link,
                     events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
                 };
                 carrier.deliver(&mut held, &mut self.gateway.conn(&mut conn.state), out, now);
                 if !conn.queued {
@@ -538,6 +546,7 @@ impl<A: App> Edge<A> {
         };
         conn.queued = false;
         let mut again = false;
+        let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
         for round in 0..ROUNDS {
             let read = conn.read_socket(&mut self.buf, now);
             // The socket's readiness is reported once. If the link was too
@@ -560,7 +569,7 @@ impl<A: App> Edge<A> {
                 conn.phase = Phase::Running(carrier);
                 conn.hard_deadline = None;
             }
-            if let Phase::Handshake(chosen) = conn.phase {
+            if matches!(conn.phase, Phase::Handshake(_) | Phase::Upgrading(_)) {
                 while let Some(event) = conn.link.poll_event() {
                     let decided = match &event {
                         ConnEvent::Connected => Some(true),
@@ -572,8 +581,16 @@ impl<A: App> Edge<A> {
                         Some(true) => {
                             let info = conn.link.info().clone();
                             *conn.state.info_mut() = info.clone();
-                            let choice = chosen.unwrap_or_else(|| alpn_choice(&info.alpn));
-                            conn.phase = Phase::Running(make_carrier(&self.shared, choice, &info));
+                            // The carrier that asked for TLS goes on over it.
+                            let carrier = match std::mem::replace(&mut conn.phase, Phase::Closing) {
+                                Phase::Upgrading(carrier) => carrier,
+                                Phase::Handshake(chosen) => {
+                                    let choice = chosen.unwrap_or_else(|| alpn_choice(&info.alpn));
+                                    make_carrier(&self.shared, choice, &info)
+                                }
+                                _ => unreachable!(),
+                            };
+                            conn.phase = Phase::Running(carrier);
                             conn.hard_deadline = None;
                             break;
                         }
@@ -589,6 +606,7 @@ impl<A: App> Edge<A> {
                 let mut held = Held {
                     link: &mut *conn.link,
                     events: &mut conn.held,
+                    upgrade: &mut conn.upgrade,
                 };
                 carrier.drive(&mut held, &mut self.gateway.conn(&mut conn.state), now);
                 if carrier.is_done() && !conn.closing {
@@ -600,6 +618,15 @@ impl<A: App> Edge<A> {
                 conn.carrier_due = carrier.next_timeout();
             }
             let taken = conn.flush();
+            // Once its go-ahead has been sent, a connection that asked for
+            // TLS turns into it, and the socket is read again for the
+            // handshake.
+            if conn.upgrade(self.shared.config.link, now + handshake) {
+                if round + 1 == ROUNDS {
+                    again = true;
+                }
+                continue;
+            }
             let more_input = conn.readable && !conn.read_eof() && !conn.link.read_paused();
             let unpaused = paused && !conn.link.read_paused();
             if !(read || taken > 0 || unpaused) || !more_input && taken == 0 {
@@ -686,6 +713,7 @@ impl<A: App> Edge<A> {
                         let mut held = Held {
                             link: &mut *conn.link,
                             events: &mut conn.held,
+                            upgrade: &mut conn.upgrade,
                         };
                         carrier.shutdown(&mut held, &mut self.gateway.conn(&mut conn.state), now)
                     }

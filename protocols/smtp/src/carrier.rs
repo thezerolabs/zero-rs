@@ -9,7 +9,7 @@ use zr_gateway::{
 
 use crate::address;
 use crate::auth::{self, AuthError, Mechanism};
-use crate::command::{self, Command, CommandError};
+use crate::command::{self, Command, CommandError, Offers};
 use crate::config::SmtpConfig;
 use crate::data::{Body, Unstuffer};
 use crate::envelope;
@@ -57,6 +57,10 @@ enum Phase {
     Storing,
     /// The gateway has the command for a message and has not answered it.
     Deciding,
+    /// STARTTLS has been answered. TLS starts once the answer is written.
+    StartingTls,
+    /// TLS is starting. Nothing is read until its handshake is over.
+    Upgrading,
     /// Everything to send is queued. The connection ends once it is written.
     Closing,
     /// Finished.
@@ -165,10 +169,9 @@ impl Outbox {
 /// reply to the message. See the [crate documentation](crate) for its
 /// rules.
 ///
-/// STARTTLS is not offered: encryption is the business of the listener. AUTH
-/// is offered on a connection that is encrypted: the password of PLAIN, or
-/// the bearer token of OAUTHBEARER or XOAUTH2, is the credential of every
-/// message after it.
+/// STARTTLS is offered on a plain connection that can turn into TLS, and
+/// AUTH on one that is encrypted: the password of PLAIN, or the bearer token
+/// of OAUTHBEARER or XOAUTH2, is the credential of every message after it.
 pub struct SmtpCarrier {
     config: SmtpConfig,
     /// The name the server gives itself: the configured one, if it can
@@ -181,8 +184,13 @@ pub struct SmtpCarrier {
     command_line: usize,
     lines: LineReader,
     /// The connection is encrypted, so AUTH is offered. Learnt at the first
-    /// `drive`.
+    /// `drive`, or when STARTTLS has done its work.
     offers_auth: bool,
+    /// The connection is plain and can turn into TLS, so STARTTLS is
+    /// offered. Learnt at the first `drive`.
+    offers_tls: bool,
+    /// STARTTLS turned the connection into TLS.
+    upgraded: bool,
     /// The AUTH exchange under way, if the next line belongs to one rather
     /// than being a command.
     exchange: Option<Exchange>,
@@ -245,6 +253,8 @@ impl SmtpCarrier {
             lines: LineReader::new(command_line),
             command_line,
             offers_auth: false,
+            offers_tls: false,
+            upgraded: false,
             exchange: None,
             credential: Bytes::new(),
             config,
@@ -275,23 +285,34 @@ impl SmtpCarrier {
         matches!(self.phase, Phase::Command | Phase::Data)
     }
 
-    /// Whether the connection is on its way out.
-    fn ending(&self) -> bool {
-        matches!(self.phase, Phase::Closing | Phase::Done)
-    }
-
     /// Whether reading is held back: until the gateway answers, or until
     /// the client has taken the reply it is owed.
     fn paused(&self) -> bool {
         !self.reading() || self.out.pending() > 0
     }
 
+    /// Whether bytes read and not yet handled are kept, to be handled once
+    /// reading goes on. They are not once the connection is on its way out,
+    /// nor once STARTTLS has been answered: what the client sent after it
+    /// came in the clear, and is never taken as commands (RFC 3207 section
+    /// 4.2).
+    fn keeps_input(&self) -> bool {
+        !matches!(
+            self.phase,
+            Phase::StartingTls | Phase::Upgrading | Phase::Closing | Phase::Done
+        )
+    }
+
     /// When the client has taken too long, if that is being counted. It is
     /// not while the gateway has a message, nor while a reply waits to be
-    /// written: the stall deadline covers that.
+    /// written: the stall deadline covers that. While TLS starts it is
+    /// counted from the answer to STARTTLS, so that a handshake that never
+    /// ends is given up even where nothing else bounds it.
     fn deadline(&self) -> Option<Nanos> {
-        let counting = matches!(self.phase, Phase::Greeting | Phase::Command | Phase::Data)
-            && self.out.pending() == 0;
+        let counting = matches!(
+            self.phase,
+            Phase::Greeting | Phase::Command | Phase::Data | Phase::Upgrading
+        ) && self.out.pending() == 0;
         counting.then(|| self.heard.saturating_add(self.config.command_timeout))
     }
 
@@ -306,6 +327,12 @@ impl SmtpCarrier {
                     // An error here means the connection is already gone.
                     let _ = conn.finish(StreamId::SINGLE);
                     self.finished();
+                }
+                return;
+            }
+            if self.phase == Phase::StartingTls {
+                if self.out.pending() == 0 {
+                    self.start_tls(conn);
                 }
                 return;
             }
@@ -330,7 +357,7 @@ impl SmtpCarrier {
             let mut data = std::mem::take(&mut self.carry);
             let early = self.carry_early;
             let used = self.consume(&data, early, conn, gateway, now);
-            if used < data.len() && !self.ending() {
+            if used < data.len() && self.keeps_input() {
                 data.drain(..used);
                 self.carry = data;
             }
@@ -348,7 +375,7 @@ impl SmtpCarrier {
                 }
                 let early = conn.in_early_data();
                 let used = self.consume(&buf[..n], early, conn, gateway, now);
-                if used < n && !self.ending() {
+                if used < n && self.keeps_input() {
                     self.carry.extend_from_slice(&buf[used..n]);
                     self.carry_early = early;
                 }
@@ -461,7 +488,12 @@ impl SmtpCarrier {
             Some(Exchange::Failing) => return self.on_auth_failing(line, conn, now),
             None => {}
         }
-        let command = match command::parse(line, self.offers_auth) {
+        let offers = Offers {
+            auth: self.offers_auth,
+            // Once it has done its work it is known, and turned down.
+            start_tls: self.offers_tls || self.upgraded,
+        };
+        let command = match command::parse(line, offers) {
             Ok(command) => command,
             Err(error) => {
                 let reply = match error {
@@ -485,6 +517,11 @@ impl SmtpCarrier {
             }
             Command::Ehlo(name) => {
                 self.hello(name);
+                let tls = if self.offers_tls {
+                    "250-STARTTLS\r\n"
+                } else {
+                    ""
+                };
                 let auth = if self.offers_auth {
                     "250-AUTH PLAIN OAUTHBEARER XOAUTH2\r\n"
                 } else {
@@ -495,6 +532,7 @@ impl SmtpCarrier {
                      250-SIZE {}\r\n\
                      250-8BITMIME\r\n\
                      250-PIPELINING\r\n\
+                     {tls}\
                      {auth}\
                      250 ENHANCEDSTATUSCODES\r\n",
                     self.host, self.config.max_message_size
@@ -555,6 +593,15 @@ impl SmtpCarrier {
                 self.exchange = Some(Exchange::Response(mechanism));
                 self.say(conn, reply::AUTH_GO_AHEAD, now);
             }
+            // TLS starts once, and not in the middle of a message.
+            Command::StartTls if self.upgraded || self.from.is_some() => {
+                self.fail(conn, reply::BAD_SEQUENCE, now);
+            }
+            Command::StartTls => {
+                // Nothing after this line is read until TLS is running.
+                self.phase = Phase::StartingTls;
+                self.say(conn, reply::TLS_READY, now);
+            }
             Command::Quit => {
                 let reply = format!(
                     "221 2.0.0 {} Service closing transmission channel\r\n",
@@ -600,6 +647,35 @@ impl SmtpCarrier {
             .err()
             .unwrap_or(AuthError::Invalid);
         self.fail(conn, auth_failure(error), now);
+    }
+
+    /// Turns the connection into TLS, now that the answer to STARTTLS has
+    /// been written.
+    fn start_tls(&mut self, conn: &mut dyn Connection) {
+        if conn.start_tls() {
+            self.phase = Phase::Upgrading;
+        } else {
+            self.abandon(conn, b"TLS could not start");
+        }
+    }
+
+    /// Starts the session again over TLS, as RFC 3207 section 4.2 has it:
+    /// what the client said before is forgotten, and it says EHLO again.
+    /// AUTH is offered from here on, and STARTTLS no more.
+    fn secured(&mut self, now: Nanos) {
+        self.phase = Phase::Command;
+        self.upgraded = true;
+        self.offers_tls = false;
+        self.offers_auth = true;
+        self.helo = None;
+        self.reset();
+        self.exchange = None;
+        self.credential = Bytes::new();
+        self.carry = Vec::new();
+        self.carry_early = false;
+        self.lines = LineReader::new(self.longest_any());
+        self.readable = true;
+        self.heard = now;
     }
 
     /// Takes the client's name. A message being put together is dropped, as
@@ -762,9 +838,12 @@ impl SmtpCarrier {
         if !self.deadline().is_some_and(|at| at <= now) {
             return;
         }
-        if self.phase == Phase::Greeting {
+        match self.phase {
             // There is no stream yet to say anything on.
-            return self.abandon(conn, b"no stream opened in time");
+            Phase::Greeting => return self.abandon(conn, b"no stream opened in time"),
+            // Nothing can be said in the clear any more, nor yet over TLS.
+            Phase::Upgrading => return self.abandon(conn, b"TLS did not start in time"),
+            _ => {}
         }
         let reply = format!(
             "421 4.4.2 {} Timeout, closing transmission channel\r\n",
@@ -834,6 +913,8 @@ impl Carrier for SmtpCarrier {
             if conn.info().is_secure() {
                 self.offers_auth = true;
                 self.lines.set_limit(self.longest_any());
+            } else {
+                self.offers_tls = conn.can_start_tls();
             }
             if conn.is_multi_stream() {
                 // The client has to open the stream before anything can be
@@ -874,6 +955,13 @@ impl Carrier for SmtpCarrier {
                     if stream == StreamId::SINGLE =>
                 {
                     self.abandon(conn, b"stream abandoned by the client");
+                }
+                ConnEvent::Connected if self.phase == Phase::Upgrading => {
+                    if conn.info().is_secure() {
+                        self.secured(now);
+                    } else {
+                        self.abandon(conn, b"TLS did not start");
+                    }
                 }
                 ConnEvent::Closed { .. } => self.finished(),
                 _ => {}
@@ -941,8 +1029,8 @@ impl Carrier for SmtpCarrier {
     ///
     /// A message the gateway already has is answered first. A command or a
     /// message the client is in the middle of sending is not taken. Returns
-    /// false only on a transport with many streams whose client has not
-    /// opened one yet: there is nothing to say it on.
+    /// false on a transport with many streams whose client has not opened
+    /// one yet, and while TLS starts: there is nothing to say it on.
     fn shutdown(
         &mut self,
         conn: &mut dyn Connection,
@@ -954,6 +1042,9 @@ impl Carrier for SmtpCarrier {
             // is about to be.
             Phase::Closing | Phase::Done => true,
             Phase::Greeting if conn.is_multi_stream() => false,
+            // Nothing can be said in the clear once STARTTLS has been
+            // answered, nor over TLS before its handshake is over.
+            Phase::StartingTls | Phase::Upgrading => false,
             Phase::Storing | Phase::Deciding => {
                 self.leaving = true;
                 true

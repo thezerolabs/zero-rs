@@ -514,6 +514,70 @@ fn random_input_over_tls_never_panics_and_is_answered_in_well_formed_lines() {
 }
 
 #[test]
+fn random_input_with_starttls_never_panics_and_is_answered_in_well_formed_lines() {
+    const LINES: [&[u8]; 14] = [
+        b"EHLO bar.example\r\n",
+        b"STARTTLS\r\n",
+        b"STARTTLS\r\n",
+        b"STARTTLS x\r\n",
+        b"AUTH OAUTHBEARER\r\n",
+        b"AUTH XOAUTH2 =\r\n",
+        b"AUTH PLAIN AG1lAHRva2Vu\r\n",
+        b"AQ==\r\n",
+        b"MAIL FROM:<a@bar.example>\r\n",
+        b"RCPT TO:<b@foo.example>\r\n",
+        b"DATA\r\n",
+        b".\r\n",
+        b"RSET\r\n",
+        b"NOOP\r\n",
+    ];
+    let mut rng = Rng(0x9fb2_1c65_1e98_df25);
+    let mut secured = 0;
+    for round in 0..600 {
+        let mut h = Harness::tls_offered(SmtpConfig {
+            max_errors: rng.below(60),
+            max_command_line: rng.below(600),
+            ..config()
+        });
+        let len = rng.below(6000);
+        let mut input = Vec::new();
+        while input.len() < len {
+            match rng.below(4) {
+                0 => {
+                    let n = rng.below(40);
+                    input.extend(any_bytes(&mut rng, n));
+                }
+                1 => input.extend(near_smtp(&mut rng, 40)),
+                _ => input.extend_from_slice(LINES[rng.below(LINES.len())]),
+            }
+        }
+        let mut output = String::new();
+        let mut open = Vec::new();
+        let mut finished = false;
+        for piece in pieces(&mut rng, &input, 400) {
+            feed(&mut h, piece);
+            // A handshake finishes sooner or later, or never.
+            if h.server.is_starting_tls() && rng.below(3) != 0 {
+                h.finish_tls();
+                finished = true;
+            }
+            answer_at_random(&mut h, &mut rng, &mut open);
+            output.push_str(&h.read());
+            if rng.below(8) == 0 {
+                h.now += rng.next() % (120 * SECOND);
+                h.drive();
+            }
+        }
+        wind_down(&mut h, &mut open, &mut output);
+        reply_lines(&output);
+        assert!(output.starts_with(GREETING), "round {round}");
+        secured += usize::from(finished);
+    }
+    // Enough sessions went on over TLS for the test to mean something.
+    assert!(secured >= 100, "{secured} sessions went on over TLS");
+}
+
+#[test]
 fn damaged_sessions_never_panic() {
     let mut rng = Rng(0x0123_4567_89ab_cdef);
     for round in 0..600 {

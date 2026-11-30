@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::mem;
 use std::net::Shutdown;
+use std::sync::Arc;
 
 use mio::net::TcpStream;
 use zr_core::Nanos;
@@ -11,7 +13,7 @@ use zr_gateway::{
     Carrier, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead, StreamError, StreamId,
     StreamKind,
 };
-use zr_transport::ByteLink;
+use zr_transport::{ByteLink, LinkLimits, TlsLink, rustls};
 
 /// How much is read from a socket at a time.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
@@ -39,8 +41,22 @@ pub(crate) enum Phase {
     Handshake(Option<Choice>),
     /// A carrier runs the connection.
     Running(Box<dyn Carrier>),
+    /// The carrier asked for TLS on its plain connection, and waits while
+    /// the link, turned into TLS, does its handshake.
+    Upgrading(Box<dyn Carrier>),
     /// No carrier runs it. Waiting for the link to flush and close.
     Closing,
+}
+
+/// Whether a plain connection can turn into TLS, as STARTTLS asks.
+pub(crate) enum Upgrade {
+    /// It cannot.
+    No,
+    /// It can, with this configuration.
+    Offered(Arc<rustls::ServerConfig>),
+    /// The carrier has asked for it. The link turns once everything
+    /// written before has been sent.
+    Asked(Arc<rustls::ServerConfig>),
 }
 
 /// A connection as its carrier sees it: the link, with the events the edge
@@ -48,6 +64,7 @@ pub(crate) enum Phase {
 pub(crate) struct Held<'a> {
     pub(crate) link: &'a mut (dyn ByteLink + Send),
     pub(crate) events: &'a mut VecDeque<ConnEvent>,
+    pub(crate) upgrade: &'a mut Upgrade,
 }
 
 impl Connection for Held<'_> {
@@ -72,6 +89,10 @@ impl Connection for Held<'_> {
     }
 
     fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<StreamRead, StreamError> {
+        // What the plain link still holds came before TLS: it is never read.
+        if matches!(self.upgrade, Upgrade::Asked(_)) {
+            return Ok(StreamRead::Blocked);
+        }
         self.link.read(stream, buf)
     }
 
@@ -94,6 +115,23 @@ impl Connection for Held<'_> {
     fn close(&mut self, code: u64, reason: &[u8]) {
         self.link.close(code, reason)
     }
+
+    fn can_start_tls(&self) -> bool {
+        matches!(self.upgrade, Upgrade::Offered(_))
+    }
+
+    fn start_tls(&mut self) -> bool {
+        match mem::replace(self.upgrade, Upgrade::No) {
+            Upgrade::Offered(config) => {
+                *self.upgrade = Upgrade::Asked(config);
+                true
+            }
+            other => {
+                *self.upgrade = other;
+                false
+            }
+        }
+    }
 }
 
 /// One TCP connection.
@@ -101,8 +139,11 @@ pub(crate) struct Conn {
     pub(crate) socket: TcpStream,
     pub(crate) link: Box<dyn ByteLink + Send>,
     pub(crate) phase: Phase,
-    /// Events read from the link while choosing a carrier.
+    /// Events read from the link while choosing a carrier, or while it
+    /// turned into TLS.
     pub(crate) held: VecDeque<ConnEvent>,
+    /// Whether the link can turn into TLS.
+    pub(crate) upgrade: Upgrade,
     pub(crate) state: ConnState,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
@@ -137,6 +178,7 @@ impl Conn {
             link,
             phase,
             held: VecDeque::new(),
+            upgrade: Upgrade::No,
             state,
             readable: true,
             writable: true,
@@ -155,6 +197,11 @@ impl Conn {
     /// Reads what the socket has, up to a budget, into the link or the sniff
     /// buffer. Returns whether anything arrived.
     pub(crate) fn read_socket(&mut self, buf: &mut [u8], now: Nanos) -> bool {
+        // Once TLS has been asked for, what the client sends is for the TLS
+        // link to come. It waits in the socket until then.
+        if matches!(self.upgrade, Upgrade::Asked(_)) {
+            return false;
+        }
         let mut budget = READ_BUDGET;
         let mut any = false;
         while self.readable && !self.read_eof && budget > 0 {
@@ -250,6 +297,45 @@ impl Conn {
         taken
     }
 
+    /// Turns the link into TLS once the carrier has asked for it and
+    /// everything written before has been sent, as STARTTLS asks (RFC 3207).
+    /// What the plain link had read and the carrier had not goes with it.
+    /// From the asking on, the connection has until `deadline` to finish
+    /// the handshake. Returns whether the link was turned.
+    pub(crate) fn upgrade(&mut self, limits: LinkLimits, deadline: Nanos) -> bool {
+        let Upgrade::Asked(config) = &self.upgrade else {
+            return false;
+        };
+        if !matches!(self.phase, Phase::Running(_)) {
+            return false;
+        }
+        self.hard_deadline.get_or_insert(deadline);
+        if self.closing || self.link.wants_shutdown() || !self.flushed() {
+            return false;
+        }
+        let config = config.clone();
+        self.upgrade = Upgrade::No;
+        match TlsLink::with_limits(config, self.link.info().clone(), limits) {
+            Ok(link) => {
+                self.link = Box::new(link);
+                self.held.clear();
+                if self.read_eof {
+                    self.link.feed_eof();
+                }
+                self.phase = match mem::replace(&mut self.phase, Phase::Closing) {
+                    Phase::Running(carrier) => Phase::Upgrading(carrier),
+                    other => other,
+                };
+                self.carrier_due = None;
+                true
+            }
+            Err(_) => {
+                self.link.close(1, b"TLS could not start");
+                false
+            }
+        }
+    }
+
     /// Whether everything handed to the socket has been written.
     pub(crate) fn flushed(&self) -> bool {
         self.out_at == self.out.len() && !self.link.has_output()
@@ -270,7 +356,7 @@ impl Conn {
             Phase::Running(carrier) => carrier.is_done(),
             Phase::Closing => true,
             Phase::Sniff(_) => self.read_eof,
-            Phase::Handshake(_) => false,
+            Phase::Handshake(_) | Phase::Upgrading(_) => false,
         }
     }
 }

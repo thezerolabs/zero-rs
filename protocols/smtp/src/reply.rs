@@ -9,6 +9,9 @@ use zr_core::{Position, Refusal, RefusalCode};
 /// The longest reply line, counting its CRLF (RFC 5321 section 4.5.3.1.5).
 const MAX_LINE: usize = 512;
 
+/// The answer to STARTTLS. TLS starts once it has been sent (RFC 3207
+/// section 4).
+pub(crate) const TLS_READY: &[u8] = b"220 2.0.0 Ready to start TLS\r\n";
 pub(crate) const OK: &[u8] = b"250 2.0.0 OK\r\n";
 pub(crate) const SENDER_OK: &[u8] = b"250 2.1.0 OK\r\n";
 pub(crate) const RECIPIENT_OK: &[u8] = b"250 2.1.5 OK\r\n";
@@ -138,6 +141,7 @@ mod tests {
     #[test]
     fn the_fixed_replies_are_well_formed() {
         for reply in [
+            TLS_READY,
             OK,
             SENDER_OK,
             RECIPIENT_OK,

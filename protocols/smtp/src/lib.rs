@@ -41,8 +41,8 @@
 //! # AUTH
 //!
 //! AUTH (RFC 4954) is offered on a connection that is encrypted, as
-//! [`ConnInfo::is_secure`](zr_gateway::ConnInfo::is_secure) tells, and on
-//! no other. Its mechanisms are PLAIN (RFC 4616), OAUTHBEARER (RFC 7628) and
+//! [`ConnInfo::is_secure`](zr_gateway::ConnInfo::is_secure) tells, from the
+//! start or once STARTTLS has done its work, and on no other. Its mechanisms are PLAIN (RFC 4616), OAUTHBEARER (RFC 7628) and
 //! XOAUTH2, the older form of OAUTHBEARER that mail clients still use. The
 //! password of PLAIN, or the bearer token of the other two, is the
 //! credential of the session: it goes with the request to store each
@@ -81,19 +81,44 @@
 //! * Where AUTH is not offered, it is answered with 502, MAIL has no AUTH
 //!   parameter, and every message goes with no credential.
 //!
+//! # STARTTLS
+//!
+//! STARTTLS (RFC 3207) is offered on a plain connection that can turn into
+//! TLS, as
+//! [`Connection::can_start_tls`](zr_gateway::Connection::can_start_tls)
+//! tells: in the server, one on a plain SMTP listener where the server has
+//! a certificate.
+//!
+//! * STARTTLS takes no parameters: with any it is answered with 501. Inside
+//!   a mail transaction it is answered with 503. It may come before EHLO.
+//! * It is answered with `220 2.0.0 Ready to start TLS`, and once that has
+//!   been written the connection turns into TLS. Nothing the client sent
+//!   after STARTTLS in the clear is ever taken as a command, even if it came
+//!   with STARTTLS in one packet (CVE-2011-0411): what has arrived is thrown
+//!   away, and what comes later is for the TLS handshake.
+//! * Once the handshake is over the session starts again, as RFC 3207
+//!   section 4.2 has it: the name given with HELO or EHLO and any message
+//!   being put together are forgotten, and the client says EHLO again. The
+//!   server does not greet it again. EHLO then announces AUTH and not
+//!   STARTTLS, and STARTTLS is answered with 503. The commands turned down
+//!   before still count towards [`SmtpConfig::max_errors`].
+//! * A handshake that fails ends the connection, and so does one that has
+//!   not finished [`SmtpConfig::command_timeout`] after the 220. Nothing is
+//!   said then, nor when the server shuts down during the handshake: there
+//!   is no way left to say it.
+//!
 //! # How it behaves
 //!
 //! * The server greets with 220 and takes HELO, EHLO, MAIL, RCPT, DATA,
-//!   RSET, NOOP, QUIT and VRFY, and AUTH where it is offered. EHLO announces
-//!   SIZE with the limit, 8BITMIME, PIPELINING, `AUTH PLAIN OAUTHBEARER
-//!   XOAUTH2` where AUTH is offered, and ENHANCEDSTATUSCODES. VRFY is
-//!   answered with 252, a command that is not offered (EXPN, HELP, STARTTLS,
+//!   RSET, NOOP, QUIT and VRFY, and STARTTLS and AUTH where they are
+//!   offered. EHLO announces SIZE with the limit, 8BITMIME, PIPELINING,
+//!   STARTTLS where it is offered, `AUTH PLAIN OAUTHBEARER XOAUTH2` where
+//!   AUTH is offered, and ENHANCEDSTATUSCODES. VRFY is answered with 252, a
+//!   command that is not offered (EXPN, HELP, STARTTLS where it never was,
 //!   AUTH where the connection is not encrypted, and the obsolete SEND,
 //!   SOML, SAML and TURN) with 502, an unknown one with 500, malformed
 //!   arguments with 501, an unknown MAIL or RCPT parameter with 555, and a
 //!   command out of order with 503.
-//! * STARTTLS is not offered. Encryption is the business of the listener
-//!   that hands the carrier its connection.
 //! * Every reply but the greeting, the replies to HELO and EHLO, the 354
 //!   and the 334 carries an enhanced status code, whether the client said
 //!   EHLO or HELO.
