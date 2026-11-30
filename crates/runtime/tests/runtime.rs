@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -1505,4 +1505,95 @@ fn the_defaults_are_sane() {
         "an edge can fill a partition's queue"
     );
     assert!(cfg.snapshot_on_shutdown);
+}
+
+/// A sink that, on partition 0, does not return from a delivery until it is
+/// let go. On other partitions it takes everything at once.
+struct Stuck {
+    partition: PartitionId,
+    entered: Arc<AtomicBool>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Sink for Stuck {
+    fn name(&self) -> &str {
+        "stuck"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(Lsn::ZERO)
+    }
+
+    fn deliver(&mut self, _batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if self.partition == 0 {
+            self.entered.store(true, Ordering::SeqCst);
+            let (open, cond) = &*self.gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cond.wait(open).unwrap();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lets a [`Stuck`] sink go when dropped, so that a failed test still shuts
+/// its runtime down.
+struct LetGo(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        let (open, cond) = &*self.0;
+        *open.lock().unwrap() = true;
+        cond.notify_all();
+    }
+}
+
+#[test]
+fn a_follower_that_is_stuck_holds_up_no_other_partition_by_default() {
+    let views: Vec<MemViewStore> = (0..2).map(|_| MemViewStore::new()).collect();
+    let entered = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let runtime = {
+        let views = views.clone();
+        let (entered, gate) = (entered.clone(), gate.clone());
+        Runtime::builder(Ledger)
+            .partitions(2)
+            .storage(DirStorage::new(disk().dir("data")))
+            .view(move |partition| {
+                Ok((
+                    Box::new(Deposits) as Box<dyn Projection<Ledger>>,
+                    Box::new(views[partition as usize].clone()) as _,
+                ))
+            })
+            .sink(move |partition| {
+                Box::new(Stuck {
+                    partition,
+                    entered: entered.clone(),
+                    gate: gate.clone(),
+                })
+            })
+            .start()
+            .unwrap()
+    };
+    let _let_go = LetGo(gate);
+    let handle = runtime.handle();
+    accepted(
+        handle
+            .command(key_for(&handle, 0), Command::Deposit(1))
+            .wait(),
+    );
+    wait_for("the sink of partition 0 to be stuck", || {
+        entered.load(Ordering::SeqCst)
+    });
+    let at = accepted(
+        handle
+            .command(key_for(&handle, 1), Command::Deposit(2))
+            .wait(),
+    )
+    .0;
+    let view = handle.view("deposits").expect("the view is there");
+    wait_for("the view of partition 1 to catch up", || {
+        view.checkpoint(1).unwrap() >= at.lsn
+    });
 }

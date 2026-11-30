@@ -33,6 +33,11 @@ type MakeView<A> =
     Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
 type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
 
+/// The most follower threads `follower_threads: 0` gives: one for each
+/// partition up to this many. A thread that has caught up wakes every
+/// `follower_idle` to look again, so each one costs a little even at rest.
+const AUTO_FOLLOWER_THREADS: usize = 4;
+
 /// Sets a runtime up. Made by [`Runtime::builder`].
 pub struct Builder<A: App, H: Hooks<A> = ()> {
     app: Arc<A>,
@@ -174,8 +179,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.edge_queue < 4 * (cfg.partitions as usize + 1) {
             return bad("edge_queue must be at least four times the number of partitions plus one");
         }
-        if cfg.intake_burst == 0 || cfg.follower_threads == 0 || cfg.max_edges == 0 {
-            return bad("intake_burst, follower_threads and max_edges must be at least one");
+        if cfg.intake_burst == 0 || cfg.max_edges == 0 {
+            return bad("intake_burst and max_edges must be at least one");
         }
         let Some(storage) = storage else {
             return bad("no storage was given: call dir(), memory() or storage()");
@@ -314,7 +319,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     .map_err(thread)?;
             runtime.partitions.push(handle);
         }
-        let threads = shared.cfg.follower_threads;
+        let threads = match shared.cfg.follower_threads {
+            0 => (shared.cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
+            threads => threads,
+        };
         let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
         for (at, part) in followers.into_iter().enumerate() {
             if !part.is_empty() {

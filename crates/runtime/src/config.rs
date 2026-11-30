@@ -44,7 +44,10 @@ pub struct RuntimeConfig {
     /// Take a snapshot of every partition when the runtime shuts down, so
     /// that the next start has little to replay.
     pub snapshot_on_shutdown: bool,
-    /// How many threads run the followers: snapshots, views and sinks.
+    /// How many threads run the followers: snapshots, views and sinks. The
+    /// followers of one partition share a thread, so a follower that is
+    /// slow holds up only the partitions on its thread. Zero, the default,
+    /// means one thread for each partition, up to four.
     pub follower_threads: usize,
     /// How long a follower thread sleeps when it has caught up.
     pub follower_idle: Duration,
@@ -72,7 +75,7 @@ impl Default for RuntimeConfig {
             pin_from: None,
             snapshot_every: 100_000,
             snapshot_on_shutdown: true,
-            follower_threads: 1,
+            follower_threads: 0,
             follower_idle: Duration::from_millis(1),
             blob_queue: 1024,
             max_blob: 64 << 20,
