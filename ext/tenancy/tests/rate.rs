@@ -1,6 +1,7 @@
 //! The rate-limit check as the gateway runs it, over time the tests inject.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
 use zero_rs_tenancy::rate::{DEFAULT_MAX_BUCKETS, MAX_BUCKETS};
 use zero_rs_tenancy::{Limit, RateLimit, Scope, TenantCheck};
@@ -42,6 +43,25 @@ fn send_as(check: &mut RateLimit, tenant: &str, principal: &str, now: Nanos) -> 
         &mut message(tenant.as_bytes(), principal.as_bytes()),
         now,
     )
+}
+
+/// One message from `principal` of `tenant`, sent from `peer`, at `now`.
+fn send_from(
+    check: &mut RateLimit,
+    tenant: &str,
+    principal: &str,
+    peer: &str,
+    now: Nanos,
+) -> Verdict {
+    let mut conn = ConnInfo::memory(1);
+    conn.peer = peer.parse().unwrap();
+    let ctx = CheckCtx {
+        conn: &conn,
+        now,
+        wall: Timestamp(0),
+    };
+    let mut message = message(tenant.as_bytes(), principal.as_bytes());
+    check.check(&mut message, &ctx)
 }
 
 fn passes(verdict: Verdict) -> bool {
@@ -267,6 +287,136 @@ fn per_principal_buckets() {
 }
 
 #[test]
+fn senders_without_a_principal_are_counted_by_address() {
+    let mut check = RateLimit::new(Limit::new(1, 1)).scope(Scope::Principal);
+    // One client with no principal uses up its bucket, from any port...
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.1:1000",
+        0
+    )));
+    let refused = send_from(&mut check, "acme", "", "192.0.2.1:2000", 0);
+    assert_eq!(hint(refused), 1_000);
+    // ...and another client is not held back by it.
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.2:1000",
+        0
+    )));
+    // An IPv4 client seen through an IPv6 socket is the same client.
+    let refused = send_from(&mut check, "acme", "", "[::ffff:192.0.2.1]:1000", 0);
+    assert_eq!(hint(refused), 1_000);
+    // The addresses of one IPv6 /64 are one client.
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "[2001:db8:0:1::1]:1000",
+        0
+    )));
+    let refused = send_from(&mut check, "acme", "", "[2001:db8:0:1:ff::2]:1000", 0);
+    assert_eq!(hint(refused), 1_000);
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "[2001:db8:0:2::1]:1000",
+        0
+    )));
+    // The same address under another tenant, or with a principal, is
+    // counted apart.
+    assert!(passes(send_from(
+        &mut check,
+        "globex",
+        "",
+        "192.0.2.1:1000",
+        0
+    )));
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "alice",
+        "192.0.2.1:1000",
+        0
+    )));
+    // A principal has one bucket, from whatever address it sends.
+    let refused = send_from(&mut check, "acme", "alice", "192.0.2.9:1000", 0);
+    assert_eq!(hint(refused), 1_000);
+    assert_eq!(check.buckets(), 6);
+
+    // In the tenant scope the bucket is the tenant's, whoever sends.
+    let mut check = RateLimit::new(Limit::new(1, 1));
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.1:1000",
+        0
+    )));
+    assert!(!passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.2:1000",
+        0
+    )));
+    assert!(!passes(send_from(
+        &mut check,
+        "acme",
+        "bob",
+        "192.0.2.3:1000",
+        0
+    )));
+    assert_eq!(check.buckets(), 1);
+}
+
+#[test]
+fn senders_without_a_principal_never_take_the_places_of_principals() {
+    let mut check = RateLimit::new(Limit::new(1, 1))
+        .scope(Scope::Principal)
+        .max_buckets(2);
+    // Two hosts without a principal fill the buckets kept for them, so a
+    // third is turned away for now...
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.1:1000",
+        0
+    )));
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "",
+        "192.0.2.2:1000",
+        0
+    )));
+    let refused = send_from(&mut check, "acme", "", "192.0.2.3:1000", 0);
+    assert_eq!(hint(refused), 1_000);
+    // ...but principals still find places of their own.
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "alice",
+        "192.0.2.1:1000",
+        0
+    )));
+    assert!(passes(send_from(
+        &mut check,
+        "acme",
+        "bob",
+        "192.0.2.3:1000",
+        0
+    )));
+    assert_eq!(check.buckets(), 4);
+    assert_eq!(check.bucket_limit(), 2);
+}
+
+#[test]
 fn messages_without_a_tenant_share_one_bucket() {
     let mut check = RateLimit::new(Limit::new(1, 2));
     assert!(passes(send_as(&mut check, "", "alice", 0)));
@@ -368,19 +518,34 @@ fn senders_that_take_turns_cannot_reset_their_buckets() {
 
 #[test]
 fn a_flood_of_senders_never_grows_the_table_past_its_limit() {
+    // Every message comes from someone new: a principal, or a quarter of
+    // the time a host without one. Each kind has 64 buckets.
     let mut check = RateLimit::new(Limit::new(1, 1))
         .scope(Scope::Principal)
         .max_buckets(64);
     let mut rng = Rng::new(0x4A7E_0002);
+    let mut conn = ConnInfo::memory(1);
     for now in 0..50_000u64 {
-        let mut principal = vec![0u8; rng.below(256) as usize];
+        let len = match rng.below(4) {
+            0 => 0,
+            _ => 1 + rng.below(255) as usize,
+        };
+        let mut principal = vec![0u8; len];
         rng.fill(&mut principal);
         let mut tenant = vec![0u8; rng.below(256) as usize];
         rng.fill(&mut tenant);
-        run(&mut check, &mut message(&tenant, &principal), now);
-        assert!(check.buckets() <= 64);
+        let mut address = [0u8; 16];
+        rng.fill(&mut address);
+        conn.peer = SocketAddr::from((address, 443));
+        let ctx = CheckCtx {
+            conn: &conn,
+            now,
+            wall: Timestamp(0),
+        };
+        check.check(&mut message(&tenant, &principal), &ctx);
+        assert!(check.buckets() <= 2 * 64);
     }
-    assert_eq!(check.buckets(), 64);
+    assert_eq!(check.buckets(), 2 * 64);
 }
 
 #[test]

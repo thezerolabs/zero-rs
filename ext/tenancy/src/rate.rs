@@ -17,6 +17,7 @@
 //! and is the only one drawing from the bucket is let through.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use zr_core::{Nanos, Refusal, RefusalCode};
@@ -311,13 +312,21 @@ impl Table {
 ///
 /// # Whose bucket
 ///
-/// With [`Scope::Tenant`], the default, there is one bucket for each tenant.
-/// With [`Scope::Principal`] there is one for each principal within each
-/// tenant, so the same principal name under two tenants is counted twice.
-/// Messages without a tenant, or without a principal, share the bucket of
-/// the empty name. A tenant or principal longer than 255 bytes is refused
-/// with [`RefusalCode::Forbidden`] rather than counted, which keeps the
-/// table's memory bounded.
+/// With [`Scope::Tenant`], the default, there is one bucket for each tenant,
+/// and messages without a tenant share one. With [`Scope::Principal`] there
+/// is one for each principal within each tenant, so the same principal name
+/// under two tenants is counted twice.
+///
+/// In the principal scope, a message without a principal is counted by the
+/// address it came from instead, within its tenant: all of an IPv4 address,
+/// or the first 64 bits of an IPv6 address, since one host can take any
+/// number of addresses within its /64. So one client without a principal
+/// cannot use up the limit of every other. Clients behind one NAT or proxy
+/// share a bucket, and a server behind a proxy sees the proxy's address.
+///
+/// A tenant or principal longer than 255 bytes is refused with
+/// [`RefusalCode::Forbidden`] rather than counted, which keeps the table's
+/// memory bounded.
 ///
 /// The limit is the one given to [`new`](RateLimit::new), unless the
 /// message's tenant has one of its own from
@@ -327,6 +336,10 @@ impl Table {
 /// # Bounds
 ///
 /// The check keeps at most [`max_buckets`](RateLimit::max_buckets) buckets.
+/// In the principal scope it keeps as many again for senders without a
+/// principal, apart from the others, so that however many hosts send
+/// without one, they never take or hold a principal's place.
+///
 /// When a new sender arrives and the table is full, it takes the place of a
 /// bucket that has filled up again. Such a bucket holds nothing a new one
 /// would not, so its sender loses nothing by it, and gains nothing if it
@@ -357,8 +370,11 @@ pub struct RateLimit {
     default: Limit,
     overrides: BTreeMap<Vec<u8>, Limit>,
     scope: Scope,
+    /// The buckets of tenants, or of principals.
     table: Table,
-    /// Where the key of a principal's bucket is put together.
+    /// In the principal scope, the buckets of senders without a principal.
+    hosts: Table,
+    /// Where the key of a principal's or a host's bucket is put together.
     scratch: Vec<u8>,
 }
 
@@ -371,6 +387,7 @@ impl RateLimit {
             overrides: BTreeMap::new(),
             scope: Scope::Tenant,
             table: Table::new(DEFAULT_MAX_BUCKETS),
+            hosts: Table::new(DEFAULT_MAX_BUCKETS),
             scratch: Vec::new(),
         }
     }
@@ -379,15 +396,17 @@ impl RateLimit {
     /// forgotten.
     pub fn scope(mut self, scope: Scope) -> RateLimit {
         self.scope = scope;
-        self.table = Table::new(self.table.max);
+        self.forget();
         self
     }
 
     /// Sets how many buckets are kept, from 1 to [`MAX_BUCKETS`]; a number
-    /// outside that range is brought into it. Any buckets already filled are
-    /// forgotten.
+    /// outside that range is brought into it. In the principal scope, as
+    /// many again are kept for senders without a principal. Any buckets
+    /// already filled are forgotten.
     pub fn max_buckets(mut self, max: usize) -> RateLimit {
         self.table = Table::new(max);
+        self.hosts = Table::new(max);
         self
     }
 
@@ -406,8 +425,14 @@ impl RateLimit {
             return Err(ConfigError::Full);
         }
         self.overrides.insert(tenant, limit);
-        self.table = Table::new(self.table.max);
+        self.forget();
         Ok(self)
+    }
+
+    /// Empties both tables, keeping their size.
+    fn forget(&mut self) {
+        self.table = Table::new(self.table.max);
+        self.hosts = Table::new(self.hosts.max);
     }
 
     /// The limit that applies to `tenant`: its own if it has one, otherwise
@@ -416,14 +441,27 @@ impl RateLimit {
         self.overrides.get(tenant).copied().unwrap_or(self.default)
     }
 
-    /// The number of buckets held right now.
+    /// The number of buckets held right now, for principals and for hosts
+    /// together.
     pub fn buckets(&self) -> usize {
-        self.table.buckets.len()
+        self.table.buckets.len() + self.hosts.buckets.len()
     }
 
-    /// The most buckets held at once.
+    /// The most buckets held at once for tenants or principals. In the
+    /// principal scope, as many again may be held for senders without a
+    /// principal.
     pub fn bucket_limit(&self) -> usize {
         self.table.max
+    }
+}
+
+/// Adds to `key` the part of `ip` that stands for one host: all of an IPv4
+/// address, or the first 64 bits of an IPv6 one. An IPv4 address written as
+/// IPv6 counts as IPv4.
+fn push_host(key: &mut Vec<u8>, ip: IpAddr) {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => key.extend_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => key.extend_from_slice(&ip.octets()[..8]),
     }
 }
 
@@ -443,24 +481,30 @@ impl Check for RateLimit {
         if tenant.len() > MAX_TENANT_LEN {
             return refuse(RefusalCode::Forbidden, DETAIL_TOO_LONG, 0);
         }
-        let key = match self.scope {
-            Scope::Tenant => tenant,
+        let (key, table) = match self.scope {
+            Scope::Tenant => (tenant, &mut self.table),
             Scope::Principal => {
                 let principal = &message.principal[..];
                 if principal.len() > MAX_PRINCIPAL_LEN {
                     return refuse(RefusalCode::Forbidden, DETAIL_TOO_LONG, 0);
                 }
                 // The tenant's length comes first, so no two pairs of names
-                // put together the same key.
+                // put together the same key. A sender without a principal is
+                // known by its address, in a table of its own.
                 self.scratch.clear();
                 self.scratch.push(tenant.len() as u8);
                 self.scratch.extend_from_slice(tenant);
-                self.scratch.extend_from_slice(principal);
-                &self.scratch[..]
+                if principal.is_empty() {
+                    push_host(&mut self.scratch, ctx.conn.peer.ip());
+                    (&self.scratch[..], &mut self.hosts)
+                } else {
+                    self.scratch.extend_from_slice(principal);
+                    (&self.scratch[..], &mut self.table)
+                }
             }
         };
         let (default, overrides) = (self.default, &self.overrides);
-        let made = self.table.bucket(key, ctx.now, || {
+        let made = table.bucket(key, ctx.now, || {
             overrides.get(tenant).copied().unwrap_or(default)
         });
         let bucket = match made {
