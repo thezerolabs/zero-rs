@@ -43,6 +43,10 @@ const NANOS_PER_MILLI: u64 = 1_000_000;
 /// The index that stands for "no bucket" in the list of buckets by age.
 const NIL: u32 = u32::MAX;
 
+/// How many buckets are looked at for one that has filled up again, when a
+/// new sender needs a place in a full table.
+const LOOK_AT: usize = 8;
+
 /// What a client is told when it is over its limit.
 const DETAIL_LIMITED: &str = "rate limit exceeded";
 /// What a client is told when its tenant or principal is too long to count.
@@ -148,6 +152,15 @@ impl Bucket {
             Take::Wait(self.limit.wait_ms(TOKEN - self.level))
         }
     }
+
+    /// How far the bucket is from full at `now`, in billionths of a token:
+    /// zero once it has filled up again. A clock that goes backwards adds
+    /// nothing.
+    fn shortfall(&self, now: Nanos) -> u64 {
+        let elapsed = now.saturating_sub(self.seen);
+        let refilled = self.level as u128 + elapsed as u128 * self.limit.per_second as u128;
+        (self.limit.capacity() as u128).saturating_sub(refilled) as u64
+    }
 }
 
 /// A bounded set of buckets, with a list of them from the most to the least
@@ -174,36 +187,82 @@ impl Table {
 
     /// The bucket for `key`, now the most recently used. If there is none,
     /// a full one is made with the limit `limit` returns; if the table is
-    /// full, it takes the place of the least recently used bucket.
-    fn bucket(&mut self, key: &[u8], now: Nanos, limit: impl FnOnce() -> Limit) -> &mut Bucket {
+    /// full, it takes the place of a bucket that has filled up again, as
+    /// [`Table::reclaim`] finds one. If it finds none, no bucket is made and
+    /// the error is the hint for the sender, in milliseconds.
+    fn bucket(
+        &mut self,
+        key: &[u8],
+        now: Nanos,
+        limit: impl FnOnce() -> Limit,
+    ) -> Result<&mut Bucket, u32> {
         let at = match self.index.get(key) {
             Some(&at) => {
                 self.unlink(at);
                 at
             }
-            None => self.insert(key, now, limit()),
+            None => self.insert(key, now, limit)?,
         };
         self.link_newest(at);
-        &mut self.buckets[at as usize]
+        Ok(&mut self.buckets[at as usize])
     }
 
     /// Stores a full bucket for `key`, not yet in the list, and returns
-    /// where it is.
-    fn insert(&mut self, key: &[u8], now: Nanos, limit: Limit) -> u32 {
-        let key: Arc<[u8]> = Arc::from(key);
-        let bucket = Bucket::new(Arc::clone(&key), limit, now);
-        let at = if self.buckets.len() < self.max {
-            self.buckets.push(bucket);
-            (self.buckets.len() - 1) as u32
+    /// where it is, or the hint if a full table has no place for it.
+    fn insert(
+        &mut self,
+        key: &[u8],
+        now: Nanos,
+        limit: impl FnOnce() -> Limit,
+    ) -> Result<u32, u32> {
+        let place = if self.buckets.len() < self.max {
+            None
         } else {
-            let at = self.oldest;
-            self.unlink(at);
-            let old = std::mem::replace(&mut self.buckets[at as usize], bucket);
-            self.index.remove(&old.key);
-            at
+            Some(self.reclaim(now)?)
+        };
+        let key: Arc<[u8]> = Arc::from(key);
+        let bucket = Bucket::new(Arc::clone(&key), limit(), now);
+        let at = match place {
+            None => {
+                self.buckets.push(bucket);
+                (self.buckets.len() - 1) as u32
+            }
+            Some(at) => {
+                let old = std::mem::replace(&mut self.buckets[at as usize], bucket);
+                self.index.remove(&old.key);
+                at
+            }
         };
         self.index.insert(key, at);
-        at
+        Ok(at)
+    }
+
+    /// Finds a bucket that has filled up again and takes it out of the
+    /// list. Such a bucket holds nothing a new one would not, so giving it
+    /// up lets nobody off anything. Up to [`LOOK_AT`] buckets are looked at,
+    /// from the one used longest ago, and each one passed over goes to the
+    /// head of the list, so that the next search looks at others.
+    ///
+    /// If none of them has filled up, the error is the hint for the sender
+    /// who needs the place: the milliseconds until the first of them will
+    /// have, or zero if none of them ever will.
+    fn reclaim(&mut self, now: Nanos) -> Result<u32, u32> {
+        let mut hint = 0;
+        for _ in 0..self.buckets.len().min(LOOK_AT) {
+            let at = self.oldest;
+            let bucket = &self.buckets[at as usize];
+            let shortfall = bucket.shortfall(now);
+            let wait = bucket.limit.wait_ms(shortfall);
+            self.unlink(at);
+            if shortfall == 0 {
+                return Ok(at);
+            }
+            if wait > 0 && (hint == 0 || wait < hint) {
+                hint = wait;
+            }
+            self.link_newest(at);
+        }
+        Err(hint)
     }
 
     /// Takes a bucket out of the list.
@@ -268,10 +327,22 @@ impl Table {
 /// # Bounds
 ///
 /// The check keeps at most [`max_buckets`](RateLimit::max_buckets) buckets.
-/// When a new sender arrives and the table is full, the bucket that has gone
-/// longest without a message is replaced. If that sender comes back later it
-/// starts with a full bucket, so a table that is too small makes the limit
-/// more generous, never stricter.
+/// When a new sender arrives and the table is full, it takes the place of a
+/// bucket that has filled up again. Such a bucket holds nothing a new one
+/// would not, so its sender loses nothing by it, and gains nothing if it
+/// comes back: no sender is ever let off what it owes. The check looks at no
+/// more than eight buckets, oldest first, and moves each one it passes over
+/// to the back of the line, so that the next search looks at others. If
+/// none of them has filled up, the new sender is refused with
+/// [`RefusalCode::RateLimited`], and `retry_after_ms` says when the first of
+/// them will have.
+///
+/// So a table too small for its senders turns new ones away for a while, but
+/// never lets anyone send more than the limit. An emptied bucket fills up
+/// again in `burst / per_second` seconds, so a sender holds on to its place
+/// for longer only by sending at close to its rate. With a rate of zero, a
+/// bucket that has been drawn from never fills up again, and keeps its place
+/// for good.
 ///
 /// # One instance per edge core
 ///
@@ -389,9 +460,13 @@ impl Check for RateLimit {
             }
         };
         let (default, overrides) = (self.default, &self.overrides);
-        let bucket = self.table.bucket(key, ctx.now, || {
+        let made = self.table.bucket(key, ctx.now, || {
             overrides.get(tenant).copied().unwrap_or(default)
         });
+        let bucket = match made {
+            Ok(bucket) => bucket,
+            Err(millis) => return refuse(RefusalCode::RateLimited, DETAIL_LIMITED, millis),
+        };
         match bucket.take(ctx.now) {
             Take::Pass => Verdict::Pass,
             Take::Wait(millis) => refuse(RefusalCode::RateLimited, DETAIL_LIMITED, millis),
@@ -576,8 +651,15 @@ mod tests {
         forward
     }
 
+    /// Uses the bucket for `key` without drawing from it, so that it stays
+    /// full.
     fn touch(table: &mut Table, key: &[u8], now: Nanos) {
-        table.bucket(key, now, || Limit::new(1, 1));
+        table.bucket(key, now, || Limit::new(1, 1)).unwrap();
+    }
+
+    /// Uses the bucket for `key` and draws one token from it.
+    fn draw(table: &mut Table, key: &[u8], now: Nanos, limit: Limit) -> Take {
+        table.bucket(key, now, || limit).unwrap().take(now)
     }
 
     #[test]
@@ -650,15 +732,93 @@ mod tests {
     #[test]
     fn a_replaced_bucket_keeps_nothing_of_the_old_one() {
         let mut table = Table::new(1);
-        let a = table.bucket(b"a", 0, || Limit::new(1, 2));
+        let a = table.bucket(b"a", 0, || Limit::new(1, 2)).unwrap();
         assert_eq!(a.take(0), Take::Pass);
         assert_eq!(a.take(0), Take::Pass);
         assert_eq!(a.take(0), Take::Wait(1000));
-        let b = table.bucket(b"b", 5, || Limit::new(7, 3));
+        // By two seconds "a" has filled up again, so "b" may have its place.
+        let b = table.bucket(b"b", 2 * SECOND, || Limit::new(7, 3)).unwrap();
         assert_eq!(b.limit, Limit::new(7, 3));
         assert_eq!(b.level, 3 * TOKEN);
-        assert_eq!(b.seen, 5);
+        assert_eq!(b.seen, 2 * SECOND);
         assert_eq!(&b.key[..], b"b");
+    }
+
+    #[test]
+    fn a_bucket_is_given_up_only_once_it_has_filled_up_again() {
+        let limit = Limit::new(1, 1);
+        let mut table = Table::new(2);
+        assert_eq!(draw(&mut table, b"a", 0, limit), Take::Pass);
+        touch(&mut table, b"b", 0);
+        // "a" was used longest ago but still owes a token, so "b" goes.
+        touch(&mut table, b"c", 1);
+        assert_eq!(order(&table), [b"c", b"a"]);
+        touch(&mut table, b"d", 2);
+        assert_eq!(order(&table), [b"d", b"a"]);
+        // A second after it was drawn from, "a" is full and may go.
+        touch(&mut table, b"e", SECOND);
+        assert_eq!(order(&table), [b"e", b"d"]);
+    }
+
+    #[test]
+    fn a_full_table_with_no_bucket_filled_up_has_no_place() {
+        let limit = Limit::new(10, 1);
+        let mut table = Table::new(2);
+        assert_eq!(draw(&mut table, b"a", 0, limit), Take::Pass);
+        assert_eq!(draw(&mut table, b"b", 20 * MILLI, limit), Take::Pass);
+        // "a" fills up at 100 ms and "b" at 120 ms.
+        let mut asked = false;
+        let refused = table.bucket(b"c", 50 * MILLI, || {
+            asked = true;
+            limit
+        });
+        assert_eq!(refused.err(), Some(50));
+        assert!(!asked, "no bucket was made");
+        assert_eq!(order(&table), [b"b", b"a"]);
+        assert_eq!(table.bucket(b"c", 99 * MILLI, || limit).err(), Some(1));
+        // Nothing of "a" or "b" was forgotten.
+        assert_eq!(draw(&mut table, b"b", 99 * MILLI, limit), Take::Wait(21));
+        touch(&mut table, b"c", 100 * MILLI);
+        assert_eq!(order(&table), [b"c", b"b"]);
+    }
+
+    #[test]
+    fn with_a_rate_of_zero_a_bucket_drawn_from_keeps_its_place() {
+        let limit = Limit::new(0, 1);
+        let mut table = Table::new(1);
+        assert_eq!(draw(&mut table, b"a", 0, limit), Take::Pass);
+        assert_eq!(table.bucket(b"b", u64::MAX, || limit).err(), Some(0));
+        assert_eq!(order(&table), [b"a"]);
+        // A bucket that never held anything is always full.
+        let mut table = Table::new(1);
+        assert_eq!(draw(&mut table, b"a", 0, Limit::new(0, 0)), Take::Wait(0));
+        touch(&mut table, b"b", 0);
+        assert_eq!(order(&table), [b"b"]);
+    }
+
+    #[test]
+    fn the_search_for_a_place_is_bounded_and_moves_on() {
+        let limit = Limit::new(1, 1);
+        let mut table = Table::new(10);
+        let keys: Vec<Vec<u8>> = (0..10u8).map(|i| vec![b'k', i]).collect();
+        for key in &keys[..LOOK_AT] {
+            assert_eq!(draw(&mut table, key, 0, limit), Take::Pass);
+        }
+        for key in &keys[LOOK_AT..] {
+            touch(&mut table, key, 0);
+        }
+        // The eight used longest ago all still owe a token. The search
+        // stops there, though two full buckets are held behind them.
+        assert_eq!(table.bucket(b"new", 1, || limit).err(), Some(1000));
+        assert_eq!(table.buckets.len(), 10);
+        // Those eight went to the end of the line, so the next search finds
+        // a full one at once.
+        touch(&mut table, b"new", 2);
+        assert_eq!(table.buckets.len(), 10);
+        let held = order(&table);
+        assert_eq!(held[0], b"new");
+        assert!(!held.contains(&keys[LOOK_AT]));
+        assert!(held.contains(&keys[LOOK_AT + 1]));
     }
 
     #[test]
@@ -666,10 +826,12 @@ mod tests {
         let mut table = Table::new(2);
         let mut asked = 0;
         for _ in 0..3 {
-            table.bucket(b"a", 0, || {
-                asked += 1;
-                Limit::new(1, 1)
-            });
+            table
+                .bucket(b"a", 0, || {
+                    asked += 1;
+                    Limit::new(1, 1)
+                })
+                .unwrap();
         }
         assert_eq!(asked, 1);
     }

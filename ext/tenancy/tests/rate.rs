@@ -319,26 +319,51 @@ fn the_bucket_table_is_bounded() {
     let mut check = RateLimit::new(Limit::new(1, 2)).max_buckets(3);
     assert_eq!(check.bucket_limit(), 3);
     // Three tenants use up their buckets, "a" first.
-    assert_eq!(drain(&mut check, "a", 1), 2);
-    assert_eq!(drain(&mut check, "b", 2), 2);
-    assert_eq!(drain(&mut check, "c", 3), 2);
+    assert_eq!(drain(&mut check, "a", 0), 2);
+    assert_eq!(drain(&mut check, "b", 100 * MILLI), 2);
+    assert_eq!(drain(&mut check, "c", 200 * MILLI), 2);
     assert_eq!(check.buckets(), 3);
 
-    // A fourth arrives: "a" has been idle for longest and is replaced.
-    assert!(passes(send(&mut check, "d", 4)));
+    // A fourth arrives at one second. Every bucket still owes something, so
+    // none is given up, and the fourth is turned away until "a" has filled
+    // up again, at two seconds.
+    assert_eq!(hint(send(&mut check, "d", SECOND)), 1_000);
     assert_eq!(check.buckets(), 3);
-    // "b" and "c" are still held, and still empty.
-    assert!(!passes(send(&mut check, "b", 5)));
-    assert!(!passes(send(&mut check, "c", 6)));
-    // "a" was forgotten: it starts again with a full bucket, and takes the
-    // place of "d", which is now the one idle for longest.
-    assert_eq!(drain(&mut check, "a", 7), 2);
+    // Nothing was forgotten: "b" and "c" hold what they had.
+    assert_eq!(hint(send(&mut check, "b", SECOND)), 100);
+    assert_eq!(hint(send(&mut check, "c", SECOND)), 200);
+
+    // At two seconds "a" is full again, and the fourth takes its place.
+    assert!(passes(send(&mut check, "d", 2 * SECOND)));
     assert_eq!(check.buckets(), 3);
-    assert!(!passes(send(&mut check, "b", 8)));
-    assert!(!passes(send(&mut check, "c", 9)));
-    // "d" comes back with a full bucket: had it been kept it would hold one.
-    assert_eq!(drain(&mut check, "d", 10), 2);
+    // "a" comes back. No bucket has filled up; "b" will first, at 2.1 s.
+    assert_eq!(hint(send(&mut check, "a", 2 * SECOND)), 100);
+    // Then "a" takes the place of "b" with a full bucket, which is what its
+    // own would have held by then.
+    assert_eq!(drain(&mut check, "a", 2_100 * MILLI), 2);
     assert_eq!(check.buckets(), 3);
+}
+
+#[test]
+fn senders_that_take_turns_cannot_reset_their_buckets() {
+    // Five senders take turns through a table of four buckets, one message
+    // every microsecond for a tenth of a second. A bucket holds two tokens
+    // and gains one a second, so none fills up again in that time and none
+    // can be given up: the four senders that have buckets send two messages
+    // each, and the fifth sends none.
+    let mut check = RateLimit::new(Limit::new(1, 2))
+        .scope(Scope::Principal)
+        .max_buckets(4);
+    let names = ["p0", "p1", "p2", "p3", "p4"];
+    let mut passed = 0;
+    for step in 0..100_000u64 {
+        let name = names[(step % 5) as usize];
+        if passes(send_as(&mut check, "acme", name, step * 1_000)) {
+            passed += 1;
+        }
+    }
+    assert_eq!(passed, 8, "{passed} messages passed");
+    assert_eq!(check.buckets(), 4);
 }
 
 #[test]
@@ -367,12 +392,14 @@ fn the_table_size_has_a_default_and_a_range() {
         RateLimit::new(limit).max_buckets(usize::MAX).bucket_limit(),
         MAX_BUCKETS
     );
-    // A table of one bucket still limits whoever holds it.
+    // A table of one bucket still limits whoever holds it, and keeps the
+    // bucket until it has filled up again.
     let mut check = RateLimit::new(limit).max_buckets(1);
     assert!(passes(send(&mut check, "a", 0)));
     assert!(!passes(send(&mut check, "a", 0)));
-    assert!(passes(send(&mut check, "b", 0)));
-    assert!(passes(send(&mut check, "a", 0)));
+    assert_eq!(hint(send(&mut check, "b", 0)), 1_000);
+    assert!(passes(send(&mut check, "b", SECOND)));
+    assert_eq!(hint(send(&mut check, "a", SECOND)), 1_000);
     assert_eq!(check.buckets(), 1);
 }
 
@@ -500,7 +527,10 @@ fn the_check_has_a_name() {
 }
 
 /// A second, plainer statement of what the check should do, to compare it
-/// with: buckets in a map, and the order of use in a list.
+/// with: buckets in a map, and the order of use in a list. When the table is
+/// full, a new sender may only have the place of a bucket that has filled up
+/// again. The check looks at up to eight buckets for one; these tables hold
+/// at most five, so the model looks at all of them.
 struct Model {
     limit: Limit,
     max: usize,
@@ -511,14 +541,46 @@ struct Model {
 }
 
 impl Model {
+    /// The hint for a bucket `short` billionths of a token below what it
+    /// needs.
+    fn wait(&self, short: u128) -> u32 {
+        if self.limit.per_second == 0 || self.limit.burst == 0 {
+            return 0;
+        }
+        let per_milli = self.limit.per_second as u128 * 1_000_000;
+        short.div_ceil(per_milli).max(1) as u32
+    }
+
     /// `None` for a pass, or the hint.
     fn send(&mut self, tenant: &[u8], now: Nanos) -> Option<u32> {
         const TOKEN: u128 = 1_000_000_000;
         let cap = self.limit.burst as u128 * TOKEN;
         if !self.buckets.contains_key(tenant) {
             if self.order.len() == self.max {
-                let gone = self.order.pop().unwrap();
-                self.buckets.remove(&gone);
+                // Oldest first; each bucket passed over goes to the front.
+                let mut hint = 0;
+                let mut gone = None;
+                for _ in 0..self.order.len() {
+                    let key = self.order.pop().unwrap();
+                    let (level, seen) = self.buckets[&key];
+                    let gained = now.saturating_sub(seen) as u128 * self.limit.per_second as u128;
+                    let short = cap.saturating_sub(level + gained);
+                    if short == 0 {
+                        gone = Some(key);
+                        break;
+                    }
+                    let wait = self.wait(short);
+                    if wait > 0 && (hint == 0 || wait < hint) {
+                        hint = wait;
+                    }
+                    self.order.insert(0, key);
+                }
+                match gone {
+                    Some(key) => {
+                        self.buckets.remove(&key);
+                    }
+                    None => return Some(hint),
+                }
             }
             self.buckets.insert(tenant.to_vec(), (cap, now));
         }
@@ -535,11 +597,8 @@ impl Model {
             *level -= TOKEN;
             return None;
         }
-        if self.limit.per_second == 0 || self.limit.burst == 0 {
-            return Some(0);
-        }
-        let per_milli = self.limit.per_second as u128 * 1_000_000;
-        Some((TOKEN - *level).div_ceil(per_milli).max(1) as u32)
+        let short = TOKEN - *level;
+        Some(self.wait(short))
     }
 }
 
