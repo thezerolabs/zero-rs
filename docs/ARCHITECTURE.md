@@ -253,7 +253,7 @@ crates/     core base io wal store blob engine runtime gateway transport
 protocols/  http h1 web hcodec h2 h3 mqtt smtp jmap
 ext/        auth tenancy seal sinks
 bench/      benchmarks and the sample server
-docs/       this file, GUARANTEES.md, DECISIONS.md
+docs/       this file, GUARANTEES.md, DECISIONS.md, BENCHMARKS.md
 ```
 
 Packages are named `zero-rs-<name>`. The facade, `zero-rs`, re-exports each

@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn garbage_never_panics() {
-        // A small deterministic generator; the fuzz target covers the rest.
+        // A small deterministic generator, so that a failure repeats.
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..20_000 {
             x ^= x << 13;
