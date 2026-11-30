@@ -54,6 +54,13 @@
 //!
 //! Each module of this crate is one crate of the workspace, re-exported
 //! whole. Depend on those directly to keep a build small.
+//!
+// A module that a feature leaves out is linked to the table of features, so
+// the docs build with any set of features.
+#![cfg_attr(not(feature = "server"), doc = "[`server`]: #features")]
+#![cfg_attr(not(feature = "client"), doc = "[`client`]: #features")]
+#![cfg_attr(not(feature = "jmap"), doc = "[`jmap`]: #features")]
+#![cfg_attr(not(feature = "sim"), doc = "[`sim`]: #features")]
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
