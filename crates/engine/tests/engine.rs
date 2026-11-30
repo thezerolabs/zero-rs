@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_core::{Hooks, IdemKey, Log, Lsn, Position, Refusal, RefusalCode, Timestamp};
+use zr_core::{Hooks, IdemKey, Log, Lsn, Position, Refusal, RefusalCode, Timestamp, hash64};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query, Rejection};
 
@@ -501,6 +501,53 @@ fn a_repeated_command_is_not_decided_twice() {
     e.command(7, &a, key, Command::Deposit(5));
     assert_eq!(drain(&mut e), vec![(7, duplicate(1, 5))]);
     assert_eq!(e.state().total(), 8);
+}
+
+#[test]
+fn routing_keys_that_share_a_hash_still_scope_their_commands_apart() {
+    // Two routing keys that differ but have the same 64-bit hash.
+    let one = 0xc9d5_0fcf_987e_dbc1u64.to_le_bytes();
+    let two = 0x6849_f0ea_c080_7b28u64.to_le_bytes();
+    assert_ne!(one, two);
+    assert_eq!(hash64(&one), hash64(&two));
+    let log = MemLog::new();
+    let mut e = open(&log);
+    let key = Some(IdemKey(7));
+    e.command(1, &Caller::key(&one), key, Command::Deposit(5));
+    e.command(2, &Caller::key(&two), key, Command::Deposit(3));
+    assert_eq!(
+        settle(&mut e),
+        vec![(1, accepted(1, 5)), (2, accepted(2, 3))],
+        "the second is another command, not a repeat of the first"
+    );
+    // The first is remembered. The second is not while the first is held,
+    // so its repeat is decided again; neither ever gets the other's reply.
+    // A replay of the log and a snapshot remember the same.
+    e.command(3, &Caller::key(&two), key, Command::Deposit(3));
+    e.command(4, &Caller::key(&one), key, Command::Deposit(5));
+    assert_eq!(
+        settle(&mut e),
+        vec![(3, accepted(3, 6)), (4, duplicate(1, 5))]
+    );
+    let mut e = open(&log);
+    e.command(5, &Caller::key(&one), key, Command::Deposit(5));
+    assert_eq!(drain(&mut e), vec![(5, duplicate(1, 5))]);
+    let bytes = snapshot(&e);
+    let mut e: E = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        Some((Lsn(3), &bytes)),
+        EngineConfig::default(),
+    )
+    .unwrap();
+    e.command(6, &Caller::key(&one), key, Command::Deposit(5));
+    e.command(7, &Caller::key(&two), key, Command::Deposit(3));
+    assert_eq!(
+        settle(&mut e),
+        vec![(6, duplicate(1, 5)), (7, accepted(4, 9))]
+    );
+    assert_eq!(e.state().total(), 14);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use zr_core::record::RecordWriter;
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
-    Records, Refusal, RefusalCode, Timestamp, hash64,
+    Records, Refusal, RefusalCode, Timestamp,
 };
 
 use crate::error::EngineError;
@@ -53,7 +53,8 @@ pub struct EngineConfig {
     pub max_subscriptions: usize,
     /// The most commands remembered for idempotency.
     pub idem_entries: usize,
-    /// The most bytes of replies remembered for idempotency.
+    /// The most bytes remembered for idempotency: the replies and the routing
+    /// keys they were sent with.
     pub idem_bytes: usize,
     /// The most timers fired in one tick.
     pub timer_burst: usize,
@@ -650,7 +651,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if let Some(key) = idem
-            && let Some(entry) = self.core.idem.get(key, hash64(caller.key))
+            && let Some(entry) = self.core.idem.get(key, caller.key)
         {
             let outcome = match self.core.app.decode_reply(&entry.reply) {
                 Ok(reply) => Outcome::Accepted {

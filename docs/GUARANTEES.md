@@ -72,10 +72,13 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   remembered.** Sending it again returns the first reply, marked as a
   repeat, also after a restart (D42).
 - **A key is scoped to its routing key** (D43). The same idempotency key
-  under two routing keys means two commands.
+  under two routing keys means two commands, and a repeat of one never gets
+  the other's reply, even if the two routing keys have the same hash. Of two
+  such commands only the first is remembered while it is held (D154).
 - **The memory is bounded.** The table holds a limited number of entries
-  and bytes, and forgets the oldest first (`idem_entries`, `idem_bytes`). A
-  repeat that comes after its entry was forgotten is decided again.
+  and bytes, and forgets the oldest first (`idem_entries`, `idem_bytes`; the
+  bytes are the replies and their routing keys). A repeat that comes after
+  its entry was forgotten is decided again.
 - **A reply larger than `idem_bytes` is never remembered,** so a repeat of
   its command is always decided again. Nothing else is forgotten to make
   room for it (D147).

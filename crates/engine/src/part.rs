@@ -6,13 +6,16 @@ use std::sync::Arc;
 
 use zr_base::crc32c;
 use zr_core::record::{RecordView, get_var, put_var};
-use zr_core::{App, ApplyCtx, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp, hash64};
+use zr_core::{App, ApplyCtx, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp};
 
 use crate::error::EngineError;
 use crate::idem::IdemTable;
 use crate::timers::Timers;
 
-const MAGIC: &[u8; 8] = b"ZRSNAP\0\x01";
+/// The snapshot's first bytes, which end with its version. Version 2 holds
+/// the routing key of each remembered command, where version 1 held its
+/// hash.
+const MAGIC: &[u8; 8] = b"ZRSNAP\0\x02";
 
 /// One partition's state, together with the idempotency table and the
 /// timers, and the position up to which records have been applied.
@@ -117,7 +120,7 @@ impl<A: App> Core<A> {
             self.app.apply(&mut self.state, fact, &mut ctx);
         }
         if let Some(k) = idem {
-            self.idem.insert(k, hash64(key), lsn, reply);
+            self.idem.insert(k, key, lsn, reply);
         }
         self.applied = lsn;
         if at > self.at {
@@ -179,9 +182,10 @@ impl<A: App> Core<A> {
         out[len_at..len_at + 8].copy_from_slice(&len.to_le_bytes());
 
         put_var(out, self.idem.len() as u64);
-        for ((key, scope), entry) in self.idem.entries() {
+        for (key, entry) in self.idem.entries() {
             out.extend_from_slice(&key.0.to_le_bytes());
-            out.extend_from_slice(&scope.to_le_bytes());
+            put_var(out, entry.key.len() as u64);
+            out.extend_from_slice(&entry.key);
             out.extend_from_slice(&entry.lsn.0.to_le_bytes());
             put_var(out, entry.reply.len() as u64);
             out.extend_from_slice(&entry.reply);
@@ -241,10 +245,10 @@ impl<A: App> Core<A> {
         let mut idem = IdemTable::new(idem_entries, idem_bytes);
         for _ in 0..cur.var().ok_or_else(truncated)? {
             let key = cur.u128().ok_or_else(truncated)?;
-            let scope = cur.u64().ok_or_else(truncated)?;
+            let routing = cur.bytes().ok_or_else(truncated)?;
             let recorded = cur.u64().ok_or_else(truncated)?;
             let reply = cur.bytes().ok_or_else(truncated)?;
-            idem.insert(IdemKey(key), scope, Lsn(recorded), reply);
+            idem.insert(IdemKey(key), routing, Lsn(recorded), reply);
         }
         let mut timers = Timers::default();
         for _ in 0..cur.var().ok_or_else(truncated)? {
