@@ -95,6 +95,8 @@ struct AsyncOp {
 
 #[derive(Default)]
 struct FileState {
+    /// The path of the directory the file was created in.
+    dir: Arc<str>,
     /// Content that survives a crash.
     durable: Vec<u8>,
     /// Content as reads see it.
@@ -115,6 +117,12 @@ struct DirState {
     durable: BTreeMap<String, u64>,
     current: BTreeMap<String, u64>,
     ops: Vec<DirOp>,
+    /// Syncs of the directory's files still to be made to fail.
+    fail_syncs: u32,
+    /// Writes to the directory's files still to be made to fail.
+    fail_writes: u32,
+    /// What was asked of the directory and its files.
+    stats: SimStats,
 }
 
 struct Disk {
@@ -212,9 +220,26 @@ impl Disk {
         }
     }
 
-    fn roll_sync_failure(&mut self) -> bool {
+    /// The directory the file `id` was created in.
+    fn dir_of(&mut self, id: u64) -> Option<&mut DirState> {
+        let path = self.files.get(&id)?.dir.clone();
+        self.dirs.get_mut(&*path)
+    }
+
+    /// Whether the next sync of the file `id` fails. A failure aimed at its
+    /// directory is used first, then one aimed at the whole disk, and only
+    /// then do the fault settings decide.
+    fn roll_sync_failure(&mut self, id: u64) -> bool {
         self.stats.syncs += 1;
-        let fail = if self.fail_syncs > 0 {
+        let aimed = self.dir_of(id).is_some_and(|d| {
+            d.stats.syncs += 1;
+            let armed = d.fail_syncs > 0;
+            d.fail_syncs -= u32::from(armed);
+            armed
+        });
+        let fail = if aimed {
+            true
+        } else if self.fail_syncs > 0 {
             self.fail_syncs -= 1;
             true
         } else {
@@ -223,13 +248,25 @@ impl Disk {
         };
         if fail {
             self.stats.failed_syncs += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.failed_syncs += 1;
+            }
         }
         fail
     }
 
-    fn roll_write_failure(&mut self) -> bool {
+    /// Whether the next write to the file `id` fails, decided as for a sync.
+    fn roll_write_failure(&mut self, id: u64) -> bool {
         self.stats.writes += 1;
-        let fail = if self.fail_writes > 0 {
+        let aimed = self.dir_of(id).is_some_and(|d| {
+            d.stats.writes += 1;
+            let armed = d.fail_writes > 0;
+            d.fail_writes -= u32::from(armed);
+            armed
+        });
+        let fail = if aimed {
+            true
+        } else if self.fail_writes > 0 {
             self.fail_writes -= 1;
             true
         } else {
@@ -238,13 +275,16 @@ impl Disk {
         };
         if fail {
             self.stats.failed_writes += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.failed_writes += 1;
+            }
         }
         fail
     }
 
     /// Records a write. Returns false if it failed part of the way through.
     fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> bool {
-        let fail = self.roll_write_failure();
+        let fail = self.roll_write_failure(id);
         let take = if fail {
             // Some whole sectors made it before the failure.
             let sectors = data.len() / SECTOR;
@@ -414,6 +454,28 @@ impl SimDisk {
         self.lock().fail_writes = n;
     }
 
+    /// Makes the next `n` syncs of files in the directory at `path` fail,
+    /// whatever the fault settings say. Syncs in other directories are not
+    /// struck. These failures are counted apart from those of
+    /// [`SimDisk::fail_next_syncs`] and are used first.
+    pub fn fail_next_syncs_in(&self, path: &str, n: u32) {
+        self.lock()
+            .dirs
+            .entry(path.to_string())
+            .or_default()
+            .fail_syncs = n;
+    }
+
+    /// Makes the next `n` writes to files in the directory at `path` fail,
+    /// as [`SimDisk::fail_next_syncs_in`] does for syncs.
+    pub fn fail_next_writes_in(&self, path: &str, n: u32) {
+        self.lock()
+            .dirs
+            .entry(path.to_string())
+            .or_default()
+            .fail_writes = n;
+    }
+
     /// Simulates a crash and restart of the machine: unsynced writes are
     /// kept, lost or torn, unsynced directory changes are partly forgotten,
     /// and every open handle dies.
@@ -424,6 +486,17 @@ impl SimDisk {
     /// What the disk has been asked to do so far.
     pub fn stats(&self) -> SimStats {
         self.lock().stats.clone()
+    }
+
+    /// What the disk has been asked to do so far in the directory at
+    /// `path`: the syncs and writes of its files, and the syncs of the
+    /// directory itself. Crashes are counted only for the whole disk.
+    pub fn stats_in(&self, path: &str) -> SimStats {
+        self.lock()
+            .dirs
+            .get(path)
+            .map(|d| d.stats.clone())
+            .unwrap_or_default()
     }
 
     /// The content of a file as a read would see it now.
@@ -527,7 +600,13 @@ impl Dir for SimDir {
         dir.current.insert(name.to_string(), id);
         dir.ops.push(DirOp::Create(name.to_string(), id));
         d.next_file += 1;
-        d.files.insert(id, FileState::default());
+        d.files.insert(
+            id,
+            FileState {
+                dir: Arc::from(self.path.as_str()),
+                ..FileState::default()
+            },
+        );
         Ok(self.handle(&mut d, id))
     }
 
@@ -560,6 +639,7 @@ impl Dir for SimDir {
         let mut d = self.disk.lock();
         d.stats.dir_syncs += 1;
         let dir = d.dirs.entry(self.path.clone()).or_default();
+        dir.stats.dir_syncs += 1;
         dir.durable = dir.current.clone();
         dir.ops.clear();
         Ok(())
@@ -659,7 +739,7 @@ impl File for SimFile {
 
     fn sync(&mut self) -> io::Result<()> {
         let mut d = self.live()?;
-        if d.roll_sync_failure() {
+        if d.roll_sync_failure(self.id) {
             d.sync_failed(self.id);
             return Err(injected("sync"));
         }
@@ -681,7 +761,7 @@ impl File for SimFile {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let written = d.write(self.id, offset, &buf);
-        let sync_fails = written && d.roll_sync_failure();
+        let sync_fails = written && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
         let ready_at = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
         let error = if written {
@@ -966,6 +1046,59 @@ mod tests {
         let stats = disk.stats();
         assert_eq!(stats.failed_writes, 2);
         assert_eq!(stats.failed_syncs, 1);
+    }
+
+    #[test]
+    fn failures_can_be_aimed_at_one_directory_and_each_counts_its_own() {
+        let (disk, clock) = disk(9);
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let (a, b) = (disk.dir("a"), disk.dir("b"));
+        let mut x = a.create("x").unwrap();
+        let mut y = b.create("y").unwrap();
+        disk.fail_next_writes_in("a", 1);
+        disk.fail_next_syncs_in("a", 2);
+        y.write_at(0, b"one").unwrap();
+        y.sync().unwrap();
+        assert!(x.write_at(0, b"two").is_err());
+        x.write_at(0, b"two").unwrap();
+        assert!(x.sync().is_err());
+        // The sync of an asynchronous write and the preparation of a file
+        // are struck too.
+        x.begin_write_sync(0, b"three".to_vec()).unwrap();
+        clock.advance(1);
+        assert!(x.poll_write_sync().unwrap().1.is_err());
+        y.begin_write_sync(0, b"four".to_vec()).unwrap();
+        assert!(y.poll_write_sync().unwrap().1.is_ok());
+        disk.fail_next_syncs_in("a", 1);
+        assert!(a.begin_prepare("p", 4096).poll().unwrap().is_err());
+        assert!(!a.exists("p").unwrap());
+        b.sync().unwrap();
+
+        let counts = |s: SimStats| {
+            (
+                s.writes,
+                s.failed_writes,
+                s.syncs,
+                s.failed_syncs,
+                s.dir_syncs,
+            )
+        };
+        assert_eq!(counts(disk.stats_in("a")), (3, 1, 3, 3, 0));
+        assert_eq!(counts(disk.stats_in("b")), (2, 0, 2, 0, 1));
+        assert_eq!(counts(disk.stats()), (5, 1, 5, 3, 1));
+        assert_eq!(disk.stats_in("c"), SimStats::default());
+
+        // A failure aimed at a directory is used before one for the whole
+        // disk, which then strikes wherever the next sync is.
+        disk.fail_next_syncs(1);
+        disk.fail_next_syncs_in("b", 1);
+        assert!(y.sync().is_err());
+        assert!(x.sync().is_err());
+        x.sync().unwrap();
+        y.sync().unwrap();
     }
 
     #[test]
