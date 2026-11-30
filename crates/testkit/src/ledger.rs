@@ -150,6 +150,16 @@ impl State {
     }
 }
 
+/// Changes the balance of `account`, which starts at zero. The key is looked
+/// up before it is copied, so a change to an account already known
+/// allocates nothing (DX0104).
+fn change(accounts: &mut BTreeMap<Vec<u8>, u64>, account: &[u8], f: impl FnOnce(&mut u64)) {
+    match accounts.get_mut(account) {
+        Some(balance) => f(balance),
+        None => f(accounts.entry(account.to_vec()).or_insert(0)),
+    }
+}
+
 fn number(text: &[u8]) -> Result<u64, CodecError> {
     std::str::from_utf8(text)
         .ok()
@@ -245,12 +255,8 @@ impl App for Ledger {
 
     fn apply(&self, state: &mut State, fact: &Fact, ctx: &mut ApplyCtx<'_>) {
         match fact {
-            Fact::Deposited(amount) => {
-                *state.accounts.entry(ctx.key.to_vec()).or_insert(0) += amount;
-            }
-            Fact::Withdrawn(amount) => {
-                *state.accounts.entry(ctx.key.to_vec()).or_insert(0) -= amount;
-            }
+            Fact::Deposited(amount) => change(&mut state.accounts, ctx.key, |b| *b += amount),
+            Fact::Withdrawn(amount) => change(&mut state.accounts, ctx.key, |b| *b -= amount),
             Fact::ReminderSet { id, due, note } => ctx.timers.set(Timer {
                 id: *id,
                 due: zr_core::Timestamp(*due),
@@ -552,6 +558,36 @@ mod tests {
         assert!(Ledger.snapshot(&state, &mut bytes));
         assert_eq!(Ledger.restore(0, &bytes).unwrap(), state);
         assert!(Ledger.restore(0, &bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn a_known_account_is_changed_where_it_is() {
+        let mut state = Ledger.init(0);
+        let mut timers = NoTimers;
+        let facts = [
+            (&b"a"[..], Fact::Deposited(10)),
+            (b"a", Fact::Deposited(5)),
+            (b"b", Fact::Deposited(1)),
+            (b"a", Fact::Withdrawn(3)),
+            (b"c", Fact::Withdrawn(0)),
+        ];
+        for (key, fact) in &facts {
+            let mut actx = ApplyCtx {
+                lsn: Lsn(1),
+                at: Timestamp(1000),
+                key,
+                replay: false,
+                timers: &mut timers,
+            };
+            Ledger.apply(&mut state, fact, &mut actx);
+        }
+        assert_eq!(state.balance(b"a"), 12);
+        assert_eq!(state.balance(b"b"), 1);
+        assert_eq!(
+            state.accounts.len(),
+            3,
+            "an account is opened by its first fact, even a withdrawal of nothing"
+        );
     }
 
     #[test]
