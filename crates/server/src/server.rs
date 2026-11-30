@@ -20,6 +20,7 @@ use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
 use crate::health::HealthBinding;
+use crate::listen;
 
 /// What every edge thread of a server shares.
 pub(crate) struct Shared {
@@ -123,17 +124,14 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 udp.push((i, socket, addr));
                 continue;
             }
-            let socket = std::net::TcpListener::bind(listener.addr).map_err(|e| {
+            let sockets = listen::tcp(listener.addr, config.edges).map_err(|e| {
                 ServerError::io(format!("could not listen on {}", listener.addr), e)
             })?;
-            socket
-                .set_nonblocking(true)
-                .map_err(|e| ServerError::io("could not make a listener non-blocking", e))?;
-            let addr = socket
+            let addr = sockets[0]
                 .local_addr()
                 .map_err(|e| ServerError::io("could not read a listener's address", e))?;
             addrs.push((listener.protocol, addr));
-            bound.push((i, listener.protocol, socket));
+            bound.push((i, listener.protocol, sockets));
         }
 
         // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
@@ -232,7 +230,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 let _ = wake.wake();
             })?;
             let mut listeners: Vec<_> = (0..shared.config.listeners.len()).map(|_| None).collect();
-            for (i, protocol, socket) in &bound {
+            for (i, protocol, sockets) in &bound {
+                // A socket of the edge's own where the kernel spreads the
+                // connections, and otherwise the one all edges share.
+                let socket = sockets.get(index).unwrap_or(&sockets[0]);
                 let clone = socket
                     .try_clone()
                     .map_err(|e| ServerError::io("could not share a listener", e))?;

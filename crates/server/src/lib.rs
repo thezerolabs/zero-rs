@@ -55,6 +55,7 @@ mod conn;
 mod edge;
 mod error;
 mod health;
+mod listen;
 mod server;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};

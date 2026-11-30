@@ -673,6 +673,13 @@ impl<A: App> Edge<A> {
     /// Stops taking connections and asks the idle ones to close.
     fn begin_drain(&mut self, now: Nanos) {
         let grace = self.shared.config.shutdown_grace.as_nanos() as u64;
+        // Closing a listener resets the connections still queued on it,
+        // which the system has already taken in. They are taken here and
+        // drained with the rest, so each hears that the server is shutting
+        // down where its protocol can say so.
+        for i in 0..self.listeners.len() {
+            self.accept(i, now);
+        }
         self.draining = Some(now + grace);
         // The listeners stop here and new HTTP/3 clients are turned away,
         // so these are all the connections there will be.

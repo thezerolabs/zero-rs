@@ -2,7 +2,8 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{Protocol, Server, TlsSettings};
@@ -880,6 +881,179 @@ fn shutdown_closes_idle_connections_and_returns() {
                 || late.read(&mut buf).map(|n| n == 0).unwrap_or(true)
         }
     );
+    runtime.shutdown();
+}
+
+/// A check that counts the messages its edge sees.
+struct Count(Arc<Vec<AtomicUsize>>, usize);
+
+impl Check for Count {
+    fn name(&self) -> &'static str {
+        "count"
+    }
+
+    fn check(&mut self, _: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0[self.1].fetch_add(1, Ordering::Relaxed);
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn connections_are_served_by_every_edge() {
+    const EDGES: usize = 4;
+    const CONNECTIONS: usize = 64;
+    let runtime = runtime(2);
+    let counts: Arc<Vec<AtomicUsize>> = Arc::new((0..EDGES).map(|_| AtomicUsize::new(0)).collect());
+    let shared = counts.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|cfg| cfg.edges = EDGES)
+        .checks(move |edge| {
+            Checks::new().with(Slot::Authenticate, Box::new(Count(shared.clone(), edge)))
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    // Every connection is held until all are made, so each comes from a
+    // port of its own.
+    let mut held: Vec<TcpStream> = (0..CONNECTIONS).map(|_| connect(addr)).collect();
+    for (i, stream) in held.iter_mut().enumerate() {
+        let target = format!("/c/deposit?key=k{i}");
+        stream
+            .write_all(request("POST", &target, "1").as_bytes())
+            .unwrap();
+    }
+    for stream in held {
+        assert_eq!(read_response(&mut BufReader::new(stream)).status, 200);
+    }
+    let served: Vec<usize> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    assert_eq!(served.iter().sum::<usize>(), CONNECTIONS, "{served:?}");
+    // Where each edge listens on a socket of its own, the system spreads
+    // the connections over them by a hash of their addresses: the chance
+    // that one edge gets none of 64 is about 4 in 100 million.
+    if cfg!(target_os = "linux") {
+        assert!(served.iter().all(|&n| n > 0), "{served:?}");
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// The sockets listening on `port` of the loopback interface, from the
+/// system's table of TCP sockets.
+#[cfg(target_os = "linux")]
+fn listening_sockets(port: u16) -> usize {
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let local = format!("0100007F:{port:04X}");
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let mut fields = line.split_whitespace();
+            // The local address, then the state after the remote one.
+            fields.nth(1) == Some(local.as_str()) && fields.nth(1) == Some("0A")
+        })
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_edge_listens_on_a_socket_of_its_own() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Native, local())
+        .configure(|cfg| cfg.edges = 3)
+        .start()
+        .unwrap();
+    let ports = [Protocol::Http, Protocol::Native].map(|p| server.addr(p).unwrap().port());
+    assert_eq!(ports.map(listening_sockets), [3, 3]);
+    server.shutdown();
+    assert_eq!(ports.map(listening_sockets), [0, 0]);
+    runtime.shutdown();
+}
+
+/// A check that holds its edge on a message named `hold` until it is let
+/// go. The first flag says it holds, the second that it may let go.
+struct Hold(Arc<(Mutex<(bool, bool)>, Condvar)>);
+
+impl Check for Hold {
+    fn name(&self) -> &'static str {
+        "hold"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.name == b"hold"[..] {
+            let (lock, wake) = &*self.0;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            wake.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !state.1 && Instant::now() < deadline {
+                state = wake
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+        }
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn connections_queued_when_shutdown_begins_are_told_it_is_shutting_down() {
+    let runtime = runtime(1);
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let shared = gate.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Smtp, local())
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(Hold(shared.clone()))))
+        .start()
+        .unwrap();
+    let mut holder = connect(server.addr(Protocol::Http).unwrap());
+    holder
+        .write_all(request("POST", "/c/hold?key=a", "1").as_bytes())
+        .unwrap();
+    let (lock, wake) = &*gate;
+    {
+        let mut state = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.0 {
+            assert!(Instant::now() < deadline, "the check was never asked");
+            state = wake
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+    // The edge is held, so the system queues these on the listener.
+    let smtp = server.addr(Protocol::Smtp).unwrap();
+    let queued: Vec<TcpStream> = (0..3).map(|_| connect(smtp)).collect();
+    // `shutdown` waits for the edge, so it runs on a thread of its own, and
+    // the edge is let go once it has had time to ask the edge to stop. An
+    // edge let go before that takes and greets the connections first, and
+    // they hear 421 after the greeting: the test cannot fail for it, it
+    // only tests less.
+    let stopping = std::thread::spawn(move || server.shutdown());
+    std::thread::sleep(Duration::from_millis(200));
+    lock.lock().unwrap().1 = true;
+    wake.notify_all();
+    for stream in queued {
+        let mut reader = BufReader::new(stream);
+        let mut said = Vec::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => panic!("closed after {said:?} with no 421"),
+                Ok(_) => said.push(line.clone()),
+                Err(e) => panic!("{e} after {said:?}"),
+            }
+            if line.starts_with("421 ") {
+                break;
+            }
+        }
+    }
+    stopping.join().unwrap();
     runtime.shutdown();
 }
 

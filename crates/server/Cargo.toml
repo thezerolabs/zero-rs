@@ -25,6 +25,7 @@ zr-smtp.workspace = true
 bytes.workspace = true
 mio.workspace = true
 rcgen.workspace = true
+socket2.workspace = true
 
 [dev-dependencies]
 zr-blob.workspace = true

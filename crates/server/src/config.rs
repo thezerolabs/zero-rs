@@ -131,7 +131,10 @@ pub struct ServerConfig {
     /// Where to listen.
     pub listeners: Vec<Listener>,
     /// How many edge threads serve connections. Each takes connections from
-    /// every TCP listener; QUIC is served by the first.
+    /// every TCP listener. On Linux each edge listens on a socket of its own,
+    /// bound with `SO_REUSEPORT`, and the system spreads new connections
+    /// over the edges by a hash of their addresses. Elsewhere the edges share
+    /// one socket for each listener. QUIC is served by the first edge.
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
