@@ -592,3 +592,31 @@ fn an_http3_client_whose_port_changes_keeps_its_connection() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// A server that listens on every address answers each client from the
+/// address the client sent to. A client takes datagrams from any other
+/// address for someone else's and drops them, so it never connects. On
+/// Linux every address 127.x.y.z is the machine's own, which makes a host
+/// with two addresses out of one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn http3_answers_from_the_address_the_client_sent_to() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, "0.0.0.0:0".parse().unwrap())
+        .start()
+        .unwrap();
+    let port = server.addr(Protocol::Http3).unwrap().port();
+    // The client sends from 127.0.0.1.
+    let mut h3 = H3::connect(SocketAddr::from(([127, 0, 0, 2], port)));
+    let response = h3.request("POST", "/c/deposit?key=far", "3");
+    assert_eq!(
+        (response.status, response.text()),
+        (200, "3"),
+        "{response:?}"
+    );
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}

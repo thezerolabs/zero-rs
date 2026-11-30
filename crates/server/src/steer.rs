@@ -8,7 +8,7 @@
 //! (see [`QuicGroup`]), so the edge a datagram lands on passes it on to the
 //! one it belongs to, over a bounded queue, and wakes it.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -24,11 +24,22 @@ const WAITING: usize = 1024;
 /// none longer.
 const LONGEST: usize = 1472;
 
-/// A datagram passed on, with what the edge that read it knows of it.
-pub(crate) struct Passed {
+/// What the edge that read a datagram knows of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrival {
     /// The HTTP/3 listener's place in the configuration.
     pub(crate) listener: usize,
     pub(crate) peer: SocketAddr,
+    /// The address it was sent to, where the system tells.
+    pub(crate) local_ip: Option<IpAddr>,
+    /// The congestion notification bits of its IP header, where the system
+    /// tells.
+    pub(crate) ecn: Option<u8>,
+}
+
+/// A datagram passed on.
+pub(crate) struct Passed {
+    pub(crate) arrival: Arrival,
     pub(crate) data: Vec<u8>,
 }
 
@@ -91,7 +102,7 @@ impl Steer {
     /// Passes a datagram to edge `to`, and wakes it unless it was woken
     /// already. The datagram is dropped when too many wait for that edge,
     /// or it has stopped.
-    pub(crate) fn pass(&self, to: usize, listener: usize, peer: SocketAddr, data: &[u8]) {
+    pub(crate) fn pass(&self, to: usize, arrival: Arrival, data: &[u8]) {
         let Some(door) = self.doors.get(to) else {
             return;
         };
@@ -99,8 +110,7 @@ impl Steer {
             return;
         }
         let passed = Passed {
-            listener,
-            peer,
+            arrival,
             data: data.to_vec(),
         };
         if door.queue.try_send(passed).is_ok() && !door.knocked.swap(true, Ordering::SeqCst) {

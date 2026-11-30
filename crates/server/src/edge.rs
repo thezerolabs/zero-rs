@@ -14,14 +14,15 @@
 //! (see [`Steer`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io;
-use std::net::SocketAddr;
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mio::net::{TcpListener, UdpSocket};
 use mio::{Events, Interest, Poll, Token};
+use quinn_udp::{EcnCodepoint, RecvMeta, UdpSockRef, UdpSocketState};
 use zr_base::Slab;
 use zr_base::slab::slot;
 use zr_core::{App, Nanos};
@@ -43,7 +44,7 @@ use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::server::Shared;
-use crate::steer::Steer;
+use crate::steer::{Arrival, Steer};
 
 /// The poll token of the waker.
 pub(crate) const WAKER: Token = Token(usize::MAX);
@@ -57,6 +58,15 @@ const OUTCOME_BURST: usize = 4096;
 /// How many datagrams are read from one UDP socket before the rest of the
 /// loop gets a turn.
 const DATAGRAM_BURST: usize = 1024;
+
+/// How many messages one read of a UDP socket may take, where the system
+/// reads several in one call. A message is one datagram, or several of the
+/// same size from one sender that the system put together.
+const RX_SLOTS: usize = if quinn_udp::BATCH_SIZE < 8 {
+    quinn_udp::BATCH_SIZE
+} else {
+    8
+};
 /// The most connections an edge's table holds, whatever the configuration
 /// says. A TCP connection's poll token is its slot number, so this keeps
 /// every such token below 2^31: whole on a 32-bit target, and clear of the
@@ -105,6 +115,10 @@ pub(crate) struct QuicSide {
     /// The listener's place in the configuration, which gives its token.
     index: usize,
     socket: UdpSocket,
+    /// What the system can do with the socket: read several messages in
+    /// one call, send several datagrams in one, and tell the address and
+    /// congestion bits of each.
+    udp: UdpSocketState,
     endpoint: QuicEndpoint,
     readable: bool,
     /// Whether the socket takes datagrams. Once it refuses one, nothing more
@@ -112,24 +126,59 @@ pub(crate) struct QuicSide {
     writable: bool,
     /// The datagrams the socket refused, sent first when it can take more.
     /// They come from one transmit at most, so they are few.
-    unsent: VecDeque<(SocketAddr, Vec<u8>)>,
+    unsent: VecDeque<Unsent>,
     /// The connection id of each handle.
     ids: HashMap<u64, u64>,
 }
 
+/// A datagram the socket refused.
+struct Unsent {
+    peer: SocketAddr,
+    local_ip: Option<IpAddr>,
+    ecn: Option<u8>,
+    data: Vec<u8>,
+}
+
 impl QuicSide {
     /// A socket registered with the edge's poll under the listener's token,
-    /// and its endpoint.
-    pub(crate) fn new(index: usize, socket: UdpSocket, endpoint: QuicEndpoint) -> QuicSide {
+    /// what the system can do with it, and its endpoint.
+    pub(crate) fn new(
+        index: usize,
+        socket: UdpSocket,
+        udp: UdpSocketState,
+        endpoint: QuicEndpoint,
+    ) -> QuicSide {
         QuicSide {
             index,
             socket,
+            udp,
             endpoint,
             readable: true,
             writable: true,
             unsent: VecDeque::new(),
             ids: HashMap::new(),
         }
+    }
+
+    /// Sends `data` in one call: one datagram, or several of
+    /// `segment_size` bytes, the last possibly shorter, that the system
+    /// splits.
+    fn send(
+        &self,
+        peer: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<u8>,
+        data: &[u8],
+        segment_size: Option<usize>,
+    ) -> io::Result<()> {
+        let transmit = quinn_udp::Transmit {
+            destination: peer,
+            ecn: ecn.and_then(EcnCodepoint::from_bits),
+            contents: data,
+            segment_size,
+            src_ip: local_ip,
+        };
+        self.udp.try_send(UdpSockRef::from(&self.socket), &transmit)
     }
 }
 
@@ -172,6 +221,11 @@ struct Edge<A: App> {
     quic_more: bool,
     /// Working space for datagrams to send.
     tx: Vec<u8>,
+    /// Working space for messages read from UDP sockets: `RX_SLOTS` slots
+    /// of `READ_CHUNK` bytes, where the edge serves HTTP/3.
+    rx: Vec<u8>,
+    /// What the system tells of each message read into `rx`.
+    metas: [RecvMeta; RX_SLOTS],
     /// Deadlines, by time, then connection.
     timers: BTreeSet<(Nanos, u64)>,
     /// Connections to serve before the loop sleeps again.
@@ -204,6 +258,11 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
     let app = port.app().clone();
     let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone());
     let conns = Slab::new(table_limit(shared.config.max_connections));
+    let rx = if quic.is_empty() {
+        Vec::new()
+    } else {
+        vec![0; RX_SLOTS * READ_CHUNK]
+    };
     let mut edge = Edge {
         poll,
         listeners,
@@ -215,6 +274,8 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         qready: Vec::new(),
         quic_more: false,
         tx: Vec::new(),
+        rx,
+        metas: [RecvMeta::default(); RX_SLOTS],
         timers: BTreeSet::new(),
         ready: Vec::new(),
         shared,
@@ -781,9 +842,10 @@ impl<A: App> Edge<A> {
         {
             let mut taken = 0;
             while let Some(passed) = steer.take() {
-                if let Some(side) = self.quic.iter_mut().find(|s| s.index == passed.listener) {
+                let at = passed.arrival;
+                if let Some(side) = self.quic.iter_mut().find(|s| s.index == at.listener) {
                     side.endpoint
-                        .handle_datagram(now, passed.peer, None, None, &passed.data);
+                        .handle_datagram(now, at.peer, at.local_ip, at.ecn, &passed.data);
                 }
                 taken += 1;
                 if taken == DATAGRAM_BURST {
@@ -804,25 +866,54 @@ impl<A: App> Edge<A> {
             let side = &mut self.quic[s];
             let held = side.endpoint.connections();
             side.endpoint.set_max_connections(held.saturating_add(room));
+            // Datagrams taken, and reads that failed.
             let mut taken = 0;
             while side.readable {
-                if taken == DATAGRAM_BURST {
+                if taken >= DATAGRAM_BURST {
                     self.quic_more = true;
                     break;
                 }
-                taken += 1;
-                match side.socket.recv_from(&mut self.buf) {
-                    Ok((n, peer)) => {
-                        let data = &self.buf[..n];
-                        match self.steer.as_ref().map(|s| (s, s.elsewhere(data))) {
-                            Some((steer, Some(to))) => steer.pass(to, side.index, peer, data),
-                            _ => side.endpoint.handle_datagram(now, peer, None, None, data),
-                        }
+                let read = {
+                    let mut slots = self.rx.chunks_mut(READ_CHUNK);
+                    let mut bufs: [IoSliceMut<'_>; RX_SLOTS] =
+                        std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap_or_default()));
+                    side.udp
+                        .recv(UdpSockRef::from(&side.socket), &mut bufs, &mut self.metas)
+                };
+                let n = match read {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        side.readable = false;
+                        break;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => side.readable = false,
                     // An error the network reported for an earlier datagram,
                     // or an interruption. QUIC finds out about losses itself.
-                    Err(_) => {}
+                    Err(_) => {
+                        taken += 1;
+                        continue;
+                    }
+                };
+                for (meta, slot) in self.metas[..n].iter().zip(self.rx.chunks(READ_CHUNK)) {
+                    let arrival = Arrival {
+                        listener: side.index,
+                        peer: meta.addr,
+                        local_ip: meta.dst_ip,
+                        ecn: meta.ecn.map(|ecn| ecn as u8),
+                    };
+                    let message = &slot[..meta.len.min(slot.len())];
+                    for data in message.chunks(meta.stride.max(1)) {
+                        taken += 1;
+                        match self.steer.as_ref().map(|s| (s, s.elsewhere(data))) {
+                            Some((steer, Some(to))) => steer.pass(to, arrival, data),
+                            _ => side.endpoint.handle_datagram(
+                                now,
+                                arrival.peer,
+                                arrival.local_ip,
+                                arrival.ecn,
+                                data,
+                            ),
+                        }
+                    }
                 }
             }
             if side.endpoint.next_timeout().is_some_and(|at| at <= now) {
@@ -918,10 +1009,9 @@ impl<A: App> Edge<A> {
         let mut gone = Vec::new();
         for side in &mut self.quic {
             while side.writable {
-                if let Some((peer, data)) = side.unsent.front() {
-                    match side.socket.send_to(data, *peer) {
+                if let Some(d) = side.unsent.front() {
+                    match side.send(d.peer, d.local_ip, d.ecn, &d.data, None) {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => side.writable = false,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         // Sent, or never to be: a datagram that cannot be
                         // sent is lost, and QUIC deals with losses.
                         _ => {
@@ -936,18 +1026,31 @@ impl<A: App> Edge<A> {
                 };
                 let data = &self.tx[self.tx.len() - t.len..];
                 let size = t.segment_size.unwrap_or(t.len).max(1);
+                // Several datagrams go in one call where the system splits
+                // them, and one at a time where it cannot, or found that it
+                // no longer can.
+                let whole = data.len() <= size || side.udp.max_gso_segments() > 1;
                 let mut at = 0;
                 while at < data.len() {
-                    let end = (at + size).min(data.len());
-                    match side.socket.send_to(&data[at..end], t.peer) {
+                    let end = if whole {
+                        data.len()
+                    } else {
+                        (at + size).min(data.len())
+                    };
+                    let segments = (whole && data.len() > size).then_some(size);
+                    match side.send(t.peer, t.local_ip, t.ecn, &data[at..end], segments) {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             side.writable = false;
                             for datagram in data[at..].chunks(size) {
-                                side.unsent.push_back((t.peer, datagram.to_vec()));
+                                side.unsent.push_back(Unsent {
+                                    peer: t.peer,
+                                    local_ip: t.local_ip,
+                                    ecn: t.ecn,
+                                    data: datagram.to_vec(),
+                                });
                             }
                             break;
                         }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         _ => at = end,
                     }
                 }

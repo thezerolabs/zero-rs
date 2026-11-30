@@ -175,7 +175,10 @@ pub struct ServerConfig {
     /// QUIC, under HTTP/3. Its `max_connections` bounds the connections of
     /// each HTTP/3 listener on each edge on its own, within
     /// [`ServerConfig::max_connections`]. Its `retry_above` says, for each
-    /// edge, when a new client has to prove its address first.
+    /// edge, when a new client has to prove its address first. Its
+    /// `max_segments`, 64 here, is how many datagrams to one client may go
+    /// out in one call to the system, which splits them. Where the system
+    /// cannot, they go out one at a time.
     pub quic: QuicConfig,
     /// The HTTP handler shared by every HTTP version.
     pub web: WebLimits,
@@ -206,7 +209,10 @@ impl Default for ServerConfig {
             h1: H1Config::default(),
             h2: H2Config::default(),
             h3: H3Config::default(),
-            quic: QuicConfig::default(),
+            quic: QuicConfig {
+                max_segments: 64,
+                ..QuicConfig::default()
+            },
             web: WebLimits::default(),
             plain: PlainConfig::default(),
             wire: WireConfig::default(),

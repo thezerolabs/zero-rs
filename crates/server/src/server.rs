@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use mio::{Interest, Poll, Waker};
+use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_core::App;
 use zr_gateway::Checks;
 use zr_h1::H1Config;
@@ -278,7 +279,12 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                         .secure_random
                         .fill(&mut seed)
                         .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;
-                    let cfg = shared.config.quic.clone();
+                    let udp = UdpSocketState::new(UdpSockRef::from(&socket))
+                        .map_err(|e| ServerError::io("could not set up a UDP socket", e))?;
+                    let mut cfg = shared.config.quic.clone();
+                    // No more datagrams in one transmit than the system can
+                    // send in one call.
+                    cfg.max_segments = cfg.max_segments.min(udp.max_gso_segments()).max(1);
                     let mut endpoint = match &group {
                         Some(group) => {
                             QuicEndpoint::in_group(cfg, Some(tls.clone()), seed, group, index)
@@ -295,7 +301,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                             Interest::READABLE | Interest::WRITABLE,
                         )
                         .map_err(|e| ServerError::io("could not watch a UDP socket", e))?;
-                    quic.push(QuicSide::new(i, socket, endpoint));
+                    quic.push(QuicSide::new(i, socket, udp, endpoint));
                 }
             }
             let parts = EdgeParts {
