@@ -6,7 +6,7 @@ use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer
 
 use crate::envelope::{self, Kind, OpenError, SealError};
 use crate::keys::KeyRing;
-use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource};
+use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 
 /// An application whose stored bytes are encrypted.
 ///
@@ -49,8 +49,10 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource};
 ///
 /// The [`KeyRing`] is fixed when the application is built; to rotate, start
 /// the process with a ring whose current key is the new one and which still
-/// holds the old ones. Nonces come from a [`NonceSource`]; read the
-/// [`nonce`](crate::nonce) module before choosing how to seed it.
+/// holds the old ones. Nonces come from a [`NonceSource`].
+/// [`seeded_by_os`](Sealed::seeded_by_os) takes them from a source seeded by
+/// the operating system; read the [`nonce`](crate::nonce) module before
+/// seeding one any other way.
 ///
 /// # Panics
 ///
@@ -84,8 +86,25 @@ impl<A: App> Sealed<A> {
     /// `seed` must be twelve bytes drawn from the operating system's random
     /// number generator, drawn again every time the process starts. See the
     /// [`nonce`](crate::nonce) module for why.
+    /// [`seeded_by_os`](Sealed::seeded_by_os) draws them itself.
     pub fn new(inner: A, keys: KeyRing, seed: [u8; NONCE_LEN]) -> Sealed<A> {
         Sealed::with_nonces(inner, keys, CounterNonces::new(seed))
+    }
+
+    /// Wraps `inner`, sealing with the current key of `keys` and taking
+    /// nonces from a new [`CounterNonces`] whose seed is drawn from the
+    /// operating system's random number generator. This is the usual way to
+    /// build one, once each time the process starts.
+    ///
+    /// # Errors
+    ///
+    /// [`SeedError`] if the generator cannot be read.
+    pub fn seeded_by_os(inner: A, keys: KeyRing) -> Result<Sealed<A>, SeedError> {
+        Ok(Sealed::with_nonces(
+            inner,
+            keys,
+            CounterNonces::seeded_by_os()?,
+        ))
     }
 }
 

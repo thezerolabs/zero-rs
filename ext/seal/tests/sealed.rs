@@ -116,6 +116,22 @@ fn facts_round_trip() {
 }
 
 #[test]
+fn an_application_can_be_seeded_by_the_system() {
+    for algorithm in ALGORITHMS {
+        let a = Sealed::seeded_by_os(Ledger::new(), ring(algorithm)).unwrap();
+        let b = Sealed::seeded_by_os(Ledger::new(), ring(algorithm)).unwrap();
+        let fact = deposit(5, b"for the roof fund");
+        let (from_a, from_b) = (fact_bytes(&a, &fact), fact_bytes(&b, &fact));
+        // Two starts seal the same fact under different nonces, and each
+        // opens what the other sealed.
+        assert_ne!(from_a, from_b);
+        assert_eq!(b.decode_fact(&from_a).unwrap(), fact);
+        assert_eq!(a.decode_fact(&from_b).unwrap(), fact);
+        assert_eq!(a.nonces().issued(), 1);
+    }
+}
+
+#[test]
 fn replies_round_trip() {
     for algorithm in ALGORITHMS {
         let app = sealed(algorithm);

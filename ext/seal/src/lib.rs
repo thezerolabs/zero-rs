@@ -16,20 +16,22 @@
 //!   hold.
 //! * The [`envelope`] module lays out the sealed form byte for byte.
 //!
-//! This crate reads no clock, keeps no global state and draws no
-//! randomness: the keys and the seed for the nonces come from the caller.
+//! This crate reads no clock and keeps no global state. The keys come from
+//! the caller, and so may the seed for the nonces, or
+//! [`Sealed::seeded_by_os`] and [`CounterNonces::seeded_by_os`] draw it from
+//! the operating system's random number generator. That is the only
+//! randomness the crate draws.
 //!
 //! ```
 //! use zero_rs_seal::{Algorithm, KeyRing, Kind, envelope};
 //! use zero_rs_seal::nonce::CounterNonces;
 //!
-//! // The key comes from wherever secrets are kept, and the seed from the
-//! // operating system's random number generator at each start.
+//! // The key comes from wherever secrets are kept. The seed for the nonces
+//! // is drawn from the operating system at each start.
 //! let key = [7u8; 32];
-//! let seed = [9u8; 12];
 //!
 //! let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &key).unwrap();
-//! let nonces = CounterNonces::new(seed);
+//! let nonces = CounterNonces::seeded_by_os().unwrap();
 //!
 //! let mut sealed = Vec::new();
 //! envelope::seal(&keys, &nonces, Kind::Fact, b"deposited 5", &mut sealed).unwrap();
@@ -42,8 +44,8 @@
 //! assert!(envelope::open(&keys, Kind::Reply, &sealed).is_err());
 //! ```
 //!
-//! With an application, `Sealed::new(app, keys, seed)` is all it takes; the
-//! result is used wherever the application was.
+//! With an application, `Sealed::seeded_by_os(app, keys)` is all it takes;
+//! the result is used wherever the application was.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -55,5 +57,5 @@ pub mod sealed;
 
 pub use envelope::{Kind, OpenError, SealError};
 pub use keys::{Algorithm, KeyError, KeyRing};
-pub use nonce::{CounterNonces, NONCE_LEN, NonceSource};
+pub use nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 pub use sealed::Sealed;

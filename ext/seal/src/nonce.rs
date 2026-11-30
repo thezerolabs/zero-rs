@@ -9,11 +9,12 @@
 //!
 //! # Why [`CounterNonces`] does not repeat
 //!
-//! [`CounterNonces`] is built from twelve random bytes, the seed, which the
-//! caller draws from the operating system once each time the process starts.
-//! This crate draws no randomness itself. The first four bytes of the seed
-//! are a prefix that stays the same for the life of the source. The last
-//! eight are where a 64-bit counter starts. Each nonce is the prefix
+//! [`CounterNonces`] is built from twelve random bytes, the seed, drawn from
+//! the operating system once each time the process starts:
+//! [`seeded_by_os`](CounterNonces::seeded_by_os) draws them, or the caller
+//! does and hands them to [`new`](CounterNonces::new). The first four bytes
+//! of the seed are a prefix that stays the same for the life of the source.
+//! The last eight are where a 64-bit counter starts. Each nonce is the prefix
 //! followed by the counter, big-endian, and the counter then goes up by one,
 //! wrapping from its largest value to zero.
 //!
@@ -34,7 +35,8 @@
 //!
 //! # The limits of that argument
 //!
-//! * The seed must be fresh random bytes at every start. A seed that is
+//! * The seed must be fresh random bytes at every start, as
+//!   [`seeded_by_os`](CounterNonces::seeded_by_os) gives. A seed that is
 //!   fixed, derived from the time or a process id, or restored from a
 //!   saved configuration repeats nonces from the first item on.
 //! * A copy of a running process, such as a restored memory image of a
@@ -49,8 +51,11 @@
 //! * The count is kept in memory only. Nothing here survives a restart, and
 //!   nothing needs to: the next start has a new seed.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use ring::rand::{SecureRandom, SystemRandom};
 
 /// The length of a nonce, in bytes.
 pub const NONCE_LEN: usize = 12;
@@ -73,8 +78,8 @@ impl<N: NonceSource + ?Sized> NonceSource for Arc<N> {
     }
 }
 
-/// The provided [`NonceSource`]: a random starting point given by the
-/// caller, and a counter.
+/// The provided [`NonceSource`]: a random starting point, the seed, and a
+/// counter.
 ///
 /// See the [module documentation](self) for why it does not repeat and for
 /// what the caller must do to keep it so.
@@ -90,7 +95,9 @@ impl CounterNonces {
     ///
     /// `seed` must be twelve bytes drawn from the operating system's random
     /// number generator, drawn again every time the process starts and used
-    /// for one source only.
+    /// for one source only. [`seeded_by_os`](CounterNonces::seeded_by_os)
+    /// does all of that; `new` is for a seed that comes from elsewhere, such
+    /// as a test that must give the same nonces each time.
     pub fn new(seed: [u8; NONCE_LEN]) -> CounterNonces {
         let [p0, p1, p2, p3, start @ ..] = seed;
         CounterNonces {
@@ -100,11 +107,37 @@ impl CounterNonces {
         }
     }
 
+    /// A source that starts at twelve bytes drawn from the operating
+    /// system's random number generator. Make one each time the process
+    /// starts.
+    ///
+    /// # Errors
+    ///
+    /// [`SeedError`] if the generator cannot be read.
+    pub fn seeded_by_os() -> Result<CounterNonces, SeedError> {
+        let mut seed = [0u8; NONCE_LEN];
+        SystemRandom::new().fill(&mut seed).map_err(|_| SeedError)?;
+        Ok(CounterNonces::new(seed))
+    }
+
     /// The number of nonces given so far.
     pub fn issued(&self) -> u64 {
         self.issued.load(Ordering::Relaxed)
     }
 }
+
+/// The operating system's random number generator could not be read, so no
+/// seed was drawn.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SeedError;
+
+impl fmt::Display for SeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the operating system's random number generator could not be read")
+    }
+}
+
+impl std::error::Error for SeedError {}
 
 impl NonceSource for CounterNonces {
     fn next_nonce(&self) -> Option<[u8; NONCE_LEN]> {
@@ -233,6 +266,18 @@ mod tests {
         let a = CounterNonces::new([1; NONCE_LEN]);
         let b = CounterNonces::new([2; NONCE_LEN]);
         assert_ne!(a.next_nonce(), b.next_nonce());
+    }
+
+    #[test]
+    fn sources_seeded_by_the_system_start_apart() {
+        let a = CounterNonces::seeded_by_os().unwrap();
+        let b = CounterNonces::seeded_by_os().unwrap();
+        let (first_a, first_b) = (a.next_nonce().unwrap(), b.next_nonce().unwrap());
+        assert_ne!(first_a, first_b);
+        assert_ne!(first_a, [0; NONCE_LEN]);
+        // Each goes on counting from its own seed.
+        assert_eq!(a.issued(), 1);
+        assert_ne!(a.next_nonce(), Some(first_a));
     }
 
     #[test]
