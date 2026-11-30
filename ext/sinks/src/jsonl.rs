@@ -122,6 +122,11 @@
 //! * If the process stops in the moment between a failed sync and the cut
 //!   that follows it, and the machine keeps running, the next start can
 //!   count lines as delivered that the failing disk never took.
+//! * Lines carry no checksum. A byte that changes on the disk after it was
+//!   synced is noticed only if the line is then not one this sink writes.
+//!   A digit changed in the last position of a partition, or in the header
+//!   of a file that holds no record of that partition yet, moves where the
+//!   sink resumes: records are then left out, or written again.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
