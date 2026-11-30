@@ -1,11 +1,14 @@
 //! The log on a simulated disk: ordinary use, crashes at every kind of
 //! moment, failed writes and syncs, and damage.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use zr_base::Rng;
 use zr_core::{Log, LogError, Lsn, Records};
-use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
+use zr_io::{Dir, Faults, File, Pending, Ready, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
 
 use zero_rs_wal::{Wal, WalConfig};
 
@@ -929,4 +932,472 @@ fn a_last_batch_lost_whole_is_still_the_end_of_the_log() {
         append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
         Lsn(3)
     );
+}
+
+/// Every name in the log's directory, segments or not.
+fn all_names(disk: &SimDisk) -> Vec<String> {
+    let mut names = disk.dir("wal").list().unwrap();
+    names.sort();
+    names
+}
+
+fn closed_is_durable(disk: &SimDisk) -> bool {
+    disk.durable_names("wal").iter().any(|n| n == "closed")
+}
+
+/// Fills `n` records of 1,200 bytes: three fill a segment.
+fn fill(wal: &mut Wal, clock: &SimClock, model: &mut Vec<Vec<u8>>, n: usize) {
+    for _ in 0..n {
+        let record = vec![model.len() as u8 + 1; 1200];
+        let last = append(wal, clock, std::slice::from_ref(&record)).unwrap();
+        model.push(record);
+        assert_eq!(last, Lsn(model.len() as u64));
+    }
+}
+
+#[test]
+fn a_log_closed_in_order_opens_without_writing_or_syncing() {
+    let (disk, clock) = sim(60);
+    let mut wal = open(&disk).unwrap();
+    let mut model = Vec::new();
+    // Segment 2 holds the last two records, and segment 3 is prepared.
+    fill(&mut wal, &clock, &mut model, 5);
+    wal.close().unwrap();
+    drop(wal);
+    let names = all_names(&disk);
+
+    let before = disk.stats_in("wal");
+    let mut wal = open(&disk).unwrap();
+    let after = disk.stats_in("wal");
+    assert_eq!(
+        (after.writes, after.syncs),
+        (before.writes, before.syncs),
+        "the open after a close in order wrote or synced a file"
+    );
+    assert_eq!(
+        all_names(&disk),
+        names
+            .iter()
+            .filter(|n| *n != "closed")
+            .cloned()
+            .collect::<Vec<_>>(),
+        "the segment prepared before the close was not kept as it was"
+    );
+    assert_holds(&mut wal, &model);
+
+    // The log goes on as before, onto the segment that was kept.
+    fill(&mut wal, &clock, &mut model, 7);
+    assert_holds(&mut wal, &model);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn an_empty_log_closed_in_order_opens_without_writing_or_syncing() {
+    let (disk, clock) = sim(66);
+    let mut wal = open(&disk).unwrap();
+    wal.close().unwrap();
+    drop(wal);
+    let names = all_names(&disk);
+    let before = disk.stats_in("wal");
+    let mut wal = open(&disk).unwrap();
+    let after = disk.stats_in("wal");
+    assert_eq!(
+        (after.writes, after.syncs),
+        (before.writes, before.syncs),
+        "the open of an empty log closed in order wrote or synced a file"
+    );
+    assert_eq!(
+        all_names(&disk),
+        names
+            .iter()
+            .filter(|n| *n != "closed")
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!((wal.last(), wal.first()), (Lsn::ZERO, Lsn(1)));
+    let mut model = Vec::new();
+    fill(&mut wal, &clock, &mut model, 7);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn a_close_is_durable_and_its_record_is_gone_before_anything_is_appended() {
+    let (disk, clock) = sim(61);
+    let mut wal = open(&disk).unwrap();
+    let mut model = Vec::new();
+    fill(&mut wal, &clock, &mut model, 4);
+    wal.close().unwrap();
+    assert!(closed_is_durable(&disk), "the close was not made durable");
+    assert!(matches!(
+        wal.begin_append(&batch(&[b"late".to_vec()])),
+        Err(LogError::Stopped)
+    ));
+    drop(wal);
+
+    let mut wal = open(&disk).unwrap();
+    assert!(
+        !closed_is_durable(&disk),
+        "the record of the close outlived the open"
+    );
+    fill(&mut wal, &clock, &mut model, 2);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn a_close_is_refused_while_an_append_is_in_flight_and_once_the_log_stopped() {
+    let (disk, clock) = sim(62);
+    let mut wal = open(&disk).unwrap();
+    let mut model = Vec::new();
+    fill(&mut wal, &clock, &mut model, 2);
+    wal.begin_append(&batch(&[b"flying".to_vec()])).unwrap();
+    assert!(matches!(wal.close(), Err(LogError::Busy)));
+    let last = loop {
+        if let Some(result) = wal.poll_append() {
+            break result.unwrap();
+        }
+        clock.advance(25_000);
+    };
+    assert_eq!(last, Lsn(3));
+    wal.close().unwrap();
+    assert!(matches!(wal.close(), Err(LogError::Stopped)));
+
+    let mut wal = open(&disk).unwrap();
+    disk.fail_next_writes(1);
+    assert!(append(&mut wal, &clock, &[b"lost".to_vec()]).is_err());
+    assert!(wal.is_stopped());
+    assert!(matches!(wal.close(), Err(LogError::Stopped)));
+    drop(wal);
+    assert!(
+        !closed_is_durable(&disk) && !all_names(&disk).iter().any(|n| n == "closed"),
+        "a log that stopped recorded a close"
+    );
+}
+
+#[test]
+fn a_record_of_a_close_that_does_not_describe_the_log_is_not_trusted() {
+    for damage in ["stale", "flipped", "short"] {
+        let (disk, clock) = sim(63);
+        let mut wal = open(&disk).unwrap();
+        let mut model = Vec::new();
+        fill(&mut wal, &clock, &mut model, 4);
+        wal.close().unwrap();
+        drop(wal);
+        let stale = disk
+            .read_file("wal", "closed")
+            .expect("the close left a record");
+
+        let mut wal = open(&disk).unwrap();
+        fill(&mut wal, &clock, &mut model, 1);
+        wal.close().unwrap();
+        drop(wal);
+        let dir = disk.dir("wal");
+        match damage {
+            // The record of the earlier close, where the log was shorter.
+            "stale" => {
+                let mut file = dir.open("closed").unwrap();
+                file.write_at(0, &stale).unwrap();
+                file.sync().unwrap();
+            }
+            "flipped" => assert!(disk.corrupt("wal", "closed", 20, 0x01)),
+            _ => {
+                let mut file = dir.open("closed").unwrap();
+                file.set_len(30).unwrap();
+                file.sync().unwrap();
+            }
+        }
+
+        let before = disk.stats_in("wal");
+        let mut wal = open(&disk).unwrap();
+        let after = disk.stats_in("wal");
+        assert!(
+            after.syncs > before.syncs,
+            "{damage}: the open trusted a record that does not describe the log"
+        );
+        assert!(!all_names(&disk).iter().any(|n| n == "closed"), "{damage}");
+        assert_holds(&mut wal, &model);
+        fill(&mut wal, &clock, &mut model, 4);
+        disk.crash();
+        let mut wal = open(&disk).unwrap();
+        assert_holds(&mut wal, &model);
+    }
+}
+
+/// Rounds that end in a close in order, a close and then a crash, a crash
+/// while a batch is on its way, or a drop without a close, in any mix and
+/// with or without failing writes and syncs.
+fn close_or_crash_run(seed: u64, faults: Option<Faults>) {
+    let (disk, clock) = sim(seed);
+    let mut rng = Rng::new(seed ^ 0x5bd1_e995);
+    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut in_doubt: Vec<Vec<u8>> = Vec::new();
+    for round in 0..8 {
+        disk.set_faults(Faults::default());
+        let mut wal = open(&disk).unwrap_or_else(|e| panic!("seed {seed}: open failed: {e}"));
+        let last = wal.last().0 as usize;
+        assert!(
+            last == model.len() || last == model.len() + in_doubt.len(),
+            "seed {seed} round {round}: {last} records, {} acknowledged, {} in doubt",
+            model.len(),
+            in_doubt.len()
+        );
+        if last > model.len() {
+            model.append(&mut in_doubt);
+        }
+        in_doubt.clear();
+        assert_holds(&mut wal, &model);
+        if rng.chance(1, 4) {
+            let keep = Lsn(rng.below(model.len() as u64 + 2));
+            wal.release_before(keep).unwrap();
+        }
+        if let Some(f) = &faults {
+            disk.set_faults(f.clone());
+        }
+        let mut stopped = false;
+        for _ in 0..rng.below(30) {
+            let b = random_batch(&mut rng);
+            match append(&mut wal, &clock, &b) {
+                Ok(last) => {
+                    model.extend(b);
+                    assert_eq!(last, Lsn(model.len() as u64), "seed {seed}");
+                }
+                Err(_) => {
+                    assert!(wal.is_stopped(), "seed {seed}");
+                    in_doubt = b;
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        match rng.below(4) {
+            0 => {
+                let closed = wal.close();
+                assert!(
+                    stopped == closed.is_err() || faults.is_some(),
+                    "seed {seed}: {closed:?}"
+                );
+            }
+            1 => {
+                let _ = wal.close();
+                disk.crash();
+            }
+            2 => {
+                if !stopped {
+                    // Power goes while a batch is on its way. A batch the log
+                    // turned down may have reached the disk in part too.
+                    let b = random_batch(&mut rng);
+                    let _ = wal.begin_append(&batch(&b));
+                    clock.advance(rng.below(300_000));
+                    in_doubt = b;
+                }
+                disk.crash();
+            }
+            _ => {}
+        }
+        drop(wal);
+    }
+}
+
+#[test]
+fn acknowledged_records_survive_any_mix_of_closes_and_crashes() {
+    for seed in 0..300 {
+        close_or_crash_run(5_000 + seed, None);
+    }
+}
+
+#[test]
+fn acknowledged_records_survive_closes_and_crashes_with_failing_writes_and_syncs() {
+    for seed in 0..300 {
+        let faults = Faults {
+            sync_fail: (1, 30),
+            write_fail: (1, 30),
+            ..Faults::default()
+        };
+        close_or_crash_run(6_000 + seed, Some(faults));
+    }
+}
+
+/// A directory whose preparation of some files waits until they are let go,
+/// or fails, as that of a slow or failing disk does.
+struct SlowDir {
+    inner: Arc<dyn Dir>,
+    /// Names whose preparation waits.
+    held: HeldNames,
+    /// How many preparations are still to fail.
+    failing: Arc<Mutex<u32>>,
+}
+
+struct Held {
+    dir: Arc<dyn Dir>,
+    name: String,
+    len: u64,
+    held: HeldNames,
+    started: Option<Box<dyn Pending>>,
+}
+
+impl Pending for Held {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        if self.started.is_none() {
+            if self.held.lock().unwrap().contains(&self.name) {
+                return None;
+            }
+            self.started = Some(self.dir.begin_prepare(&self.name, self.len));
+        }
+        self.started.as_mut()?.poll()
+    }
+}
+
+impl Dir for SlowDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.inner.subdir(name)
+    }
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        let mut failing = self.failing.lock().unwrap();
+        if *failing > 0 {
+            *failing -= 1;
+            return Box::new(Ready(Some(Err(io::Error::other(
+                "the disk could not prepare the file",
+            )))));
+        }
+        Box::new(Held {
+            dir: self.inner.clone(),
+            name: name.to_string(),
+            len,
+            held: self.held.clone(),
+            started: None,
+        })
+    }
+}
+
+/// Names whose preparation waits, shared with a [`SlowDir`].
+type HeldNames = Arc<Mutex<HashSet<String>>>;
+
+/// Opens the log in a [`SlowDir`] whose preparation of `held` waits.
+fn open_slow(disk: &SimDisk, held: &[&str]) -> (Wal, HeldNames, Arc<Mutex<u32>>) {
+    let held = Arc::new(Mutex::new(held.iter().map(|n| n.to_string()).collect()));
+    let failing = Arc::new(Mutex::new(0));
+    let dir = SlowDir {
+        inner: disk.dir("wal"),
+        held: held.clone(),
+        failing: failing.clone(),
+    };
+    let wal = Wal::open(
+        Arc::new(dir),
+        WalConfig {
+            segment_size: SEGMENT,
+        },
+    )
+    .unwrap();
+    (wal, held, failing)
+}
+
+#[test]
+fn a_roll_waits_for_the_next_segment_without_holding_the_thread() {
+    let (disk, clock) = sim(64);
+    // The preparation of segment 2, begun at the open, waits.
+    let (mut wal, held, _) = open_slow(&disk, &["0000000002.seg"]);
+    let mut model = Vec::new();
+    fill(&mut wal, &clock, &mut model, 3);
+
+    // Lets the segment go after a while whatever happens, so that a log
+    // that waits for it on the caller's thread is seen to, and does not
+    // wait for ever.
+    let watchdog = {
+        let held = held.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            held.lock().unwrap().clear();
+        })
+    };
+    let start = Instant::now();
+    wal.begin_append(&batch(&[vec![4u8; 1200]])).unwrap();
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_millis(500),
+        "the roll held the caller's thread for {took:?} while the next segment was prepared"
+    );
+    for _ in 0..20 {
+        assert!(
+            wal.poll_append().is_none(),
+            "the batch was done before its segment was ready"
+        );
+        wal.wait_append(Duration::from_millis(1));
+        clock.advance(25_000);
+    }
+    held.lock().unwrap().clear();
+    let last = loop {
+        if let Some(result) = wal.poll_append() {
+            break result.unwrap();
+        }
+        wal.wait_append(Duration::from_millis(1));
+        clock.advance(25_000);
+    };
+    model.push(vec![4u8; 1200]);
+    assert_eq!(last, Lsn(4));
+    assert_eq!(wal.segments(), 2);
+    assert_holds(&mut wal, &model);
+    fill(&mut wal, &clock, &mut model, 5);
+    assert_holds(&mut wal, &model);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+    watchdog.join().unwrap();
+}
+
+#[test]
+fn a_segment_that_cannot_be_prepared_twice_stops_the_log() {
+    let (disk, clock) = sim(65);
+    let (mut wal, _, failing) = open_slow(&disk, &[]);
+    let mut model = Vec::new();
+    // The fourth record moves on to segment 2, prepared at the open, and the
+    // preparation of segment 3 fails then.
+    fill(&mut wal, &clock, &mut model, 3);
+    *failing.lock().unwrap() = 2;
+    fill(&mut wal, &clock, &mut model, 3);
+    assert!(!wal.is_stopped());
+    // The seventh needs segment 3: it is tried once more, fails again, and
+    // that is reported.
+    let result = wal.begin_append(&batch(&[vec![7u8; 1200]])).and_then(|()| {
+        loop {
+            if let Some(result) = wal.poll_append() {
+                break result.map(|_| ());
+            }
+            clock.advance(25_000);
+        }
+    });
+    assert!(
+        matches!(result, Err(LogError::Io(_))),
+        "a segment that could not be prepared twice was not reported: {result:?}"
+    );
+    assert!(wal.is_stopped());
+    assert_eq!(*failing.lock().unwrap(), 0);
+    drop(wal);
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
 }

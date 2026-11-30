@@ -144,6 +144,17 @@ pub trait Log: Send + 'static {
     /// A reader for another thread: outbox, sinks and projections follow the
     /// log with one of these.
     fn reader(&self) -> Result<Box<dyn LogReader>, LogError>;
+
+    /// Closes the log in a shutdown in order, once its last append is
+    /// durable: nothing more will be appended, and every later append fails
+    /// with [`LogError::Stopped`]. A log may use it to open faster next
+    /// time. Fails with [`LogError::Busy`] while an append is in flight.
+    ///
+    /// A log that is dropped without being closed has crashed, as far as
+    /// its next open can tell. The default does nothing.
+    fn close(&mut self) -> Result<(), LogError> {
+        Ok(())
+    }
 }
 
 /// Reads durable records from another thread than the writer's.

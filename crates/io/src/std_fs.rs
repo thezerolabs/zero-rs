@@ -5,9 +5,10 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
+use std::time::Duration;
 
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
@@ -51,6 +52,23 @@ pub struct StdDir {
     path: PathBuf,
     opts: StdOptions,
     uring: bool,
+    /// The thread that prepares files, started by the first prepare and
+    /// ended when the directory is dropped (D202).
+    preparer: Mutex<Option<Preparer>>,
+}
+
+/// The thread that prepares a directory's files, one after another.
+#[derive(Debug)]
+struct Preparer {
+    jobs: mpsc::Sender<PrepareJob>,
+    thread: JoinHandle<()>,
+}
+
+/// A file to prepare, and where its outcome goes.
+struct PrepareJob {
+    path: PathBuf,
+    len: u64,
+    done: mpsc::Sender<io::Result<()>>,
 }
 
 impl StdDir {
@@ -59,7 +77,48 @@ impl StdDir {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
         let uring = opts.uring && uring_available();
-        Ok(Arc::new(StdDir { path, opts, uring }))
+        Ok(Arc::new(StdDir::new(path, opts, uring)))
+    }
+
+    fn new(path: PathBuf, opts: StdOptions, uring: bool) -> StdDir {
+        StdDir {
+            path,
+            opts,
+            uring,
+            preparer: Mutex::new(None),
+        }
+    }
+
+    /// Hands `job` to the preparing thread, starting one if there is none or
+    /// if the last one is gone.
+    fn submit(&self, job: PrepareJob) -> io::Result<()> {
+        let mut slot = self
+            .preparer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let job = match slot.as_ref() {
+            Some(preparer) => match preparer.jobs.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        if let Some(gone) = slot.take() {
+            let _ = gone.thread.join();
+        }
+        let (jobs, queue) = mpsc::channel::<PrepareJob>();
+        let dir = self.path.clone();
+        let mode = self.opts.sync;
+        let thread = std::thread::Builder::new()
+            .name("zr-prepare".into())
+            .spawn(move || {
+                for job in queue {
+                    let _ = job.done.send(prepare(&job.path, &dir, job.len, mode));
+                }
+            })?;
+        let sent = jobs.send(job);
+        *slot = Some(Preparer { jobs, thread });
+        sent.map_err(|_| preparer_died())
     }
 
     /// The directory's path.
@@ -192,30 +251,24 @@ impl Dir for StdDir {
         check_name(name)?;
         let path = self.path.join(name);
         fs::create_dir_all(&path)?;
-        Ok(Arc::new(StdDir {
-            path,
-            opts: self.opts,
-            uring: self.uring,
-        }))
+        Ok(Arc::new(StdDir::new(path, self.opts, self.uring)))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
         if let Err(e) = check_name(name) {
             return Box::new(Ready(Some(Err(e))));
         }
-        let path = self.path.join(name);
-        let dir = self.path.clone();
-        let mode = self.opts.sync;
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("zr-prepare".into())
-            .spawn(move || {
-                let _ = tx.send(prepare(&path, &dir, len, mode));
-            });
-        match spawned {
-            Ok(handle) => Box::new(Preparing {
-                rx,
-                handle: Some(handle),
+        let (done, outcome) = mpsc::channel();
+        let job = PrepareJob {
+            path: self.path.join(name),
+            len,
+            done,
+        };
+        match self.submit(job) {
+            Ok(()) => Box::new(Preparing {
+                outcome,
+                early: None,
+                told: false,
             }),
             Err(e) => Box::new(Ready(Some(Err(e)))),
         }
@@ -249,25 +302,60 @@ fn prepare(path: &Path, dir: &Path, len: u64, mode: SyncMode) -> io::Result<()> 
     result
 }
 
+/// A file being prepared by the directory's preparing thread.
 struct Preparing {
-    rx: mpsc::Receiver<io::Result<()>>,
-    handle: Option<JoinHandle<()>>,
+    outcome: mpsc::Receiver<io::Result<()>>,
+    /// An outcome that arrived during [`Pending::wait`].
+    early: Option<io::Result<()>>,
+    /// Whether the outcome has been given.
+    told: bool,
 }
 
 impl Pending for Preparing {
     fn poll(&mut self) -> Option<io::Result<()>> {
-        match self.rx.try_recv() {
-            Ok(result) => {
-                if let Some(h) = self.handle.take() {
-                    let _ = h.join();
-                }
-                Some(result)
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.handle.take()?;
-                Some(Err(io::Error::other("the preparing thread died")))
-            }
+        if self.told {
+            return None;
+        }
+        let outcome = match self.early.take() {
+            Some(outcome) => outcome,
+            None => match self.outcome.try_recv() {
+                Ok(outcome) => outcome,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err(preparer_died()),
+            },
+        };
+        self.told = true;
+        Some(outcome)
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        if self.told || self.early.is_some() {
+            return;
+        }
+        match self.outcome.recv_timeout(timeout) {
+            Ok(outcome) => self.early = Some(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => self.early = Some(Err(preparer_died())),
+        }
+    }
+}
+
+fn preparer_died() -> io::Error {
+    io::Error::other("the preparing thread died")
+}
+
+impl Drop for StdDir {
+    fn drop(&mut self) {
+        // The thread finishes what it was given and ends; nothing it writes
+        // outlives the directory.
+        let preparer = self
+            .preparer
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(Preparer { jobs, thread }) = preparer {
+            drop(jobs);
+            let _ = thread.join();
         }
     }
 }

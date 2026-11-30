@@ -17,8 +17,9 @@
 //! file systems provide: each 512-byte sector a write touched ends up new or
 //! old, never a mixture, and a write that fails part of the way leaves some
 //! first part of itself. Because segments are filled with zeros before use
-//! and the tail is wiped at every open, the part of a batch that was not
-//! written is zero, and so is everything after the batch. A last batch that
+//! and the tail is wiped at every open that does not follow a close in order,
+//! the part of a batch that was not written is zero, and so is everything
+//! after the batch. A last batch that
 //! fits that picture is cut off quietly; it was never acknowledged. A batch
 //! that fails its checks in any other way, or that is followed by more
 //! data, held acknowledged records, and opening or reading the log reports
@@ -60,6 +61,25 @@
 //! The body is the records in order, each a 4-byte length and the payload.
 //! The first 32 zero bytes where a batch header would be mark the end of the
 //! data in a segment.
+//!
+//! A close in order ([`zr_core::Log::close`]) leaves a file named `closed`,
+//! synced with its directory, that says where the log ended (D201):
+//!
+//! | bytes | content |
+//! |---|---|
+//! | 0..8 | magic `ZRWALC\0` and format version 1 |
+//! | 8..16 | sequence number of the last segment |
+//! | 16..24 | offset where the next batch would have gone in it |
+//! | 24..32 | position of the last record, or zero |
+//! | 32..40 | size of the next segment, prepared and synced, or zero |
+//! | 40..44 | CRC-32C of bytes 0..40 |
+//!
+//! An open that finds the log ending exactly there takes the end of the last
+//! segment, and the segment prepared after it, as they are, instead of
+//! wiping the tail and preparing again. The file is removed, and the removal
+//! synced, before the open returns, so that it can describe only a log that
+//! nothing was appended to since. A dropped log that was not closed is
+//! opened as after a crash.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

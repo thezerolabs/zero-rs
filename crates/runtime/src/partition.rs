@@ -405,6 +405,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
             self.engine.end_subscriptions(shutting_down());
             self.release();
+            if self.engine.is_idle() && !self.engine.is_stopped() {
+                // Everything is durable and nothing more comes: the log is
+                // told, so that it opens faster next time (D201). If it
+                // cannot record that, its next open does the full work of
+                // an open after a crash, which is safe.
+                let _ = self.engine.close();
+            }
         }));
         self.report_stop();
         for edge in self.touched.drain(..) {

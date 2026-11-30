@@ -599,6 +599,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.stopped.is_some() || (self.waiting < self.cfg.max_waiting && self.batch_has_room())
     }
 
+    /// Closes the log at the end of a shutdown in order, when the engine is
+    /// idle and has not stopped (D201). The engine is to be given nothing
+    /// afterwards: an append would fail and stop it.
+    pub fn close(&mut self) -> Result<(), LogError> {
+        if self.stopped.is_some() {
+            return Err(LogError::Stopped);
+        }
+        if !self.is_idle() {
+            return Err(LogError::Busy);
+        }
+        self.log.close()
+    }
+
     /// Whether an append is on its way to the log.
     pub fn is_appending(&self) -> bool {
         self.flying.is_some()

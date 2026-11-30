@@ -49,6 +49,14 @@ pub trait Dir: Send + Sync + 'static {
 pub trait Pending: Send {
     /// `None` while the work is going on, then its outcome, once.
     fn poll(&mut self) -> Option<io::Result<()>>;
+
+    /// Waits until the work may be done, or until `timeout` has passed. It
+    /// may return early, and says nothing of the outcome: [`Pending::poll`]
+    /// does. The default parks the thread for `timeout`, or 100 µs if that
+    /// is less, or until it is unparked.
+    fn wait(&mut self, timeout: Duration) {
+        std::thread::park_timeout(timeout.min(Duration::from_micros(100)));
+    }
 }
 
 /// A [`Pending`] whose outcome is already known.

@@ -89,4 +89,8 @@ impl Log for Tap {
     fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
         self.inner.reader()
     }
+
+    fn close(&mut self) -> Result<(), LogError> {
+        self.inner.close()
+    }
 }

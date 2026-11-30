@@ -1708,3 +1708,55 @@ fn a_follower_that_is_stuck_holds_up_no_other_partition_by_default() {
         view.checkpoint(1).unwrap() >= at.lsn
     });
 }
+
+#[test]
+fn a_runtime_shut_down_in_order_opens_its_logs_without_writing_them() {
+    let disk = disk();
+    let storage = || DirStorage::new(disk.dir("data"));
+    // The first two partitions get records, and the third none.
+    let logs = ["data/p0000/log", "data/p0001/log", "data/p0002/log"];
+    let runtime = Runtime::builder(Ledger)
+        .partitions(3)
+        .storage(storage())
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let mut given = [0; 3];
+    for key in (0..).map(|i| format!("account-{i}")) {
+        let p = handle.partition_of(key.as_bytes()) as usize;
+        if p < 2 && given[p] < 2 {
+            accepted(handle.command(key, Command::Deposit(5)).wait());
+            given[p] += 1;
+        }
+        if given == [2, 2, 0] {
+            break;
+        }
+    }
+    runtime.shutdown();
+    for log in logs {
+        assert!(
+            disk.durable_names(log).iter().any(|n| n == "closed"),
+            "{log}: the shutdown left no record of a close in order"
+        );
+    }
+
+    let before = logs.map(|log| disk.stats_in(log));
+    let runtime = Runtime::builder(Ledger)
+        .partitions(3)
+        .storage(storage())
+        .start()
+        .unwrap();
+    assert_eq!(total(&runtime.handle()), 20);
+    for (log, before) in logs.into_iter().zip(before) {
+        let after = disk.stats_in(log);
+        assert_eq!(
+            (after.writes, after.syncs),
+            (before.writes, before.syncs),
+            "{log}: the start after a shutdown in order wrote or synced the log"
+        );
+        assert!(
+            !disk.durable_names(log).iter().any(|n| n == "closed"),
+            "{log}: the record of the close outlived the start"
+        );
+    }
+}

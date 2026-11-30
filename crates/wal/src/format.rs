@@ -72,6 +72,62 @@ impl SegHeader {
     }
 }
 
+/// The name of the file a close in order leaves (D201).
+pub(crate) const CLOSED_NAME: &str = "closed";
+const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
+pub(crate) const CLOSED_LEN: usize = 44;
+
+/// What a close in order found: where the log ended, and whether the
+/// segment after the last was prepared (D201).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Closed {
+    /// The last segment.
+    pub seq: u64,
+    /// Where the next batch would have gone in it.
+    pub tail: u64,
+    /// The last record.
+    pub last: Lsn,
+    /// The size of segment `seq + 1`, prepared and synced, or zero if it was
+    /// not ready.
+    pub spare: u64,
+}
+
+impl Closed {
+    /// Whether segment `seq` was prepared and had nothing written to it
+    /// when the log was closed: the one after the last, if it was ready,
+    /// and the first of a log that was empty.
+    pub(crate) fn left_unwritten(&self, seq: u64) -> bool {
+        (self.spare != 0 && seq == self.seq + 1) || (self.last == Lsn::ZERO && seq == self.seq)
+    }
+
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CLOSED_LEN);
+        out.extend_from_slice(&CLOSED_MAGIC);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.tail.to_le_bytes());
+        out.extend_from_slice(&self.last.0.to_le_bytes());
+        out.extend_from_slice(&self.spare.to_le_bytes());
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    pub(crate) fn decode(b: &[u8]) -> Option<Closed> {
+        if b.len() != CLOSED_LEN || b[..8] != CLOSED_MAGIC {
+            return None;
+        }
+        if crc32c(&b[..CLOSED_LEN - 4]) != u32_at(b, CLOSED_LEN - 4) {
+            return None;
+        }
+        Some(Closed {
+            seq: u64_at(b, 8),
+            tail: u64_at(b, 16),
+            last: Lsn(u64_at(b, 24)),
+            spare: u64_at(b, 32),
+        })
+    }
+}
+
 /// Appends one batch holding `records`, the first of which is at `first`.
 pub(crate) fn encode_frame(out: &mut Vec<u8>, first: Lsn, records: &Records) {
     let start = out.len();
