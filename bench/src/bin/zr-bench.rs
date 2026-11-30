@@ -2,9 +2,13 @@
 //!
 //! ```text
 //! zr-bench [closed|open|network|h3|allocs|all] [--partitions 4] [--seconds 5]
-//!          [--threads 4] [--depth 64] [--rate 100000] [--clients 16]
-//!          [--edges 1] [--keys 10000] [--dir PATH] [--sync full|os]
+//!          [--threads 4] [--depth 64] [--rate 100000] [--senders 2]
+//!          [--clients 16] [--edges 1] [--keys 10000] [--dir PATH]
+//!          [--sync full|os]
 //! ```
+//!
+//! The open loop deals its commands to `--senders` threads, so that its own
+//! sending does not set the rate it reaches.
 //!
 //! Without `--dir` the log is kept in memory, which measures the engine
 //! alone. With it, every acknowledgement waits for the disk.
@@ -80,7 +84,8 @@ fn main() {
     }
     if what == "open" || what == "all" {
         let rate = args.num("rate", 100_000);
-        println!("{}", open_loop(&handle, rate, keys, duration));
+        let senders = args.num("senders", 2);
+        println!("{}", open_loop(&handle, rate, keys, duration, senders));
     }
     if what == "allocs" || what == "all" {
         ALLOCATOR.start();

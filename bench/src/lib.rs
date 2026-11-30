@@ -180,12 +180,94 @@ pub fn closed_loop(
 
 /// Sends `rate` commands a second for `duration`, measuring each from when
 /// it was due.
-pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Duration) -> Report {
-    let interval = Duration::from_secs_f64(1.0 / rate.max(1) as f64);
+///
+/// The commands are dealt in turn to `senders` threads, each of which sends
+/// its share when it is due and takes the answers to it. One thread cannot
+/// send a million commands a second on every machine, and an open loop
+/// whose own sending falls behind measures the sender (D245).
+pub fn open_loop(
+    handle: &Handle<Ledger>,
+    rate: u64,
+    keys: u64,
+    duration: Duration,
+    senders: usize,
+) -> Report {
+    let senders = senders.max(1);
     let started = Instant::now();
-    let deadline = started + duration;
+    let shares: Vec<Share> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..senders)
+            .map(|first| {
+                let handle = handle.clone();
+                let plan = Plan {
+                    rate,
+                    keys,
+                    started,
+                    deadline: started + duration,
+                    first: first as u64,
+                    every: senders as u64,
+                };
+                scope.spawn(move || send_share(&handle, plan))
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().expect("a sending thread panicked"))
+            .collect()
+    });
+    let mut report = Report {
+        name: if senders == 1 {
+            format!("open loop: {rate}/s, {keys} keys")
+        } else {
+            format!("open loop: {rate}/s from {senders} threads, {keys} keys")
+        },
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed: Duration::ZERO,
+        latency: Histogram::new(),
+    };
+    for share in shares {
+        report.ops += share.ops;
+        report.failed += share.failed;
+        for (why, n) in share.refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+        report.latency.merge(&share.latency);
+        report.elapsed = report.elapsed.max(share.done.duration_since(started));
+    }
+    report
+}
+
+/// What one thread of the open loop sends: commands `first`,
+/// `first + every`, `first + 2 * every` and so on, each due at its place in
+/// a schedule of `rate` a second from `started`.
+#[derive(Clone, Copy)]
+struct Plan {
+    rate: u64,
+    keys: u64,
+    started: Instant,
+    deadline: Instant,
+    first: u64,
+    every: u64,
+}
+
+/// What one thread of the open loop measured, and when it took its last
+/// answer.
+struct Share {
+    ops: u64,
+    failed: u64,
+    refused: BTreeMap<String, u64>,
+    latency: Histogram,
+    done: Instant,
+}
+
+/// Sends one thread's share of the open loop and takes its answers.
+fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
+    let rate = plan.rate.max(1);
+    let due_at =
+        |n: u64| plan.started + Duration::from_nanos(n.saturating_mul(1_000_000_000) / rate);
     let mut latency = Histogram::new();
-    let (mut ops, mut failed, mut sent) = (0u64, 0u64, 0u64);
+    let (mut ops, mut failed) = (0u64, 0u64);
     let mut refused = BTreeMap::new();
     // Answers come back in order within a partition, so the calls of each
     // partition wait in a queue of their own and only its front is looked
@@ -207,12 +289,13 @@ pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Durati
             tally(&outcome, &mut refused);
         }
     };
-    let mut due = started;
+    let mut next = plan.first;
+    let mut due = due_at(next);
     loop {
         let now = Instant::now();
-        while due <= now && due < deadline {
-            sent += 1;
-            let key = key(sent, keys);
+        while due <= now && due < plan.deadline {
+            // Numbered from 1, as the single sender numbered them.
+            let key = key(next + 1, plan.keys);
             let partition = handle.partition_of(key.as_bytes()) as usize;
             let call = handle.command(key, Command::Deposit(1));
             if call.is_ready() {
@@ -221,7 +304,8 @@ pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Durati
                 waiting[partition].push_back((due, call));
                 outstanding += 1;
             }
-            due += interval;
+            next += plan.every;
+            due = due_at(next);
         }
         for queue in &mut waiting {
             while queue.front().is_some_and(|(_, call)| call.is_ready()) {
@@ -230,18 +314,17 @@ pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Durati
                 finish(was_due, call);
             }
         }
-        if due >= deadline && outstanding == 0 {
+        if due >= plan.deadline && outstanding == 0 {
             break;
         }
         std::hint::spin_loop();
     }
-    Report {
-        name: format!("open loop: {rate}/s, {keys} keys"),
+    Share {
         ops,
         failed,
         refused,
-        elapsed: started.elapsed(),
         latency,
+        done: Instant::now(),
     }
 }
 
