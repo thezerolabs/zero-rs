@@ -1,0 +1,807 @@
+//! The connection state machine.
+
+use bytes::Bytes;
+use zr_core::{BlobRef, Nanos};
+use zr_gateway::{
+    Carrier, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId, StreamId,
+    StreamKind,
+};
+
+use crate::address;
+use crate::command::{self, Command, CommandError};
+use crate::config::SmtpConfig;
+use crate::data::{Body, Unstuffer};
+use crate::envelope;
+use crate::line::{LineEnd, LineReader};
+use crate::reply;
+
+/// How much is read from the connection at a time.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// The code given to `Connection::close` when the connection is given up
+/// rather than ended cleanly.
+const ABANDONED: u64 = 1;
+
+/// By how many bytes the SIZE and 8BITMIME extensions let a MAIL command
+/// grow: 26 and 17.
+const EXTENSION_ALLOWANCE: usize = 26 + 17;
+
+/// The most output that may wait for the connection to take it. No command
+/// is read while a reply waits, so only a few replies can ever wait at once
+/// and this is never reached by a client that reads.
+const MAX_PENDING_OUTPUT: usize = 4 * 1024;
+
+/// The name used when the configured one cannot stand in a reply.
+const FALLBACK_HOSTNAME: &str = "localhost";
+
+/// What the carrier is doing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Nothing has been sent yet. The greeting comes first.
+    Greeting,
+    /// Waiting for a command.
+    Command,
+    /// Reading mail data.
+    Data,
+    /// The gateway is storing the content of a message.
+    Storing,
+    /// The gateway has the command for a message and has not answered it.
+    Deciding,
+    /// Everything to send is queued. The connection ends once it is written.
+    Closing,
+    /// Finished.
+    Done,
+}
+
+/// Why output could not be sent.
+enum SendError {
+    /// The connection failed.
+    Failed,
+    /// More would have to wait than is allowed.
+    Full,
+}
+
+/// Output the connection has not taken yet.
+#[derive(Default)]
+struct Outbox {
+    buf: Vec<u8>,
+    /// How much of `buf` the connection has taken.
+    written: usize,
+    /// A write was cut short and no `Writable` has followed yet.
+    blocked: bool,
+}
+
+impl Outbox {
+    /// The number of bytes waiting.
+    fn pending(&self) -> usize {
+        self.buf.len() - self.written
+    }
+
+    /// Sends `bytes`: straight to the connection for as long as it takes
+    /// them, into the buffer after that. Nothing is buffered if that would
+    /// leave more than `limit` bytes waiting. Returns whether the connection
+    /// took anything.
+    fn send(
+        &mut self,
+        conn: &mut dyn Connection,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<bool, SendError> {
+        let mut taken = 0;
+        if self.pending() == 0 {
+            while !self.blocked && taken < bytes.len() {
+                let rest = &bytes[taken..];
+                let n = conn
+                    .write(StreamId::SINGLE, rest)
+                    .map_err(|_| SendError::Failed)?
+                    .min(rest.len());
+                self.blocked = n < rest.len();
+                taken += n;
+            }
+        }
+        let rest = &bytes[taken..];
+        if rest.is_empty() {
+            return Ok(taken > 0);
+        }
+        if self.pending() + rest.len() > limit {
+            return Err(SendError::Full);
+        }
+        if self.written > 0 {
+            self.buf.drain(..self.written);
+            self.written = 0;
+        }
+        self.buf.extend_from_slice(rest);
+        Ok(taken > 0)
+    }
+
+    /// Writes as much of the buffer as the connection takes. Returns whether
+    /// it took anything.
+    fn flush(&mut self, conn: &mut dyn Connection) -> Result<bool, SendError> {
+        let mut progress = false;
+        while !self.blocked && self.written < self.buf.len() {
+            let waiting = &self.buf[self.written..];
+            let n = conn
+                .write(StreamId::SINGLE, waiting)
+                .map_err(|_| SendError::Failed)?
+                .min(waiting.len());
+            progress |= n > 0;
+            self.blocked = n < waiting.len();
+            self.written += n;
+        }
+        if self.written == self.buf.len() {
+            self.written = 0;
+            self.buf.clear();
+        }
+        Ok(progress)
+    }
+}
+
+/// SMTP on one connection, as the receiving side.
+///
+/// It greets the client, takes its commands off a single-stream
+/// [`Connection`], reads each message, has the gateway store its content,
+/// and submits one command for it. The reply to that command becomes the
+/// reply to the message. See the [crate documentation](crate) for its
+/// rules.
+///
+/// STARTTLS and AUTH are not offered. Encryption is the business of the
+/// listener: a carrier is given a connection and cannot tell, and does not
+/// need to know, whether it runs over TLS.
+pub struct SmtpCarrier {
+    config: SmtpConfig,
+    /// The name the server gives itself: the configured one, if it can
+    /// stand in a reply.
+    host: String,
+    phase: Phase,
+    /// `drive` has been called at least once.
+    started: bool,
+    lines: LineReader,
+    /// Bytes read and not yet handled, kept while reading is held back.
+    carry: Vec<u8>,
+    /// Whether the bytes in `carry` arrived as early data.
+    carry_early: bool,
+    /// The stream may have bytes: it has not said `Blocked` since the last
+    /// `Readable`.
+    readable: bool,
+    out: Outbox,
+    /// The name the client gave itself with HELO or EHLO, once it has.
+    helo: Option<Bytes>,
+    /// The sender of the message being put together, once MAIL has been
+    /// accepted. Empty for the null reverse-path.
+    from: Option<Bytes>,
+    /// The recipients accepted for it so far.
+    to: Vec<Bytes>,
+    unstuffer: Unstuffer,
+    /// The content of the message being read.
+    body: Body,
+    /// Some of the message being put together arrived as early data.
+    early: bool,
+    /// How many commands have been turned down since the last accepted
+    /// message.
+    errors: usize,
+    /// When the client was last answered, or last sent mail data: what its
+    /// time to send more is counted from.
+    heard: Nanos,
+    /// When unsent output is given up on.
+    stall: Option<Nanos>,
+    /// How many request ids have been handed out.
+    requests: u64,
+    /// The request the gateway has yet to answer, while a message is being
+    /// stored or decided.
+    waiting: RequestId,
+    /// The server is shutting down while the gateway has a message. The
+    /// client is told so once it has the reply to that message.
+    leaving: bool,
+}
+
+impl SmtpCarrier {
+    /// A carrier for a new connection.
+    pub fn new(config: SmtpConfig) -> SmtpCarrier {
+        let mut config = config;
+        // With a limit of zero no message could ever be sent.
+        config.max_message_size = config.max_message_size.max(1);
+        config.max_recipients = config.max_recipients.max(1);
+        let host = if address::is_host(config.hostname.as_bytes()) {
+            config.hostname.clone()
+        } else {
+            String::from(FALLBACK_HOSTNAME)
+        };
+        let longest_line = config.max_command_line.saturating_add(EXTENSION_ALLOWANCE);
+        SmtpCarrier {
+            lines: LineReader::new(longest_line),
+            config,
+            host,
+            phase: Phase::Greeting,
+            started: false,
+            carry: Vec::new(),
+            carry_early: false,
+            readable: true,
+            out: Outbox::default(),
+            helo: None,
+            from: None,
+            to: Vec::new(),
+            unstuffer: Unstuffer::new(),
+            body: Body::new(0),
+            early: false,
+            errors: 0,
+            heard: 0,
+            stall: None,
+            requests: 0,
+            waiting: 0,
+            leaving: false,
+        }
+    }
+
+    /// Whether commands or mail data are being taken from the client.
+    fn reading(&self) -> bool {
+        matches!(self.phase, Phase::Command | Phase::Data)
+    }
+
+    /// Whether the connection is on its way out.
+    fn ending(&self) -> bool {
+        matches!(self.phase, Phase::Closing | Phase::Done)
+    }
+
+    /// Whether reading is held back: until the gateway answers, or until
+    /// the client has taken the reply it is owed.
+    fn paused(&self) -> bool {
+        !self.reading() || self.out.pending() > 0
+    }
+
+    /// When the client has taken too long, if that is being counted. It is
+    /// not while the gateway has a message, nor while a reply waits to be
+    /// written: the stall deadline covers that.
+    fn deadline(&self) -> Option<Nanos> {
+        let counting = matches!(self.phase, Phase::Greeting | Phase::Command | Phase::Data)
+            && self.out.pending() == 0;
+        counting.then(|| self.heard.saturating_add(self.config.command_timeout))
+    }
+
+    /// Does everything that can be done now: writes, reads, commands.
+    fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        loop {
+            if self.phase == Phase::Done || !self.flush(conn, now) {
+                return;
+            }
+            if self.phase == Phase::Closing {
+                if self.out.pending() == 0 {
+                    // An error here means the connection is already gone.
+                    let _ = conn.finish(StreamId::SINGLE);
+                    self.finished();
+                }
+                return;
+            }
+            if !self.advance(conn, gateway, now) {
+                return;
+            }
+        }
+    }
+
+    /// Handles what has been read, or reads more. Returns whether anything
+    /// came of it.
+    fn advance(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if self.paused() {
+            return false;
+        }
+        if !self.carry.is_empty() {
+            let mut data = std::mem::take(&mut self.carry);
+            let early = self.carry_early;
+            let used = self.consume(&data, early, conn, gateway, now);
+            if used < data.len() && !self.ending() {
+                data.drain(..used);
+                self.carry = data;
+            }
+            return true;
+        }
+        if !self.readable {
+            return false;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match conn.read(StreamId::SINGLE, &mut buf) {
+            Ok(Read::Data(n)) if n > 0 => {
+                let n = n.min(buf.len());
+                if self.phase == Phase::Data {
+                    self.heard = now;
+                }
+                let early = conn.in_early_data();
+                let used = self.consume(&buf[..n], early, conn, gateway, now);
+                if used < n && !self.ending() {
+                    self.carry.extend_from_slice(&buf[used..n]);
+                    self.carry_early = early;
+                }
+                true
+            }
+            Ok(Read::Data(_) | Read::Blocked) => {
+                self.readable = false;
+                false
+            }
+            // The client went away without QUIT. A message it was in the
+            // middle of is dropped.
+            Ok(Read::End) => {
+                self.readable = false;
+                self.close();
+                true
+            }
+            Err(_) => {
+                self.abandon(conn, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Takes commands and mail data out of `data` until it runs out or
+    /// reading has to stop. `early` says whether `data` arrived as early
+    /// data. Returns how much of `data` was used.
+    fn consume(
+        &mut self,
+        data: &[u8],
+        early: bool,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> usize {
+        let mut used = 0;
+        while used < data.len() && !self.paused() {
+            // Whatever message this is part of, some of it arrived early.
+            self.early |= early;
+            if self.phase == Phase::Data {
+                let (read, ended) = self.unstuffer.feed(&data[used..], &mut self.body);
+                used += read;
+                if ended {
+                    self.on_message(conn, gateway, now);
+                }
+                continue;
+            }
+            let (read, end) = self.lines.feed(&data[used..]);
+            used += read;
+            match end {
+                Some(LineEnd::Complete) => {
+                    let line = self.lines.take();
+                    self.on_line(&line, conn, now);
+                    self.lines.give_back(line);
+                }
+                Some(LineEnd::TooLong) => {
+                    self.lines.take();
+                    self.fail(conn, reply::LINE_TOO_LONG, now);
+                }
+                None => {}
+            }
+        }
+        used
+    }
+
+    /// Handles one command line.
+    fn on_line(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
+        let command = match command::parse(line) {
+            Ok(command) => command,
+            Err(error) => {
+                let reply = match error {
+                    CommandError::BadCharacter => reply::BAD_CHARACTER,
+                    CommandError::Unknown => reply::UNRECOGNIZED,
+                    CommandError::NotImplemented => reply::NOT_IMPLEMENTED,
+                    CommandError::BadArguments => reply::BAD_ARGUMENTS,
+                    CommandError::BadSender => reply::BAD_SENDER,
+                    CommandError::BadRecipient => reply::BAD_RECIPIENT,
+                    CommandError::UnknownParameter => reply::UNKNOWN_PARAMETER,
+                };
+                return self.fail(conn, reply, now);
+            }
+        };
+        match command {
+            Command::Helo(name) => {
+                self.hello(name);
+                let reply = format!("250 {}\r\n", self.host);
+                self.say(conn, reply.as_bytes(), now);
+            }
+            Command::Ehlo(name) => {
+                self.hello(name);
+                let reply = format!(
+                    "250-{}\r\n\
+                     250-SIZE {}\r\n\
+                     250-8BITMIME\r\n\
+                     250-PIPELINING\r\n\
+                     250 ENHANCEDSTATUSCODES\r\n",
+                    self.host, self.config.max_message_size
+                );
+                self.say(conn, reply.as_bytes(), now);
+            }
+            Command::Mail { from, size } => {
+                let limit = self.config.max_message_size as u64;
+                if self.helo.is_none() || self.from.is_some() {
+                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                } else if size.is_some_and(|size| size > limit) {
+                    self.say(conn, reply::TOO_BIG, now);
+                } else {
+                    // Copied, so that it outlives the line it came in.
+                    self.from = Some(Bytes::copy_from_slice(from));
+                    self.say(conn, reply::SENDER_OK, now);
+                }
+            }
+            Command::Rcpt(to) => {
+                if self.from.is_none() {
+                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                } else if self.to.len() >= self.config.max_recipients {
+                    // The recipients before this one stay, and the client
+                    // sends the rest in another message.
+                    self.say(conn, reply::TOO_MANY_RECIPIENTS, now);
+                } else {
+                    self.to.push(Bytes::copy_from_slice(to));
+                    self.say(conn, reply::RECIPIENT_OK, now);
+                }
+            }
+            Command::Data => {
+                if self.from.is_none() || self.to.is_empty() {
+                    self.fail(conn, reply::BAD_SEQUENCE, now);
+                } else {
+                    self.body = Body::new(self.config.max_message_size);
+                    self.unstuffer = Unstuffer::new();
+                    self.phase = Phase::Data;
+                    self.say(conn, reply::START_INPUT, now);
+                }
+            }
+            Command::Rset => {
+                self.reset();
+                self.say(conn, reply::OK, now);
+            }
+            Command::Noop => self.say(conn, reply::OK, now),
+            Command::Vrfy => self.say(conn, reply::CANNOT_VERIFY, now),
+            Command::Quit => {
+                let reply = format!(
+                    "221 2.0.0 {} Service closing transmission channel\r\n",
+                    self.host
+                );
+                self.say(conn, reply.as_bytes(), now);
+                self.close();
+            }
+        }
+    }
+
+    /// Takes the client's name. A message being put together is dropped, as
+    /// it is by RSET.
+    fn hello(&mut self, name: &[u8]) {
+        self.helo = Some(Bytes::copy_from_slice(name));
+        self.reset();
+    }
+
+    /// Drops the message being put together.
+    fn reset(&mut self) {
+        self.from = None;
+        self.to.clear();
+        self.body = Body::new(0);
+        self.early = false;
+    }
+
+    /// Handles the end of the mail data: the message is complete.
+    fn on_message(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        let body = std::mem::replace(&mut self.body, Body::new(0));
+        let Some(content) = body.into_content() else {
+            return self.conclude(conn, reply::TOO_BIG, now);
+        };
+        let request = self.next_request();
+        match gateway.store_blob(request, Bytes::from(content)) {
+            Ok(()) => {
+                self.phase = Phase::Storing;
+                self.waiting = request;
+            }
+            Err(refusal) => self.conclude(conn, reply::refused(&refusal).as_bytes(), now),
+        }
+    }
+
+    /// Submits the command for a message whose content has been stored.
+    fn on_stored(
+        &mut self,
+        blob: BlobRef,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        let from = self.from.clone().unwrap_or_default();
+        let helo = self.helo.clone().unwrap_or_default();
+        let request = self.next_request();
+        let mut message = Message::command(
+            request,
+            envelope::COMMAND_NAME,
+            envelope::routing_key(&self.to),
+            envelope::payload(&from, &self.to, &helo, &blob),
+        )
+        .with_idem(envelope::idem_key(&blob, &from, &self.to));
+        message.early = self.early;
+        match gateway.submit(message) {
+            Ok(()) => {
+                self.phase = Phase::Deciding;
+                self.waiting = request;
+            }
+            Err(refusal) => self.conclude(conn, reply::refused(&refusal).as_bytes(), now),
+        }
+    }
+
+    /// Ends a message with its reply, whatever the outcome, and goes back
+    /// to waiting for commands. The next message starts with MAIL.
+    fn conclude(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+        self.reset();
+        self.phase = Phase::Command;
+        self.say(conn, reply, now);
+    }
+
+    /// Turns a command down. A client that has had too many turned down is
+    /// told so instead, and the connection ends.
+    fn fail(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+        if self.errors < self.config.max_errors {
+            self.errors += 1;
+            return self.say(conn, reply, now);
+        }
+        let reply = format!(
+            "421 4.7.0 {} Too many errors, closing transmission channel\r\n",
+            self.host
+        );
+        self.say(conn, reply.as_bytes(), now);
+        self.close();
+    }
+
+    /// Tells the client that the service is closing, and ends the
+    /// connection once it has been told. Whatever the client was in the
+    /// middle of is dropped.
+    fn leave(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        let reply = format!(
+            "421 4.3.2 {} Service not available, closing transmission channel\r\n",
+            self.host
+        );
+        self.say(conn, reply.as_bytes(), now);
+        self.close();
+    }
+
+    /// Sends the greeting and starts waiting for commands.
+    fn greet(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        self.phase = Phase::Command;
+        let greeting = format!("220 {} ESMTP Service ready\r\n", self.host);
+        self.say(conn, greeting.as_bytes(), now);
+    }
+
+    /// Sends a reply. The client's time to send its next command starts
+    /// here.
+    fn say(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.heard = now;
+        match self.out.send(conn, reply, MAX_PENDING_OUTPUT) {
+            Ok(progress) => self.note_output(progress, now),
+            Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
+            Err(SendError::Failed) => self.abandon(conn, b"write failed"),
+        }
+    }
+
+    /// Writes queued output. Returns false if the connection failed, in
+    /// which case the carrier is finished.
+    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+        match self.out.flush(conn) {
+            Ok(progress) => {
+                self.note_output(progress, now);
+                true
+            }
+            Err(_) => {
+                self.abandon(conn, b"write failed");
+                false
+            }
+        }
+    }
+
+    /// Keeps the deadline for stalled output in step with the queue.
+    fn note_output(&mut self, progress: bool, now: Nanos) {
+        if self.out.pending() == 0 {
+            if self.stall.take().is_some() {
+                // The client has only now been given its reply in full.
+                self.heard = now;
+            }
+        } else if progress || self.stall.is_none() {
+            self.stall = Some(now.saturating_add(self.config.write_timeout));
+        }
+    }
+
+    /// Acts on the deadlines that have passed.
+    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if self.phase == Phase::Done || !self.flush(conn, now) {
+            return;
+        }
+        if self.stall.is_some_and(|at| at <= now) {
+            return self.abandon(conn, b"client is not reading");
+        }
+        if !self.deadline().is_some_and(|at| at <= now) {
+            return;
+        }
+        if self.phase == Phase::Greeting {
+            // There is no stream yet to say anything on.
+            return self.abandon(conn, b"no stream opened in time");
+        }
+        let reply = format!(
+            "421 4.4.2 {} Timeout, closing transmission channel\r\n",
+            self.host
+        );
+        self.say(conn, reply.as_bytes(), now);
+        self.close();
+    }
+
+    /// A fresh request id.
+    fn next_request(&mut self) -> RequestId {
+        self.requests = self.requests.wrapping_add(1);
+        self.requests
+    }
+
+    /// Stops taking commands. The connection ends once what is queued has
+    /// been written.
+    fn close(&mut self) {
+        if self.phase != Phase::Done {
+            self.phase = Phase::Closing;
+            self.carry = Vec::new();
+            self.reset();
+        }
+    }
+
+    /// Gives the connection up, without sending what is queued.
+    fn abandon(&mut self, conn: &mut dyn Connection, why: &[u8]) {
+        if self.phase != Phase::Done {
+            conn.close(ABANDONED, why);
+            self.finished();
+        }
+    }
+
+    /// Enters the final state and lets go of everything held.
+    fn finished(&mut self) {
+        self.phase = Phase::Done;
+        self.lines = LineReader::new(0);
+        self.carry = Vec::new();
+        self.out = Outbox::default();
+        self.helo = None;
+        self.from = None;
+        self.to = Vec::new();
+        self.body = Body::new(0);
+        self.stall = None;
+    }
+}
+
+impl Carrier for SmtpCarrier {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        if !self.started {
+            self.started = true;
+            self.heard = now;
+            if conn.is_multi_stream() {
+                // The client has to open the stream before anything can be
+                // said on it.
+                self.readable = false;
+            } else {
+                self.greet(conn, now);
+            }
+        }
+        while self.phase != Phase::Done {
+            let Some(event) = conn.poll_event() else {
+                break;
+            };
+            match event {
+                // Read at once, so that what the client sent before it went
+                // away is handled before its going away is.
+                ConnEvent::Readable { stream } if stream == StreamId::SINGLE => {
+                    self.readable = true;
+                    self.pump(conn, gateway, now);
+                }
+                ConnEvent::Writable { stream } if stream == StreamId::SINGLE => {
+                    self.out.blocked = false;
+                }
+                ConnEvent::Opened { stream, .. } if stream == StreamId::SINGLE => {
+                    self.readable = true;
+                    if self.phase == Phase::Greeting {
+                        self.greet(conn, now);
+                    }
+                }
+                // SMTP runs on one stream. Others are turned away.
+                ConnEvent::Opened { stream, kind } => {
+                    conn.stop(stream, ABANDONED);
+                    if kind == StreamKind::Bi {
+                        conn.reset(stream, ABANDONED);
+                    }
+                }
+                ConnEvent::Reset { stream, .. } | ConnEvent::Stopped { stream, .. }
+                    if stream == StreamId::SINGLE =>
+                {
+                    self.abandon(conn, b"stream abandoned by the client");
+                }
+                ConnEvent::Closed { .. } => self.finished(),
+                _ => {}
+            }
+        }
+        self.expire(conn, now);
+        self.pump(conn, gateway, now);
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        let awaited =
+            matches!(self.phase, Phase::Storing | Phase::Deciding) && out.request == self.waiting;
+        if !awaited || !out.reply.is_final() {
+            return;
+        }
+        match (self.phase, out.reply) {
+            (Phase::Storing, Reply::BlobStored { blob }) => {
+                self.on_stored(blob, conn, gateway, now);
+            }
+            (Phase::Deciding, Reply::Accepted { position, .. }) => {
+                self.errors = 0;
+                self.conclude(conn, reply::accepted(position).as_bytes(), now);
+            }
+            (Phase::Deciding, Reply::Rejected { body }) => {
+                self.conclude(conn, reply::rejected(&body).as_bytes(), now);
+            }
+            (_, Reply::Refused(refusal)) => {
+                self.conclude(conn, reply::refused(&refusal).as_bytes(), now);
+            }
+            // Not an answer to what was asked. The client is told to try
+            // again; the idempotency key keeps a second try from being
+            // applied twice.
+            _ => self.conclude(conn, reply::LOCAL_ERROR, now),
+        }
+        // The message a shutdown waited for has its reply.
+        if self.leaving && self.phase == Phase::Command {
+            self.leave(conn, now);
+        }
+        self.pump(conn, gateway, now);
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        if !self.started {
+            // Ask to be driven at once, to learn the time.
+            return Some(0);
+        }
+        [self.deadline(), self.stall].into_iter().flatten().min()
+    }
+
+    fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
+    /// Tells the client that the service is closing, with a 421 reply, and
+    /// ends the connection once that is written.
+    ///
+    /// A message the gateway already has is answered first. A command or a
+    /// message the client is in the middle of sending is not taken. Returns
+    /// false only on a transport with many streams whose client has not
+    /// opened one yet: there is nothing to say it on.
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        match self.phase {
+            // The connection is over, or the client has been told why it
+            // is about to be.
+            Phase::Closing | Phase::Done => true,
+            Phase::Greeting if conn.is_multi_stream() => false,
+            Phase::Storing | Phase::Deciding => {
+                self.leaving = true;
+                true
+            }
+            Phase::Greeting | Phase::Command | Phase::Data => {
+                // Said in place of the greeting, if there has been none.
+                self.started = true;
+                self.leave(conn, now);
+                self.pump(conn, gateway, now);
+                true
+            }
+        }
+    }
+}

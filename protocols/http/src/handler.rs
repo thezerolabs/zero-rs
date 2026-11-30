@@ -1,0 +1,117 @@
+//! The line between HTTP framing and what is done with a request.
+//!
+//! A framing layer (HTTP/1.1, HTTP/2 or HTTP/3) owns the bytes: it parses
+//! requests off a connection and writes responses onto it. An
+//! [`HttpHandler`] owns the meaning: it is told about each complete request
+//! and says what to send. The handler never sees which version is in use
+//! beyond the `version` field of the request.
+//!
+//! Each connection has its own handler. `stream` identifies one exchange on
+//! that connection: the stream id over HTTP/2 and HTTP/3, a counter over
+//! HTTP/1.1.
+
+use bytes::Bytes;
+use zr_core::Nanos;
+use zr_gateway::{Dispatch, Outbound};
+
+use crate::model::{HttpRequest, HttpResponse};
+
+/// What a handler asks the framing layer to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpOut {
+    /// A whole response. The exchange ends after it.
+    Response {
+        /// The exchange.
+        stream: u64,
+        /// What to send.
+        response: HttpResponse,
+    },
+    /// The start of a response whose body follows in pieces: `Data`, then
+    /// `End`. The body of `response` is sent as the first piece. Used for
+    /// server-sent events.
+    Head {
+        /// The exchange.
+        stream: u64,
+        /// The status and header fields.
+        response: HttpResponse,
+    },
+    /// Accepts a tunnel on the exchange, as a WebSocket needs. `response` is
+    /// sent as given: a 101 with the upgrade fields over HTTP/1.1, a 200 to
+    /// an extended `CONNECT` over HTTP/2 and HTTP/3. From then on the bytes
+    /// the client sends arrive through [`HttpHandler::tunnel_data`], and
+    /// `Data` sends bytes back.
+    Tunnel {
+        /// The exchange.
+        stream: u64,
+        /// The response that accepts the tunnel.
+        response: HttpResponse,
+    },
+    /// More bytes for an open body or tunnel.
+    Data {
+        /// The exchange.
+        stream: u64,
+        /// The bytes.
+        data: Bytes,
+    },
+    /// The clean end of an open body or tunnel.
+    End {
+        /// The exchange.
+        stream: u64,
+    },
+    /// Abandon the exchange. Over HTTP/1.1 this closes the connection.
+    Reset {
+        /// The exchange.
+        stream: u64,
+    },
+}
+
+/// Decides what to do with the requests of one connection.
+///
+/// Like everything on an edge core, a handler must not block or do I/O.
+///
+/// A framing layer keeps a bounded amount of unsent output for each open
+/// body or tunnel. If the client stops reading and that bound is reached, the
+/// framing layer abandons the exchange and calls
+/// [`HttpHandler::stream_closed`], so a subscription behind it is dropped
+/// rather than buffered without limit.
+pub trait HttpHandler: Send {
+    /// The largest body accepted for a request with this head, in bytes. The
+    /// framing layer answers 413 to anything larger without calling
+    /// `request`. `head` has an empty body.
+    fn body_limit(&self, head: &HttpRequest) -> usize;
+
+    /// A complete request arrived.
+    fn request(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    );
+
+    /// The client sent bytes on an exchange that is a tunnel.
+    fn tunnel_data(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    );
+
+    /// An exchange ended before the handler ended it: the client reset or
+    /// closed it, the connection went away, or the framing layer abandoned
+    /// it. The handler forgets the exchange and ends any subscription behind
+    /// it. Nothing more may be sent for `stream`.
+    fn stream_closed(&mut self, stream: u64, gateway: &mut dyn Dispatch);
+
+    /// A reply or a push arrived from the gateway for a request this handler
+    /// submitted.
+    fn outbound(&mut self, outbound: Outbound, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>);
+
+    /// Does time-based work, such as keep-alive pings. Called when the time
+    /// from `next_timeout` has come.
+    fn tick(&mut self, now: Nanos, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>);
+
+    /// When `tick` next needs calling, if at all.
+    fn next_timeout(&self) -> Option<Nanos>;
+}

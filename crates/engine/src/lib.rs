@@ -1,0 +1,48 @@
+//! The engine: everything one partition does, as a state machine.
+//!
+//! An [`Engine`] owns the state of one partition and its log. Commands,
+//! queries, signals and subscriptions go in; outcomes come out, each tagged
+//! with the token the caller supplied. The engine never reads a clock, never
+//! blocks and starts no thread: it is given the time, and it is polled. The
+//! runtime drives it on a pinned core, and the simulator drives the very
+//! same code against a simulated disk.
+//!
+//! # What it guarantees
+//!
+//! * **Nothing is acknowledged before it is durable.** A command's facts are
+//!   applied to the state as soon as it is decided, so the next command sees
+//!   them, but its reply is held until the log reports the record synced.
+//!   The same holds for everything that could reveal an undurable fact: a
+//!   rejection, a query answer, a repeated command's stored reply, an item
+//!   pushed to a subscriber.
+//! * **A failed write or sync stops the partition.** Every outcome still
+//!   waiting is refused with `Stopped`, which tells the caller the outcome
+//!   is unknown, and all later input is refused. Nothing is retried.
+//! * **A repeated command is not decided twice.** A command that carries an
+//!   idempotency key the partition remembers gets the reply stored with the
+//!   original, including after a restart.
+//! * **Everything is bounded.** [`Engine::can_accept`] says when the engine
+//!   has room; a caller that ignores it is refused with `Overloaded`.
+//!
+//! Group commit needs no timer. While one batch is being synced, the records
+//! decided meanwhile collect into the next, which goes out the moment the
+//! first is durable. Under light load a batch is one record; under heavy
+//! load batches grow to whatever arrives during one sync.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod engine;
+mod error;
+mod follow;
+mod idem;
+mod part;
+mod subs;
+mod timers;
+
+pub use engine::{Caller, Durability, Engine, EngineConfig, EngineStats, Outcome};
+pub use error::EngineError;
+pub use follow::{
+    Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
+};
+pub use part::Core;

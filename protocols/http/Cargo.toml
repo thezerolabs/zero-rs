@@ -1,0 +1,13 @@
+[package]
+name = "zero-rs-http"
+description = "zero-rs: the HTTP request model and the interfaces between HTTP framing, request handling and bindings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-gateway.workspace = true
+zr-core.workspace = true
+bytes.workspace = true

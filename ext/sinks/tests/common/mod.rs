@@ -1,0 +1,325 @@
+//! What the tests of the sinks share: records that own their bytes, fresh
+//! directories, and a writer and a reader of the file format that owe
+//! nothing to the sink's own.
+
+// Each test program uses its own part of this module.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError, Timestamp};
+
+/// A time to stamp on records: the start of the last day of November 2025.
+pub const TIME: u64 = 1_764_460_800_000_000_000;
+
+/// A committed record that owns its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rec {
+    pub partition: PartitionId,
+    pub lsn: u64,
+    pub at: u64,
+    pub key: Vec<u8>,
+    pub facts: Vec<Vec<u8>>,
+}
+
+impl Rec {
+    /// A record with this key and these facts.
+    pub fn new(partition: PartitionId, lsn: u64, key: &[u8], facts: &[&[u8]]) -> Rec {
+        Rec {
+            partition,
+            lsn,
+            at: TIME + lsn,
+            key: key.to_vec(),
+            facts: facts.iter().map(|fact| fact.to_vec()).collect(),
+        }
+    }
+
+    /// A record whose key and one fact say which record it is.
+    pub fn plain(partition: PartitionId, lsn: u64) -> Rec {
+        Rec::new(
+            partition,
+            lsn,
+            format!("key-{partition}-{lsn}").as_bytes(),
+            &[format!("fact {lsn} of partition {partition}").as_bytes()],
+        )
+    }
+
+    /// The record as a sink is given it.
+    pub fn committed(&self) -> Committed<'_> {
+        Committed {
+            partition: self.partition,
+            lsn: Lsn(self.lsn),
+            at: Timestamp(self.at),
+            key: &self.key,
+            facts: self.facts.iter().map(Vec::as_slice).collect(),
+        }
+    }
+}
+
+/// Plain records of one partition with these positions.
+pub fn run(partition: PartitionId, positions: std::ops::RangeInclusive<u64>) -> Vec<Rec> {
+    positions.map(|lsn| Rec::plain(partition, lsn)).collect()
+}
+
+/// Delivers records to a sink as one batch.
+pub fn deliver<S: Sink + ?Sized>(sink: &mut S, records: &[Rec]) -> Result<(), SinkError> {
+    let batch: Vec<Committed<'_>> = records.iter().map(Rec::committed).collect();
+    sink.deliver(&batch)
+}
+
+/// The path of a directory for one test, with nothing there yet. It lies in
+/// the directory the build keeps for tests.
+pub fn fresh_dir(group: &str, test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("zero-rs-sinks")
+        .join(group)
+        .join(test);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    dir
+}
+
+/// Adds bytes to the end of a file, as a write that was never synced would.
+pub fn append(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+/// The names of everything in a directory, sorted.
+pub fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The line a record should become, put together the slow and obvious way.
+pub fn line(rec: &Rec) -> String {
+    let facts: Vec<String> = rec.facts.iter().map(|fact| value(fact)).collect();
+    format!(
+        "{{\"partition\":{},\"position\":{},\"time\":{},\"key\":{},\"facts\":[{}]}}\n",
+        rec.partition,
+        rec.lsn,
+        rec.at,
+        value(&rec.key),
+        facts.join(",")
+    )
+}
+
+/// The lines a run of records should become.
+pub fn lines(records: &[Rec]) -> String {
+    records.iter().map(line).collect()
+}
+
+/// The header line of a file begun when the partitions were at these
+/// positions.
+pub fn header(positions: &BTreeMap<PartitionId, u64>) -> String {
+    let entries: Vec<String> = positions
+        .iter()
+        .map(|(partition, lsn)| format!("[{partition},{lsn}]"))
+        .collect();
+    format!("{{\"positions\":[{}]}}\n", entries.join(","))
+}
+
+/// A key or a fact as it should be written.
+fn value(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => {
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029");
+            format!("\"{escaped}\"")
+        }
+        _ => format!("{{\"b64\":\"{}\"}}", base64(bytes)),
+    }
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding, one bit at a time.
+pub fn base64(bytes: &[u8]) -> String {
+    let bits: Vec<bool> = bytes
+        .iter()
+        .flat_map(|byte| (0..8).rev().map(move |bit| byte >> bit & 1 == 1))
+        .collect();
+    let mut out = String::new();
+    for six in bits.chunks(6) {
+        let mut index = 0;
+        for place in 0..6 {
+            index = index << 1 | usize::from(six.get(place).copied().unwrap_or(false));
+        }
+        out.push(char::from(ALPHABET[index]));
+    }
+    while !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
+/// Reads standard base64 with padding, and takes nothing else.
+pub fn unbase64(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    assert_eq!(bytes.len() % 4, 0, "{text}");
+    let groups = bytes.len() / 4;
+    let mut out = Vec::new();
+    for (index, group) in bytes.chunks(4).enumerate() {
+        let padding = group.iter().rev().take_while(|byte| **byte == b'=').count();
+        assert!(padding <= 2, "{text}");
+        assert!(padding == 0 || index == groups - 1, "{text}");
+        let mut bits: u32 = 0;
+        for byte in &group[..4 - padding] {
+            let digit = ALPHABET
+                .iter()
+                .position(|letter| letter == byte)
+                .unwrap_or_else(|| panic!("not base64: {text}"));
+            bits = bits << 6 | digit as u32;
+        }
+        bits <<= 6 * padding as u32;
+        let three = [(bits >> 16) as u8, (bits >> 8) as u8, bits as u8];
+        // The bits that stand for no byte are zero.
+        assert!(three[3 - padding..].iter().all(|byte| *byte == 0), "{text}");
+        out.extend_from_slice(&three[..3 - padding]);
+    }
+    out
+}
+
+/// Reads one record's line the way any reader of JSON would.
+pub fn decode(line: &str) -> Rec {
+    let value: Value =
+        serde_json::from_str(line).unwrap_or_else(|error| panic!("{error} in {line}"));
+    let object = value.as_object().expect("a record is an object");
+    let mut members: Vec<&str> = object.keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        ["facts", "key", "partition", "position", "time"],
+        "{line}"
+    );
+    Rec {
+        partition: PartitionId::try_from(object["partition"].as_u64().unwrap()).unwrap(),
+        lsn: object["position"].as_u64().unwrap(),
+        at: object["time"].as_u64().unwrap(),
+        key: bytes_of(&object["key"]),
+        facts: object["facts"]
+            .as_array()
+            .expect("the facts are an array")
+            .iter()
+            .map(bytes_of)
+            .collect(),
+    }
+}
+
+/// The bytes a key or a fact stands for.
+fn bytes_of(value: &Value) -> Vec<u8> {
+    match value {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Object(object) => {
+            assert_eq!(object.len(), 1, "{value}");
+            unbase64(object["b64"].as_str().expect("base64 is a string"))
+        }
+        other => panic!("neither a string nor base64: {other}"),
+    }
+}
+
+/// Reads a header line the way any reader of JSON would.
+pub fn decode_header(line: &str) -> BTreeMap<PartitionId, u64> {
+    let value: Value =
+        serde_json::from_str(line).unwrap_or_else(|error| panic!("{error} in {line}"));
+    let object = value.as_object().expect("a header is an object");
+    assert_eq!(object.len(), 1, "{line}");
+    let mut positions = BTreeMap::new();
+    let mut last = None;
+    for entry in object["positions"].as_array().expect("an array") {
+        let pair = entry.as_array().expect("a pair");
+        assert_eq!(pair.len(), 2, "{line}");
+        let partition = PartitionId::try_from(pair[0].as_u64().unwrap()).unwrap();
+        assert!(last < Some(partition), "partitions in order: {line}");
+        last = Some(partition);
+        positions.insert(partition, pair[1].as_u64().unwrap());
+    }
+    positions
+}
+
+/// What one file of a sink holds: the positions in its header, and its
+/// records. The file must be whole: text, every line ended.
+pub fn read_file(path: &Path) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
+    let text = fs::read_to_string(path).unwrap();
+    assert!(
+        text.ends_with('\n'),
+        "{} ends in a whole line",
+        path.display()
+    );
+    let mut lines = text.lines();
+    let header = decode_header(lines.next().expect("a file has a header"));
+    (header, lines.map(decode).collect())
+}
+
+/// The numbers and paths of the files of the sink called `name` in a
+/// directory, lowest number first.
+pub fn numbered(dir: &Path, name: &str) -> Vec<(u64, PathBuf)> {
+    let mut files: Vec<(u64, PathBuf)> = names(dir)
+        .into_iter()
+        .filter_map(|file| {
+            let digits = file
+                .strip_prefix(name)?
+                .strip_prefix('-')?
+                .strip_suffix(".jsonl")?;
+            let number = digits.parse().ok()?;
+            Some((number, dir.join(&file)))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Every record in the files of a sink, oldest file first.
+///
+/// Checks on the way that the files are numbered without a gap, that each
+/// header says where every partition was when its file was begun, and that
+/// the positions of every partition rise.
+pub fn read_sink(dir: &Path, name: &str) -> Vec<Rec> {
+    let files = numbered(dir, name);
+    assert!(!files.is_empty(), "no files of {name} in {}", dir.display());
+    let mut positions: Option<BTreeMap<PartitionId, u64>> = None;
+    let mut records = Vec::new();
+    for (expected_number, (number, path)) in (files[0].0..).zip(&files) {
+        assert_eq!(*number, expected_number, "files are numbered in turn");
+        let (header, found) = read_file(path);
+        match &positions {
+            Some(positions) => assert_eq!(&header, positions, "header of {}", path.display()),
+            None if *number == 1 => assert!(header.is_empty(), "the first header is empty"),
+            None => {}
+        }
+        let mut now = header;
+        for record in found {
+            let last = now.insert(record.partition, record.lsn);
+            assert!(
+                last < Some(record.lsn),
+                "partition {} went from {last:?} to {}",
+                record.partition,
+                record.lsn
+            );
+            records.push(record);
+        }
+        positions = Some(now);
+    }
+    records
+}
+
+/// The records of one partition among these, in the order they stand.
+pub fn of_partition(records: &[Rec], partition: PartitionId) -> Vec<Rec> {
+    records
+        .iter()
+        .filter(|record| record.partition == partition)
+        .cloned()
+        .collect()
+}

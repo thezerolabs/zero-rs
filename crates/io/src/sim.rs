@@ -1,0 +1,1004 @@
+//! A simulated disk that misbehaves the way real ones do.
+//!
+//! Everything lives in memory and nothing happens by chance: faults come from
+//! a seeded generator, so a failing run can be repeated exactly from its seed.
+//!
+//! What it models:
+//!
+//! * A write reaches only the cache. It becomes durable when a later sync of
+//!   the file succeeds.
+//! * At a crash, each write since the last sync is kept, lost, or torn: a
+//!   torn write leaves some of its sectors new and some old.
+//! * A sync can fail. The writes it covered are then in an unknown state
+//!   (each kept, lost or torn), and a later sync that succeeds says nothing
+//!   about them. That is how real kernels behave, and why a failed sync must
+//!   never be retried.
+//! * A write can fail part of the way through.
+//! * Creating, removing and renaming files is durable only after the
+//!   directory is synced. At a crash, some first part of the directory
+//!   changes since then survives and the rest is forgotten.
+//! * After a crash every handle from before it is dead.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use zr_base::Rng;
+use zr_core::Nanos;
+
+use crate::clock::{Clock, SimClock};
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+
+/// The unit in which a write can be torn.
+const SECTOR: usize = 512;
+
+/// How often the simulated disk misbehaves. Chances are `(times, out of)`.
+#[derive(Clone, Debug)]
+pub struct Faults {
+    /// The chance that a sync fails.
+    pub sync_fail: (u64, u64),
+    /// The chance that a write fails part of the way through.
+    pub write_fail: (u64, u64),
+    /// The shortest and longest time an asynchronous write-and-sync takes.
+    pub latency: (Nanos, Nanos),
+    /// At a crash, the chance that an unsynced write survives whole.
+    pub crash_keep: (u64, u64),
+    /// At a crash, the chance that an unsynced write that does not survive
+    /// whole is torn rather than lost whole.
+    pub crash_tear: (u64, u64),
+}
+
+impl Default for Faults {
+    fn default() -> Faults {
+        Faults {
+            sync_fail: (0, 1),
+            write_fail: (0, 1),
+            latency: (20_000, 200_000),
+            crash_keep: (1, 3),
+            crash_tear: (1, 2),
+        }
+    }
+}
+
+/// Counters of what the simulated disk was asked to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimStats {
+    /// File syncs asked for, including the sync half of asynchronous writes.
+    pub syncs: u64,
+    /// File syncs that failed.
+    pub failed_syncs: u64,
+    /// Writes asked for.
+    pub writes: u64,
+    /// Writes that failed.
+    pub failed_writes: u64,
+    /// Directory syncs asked for.
+    pub dir_syncs: u64,
+    /// Crashes simulated.
+    pub crashes: u64,
+}
+
+enum Pend {
+    Write { offset: u64, data: Vec<u8> },
+    SetLen(u64),
+}
+
+struct AsyncOp {
+    /// The handle that began it, and the only one that may collect it.
+    owner: u64,
+    ready_at: Nanos,
+    buf: IoBuf,
+    /// The error the operation will report, if it failed.
+    error: Option<String>,
+    /// Whether the sync half fails (the write half having succeeded).
+    sync_fails: bool,
+}
+
+#[derive(Default)]
+struct FileState {
+    /// Content that survives a crash.
+    durable: Vec<u8>,
+    /// Content as reads see it.
+    current: Vec<u8>,
+    /// Changes since the last sync, oldest first.
+    pending: Vec<Pend>,
+    op: Option<AsyncOp>,
+}
+
+enum DirOp {
+    Create(String, u64),
+    Remove(String),
+    Rename(String, String),
+}
+
+#[derive(Default)]
+struct DirState {
+    durable: BTreeMap<String, u64>,
+    current: BTreeMap<String, u64>,
+    ops: Vec<DirOp>,
+}
+
+struct Disk {
+    rng: Rng,
+    clock: SimClock,
+    faults: Faults,
+    epoch: u64,
+    files: HashMap<u64, FileState>,
+    next_file: u64,
+    next_handle: u64,
+    dirs: BTreeMap<String, DirState>,
+    fail_syncs: u32,
+    fail_writes: u32,
+    stats: SimStats,
+}
+
+fn apply(content: &mut Vec<u8>, pend: &Pend) {
+    match pend {
+        Pend::Write { offset, data } => write_into(content, *offset as usize, data),
+        Pend::SetLen(len) => content.resize(*len as usize, 0),
+    }
+}
+
+fn write_into(content: &mut Vec<u8>, offset: usize, data: &[u8]) {
+    let end = offset + data.len();
+    if content.len() < end {
+        content.resize(end, 0);
+    }
+    content[offset..end].copy_from_slice(data);
+}
+
+fn dead() -> io::Error {
+    io::Error::other("handle is from before a simulated crash")
+}
+
+fn injected(what: &str) -> io::Error {
+    io::Error::other(format!("simulated {what} failure"))
+}
+
+impl Disk {
+    /// Settles a change whose fate is unknown: kept, lost or torn.
+    fn gamble(&mut self, durable: &mut Vec<u8>, pend: &Pend) {
+        let (kn, kd) = self.faults.crash_keep;
+        if self.rng.chance(kn, kd) {
+            apply(durable, pend);
+            return;
+        }
+        let (tn, td) = self.faults.crash_tear;
+        if !self.rng.chance(tn, td) {
+            return;
+        }
+        match pend {
+            Pend::SetLen(_) => {}
+            Pend::Write { offset, data } => {
+                // Each sector the write touches gets the new bytes or keeps
+                // the old ones, independently.
+                let start = *offset as usize;
+                let end = start + data.len();
+                let mut at = start;
+                while at < end {
+                    let sector_end = ((at / SECTOR) + 1) * SECTOR;
+                    let upto = sector_end.min(end);
+                    if self.rng.chance(1, 2) {
+                        write_into(durable, at, &data[at - start..upto - start]);
+                    }
+                    at = upto;
+                }
+            }
+        }
+    }
+
+    /// A successful sync: everything pending becomes durable.
+    fn sync_ok(&mut self, id: u64) {
+        if let Some(f) = self.files.get_mut(&id) {
+            let pending = std::mem::take(&mut f.pending);
+            for p in &pending {
+                apply(&mut f.durable, p);
+            }
+        }
+    }
+
+    /// A failed sync: the fate of everything pending is settled now, at
+    /// random, and stays hidden until a crash.
+    fn sync_failed(&mut self, id: u64) {
+        let Some(f) = self.files.get_mut(&id) else {
+            return;
+        };
+        let pending = std::mem::take(&mut f.pending);
+        let mut durable = std::mem::take(&mut f.durable);
+        for p in &pending {
+            self.gamble(&mut durable, p);
+        }
+        if let Some(f) = self.files.get_mut(&id) {
+            f.durable = durable;
+        }
+    }
+
+    fn roll_sync_failure(&mut self) -> bool {
+        self.stats.syncs += 1;
+        let fail = if self.fail_syncs > 0 {
+            self.fail_syncs -= 1;
+            true
+        } else {
+            let (n, d) = self.faults.sync_fail;
+            self.rng.chance(n, d)
+        };
+        if fail {
+            self.stats.failed_syncs += 1;
+        }
+        fail
+    }
+
+    fn roll_write_failure(&mut self) -> bool {
+        self.stats.writes += 1;
+        let fail = if self.fail_writes > 0 {
+            self.fail_writes -= 1;
+            true
+        } else {
+            let (n, d) = self.faults.write_fail;
+            self.rng.chance(n, d)
+        };
+        if fail {
+            self.stats.failed_writes += 1;
+        }
+        fail
+    }
+
+    /// Records a write. Returns false if it failed part of the way through.
+    fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> bool {
+        let fail = self.roll_write_failure();
+        let take = if fail {
+            // Some whole sectors made it before the failure.
+            let sectors = data.len() / SECTOR;
+            self.rng.below(sectors as u64 + 1) as usize * SECTOR
+        } else {
+            data.len()
+        };
+        if let Some(f) = self.files.get_mut(&id)
+            && (take > 0 || !fail)
+        {
+            write_into(&mut f.current, offset as usize, &data[..take]);
+            f.pending.push(Pend::Write {
+                offset,
+                data: data[..take].to_vec(),
+            });
+        }
+        !fail
+    }
+
+    /// Finishes the asynchronous operation of `id` if its time has come.
+    fn settle(&mut self, id: u64, force: bool) -> Option<(IoBuf, io::Result<()>)> {
+        let now = self.clock.now();
+        let ready = match self.files.get(&id)?.op.as_ref() {
+            Some(op) => force || now >= op.ready_at,
+            None => false,
+        };
+        if !ready {
+            return None;
+        }
+        let op = self.files.get_mut(&id)?.op.take()?;
+        let result = match op.error {
+            Some(e) => {
+                self.sync_failed(id);
+                Err(io::Error::other(e))
+            }
+            None if op.sync_fails => {
+                self.sync_failed(id);
+                Err(injected("sync"))
+            }
+            None => {
+                self.sync_ok(id);
+                Ok(())
+            }
+        };
+        Some((op.buf, result))
+    }
+
+    fn crash(&mut self) {
+        self.stats.crashes += 1;
+        let now = self.clock.now();
+        let mut ids: Vec<u64> = self.files.keys().copied().collect();
+        ids.sort_unstable();
+        for id in &ids {
+            // An operation whose time had come really did finish, whether or
+            // not anyone had looked.
+            let due = self.files[id]
+                .op
+                .as_ref()
+                .is_some_and(|op| now >= op.ready_at);
+            if due {
+                self.settle(*id, true);
+            }
+            let Some(f) = self.files.get_mut(id) else {
+                continue;
+            };
+            f.op = None;
+            let pending = std::mem::take(&mut f.pending);
+            let mut durable = std::mem::take(&mut f.durable);
+            for p in &pending {
+                self.gamble(&mut durable, p);
+            }
+            if let Some(f) = self.files.get_mut(id) {
+                f.current = durable.clone();
+                f.durable = durable;
+            }
+        }
+        let names: Vec<String> = self.dirs.keys().cloned().collect();
+        for name in names {
+            let ops = std::mem::take(&mut self.dirs.get_mut(&name).expect("listed").ops);
+            let keep = self.rng.below(ops.len() as u64 + 1) as usize;
+            let dir = self.dirs.get_mut(&name).expect("listed");
+            for op in ops.into_iter().take(keep) {
+                match op {
+                    DirOp::Create(n, id) => {
+                        dir.durable.insert(n, id);
+                    }
+                    DirOp::Remove(n) => {
+                        dir.durable.remove(&n);
+                    }
+                    DirOp::Rename(from, to) => {
+                        if let Some(id) = dir.durable.remove(&from) {
+                            dir.durable.insert(to, id);
+                        }
+                    }
+                }
+            }
+            dir.current = dir.durable.clone();
+        }
+        let live: std::collections::HashSet<u64> = self
+            .dirs
+            .values()
+            .flat_map(|d| d.durable.values().copied())
+            .collect();
+        self.files.retain(|id, _| live.contains(id));
+        self.epoch += 1;
+    }
+}
+
+/// A simulated disk. Clones share the same disk.
+#[derive(Clone)]
+pub struct SimDisk {
+    disk: Arc<Mutex<Disk>>,
+}
+
+impl SimDisk {
+    /// A disk with no faults configured. `seed` fixes every random choice it
+    /// will make; `clock` supplies the time against which asynchronous
+    /// operations complete.
+    pub fn new(seed: u64, clock: SimClock) -> SimDisk {
+        SimDisk {
+            disk: Arc::new(Mutex::new(Disk {
+                rng: Rng::new(seed),
+                clock,
+                faults: Faults::default(),
+                epoch: 0,
+                files: HashMap::new(),
+                next_file: 1,
+                next_handle: 1,
+                dirs: BTreeMap::new(),
+                fail_syncs: 0,
+                fail_writes: 0,
+                stats: SimStats::default(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Disk> {
+        self.disk.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The directory at `path`, created if it does not exist.
+    pub fn dir(&self, path: &str) -> Arc<dyn Dir> {
+        self.lock().dirs.entry(path.to_string()).or_default();
+        Arc::new(SimDir {
+            disk: self.clone(),
+            path: path.to_string(),
+        })
+    }
+
+    /// Replaces the fault settings.
+    pub fn set_faults(&self, faults: Faults) {
+        self.lock().faults = faults;
+    }
+
+    /// The fault settings.
+    pub fn faults(&self) -> Faults {
+        self.lock().faults.clone()
+    }
+
+    /// Makes the next `n` syncs fail, whatever the fault settings say.
+    pub fn fail_next_syncs(&self, n: u32) {
+        self.lock().fail_syncs = n;
+    }
+
+    /// Makes the next `n` writes fail, whatever the fault settings say.
+    pub fn fail_next_writes(&self, n: u32) {
+        self.lock().fail_writes = n;
+    }
+
+    /// Simulates a crash and restart of the machine: unsynced writes are
+    /// kept, lost or torn, unsynced directory changes are partly forgotten,
+    /// and every open handle dies.
+    pub fn crash(&self) {
+        self.lock().crash();
+    }
+
+    /// What the disk has been asked to do so far.
+    pub fn stats(&self) -> SimStats {
+        self.lock().stats.clone()
+    }
+
+    /// The content of a file as a read would see it now.
+    pub fn read_file(&self, dir: &str, name: &str) -> Option<Vec<u8>> {
+        let d = self.lock();
+        let id = *d.dirs.get(dir)?.current.get(name)?;
+        Some(d.files.get(&id)?.current.clone())
+    }
+
+    /// Flips the bits of `mask` in one byte of a file, in the cache and on
+    /// the medium, to stand for silent corruption. Returns whether the byte
+    /// exists.
+    pub fn corrupt(&self, dir: &str, name: &str, offset: u64, mask: u8) -> bool {
+        let mut d = self.lock();
+        let Some(id) = d.dirs.get(dir).and_then(|x| x.current.get(name)).copied() else {
+            return false;
+        };
+        let Some(f) = d.files.get_mut(&id) else {
+            return false;
+        };
+        let i = offset as usize;
+        if i >= f.current.len() {
+            return false;
+        }
+        f.current[i] ^= mask;
+        if i < f.durable.len() {
+            f.durable[i] ^= mask;
+        }
+        true
+    }
+
+    /// The names in a directory as they would be after a crash right now,
+    /// if every unsynced directory change were forgotten.
+    pub fn durable_names(&self, dir: &str) -> Vec<String> {
+        self.lock()
+            .dirs
+            .get(dir)
+            .map(|d| d.durable.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+struct SimDir {
+    disk: SimDisk,
+    path: String,
+}
+
+impl SimDir {
+    /// A new handle on file `id`. The caller holds the disk's lock, and
+    /// passes it in.
+    fn handle(&self, d: &mut Disk, id: u64) -> Box<dyn File> {
+        d.next_handle += 1;
+        Box::new(SimFile {
+            disk: self.disk.clone(),
+            id,
+            epoch: d.epoch,
+            handle: d.next_handle,
+        })
+    }
+}
+
+impl Dir for SimDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        let d = self.disk.lock();
+        Ok(d.dirs
+            .get(&self.path)
+            .map(|x| x.current.keys().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        check_name(name)?;
+        let d = self.disk.lock();
+        Ok(d.dirs
+            .get(&self.path)
+            .is_some_and(|x| x.current.contains_key(name)))
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        check_name(name)?;
+        let mut d = self.disk.lock();
+        match d
+            .dirs
+            .get(&self.path)
+            .and_then(|x| x.current.get(name))
+            .copied()
+        {
+            Some(id) => Ok(self.handle(&mut d, id)),
+            None => Err(io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        check_name(name)?;
+        let mut d = self.disk.lock();
+        let id = d.next_file;
+        let dir = d.dirs.entry(self.path.clone()).or_default();
+        if dir.current.contains_key(name) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        dir.current.insert(name.to_string(), id);
+        dir.ops.push(DirOp::Create(name.to_string(), id));
+        d.next_file += 1;
+        d.files.insert(id, FileState::default());
+        Ok(self.handle(&mut d, id))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        let mut d = self.disk.lock();
+        let dir = d.dirs.entry(self.path.clone()).or_default();
+        if dir.current.remove(name).is_none() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        dir.ops.push(DirOp::Remove(name.to_string()));
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        let mut d = self.disk.lock();
+        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let Some(id) = dir.current.remove(from) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        dir.current.insert(to.to_string(), id);
+        dir.ops
+            .push(DirOp::Rename(from.to_string(), to.to_string()));
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut d = self.disk.lock();
+        d.stats.dir_syncs += 1;
+        let dir = d.dirs.entry(self.path.clone()).or_default();
+        dir.durable = dir.current.clone();
+        dir.ops.clear();
+        Ok(())
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        check_name(name)?;
+        Ok(self.disk.dir(&format!("{}/{}", self.path, name)))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        let result = (|| {
+            let mut file = self.create(name)?;
+            let made = (|| {
+                file.set_len(len)?;
+                file.sync()?;
+                self.sync()
+            })();
+            if made.is_err() {
+                // As the real directory does: a file that could not be
+                // prepared is not left behind under its name.
+                let _ = self.remove(name);
+            }
+            made
+        })();
+        Box::new(Ready(Some(result)))
+    }
+}
+
+struct SimFile {
+    disk: SimDisk,
+    id: u64,
+    epoch: u64,
+    /// Which handle this is, among all handles on the disk.
+    handle: u64,
+}
+
+impl Drop for SimFile {
+    /// A handle that goes away with a write in flight leaves it to the
+    /// system, as a process that exits does. The write has reached the
+    /// cache already. The sync is done if its time had come, and abandoned
+    /// if not, so the data is durable only once something syncs the file.
+    /// Either way the file is free for the next handle.
+    fn drop(&mut self) {
+        let mut d = self.disk.lock();
+        if d.epoch != self.epoch {
+            return;
+        }
+        let now = d.clock.now();
+        let Some(op) = d.files.get(&self.id).and_then(|f| f.op.as_ref()) else {
+            return;
+        };
+        if op.owner != self.handle {
+            return;
+        }
+        if now >= op.ready_at {
+            d.settle(self.id, true);
+        } else if let Some(f) = d.files.get_mut(&self.id) {
+            f.op = None;
+        }
+    }
+}
+
+impl SimFile {
+    fn live(&self) -> io::Result<MutexGuard<'_, Disk>> {
+        let d = self.disk.lock();
+        if d.epoch != self.epoch || !d.files.contains_key(&self.id) {
+            return Err(dead());
+        }
+        Ok(d)
+    }
+}
+
+impl File for SimFile {
+    fn len(&self) -> io::Result<u64> {
+        let d = self.live()?;
+        Ok(d.files[&self.id].current.len() as u64)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let d = self.live()?;
+        let content = &d.files[&self.id].current;
+        let start = (offset as usize).min(content.len());
+        let n = buf.len().min(content.len() - start);
+        buf[..n].copy_from_slice(&content[start..start + n]);
+        Ok(n)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut d = self.live()?;
+        if d.write(self.id, offset, data) {
+            Ok(())
+        } else {
+            Err(injected("write"))
+        }
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        let mut d = self.live()?;
+        if d.roll_sync_failure() {
+            d.sync_failed(self.id);
+            return Err(injected("sync"));
+        }
+        d.sync_ok(self.id);
+        Ok(())
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        let mut d = self.live()?;
+        let f = d.files.get_mut(&self.id).expect("checked by live");
+        f.current.resize(len as usize, 0);
+        f.pending.push(Pend::SetLen(len));
+        Ok(())
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        let mut d = self.live()?;
+        if d.files[&self.id].op.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let written = d.write(self.id, offset, &buf);
+        let sync_fails = written && d.roll_sync_failure();
+        let (lo, hi) = d.faults.latency;
+        let ready_at = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
+        let error = if written {
+            None
+        } else {
+            Some("simulated write failure".to_string())
+        };
+        d.files.get_mut(&self.id).expect("checked by live").op = Some(AsyncOp {
+            owner: self.handle,
+            ready_at,
+            buf,
+            error,
+            sync_fails,
+        });
+        Ok(())
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        let mut d = self.disk.lock();
+        if d.epoch != self.epoch {
+            return None;
+        }
+        let mine = d
+            .files
+            .get(&self.id)
+            .and_then(|f| f.op.as_ref())
+            .is_some_and(|op| op.owner == self.handle);
+        if !mine {
+            return None;
+        }
+        d.settle(self.id, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk(seed: u64) -> (SimDisk, SimClock) {
+        let clock = SimClock::new(0);
+        (SimDisk::new(seed, clock.clone()), clock)
+    }
+
+    #[test]
+    fn synced_data_survives_a_crash_and_handles_die() {
+        let (disk, _) = disk(1);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, b"durable").unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+        disk.crash();
+        assert!(f.len().is_err(), "a handle from before the crash is dead");
+        assert!(f.write_at(0, b"x").is_err());
+        let f = disk.dir("p").open("a").unwrap();
+        let mut buf = [0u8; 7];
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 7);
+        assert_eq!(&buf, b"durable");
+        assert_eq!(disk.stats().crashes, 1);
+    }
+
+    #[test]
+    fn unsynced_writes_are_kept_lost_or_torn() {
+        let mut outcomes = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, &[1u8; 4 * SECTOR]).unwrap();
+            f.sync().unwrap();
+            dir.sync().unwrap();
+            f.write_at(0, &[2u8; 4 * SECTOR]).unwrap();
+            disk.crash();
+            let content = disk.read_file("p", "a").unwrap();
+            assert_eq!(content.len(), 4 * SECTOR);
+            let mut shape = String::new();
+            for s in 0..4 {
+                let sector = &content[s * SECTOR..(s + 1) * SECTOR];
+                assert!(
+                    sector.iter().all(|b| *b == sector[0]),
+                    "a sector is never half written"
+                );
+                shape.push(if sector[0] == 2 { 'n' } else { 'o' });
+            }
+            outcomes.insert(shape);
+        }
+        assert!(outcomes.contains("nnnn"), "sometimes the write survives");
+        assert!(outcomes.contains("oooo"), "sometimes it is lost");
+        assert!(outcomes.len() > 4, "and sometimes it is torn: {outcomes:?}");
+    }
+
+    #[test]
+    fn a_failed_sync_leaves_the_data_in_doubt_and_a_later_sync_does_not_save_it() {
+        let mut lost_despite_later_sync = 0;
+        for seed in 0..100 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            dir.sync().unwrap();
+            f.write_at(0, &[7u8; SECTOR]).unwrap();
+            disk.fail_next_syncs(1);
+            assert!(f.sync().is_err());
+            // The mistake a careless program makes: sync again and believe it.
+            f.sync().unwrap();
+            disk.crash();
+            let content = disk.read_file("p", "a").unwrap();
+            if content.len() < SECTOR || content[0] != 7 {
+                lost_despite_later_sync += 1;
+            }
+        }
+        assert!(
+            lost_despite_later_sync > 10,
+            "a retried sync must not be trusted"
+        );
+        assert!(lost_despite_later_sync < 100);
+    }
+
+    #[test]
+    fn directory_changes_need_a_directory_sync() {
+        let mut kept = 0;
+        for seed in 0..100 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            f.write_at(0, b"x").unwrap();
+            f.sync().unwrap();
+            assert!(disk.durable_names("p").is_empty());
+            disk.crash();
+            if disk.dir("p").exists("a").unwrap() {
+                kept += 1;
+            }
+        }
+        assert!(
+            kept > 0 && kept < 100,
+            "an unsynced create survives only sometimes: {kept}"
+        );
+
+        let (disk, _) = disk(5);
+        let dir = disk.dir("p");
+        drop(dir.create("a").unwrap());
+        dir.sync().unwrap();
+        dir.rename("a", "b").unwrap();
+        dir.remove("b").unwrap();
+        dir.sync().unwrap();
+        disk.crash();
+        assert!(disk.dir("p").list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn asynchronous_writes_complete_with_time() {
+        let (disk, clock) = disk(3);
+        disk.set_faults(Faults {
+            latency: (1_000, 1_000),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        dir.sync().unwrap();
+        f.begin_write_sync(0, b"abc".to_vec()).unwrap();
+        assert_eq!(
+            f.begin_write_sync(0, vec![]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(f.poll_write_sync().is_none());
+        clock.advance(999);
+        assert!(f.poll_write_sync().is_none());
+        clock.advance(1);
+        let (buf, result) = f.poll_write_sync().unwrap();
+        result.unwrap();
+        assert_eq!(buf, b"abc");
+        assert!(f.poll_write_sync().is_none());
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn an_asynchronous_write_whose_time_had_come_is_durable_even_if_never_collected() {
+        let (disk, clock) = disk(4);
+        disk.set_faults(Faults {
+            latency: (10, 10),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        dir.sync().unwrap();
+        f.begin_write_sync(0, b"abc".to_vec()).unwrap();
+        clock.advance(10);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_handle_dropped_with_a_write_in_flight_frees_the_file_for_the_next() {
+        let (disk, clock) = disk(5);
+        disk.set_faults(Faults {
+            latency: (1_000, 1_000),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut first = dir.create("a").unwrap();
+        dir.sync().unwrap();
+        first.begin_write_sync(0, b"abc".to_vec()).unwrap();
+
+        // Another handle can neither collect that write nor free the file.
+        let mut other = dir.open("a").unwrap();
+        clock.advance(1_000);
+        assert!(other.poll_write_sync().is_none());
+        drop(other);
+        assert_eq!(
+            first.begin_write_sync(3, vec![]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Its time had come, so dropping the handle finishes it.
+        drop(first);
+        let mut second = dir.open("a").unwrap();
+        second.begin_write_sync(3, b"def".to_vec()).unwrap();
+        clock.advance(1_000);
+        let (_, result) = second.poll_write_sync().unwrap();
+        result.unwrap();
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn the_sync_of_a_write_left_by_a_dropped_handle_before_its_time_is_abandoned() {
+        // Whether a crash keeps bytes that were never synced is left to
+        // chance, so this tries many seeds: an abandoned sync must lose them
+        // in some, where a sync that was done would keep them in all.
+        let mut lost = 0;
+        for seed in 0..32 {
+            let (disk, clock) = disk(seed);
+            disk.set_faults(Faults {
+                latency: (1_000, 1_000),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut first = dir.create("a").unwrap();
+            dir.sync().unwrap();
+            first.begin_write_sync(0, b"abc".to_vec()).unwrap();
+            drop(first);
+
+            // The bytes are in the cache for the next handle to read, and
+            // nothing is in flight any more.
+            let mut second = dir.open("a").unwrap();
+            let mut buf = [0u8; 3];
+            assert_eq!(second.read_at(0, &mut buf).unwrap(), 3);
+            assert_eq!(&buf, b"abc");
+            clock.advance(1_000);
+            assert!(second.poll_write_sync().is_none(), "nothing is in flight");
+            drop(second);
+
+            disk.crash();
+            if disk.read_file("p", "a").unwrap() != b"abc" {
+                lost += 1;
+            }
+        }
+        assert!(lost > 0, "the sync was done, not abandoned");
+    }
+
+    #[test]
+    fn injected_failures_are_reported() {
+        let (disk, clock) = disk(9);
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        disk.fail_next_writes(1);
+        assert!(f.write_at(0, &[1u8; 2048]).is_err());
+        f.write_at(0, &[1u8; 2048]).unwrap();
+        disk.fail_next_syncs(1);
+        f.begin_write_sync(0, vec![2u8; 100]).unwrap();
+        clock.advance(1);
+        let (_, result) = f.poll_write_sync().unwrap();
+        assert!(result.is_err());
+        disk.fail_next_writes(1);
+        f.begin_write_sync(0, vec![3u8; 100]).unwrap();
+        let (_, result) = f.poll_write_sync().unwrap();
+        assert!(result.is_err());
+        let stats = disk.stats();
+        assert_eq!(stats.failed_writes, 2);
+        assert_eq!(stats.failed_syncs, 1);
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_disk() {
+        let run = |seed| {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            dir.sync().unwrap();
+            for i in 0..20u8 {
+                f.write_at(i as u64 * 700, &[i; 700]).unwrap();
+                if i % 7 == 0 {
+                    f.sync().unwrap();
+                }
+            }
+            disk.crash();
+            disk.read_file("p", "a").unwrap()
+        };
+        assert_eq!(run(11), run(11));
+        assert_ne!(run(11), run(12));
+    }
+
+    #[test]
+    fn prepare_makes_a_zeroed_file_that_survives() {
+        let (disk, _) = disk(2);
+        let dir = disk.dir("p");
+        let mut p = dir.begin_prepare("seg", 4096);
+        p.poll().unwrap().unwrap();
+        assert!(p.poll().is_none());
+        disk.crash();
+        assert_eq!(disk.read_file("p", "seg").unwrap(), vec![0u8; 4096]);
+        assert!(disk.corrupt("p", "seg", 10, 0xff));
+        assert_eq!(disk.read_file("p", "seg").unwrap()[10], 0xff);
+        assert!(!disk.corrupt("p", "seg", 5000, 1));
+    }
+}

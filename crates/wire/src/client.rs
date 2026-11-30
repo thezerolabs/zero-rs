@@ -1,0 +1,915 @@
+//! The client side of the native protocol, with no I/O.
+//!
+//! [`ClientCodec`] writes the preface and request frames into an output
+//! buffer and turns the bytes a server sends into [`ClientEvent`] values.
+//! Whoever owns the connection moves the bytes: it sends what
+//! [`ClientCodec::output`] holds and feeds what it reads to
+//! [`ClientCodec::receive`].
+
+use std::fmt;
+
+use bytes::Bytes;
+use zr_core::{BlobRef, RefusalCode};
+use zr_gateway::{Kind, Message, Outbound, RequestId, codec};
+
+use crate::PREFACE;
+use crate::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
+
+/// How much room the output buffer keeps once it has been emptied.
+const KEEP_OUTPUT: usize = 64 * 1024;
+
+/// Limits for the client side of a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientConfig {
+    /// The largest frames the server accepts, which this side also takes as
+    /// the largest it accepts from the server. They should be the server's
+    /// own settings: a request over the server's limit ends the connection.
+    pub limits: FrameLimits,
+    /// How many bytes may wait in the output buffer. Once that many are
+    /// waiting, further requests are refused with
+    /// [`ClientError::OutputFull`] until some have been sent. A request is
+    /// taken whole or not at all, so the buffer can hold this much and one
+    /// frame more. Never taken to be less than 1.
+    pub max_output: usize,
+}
+
+impl Default for ClientConfig {
+    /// The default frame limits and 1 MiB of output.
+    fn default() -> ClientConfig {
+        ClientConfig {
+            limits: FrameLimits::default(),
+            max_output: 1024 * 1024,
+        }
+    }
+}
+
+/// Something a server sent, as a client sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientEvent {
+    /// A reply to a request, or a push for a subscription.
+    Outbound(Outbound),
+    /// The answer to a ping, with the ping's body.
+    Pong(Bytes),
+    /// The server is closing the connection. Nothing follows this.
+    GoAway {
+        /// Why, in the terms of a refusal.
+        code: RefusalCode,
+        /// Text for a person.
+        detail: String,
+    },
+}
+
+impl ClientEvent {
+    /// Decodes a frame that travelled from a server to a client.
+    pub fn parse(frame: Frame) -> Result<ClientEvent, FrameError> {
+        match frame.kind {
+            frame::OUTBOUND => codec::decode_outbound(&frame.body)
+                .map(ClientEvent::Outbound)
+                .map_err(|e| FrameError::bad_body("OUTBOUND", e.0)),
+            frame::PONG => {
+                if frame.body.len() > frame::MAX_PING {
+                    return Err(FrameError::bad_body(
+                        "PONG",
+                        format!(
+                            "body is {} bytes, over {}",
+                            frame.body.len(),
+                            frame::MAX_PING
+                        ),
+                    ));
+                }
+                Ok(ClientEvent::Pong(frame.body))
+            }
+            frame::GOAWAY => {
+                let Some((&code, detail)) = frame.body.split_first() else {
+                    return Err(FrameError::bad_body("GOAWAY", "no refusal code"));
+                };
+                let Some(code) = RefusalCode::from_u8(code) else {
+                    return Err(FrameError::bad_body(
+                        "GOAWAY",
+                        format!("unknown refusal code {code}"),
+                    ));
+                };
+                if detail.len() > frame::MAX_GOAWAY_DETAIL {
+                    return Err(FrameError::bad_body(
+                        "GOAWAY",
+                        format!(
+                            "detail is {} bytes, over {}",
+                            detail.len(),
+                            frame::MAX_GOAWAY_DETAIL
+                        ),
+                    ));
+                }
+                let Ok(detail) = std::str::from_utf8(detail) else {
+                    return Err(FrameError::bad_body("GOAWAY", "detail is not UTF-8"));
+                };
+                Ok(ClientEvent::GoAway {
+                    code,
+                    detail: detail.to_owned(),
+                })
+            }
+            kind => Err(FrameError::UnknownType(kind)),
+        }
+    }
+}
+
+/// Why the client side could not do what was asked, or why the connection
+/// is over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientError {
+    /// The request does not fit a frame the server accepts. Nothing was
+    /// queued and the connection is as it was.
+    Request(FrameError),
+    /// The output buffer holds as much as it may. Nothing was queued. Send
+    /// what is waiting, then try again.
+    OutputFull {
+        /// How many bytes are waiting to be sent.
+        queued: usize,
+        /// The most that may wait.
+        max: usize,
+    },
+    /// What the server sent is not the protocol. The connection cannot be
+    /// used any further.
+    Protocol(FrameError),
+    /// The server said it is closing the connection, and why.
+    GoneAway {
+        /// Why, in the terms of a refusal.
+        code: RefusalCode,
+        /// Text for a person.
+        detail: String,
+    },
+    /// The server's stream ended inside a frame.
+    Truncated,
+    /// The server ended the connection without saying why.
+    Closed,
+}
+
+impl ClientError {
+    /// Whether the connection is over. If not, the error is about one
+    /// request and the connection is as it was.
+    pub fn is_fatal(&self) -> bool {
+        !matches!(
+            self,
+            ClientError::Request(_) | ClientError::OutputFull { .. }
+        )
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientError::Request(error) => write!(f, "the request cannot be sent: {error}"),
+            ClientError::OutputFull { queued, max } => write!(
+                f,
+                "{queued} bytes are waiting to be sent and the most allowed is {max}"
+            ),
+            ClientError::Protocol(error) => write!(f, "the server broke the protocol: {error}"),
+            ClientError::GoneAway { code, detail } if detail.is_empty() => {
+                write!(f, "the server closed the connection: {code:?}")
+            }
+            ClientError::GoneAway { code, detail } => {
+                write!(f, "the server closed the connection: {code:?}: {detail}")
+            }
+            ClientError::Truncated => f.write_str("the connection ended inside a frame"),
+            ClientError::Closed => f.write_str("the server closed the connection"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// The client side of the native protocol on one connection.
+///
+/// Requests go in as messages and come out as bytes to send; the server's
+/// bytes go in and come out as events. The codec does no I/O and holds a
+/// bounded amount: at most [`ClientConfig::max_output`] bytes of output and
+/// one frame more, and at most one unfinished frame of input.
+///
+/// Once the connection is over, because the server said so, broke the
+/// protocol or ended the stream, no more requests are taken: every attempt
+/// returns the error that ended it.
+#[derive(Debug)]
+pub struct ClientCodec {
+    limits: FrameLimits,
+    max_output: usize,
+    decoder: FrameDecoder,
+    /// Output that has not been sent yet, from `sent` on.
+    out: Vec<u8>,
+    sent: usize,
+    next_request: RequestId,
+    credential: Bytes,
+    /// Why the connection is over, once it is.
+    over: Option<ClientError>,
+}
+
+impl ClientCodec {
+    /// The client side of a new connection. The preface is already in the
+    /// output buffer, ahead of anything else.
+    pub fn new(config: ClientConfig) -> ClientCodec {
+        ClientCodec {
+            limits: config.limits,
+            max_output: config.max_output.max(1),
+            decoder: FrameDecoder::new(Direction::ToClient, config.limits),
+            out: PREFACE.to_vec(),
+            sent: 0,
+            next_request: 1,
+            credential: Bytes::new(),
+            over: None,
+        }
+    }
+
+    /// Sets the credential that every message from now on carries, unless
+    /// the message brings its own. An empty credential stamps nothing.
+    pub fn set_credential(&mut self, credential: impl Into<Bytes>) {
+        self.credential = credential.into();
+    }
+
+    /// Queues a message and returns its request id.
+    ///
+    /// The codec chooses the id, whatever the message came with. The one
+    /// exception is an unsubscribe: it names the subscription it ends by
+    /// that subscription's request id, so its id is kept.
+    pub fn request(&mut self, mut message: Message) -> Result<RequestId, ClientError> {
+        self.ready()?;
+        let named = message.kind == Kind::Unsubscribe;
+        if !named {
+            message.request = self.next_request;
+        }
+        if message.credential.is_empty() {
+            message.credential = self.credential.clone();
+        }
+        frame::put_message(&mut self.out, &message, self.limits.max_frame)
+            .map_err(ClientError::Request)?;
+        if !named {
+            self.next_request = self.next_request.wrapping_add(1);
+        }
+        Ok(message.request)
+    }
+
+    /// Queues a blob to be stored and returns the request id. The outcome
+    /// arrives as `Reply::BlobStored` or a refusal.
+    pub fn store_blob(&mut self, data: &[u8]) -> Result<RequestId, ClientError> {
+        self.ready()?;
+        let request = self.next_request;
+        frame::put_store_blob(&mut self.out, request, data, self.limits.max_blob_frame)
+            .map_err(ClientError::Request)?;
+        self.next_request = self.next_request.wrapping_add(1);
+        Ok(request)
+    }
+
+    /// Queues a request for a stored blob and returns the request id. The
+    /// outcome arrives as `Reply::Blob` or a refusal.
+    pub fn load_blob(&mut self, blob: &BlobRef) -> Result<RequestId, ClientError> {
+        self.ready()?;
+        let request = self.next_request;
+        frame::put_load_blob(&mut self.out, request, blob);
+        self.next_request = self.next_request.wrapping_add(1);
+        Ok(request)
+    }
+
+    /// Queues a ping. The server answers with a pong that carries the same
+    /// body, which may be at most [`MAX_PING`](frame::MAX_PING) bytes.
+    pub fn ping(&mut self, body: &[u8]) -> Result<(), ClientError> {
+        self.ready()?;
+        frame::put_ping(&mut self.out, body).map_err(ClientError::Request)
+    }
+
+    /// The bytes waiting to be sent, oldest first.
+    pub fn output(&self) -> &[u8] {
+        &self.out[self.sent..]
+    }
+
+    /// Records that the first `n` bytes of [`output`](Self::output) have
+    /// been sent.
+    pub fn advance(&mut self, n: usize) {
+        self.sent = (self.sent + n).min(self.out.len());
+        if self.sent == self.out.len() {
+            self.out.clear();
+            self.out.shrink_to(KEEP_OUTPUT);
+            self.sent = 0;
+        } else if self.sent >= self.out.len() - self.sent {
+            // What was sent is at least as much as what is left, so moving
+            // the rest to the front costs no more than sending did.
+            self.out.drain(..self.sent);
+            self.sent = 0;
+        }
+    }
+
+    /// Whether the output buffer holds as much as it may, so that the next
+    /// request would be refused.
+    pub fn output_is_full(&self) -> bool {
+        self.out.len() - self.sent >= self.max_output
+    }
+
+    /// Takes server bytes from the front of `input` and returns the next
+    /// event, if they complete one.
+    ///
+    /// When an event is returned, `input` is left just past its frame, so
+    /// call again to get the events behind it. When `None` is returned, all
+    /// of `input` has been taken and more bytes are needed.
+    ///
+    /// A `GoAway` event ends the connection. It is returned once; after it
+    /// nothing more is decoded, and later calls take their input, drop it
+    /// and return `None`. After any other end, every call returns the error
+    /// that ended the connection.
+    pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>, ClientError> {
+        match &self.over {
+            Some(ClientError::GoneAway { .. }) => {
+                *input = &[];
+                return Ok(None);
+            }
+            Some(error) => return Err(error.clone()),
+            None => {}
+        }
+        let event = match self.decoder.decode(input) {
+            Ok(Some(frame)) => ClientEvent::parse(frame),
+            Ok(None) => return Ok(None),
+            Err(error) => Err(error),
+        };
+        match event {
+            Ok(event) => {
+                if let ClientEvent::GoAway { code, detail } = &event {
+                    self.over = Some(ClientError::GoneAway {
+                        code: *code,
+                        detail: detail.clone(),
+                    });
+                }
+                Ok(Some(event))
+            }
+            Err(error) => {
+                let error = ClientError::Protocol(error);
+                self.over = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Tells the codec that the server's stream has ended, and returns what
+    /// that means: the error that already ended the connection if there was
+    /// one, [`ClientError::Truncated`] if the stream ended inside a frame,
+    /// and [`ClientError::Closed`] otherwise.
+    pub fn end_of_stream(&mut self) -> ClientError {
+        let error = match &self.over {
+            Some(error) => return error.clone(),
+            None if self.decoder.is_mid_frame() => ClientError::Truncated,
+            None => ClientError::Closed,
+        };
+        self.over = Some(error.clone());
+        error
+    }
+
+    /// Why the connection is over, if it is.
+    pub fn error(&self) -> Option<&ClientError> {
+        self.over.as_ref()
+    }
+
+    /// Checks that a request may be queued now.
+    fn ready(&self) -> Result<(), ClientError> {
+        if let Some(error) = &self.over {
+            return Err(error.clone());
+        }
+        if self.output_is_full() {
+            return Err(ClientError::OutputFull {
+                queued: self.out.len() - self.sent,
+                max: self.max_output,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_core::{IdemKey, Lsn, Position, Refusal};
+    use zr_gateway::Reply;
+
+    use crate::frame::{ClientFrame, HEADER_LEN};
+
+    fn small() -> ClientConfig {
+        ClientConfig {
+            limits: FrameLimits {
+                max_frame: 256,
+                max_blob_frame: 4096,
+            },
+            max_output: 512,
+        }
+    }
+
+    /// Takes everything the codec wants sent.
+    fn drain(codec: &mut ClientCodec) -> Vec<u8> {
+        let bytes = codec.output().to_vec();
+        codec.advance(bytes.len());
+        bytes
+    }
+
+    /// Decodes what a client sent, the preface first.
+    fn server_view(bytes: &[u8]) -> Vec<ClientFrame> {
+        assert_eq!(&bytes[..4], b"ZRW1");
+        let mut decoder = FrameDecoder::new(Direction::ToServer, small().limits);
+        let mut input = &bytes[4..];
+        let mut frames = Vec::new();
+        while let Some(frame) = decoder.decode(&mut input).unwrap() {
+            frames.push(ClientFrame::parse(frame).unwrap());
+        }
+        assert!(!decoder.is_mid_frame());
+        frames
+    }
+
+    fn outbound(request: RequestId, reply: Reply) -> Outbound {
+        Outbound { request, reply }
+    }
+
+    fn accepted(body: &'static [u8]) -> Reply {
+        Reply::Accepted {
+            position: Position {
+                partition: 1,
+                lsn: Lsn(9),
+            },
+            body: Bytes::from_static(body),
+        }
+    }
+
+    /// One of each server frame, as bytes and as the events they decode to.
+    fn server_stream() -> (Vec<u8>, Vec<ClientEvent>) {
+        let first = outbound(1, accepted(b"done"));
+        let second = outbound(
+            2,
+            Reply::Refused(Refusal::new(RefusalCode::Overloaded, "busy")),
+        );
+        let mut bytes = Vec::new();
+        frame::put_outbound(&mut bytes, &first, 4096).unwrap();
+        frame::put_pong(&mut bytes, b"abc").unwrap();
+        frame::put_outbound(&mut bytes, &second, 4096).unwrap();
+        frame::put_pong(&mut bytes, b"").unwrap();
+        frame::put_goaway(&mut bytes, RefusalCode::ShuttingDown, "restart");
+        let events = vec![
+            ClientEvent::Outbound(first),
+            ClientEvent::Pong(Bytes::from_static(b"abc")),
+            ClientEvent::Outbound(second),
+            ClientEvent::Pong(Bytes::new()),
+            ClientEvent::GoAway {
+                code: RefusalCode::ShuttingDown,
+                detail: "restart".into(),
+            },
+        ];
+        (bytes, events)
+    }
+
+    /// Feeds `pieces` to a fresh codec and returns the events and the error
+    /// that stopped it, if any.
+    fn receive_pieces(pieces: &[&[u8]]) -> (Vec<ClientEvent>, Option<ClientError>, ClientCodec) {
+        let mut codec = ClientCodec::new(small());
+        let mut events = Vec::new();
+        for piece in pieces {
+            let mut input = *piece;
+            loop {
+                match codec.receive(&mut input) {
+                    Ok(Some(event)) => events.push(event),
+                    Ok(None) => break,
+                    Err(error) => return (events, Some(error), codec),
+                }
+            }
+            assert!(input.is_empty(), "`None` must mean all input was taken");
+        }
+        (events, None, codec)
+    }
+
+    #[test]
+    fn the_preface_comes_first_and_requests_follow_in_order() {
+        let mut codec = ClientCodec::new(small());
+        assert_eq!(codec.output(), b"ZRW1");
+        let first = codec
+            .request(Message::command(77, "open", "acct", "x"))
+            .unwrap();
+        let second = codec
+            .request(Message::query(77, "read", "acct", ""))
+            .unwrap();
+        let third = codec.store_blob(b"blob").unwrap();
+        let blob = BlobRef {
+            hash: [3; 32],
+            len: 4,
+        };
+        let fourth = codec.load_blob(&blob).unwrap();
+        codec.ping(b"hi").unwrap();
+        assert_eq!((first, second, third, fourth), (1, 2, 3, 4));
+        let frames = server_view(&drain(&mut codec));
+        assert_eq!(
+            frames,
+            vec![
+                ClientFrame::Message(Message::command(1, "open", "acct", "x")),
+                ClientFrame::Message(Message::query(2, "read", "acct", "")),
+                ClientFrame::StoreBlob {
+                    request: 3,
+                    data: Bytes::from_static(b"blob"),
+                },
+                ClientFrame::LoadBlob { request: 4, blob },
+                ClientFrame::Ping(Bytes::from_static(b"hi")),
+            ]
+        );
+        assert!(codec.output().is_empty());
+    }
+
+    #[test]
+    fn an_unsubscribe_keeps_the_id_of_its_subscription() {
+        let mut codec = ClientCodec::new(small());
+        let sub = codec.request(Message::subscribe(0, "topic")).unwrap();
+        let other = codec
+            .request(Message::signal(0, "poke", "topic", ""))
+            .unwrap();
+        let unsub = codec.request(Message::unsubscribe(sub, "topic")).unwrap();
+        let next = codec.request(Message::query(0, "q", "k", "")).unwrap();
+        assert_eq!((sub, other, unsub, next), (1, 2, 1, 3));
+        let frames = server_view(&drain(&mut codec));
+        assert_eq!(
+            frames[2],
+            ClientFrame::Message(Message::unsubscribe(1, "topic"))
+        );
+    }
+
+    #[test]
+    fn the_credential_is_stamped_unless_the_message_has_its_own() {
+        let mut codec = ClientCodec::new(small());
+        codec.request(Message::query(0, "q", "k", "")).unwrap();
+        codec.set_credential("token");
+        codec.request(Message::query(0, "q", "k", "")).unwrap();
+        codec
+            .request(Message::query(0, "q", "k", "").with_credential("own"))
+            .unwrap();
+        codec
+            .request(Message::command(0, "c", "k", "").with_idem(IdemKey(5)))
+            .unwrap();
+        let credentials: Vec<Bytes> = server_view(&drain(&mut codec))
+            .into_iter()
+            .map(|frame| match frame {
+                ClientFrame::Message(message) => message.credential,
+                other => panic!("unexpected frame {other:?}"),
+            })
+            .collect();
+        assert_eq!(credentials, ["", "token", "own", "token"]);
+    }
+
+    #[test]
+    fn a_request_that_is_too_large_is_refused_and_uses_no_id() {
+        let mut codec = ClientCodec::new(small());
+        drain(&mut codec);
+        let big = Message::command(0, "c", "k", vec![0u8; 300]);
+        let error = codec.request(big).unwrap_err();
+        assert!(matches!(
+            error,
+            ClientError::Request(FrameError::TooLarge { max: 256, .. })
+        ));
+        assert!(!error.is_fatal());
+        assert!(codec.output().is_empty());
+        assert!(matches!(
+            codec.store_blob(&[0u8; 4096]),
+            Err(ClientError::Request(_))
+        ));
+        assert!(matches!(
+            codec.ping(&[0u8; 17]),
+            Err(ClientError::Request(_))
+        ));
+        assert!(codec.output().is_empty());
+        assert!(codec.error().is_none());
+        // The ids that were not used are still the next ones.
+        assert_eq!(codec.request(Message::query(0, "q", "k", "")).unwrap(), 1);
+        assert_eq!(codec.store_blob(&[0u8; 4096 - 9]).unwrap(), 2);
+    }
+
+    #[test]
+    fn the_output_buffer_is_bounded() {
+        let mut codec = ClientCodec::new(small());
+        let message = Message::command(0, "c", "k", vec![7u8; 100]);
+        let mut queued = 0;
+        let error = loop {
+            match codec.request(message.clone()) {
+                Ok(_) => queued += 1,
+                Err(error) => break error,
+            }
+            assert!(queued < 100, "the buffer never filled");
+        };
+        assert!(matches!(error, ClientError::OutputFull { max: 512, .. }));
+        assert!(!error.is_fatal());
+        assert!(codec.output_is_full());
+        // It holds at most the limit and one frame more.
+        assert!(codec.output().len() < 512 + 256 + HEADER_LEN);
+        assert!(matches!(
+            codec.ping(b""),
+            Err(ClientError::OutputFull { .. })
+        ));
+        // Sending part of it makes room again.
+        let before = codec.output().to_vec();
+        codec.advance(before.len() - 100);
+        assert_eq!(codec.output(), &before[before.len() - 100..]);
+        assert!(!codec.output_is_full());
+        let next = codec.request(message).unwrap();
+        assert_eq!(next, queued + 1);
+        let mut all = before[..before.len() - 100].to_vec();
+        all.extend_from_slice(&drain(&mut codec));
+        assert_eq!(server_view(&all).len() as u64, queued + 1);
+    }
+
+    #[test]
+    fn output_can_be_sent_in_pieces_of_any_size() {
+        for step in [1, 2, 3, 7, 64, 1000] {
+            let mut codec = ClientCodec::new(small());
+            let mut sent = Vec::new();
+            for round in 0..20u8 {
+                let payload = vec![round; 50];
+                codec
+                    .request(Message::command(0, "c", "k", payload))
+                    .unwrap();
+                let n = step.min(codec.output().len());
+                sent.extend_from_slice(&codec.output()[..n]);
+                codec.advance(n);
+                while codec.output_is_full() {
+                    let n = step.min(codec.output().len());
+                    sent.extend_from_slice(&codec.output()[..n]);
+                    codec.advance(n);
+                }
+            }
+            sent.extend_from_slice(&drain(&mut codec));
+            let frames = server_view(&sent);
+            assert_eq!(frames.len(), 20, "step {step}");
+            for (i, frame) in frames.into_iter().enumerate() {
+                let expected = Message::command(i as u64 + 1, "c", "k", vec![i as u8; 50]);
+                assert_eq!(frame, ClientFrame::Message(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn advancing_past_the_end_is_harmless() {
+        let mut codec = ClientCodec::new(small());
+        codec.advance(1000);
+        assert!(codec.output().is_empty());
+        codec.advance(1);
+        codec.ping(b"x").unwrap();
+        assert_eq!(codec.output().len(), HEADER_LEN + 1);
+    }
+
+    #[test]
+    fn every_server_frame_becomes_an_event() {
+        let (bytes, expected) = server_stream();
+        let (events, error, _) = receive_pieces(&[&bytes]);
+        assert_eq!(events, expected);
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn any_split_of_the_input_gives_the_same_events() {
+        let (bytes, expected) = server_stream();
+        for cut in 0..=bytes.len() {
+            let (events, error, _) = receive_pieces(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(events, expected, "split at {cut}");
+            assert_eq!(error, None);
+        }
+        let pieces: Vec<&[u8]> = bytes.chunks(1).collect();
+        let (events, error, _) = receive_pieces(&pieces);
+        assert_eq!(events, expected);
+        assert_eq!(error, None);
+    }
+
+    #[test]
+    fn a_goaway_ends_the_connection() {
+        let (bytes, expected) = server_stream();
+        let mut trailing = bytes.clone();
+        frame::put_pong(&mut trailing, b"late").unwrap();
+        // The frame after the GOAWAY is never looked at.
+        let (events, error, mut codec) = receive_pieces(&[&trailing]);
+        assert_eq!(events, expected);
+        assert_eq!(error, None);
+        let mut more = &b"\x00\x00\x00\x00 not even a frame"[..];
+        assert_eq!(codec.receive(&mut more), Ok(None));
+        assert!(more.is_empty());
+        let gone = ClientError::GoneAway {
+            code: RefusalCode::ShuttingDown,
+            detail: "restart".into(),
+        };
+        assert!(gone.is_fatal());
+        assert_eq!(codec.error(), Some(&gone));
+        assert_eq!(
+            codec.request(Message::query(0, "q", "k", "")),
+            Err(gone.clone())
+        );
+        assert_eq!(codec.store_blob(b"x"), Err(gone.clone()));
+        assert_eq!(codec.ping(b""), Err(gone.clone()));
+        assert_eq!(codec.end_of_stream(), gone);
+        assert_eq!(
+            gone.to_string(),
+            "the server closed the connection: ShuttingDown: restart"
+        );
+    }
+
+    #[test]
+    fn the_end_of_the_stream_is_clean_only_between_frames() {
+        // Two frames and no GOAWAY, so that the stream just ends.
+        let mut frames = Vec::new();
+        frame::put_outbound(&mut frames, &outbound(1, accepted(b"done")), 4096).unwrap();
+        frame::put_pong(&mut frames, b"abc").unwrap();
+        let boundary = frames.len() - (HEADER_LEN + 3);
+        for cut in 0..=frames.len() {
+            let (_, error, mut codec) = receive_pieces(&[&frames[..cut]]);
+            assert_eq!(error, None);
+            let expected = if cut == 0 || cut == boundary || cut == frames.len() {
+                ClientError::Closed
+            } else {
+                ClientError::Truncated
+            };
+            assert_eq!(codec.end_of_stream(), expected, "cut at {cut}");
+            // The answer does not change, and nothing more is taken.
+            assert_eq!(codec.end_of_stream(), expected);
+            assert_eq!(codec.receive(&mut &frames[cut..]), Err(expected.clone()));
+            assert_eq!(codec.ping(b""), Err(expected));
+        }
+    }
+
+    #[test]
+    fn what_is_not_the_protocol_is_an_error_that_stays() {
+        let cases: Vec<(Vec<u8>, FrameError)> = vec![
+            (vec![0, 0, 0, 0], FrameError::ZeroLength),
+            (vec![1, 0, 0, 0, 9], FrameError::UnknownType(9)),
+            // A client's frame types do not travel towards the client.
+            (vec![1, 0, 0, 0, 2], FrameError::UnknownType(2)),
+            (
+                vec![1, 16, 0, 0, 1],
+                FrameError::TooLarge {
+                    kind: 1,
+                    len: 4097,
+                    max: 4096,
+                },
+            ),
+            (
+                vec![18, 0, 0, 0, 4],
+                FrameError::TooLarge {
+                    kind: 4,
+                    len: 18,
+                    max: 17,
+                },
+            ),
+        ];
+        for (bytes, expected) in cases {
+            let (events, error, mut codec) = receive_pieces(&[&bytes]);
+            assert!(events.is_empty());
+            let expected = ClientError::Protocol(expected);
+            assert_eq!(error, Some(expected.clone()));
+            assert!(expected.is_fatal());
+            let (good, _) = server_stream();
+            assert_eq!(codec.receive(&mut &good[..]), Err(expected.clone()));
+            assert_eq!(codec.ping(b""), Err(expected.clone()));
+            assert_eq!(codec.end_of_stream(), expected);
+        }
+    }
+
+    #[test]
+    fn bodies_that_do_not_decode_are_protocol_errors() {
+        let raw = |kind: u8, body: &[u8]| {
+            let mut bytes = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+            bytes.push(kind);
+            bytes.extend_from_slice(body);
+            bytes
+        };
+        let bad = |bytes: Vec<u8>| match receive_pieces(&[&bytes]).1 {
+            Some(ClientError::Protocol(FrameError::BadBody { frame, detail })) => (frame, detail),
+            other => panic!("expected a bad body, got {other:?}"),
+        };
+        assert_eq!(bad(raw(frame::OUTBOUND, b"")).0, "OUTBOUND");
+        assert_eq!(bad(raw(frame::OUTBOUND, b"\x63\x01")).0, "OUTBOUND");
+        assert_eq!(
+            bad(raw(frame::GOAWAY, b"")),
+            ("GOAWAY", "no refusal code".to_string())
+        );
+        assert_eq!(
+            bad(raw(frame::GOAWAY, b"\x00")),
+            ("GOAWAY", "unknown refusal code 0".to_string())
+        );
+        assert_eq!(
+            bad(raw(frame::GOAWAY, b"\x63why")),
+            ("GOAWAY", "unknown refusal code 99".to_string())
+        );
+        assert_eq!(
+            bad(raw(frame::GOAWAY, b"\x06\xff\xfe")),
+            ("GOAWAY", "detail is not UTF-8".to_string())
+        );
+        // A GOAWAY with no detail is fine.
+        let (events, error, _) = receive_pieces(&[&raw(frame::GOAWAY, b"\x0b")]);
+        assert_eq!(
+            events,
+            vec![ClientEvent::GoAway {
+                code: RefusalCode::ShuttingDown,
+                detail: String::new(),
+            }]
+        );
+        assert_eq!(error, None);
+        assert_eq!(
+            ClientError::GoneAway {
+                code: RefusalCode::ShuttingDown,
+                detail: String::new(),
+            }
+            .to_string(),
+            "the server closed the connection: ShuttingDown"
+        );
+    }
+
+    #[test]
+    fn every_truncation_of_an_outbound_body_is_a_protocol_error() {
+        let whole = outbound(
+            9,
+            Reply::Push {
+                topic: Bytes::from_static(b"topic"),
+                position: Position {
+                    partition: 3,
+                    lsn: Lsn(4),
+                },
+                body: Bytes::from_static(b"item"),
+            },
+        );
+        let mut body = Vec::new();
+        codec::encode_outbound(&whole, &mut body);
+        for cut in 0..body.len() {
+            let frame = Frame {
+                kind: frame::OUTBOUND,
+                body: Bytes::copy_from_slice(&body[..cut]),
+            };
+            assert!(ClientEvent::parse(frame).is_err(), "cut at {cut}");
+        }
+        let frame = Frame {
+            kind: frame::OUTBOUND,
+            body: Bytes::from(body),
+        };
+        assert_eq!(ClientEvent::parse(frame), Ok(ClientEvent::Outbound(whole)));
+    }
+
+    #[test]
+    fn garbage_never_panics_and_always_ends_in_one_error() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..3000 {
+            let len = (next() % 400) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if round % 2 == 0 && len >= 5 {
+                // Make the header plausible so that bodies are exercised.
+                bytes[..4].copy_from_slice(&((next() % 64) as u32).to_le_bytes());
+                bytes[4] = [1, 4, 5][(next() % 3) as usize];
+            }
+            let mut codec = ClientCodec::new(small());
+            let mut input = &bytes[..];
+            let mut failure = None;
+            while !input.is_empty() {
+                let step = 1 + (next() as usize % 30).min(input.len() - 1);
+                let (mut piece, rest) = input.split_at(step);
+                input = rest;
+                loop {
+                    match codec.receive(&mut piece) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break,
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break;
+                }
+            }
+            if let Some(error) = failure {
+                assert!(error.is_fatal());
+                assert_eq!(codec.receive(&mut &b"more"[..]), Err(error.clone()));
+                assert_eq!(codec.end_of_stream(), error);
+            }
+        }
+    }
+
+    #[test]
+    fn errors_read_as_plain_sentences() {
+        assert_eq!(
+            ClientError::Request(FrameError::UnknownType(3)).to_string(),
+            "the request cannot be sent: unknown frame type 3"
+        );
+        assert_eq!(
+            ClientError::OutputFull {
+                queued: 600,
+                max: 512
+            }
+            .to_string(),
+            "600 bytes are waiting to be sent and the most allowed is 512"
+        );
+        assert_eq!(
+            ClientError::Protocol(FrameError::ZeroLength).to_string(),
+            "the server broke the protocol: frame length is zero"
+        );
+        assert_eq!(
+            ClientError::Truncated.to_string(),
+            "the connection ended inside a frame"
+        );
+        assert_eq!(
+            ClientError::Closed.to_string(),
+            "the server closed the connection"
+        );
+    }
+}

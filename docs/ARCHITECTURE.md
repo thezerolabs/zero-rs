@@ -1,0 +1,260 @@
+# Architecture
+
+zero-rs is built in layers. Each layer is a crate, and depends only on the
+layers below it. Every decision named here as `Dn` is in
+[DECISIONS.md](DECISIONS.md), with its reason.
+
+```
+   clients: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, WebSocket, SSE, MQTT, SMTP, native
+                                     │
+   server        edge threads: socket → link → carrier → gateway → decode
+                                     │      edge port (bounded queues)
+   runtime       partition threads · follower threads · blob worker
+                                     │
+   engine        decide → apply → batch → write → sync → answer
+                                     │
+   storage       log (wal) · snapshots and views (store) · blobs (blob)
+                                     │
+   io            files with completions · clocks · threads · simulated disk
+                                     │
+   core          the App contract, ids, records, storage traits
+```
+
+## The contract: `zero-rs-core`
+
+An application implements `App`:
+
+- `decide(state, command, ctx, facts) -> Result<Reply, Rejection>` turns a
+  command into facts. It may not do I/O, read a clock or use randomness:
+  everything it may depend on is passed in.
+- `apply(state, fact, ctx)` folds a fact into the state, both live and on
+  replay.
+- `query(state, query, ctx) -> Answer` answers from the state.
+- `publish(fact, out)` says what a subscriber sees of a fact.
+- `on_timer(state, timer)` turns a timer that fired into a command.
+- `snapshot` and `restore` let a partition start from a snapshot instead of
+  the whole log.
+- The codecs say how facts and replies are written to the log, and how
+  commands and queries arrive over the network. A reply's form for clients
+  may differ from its form in the log (D114).
+
+The log holds facts, not commands (fixed rule 6). Replay is `apply` over the
+facts, so a change to `decide` never changes the past.
+
+This crate also defines the interfaces of everything that stores something:
+`Log`, `LogReader`, `SnapshotStore`, `ViewStore`, `BlobStore` and `Sink`. It
+does no I/O and reads no clock.
+
+## Below the engine
+
+- **`zero-rs-base`** holds the building blocks: bounded single- and
+  multi-producer queues, a slab, a histogram, CRC-32C and a seeded random
+  number generator.
+- **`zero-rs-io`** holds files with a completion interface (`Pending`, then
+  `Ready`), the real directory (`StdDir`, with io_uring on Linux when
+  available), a simulated disk with fault injection (`SimDisk`), clocks, and
+  threads pinned to cores.
+- **`zero-rs-wal`** is the log. Each partition has one append-only log in
+  preallocated, zero-filled segment files. A batch is one write with two
+  checksums, and an append is reported only after it is synced. At open, a
+  torn last batch is cut off; damage anywhere else is reported and never
+  skipped. The format is documented in the crate.
+- **`zero-rs-store`** holds snapshot stores and view stores, on files or in
+  memory. A view's checkpoint is written in the same write as the changes it
+  covers (fixed rule 5).
+- **`zero-rs-blob`** stores content-addressed blobs, named by their SHA-256.
+
+## The engine: `zero-rs-engine`
+
+An `Engine` is one partition, as a state machine. Requests go in and
+outcomes come out. It never blocks, never reads a clock and starts no thread
+(fixed rule 8). The runtime drives it on a thread, and the simulator drives
+the same code against a simulated disk.
+
+How a command goes through it:
+
+1. **Intake.** The engine takes a request only while it has room. A request
+   with no room is refused `Overloaded` (fixed rule 7).
+2. **Idempotency.** A command whose idempotency key the partition remembers
+   gets the stored reply, and is not decided again (fixed rule 3, D42, D43).
+3. **Decide.** `decide` runs against the current state.
+4. **Apply.** The facts are applied at once, so the next command sees them.
+5. **Batch.** The record goes into the batch being built.
+6. **Write and sync.** While one batch is being synced, the next one
+   collects. That is group commit without a timer: under load, batches grow
+   to whatever arrives during one sync.
+7. **Answer.** Only once the sync returns (fixed rule 1). This holds for
+   everything that could reveal an undurable fact: a rejection, a query
+   answer, a stored reply, an item pushed to a subscriber.
+
+If a write or a sync fails, the partition stops. Everything waiting is
+refused `Stopped`, which means the outcome is unknown, and the sync is never
+retried (fixed rule 2).
+
+Followers read the log behind the partition, and only ever see durable
+records:
+
+- the **replica** keeps a second copy of the state and saves snapshots from
+  it, so the partition never pauses for one (D47);
+- **view followers** feed projections into view stores;
+- **sink followers** deliver records downstream, at least once (D74).
+
+## The runtime: `zero-rs-runtime`
+
+`Runtime::builder(app)` starts:
+
+- one thread per partition, optionally pinned to a core;
+- follower threads (one by default, D87);
+- one blob worker (D88).
+
+A key is routed to its partition by a hash. The number of partitions is
+recorded on disk and cannot change (D86).
+
+Embedded callers use a `Handle`. Each request returns a `Call`, which is a
+future and also has a blocking `wait` (D80). Subscriptions are bounded
+buffers. A subscriber that falls behind is told `Lagged`, with the position
+to resume from (D71, D81).
+
+A server uses **edge ports** instead. An edge port is a pair of bounded
+queues between one edge thread and every partition. It is sized so that an
+answer always fits: a partition never waits for an edge and never drops an
+answer (D82). Sleeping and waking use a flag and a fence on both sides, so
+no wake-up is lost (D83). A panic in the application stops only its
+partition (D84).
+
+## The gateway: `zero-rs-gateway`
+
+Every protocol turns what arrives into the same `Message`: a command,
+query, signal, subscribe or unsubscribe, with a routing key, a payload and an
+optional idempotency key, position and credential. Every reply is the same
+`Reply`. The gateway puts each message through fixed steps (D95):
+
+1. size limits (D96);
+2. the early-data rule: in 0-RTT, only what is safe to repeat; anything else
+   is answered `TooEarly`;
+3. the connection's own bookkeeping: its subscriptions and the requests it
+   has on their way (D97, D98);
+4. the checks, in slots: authenticate, tenant, authorize, rate limit, and
+   custom checks. Only a check can say who sent a message;
+5. a position to read after must come from the partition that owns the key;
+6. the backend.
+
+The checks run in memory and never block (gateway fixed rule 3).
+
+A protocol is a **carrier**. It drives a `Connection`, which offers streams,
+and it hands messages to the gateway through `Dispatch`. A carrier holds wire
+formats only (gateway fixed rule 1), so the same command means the same thing
+over every protocol (gateway fixed rule 2).
+
+## Protocols
+
+| Crate | What it is |
+|---|---|
+| `zero-rs-transport` | TCP and TLS links (rustls), and QUIC endpoints (quinn-proto): bytes and datagrams in and out, no sockets |
+| `zero-rs-http` | the HTTP binding interface shared by every HTTP version |
+| `zero-rs-h1` | HTTP/1.1 |
+| `zero-rs-web` | the HTTP handler, the plain binding, server-sent events and WebSocket |
+| `zero-rs-hcodec` | the Huffman code that HPACK and QPACK share |
+| `zero-rs-h2` | HTTP/2 |
+| `zero-rs-h3` | HTTP/3 and QPACK |
+| `zero-rs-wire` | the native protocol: length-prefixed frames, ALPN `zr1` |
+| `zero-rs-mqtt` | MQTT 3.1.1 |
+| `zero-rs-smtp` | SMTP, storing each message as a blob |
+| `zero-rs-jmap` | JMAP over HTTP |
+
+Each carrier is written against the `Connection` interface and tested over
+an in-memory connection. None of them touches a socket.
+
+JMAP is a binding, not a carrier: it is mounted with
+`Server::builder(..).binding(..)` and served on every HTTP version the
+server has. Each method call becomes one gateway message, made strictly in
+order, with the method's JSON arguments as the payload (D127 to D129).
+
+## Server mode: `zero-rs-server`
+
+A server runs `edges` edge threads (D100). Each has:
+
+- its own `mio` poll;
+- its own edge port and gateway;
+- its own copy of every TCP listener, so the kernel spreads connections
+  across the edge threads.
+
+A connection stays on the edge thread that accepted it.
+
+HTTP/3 is served by the first edge thread (D119). For each HTTP/3 listener
+it holds the UDP socket and one QUIC endpoint, which holds every connection
+made through that socket.
+
+What a connection speaks is decided by its listener:
+
+- **Plain HTTP** is told apart from HTTP/2 prior knowledge by its first four
+  bytes (D103).
+- **TLS** is decided by ALPN when the handshake completes.
+- **HTTP/3** has its own TLS configuration, with ALPN `h3` and early data
+  on (D120). HTTP/1.1 and HTTP/2 responses advertise it with `alt-svc`
+  (D121).
+- **The native protocol, MQTT and SMTP** each have listeners of their own.
+
+One turn of an edge thread's loop (D101):
+
+1. accept new connections;
+2. deliver what the partitions answered;
+3. fire deadlines;
+4. serve each ready connection: read the socket into the link, drive the
+   carrier, write the link's output;
+5. on the first edge, serve HTTP/3: read the datagrams into the endpoints,
+   drive the carriers of the connections that have something to do, and
+   send what the endpoints have (D122).
+
+The loop sleeps in the poll only after telling its edge port that it is
+about to. A partition with something for it wakes it through the poll's
+waker.
+
+Decoding commands and encoding replies happen on the edge thread (D102). The
+partition thread spends its time deciding.
+
+`GET /healthz` reports whether any partition has stopped (D105). Shutdown
+stops the server before the runtime, so answers already decided still reach
+their clients (D106).
+
+## Extensions
+
+| Crate | What it adds |
+|---|---|
+| `zero-rs-auth` | checks: signed bearer tokens, and a static access list |
+| `zero-rs-tenancy` | checks: every message gets a tenant, whose name goes in front of its routing key; a token bucket per tenant or principal |
+| `zero-rs-seal` | `Sealed<A>`, an `App` that wraps another and encrypts facts, replies and snapshots at rest, with key rotation |
+| `zero-rs-sinks` | a sink in memory, a sink to JSON-lines files that loses nothing and writes nothing twice, and a way for several partitions to share one sink |
+
+Each one plugs into an interface that is already there: a check slot, an
+`App`, or a `Sink`.
+
+## Testing
+
+- **`zero-rs-sim`** runs the engine and the real log against the simulated
+  disk, with crashes, restarts, failed writes and syncs, lost and damaged
+  snapshots, all on a seeded schedule. It checks that every request gets
+  exactly one answer, that nothing is acknowledged before it is durable or
+  lost after, that nothing is invented or decided twice, that replays and
+  snapshots give the same state, and that a stopped engine only refuses.
+  It takes no component's word for durability: it reads the log below the
+  engine. It found nine faults while it was written (D115 to D118, D132,
+  D133).
+- **`zero-rs-testkit`** holds the sample ledger application, a log in
+  memory and checks that any `Log`, snapshot store or view store must pass.
+- **`zero-rs-bench`** measures latency and throughput, and runs a sample
+  server to try clients against.
+
+## The repository
+
+```
+crates/     core base io wal store blob engine runtime gateway transport
+            wire client server sim testkit zero-rs (the facade)
+protocols/  http h1 web hcodec h2 h3 mqtt smtp jmap
+ext/        auth tenancy seal sinks
+bench/      benchmarks and the sample server
+docs/       this file, GUARANTEES.md, DECISIONS.md
+```
+
+Packages are named `zero-rs-<name>`. The facade, `zero-rs`, re-exports each
+of them as a module, behind features.

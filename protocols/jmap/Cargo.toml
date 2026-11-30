@@ -1,0 +1,16 @@
+[package]
+name = "zero-rs-jmap"
+description = "zero-rs: the JMAP core envelope as a binding over the HTTP request model."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-http.workspace = true
+zr-gateway.workspace = true
+zr-core.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }

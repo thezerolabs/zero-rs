@@ -1,0 +1,769 @@
+//! The server end to end, over real sockets on the loopback interface.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use zero_rs_server::{Protocol, Server, TlsSettings};
+use zr_client::{Client, IdemKey, Reply};
+use zr_runtime::Runtime;
+use zr_testkit::Ledger;
+use zr_transport::pki_types::ServerName;
+use zr_transport::rustls::{ClientConnection, StreamOwned};
+
+const LOCAL: &str = "127.0.0.1:0";
+
+fn runtime(partitions: u32) -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .memory()
+        .partitions(partitions)
+        .start()
+        .unwrap()
+}
+
+fn local() -> SocketAddr {
+    LOCAL.parse().unwrap()
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+}
+
+/// A response read off an HTTP/1.1 connection.
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap()
+    }
+}
+
+/// Reads one response with a `content-length` body.
+fn read_response(reader: &mut impl BufRead) -> Response {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line
+        .split(' ')
+        .nth(1)
+        .unwrap_or_else(|| panic!("no status in {line:?}"));
+    let status = status.parse().unwrap();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.parse().unwrap())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    Response {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn request(method: &str, target: &str, body: &str) -> String {
+    format!(
+        "{method} {target} HTTP/1.1\r\nhost: test\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Sends one request on a fresh connection and reads the response.
+fn http(addr: SocketAddr, method: &str, target: &str, body: &str) -> Response {
+    let mut stream = connect(addr);
+    stream
+        .write_all(request(method, target, body).as_bytes())
+        .unwrap();
+    read_response(&mut BufReader::new(stream))
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn commands_and_queries_over_http1() {
+    let runtime = runtime(2);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    let deposited = http(addr, "POST", "/c/deposit?key=alice", "5");
+    assert_eq!(deposited.status, 200, "{deposited:?}");
+    assert_eq!(deposited.text(), "5");
+    assert!(deposited.header("zr-position").is_some(), "{deposited:?}");
+
+    let balance = http(addr, "GET", "/q/balance?key=alice", "");
+    assert_eq!((balance.status, balance.text()), (200, "5"));
+
+    let too_much = http(addr, "POST", "/c/withdraw?key=alice", "50");
+    assert_eq!(too_much.status, 422, "{too_much:?}");
+    assert!(
+        too_much.text().contains("insufficient"),
+        "{}",
+        too_much.text()
+    );
+
+    let unknown = http(addr, "POST", "/c/nothing?key=alice", "");
+    assert_eq!(unknown.status, 400, "{unknown:?}");
+
+    let not_a_number = http(addr, "POST", "/c/deposit?key=alice", "five");
+    assert_eq!(not_a_number.status, 400, "{not_a_number:?}");
+
+    // What came in over HTTP is what the embedded handle sees.
+    let handle = runtime.handle();
+    match handle
+        .query("alice", zr_testkit::ledger::Query::Balance)
+        .wait()
+    {
+        zr_runtime::Outcome::Answer { answer, .. } => assert_eq!(answer.0, 5),
+        other => panic!("{other:?}"),
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn one_connection_carries_many_requests_in_order() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let stream = connect(server.addr(Protocol::Http).unwrap());
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    // Pipelined: all are sent before any answer is read.
+    let mut all = String::new();
+    for i in 1..=20 {
+        all.push_str(&request("POST", "/c/deposit?key=bob", &i.to_string()));
+    }
+    writer.write_all(all.as_bytes()).unwrap();
+    let mut total = 0;
+    for i in 1..=20 {
+        total += i;
+        let response = read_response(&mut reader);
+        assert_eq!(
+            (response.status, response.text()),
+            (200, total.to_string().as_str())
+        );
+    }
+    drop(server);
+    runtime.shutdown();
+}
+
+#[test]
+fn healthz_reports_every_partition_serving() {
+    let runtime = runtime(3);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let health = http(server.addr(Protocol::Http).unwrap(), "GET", "/healthz", "");
+    assert_eq!(health.status, 200);
+    assert!(
+        health.text().contains("\"status\":\"ok\""),
+        "{}",
+        health.text()
+    );
+    assert!(
+        health.text().contains("\"partitions\":3"),
+        "{}",
+        health.text()
+    );
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_subscription_over_http_streams_what_is_published() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let mut stream = connect(addr);
+    stream
+        .write_all(
+            b"GET /sub?key=carol HTTP/1.1\r\nhost: test\r\naccept: text/event-stream\r\n\r\n",
+        )
+        .unwrap();
+    let handle = runtime.handle();
+    wait_for("the subscription", || {
+        handle.stats(0).wait().unwrap().subscriptions == 1
+    });
+    assert_eq!(http(addr, "POST", "/c/deposit?key=carol", "7").status, 200);
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&seen).contains("deposited 7") {
+        assert!(
+            Instant::now() < deadline,
+            "got {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "closed; got {:?}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.to_ascii_lowercase().contains("text/event-stream"),
+        "{text}"
+    );
+    // Closing the connection ends the subscription.
+    drop(stream);
+    wait_for("the subscription to end", || {
+        handle.stats(0).wait().unwrap().subscriptions == 0
+    });
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn the_native_protocol_serves_commands_queries_and_subscriptions() {
+    let runtime = runtime(2);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+    let mut client = Client::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    match client.command("deposit", "dave", "9").unwrap() {
+        Reply::Accepted { body, .. } => assert_eq!(&body[..], b"9"),
+        other => panic!("{other:?}"),
+    }
+    match client.query("balance", "dave", "").unwrap() {
+        Reply::Answer { body, .. } => assert_eq!(&body[..], b"9"),
+        other => panic!("{other:?}"),
+    }
+    // A repeat with the same idempotency key is decided once.
+    for _ in 0..2 {
+        match client
+            .command_idem("deposit", "dave", "1", IdemKey(77))
+            .unwrap()
+        {
+            Reply::Accepted { body, .. } => assert_eq!(&body[..], b"10"),
+            other => panic!("{other:?}"),
+        }
+    }
+    match client.command("frobnicate", "dave", "").unwrap() {
+        Reply::Refused(refusal) => {
+            assert_eq!(
+                refusal.code,
+                zr_client::RefusalCode::BadMessage,
+                "{refusal:?}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let (sub, subscribed) = client.subscribe("dave").unwrap();
+    assert!(
+        matches!(subscribed, Reply::Subscribed { .. }),
+        "{subscribed:?}"
+    );
+    let mut other = Client::connect(addr).unwrap();
+    other.command("deposit", "dave", "2").unwrap();
+    let pushed = client.recv().unwrap();
+    assert_eq!(pushed.request, sub);
+    match pushed.reply {
+        Reply::Push { body, .. } => assert_eq!(&body[..], b"deposited 2"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        client.unsubscribe(sub, "dave").unwrap(),
+        Reply::Unsubscribed
+    ));
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn many_clients_on_two_edge_threads_lose_nothing() {
+    let runtime = runtime(4);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .configure(|cfg| cfg.edges = 2)
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Native).unwrap();
+    let threads: Vec<_> = (0..16)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let mut client = Client::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                for i in 0..50 {
+                    let key = format!("k{}", (t * 50 + i) % 37);
+                    match client.command("deposit", key, "1").unwrap() {
+                        Reply::Accepted { .. } => {}
+                        other => panic!("{other:?}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let handle = runtime.handle();
+    let mut total = 0;
+    for p in 0..4 {
+        match handle
+            .query(key_on(&handle, p), zr_testkit::ledger::Query::Total)
+            .wait()
+        {
+            zr_runtime::Outcome::Answer { answer, .. } => total += answer.0,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(total, 16 * 50);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+fn key_on(handle: &zr_runtime::Handle<Ledger>, partition: u32) -> String {
+    (0..)
+        .map(|i| format!("probe{i}"))
+        .find(|k| handle.partition_of(k.as_bytes()) == partition)
+        .unwrap()
+}
+
+fn tls_client(addr: SocketAddr, alpn: &[u8]) -> StreamOwned<ClientConnection, TcpStream> {
+    let config = zr_transport::insecure_client_config(&[alpn]);
+    let name = ServerName::try_from("localhost").unwrap();
+    let conn = ClientConnection::new(config, name).unwrap();
+    StreamOwned::new(conn, connect(addr))
+}
+
+#[test]
+fn https_serves_http1_and_the_native_protocol_by_alpn() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+
+    let mut tls = tls_client(addr, b"http/1.1");
+    tls.write_all(request("POST", "/c/deposit?key=erin", "3").as_bytes())
+        .unwrap();
+    let mut reader = BufReader::new(tls);
+    let response = read_response(&mut reader);
+    assert_eq!((response.status, response.text()), (200, "3"));
+    assert_eq!(
+        reader.get_ref().conn.alpn_protocol(),
+        Some(&b"http/1.1"[..])
+    );
+
+    // The native protocol over TLS, through the client codec.
+    let mut tls = tls_client(addr, zr_wire::ALPN);
+    let mut codec = zr_wire::ClientCodec::new(zr_wire::ClientConfig::default());
+    let id = codec
+        .request(zr_client::Message::command(0, "deposit", "erin", "4"))
+        .unwrap();
+    tls.write_all(codec.output()).unwrap();
+    let n = codec.output().len();
+    codec.advance(n);
+    let mut buf = [0u8; 4096];
+    let reply = loop {
+        let n = tls.read(&mut buf).unwrap();
+        assert!(n > 0, "closed");
+        let mut input = &buf[..n];
+        if let Some(event) = codec.receive(&mut input).unwrap() {
+            break event;
+        }
+    };
+    match reply {
+        zr_wire::ClientEvent::Outbound(out) => {
+            assert_eq!(out.request, id);
+            match out.reply {
+                Reply::Accepted { body, .. } => assert_eq!(&body[..], b"7"),
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+fn mqtt_string(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn mqtt_packet(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind];
+    let mut len = body.len();
+    loop {
+        let mut byte = (len % 128) as u8;
+        len /= 128;
+        if len > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+/// Reads one MQTT packet: its first byte and its body.
+fn mqtt_read(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first).unwrap();
+    let mut len = 0usize;
+    let mut shift = 0;
+    loop {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).unwrap();
+        len |= ((byte[0] & 0x7f) as usize) << shift;
+        shift += 7;
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).unwrap();
+    (first[0], body)
+}
+
+#[test]
+fn mqtt_publishes_commands_and_follows_keys() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Mqtt, local())
+        .start()
+        .unwrap();
+    let mut stream = connect(server.addr(Protocol::Mqtt).unwrap());
+
+    let mut connect_body = Vec::new();
+    mqtt_string(&mut connect_body, "MQTT");
+    connect_body.extend_from_slice(&[4, 0x02, 0, 60]);
+    mqtt_string(&mut connect_body, "test-client");
+    stream.write_all(&mqtt_packet(0x10, &connect_body)).unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x20, vec![0, 0]),
+        "CONNACK, accepted"
+    );
+
+    let mut subscribe = vec![0, 1];
+    mqtt_string(&mut subscribe, "t/frank");
+    subscribe.push(0);
+    stream.write_all(&mqtt_packet(0x82, &subscribe)).unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x90, vec![0, 1, 0]),
+        "SUBACK, granted QoS 0"
+    );
+
+    let mut publish = Vec::new();
+    mqtt_string(&mut publish, "c/deposit/frank");
+    publish.extend_from_slice(&[0, 2]);
+    publish.extend_from_slice(b"4");
+    stream.write_all(&mqtt_packet(0x32, &publish)).unwrap();
+
+    // The push and the acknowledgement may come in either order.
+    let mut acked = false;
+    let mut pushed = false;
+    while !(acked && pushed) {
+        let (kind, body) = mqtt_read(&mut stream);
+        match kind & 0xf0 {
+            0x40 => {
+                assert_eq!(body, vec![0, 2], "PUBACK for packet 2");
+                acked = true;
+            }
+            0x30 => {
+                let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                assert_eq!(&body[2..2 + topic_len], b"t/frank");
+                assert_eq!(&body[2 + topic_len..], b"deposited 4");
+                pushed = true;
+            }
+            other => panic!("unexpected packet {other:#x}"),
+        }
+    }
+    stream.write_all(&[0xe0, 0]).unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Reads SMTP reply lines until one without a continuation.
+fn smtp_reply(reader: &mut impl BufRead) -> (u16, String) {
+    let mut all = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.len() >= 4, "short reply {line:?}");
+        all.push_str(&line);
+        if line.as_bytes()[3] == b' ' {
+            return (line[..3].parse().unwrap(), all);
+        }
+    }
+}
+
+#[test]
+fn smtp_takes_a_message_and_hands_it_to_the_application() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtp, local())
+        .start()
+        .unwrap();
+    let stream = connect(server.addr(Protocol::Smtp).unwrap());
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    assert_eq!(smtp_reply(&mut reader).0, 220);
+    for (line, code) in [
+        ("EHLO client.test\r\n", 250),
+        ("MAIL FROM:<a@client.test>\r\n", 250),
+        ("RCPT TO:<b@server.test>\r\n", 250),
+        ("DATA\r\n", 354),
+    ] {
+        writer.write_all(line.as_bytes()).unwrap();
+        let (got, text) = smtp_reply(&mut reader);
+        assert_eq!(got, code, "{line:?} got {text:?}");
+    }
+    writer
+        .write_all(b"Subject: hi\r\n\r\nhello\r\n.\r\n")
+        .unwrap();
+    // The sample application has no command for mail, so the message is
+    // stored as a blob and then turned down; the client is told so.
+    let (code, text) = smtp_reply(&mut reader);
+    assert!((400..600).contains(&code), "{code} {text}");
+    writer.write_all(b"QUIT\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut reader).0, 221);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn shutdown_closes_idle_connections_and_returns() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let mut idle = connect(addr);
+    let response = http(addr, "GET", "/healthz", "");
+    assert_eq!(response.status, 200);
+    let started = Instant::now();
+    server.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        idle.read(&mut buf).unwrap_or(0),
+        0,
+        "the idle connection was closed"
+    );
+    assert!(
+        TcpStream::connect(addr).is_err() || {
+            // Some systems accept into the backlog of a closed listener's
+            // address for a moment; nothing must answer there.
+            let mut late = connect(addr);
+            late.write_all(request("GET", "/healthz", "").as_bytes())
+                .is_err()
+                || late.read(&mut buf).map(|n| n == 0).unwrap_or(true)
+        }
+    );
+    runtime.shutdown();
+}
+
+#[test]
+fn a_configuration_that_cannot_work_is_refused() {
+    let runtime = runtime(1);
+    let none = Server::builder(&runtime).start();
+    assert!(none.is_err());
+    let no_cert = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .start();
+    assert!(matches!(
+        no_cert,
+        Err(zero_rs_server::ServerError::Config(_))
+    ));
+    runtime.shutdown();
+}
+
+#[test]
+fn a_certificate_is_read_from_pem_files() {
+    let dir = std::env::temp_dir().join(format!("zr-server-pem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), made.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), made.key_pair.serialize_pem()).unwrap();
+    let tls = TlsSettings::from_pem_files(dir.join("cert.pem"), dir.join("key.pem")).unwrap();
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .tls(tls)
+        .start()
+        .unwrap();
+    let mut tls = tls_client(server.addr(Protocol::Https).unwrap(), b"http/1.1");
+    tls.write_all(request("GET", "/healthz", "").as_bytes())
+        .unwrap();
+    assert_eq!(read_response(&mut BufReader::new(tls)).status, 200);
+    let missing = TlsSettings::from_pem_files(dir.join("none.pem"), dir.join("key.pem"));
+    assert!(matches!(missing, Err(zero_rs_server::ServerError::Tls(_))));
+    server.shutdown();
+    runtime.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_client_that_sends_far_ahead_of_reading_is_held_back_not_dropped() {
+    let runtime = runtime(2);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let stream = connect(server.addr(Protocol::Http).unwrap());
+    let mut writer = stream.try_clone().unwrap();
+    const N: u64 = 6000;
+    // About 600 KiB of requests, more than the connection's buffers hold, so
+    // reading from the socket must pause and resume.
+    let sender = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        for _ in 0..N {
+            all.extend_from_slice(request("POST", "/c/deposit?key=gina", "1").as_bytes());
+        }
+        writer.write_all(&all).unwrap();
+    });
+    let mut reader = BufReader::new(stream);
+    for i in 1..=N {
+        let response = read_response(&mut reader);
+        assert_eq!(
+            (response.status, response.text()),
+            (200, i.to_string().as_str())
+        );
+    }
+    sender.join().unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_native_client_is_told_the_server_is_shutting_down() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    let mut client = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert!(matches!(
+        client.command("deposit", "hal", "1").unwrap(),
+        Reply::Accepted { .. }
+    ));
+    server.shutdown();
+    let error = client.recv().unwrap_err();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionAborted,
+        "{error}"
+    );
+    match error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<zr_client::ClientError>())
+    {
+        Some(zr_client::ClientError::GoneAway { code, .. }) => {
+            assert_eq!(*code, zr_client::RefusalCode::ShuttingDown)
+        }
+        other => panic!("{other:?}"),
+    }
+    runtime.shutdown();
+}
+
+#[test]
+fn a_sealed_application_sends_clients_its_replies_in_the_clear() {
+    use zr_seal::{Algorithm, KeyRing, NONCE_LEN, Sealed};
+    let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &[9; 32]).unwrap();
+    let app = Sealed::new(Ledger, keys, [4; NONCE_LEN]);
+    let runtime = Runtime::builder(app)
+        .memory()
+        .partitions(1)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    // The second answer is the stored reply, read back from where it is
+    // kept sealed.
+    let send = || {
+        let mut stream = connect(addr);
+        let request = "POST /c/deposit?key=olga HTTP/1.1\r\nhost: test\r\n\
+                       idempotency-key: 0123456789abcdef0123456789abcdef\r\n\
+                       content-length: 1\r\n\r\n6";
+        stream.write_all(request.as_bytes()).unwrap();
+        read_response(&mut BufReader::new(stream))
+    };
+    for _ in 0..2 {
+        let response = send();
+        assert_eq!(
+            (response.status, response.text()),
+            (200, "6"),
+            "{response:?}"
+        );
+    }
+    assert_eq!(http(addr, "GET", "/q/balance?key=olga", "").text(), "6");
+    server.shutdown();
+    runtime.shutdown();
+}

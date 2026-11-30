@@ -1,0 +1,537 @@
+//! The followers: snapshots, views and sinks, each fed from the log behind
+//! the engine.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use zr_base::Rng;
+use zr_core::{
+    Committed, Log, LogReader, Lsn, PartitionId, Projection, Sink, SinkError, SnapshotStore,
+    StoreError, Timestamp, ViewBatch, ViewStore,
+};
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Command, Fact, Ledger};
+
+use zero_rs_engine::{
+    Caller, Core, Engine, EngineConfig, Follower, Replica, SharedView, SinkFollower, ViewFollower,
+    view_checkpoint, view_get, view_scan,
+};
+
+type E = Engine<Ledger, u64>;
+
+fn open(log: &MemLog, snapshot: Option<(Lsn, &[u8])>) -> E {
+    Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        snapshot,
+        EngineConfig::default(),
+    )
+    .unwrap()
+}
+
+fn settle(e: &mut E) {
+    for _ in 0..1000 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            return;
+        }
+    }
+    panic!("the engine never became idle");
+}
+
+fn work(e: &mut E, rng: &mut Rng, commands: u32) {
+    let accounts: [&[u8]; 4] = [b"ann", b"bob", b"cy", b"dee"];
+    for i in 0..commands {
+        let key = accounts[rng.below(4) as usize];
+        let command = match rng.below(6) {
+            0..=2 => Command::Deposit(rng.range(1, 20)),
+            3 => Command::Withdraw(rng.range(1, 20)),
+            4 => Command::Remind {
+                id: rng.below(5),
+                after: rng.range(1, 50),
+                note: b"tea".to_vec(),
+            },
+            _ => Command::Touch,
+        };
+        e.set_time(Timestamp(e.now().0 + rng.range(1, 30)));
+        e.command(i as u64, &Caller::key(key), None, command);
+        if rng.chance(1, 3) {
+            e.tick();
+        }
+    }
+    settle(e);
+}
+
+fn snapshot_of(core: &Core<Ledger>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    assert!(core.snapshot(&mut bytes));
+    bytes
+}
+
+/// Runs a follower until it has nothing more to do.
+fn catch_up(follower: &mut dyn Follower) {
+    for _ in 0..10_000 {
+        if !follower.step().unwrap() {
+            return;
+        }
+    }
+    panic!("{} never caught up", follower.name());
+}
+
+// ---- snapshots
+
+/// Snapshots, with the position each was taken at.
+type Saved = Vec<(Lsn, Vec<u8>)>;
+
+#[derive(Clone, Default)]
+struct Snaps(Arc<Mutex<Saved>>);
+
+impl SnapshotStore for Snaps {
+    fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
+        self.0.lock().unwrap().push((lsn, bytes.to_vec()));
+        Ok(())
+    }
+
+    fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        Ok(self.0.lock().unwrap().last().cloned())
+    }
+}
+
+fn replica(log: &MemLog, snaps: &Snaps, every: u64) -> Replica<Ledger> {
+    let reader = log.reopen().reader().unwrap();
+    let cfg = EngineConfig::default();
+    let core = match snaps.clone().latest().unwrap() {
+        Some((lsn, bytes)) => Core::restore(
+            Arc::new(Ledger),
+            0,
+            cfg.idem_entries,
+            cfg.idem_bytes,
+            lsn,
+            &bytes,
+        )
+        .unwrap(),
+        None => Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes),
+    };
+    Replica::new(core, reader, Box::new(snaps.clone()), every)
+}
+
+#[test]
+fn a_replica_follows_the_log_and_its_snapshots_restart_the_engine() {
+    let log = MemLog::new();
+    let snaps = Snaps::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(3);
+    let mut r = replica(&log, &snaps, 50);
+
+    for round in 0..6 {
+        work(&mut e, &mut rng, 120);
+        catch_up(&mut r);
+        assert_eq!(r.core().applied(), e.durable(), "round {round}");
+        assert_eq!(
+            snapshot_of(r.core()),
+            snapshot_of(e.core()),
+            "round {round}: the copy is exact"
+        );
+    }
+    let saved = snaps.0.lock().unwrap().clone();
+    assert!(
+        saved.len() >= 5,
+        "snapshots were taken along the way: {}",
+        saved.len()
+    );
+    assert!(saved.windows(2).all(|w| w[0].0 < w[1].0));
+    assert_eq!(r.newest(), saved.last().unwrap().0);
+
+    // Every snapshot, with the log after it, gives the same partition.
+    let live = snapshot_of(e.core());
+    drop(e);
+    for (lsn, bytes) in &saved {
+        let from = open(&log, Some((*lsn, bytes)));
+        assert_eq!(snapshot_of(from.core()), live, "from the snapshot at {lsn}");
+    }
+}
+
+#[test]
+fn the_log_is_released_only_up_to_the_snapshot_before_the_newest() {
+    let log = MemLog::new();
+    let snaps = Snaps::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(4);
+    let mut r = replica(&log, &snaps, 0);
+    let first = |log: &MemLog| log.reopen().first();
+
+    work(&mut e, &mut rng, 100);
+    catch_up(&mut r);
+    assert!(r.save().unwrap());
+    assert!(!r.save().unwrap(), "nothing new to save");
+    let one = r.newest();
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(first(&log), Lsn(1), "with one snapshot, everything is kept");
+    assert_eq!(r.settled(), Lsn::ZERO);
+
+    work(&mut e, &mut rng, 100);
+    catch_up(&mut r);
+    assert!(r.save().unwrap());
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(first(&log), one.next(), "kept from the first snapshot on");
+    assert_eq!(r.settled(), one);
+
+    // The newest snapshot is lost. The one before it still restarts the
+    // engine, because the log after it is all there.
+    let live = snapshot_of(e.core());
+    drop(e);
+    let older = snaps.0.lock().unwrap()[0].clone();
+    let from = open(&log, Some((older.0, &older.1)));
+    assert_eq!(snapshot_of(from.core()), live);
+    drop(from);
+
+    // A slower follower holds the log back further.
+    let mut e = open(&log, Some((older.0, &older.1)));
+    work(&mut e, &mut rng, 100);
+    catch_up(&mut r);
+    assert!(r.save().unwrap());
+    let before = first(&log);
+    r.release(Lsn(before.0 + 3)).unwrap();
+    assert_eq!(
+        first(&log),
+        Lsn(before.0 + 4),
+        "no further than the slowest follower allows"
+    );
+}
+
+#[test]
+fn a_replica_resumes_from_the_newest_snapshot() {
+    let log = MemLog::new();
+    let snaps = Snaps::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(5);
+    let mut r = replica(&log, &snaps, 40);
+    work(&mut e, &mut rng, 200);
+    catch_up(&mut r);
+    drop(r);
+
+    work(&mut e, &mut rng, 100);
+    let mut r = replica(&log, &snaps, 40);
+    assert!(r.core().applied() > Lsn::ZERO && r.core().applied() < e.durable());
+    catch_up(&mut r);
+    assert_eq!(snapshot_of(r.core()), snapshot_of(e.core()));
+}
+
+// ---- views
+
+#[derive(Default)]
+struct View {
+    map: BTreeMap<Vec<u8>, Vec<u8>>,
+    checkpoint: Lsn,
+    commits: Arc<AtomicU64>,
+    fail: Arc<AtomicU32>,
+}
+
+impl ViewStore for View {
+    fn checkpoint(&self) -> Lsn {
+        self.checkpoint
+    }
+
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        if self.fail.load(Ordering::SeqCst) > 0 {
+            self.fail.fetch_sub(1, Ordering::SeqCst);
+            return Err(StoreError::Invalid("injected failure".into()));
+        }
+        assert!(
+            checkpoint > self.checkpoint,
+            "the checkpoint only moves forward"
+        );
+        for (k, v) in &batch.puts {
+            self.map.insert(k.clone(), v.clone());
+        }
+        for k in &batch.deletes {
+            self.map.remove(k);
+        }
+        self.checkpoint = checkpoint;
+        self.commits.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.map.get(key).cloned())
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        for (k, v) in self.map.range(prefix.to_vec()..) {
+            if !k.starts_with(prefix) || !visit(k, v) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keeps one entry per money movement, keyed by account and position, and
+/// counts every fact it is shown.
+struct Movements {
+    shown: Arc<AtomicU64>,
+}
+
+impl Projection<Ledger> for Movements {
+    fn name(&self) -> &str {
+        "movements"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        self.shown.fetch_add(1, Ordering::SeqCst);
+        let text = match fact {
+            Fact::Deposited(n) => format!("+{n}"),
+            Fact::Withdrawn(n) => format!("-{n}"),
+            _ => return,
+        };
+        let mut entry = key.to_vec();
+        entry.push(b'/');
+        entry.extend_from_slice(format!("{:08}", lsn.0).as_bytes());
+        out.put(entry, text);
+    }
+}
+
+/// What the view should hold, worked out from the log itself.
+fn movements_in(log: &MemLog) -> (BTreeMap<Vec<u8>, Vec<u8>>, u64) {
+    let mut map = BTreeMap::new();
+    let mut facts = 0;
+    let mut handle = log.reopen();
+    handle
+        .replay(handle.first(), &mut |lsn, payload| {
+            let view = zr_core::record::RecordView::parse(payload).unwrap();
+            for bytes in view.facts() {
+                facts += 1;
+                let text = match zr_core::App::decode_fact(&Ledger, bytes).unwrap() {
+                    Fact::Deposited(n) => format!("+{n}"),
+                    Fact::Withdrawn(n) => format!("-{n}"),
+                    _ => continue,
+                };
+                let mut entry = view.key.to_vec();
+                entry.push(b'/');
+                entry.extend_from_slice(format!("{:08}", lsn.0).as_bytes());
+                map.insert(entry, text.into_bytes());
+            }
+            Ok(())
+        })
+        .unwrap();
+    (map, facts)
+}
+
+fn view_follower(log: &MemLog, store: &SharedView, shown: &Arc<AtomicU64>) -> ViewFollower<Ledger> {
+    let reader: Box<dyn LogReader> = log.reopen().reader().unwrap();
+    ViewFollower::new(
+        Arc::new(Ledger),
+        Box::new(Movements {
+            shown: shown.clone(),
+        }),
+        store.clone(),
+        reader,
+    )
+}
+
+#[test]
+fn a_view_is_built_from_the_log_and_resumes_without_repeating_or_skipping() {
+    let log = MemLog::new();
+    let fail = Arc::new(AtomicU32::new(0));
+    let store: SharedView = Arc::new(Mutex::new(Box::new(View {
+        fail: fail.clone(),
+        ..View::default()
+    })));
+    let shown = Arc::new(AtomicU64::new(0));
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(6);
+
+    let mut f = view_follower(&log, &store, &shown);
+    assert_eq!(f.name(), "movements");
+    for _ in 0..3 {
+        work(&mut e, &mut rng, 150);
+        catch_up(&mut f);
+    }
+    assert_eq!(view_checkpoint(&store), f.settled());
+    drop(f);
+
+    // A restart resumes from the checkpoint in the store.
+    work(&mut e, &mut rng, 150);
+    let mut f = view_follower(&log, &store, &shown);
+    // A commit that fails leaves the follower where it was, and the step
+    // can be tried again.
+    fail.store(1, Ordering::SeqCst);
+    let before = f.settled();
+    assert!(f.step().is_err());
+    assert_eq!(f.settled(), before);
+    catch_up(&mut f);
+
+    let (want, facts) = movements_in(&log);
+    let mut got = BTreeMap::new();
+    view_scan(&store, b"", &mut |k, v| {
+        got.insert(k.to_vec(), v.to_vec());
+        true
+    })
+    .unwrap();
+    assert_eq!(got, want, "the view holds exactly what the log says");
+    assert!(!want.is_empty());
+    let (key, value) = want.iter().next().unwrap();
+    assert_eq!(view_get(&store, key).unwrap().as_ref(), Some(value));
+
+    // The failed step read some facts again, and no others were repeated:
+    // every fact was shown once, plus those of the one batch that failed.
+    let shown = shown.load(Ordering::SeqCst);
+    assert!(
+        shown >= facts && shown <= facts + 1024 * 4,
+        "shown {shown}, facts {facts}"
+    );
+
+    let mut prefixed = Vec::new();
+    view_scan(&store, b"ann/", &mut |k, _| {
+        prefixed.push(k.to_vec());
+        true
+    })
+    .unwrap();
+    assert!(prefixed.iter().all(|k| k.starts_with(b"ann/")));
+    assert_eq!(
+        prefixed.len(),
+        want.keys().filter(|k| k.starts_with(b"ann/")).count()
+    );
+}
+
+#[test]
+fn a_view_that_nothing_changes_still_moves_its_checkpoint_now_and_then() {
+    let log = MemLog::new();
+    let commits = Arc::new(AtomicU64::new(0));
+    let store: SharedView = Arc::new(Mutex::new(Box::new(View {
+        commits: commits.clone(),
+        ..View::default()
+    })));
+    let shown = Arc::new(AtomicU64::new(0));
+    let mut e = open(&log, None);
+    // Reminders change nothing in this view.
+    for i in 0..6000u64 {
+        e.command(
+            i,
+            &Caller::key(b"a"),
+            None,
+            Command::Remind {
+                id: 1,
+                after: 1 << 40,
+                note: vec![],
+            },
+        );
+        if i % 64 == 0 {
+            settle(&mut e);
+        }
+    }
+    settle(&mut e);
+    let mut f = view_follower(&log, &store, &shown);
+    catch_up(&mut f);
+    let written = commits.load(Ordering::SeqCst);
+    assert!(
+        (1..=2).contains(&written),
+        "the store was written {written} times for 6000 records"
+    );
+    assert!(
+        f.settled() >= Lsn(4096),
+        "so the log can be released: {}",
+        f.settled()
+    );
+    assert!(f.settled() <= e.durable());
+}
+
+// ---- sinks
+
+/// Records a sink was given: position, payload and partition count.
+type Seen = Vec<(Lsn, Vec<u8>, usize)>;
+
+struct Collect {
+    seen: Arc<Mutex<Seen>>,
+    position: Arc<AtomicU64>,
+    fail: Arc<AtomicU32>,
+}
+
+impl Sink for Collect {
+    fn name(&self) -> &str {
+        "collect"
+    }
+
+    fn position(&mut self, partition: PartitionId) -> Result<Lsn, SinkError> {
+        assert_eq!(partition, 0);
+        Ok(Lsn(self.position.load(Ordering::SeqCst)))
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if self.fail.load(Ordering::SeqCst) > 0 {
+            self.fail.fetch_sub(1, Ordering::SeqCst);
+            return Err(SinkError("injected failure".into()));
+        }
+        let mut seen = self.seen.lock().unwrap();
+        for c in batch {
+            assert_eq!(c.partition, 0);
+            seen.push((c.lsn, c.key.to_vec(), c.facts.len()));
+            self.position.store(c.lsn.0, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_sink_is_delivered_every_record_in_order_and_a_failed_batch_again() {
+    let log = MemLog::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let position = Arc::new(AtomicU64::new(0));
+    let fail = Arc::new(AtomicU32::new(0));
+    let sink = |log: &MemLog| {
+        SinkFollower::new(
+            0,
+            Box::new(Collect {
+                seen: seen.clone(),
+                position: position.clone(),
+                fail: fail.clone(),
+            }),
+            log.reopen().reader().unwrap(),
+        )
+    };
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(7);
+    let mut f = sink(&log);
+    assert_eq!(f.name(), "collect");
+
+    work(&mut e, &mut rng, 300);
+    fail.store(2, Ordering::SeqCst);
+    assert!(f.step().is_err());
+    assert!(f.step().is_err());
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing was delivered by the failed attempts"
+    );
+    catch_up(&mut f);
+    assert_eq!(f.settled(), e.durable());
+    drop(f);
+
+    // A restart resumes from the position the sink reports.
+    work(&mut e, &mut rng, 300);
+    let mut f = sink(&log);
+    catch_up(&mut f);
+
+    let seen = seen.lock().unwrap();
+    let last = e.durable().0;
+    assert_eq!(seen.len() as u64, last, "every record once");
+    for (i, (lsn, _, _)) in seen.iter().enumerate() {
+        assert_eq!(*lsn, Lsn(i as u64 + 1));
+    }
+    let mut handle = log.reopen();
+    let mut want = Vec::new();
+    handle
+        .replay(Lsn(1), &mut |lsn, payload| {
+            let view = zr_core::record::RecordView::parse(payload).unwrap();
+            want.push((lsn, view.key.to_vec(), view.fact_count() as usize));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(*seen, want);
+}

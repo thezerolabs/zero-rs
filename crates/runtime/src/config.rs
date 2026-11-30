@@ -1,0 +1,82 @@
+//! Settings.
+
+use std::time::Duration;
+
+use zr_engine::EngineConfig;
+
+/// The settings of a [`Runtime`](crate::Runtime).
+#[derive(Clone, Debug)]
+pub struct RuntimeConfig {
+    /// The number of partitions. Each has its own log, its own state and its
+    /// own thread. A key always belongs to the same partition, so this must
+    /// never change for data that already exists; storage refuses to open
+    /// with a different number.
+    pub partitions: u32,
+    /// The limits each partition's engine works within. `partition` is set
+    /// by the runtime.
+    pub engine: EngineConfig,
+    /// How many requests may wait in front of each partition. When the queue
+    /// is full, a request is refused as overloaded.
+    pub request_queue: usize,
+    /// The size of each edge port's queue. Half of it is kept for answers,
+    /// which is also the most requests a port may have outstanding.
+    pub edge_queue: usize,
+    /// How many edge ports there can be over the life of the runtime.
+    pub max_edges: usize,
+    /// How many items an embedded subscription may hold unread before it is
+    /// ended as lagging.
+    pub subscription_buffer: usize,
+    /// The most requests a partition takes from its queue in one turn before
+    /// it looks at the disk again.
+    pub intake_burst: usize,
+    /// How many times a partition with nothing to do looks again before it
+    /// goes to sleep. More means lower latency after a pause and more
+    /// processor time spent waiting.
+    pub spin: u32,
+    /// The longest a sleeping partition stays asleep without being woken.
+    pub max_sleep: Duration,
+    /// Pin partition threads to processor cores, partition `i` to core
+    /// `first + i`. Works on Linux only.
+    pub pin_from: Option<usize>,
+    /// Take a snapshot of a partition every this many records. Zero turns
+    /// snapshots off; then the log is never shortened.
+    pub snapshot_every: u64,
+    /// Take a snapshot of every partition when the runtime shuts down, so
+    /// that the next start has little to replay.
+    pub snapshot_on_shutdown: bool,
+    /// How many threads run the followers: snapshots, views and sinks.
+    pub follower_threads: usize,
+    /// How long a follower thread sleeps when it has caught up.
+    pub follower_idle: Duration,
+    /// How many blob jobs may wait for the blob worker.
+    pub blob_queue: usize,
+    /// The largest blob that may be stored or loaded through the runtime.
+    pub max_blob: u64,
+    /// How long shutdown waits for a write that is in flight before it gives
+    /// up on it.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> RuntimeConfig {
+        RuntimeConfig {
+            partitions: 1,
+            engine: EngineConfig::default(),
+            request_queue: 16_384,
+            edge_queue: 65_536,
+            max_edges: 64,
+            subscription_buffer: 1024,
+            intake_burst: 1024,
+            spin: 2_000,
+            max_sleep: Duration::from_millis(50),
+            pin_from: None,
+            snapshot_every: 100_000,
+            snapshot_on_shutdown: true,
+            follower_threads: 1,
+            follower_idle: Duration::from_millis(1),
+            blob_queue: 1024,
+            max_blob: 64 << 20,
+            shutdown_grace: Duration::from_secs(5),
+        }
+    }
+}

@@ -1,0 +1,1221 @@
+//! The partition state machine.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use zr_core::record::RecordWriter;
+use zr_core::{
+    App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
+    Records, Refusal, RefusalCode, Timestamp, hash64,
+};
+
+use crate::error::EngineError;
+use crate::part::Core;
+use crate::subs::Subs;
+
+/// The largest record the record format can frame: a fact's length and a
+/// record's fact count are written in four bytes of seven bits each.
+const FORMAT_LIMIT: usize = (1 << 28) - 1;
+
+/// When an outcome is released to the caller.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// Only once every record decided before it is durable. The default.
+    #[default]
+    Strict,
+    /// As soon as it is decided. The log still syncs every batch, but a
+    /// caller can be told of something that a crash then loses.
+    Relaxed,
+}
+
+/// The limits one engine works within.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    /// The partition this engine is.
+    pub partition: PartitionId,
+    /// When outcomes are released.
+    pub durability: Durability,
+    /// The most outcomes of requests that may wait for the disk. Past this
+    /// the engine has no room and refuses.
+    pub max_waiting: usize,
+    /// The most items for subscribers that may wait for the disk. Past this
+    /// a subscriber is told it lagged and is removed.
+    pub max_pushes: usize,
+    /// The size at which the batch being built counts as full, as
+    /// [`Records::framed_len`]. One more record may still be added, up to
+    /// what the log takes in one append.
+    pub max_batch_bytes: usize,
+    /// The most records in one batch.
+    pub max_batch_records: usize,
+    /// The most subscriptions held.
+    pub max_subscriptions: usize,
+    /// The most commands remembered for idempotency.
+    pub idem_entries: usize,
+    /// The most bytes of replies remembered for idempotency.
+    pub idem_bytes: usize,
+    /// The most timers fired in one tick.
+    pub timer_burst: usize,
+    /// The retry hint given with an overload refusal, in milliseconds.
+    pub retry_after_ms: u32,
+}
+
+impl Default for EngineConfig {
+    fn default() -> EngineConfig {
+        EngineConfig {
+            partition: 0,
+            durability: Durability::Strict,
+            max_waiting: 65_536,
+            max_pushes: 65_536,
+            max_batch_bytes: 4 << 20,
+            max_batch_records: 16_384,
+            max_subscriptions: 1 << 20,
+            idem_entries: 1 << 20,
+            idem_bytes: 256 << 20,
+            timer_burst: 256,
+            retry_after_ms: 1,
+        }
+    }
+}
+
+/// Who a message is from and which key it is for.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct Caller<'a> {
+    /// The routing key.
+    pub key: &'a [u8],
+    /// Who sent it. Empty when unknown.
+    pub principal: &'a [u8],
+    /// The tenant. Empty when unknown.
+    pub tenant: &'a [u8],
+}
+
+impl<'a> Caller<'a> {
+    /// A caller known only by the routing key.
+    pub fn key(key: &'a [u8]) -> Caller<'a> {
+        Caller {
+            key,
+            principal: b"",
+            tenant: b"",
+        }
+    }
+}
+
+/// What the engine says about one request, or one item for a subscriber.
+pub enum Outcome<A: App> {
+    /// The command was accepted. Unless the engine runs relaxed, its record
+    /// is durable.
+    Accepted {
+        /// Where its record is. For a command that needed no record, the
+        /// position the reply reflects.
+        position: Position,
+        /// The application's reply.
+        reply: A::Reply,
+        /// True if this is the stored reply of an earlier command with the
+        /// same idempotency key, and nothing was decided this time.
+        duplicate: bool,
+    },
+    /// The application turned the command down. Nothing was written.
+    Rejected(A::Rejection),
+    /// The answer to a query.
+    Answer {
+        /// The position the answer reflects.
+        position: Position,
+        /// The application's answer.
+        answer: A::Answer,
+    },
+    /// The signal was passed on to the key's subscribers.
+    Signalled,
+    /// The subscription is in place. Everything published for the key after
+    /// this position follows as [`Outcome::Push`], for the same token.
+    Subscribed {
+        /// The position the subscription starts after.
+        position: Position,
+    },
+    /// The subscription has ended at the subscriber's request.
+    Unsubscribed,
+    /// One item for a subscriber.
+    Push {
+        /// The key it was published for.
+        key: Bytes,
+        /// The position of the record behind it, or the position current
+        /// when a signal was passed on.
+        position: Position,
+        /// The item: what `App::publish` wrote, or a signal's payload.
+        body: Bytes,
+    },
+    /// The subscription was dropped because items for it could not be held.
+    /// The subscriber should read the state again and subscribe again.
+    Lagged {
+        /// The key subscribed to.
+        key: Bytes,
+        /// Where the subscription ended. Nothing published after this
+        /// position was sent.
+        position: Position,
+    },
+    /// The subscription was ended by the engine because the partition
+    /// stopped. Nothing more follows for it.
+    ///
+    /// Like `Lagged`, this can reach a subscriber whose `Subscribed` never
+    /// did, if the partition stopped before that was durable. A notice for a
+    /// subscription that is not known is to be ignored.
+    Ended {
+        /// The key subscribed to.
+        key: Bytes,
+        /// Why.
+        refusal: Refusal,
+    },
+    /// The engine refused. The application never saw the message, or, for
+    /// `Stopped`, the outcome is not known.
+    Refused(Refusal),
+}
+
+impl<A: App> Outcome<A> {
+    /// Whether this is the answer to a request.
+    ///
+    /// Every request gets exactly one answer: `Accepted`, `Rejected`,
+    /// `Answer`, `Signalled`, `Subscribed`, `Unsubscribed` or `Refused`. The
+    /// rest are items and notices for a subscription that is already in
+    /// place: any number of `Push`, then at most one `Lagged` or `Ended`.
+    pub fn is_answer(&self) -> bool {
+        !matches!(
+            self,
+            Outcome::Push { .. } | Outcome::Lagged { .. } | Outcome::Ended { .. }
+        )
+    }
+
+    /// Whether nothing more follows for the token this came out for: every
+    /// outcome except `Subscribed` and `Push`.
+    pub fn is_final(&self) -> bool {
+        !matches!(self, Outcome::Subscribed { .. } | Outcome::Push { .. })
+    }
+
+    /// The refusal, if this is one.
+    pub fn refusal(&self) -> Option<&Refusal> {
+        match self {
+            Outcome::Refused(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+impl<A: App> fmt::Debug for Outcome<A>
+where
+    A::Reply: fmt::Debug,
+    A::Rejection: fmt::Debug,
+    A::Answer: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Accepted {
+                position,
+                reply,
+                duplicate,
+            } => f
+                .debug_struct("Accepted")
+                .field("position", position)
+                .field("reply", reply)
+                .field("duplicate", duplicate)
+                .finish(),
+            Outcome::Rejected(r) => f.debug_tuple("Rejected").field(r).finish(),
+            Outcome::Answer { position, answer } => f
+                .debug_struct("Answer")
+                .field("position", position)
+                .field("answer", answer)
+                .finish(),
+            Outcome::Signalled => f.write_str("Signalled"),
+            Outcome::Subscribed { position } => f
+                .debug_struct("Subscribed")
+                .field("position", position)
+                .finish(),
+            Outcome::Unsubscribed => f.write_str("Unsubscribed"),
+            Outcome::Push {
+                key,
+                position,
+                body,
+            } => f
+                .debug_struct("Push")
+                .field("key", key)
+                .field("position", position)
+                .field("body", body)
+                .finish(),
+            Outcome::Lagged { key, position } => f
+                .debug_struct("Lagged")
+                .field("key", key)
+                .field("position", position)
+                .finish(),
+            Outcome::Ended { key, refusal } => f
+                .debug_struct("Ended")
+                .field("key", key)
+                .field("refusal", refusal)
+                .finish(),
+            Outcome::Refused(r) => f.debug_tuple("Refused").field(r).finish(),
+        }
+    }
+}
+
+impl<A: App> PartialEq for Outcome<A>
+where
+    A::Reply: PartialEq,
+    A::Rejection: PartialEq,
+    A::Answer: PartialEq,
+{
+    fn eq(&self, other: &Outcome<A>) -> bool {
+        use Outcome::*;
+        match (self, other) {
+            (
+                Accepted {
+                    position: p1,
+                    reply: r1,
+                    duplicate: d1,
+                },
+                Accepted {
+                    position: p2,
+                    reply: r2,
+                    duplicate: d2,
+                },
+            ) => p1 == p2 && r1 == r2 && d1 == d2,
+            (Rejected(a), Rejected(b)) => a == b,
+            (
+                Answer {
+                    position: p1,
+                    answer: a1,
+                },
+                Answer {
+                    position: p2,
+                    answer: a2,
+                },
+            ) => p1 == p2 && a1 == a2,
+            (Signalled, Signalled) | (Unsubscribed, Unsubscribed) => true,
+            (Subscribed { position: p1 }, Subscribed { position: p2 }) => p1 == p2,
+            (
+                Push {
+                    key: k1,
+                    position: p1,
+                    body: b1,
+                },
+                Push {
+                    key: k2,
+                    position: p2,
+                    body: b2,
+                },
+            ) => k1 == k2 && p1 == p2 && b1 == b2,
+            (
+                Lagged {
+                    key: k1,
+                    position: p1,
+                },
+                Lagged {
+                    key: k2,
+                    position: p2,
+                },
+            ) => k1 == k2 && p1 == p2,
+            (
+                Ended {
+                    key: k1,
+                    refusal: r1,
+                },
+                Ended {
+                    key: k2,
+                    refusal: r2,
+                },
+            ) => k1 == k2 && r1 == r2,
+            (Refused(a), Refused(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Counters and gauges of one engine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    /// Commands offered.
+    pub commands: u64,
+    /// Commands accepted, not counting duplicates.
+    pub accepted: u64,
+    /// Commands the application rejected.
+    pub rejected: u64,
+    /// Commands answered from the idempotency table.
+    pub duplicates: u64,
+    /// Queries answered.
+    pub queries: u64,
+    /// Signals passed on.
+    pub signals: u64,
+    /// Messages refused.
+    pub refused: u64,
+    /// Records written.
+    pub records: u64,
+    /// Batches made durable.
+    pub batches: u64,
+    /// Items queued for subscribers.
+    pub pushes: u64,
+    /// Subscribers dropped for lagging.
+    pub lagged: u64,
+    /// Timers fired.
+    pub timers_fired: u64,
+    /// Timers whose command was dropped because its record could never fit.
+    pub timers_dropped: u64,
+    /// Outcomes of requests waiting for the disk, now.
+    pub waiting: usize,
+    /// Subscriptions held, now.
+    pub subscriptions: usize,
+    /// Commands remembered for idempotency, now.
+    pub remembered: usize,
+    /// Timers set, now.
+    pub timers: usize,
+    /// The last position given to a record.
+    pub assigned: Lsn,
+    /// The last position known durable.
+    pub durable: Lsn,
+    /// Whether the engine has stopped.
+    pub stopped: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Class {
+    /// The outcome of a request. Counted against `max_waiting`.
+    Request,
+    /// An item for a subscriber. Counted against `max_pushes`.
+    Push,
+    /// A notice to a subscriber that it was dropped. At most one per
+    /// subscription, so bounded by the subscriptions.
+    Notice,
+}
+
+struct Held<A: App, T> {
+    /// Released once this position is durable.
+    gate: Lsn,
+    class: Class,
+    token: T,
+    outcome: Outcome<A>,
+}
+
+struct Commit<A: App> {
+    lsn: Lsn,
+    key: Vec<u8>,
+    facts: Vec<A::Fact>,
+}
+
+/// One partition: its state, its log, and everything decided but not yet
+/// released.
+///
+/// `T` is the token that says where an outcome goes. The engine hands it
+/// back with the outcome and otherwise only compares it, to tell one
+/// subscriber from another.
+pub struct Engine<A: App, T, H: Hooks<A> = ()> {
+    core: Core<A>,
+    hooks: H,
+    log: Box<dyn Log>,
+    cfg: EngineConfig,
+    /// What one append may hold.
+    hard: usize,
+    /// The size at which the batch being built counts as full.
+    soft: usize,
+    now: Timestamp,
+    /// The last position given to a record.
+    assigned: Lsn,
+    /// The last position the log has confirmed.
+    durable: Lsn,
+    building: Records,
+    /// The last position of the batch in flight.
+    flying: Option<Lsn>,
+    held: VecDeque<Held<A, T>>,
+    waiting: usize,
+    pushes: usize,
+    commits: VecDeque<Commit<A>>,
+    subs: Subs<T>,
+    stopped: Option<String>,
+    facts: Vec<A::Fact>,
+    record: Vec<u8>,
+    reply: Vec<u8>,
+    body: Vec<u8>,
+    lagging: Vec<T>,
+    stats: EngineStats,
+}
+
+impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
+    /// Opens a partition: restores `snapshot` if there is one, then replays
+    /// the log from there to its end.
+    ///
+    /// Fails if the snapshot is ahead of the log, if the log no longer holds
+    /// the records after the snapshot, or if a record cannot be read. None of
+    /// these is repaired by guessing.
+    pub fn open(
+        app: Arc<A>,
+        hooks: H,
+        mut log: Box<dyn Log>,
+        snapshot: Option<(Lsn, &[u8])>,
+        cfg: EngineConfig,
+    ) -> Result<Engine<A, T, H>, EngineError> {
+        let mut core = match snapshot {
+            Some((lsn, bytes)) => Core::restore(
+                app,
+                cfg.partition,
+                cfg.idem_entries,
+                cfg.idem_bytes,
+                lsn,
+                bytes,
+            )?,
+            None => Core::new(app, cfg.partition, cfg.idem_entries, cfg.idem_bytes),
+        };
+        let last = log.last();
+        if core.applied > last {
+            return Err(EngineError::Snapshot(format!(
+                "it was taken at {}, but the log ends at {last}",
+                core.applied
+            )));
+        }
+        let first = log.first();
+        if first > core.applied.next() {
+            return Err(EngineError::Gap {
+                expected: core.applied.next(),
+                found: first,
+            });
+        }
+        let mut failed = None;
+        let replayed = log.replay(core.applied.next(), &mut |lsn, payload| {
+            core.apply_record(lsn, payload).map_err(|e| {
+                let detail = e.to_string();
+                failed = Some(e);
+                LogError::Corrupt { lsn, detail }
+            })
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        replayed?;
+        if core.applied != last {
+            return Err(EngineError::Gap {
+                expected: core.applied.next(),
+                found: last.next(),
+            });
+        }
+
+        let hard = log.max_batch().min(FORMAT_LIMIT);
+        let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
+        let now = core.at;
+        Ok(Engine {
+            core,
+            hooks,
+            log,
+            hard,
+            soft,
+            now,
+            assigned: last,
+            durable: last,
+            building: Records::new(),
+            flying: None,
+            held: VecDeque::new(),
+            waiting: 0,
+            pushes: 0,
+            commits: VecDeque::new(),
+            subs: Subs::new(),
+            stopped: None,
+            facts: Vec::new(),
+            record: Vec::new(),
+            reply: Vec::new(),
+            body: Vec::new(),
+            lagging: Vec::new(),
+            stats: EngineStats::default(),
+            cfg,
+        })
+    }
+
+    // ---- what the driver may ask
+
+    /// The partition's state, with every fact decided so far applied.
+    pub fn state(&self) -> &A::State {
+        self.core.state()
+    }
+
+    /// The partition's state and what the engine keeps beside it.
+    pub fn core(&self) -> &Core<A> {
+        &self.core
+    }
+
+    /// The hooks.
+    pub fn hooks(&mut self) -> &mut H {
+        &mut self.hooks
+    }
+
+    /// The partition this engine is.
+    pub fn partition(&self) -> PartitionId {
+        self.cfg.partition
+    }
+
+    /// The last position given to a record.
+    pub fn assigned(&self) -> Lsn {
+        self.assigned
+    }
+
+    /// The last position known durable.
+    pub fn durable(&self) -> Lsn {
+        self.durable
+    }
+
+    /// The time the engine was last given.
+    pub fn now(&self) -> Timestamp {
+        self.now
+    }
+
+    /// Whether the engine has stopped, after a storage error or because it
+    /// was halted.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// Stops the engine for a reason outside it, exactly as a failed append
+    /// would: everything waiting on records that are not durable is refused,
+    /// every subscriber is told, and every later message is refused. The
+    /// append in flight, if any, is abandoned.
+    ///
+    /// For the driver to call when it can no longer trust the state, for
+    /// example after the application panicked, or when it has to give up
+    /// waiting for the disk.
+    pub fn halt(&mut self, reason: impl Into<String>) {
+        self.stop(reason.into());
+    }
+
+    /// Why the engine stopped, if it has.
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.stopped.as_deref()
+    }
+
+    /// Whether the engine has room for another message. A message offered
+    /// when it has none is refused as overloaded, so a driver with a queue
+    /// should leave the message there instead.
+    ///
+    /// A stopped engine always says yes, and refuses whatever it is given.
+    pub fn can_accept(&self) -> bool {
+        self.stopped.is_some() || (self.waiting < self.cfg.max_waiting && self.batch_has_room())
+    }
+
+    /// Whether there is nothing in flight, nothing to write and nothing
+    /// waiting to be released. An idle engine needs no ticks until the next
+    /// message or [`Engine::next_timer`].
+    pub fn is_idle(&self) -> bool {
+        self.flying.is_none() && self.building.is_empty() && self.held.is_empty()
+    }
+
+    /// When the earliest timer is due.
+    pub fn next_timer(&self) -> Option<Timestamp> {
+        if self.stopped.is_some() {
+            None
+        } else {
+            self.core.timers.next_due()
+        }
+    }
+
+    /// A reader of the log for another thread.
+    pub fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        self.log.reader()
+    }
+
+    /// Counters and gauges.
+    pub fn stats(&self) -> EngineStats {
+        let mut s = self.stats.clone();
+        s.waiting = self.waiting;
+        s.subscriptions = self.subs.len();
+        s.remembered = self.core.idem.len();
+        s.timers = self.core.timers.len();
+        s.assigned = self.assigned;
+        s.durable = self.durable;
+        s.stopped = self.stopped.is_some();
+        s
+    }
+
+    // ---- input
+
+    /// Gives the engine the time. Time never goes backwards: an earlier time
+    /// than the last is ignored, so the times on records only increase.
+    pub fn set_time(&mut self, now: Timestamp) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
+    /// Decides a command.
+    ///
+    /// The outcome is `Accepted`, `Rejected` or `Refused`, and comes out of
+    /// [`Engine::next_outcome`] once it may be released.
+    pub fn command(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        mut command: A::Command,
+    ) {
+        self.stats.commands += 1;
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        if let Some(key) = idem
+            && let Some(entry) = self.core.idem.get(key, hash64(caller.key))
+        {
+            let outcome = match self.core.app.decode_reply(&entry.reply) {
+                Ok(reply) => Outcome::Accepted {
+                    position: Position {
+                        partition: self.cfg.partition,
+                        lsn: entry.lsn,
+                    },
+                    reply,
+                    duplicate: true,
+                },
+                Err(e) => Outcome::Refused(Refusal::new(
+                    RefusalCode::Internal,
+                    format!("the stored reply cannot be decoded: {e}"),
+                )),
+            };
+            self.stats.duplicates += 1;
+            return self.hold(token, outcome);
+        }
+
+        let ctx = DecideCtx {
+            now: self.now,
+            partition: self.cfg.partition,
+            lsn: self.assigned.next(),
+            key: caller.key,
+            principal: caller.principal,
+            tenant: caller.tenant,
+        };
+        if let Err(rejection) = self.hooks.before_decide(&mut command, &ctx) {
+            self.stats.rejected += 1;
+            return self.hold(token, Outcome::Rejected(rejection));
+        }
+        self.facts.clear();
+        let reply = match self
+            .core
+            .app
+            .decide(&self.core.state, &command, &ctx, &mut self.facts)
+        {
+            Ok(reply) => reply,
+            Err(rejection) => {
+                self.facts.clear();
+                self.stats.rejected += 1;
+                return self.hold(token, Outcome::Rejected(rejection));
+            }
+        };
+        if self.facts.is_empty() && idem.is_none() {
+            // Nothing to record. The reply may still rest on facts that are
+            // not durable yet, so it waits for them like any other.
+            self.stats.accepted += 1;
+            let position = self.position();
+            return self.hold(
+                token,
+                Outcome::Accepted {
+                    position,
+                    reply,
+                    duplicate: false,
+                },
+            );
+        }
+
+        self.reply.clear();
+        if idem.is_some() {
+            self.core.app.encode_reply(&reply, &mut self.reply);
+        }
+        let lsn = match self.write_record(caller.key, idem, None) {
+            Ok(lsn) => lsn,
+            Err(refusal) => {
+                self.facts.clear();
+                return self.refuse(token, refusal);
+            }
+        };
+        self.stats.accepted += 1;
+        let position = Position {
+            partition: self.cfg.partition,
+            lsn,
+        };
+        self.hold(
+            token,
+            Outcome::Accepted {
+                position,
+                reply,
+                duplicate: false,
+            },
+        );
+        self.publish(caller.key, position);
+        self.keep_for_hooks(lsn, caller.key);
+    }
+
+    /// Answers a query from the state.
+    ///
+    /// `after` asks for an answer that reflects at least that position. The
+    /// state always reflects every position the engine has given out, so a
+    /// position beyond that is not one of this partition's and is refused.
+    pub fn query(&mut self, token: T, caller: &Caller<'_>, after: Option<Lsn>, query: &A::Query) {
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        if after.is_some_and(|lsn| lsn > self.assigned) {
+            return self.refuse(
+                token,
+                Refusal::new(
+                    RefusalCode::BadMessage,
+                    "the position asked for has not been reached",
+                ),
+            );
+        }
+        let ctx = QueryCtx {
+            partition: self.cfg.partition,
+            lsn: self.assigned,
+            key: caller.key,
+            principal: caller.principal,
+            tenant: caller.tenant,
+        };
+        let answer = self.core.app.query(&self.core.state, query, &ctx);
+        self.stats.queries += 1;
+        let position = self.position();
+        self.hold(token, Outcome::Answer { position, answer });
+    }
+
+    /// Passes `payload` on to the subscribers of `key`, in order with that
+    /// key's commands. Nothing is written.
+    pub fn signal(&mut self, token: T, key: &[u8], payload: Bytes) {
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        self.stats.signals += 1;
+        let position = self.position();
+        self.push_to_subscribers(key, position, payload);
+        self.hold(token, Outcome::Signalled);
+    }
+
+    /// Subscribes `token` to what is published for `key`. Items follow as
+    /// `Push` outcomes for the same token.
+    pub fn subscribe(&mut self, token: T, key: &[u8]) {
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        let already = self
+            .subs
+            .get(key)
+            .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| *t == token));
+        if !already {
+            if self.subs.len() >= self.cfg.max_subscriptions {
+                return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+            }
+            self.subs.add(key, token.clone(), self.gate());
+        }
+        let position = self.position();
+        self.hold(token, Outcome::Subscribed { position });
+    }
+
+    /// Ends the subscription of `token` to `key`. The token must equal the
+    /// one that subscribed. Answers `Unsubscribed` whether or not there was
+    /// such a subscription.
+    pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
+        if let Some(reason) = &self.stopped {
+            let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+            return self.refuse(token, refusal);
+        }
+        self.subs.remove(key, &token);
+        self.hold(token, Outcome::Unsubscribed);
+    }
+
+    /// Removes the subscription of `token` to `key` without saying anything
+    /// to it. For a subscriber that has gone away, or one the driver has
+    /// already told that it lagged. Returns whether there was one.
+    pub fn drop_subscription(&mut self, token: &T, key: &[u8]) -> bool {
+        self.subs.remove(key, token)
+    }
+
+    // ---- progress
+
+    /// Moves things along: collects the append in flight, fires due timers,
+    /// and starts the next append. Returns whether anything happened.
+    ///
+    /// Never blocks. Call it after offering messages, and keep calling while
+    /// [`Engine::is_idle`] is false.
+    pub fn tick(&mut self) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        let mut progress = false;
+        if let Some(last) = self.flying {
+            match self.log.poll_append() {
+                None => {}
+                Some(Ok(lsn)) if lsn == last => {
+                    self.flying = None;
+                    self.durable = lsn;
+                    self.stats.batches += 1;
+                    self.run_after_commit();
+                    progress = true;
+                }
+                Some(Ok(lsn)) => {
+                    self.stop(format!(
+                        "the log reports {lsn} durable where {last} was expected"
+                    ));
+                    return true;
+                }
+                Some(Err(e)) => {
+                    self.stop(e.to_string());
+                    return true;
+                }
+            }
+        }
+        progress |= self.fire_timers();
+        if self.flying.is_none() && !self.building.is_empty() {
+            match self.log.begin_append(&self.building) {
+                Ok(()) => {
+                    self.flying = Some(self.assigned);
+                    self.building.clear();
+                    progress = true;
+                }
+                Err(e) => {
+                    self.stop(e.to_string());
+                    return true;
+                }
+            }
+        }
+        progress
+    }
+
+    /// How many outcomes the engine holds, released or not: answers, items
+    /// for subscribers and notices. An outcome produced from now on comes out
+    /// after all of these.
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Ends every subscription, telling each subscriber once with
+    /// [`Outcome::Ended`] and `refusal`. The notices come out in order with
+    /// everything else, after what was produced before them. For a driver
+    /// that is shutting down.
+    pub fn end_subscriptions(&mut self, refusal: Refusal) {
+        let gate = self.gate();
+        for (key, token, _) in self.subs.drain() {
+            self.held.push_back(Held {
+                gate,
+                class: Class::Notice,
+                token,
+                outcome: Outcome::Ended {
+                    key,
+                    refusal: refusal.clone(),
+                },
+            });
+        }
+    }
+
+    /// The next outcome that may be released, with the token it is for.
+    ///
+    /// Outcomes come out in the order they were produced, and none comes out
+    /// before every record decided before it is durable.
+    pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
+        let front = self.held.front()?;
+        if self.stopped.is_none() && front.gate > self.durable {
+            return None;
+        }
+        let held = self.held.pop_front()?;
+        match held.class {
+            Class::Request => self.waiting -= 1,
+            Class::Push => self.pushes -= 1,
+            Class::Notice => {}
+        }
+        Some((held.token, held.outcome))
+    }
+
+    // ---- inside
+
+    fn position(&self) -> Position {
+        Position {
+            partition: self.cfg.partition,
+            lsn: self.assigned,
+        }
+    }
+
+    fn batch_has_room(&self) -> bool {
+        self.building.len() < self.cfg.max_batch_records && self.building.framed_len() < self.soft
+    }
+
+    /// The position that must be durable before something produced now may
+    /// be released.
+    fn gate(&self) -> Lsn {
+        match self.cfg.durability {
+            Durability::Strict => self.assigned,
+            Durability::Relaxed => Lsn::ZERO,
+        }
+    }
+
+    fn no_room(&self) -> Option<Refusal> {
+        if let Some(reason) = &self.stopped {
+            return Some(Refusal::new(RefusalCode::Stopped, reason.clone()));
+        }
+        if self.waiting >= self.cfg.max_waiting {
+            return Some(Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        None
+    }
+
+    fn hold(&mut self, token: T, outcome: Outcome<A>) {
+        let gate = self.gate();
+        self.waiting += 1;
+        self.held.push_back(Held {
+            gate,
+            class: Class::Request,
+            token,
+            outcome,
+        });
+    }
+
+    /// A refusal says nothing about the state, so it waits for nothing but
+    /// its turn.
+    fn refuse(&mut self, token: T, refusal: Refusal) {
+        self.stats.refused += 1;
+        self.waiting += 1;
+        self.held.push_back(Held {
+            gate: Lsn::ZERO,
+            class: Class::Request,
+            token,
+            outcome: Outcome::Refused(refusal),
+        });
+    }
+
+    /// Encodes the record for `self.facts` and `self.reply`, and only if it
+    /// fits applies the facts and adds the record to the batch being built.
+    /// On a refusal nothing has changed.
+    fn write_record(
+        &mut self,
+        key: &[u8],
+        idem: Option<IdemKey>,
+        timer: Option<u64>,
+    ) -> Result<Lsn, Refusal> {
+        self.record.clear();
+        let mut writer =
+            RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply);
+        for fact in &self.facts {
+            writer.fact(|out| self.core.app.encode_fact(fact, out));
+        }
+        writer.finish();
+
+        let framed = self.record.len() + 4;
+        if framed > self.hard {
+            return Err(Refusal::new(
+                RefusalCode::TooLarge,
+                format!(
+                    "the record would be {framed} bytes and the most is {}",
+                    self.hard
+                ),
+            ));
+        }
+        if self.building.len() >= self.cfg.max_batch_records
+            || self.building.framed_len() + framed > self.hard
+        {
+            return Err(Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        let lsn = self.assigned.next();
+        self.core.commit(
+            lsn,
+            self.now,
+            key,
+            idem,
+            timer,
+            &self.reply,
+            &self.facts,
+            false,
+        );
+        self.building.push(&self.record);
+        self.assigned = lsn;
+        self.stats.records += 1;
+        Ok(lsn)
+    }
+
+    /// Queues, for each subscriber of `key`, what the application publishes
+    /// for the facts just recorded.
+    fn publish(&mut self, key: &[u8], position: Position) {
+        if self.subs.get(key).is_none() {
+            return;
+        }
+        let facts = std::mem::take(&mut self.facts);
+        for fact in &facts {
+            self.body.clear();
+            if self.core.app.publish(fact, &mut self.body) {
+                let body = Bytes::copy_from_slice(&self.body);
+                self.push_to_subscribers(key, position, body);
+            }
+        }
+        self.facts = facts;
+    }
+
+    /// Queues `body` for every subscriber of `key`. Who gets it is settled
+    /// here, at the moment it is produced. A subscriber there is no room for
+    /// is told it lagged and removed.
+    fn push_to_subscribers(&mut self, key: &[u8], position: Position, body: Bytes) {
+        let gate = self.gate();
+        let Some(sub) = self.subs.get(key) else {
+            return;
+        };
+        let topic = sub.key.clone();
+        for (token, _) in &sub.tokens {
+            if self.pushes >= self.cfg.max_pushes {
+                self.lagging.push(token.clone());
+                continue;
+            }
+            self.pushes += 1;
+            self.stats.pushes += 1;
+            self.held.push_back(Held {
+                gate,
+                class: Class::Push,
+                token: token.clone(),
+                outcome: Outcome::Push {
+                    key: topic.clone(),
+                    position,
+                    body: body.clone(),
+                },
+            });
+        }
+        while let Some(token) = self.lagging.pop() {
+            if self.subs.remove(key, &token) {
+                self.stats.lagged += 1;
+                self.held.push_back(Held {
+                    gate,
+                    class: Class::Notice,
+                    token,
+                    outcome: Outcome::Lagged {
+                        key: topic.clone(),
+                        position,
+                    },
+                });
+            }
+        }
+    }
+
+    fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
+        if H::AFTER_COMMIT {
+            let facts = std::mem::take(&mut self.facts);
+            self.commits.push_back(Commit {
+                lsn,
+                key: key.to_vec(),
+                facts,
+            });
+        }
+    }
+
+    fn run_after_commit(&mut self) {
+        while self.commits.front().is_some_and(|c| c.lsn <= self.durable) {
+            if let Some(c) = self.commits.pop_front() {
+                self.hooks.after_commit(c.lsn, &c.key, &c.facts);
+            }
+        }
+    }
+
+    /// Fires the timers that are due, as far as the batch being built has
+    /// room. Each one writes a record, so that it does not fire again after a
+    /// restart.
+    fn fire_timers(&mut self) -> bool {
+        let mut fired = 0;
+        while fired < self.cfg.timer_burst && self.batch_has_room() {
+            let Some(timer) = self.core.timers.peek_due(self.now).cloned() else {
+                break;
+            };
+            self.facts.clear();
+            self.reply.clear();
+            if let Some(command) = self.core.app.on_timer(&self.core.state, &timer) {
+                let ctx = DecideCtx {
+                    now: self.now,
+                    partition: self.cfg.partition,
+                    lsn: self.assigned.next(),
+                    key: &timer.key,
+                    principal: b"",
+                    tenant: b"",
+                };
+                let decided =
+                    self.core
+                        .app
+                        .decide(&self.core.state, &command, &ctx, &mut self.facts);
+                if decided.is_err() {
+                    self.facts.clear();
+                }
+            }
+            let lsn = match self.write_record(&timer.key, None, Some(timer.id)) {
+                Ok(lsn) => lsn,
+                Err(refusal) if refusal.code == RefusalCode::TooLarge => {
+                    // What the timer led to can never be written. The timer
+                    // is recorded as fired with nothing else, and without
+                    // its key if the key is what does not fit.
+                    self.facts.clear();
+                    self.stats.timers_dropped += 1;
+                    let bare = self
+                        .write_record(&timer.key, None, Some(timer.id))
+                        .or_else(|_| self.write_record(b"", None, Some(timer.id)));
+                    match bare {
+                        Ok(lsn) => lsn,
+                        Err(_) => break,
+                    }
+                }
+                // No room in this batch. It fires on a later tick.
+                Err(_) => break,
+            };
+            self.stats.timers_fired += 1;
+            let position = Position {
+                partition: self.cfg.partition,
+                lsn,
+            };
+            self.publish(&timer.key, position);
+            self.keep_for_hooks(lsn, &timer.key);
+            fired += 1;
+        }
+        fired > 0
+    }
+
+    /// Stops the engine after a storage error.
+    ///
+    /// The state holds facts that may not be in the log, so nothing decided
+    /// on it can be released. Everything still waiting is refused, every
+    /// subscriber is told, and from here on every message is refused.
+    fn stop(&mut self, reason: String) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let stopped = || Refusal::new(RefusalCode::Stopped, reason.clone());
+        let held = std::mem::take(&mut self.held);
+        self.waiting = 0;
+        self.pushes = 0;
+        for mut h in held {
+            if h.gate > self.durable {
+                h.outcome = match h.outcome {
+                    // An item that rests on facts that may be lost is not
+                    // sent. Its subscriber is told below that it is over.
+                    Outcome::Push { .. } => continue,
+                    // A notice stays a notice: its subscriber has no request
+                    // waiting, and must not be sent an answer.
+                    Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => Outcome::Ended {
+                        key,
+                        refusal: stopped(),
+                    },
+                    refused @ Outcome::Refused(_) => refused,
+                    // Every request still gets its one answer.
+                    _ => Outcome::Refused(stopped()),
+                };
+            }
+            match h.class {
+                Class::Request => self.waiting += 1,
+                Class::Push => self.pushes += 1,
+                Class::Notice => {}
+            }
+            self.held.push_back(h);
+        }
+        // A subscription whose `Subscribed` was just turned into a refusal
+        // was never in place as far as its subscriber knows, so it gets no
+        // notice. Every other subscriber is told once.
+        let durable = self.durable;
+        for (key, token, gate) in self.subs.drain() {
+            if gate > durable {
+                continue;
+            }
+            self.held.push_back(Held {
+                gate: Lsn::ZERO,
+                class: Class::Notice,
+                token,
+                outcome: Outcome::Ended {
+                    key,
+                    refusal: stopped(),
+                },
+            });
+        }
+        self.building.clear();
+        self.flying = None;
+        self.commits.clear();
+        self.stopped = Some(reason);
+    }
+}

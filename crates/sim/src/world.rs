@@ -1,0 +1,907 @@
+//! The world one simulated partition lives in.
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use zr_base::Rng;
+use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, SnapshotStore};
+use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica};
+use zr_io::{Clock, SimClock, SimDisk};
+use zr_wal::{Wal, WalConfig};
+
+use crate::history::{Checked, History, Kind, Rule, Violation, name};
+use crate::snapshots::SimSnapshots;
+use crate::tap::Tap;
+use crate::{SimConfig, SimError};
+
+/// The directory of the simulated disk that holds the log.
+pub const LOG_DIR: &str = "wal";
+
+/// The most steps [`World::settle`] takes before it gives up.
+const SETTLE_STEPS: usize = 100_000;
+
+/// The most remembered commands one check sends again.
+const PROBES: usize = 32;
+
+/// What a call that needs the engine says when there is none.
+const DOWN: &str = "the world is down: its last recovery failed";
+
+type Wrap = Box<dyn FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log>>;
+
+/// A remembered command for a check to send again: its idempotency key,
+/// its routing key, the position and the reply bytes of the first time, and
+/// the command.
+type Probe<C> = (IdemKey, Vec<u8>, Lsn, Vec<u8>, C);
+
+/// What one recovery found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    /// The position of the snapshot the engine was restored from, if there
+    /// was one.
+    pub snapshot: Option<Lsn>,
+    /// The first position the log held.
+    pub first: Lsn,
+    /// The last position the log held.
+    pub last: Lsn,
+    /// Records the engine had handed to the log that were not there any
+    /// more. If the rules hold, none of them was acknowledged.
+    pub lost: u64,
+    /// Records that were there although the log had not yet said they were
+    /// durable.
+    pub kept: u64,
+}
+
+/// Counters of what happened to a world.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldStats {
+    /// Requests made through the world.
+    pub requests: u64,
+    /// Outcomes the engine released.
+    pub outcomes: u64,
+    /// Crashes of the simulated machine.
+    pub crashes: u64,
+    /// Restarts without a crash.
+    pub restarts: u64,
+    /// Recoveries that succeeded, counting the first start.
+    pub recoveries: u64,
+    /// Recoveries that started from a snapshot.
+    pub from_snapshot: u64,
+    /// Recoveries that failed.
+    pub failed_recoveries: u64,
+    /// Crashes and restarts that came while the engine held records that
+    /// were not durable yet.
+    pub mid_append: u64,
+    /// Times an engine was found stopped.
+    pub stops: u64,
+    /// The sum of [`Recovery::lost`] over every recovery.
+    pub lost: u64,
+    /// The sum of [`Recovery::kept`] over every recovery.
+    pub kept: u64,
+    /// Steps of the replica that failed.
+    pub replica_errors: u64,
+    /// Times the replica let the log drop what its snapshots cover.
+    pub releases: u64,
+    /// Checks made.
+    pub checks: u64,
+}
+
+/// One partition on a simulated disk and clock.
+///
+/// The engine and the log are the ones that run in production. The world
+/// gives them a [`SimDisk`] and a [`SimClock`], runs a [`Replica`] that
+/// takes snapshots into a [`SimSnapshots`] store, and keeps the history that
+/// [`World::check`] checks the rules against.
+///
+/// Requests made through the world get a token, a number that counts up
+/// from 1. Their outcomes come back from [`World::advance`] and
+/// [`World::settle`] with that token.
+///
+/// Everything is decided by [`SimConfig::seed`] and the calls made: the same
+/// seed and the same calls give the same transcript and the same state.
+pub struct World<A: App> {
+    app: Arc<A>,
+    cfg: SimConfig,
+    clock: SimClock,
+    disk: SimDisk,
+    rng: Rng,
+    snapshots: SimSnapshots,
+    wrap: Option<Wrap>,
+    engine: Option<Engine<A, u64>>,
+    replica: Option<Replica<A>>,
+    /// A reader of the log itself, below anything that wraps it.
+    reader: Option<Box<dyn LogReader>>,
+    history: History<A>,
+    transcript: Vec<String>,
+    stats: WorldStats,
+    recovery: Option<Recovery>,
+    /// Whether the replica's last step did any work.
+    replica_busy: bool,
+    /// The first position the log held when it was opened or last asked.
+    first: Lsn,
+    /// The disk's sync and write counts when the engine was found stopped.
+    frozen: Option<(u64, u64)>,
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The first position the log still holds, found by asking for records.
+///
+/// `from` is a position known to be held or released already: the first
+/// one held when the log was opened or last asked. The log only lets go of
+/// records while it is open, so the answer is never before it.
+fn first_held(reader: &mut dyn LogReader, from: Lsn) -> Lsn {
+    let last = reader.last();
+    let mut held = |lsn: u64| {
+        !matches!(
+            reader.read(Lsn(lsn), 1, &mut |_, _| Ok(())),
+            Err(LogError::OutOfRange(_))
+        )
+    };
+    let from = from.0.max(1);
+    if last.0 < from || held(from) {
+        return Lsn(from);
+    }
+    // That position is gone. The position after the last always reads as
+    // nothing more, so the first one held lies between them.
+    let (mut gone, mut there) = (from, last.0 + 1);
+    while there - gone > 1 {
+        let middle = gone + (there - gone) / 2;
+        if held(middle) {
+            there = middle;
+        } else {
+            gone = middle;
+        }
+    }
+    Lsn(there)
+}
+
+impl<A: App> World<A>
+where
+    A::Command: Clone + Debug,
+    A::Query: Debug,
+    A::Reply: Debug,
+    A::Rejection: Debug,
+    A::Answer: Debug,
+{
+    /// A world with an empty disk, and the engine started on it.
+    ///
+    /// Fails only if the log cannot be created, which takes a fault setting
+    /// that makes syncs fail by chance.
+    pub fn new(app: impl Into<Arc<A>>, cfg: SimConfig) -> Result<World<A>, SimError> {
+        World::build(app.into(), cfg, None)
+    }
+
+    /// A world whose engine writes to the log through `wrap`.
+    ///
+    /// `wrap` is given the log on the simulated disk and the world's clock,
+    /// and returns the log the engine is to use. It is called again at
+    /// every recovery. This is how a test puts a log that misbehaves between
+    /// the engine and the disk, to see that the check catches it. The check
+    /// itself reads the log below the wrapper.
+    pub fn with_log(
+        app: impl Into<Arc<A>>,
+        cfg: SimConfig,
+        wrap: impl FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log> + 'static,
+    ) -> Result<World<A>, SimError> {
+        World::build(app.into(), cfg, Some(Box::new(wrap)))
+    }
+
+    fn build(app: Arc<A>, cfg: SimConfig, wrap: Option<Wrap>) -> Result<World<A>, SimError> {
+        let clock = SimClock::new(cfg.wall_base);
+        let mut rng = Rng::new(cfg.seed);
+        let disk = SimDisk::new(rng.next_u64(), clock.clone());
+        disk.set_faults(cfg.faults.clone());
+        let history = History::new(app.clone(), cfg.engine.clone());
+        let mut world = World {
+            app,
+            cfg,
+            clock,
+            disk,
+            rng,
+            snapshots: SimSnapshots::new(),
+            wrap,
+            engine: None,
+            replica: None,
+            reader: None,
+            history,
+            transcript: Vec::new(),
+            stats: WorldStats::default(),
+            recovery: None,
+            replica_busy: false,
+            first: Lsn(1),
+            frozen: None,
+        };
+        world.note(format!("world with seed {}", world.cfg.seed));
+        world.recover()?;
+        Ok(world)
+    }
+
+    // ---- what the world is made of
+
+    /// Whether the engine is there. It is not after a recovery that failed.
+    pub fn is_up(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    /// The engine.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world is down.
+    pub fn engine(&self) -> &Engine<A, u64> {
+        self.engine.as_ref().expect(DOWN)
+    }
+
+    /// The engine, to drive it directly. Requests made this way are not
+    /// followed by the history: use a token of `1 << 32` or above for them,
+    /// so that they cannot be taken for the world's own.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world is down.
+    pub fn engine_mut(&mut self) -> &mut Engine<A, u64> {
+        self.engine.as_mut().expect(DOWN)
+    }
+
+    /// The replica that takes the snapshots, if the world is up.
+    pub fn replica(&self) -> Option<&Replica<A>> {
+        self.replica.as_ref()
+    }
+
+    /// The clock. The world moves it in [`World::advance`].
+    pub fn clock(&self) -> &SimClock {
+        &self.clock
+    }
+
+    /// The disk. The log is in the directory [`LOG_DIR`].
+    pub fn disk(&self) -> &SimDisk {
+        &self.disk
+    }
+
+    /// The world's random number generator.
+    pub fn rng(&mut self) -> &mut Rng {
+        &mut self.rng
+    }
+
+    /// The snapshot store.
+    pub fn snapshots(&self) -> &SimSnapshots {
+        &self.snapshots
+    }
+
+    /// The configuration the world was made with.
+    pub fn config(&self) -> &SimConfig {
+        &self.cfg
+    }
+
+    /// Counters of what has happened so far.
+    pub fn stats(&self) -> &WorldStats {
+        &self.stats
+    }
+
+    /// What the last recovery that succeeded found.
+    pub fn last_recovery(&self) -> Option<&Recovery> {
+        self.recovery.as_ref()
+    }
+
+    /// The engine's state as snapshot bytes: the application's state, the
+    /// commands remembered for idempotency and the timers. Empty if the
+    /// application does not support snapshots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world is down.
+    pub fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.engine().core().snapshot(&mut bytes);
+        bytes
+    }
+
+    /// The records the log holds, in order, each with its position. They are
+    /// read from the log on the disk, below anything that wraps it.
+    pub fn records(&mut self) -> Result<Vec<(Lsn, Vec<u8>)>, SimError> {
+        let reader = self.reader.as_mut().ok_or(SimError::Down)?;
+        let last = reader.last();
+        self.first = first_held(reader.as_mut(), self.first);
+        let mut at = self.first;
+        let mut records = Vec::new();
+        while at <= last {
+            let next = reader
+                .read(at, 1024, &mut |lsn, payload| {
+                    records.push((lsn, payload.to_vec()));
+                    Ok(())
+                })
+                .map_err(SimError::Log)?;
+            if next == at {
+                break;
+            }
+            at = next;
+        }
+        Ok(records)
+    }
+
+    // ---- the transcript
+
+    /// Everything that has happened, one line each: requests, outcomes,
+    /// crashes, recoveries, injected failures and notes.
+    pub fn transcript(&self) -> &[String] {
+        &self.transcript
+    }
+
+    /// The last `lines` lines of the transcript, for a failure message.
+    pub fn tail(&self, lines: usize) -> String {
+        let from = self.transcript.len().saturating_sub(lines);
+        self.transcript[from..].join("\n")
+    }
+
+    /// Adds a line to the transcript.
+    pub fn note(&mut self, text: impl AsRef<str>) {
+        self.transcript
+            .push(format!("{:>12} {}", self.clock.now(), text.as_ref()));
+    }
+
+    // ---- requests
+
+    /// Offers a command for `key` and returns its token.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world is down, as every request does.
+    pub fn command(&mut self, key: &[u8], idem: Option<IdemKey>, command: A::Command) -> u64 {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        let kind = Kind::Command {
+            key: key.to_vec(),
+            idem,
+            command: idem.map(|_| command.clone()),
+        };
+        let token = self
+            .history
+            .asked(kind, engine.assigned(), engine.is_stopped());
+        self.transcript.push(format!(
+            "{:>12} -> {token} command {} {command:?}{}",
+            self.clock.now(),
+            text(key),
+            idem.map(|k| format!(" idem {}", k.0)).unwrap_or_default(),
+        ));
+        engine.command(token, &Caller::key(key), idem, command);
+        token
+    }
+
+    /// Offers a query for `key` and returns its token. `after` asks for an
+    /// answer that reflects at least that position.
+    pub fn query(&mut self, key: &[u8], after: Option<Lsn>, query: &A::Query) -> u64 {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        let token = self
+            .history
+            .asked(Kind::Query, engine.assigned(), engine.is_stopped());
+        self.transcript.push(format!(
+            "{:>12} -> {token} query {} {query:?}",
+            self.clock.now(),
+            text(key)
+        ));
+        engine.query(token, &Caller::key(key), after, query);
+        token
+    }
+
+    /// Offers a signal for the subscribers of `key` and returns its token.
+    pub fn signal(&mut self, key: &[u8], payload: &[u8]) -> u64 {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        let token = self
+            .history
+            .asked(Kind::Signal, engine.assigned(), engine.is_stopped());
+        self.transcript.push(format!(
+            "{:>12} -> {token} signal {} {}",
+            self.clock.now(),
+            text(key),
+            text(payload)
+        ));
+        engine.signal(token, key, payload.to_vec().into());
+        token
+    }
+
+    /// Subscribes to `key` under a new token and returns it. The items for
+    /// the subscriber come out with the same token.
+    pub fn subscribe(&mut self, key: &[u8]) -> u64 {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        let kind = Kind::Subscribe(key.to_vec());
+        let token = self
+            .history
+            .asked(kind, engine.assigned(), engine.is_stopped());
+        self.transcript.push(format!(
+            "{:>12} -> {token} subscribe {}",
+            self.clock.now(),
+            text(key)
+        ));
+        engine.subscribe(token, key);
+        token
+    }
+
+    /// Ends the subscription to `key` that was made under `token`. The
+    /// answer comes out with the same token.
+    pub fn unsubscribe(&mut self, token: u64, key: &[u8]) {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        let kind = Kind::Unsubscribe(key.to_vec());
+        self.history
+            .asked_as(token, kind, engine.assigned(), engine.is_stopped());
+        self.transcript.push(format!(
+            "{:>12} -> {token} unsubscribe {}",
+            self.clock.now(),
+            text(key)
+        ));
+        engine.unsubscribe(token, key);
+    }
+
+    /// Removes the subscription to `key` made under `token` without an
+    /// answer, as a driver does for a subscriber that has gone away. Returns
+    /// whether there was one.
+    pub fn drop_subscription(&mut self, token: u64, key: &[u8]) -> bool {
+        self.stats.requests += 1;
+        let engine = self.engine.as_mut().expect(DOWN);
+        self.history.dropped(token, key);
+        self.transcript.push(format!(
+            "{:>12} -> {token} drop {}",
+            self.clock.now(),
+            text(key)
+        ));
+        engine.drop_subscription(&token, key)
+    }
+
+    /// How many requests made through the world are still waiting for
+    /// their answer.
+    pub fn unanswered(&self) -> usize {
+        self.history.unanswered()
+    }
+
+    // ---- time
+
+    /// Moves the clock on by `nanos`, gives the engine the time and ticks it
+    /// once. Returns the outcomes the engine released, in order, each with
+    /// its token.
+    ///
+    /// The replica runs at its own pace, as it does on a thread of its own:
+    /// it takes a step after one advance in three, as the seed decides, so
+    /// its snapshots lag the engine by a varying amount.
+    ///
+    /// Every outcome is looked at as it comes out, and what breaks a rule is
+    /// kept for [`World::check`]. If the world is down only the clock moves.
+    pub fn advance(&mut self, nanos: Nanos) -> Vec<(u64, Outcome<A>)> {
+        let follow = self.rng.chance(1, 3);
+        self.step(nanos, follow)
+    }
+
+    /// One advance, with or without a step of the replica.
+    fn step(&mut self, nanos: Nanos, follow: bool) -> Vec<(u64, Outcome<A>)> {
+        self.clock.advance(nanos);
+        let now = self.clock.now();
+        let mut released = Vec::new();
+        let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_ref()) else {
+            return released;
+        };
+        engine.set_time(self.clock.wall());
+        engine.tick();
+        let durable = reader.last();
+        self.history.seen_durable(durable);
+        let stopped = engine.is_stopped();
+        while let Some((token, outcome)) = engine.next_outcome() {
+            self.history.released(token, &outcome, durable, stopped);
+            self.transcript
+                .push(format!("{now:>12} <- {token} {outcome:?}"));
+            released.push((token, outcome));
+        }
+        self.stats.outcomes += released.len() as u64;
+        if engine.held() == 0 {
+            self.history.nothing_held(stopped);
+        }
+        if stopped {
+            let disk = self.disk.stats();
+            let counts = (disk.syncs, disk.writes);
+            match self.frozen {
+                None => {
+                    self.frozen = Some(counts);
+                    self.stats.stops += 1;
+                    let reason = engine.stop_reason().unwrap_or_default();
+                    self.transcript
+                        .push(format!("{now:>12} the engine has stopped: {reason}"));
+                }
+                Some(before) if before != counts => {
+                    self.frozen = Some(counts);
+                    self.history.violate(
+                        Rule::Stopped,
+                        format!(
+                            "the disk was written or synced after the engine stopped: {} syncs and {} writes became {} and {}",
+                            before.0, before.1, counts.0, counts.1
+                        ),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+        if follow {
+            self.follow();
+        }
+        released
+    }
+
+    /// One step of the replica: read what is durable, save a snapshot when
+    /// one is due, and let the log go of what the snapshots cover.
+    fn follow(&mut self) {
+        let Some(replica) = self.replica.as_mut() else {
+            return;
+        };
+        let now = self.clock.now();
+        let before = replica.newest();
+        match replica.step() {
+            Ok(progress) => self.replica_busy = progress,
+            Err(e) => {
+                self.replica_busy = false;
+                self.stats.replica_errors += 1;
+                self.transcript
+                    .push(format!("{now:>12} the replica failed: {e}"));
+            }
+        }
+        let newest = replica.newest();
+        if newest == before {
+            return;
+        }
+        self.transcript
+            .push(format!("{now:>12} snapshot at {newest}"));
+        if self.cfg.release {
+            match replica.release(Lsn(u64::MAX)) {
+                Ok(()) => self.stats.releases += 1,
+                Err(e) => self
+                    .transcript
+                    .push(format!("{now:>12} the log was not released: {e}")),
+            }
+        }
+    }
+
+    /// Advances by [`SimConfig::step`] until the engine has nothing in
+    /// flight, nothing to write and nothing held, and the replica has read
+    /// everything, or until the engine has stopped and said so to everyone.
+    /// The replica takes a step each time. Returns the outcomes released on
+    /// the way.
+    ///
+    /// Timers that are not due yet are not waited for.
+    pub fn settle(&mut self) -> Vec<(u64, Outcome<A>)> {
+        let mut released = Vec::new();
+        for _ in 0..SETTLE_STEPS {
+            released.extend(self.step(self.cfg.step, true));
+            if self.is_settled() {
+                return released;
+            }
+        }
+        self.note("settle gave up");
+        released
+    }
+
+    fn is_settled(&self) -> bool {
+        let Some(engine) = &self.engine else {
+            return true;
+        };
+        let quiet = if engine.is_stopped() {
+            engine.held() == 0
+        } else {
+            engine.is_idle()
+        };
+        quiet && !self.replica_busy
+    }
+
+    // ---- faults
+
+    /// Makes the next `n` syncs of the disk fail. The failure strikes the
+    /// next sync whatever it is for: an append, the preparation of a new
+    /// segment, or the opening of the log.
+    pub fn fail_next_syncs(&mut self, n: u32) {
+        self.note(format!("the next {n} sync(s) will fail"));
+        self.disk.fail_next_syncs(n);
+    }
+
+    /// Makes the next `n` writes to the disk fail part of the way through.
+    pub fn fail_next_writes(&mut self, n: u32) {
+        self.note(format!("the next {n} write(s) will fail"));
+        self.disk.fail_next_writes(n);
+    }
+
+    /// Crashes the simulated machine and recovers: unsynced writes are kept,
+    /// lost or torn as the fault settings say, the engine and everything it
+    /// held is gone, and a new engine is started from the newest snapshot
+    /// that reads back intact and the log.
+    ///
+    /// If the recovery fails the world is down, and the call can be made
+    /// again.
+    pub fn crash(&mut self) -> Result<Recovery, SimError> {
+        self.crash_and(|_| {})
+    }
+
+    /// Like [`World::crash`], and shows `look` the disk as the crash left
+    /// it, before the log is opened again. A test uses it to see what a
+    /// crash did to the files, or to damage them before the recovery.
+    pub fn crash_and(&mut self, look: impl FnOnce(&SimDisk)) -> Result<Recovery, SimError> {
+        self.note("crash");
+        self.disk.crash();
+        self.stats.crashes += 1;
+        self.go_down();
+        look(&self.disk);
+        self.recover()
+    }
+
+    /// Stops the process and starts it again, without a crash of the
+    /// machine: the engine and everything it held is gone, and the disk
+    /// keeps what was written to it, synced or not.
+    ///
+    /// If the recovery fails the world is down, and the call can be made
+    /// again.
+    pub fn restart(&mut self) -> Result<Recovery, SimError> {
+        self.note("restart");
+        self.stats.restarts += 1;
+        self.go_down();
+        self.recover()
+    }
+
+    fn go_down(&mut self) {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.assigned() > e.durable())
+        {
+            self.stats.mid_append += 1;
+        }
+        self.engine = None;
+        self.replica = None;
+        self.reader = None;
+        self.replica_busy = false;
+        self.frozen = None;
+        self.history.went_down();
+    }
+
+    fn recover(&mut self) -> Result<Recovery, SimError> {
+        match self.open() {
+            Ok(recovery) => {
+                self.stats.recoveries += 1;
+                self.stats.from_snapshot += u64::from(recovery.snapshot.is_some());
+                self.stats.lost += recovery.lost;
+                self.stats.kept += recovery.kept;
+                self.note(format!(
+                    "recovered: the log holds {} to {}, snapshot {}, {} lost, {} kept",
+                    recovery.first,
+                    recovery.last,
+                    recovery
+                        .snapshot
+                        .map_or("none".to_string(), |lsn| format!("at {lsn}")),
+                    recovery.lost,
+                    recovery.kept
+                ));
+                self.recovery = Some(recovery.clone());
+                Ok(recovery)
+            }
+            Err(e) => {
+                self.stats.failed_recoveries += 1;
+                self.note(format!("recovery failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn open(&mut self) -> Result<Recovery, SimError> {
+        let wal_cfg = WalConfig {
+            segment_size: self.cfg.segment_size,
+        };
+        let wal = Wal::open(self.disk.dir(LOG_DIR), wal_cfg).map_err(SimError::Log)?;
+        let (first, last) = (wal.first(), wal.last());
+        // Not what it was before: a crash can bring back a segment whose
+        // removal was not durable.
+        self.first = first;
+        let reader = wal.reader().map_err(SimError::Log)?;
+        let (lost, kept) = self.history.recovered(last);
+
+        let mut log: Box<dyn Log> = Box::new(wal);
+        if let Some(wrap) = self.wrap.as_mut() {
+            log = wrap(log, &self.clock);
+        }
+        let log: Box<dyn Log> = Box::new(Tap::new(log, self.history.written()));
+
+        let snapshot = self
+            .snapshots
+            .clone()
+            .latest()
+            .map_err(|e| SimError::Engine(EngineError::Store(e)))?;
+        let cfg = self.cfg.engine.clone();
+        let mut engine = Engine::open(
+            self.app.clone(),
+            (),
+            log,
+            snapshot
+                .as_ref()
+                .map(|(lsn, bytes)| (*lsn, bytes.as_slice())),
+            cfg.clone(),
+        )
+        .map_err(SimError::Engine)?;
+        // A driver gives the engine the time before it offers anything, so
+        // a request made before the first advance is decided at the
+        // clock's time and not at the time of the last record.
+        engine.set_time(self.clock.wall());
+
+        // The replica starts from what the engine was opened from.
+        let core = match &snapshot {
+            Some((lsn, bytes)) => Core::restore(
+                self.app.clone(),
+                cfg.partition,
+                cfg.idem_entries,
+                cfg.idem_bytes,
+                *lsn,
+                bytes,
+            )
+            .map_err(SimError::Engine)?,
+            None => Core::new(
+                self.app.clone(),
+                cfg.partition,
+                cfg.idem_entries,
+                cfg.idem_bytes,
+            ),
+        };
+        let follower = engine.reader().map_err(SimError::Log)?;
+        let store = Box::new(self.snapshots.clone());
+        self.replica = Some(Replica::new(core, follower, store, self.cfg.snapshot_every));
+        self.engine = Some(engine);
+        self.reader = Some(reader);
+        self.replica_busy = false;
+        self.frozen = None;
+        Ok(Recovery {
+            snapshot: snapshot.map(|(lsn, _)| lsn),
+            first,
+            last,
+            lost,
+            kept,
+        })
+    }
+
+    // ---- the oracle
+
+    /// Every rule broken so far, in the order it was seen.
+    pub fn violations(&self) -> &[Violation] {
+        self.history.violations()
+    }
+
+    /// Checks the log and the state against the history of the run.
+    ///
+    /// It can be called at any time, and is meant to be called after every
+    /// recovery. It checks that:
+    ///
+    /// * every record the log holds is the record that was written at that
+    ///   position, and the positions are consecutive;
+    /// * every command that was acknowledged has its record in the log, at
+    ///   the position it was acknowledged at, with the same routing key,
+    ///   and for a command with an idempotency key the same reply;
+    /// * no outcome ever released reflects a position the log does not
+    ///   hold;
+    /// * the engine's state is byte for byte the state that a fresh
+    ///   partition reaches by applying every record from the first, and so
+    ///   is every snapshot still held once the records after it are
+    ///   applied to it;
+    /// * a remembered command sent again comes back at once as a duplicate,
+    ///   with the position and the reply of the first time, and leaves the
+    ///   state as it was.
+    ///
+    /// The state is compared and commands are sent again only while the
+    /// engine holds nothing that is not durable. [`Checked`] says what was
+    /// looked at.
+    ///
+    /// Returns [`SimError::Broken`] with every violation seen so far,
+    /// whether this call found it or an outcome showed it when it was
+    /// released. Violations are never forgotten: once one is seen, every
+    /// later check fails.
+    pub fn check(&mut self) -> Result<Checked, SimError> {
+        self.stats.checks += 1;
+        let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_mut()) else {
+            return Err(SimError::Down);
+        };
+        self.first = first_held(reader.as_mut(), self.first);
+        let first = self.first;
+        let quiet = !engine.is_stopped()
+            && engine.assigned() == engine.durable()
+            && engine.durable() == reader.last();
+        let core = if quiet { Some(engine.core()) } else { None };
+        let snapshots = self.snapshots.intact();
+        let mut checked = self.history.check(reader.as_mut(), first, core, &snapshots);
+
+        if quiet && engine.held() == 0 && !self.history.forgetful() {
+            let known: Vec<Probe<A::Command>> = {
+                let all: Vec<_> = self.history.known().collect();
+                let stride = all.len().div_ceil(PROBES).max(1);
+                let start = self.stats.checks as usize % stride;
+                all.into_iter()
+                    .skip(start)
+                    .step_by(stride)
+                    .map(|(idem, key, k)| {
+                        (
+                            idem,
+                            key.to_vec(),
+                            k.lsn,
+                            k.reply.clone(),
+                            k.command.clone(),
+                        )
+                    })
+                    .collect()
+            };
+            let mut before = Vec::new();
+            engine.core().snapshot(&mut before);
+            for (idem, key, lsn, reply, command) in known {
+                let token = self.history.token();
+                engine.command(token, &Caller::key(&key), Some(idem), command);
+                let what = format!(
+                    "the command for {} with idempotency key {}, first acknowledged at position {lsn}, was sent again",
+                    text(&key),
+                    idem.0
+                );
+                match engine.next_outcome() {
+                    Some((
+                        _,
+                        Outcome::Accepted {
+                            position,
+                            reply: again,
+                            duplicate: true,
+                        },
+                    )) => {
+                        let mut bytes = Vec::new();
+                        self.app.encode_reply(&again, &mut bytes);
+                        if position.lsn != lsn || bytes != reply {
+                            self.history.violate(
+                                Rule::Duplicate,
+                                format!(
+                                    "{what} and came back as a duplicate of position {} with {}",
+                                    position.lsn,
+                                    if bytes == reply {
+                                        "the same reply"
+                                    } else {
+                                        "another reply"
+                                    }
+                                ),
+                            );
+                        }
+                    }
+                    Some((_, other)) => self.history.violate(
+                        Rule::Duplicate,
+                        format!(
+                            "{what} and was answered {}, not as a duplicate",
+                            name(&other)
+                        ),
+                    ),
+                    None => self.history.violate(
+                        Rule::Duplicate,
+                        format!("{what} and was not answered at once, so it was decided again"),
+                    ),
+                }
+                checked.duplicates += 1;
+            }
+            let mut after = Vec::new();
+            engine.core().snapshot(&mut after);
+            if before != after {
+                self.history.violate(
+                    Rule::Duplicate,
+                    "sending remembered commands again changed the state".to_string(),
+                );
+            }
+        }
+
+        let broken = self.history.violations().to_vec();
+        self.note(format!(
+            "check: {} records, {} acknowledged, {} snapshots, {} sent again, {} violation(s)",
+            checked.records,
+            checked.acknowledged,
+            checked.snapshots,
+            checked.duplicates,
+            broken.len()
+        ));
+        if broken.is_empty() {
+            Ok(checked)
+        } else {
+            Err(SimError::Broken(broken))
+        }
+    }
+}

@@ -1,0 +1,277 @@
+//! The wrapper that seals what an application stores.
+
+use std::fmt;
+
+use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
+
+use crate::envelope::{self, Kind, OpenError, SealError};
+use crate::keys::KeyRing;
+use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource};
+
+/// An application whose stored bytes are encrypted.
+///
+/// `Sealed<A>` is an [`App`] that behaves exactly like the application `A`
+/// it wraps. Its commands, queries, facts, replies, answers, rejections and
+/// state are `A`'s own types, and every decision is `A`'s. Only the bytes
+/// that are stored differ:
+///
+/// | what `A` writes in | is sealed as | and opened before `A` reads it in |
+/// |---|---|---|
+/// | [`encode_fact`](App::encode_fact) | [`Kind::Fact`] | [`decode_fact`](App::decode_fact) |
+/// | [`encode_reply`](App::encode_reply) | [`Kind::Reply`] | [`decode_reply`](App::decode_reply) |
+/// | [`snapshot`](App::snapshot) | [`Kind::Snapshot`] | [`restore`](App::restore) |
+///
+/// The sealed form is laid out in the [`envelope`] module. Sealing happens
+/// where the bytes lie, in the buffer the engine passed, so it costs no
+/// allocation; opening allocates once, for the plaintext.
+///
+/// Every other method of the trait goes straight to `A`. In particular,
+/// what crosses the network is not sealed: commands and queries arrive as
+/// the client sent them, and answers, rejections and the items
+/// [`publish`](App::publish) sends to subscribers leave as `A` wrote them.
+///
+/// # What stays in the clear
+///
+/// Only the three kinds of bytes in the table are sealed. The engine stores
+/// more than that beside them: routing keys, times, idempotency keys, and
+/// the keys and payloads of timers. An application that must keep those
+/// secret has to keep secrets out of them.
+///
+/// # Replies in server mode
+///
+/// The trait has one encoding of a reply, used both for the copy the log
+/// keeps and, in server mode, for what the client is sent. `Sealed` seals
+/// it, so a client of a sealed application is sent the sealed form of each
+/// reply. [`Sealed::open`] with [`Kind::Reply`] turns that back into what
+/// `A` wrote.
+///
+/// # Keys and nonces
+///
+/// The [`KeyRing`] is fixed when the application is built; to rotate, start
+/// the process with a ring whose current key is the new one and which still
+/// holds the old ones. Nonces come from a [`NonceSource`]; read the
+/// [`nonce`](crate::nonce) module before choosing how to seed it.
+///
+/// # Panics
+///
+/// [`encode_fact`](App::encode_fact) and
+/// [`encode_reply`](App::encode_reply) have no way to report a failure, and
+/// storing a fact or a reply unsealed, or leaving it out, would be worse
+/// than stopping. They panic if sealing fails: if the nonce source has run
+/// out, or the plaintext is longer than the cipher can seal, which is more
+/// than sixty gigabytes for either cipher. [`snapshot`](App::snapshot)
+/// returns `false` in those cases, as if `A` had no snapshots, and leaves
+/// the buffer as it found it.
+///
+/// All three panic if `A` does not append to the buffer it is given but
+/// clears, shortens or overwrites it. The engine itself relies on encoders
+/// appending.
+///
+/// Opening never panics. Bytes that are damaged, cut short, sealed with a
+/// key that is not in the ring or sealed as another kind give a
+/// [`CodecError`].
+#[derive(Clone)]
+pub struct Sealed<A: App, N: NonceSource = CounterNonces> {
+    inner: A,
+    keys: KeyRing,
+    nonces: N,
+}
+
+impl<A: App> Sealed<A> {
+    /// Wraps `inner`, sealing with the current key of `keys` and taking
+    /// nonces from a new [`CounterNonces`] started at `seed`.
+    ///
+    /// `seed` must be twelve bytes drawn from the operating system's random
+    /// number generator, drawn again every time the process starts. See the
+    /// [`nonce`](crate::nonce) module for why.
+    pub fn new(inner: A, keys: KeyRing, seed: [u8; NONCE_LEN]) -> Sealed<A> {
+        Sealed::with_nonces(inner, keys, CounterNonces::new(seed))
+    }
+}
+
+impl<A: App, N: NonceSource> Sealed<A, N> {
+    /// Wraps `inner`, sealing with the current key of `keys` and taking
+    /// nonces from `nonces`. Pass an [`Arc`](std::sync::Arc) of a source to
+    /// share it between several applications that use the same keys.
+    pub fn with_nonces(inner: A, keys: KeyRing, nonces: N) -> Sealed<A, N> {
+        Sealed {
+            inner,
+            keys,
+            nonces,
+        }
+    }
+
+    /// The wrapped application.
+    pub fn inner(&self) -> &A {
+        &self.inner
+    }
+
+    /// Gives the wrapped application back.
+    pub fn into_inner(self) -> A {
+        self.inner
+    }
+
+    /// The keys in use.
+    pub fn keys(&self) -> &KeyRing {
+        &self.keys
+    }
+
+    /// The source nonces are taken from.
+    pub fn nonces(&self) -> &N {
+        &self.nonces
+    }
+
+    /// Seals `plain` as an item of `kind`, exactly as the application's
+    /// own bytes of that kind are sealed, and appends the sealed form to
+    /// `out`. On an error nothing is appended.
+    pub fn seal(&self, kind: Kind, plain: &[u8], out: &mut Vec<u8>) -> Result<(), SealError> {
+        envelope::seal(&self.keys, &self.nonces, kind, plain, out)
+    }
+
+    /// Opens bytes this application sealed as an item of `kind` and returns
+    /// what the wrapped application wrote.
+    pub fn open(&self, kind: Kind, sealed: &[u8]) -> Result<Vec<u8>, OpenError> {
+        envelope::open(&self.keys, kind, sealed)
+    }
+
+    /// Runs `encode`, which appends a plaintext to `out` and says whether
+    /// it wrote one, and seals what it appended. Returns what `encode`
+    /// returned; when that is `false`, or on an error from the cipher, `out`
+    /// is as it was.
+    fn sealing(
+        &self,
+        kind: Kind,
+        out: &mut Vec<u8>,
+        encode: impl FnOnce(&mut Vec<u8>) -> bool,
+    ) -> Result<bool, SealError> {
+        let draft = envelope::begin(&self.keys, &self.nonces, kind, out)?;
+        if !encode(out) {
+            envelope::abandon(draft, out);
+            return Ok(false);
+        }
+        envelope::finish(draft, out)?;
+        Ok(true)
+    }
+}
+
+impl<A: App + fmt::Debug, N: NonceSource> fmt::Debug for Sealed<A, N> {
+    /// Shows the wrapped application and the ids of the keys, never the
+    /// keys themselves.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sealed")
+            .field("inner", &self.inner)
+            .field("keys", &self.keys)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stops because a fact or a reply could not be sealed.
+#[cold]
+fn cannot_seal(what: &str, error: SealError) -> ! {
+    panic!("{what} could not be sealed: {error}")
+}
+
+impl<A: App, N: NonceSource> App for Sealed<A, N> {
+    type Command = A::Command;
+    type Query = A::Query;
+    type Fact = A::Fact;
+    type Reply = A::Reply;
+    type Answer = A::Answer;
+    type Rejection = A::Rejection;
+    type State = A::State;
+
+    fn init(&self, partition: PartitionId) -> Self::State {
+        self.inner.init(partition)
+    }
+
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection> {
+        self.inner.decide(state, command, ctx, facts)
+    }
+
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>) {
+        self.inner.apply(state, fact, ctx)
+    }
+
+    fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer {
+        self.inner.query(state, query, ctx)
+    }
+
+    fn publish(&self, fact: &Self::Fact, out: &mut Vec<u8>) -> bool {
+        self.inner.publish(fact, out)
+    }
+
+    fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {
+        self.inner.on_timer(state, timer)
+    }
+
+    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
+        let sealed = self.sealing(Kind::Fact, out, |out| {
+            self.inner.encode_fact(fact, out);
+            true
+        });
+        if let Err(error) = sealed {
+            cannot_seal("a fact", error);
+        }
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError> {
+        let plain = self.open(Kind::Fact, bytes)?;
+        self.inner.decode_fact(&plain)
+    }
+
+    fn encode_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
+        let sealed = self.sealing(Kind::Reply, out, |out| {
+            self.inner.encode_reply(reply, out);
+            true
+        });
+        if let Err(error) = sealed {
+            cannot_seal("a reply", error);
+        }
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError> {
+        let plain = self.open(Kind::Reply, bytes)?;
+        self.inner.decode_reply(&plain)
+    }
+
+    fn snapshot(&self, state: &Self::State, out: &mut Vec<u8>) -> bool {
+        match self.sealing(Kind::Snapshot, out, |out| self.inner.snapshot(state, out)) {
+            Ok(written) => written,
+            Err(error @ SealError::NotAppended) => cannot_seal("a snapshot", error),
+            Err(SealError::NoNonce | SealError::TooLong) => false,
+        }
+    }
+
+    fn restore(&self, partition: PartitionId, bytes: &[u8]) -> Result<Self::State, CodecError> {
+        let plain = self.open(Kind::Snapshot, bytes)?;
+        self.inner.restore(partition, &plain)
+    }
+
+    fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Self::Command, CodecError> {
+        self.inner.decode_command(name, payload)
+    }
+
+    fn decode_query(&self, name: &str, payload: &[u8]) -> Result<Self::Query, CodecError> {
+        self.inner.decode_query(name, payload)
+    }
+
+    /// The wrapped application's own form, in the clear: what is sealed is
+    /// what is stored, not what a client is sent.
+    fn encode_client_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
+        self.inner.encode_client_reply(reply, out)
+    }
+
+    fn encode_answer(&self, answer: &Self::Answer, out: &mut Vec<u8>) {
+        self.inner.encode_answer(answer, out)
+    }
+
+    fn encode_rejection(&self, rejection: &Self::Rejection, out: &mut Vec<u8>) {
+        self.inner.encode_rejection(rejection, out)
+    }
+}

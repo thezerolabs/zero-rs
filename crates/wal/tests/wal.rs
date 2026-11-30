@@ -1,0 +1,896 @@
+//! The log on a simulated disk: ordinary use, crashes at every kind of
+//! moment, failed writes and syncs, and damage.
+
+use std::sync::Arc;
+
+use zr_base::Rng;
+use zr_core::{Log, LogError, Lsn, Records};
+use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
+
+use zero_rs_wal::{Wal, WalConfig};
+
+const SEGMENT: u64 = 4096;
+
+fn sim(seed: u64) -> (SimDisk, SimClock) {
+    let clock = SimClock::new(0);
+    (SimDisk::new(seed, clock.clone()), clock)
+}
+
+fn open(disk: &SimDisk) -> Result<Wal, LogError> {
+    Wal::open(
+        disk.dir("wal"),
+        WalConfig {
+            segment_size: SEGMENT,
+        },
+    )
+}
+
+fn batch(payloads: &[Vec<u8>]) -> Records {
+    let mut r = Records::new();
+    for p in payloads {
+        r.push(p);
+    }
+    r
+}
+
+/// Appends and waits for the outcome, letting simulated time pass.
+fn append(wal: &mut Wal, clock: &SimClock, payloads: &[Vec<u8>]) -> Result<Lsn, LogError> {
+    wal.begin_append(&batch(payloads))?;
+    loop {
+        if let Some(result) = wal.poll_append() {
+            return result;
+        }
+        clock.advance(25_000);
+    }
+}
+
+fn replay(wal: &mut Wal, from: Lsn) -> Result<Vec<(Lsn, Vec<u8>)>, LogError> {
+    let mut out = Vec::new();
+    wal.replay(from, &mut |lsn, p| {
+        out.push((lsn, p.to_vec()));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn random_batch(rng: &mut Rng) -> Vec<Vec<u8>> {
+    let n = rng.range(1, 6) as usize;
+    (0..n)
+        .map(|_| {
+            let mut p = vec![0u8; rng.below(400) as usize];
+            rng.fill(&mut p);
+            p
+        })
+        .collect()
+}
+
+/// Checks that the log holds exactly `model`, from its first held record on.
+fn assert_holds(wal: &mut Wal, model: &[Vec<u8>]) {
+    assert_eq!(wal.last(), Lsn(model.len() as u64));
+    let first = wal.first();
+    let got = replay(wal, first).unwrap();
+    assert_eq!(got.len() as u64, model.len() as u64 + 1 - first.0);
+    for (lsn, payload) in got {
+        assert_eq!(payload, model[lsn.0 as usize - 1], "record {lsn}");
+    }
+}
+
+#[test]
+fn appends_replays_and_rolls_segments() {
+    let (disk, clock) = sim(1);
+    let mut wal = open(&disk).unwrap();
+    assert_eq!((wal.last(), wal.first()), (Lsn::ZERO, Lsn(1)));
+    assert!(replay(&mut wal, Lsn(1)).unwrap().is_empty());
+
+    let mut rng = Rng::new(7);
+    let mut model = Vec::new();
+    for _ in 0..200 {
+        let b = random_batch(&mut rng);
+        let last = append(&mut wal, &clock, &b).unwrap();
+        model.extend(b);
+        assert_eq!(last, Lsn(model.len() as u64));
+    }
+    assert!(
+        wal.segments() > 10,
+        "the test must cross segments: {}",
+        wal.segments()
+    );
+    assert_holds(&mut wal, &model);
+
+    // From the middle, and from just past the end.
+    let mid = Lsn(model.len() as u64 / 2);
+    let tail = replay(&mut wal, mid).unwrap();
+    assert_eq!(tail.first().unwrap().0, mid);
+    assert_eq!(tail.len() as u64, model.len() as u64 - mid.0 + 1);
+    let end = wal.last();
+    assert!(replay(&mut wal, end.next()).unwrap().is_empty());
+    assert!(matches!(
+        replay(&mut wal, Lsn(end.0 + 2)),
+        Err(LogError::OutOfRange(_))
+    ));
+
+    // A clean restart finds the same log.
+    drop(wal);
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+    let b = random_batch(&mut rng);
+    append(&mut wal, &clock, &b).unwrap();
+    model.extend(b);
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn only_one_append_at_a_time_and_an_empty_one_is_free() {
+    let (disk, clock) = sim(2);
+    let mut wal = open(&disk).unwrap();
+    wal.begin_append(&batch(&[b"a".to_vec()])).unwrap();
+    assert!(matches!(
+        wal.begin_append(&batch(&[b"b".to_vec()])),
+        Err(LogError::Busy)
+    ));
+    assert!(
+        wal.poll_append().is_none(),
+        "not durable before the disk says so"
+    );
+    clock.advance(1_000_000);
+    assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(1));
+    assert!(wal.poll_append().is_none());
+
+    let syncs = disk.stats().syncs;
+    wal.begin_append(&Records::new()).unwrap();
+    assert_eq!(wal.poll_append().unwrap().unwrap(), Lsn(1));
+    assert_eq!(
+        disk.stats().syncs,
+        syncs,
+        "nothing to write, nothing to sync"
+    );
+
+    let too_big = vec![0u8; wal.max_batch()];
+    assert!(matches!(
+        wal.begin_append(&batch(&[too_big])),
+        Err(LogError::Io(_))
+    ));
+    assert!(
+        !wal.is_stopped(),
+        "turning a batch down does not stop the log"
+    );
+    let fits = vec![7u8; wal.max_batch() - 4];
+    assert_eq!(
+        append(&mut wal, &clock, std::slice::from_ref(&fits)).unwrap(),
+        Lsn(2)
+    );
+    assert_eq!(replay(&mut wal, Lsn(2)).unwrap(), vec![(Lsn(2), fits)]);
+}
+
+#[test]
+fn a_reader_follows_the_writer_and_never_runs_ahead() {
+    let (disk, clock) = sim(3);
+    let mut wal = open(&disk).unwrap();
+    let mut reader = wal.reader().unwrap();
+    let mut rng = Rng::new(3);
+    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut seen = Lsn(1);
+    let mut got: Vec<Vec<u8>> = Vec::new();
+    for round in 0..300 {
+        let b = random_batch(&mut rng);
+        wal.begin_append(&batch(&b)).unwrap();
+        // While the batch is in flight the reader must not see it.
+        let before = reader.last();
+        assert_eq!(before, Lsn(model.len() as u64));
+        let next = reader
+            .read(seen, 3, &mut |lsn, p| {
+                assert!(lsn <= before);
+                got.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(next.0 - seen.0 <= 3);
+        seen = next;
+        loop {
+            if let Some(r) = wal.poll_append() {
+                r.unwrap();
+                break;
+            }
+            clock.advance(25_000);
+        }
+        model.extend(b);
+        if round % 7 == 0 {
+            seen = reader
+                .read(seen, usize::MAX, &mut |_, p| {
+                    got.push(p.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, Lsn(model.len() as u64 + 1));
+        }
+    }
+    while seen.0 <= model.len() as u64 {
+        seen = reader
+            .read(seen, 5, &mut |_, p| {
+                got.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(got, model);
+    assert_eq!(
+        reader
+            .read(seen, 10, &mut |_, _| panic!("nothing left"))
+            .unwrap(),
+        seen
+    );
+
+    // A visitor's error comes back, and reading can go on afterwards.
+    let mut fresh = wal.reader().unwrap();
+    let err = fresh
+        .read(Lsn(1), 10, &mut |_, _| Err(LogError::Busy))
+        .unwrap_err();
+    assert!(matches!(err, LogError::Busy));
+    let mut n = 0;
+    fresh
+        .read(Lsn(1), 10, &mut |_, _| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(n, 10);
+}
+
+#[test]
+fn released_segments_go_and_the_rest_stays_readable() {
+    let (disk, clock) = sim(4);
+    let mut wal = open(&disk).unwrap();
+    let mut rng = Rng::new(4);
+    let mut model = Vec::new();
+    for _ in 0..150 {
+        let b = random_batch(&mut rng);
+        append(&mut wal, &clock, &b).unwrap();
+        model.extend(b);
+    }
+    let segments = wal.segments();
+    let keep_from = Lsn(model.len() as u64 / 2);
+    wal.release_before(keep_from).unwrap();
+    assert!(wal.segments() < segments);
+    assert!(
+        wal.first() > Lsn(1) && wal.first() <= keep_from,
+        "never more than asked"
+    );
+    assert!(matches!(
+        replay(&mut wal, Lsn(1)),
+        Err(LogError::OutOfRange(_))
+    ));
+    assert_holds(&mut wal, &model);
+
+    // A reader can release too, and a reader left behind is told so.
+    let mut behind = wal.reader().unwrap();
+    let mut reader = wal.reader().unwrap();
+    let first = wal.first();
+    reader
+        .release_before(Lsn(model.len() as u64 * 3 / 4))
+        .unwrap();
+    assert!(wal.first() > first);
+    assert!(matches!(
+        behind.read(first, 1, &mut |_, _| Ok(())),
+        Err(LogError::OutOfRange(_))
+    ));
+
+    // Releasing everything still keeps the segment being written.
+    wal.release_before(Lsn(u64::MAX)).unwrap();
+    assert!(wal.segments() >= 1);
+    assert_holds(&mut wal, &model);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+    let b = random_batch(&mut rng);
+    append(&mut wal, &clock, &b).unwrap();
+    model.extend(b);
+    assert_holds(&mut wal, &model);
+}
+
+/// The heart of it: whatever the moment of the crash, every acknowledged
+/// record is there afterwards, byte for byte, and a batch that was not
+/// acknowledged is there whole or not at all.
+fn crash_run(seed: u64, faults: Option<Faults>) {
+    let (disk, clock) = sim(seed);
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9);
+    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut in_doubt: Vec<Vec<u8>> = Vec::new();
+    for _round in 0..6 {
+        disk.set_faults(Faults::default());
+        let mut wal = open(&disk).unwrap_or_else(|e| panic!("seed {seed}: open failed: {e}"));
+        let last = wal.last().0 as usize;
+        assert!(
+            last == model.len() || last == model.len() + in_doubt.len(),
+            "seed {seed}: {last} records after a crash, {} acknowledged, {} in doubt",
+            model.len(),
+            in_doubt.len()
+        );
+        if last > model.len() {
+            model.append(&mut in_doubt);
+        }
+        in_doubt.clear();
+        assert_holds(&mut wal, &model);
+        if rng.chance(1, 3) {
+            let keep = Lsn(rng.below(model.len() as u64 + 2));
+            wal.release_before(keep).unwrap();
+            assert_holds(&mut wal, &model);
+        }
+        if let Some(f) = &faults {
+            disk.set_faults(f.clone());
+        }
+
+        let steps = rng.range(1, 40);
+        let mut crashed = false;
+        for _ in 0..steps {
+            let b = random_batch(&mut rng);
+            match wal.begin_append(&batch(&b)) {
+                Ok(()) => {}
+                Err(_) => {
+                    // The log has stopped; whether the batch got anywhere
+                    // is unknown.
+                    assert!(wal.is_stopped());
+                    in_doubt = b;
+                    break;
+                }
+            }
+            if rng.chance(1, 10) {
+                // Power goes while the batch is on its way.
+                clock.advance(rng.below(300_000));
+                in_doubt = b;
+                disk.crash();
+                crashed = true;
+                break;
+            }
+            let result = loop {
+                if let Some(r) = wal.poll_append() {
+                    break r;
+                }
+                clock.advance(25_000);
+            };
+            match result {
+                Ok(last) => {
+                    model.extend(b);
+                    assert_eq!(last, Lsn(model.len() as u64));
+                }
+                Err(_) => {
+                    assert!(wal.is_stopped());
+                    assert!(matches!(
+                        wal.begin_append(&batch(&[vec![1]])),
+                        Err(LogError::Stopped)
+                    ));
+                    in_doubt = b;
+                    break;
+                }
+            }
+            if rng.chance(1, 25) {
+                disk.crash();
+                crashed = true;
+                break;
+            }
+        }
+        if !crashed && rng.chance(1, 2) {
+            disk.crash();
+        }
+    }
+}
+
+#[test]
+fn acknowledged_records_survive_any_crash() {
+    for seed in 0..400 {
+        crash_run(seed, None);
+    }
+}
+
+#[test]
+fn acknowledged_records_survive_failing_writes_and_syncs() {
+    for seed in 0..400 {
+        let faults = Faults {
+            sync_fail: (1, 30),
+            write_fail: (1, 30),
+            ..Faults::default()
+        };
+        crash_run(1_000 + seed, Some(faults));
+    }
+}
+
+#[test]
+fn a_failed_sync_stops_the_log_and_is_never_retried() {
+    for seed in 0..50 {
+        let (disk, clock) = sim(seed);
+        let mut wal = open(&disk).unwrap();
+        let mut model = Vec::new();
+        for i in 0..5u8 {
+            append(&mut wal, &clock, &[vec![i; 100]]).unwrap();
+            model.push(vec![i; 100]);
+        }
+        disk.fail_next_syncs(1);
+        let doubt = vec![vec![9u8; 100]];
+        assert!(matches!(
+            append(&mut wal, &clock, &doubt),
+            Err(LogError::Io(_))
+        ));
+        assert!(wal.is_stopped());
+        assert_eq!(wal.last(), Lsn(5), "a failed batch is not counted");
+        let stats = disk.stats();
+        for _ in 0..3 {
+            assert!(matches!(
+                wal.begin_append(&batch(&doubt)),
+                Err(LogError::Stopped)
+            ));
+            assert!(wal.poll_append().is_none());
+        }
+        assert_eq!(
+            disk.stats(),
+            stats,
+            "a stopped log touches the disk no more"
+        );
+        // What was durable can still be read.
+        assert_eq!(replay(&mut wal, Lsn(1)).unwrap().len(), 5);
+
+        disk.crash();
+        let mut wal = open(&disk).unwrap();
+        if wal.last() == Lsn(6) {
+            model.push(doubt[0].clone());
+        }
+        assert_holds(&mut wal, &model);
+    }
+}
+
+#[test]
+fn a_batch_left_in_doubt_is_made_durable_before_anything_follows_it() {
+    // The sync of a batch fails and the process restarts, but the machine
+    // does not: the batch reads back whole from the cache although the disk
+    // may not have it. If the log builds on it, it must first make it so.
+    let mut carried_on = 0;
+    for seed in 0..200 {
+        let (disk, clock) = sim(300 + seed);
+        let mut wal = open(&disk).unwrap();
+        let mut model = Vec::new();
+        // Sometimes the batch in doubt is the first of its segment, so that
+        // the segment's header is in doubt with it.
+        let fill = if seed % 2 == 0 { 3 } else { 1 };
+        for i in 0..fill {
+            let record = vec![i as u8 + 1; 1200];
+            append(&mut wal, &clock, std::slice::from_ref(&record)).unwrap();
+            model.push(record);
+        }
+        // When the batch opens a new segment, the segment after that is
+        // prepared first, and its sync fails as well.
+        disk.fail_next_syncs(if fill == 3 { 2 } else { 1 });
+        let doubt = vec![0xd0u8; 1200];
+        assert!(append(&mut wal, &clock, std::slice::from_ref(&doubt)).is_err());
+        assert_eq!(disk.stats().failed_syncs, if fill == 3 { 2 } else { 1 });
+        drop(wal);
+
+        let mut wal = open(&disk).unwrap();
+        if wal.last().0 as usize > model.len() {
+            model.push(doubt);
+            carried_on += 1;
+        }
+        for i in 0..6u8 {
+            let record = vec![0xa0 + i; 900];
+            append(&mut wal, &clock, std::slice::from_ref(&record)).unwrap();
+            model.push(record);
+        }
+        disk.crash();
+        let mut wal = open(&disk).unwrap();
+        assert_holds(&mut wal, &model);
+    }
+    assert_eq!(
+        carried_on, 200,
+        "without a crash the batch is still in the cache"
+    );
+}
+
+#[test]
+fn a_segment_that_could_not_be_prepared_is_prepared_again_when_needed() {
+    let (disk, clock) = sim(40);
+    let mut wal = open(&disk).unwrap();
+    let mut model = Vec::new();
+    // Three records fill a segment; the fourth moves on to the next one,
+    // and the one after that fails to be prepared.
+    for i in 0..3u8 {
+        append(&mut wal, &clock, &[vec![i + 1; 1200]]).unwrap();
+        model.push(vec![i + 1; 1200]);
+    }
+    disk.fail_next_syncs(1);
+    wal.begin_append(&batch(&[vec![4u8; 1200]])).unwrap();
+    assert_eq!(
+        disk.stats().failed_syncs,
+        1,
+        "the preparation failed, not the batch"
+    );
+    clock.advance(1_000_000);
+    wal.poll_append().unwrap().unwrap();
+    model.push(vec![4u8; 1200]);
+    for i in 4..12u8 {
+        append(&mut wal, &clock, &[vec![i + 1; 1200]]).unwrap();
+        model.push(vec![i + 1; 1200]);
+    }
+    assert!(!wal.is_stopped());
+    assert_holds(&mut wal, &model);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn a_failed_write_stops_the_log() {
+    for seed in 0..50 {
+        let (disk, clock) = sim(100 + seed);
+        let mut wal = open(&disk).unwrap();
+        let mut model = Vec::new();
+        for i in 0..5u8 {
+            append(&mut wal, &clock, &[vec![i; 700]]).unwrap();
+            model.push(vec![i; 700]);
+        }
+        disk.fail_next_writes(1);
+        let doubt = vec![vec![9u8; 700], vec![8u8; 700]];
+        assert!(append(&mut wal, &clock, &doubt).is_err());
+        assert!(wal.is_stopped());
+        assert!(matches!(
+            wal.begin_append(&batch(&doubt)),
+            Err(LogError::Stopped)
+        ));
+        disk.crash();
+        let mut wal = open(&disk).unwrap();
+        assert_eq!(
+            wal.last(),
+            Lsn(5),
+            "part of a batch is never taken for the batch"
+        );
+        assert_holds(&mut wal, &model);
+    }
+}
+
+/// Builds a log of a few segments and returns what it holds.
+fn build(disk: &SimDisk, clock: &SimClock, batches: usize) -> Vec<Vec<u8>> {
+    let mut wal = open(disk).unwrap();
+    let mut rng = Rng::new(77);
+    let mut model = Vec::new();
+    for _ in 0..batches {
+        let b = random_batch(&mut rng);
+        append(&mut wal, clock, &b).unwrap();
+        model.extend(b);
+    }
+    drop(wal);
+    disk.dir("wal").sync().unwrap();
+    model
+}
+
+fn segment_names(disk: &SimDisk) -> Vec<String> {
+    let mut names: Vec<String> = disk
+        .dir("wal")
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| {
+            disk.read_file("wal", n)
+                .is_some_and(|c| c[..64].iter().any(|b| *b != 0))
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn damage_is_reported_and_never_skipped() {
+    // In the header of a segment.
+    let (disk, clock) = sim(20);
+    build(&disk, &clock, 60);
+    let names = segment_names(&disk);
+    assert!(names.len() >= 3);
+    assert!(disk.corrupt("wal", &names[1], 20, 0x10));
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+
+    // In a batch of an old segment: found when it is read.
+    let (disk, clock) = sim(21);
+    let model = build(&disk, &clock, 60);
+    let names = segment_names(&disk);
+    assert!(disk.corrupt("wal", &names[0], 64 + 32 + 5, 0x01));
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(
+        wal.last(),
+        Lsn(model.len() as u64),
+        "the end of the log is intact"
+    );
+    assert!(matches!(
+        replay(&mut wal, Lsn(1)),
+        Err(LogError::Corrupt { .. })
+    ));
+    let mut reader = wal.reader().unwrap();
+    assert!(matches!(
+        reader.read(Lsn(1), usize::MAX, &mut |_, _| Ok(())),
+        Err(LogError::Corrupt { .. })
+    ));
+
+    // A segment that has gone missing.
+    let (disk, clock) = sim(22);
+    build(&disk, &clock, 60);
+    let names = segment_names(&disk);
+    disk.dir("wal").remove(&names[1]).unwrap();
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+}
+
+#[test]
+fn damage_in_the_last_segment_is_not_mistaken_for_a_torn_tail() {
+    // Flip every byte of the last segment in turn. Opening must either
+    // report the damage, or (only when the damage is in the body of the very
+    // last batch, which nothing can tell from a torn write) drop that batch
+    // and nothing else. It must never drop anything quietly otherwise.
+    let (base, clock) = sim(30);
+    let model = build(&base, &clock, 9);
+    let names = segment_names(&base);
+    let last = names.last().unwrap().clone();
+    let content = base.read_file("wal", &last).unwrap();
+    let data_end = content.iter().rposition(|b| *b != 0).unwrap() + 1;
+    assert!(
+        data_end > 200,
+        "the last segment must hold batches: {data_end}"
+    );
+
+    // The records the log holds once the last batch is gone.
+    let mut shorter = None;
+    let mut reported = 0;
+    let mut dropped = 0;
+    for offset in 0..data_end {
+        let (disk, clock) = sim(30);
+        build(&disk, &clock, 9);
+        assert!(disk.corrupt("wal", &last, offset as u64, 0xff));
+        match open(&disk) {
+            Err(LogError::Corrupt { .. }) => reported += 1,
+            Err(e) => panic!("byte {offset}: unexpected error {e}"),
+            Ok(mut wal) => {
+                let got = wal.last().0 as usize;
+                assert!(got < model.len(), "byte {offset}: damage went unnoticed");
+                let expect = *shorter.get_or_insert(got);
+                assert_eq!(
+                    got, expect,
+                    "byte {offset}: more than the last batch was dropped"
+                );
+                assert_holds(&mut wal, &model[..got]);
+                dropped += 1;
+            }
+        }
+    }
+    assert!(
+        reported > 0 && dropped > 0,
+        "reported {reported}, dropped {dropped}"
+    );
+    let last_batch = model.len() - shorter.unwrap();
+    assert!(
+        (1..=5).contains(&last_batch),
+        "exactly one batch: {last_batch} records"
+    );
+}
+
+#[test]
+fn a_torn_first_write_of_a_segment_is_handled() {
+    // Crash at every step of a log that is all first writes: one batch per
+    // segment.
+    for seed in 0..200 {
+        let (disk, clock) = sim(500 + seed);
+        let mut rng = Rng::new(seed);
+        let mut model: Vec<Vec<u8>> = Vec::new();
+        let mut doubt: Option<Vec<u8>> = None;
+        for _ in 0..4 {
+            let mut wal = open(&disk).unwrap();
+            if wal.last().0 as usize > model.len() {
+                model.push(doubt.take().unwrap());
+            }
+            doubt = None;
+            assert_holds(&mut wal, &model);
+            for _ in 0..rng.range(1, 6) {
+                let record = vec![rng.below(250) as u8 + 1; 3000];
+                wal.begin_append(&batch(std::slice::from_ref(&record)))
+                    .unwrap();
+                if rng.chance(1, 3) {
+                    doubt = Some(record);
+                    break;
+                }
+                clock.advance(1_000_000);
+                wal.poll_append().unwrap().unwrap();
+                model.push(record);
+            }
+            disk.crash();
+        }
+    }
+}
+
+#[test]
+fn works_on_a_real_directory() {
+    let root = std::env::temp_dir().join(format!("zr-wal-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = StdOptions {
+        sync: SyncMode::Os,
+        uring: true,
+    };
+    let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
+    let cfg = WalConfig {
+        segment_size: 64 * 1024,
+    };
+    let mut wal = Wal::open(dir.clone(), cfg.clone()).unwrap();
+    let mut rng = Rng::new(5);
+    let mut model = Vec::new();
+    let wait = |wal: &mut Wal| loop {
+        if let Some(r) = wal.poll_append() {
+            return r;
+        }
+        std::thread::yield_now();
+    };
+    for _ in 0..400 {
+        let b = random_batch(&mut rng);
+        wal.begin_append(&batch(&b)).unwrap();
+        wait(&mut wal).unwrap();
+        model.extend(b);
+    }
+    assert!(wal.segments() > 3);
+    assert_holds(&mut wal, &model);
+
+    // Followed from another thread while the writer carries on.
+    let mut reader = wal.reader().unwrap();
+    let total = model.len() as u64 + 200;
+    let follower = std::thread::spawn(move || {
+        let mut next = Lsn(1);
+        let mut bytes = 0usize;
+        while next.0 <= total {
+            next = reader
+                .read(next, 64, &mut |_, p| {
+                    bytes += p.len();
+                    Ok(())
+                })
+                .unwrap();
+            std::thread::yield_now();
+        }
+        bytes
+    });
+    for i in 0..200u32 {
+        let record = i.to_le_bytes().repeat(20);
+        wal.begin_append(&batch(std::slice::from_ref(&record)))
+            .unwrap();
+        wait(&mut wal).unwrap();
+        model.push(record);
+    }
+    let bytes = follower.join().unwrap();
+    assert_eq!(bytes, model.iter().map(|r| r.len()).sum::<usize>());
+
+    drop(wal);
+    let mut wal = Wal::open(dir, cfg).unwrap();
+    assert_holds(&mut wal, &model);
+    drop(wal);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---- a batch header across a sector boundary
+
+const FIRST_SEGMENT: &str = "0000000001.seg";
+
+/// Writes two or three batches, the second of which has its header start on
+/// the last byte of the first sector: 64 bytes of segment header, 32 of
+/// batch header and 4 of length leave 411 bytes for a record that ends the
+/// first batch at offset 511.
+fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
+    let mut wal = open(disk).unwrap();
+    append(&mut wal, clock, &[vec![7u8; 411]]).unwrap();
+    append(&mut wal, clock, &[b"second".to_vec()]).unwrap();
+    if third {
+        assert_eq!(
+            append(&mut wal, clock, &[b"third".to_vec()]).unwrap(),
+            Lsn(3)
+        );
+    }
+    drop(wal);
+    assert_eq!(
+        &disk.read_file("wal", FIRST_SEGMENT).unwrap()[511..515],
+        b"ZRB1"
+    );
+}
+
+/// Sets bytes of the first segment to zero, as a sector a write never
+/// reached would be.
+fn zero(disk: &SimDisk, range: std::ops::Range<u64>) {
+    let content = disk.read_file("wal", FIRST_SEGMENT).unwrap();
+    for at in range {
+        let byte = content[at as usize];
+        if byte != 0 {
+            assert!(disk.corrupt("wal", FIRST_SEGMENT, at, byte));
+        }
+    }
+}
+
+#[test]
+fn damage_that_zeroes_the_first_part_of_a_header_in_the_middle_is_reported() {
+    let (disk, clock) = sim(7);
+    across_a_boundary(&disk, &clock, true);
+    zero(&disk, 511..512);
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+}
+
+#[test]
+fn damage_that_zeroes_the_length_of_a_header_in_the_middle_is_reported() {
+    let (disk, clock) = sim(7);
+    across_a_boundary(&disk, &clock, true);
+    // The second sector's part of the header holds the body length.
+    zero(&disk, 512..543);
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+}
+
+#[test]
+fn a_last_header_torn_at_a_sector_boundary_is_cut_off_either_way() {
+    // The first sector of the write was not written, or the second was.
+    for unwritten in [511..512, 512..553] {
+        let (disk, clock) = sim(7);
+        across_a_boundary(&disk, &clock, false);
+        zero(&disk, unwritten.clone());
+        let mut wal = open(&disk).unwrap_or_else(|e| panic!("{unwritten:?}: {e:?}"));
+        assert_eq!(wal.last(), Lsn(1), "{unwritten:?}");
+        assert_eq!(
+            replay(&mut wal, Lsn(1)).unwrap(),
+            vec![(Lsn(1), vec![7u8; 411])]
+        );
+        assert_eq!(
+            append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
+            Lsn(2)
+        );
+    }
+}
+
+/// Three batches in the first segment, the second starting at offset 512,
+/// the start of the second sector, and the third at 1148.
+fn three_batches(disk: &SimDisk, clock: &SimClock) {
+    let mut wal = open(disk).unwrap();
+    append(&mut wal, clock, &[vec![7u8; 412]]).unwrap();
+    append(&mut wal, clock, &[vec![8u8; 600]]).unwrap();
+    assert_eq!(
+        append(&mut wal, clock, &[b"third".to_vec()]).unwrap(),
+        Lsn(3)
+    );
+    drop(wal);
+    let content = disk.read_file("wal", FIRST_SEGMENT).unwrap();
+    assert_eq!(&content[512..516], b"ZRB1");
+    assert_eq!(&content[1148..1152], b"ZRB1");
+}
+
+#[test]
+fn a_lost_sector_in_the_middle_of_the_log_is_reported_and_not_taken_for_its_end() {
+    let (disk, clock) = sim(7);
+    three_batches(&disk, &clock);
+    // The header of the second batch and the start of its body.
+    zero(&disk, 512..1024);
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+    // Nothing was cut off or wiped: the third batch is still there.
+    assert_eq!(
+        &disk.read_file("wal", FIRST_SEGMENT).unwrap()[1148..1152],
+        b"ZRB1"
+    );
+}
+
+#[test]
+fn a_lost_first_sector_of_the_last_segment_is_reported_and_the_segment_kept() {
+    let (disk, clock) = sim(7);
+    three_batches(&disk, &clock);
+    // The segment header and the whole first batch.
+    zero(&disk, 0..512);
+    assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
+    // The segment was not removed, and its other batches are still there.
+    let content = disk
+        .read_file("wal", FIRST_SEGMENT)
+        .expect("the segment was removed");
+    assert_eq!(&content[512..516], b"ZRB1");
+    assert_eq!(&content[1148..1152], b"ZRB1");
+}
+
+#[test]
+fn a_last_batch_lost_whole_is_still_the_end_of_the_log() {
+    let (disk, clock) = sim(7);
+    three_batches(&disk, &clock);
+    // The third batch is all that the third sector holds, as when its write
+    // never reached the disk.
+    zero(&disk, 1148..1536);
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(2));
+    assert_eq!(
+        append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
+        Lsn(3)
+    );
+}

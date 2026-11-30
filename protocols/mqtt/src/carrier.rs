@@ -1,0 +1,990 @@
+//! The connection state machine.
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use zr_core::{Nanos, RefusalCode};
+use zr_gateway::{
+    Carrier, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId, StreamId,
+    StreamKind,
+};
+
+use crate::binding::{self, Target};
+use crate::codec::{
+    self, Connack, Connect, DecodeError, Decoder, Packet, Publish, ReturnCode, SUBACK_FAILURE,
+    Suback, Subscribe, Unsubscribe,
+};
+use crate::config::MqttConfig;
+
+const SECOND: Nanos = 1_000_000_000;
+
+/// How much is read from the connection at a time.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// Buffers that grew past this are given back once they are empty.
+const KEEP_CAPACITY: usize = 64 * 1024;
+
+/// The code given to `Connection::close` when the connection is given up
+/// rather than ended cleanly.
+const ABANDONED: u64 = 1;
+
+/// The low bits of a request id say what kind of request it is, so a reply
+/// finds its handling without a lookup.
+const KIND_BITS: u32 = 2;
+const KIND_MASK: u64 = (1 << KIND_BITS) - 1;
+/// A QoS 0 publish: nothing is kept for it.
+const KIND_QOS0: u64 = 0;
+/// A QoS 1 publish, waiting to be acknowledged.
+const KIND_QOS1: u64 = 1;
+/// A subscription.
+const KIND_SUBSCRIPTION: u64 = 2;
+
+/// The length of the `t/` that starts a subscription topic.
+const TOPIC_PREFIX: usize = 2;
+
+/// What the carrier is doing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for CONNECT.
+    Connecting,
+    /// CONNECT was accepted.
+    Connected,
+    /// Everything to send is queued. The connection ends once it is written.
+    Closing,
+    /// Finished.
+    Done,
+}
+
+/// Why output could not be sent.
+enum SendError {
+    /// The connection failed.
+    Failed,
+    /// More would have to wait than is allowed.
+    Full,
+}
+
+/// Output the connection has not taken yet.
+#[derive(Default)]
+struct Outbox {
+    buf: Vec<u8>,
+    /// How much of `buf` the connection has taken.
+    written: usize,
+    /// A write was cut short and no `Writable` has followed yet.
+    blocked: bool,
+}
+
+impl Outbox {
+    /// The number of bytes waiting.
+    fn pending(&self) -> usize {
+        self.buf.len() - self.written
+    }
+
+    /// Sends `parts` in order: straight to the connection for as long as it
+    /// takes them, into the buffer after that. Nothing is buffered if that
+    /// would leave more than `limit` bytes waiting. Returns whether the
+    /// connection took anything.
+    fn send(
+        &mut self,
+        conn: &mut dyn Connection,
+        parts: &[&[u8]],
+        limit: usize,
+    ) -> Result<bool, SendError> {
+        let mut progress = false;
+        let mut index = 0;
+        let mut offset = 0;
+        if self.pending() == 0 {
+            while !self.blocked && index < parts.len() {
+                let part = &parts[index][offset..];
+                if part.is_empty() {
+                    index += 1;
+                    offset = 0;
+                    continue;
+                }
+                let taken = conn
+                    .write(StreamId::SINGLE, part)
+                    .map_err(|_| SendError::Failed)?;
+                let taken = taken.min(part.len());
+                progress |= taken > 0;
+                offset += taken;
+                self.blocked = taken < part.len();
+            }
+        }
+        let rest = &parts[index.min(parts.len())..];
+        let waiting = rest.iter().map(|part| part.len()).sum::<usize>() - offset;
+        if waiting == 0 {
+            return Ok(progress);
+        }
+        if self.pending() + waiting > limit {
+            return Err(SendError::Full);
+        }
+        if self.written > 0 {
+            self.buf.drain(..self.written);
+            self.written = 0;
+        }
+        for (i, part) in rest.iter().enumerate() {
+            self.buf
+                .extend_from_slice(if i == 0 { &part[offset..] } else { part });
+        }
+        Ok(progress)
+    }
+
+    /// Writes as much of the buffer as the connection takes. Returns whether
+    /// it took anything.
+    fn flush(&mut self, conn: &mut dyn Connection) -> Result<bool, SendError> {
+        let mut progress = false;
+        while !self.blocked && self.written < self.buf.len() {
+            let waiting = &self.buf[self.written..];
+            let taken = conn
+                .write(StreamId::SINGLE, waiting)
+                .map_err(|_| SendError::Failed)?;
+            let taken = taken.min(waiting.len());
+            progress |= taken > 0;
+            self.written += taken;
+            self.blocked = self.written < self.buf.len();
+        }
+        if self.written == self.buf.len() {
+            self.written = 0;
+            if self.buf.capacity() > KEEP_CAPACITY {
+                self.buf = Vec::new();
+            } else {
+                self.buf.clear();
+            }
+        }
+        Ok(progress)
+    }
+}
+
+/// One slot of a SUBACK that waits for a subscription's outcome.
+struct Waiter {
+    /// Which unanswered SUBSCRIBE it belongs to.
+    suback: u64,
+    /// Its place among that packet's return codes.
+    slot: usize,
+    /// The QoS to grant if the subscription is made.
+    granted: u8,
+}
+
+/// Where a subscription stands.
+enum SubState {
+    /// The gateway has the subscribe and has not answered it.
+    Pending {
+        /// The SUBACK slots waiting for the answer.
+        waiters: Vec<Waiter>,
+        /// The client has unsubscribed in the meantime.
+        cancelled: bool,
+    },
+    /// In place. Pushes are sent on to the client.
+    Active,
+    /// The client has unsubscribed. Pushes are dropped, and the entry stays
+    /// until the gateway says the subscription is over.
+    Ending,
+}
+
+/// A subscription the gateway knows about.
+struct Subscription {
+    /// The topic its pushes are published to: the filter the client
+    /// subscribed with. The routing key is what follows `t/`.
+    topic: Bytes,
+    state: SubState,
+}
+
+impl Subscription {
+    /// The routing key subscribed to.
+    fn key(&self) -> Bytes {
+        self.topic.slice(TOPIC_PREFIX..)
+    }
+}
+
+/// A SUBSCRIBE whose SUBACK cannot be sent yet.
+struct PendingSuback {
+    packet_id: u16,
+    /// One return code for each request. A slot that is still waiting holds
+    /// the failure code.
+    codes: Vec<u8>,
+    /// How many slots are waiting.
+    waiting: usize,
+}
+
+/// MQTT 3.1.1 on one connection, as a server.
+///
+/// It reads packets off a single-stream [`Connection`], turns publishes and
+/// subscriptions into gateway messages by the plain binding, and sends the
+/// acknowledgements and pushes the replies call for. See the
+/// [crate documentation](crate) for its rules.
+pub struct MqttCarrier {
+    config: MqttConfig,
+    phase: Phase,
+    /// `drive` has been called at least once.
+    started: bool,
+    decoder: Decoder,
+    /// Bytes read and not yet decoded, kept while reading is held back.
+    carry: Vec<u8>,
+    /// The stream may have bytes: it has not said `Blocked` since the last
+    /// `Readable`.
+    readable: bool,
+    out: Outbox,
+    /// Where packets are encoded before they are sent.
+    scratch: Vec<u8>,
+    /// The password of the CONNECT, stamped on every message.
+    credential: Bytes,
+    /// One and a half times the client's keep-alive interval. Zero if the
+    /// client asked for none.
+    keep_alive: Nanos,
+    /// When bytes last arrived, or reading was last taken up again.
+    last_heard: Nanos,
+    /// When CONNECT must have arrived.
+    connect_by: Nanos,
+    /// When unsent output is given up on.
+    stall: Option<Nanos>,
+    /// How many request ids have been handed out.
+    requests: u64,
+    /// QoS 1 publishes the gateway has not answered, with their packet
+    /// identifiers.
+    inflight: BTreeMap<RequestId, u16>,
+    /// Every subscription the gateway may still know about.
+    subscriptions: BTreeMap<RequestId, Subscription>,
+    /// The subscriptions the client counts as its own, by routing key.
+    by_key: BTreeMap<Bytes, RequestId>,
+    /// SUBSCRIBE packets waiting for outcomes.
+    subacks: BTreeMap<u64, PendingSuback>,
+    next_suback: u64,
+}
+
+impl MqttCarrier {
+    /// A carrier for a new connection.
+    pub fn new(config: MqttConfig) -> MqttCarrier {
+        let mut config = config;
+        // With a limit of zero the connection could never be read.
+        config.max_inflight = config.max_inflight.max(1);
+        config.max_pending_subscribes = config.max_pending_subscribes.max(1);
+        MqttCarrier {
+            decoder: Decoder::new(config.max_packet),
+            config,
+            phase: Phase::Connecting,
+            started: false,
+            carry: Vec::new(),
+            readable: true,
+            out: Outbox::default(),
+            scratch: Vec::new(),
+            credential: Bytes::new(),
+            keep_alive: 0,
+            last_heard: 0,
+            connect_by: 0,
+            stall: None,
+            requests: 0,
+            inflight: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+            by_key: BTreeMap::new(),
+            subacks: BTreeMap::new(),
+            next_suback: 0,
+        }
+    }
+
+    /// Whether packets are still being taken from the client.
+    fn reading(&self) -> bool {
+        matches!(self.phase, Phase::Connecting | Phase::Connected)
+    }
+
+    /// Whether reading is held back until the gateway answers something.
+    fn paused(&self) -> bool {
+        self.inflight.len() >= self.config.max_inflight
+            || self.subacks.len() >= self.config.max_pending_subscribes
+    }
+
+    /// When the client has been silent for too long, if that is being
+    /// counted. It is not while reading is held back: the client may well be
+    /// sending.
+    fn keep_alive_deadline(&self) -> Option<Nanos> {
+        let counting = self.phase == Phase::Connected && self.keep_alive > 0 && !self.paused();
+        counting.then(|| self.last_heard.saturating_add(self.keep_alive))
+    }
+
+    /// Does everything that can be done now: writes, reads, packets.
+    fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        loop {
+            if self.phase == Phase::Done || !self.flush(conn, now) {
+                return;
+            }
+            if self.phase == Phase::Closing {
+                if self.out.pending() == 0 {
+                    // An error here means the connection is already gone.
+                    let _ = conn.finish(StreamId::SINGLE);
+                    self.finished();
+                }
+                return;
+            }
+            if !self.advance(conn, gateway, now) && self.reading() {
+                return;
+            }
+        }
+    }
+
+    /// Decodes what has been read, or reads more. Returns whether to go
+    /// round again.
+    fn advance(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if self.paused() {
+            return false;
+        }
+        if !self.carry.is_empty() {
+            let mut data = std::mem::take(&mut self.carry);
+            let used = self.consume(&data, conn, gateway, now);
+            if used < data.len() && self.reading() {
+                data.drain(..used);
+                self.carry = data;
+            }
+            return true;
+        }
+        if !self.readable {
+            return false;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match conn.read(StreamId::SINGLE, &mut buf) {
+            Ok(Read::Data(n)) if n > 0 => {
+                let n = n.min(buf.len());
+                self.last_heard = now;
+                let used = self.consume(&buf[..n], conn, gateway, now);
+                if used < n && self.reading() {
+                    self.carry.extend_from_slice(&buf[used..n]);
+                }
+                true
+            }
+            // A read of no bytes is taken for nothing to read, so that a
+            // connection that keeps giving one cannot hold the carrier up.
+            Ok(Read::Data(_) | Read::Blocked) => {
+                self.readable = false;
+                false
+            }
+            Ok(Read::End) => {
+                self.readable = false;
+                self.phase = Phase::Closing;
+                true
+            }
+            Err(_) => {
+                self.abandon(conn, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Decodes packets out of `data` and handles each, until the data runs
+    /// out or reading has to stop. Returns how much of `data` was used.
+    fn consume(
+        &mut self,
+        data: &[u8],
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> usize {
+        let mut used = 0;
+        while used < data.len() && self.reading() && !self.paused() {
+            match self.decoder.decode(&data[used..]) {
+                Ok((n, packet)) => {
+                    used += n;
+                    if let Some(packet) = packet {
+                        self.on_packet(packet, conn, gateway, now);
+                    }
+                }
+                Err(DecodeError::UnsupportedLevel) if self.phase == Phase::Connecting => {
+                    self.refuse(ReturnCode::UnacceptableProtocolVersion, conn, now);
+                }
+                Err(e) => self.abandon(conn, e.to_string().as_bytes()),
+            }
+        }
+        used
+    }
+
+    fn on_packet(
+        &mut self,
+        packet: Packet,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        match (self.phase, packet) {
+            (Phase::Connecting, Packet::Connect(connect)) => self.on_connect(connect, conn, now),
+            (Phase::Connecting, _) => self.abandon(conn, b"first packet is not CONNECT"),
+            (_, Packet::Connect(_)) => self.abandon(conn, b"second CONNECT"),
+            (_, Packet::Publish(publish)) => self.on_publish(publish, conn, gateway),
+            (_, Packet::Subscribe(subscribe)) => self.on_subscribe(subscribe, conn, gateway, now),
+            (_, Packet::Unsubscribe(unsubscribe)) => {
+                self.on_unsubscribe(unsubscribe, conn, gateway, now)
+            }
+            (_, Packet::Pingreq) => self.send(&Packet::Pingresp, conn, now),
+            (_, Packet::Disconnect) => self.phase = Phase::Closing,
+            // The server sends nothing at QoS 1, so there is nothing for a
+            // PUBACK to acknowledge. It is harmless and is ignored.
+            (_, Packet::Puback { .. }) => {}
+            (
+                _,
+                Packet::Connack(_) | Packet::Suback(_) | Packet::Unsuback { .. } | Packet::Pingresp,
+            ) => self.abandon(conn, b"packet a client may not send"),
+        }
+    }
+
+    fn on_connect(&mut self, connect: Connect, conn: &mut dyn Connection, now: Nanos) {
+        if connect.will.is_some() {
+            return self.refuse(ReturnCode::NotAuthorized, conn, now);
+        }
+        // A client that wants its session kept must say who it is.
+        if connect.client_id.is_empty() && !connect.clean_session {
+            return self.refuse(ReturnCode::IdentifierRejected, conn, now);
+        }
+        // Copied, so that it does not keep the whole CONNECT packet alive.
+        self.credential = connect
+            .password
+            .map(|p| Bytes::copy_from_slice(&p))
+            .unwrap_or_default();
+        self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
+        self.last_heard = now;
+        self.phase = Phase::Connected;
+        let connack = Connack {
+            session_present: false,
+            code: ReturnCode::Accepted,
+        };
+        self.send(&Packet::Connack(connack), conn, now);
+    }
+
+    /// Answers CONNECT with a refusal and ends the connection.
+    fn refuse(&mut self, code: ReturnCode, conn: &mut dyn Connection, now: Nanos) {
+        self.send(
+            &Packet::Connack(Connack {
+                session_present: false,
+                code,
+            }),
+            conn,
+            now,
+        );
+        if self.phase != Phase::Done {
+            self.phase = Phase::Closing;
+        }
+    }
+
+    fn on_publish(
+        &mut self,
+        publish: Publish,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+    ) {
+        let Some(target) = binding::publish_target(&publish.topic) else {
+            return self.abandon(conn, b"unknown topic");
+        };
+        if let Some(id) = publish.packet_id {
+            // A repeat of a publish that is still being handled. The PUBACK
+            // of the first answers both.
+            if self.inflight.values().any(|&waiting| waiting == id) {
+                return;
+            }
+        }
+        let kind = if publish.packet_id.is_some() {
+            KIND_QOS1
+        } else {
+            KIND_QOS0
+        };
+        let request = self.next_request(kind);
+        let message = match target {
+            Target::Command { name, key, idem } => {
+                let mut message = Message::command(request, name, key, publish.payload);
+                message.idem = idem;
+                message
+            }
+            Target::Signal { name, key } => Message::signal(request, name, key, publish.payload),
+        };
+        match gateway.submit(self.stamp(message, conn.in_early_data())) {
+            Ok(()) => {
+                if let Some(id) = publish.packet_id {
+                    self.inflight.insert(request, id);
+                }
+            }
+            Err(refusal) if never_succeeds(refusal.code) => self.abandon(conn, b"message refused"),
+            // The message is dropped. At QoS 1 it gets no PUBACK, so the
+            // client sends it again.
+            Err(_) => {}
+        }
+    }
+
+    fn on_subscribe(
+        &mut self,
+        subscribe: Subscribe,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        let suback = self.next_suback;
+        self.next_suback += 1;
+        let mut codes = vec![SUBACK_FAILURE; subscribe.requests.len()];
+        let mut waiting = 0;
+        // No packet can make more subscriptions than a connection may hold,
+        // so requests beyond that many are not looked at. They fail.
+        let considered = self.config.max_subscriptions;
+        for (slot, wanted) in subscribe.requests.iter().enumerate().take(considered) {
+            let Some(key) = binding::subscription_key(&wanted.filter) else {
+                continue;
+            };
+            let waiter = Waiter {
+                suback,
+                slot,
+                granted: wanted.qos.min(1),
+            };
+            if let Some(&request) = self.by_key.get(key) {
+                match self.subscriptions.get_mut(&request).map(|s| &mut s.state) {
+                    // Subscribing again to what is already subscribed
+                    // changes nothing.
+                    Some(SubState::Active) => codes[slot] = waiter.granted,
+                    Some(SubState::Pending { waiters, .. }) => {
+                        waiters.push(waiter);
+                        waiting += 1;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if self.subscriptions.len() >= self.config.max_subscriptions {
+                continue;
+            }
+            let request = self.next_request(KIND_SUBSCRIPTION);
+            // Copied, so that it does not keep the whole SUBSCRIBE packet
+            // alive.
+            let topic = Bytes::copy_from_slice(&wanted.filter);
+            let key = topic.slice(TOPIC_PREFIX..);
+            let message = self.stamp(
+                Message::subscribe(request, key.clone()),
+                conn.in_early_data(),
+            );
+            if gateway.submit(message).is_err() {
+                continue;
+            }
+            self.by_key.insert(key, request);
+            let state = SubState::Pending {
+                waiters: vec![waiter],
+                cancelled: false,
+            };
+            self.subscriptions
+                .insert(request, Subscription { topic, state });
+            waiting += 1;
+        }
+        let packet_id = subscribe.packet_id;
+        if waiting == 0 {
+            self.send(&Packet::Suback(Suback { packet_id, codes }), conn, now);
+        } else {
+            self.subacks.insert(
+                suback,
+                PendingSuback {
+                    packet_id,
+                    codes,
+                    waiting,
+                },
+            );
+        }
+    }
+
+    fn on_unsubscribe(
+        &mut self,
+        unsubscribe: Unsubscribe,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        for filter in &unsubscribe.filters {
+            let Some(request) =
+                binding::subscription_key(filter).and_then(|key| self.by_key.remove(key))
+            else {
+                continue;
+            };
+            let Some(subscription) = self.subscriptions.get_mut(&request) else {
+                continue;
+            };
+            match &mut subscription.state {
+                // The gateway is told once it has made the subscription.
+                SubState::Pending { cancelled, .. } => *cancelled = true,
+                SubState::Active => {
+                    subscription.state = SubState::Ending;
+                    let key = subscription.key();
+                    self.end_subscription(request, key, conn, gateway);
+                }
+                SubState::Ending => {}
+            }
+        }
+        self.send(
+            &Packet::Unsuback {
+                packet_id: unsubscribe.packet_id,
+            },
+            conn,
+            now,
+        );
+    }
+
+    /// Asks the gateway to end a subscription.
+    ///
+    /// If the gateway refuses, the subscription lives on there until the
+    /// connection closes. The client has been told it is over, so its entry
+    /// stays, counted against the limit, and its pushes are dropped.
+    fn end_subscription(
+        &mut self,
+        request: RequestId,
+        key: Bytes,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+    ) {
+        let message = self.stamp(Message::unsubscribe(request, key), conn.in_early_data());
+        let _ = gateway.submit(message);
+    }
+
+    /// Handles a reply to a QoS 0 publish. Only a refusal matters.
+    fn on_qos0_reply(&mut self, reply: Reply, conn: &mut dyn Connection) {
+        if let Reply::Refused(refusal) = reply
+            && never_succeeds(refusal.code)
+        {
+            self.abandon(conn, b"message refused");
+        }
+    }
+
+    /// Handles a reply to a QoS 1 publish.
+    fn on_qos1_reply(
+        &mut self,
+        request: RequestId,
+        reply: Reply,
+        conn: &mut dyn Connection,
+        now: Nanos,
+    ) {
+        let Some(&packet_id) = self.inflight.get(&request) else {
+            return;
+        };
+        if !reply.is_final() {
+            return;
+        }
+        self.inflight.remove(&request);
+        match reply {
+            // The message was handled. MQTT 3.1.1 cannot say that a command
+            // was rejected, so a rejection is acknowledged like a success.
+            Reply::Accepted { .. } | Reply::Rejected { .. } | Reply::Signalled => {
+                self.send(&Packet::Puback { packet_id }, conn, now);
+            }
+            Reply::Refused(refusal) if never_succeeds(refusal.code) => {
+                self.abandon(conn, b"message refused");
+            }
+            // Not acknowledged, so the client sends it again.
+            _ => {}
+        }
+    }
+
+    /// Handles a reply or a push for a subscription.
+    fn on_subscription_reply(
+        &mut self,
+        request: RequestId,
+        reply: Reply,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        let Some(subscription) = self.subscriptions.get_mut(&request) else {
+            return;
+        };
+        match reply {
+            Reply::Subscribed { .. } => {
+                let SubState::Pending { waiters, cancelled } = &mut subscription.state else {
+                    return;
+                };
+                let (waiters, cancelled) = (std::mem::take(waiters), *cancelled);
+                if cancelled {
+                    subscription.state = SubState::Ending;
+                    let key = subscription.key();
+                    self.end_subscription(request, key, conn, gateway);
+                } else {
+                    subscription.state = SubState::Active;
+                }
+                self.resolve(waiters, true, conn, now);
+            }
+            Reply::Push { body, .. } => {
+                if matches!(subscription.state, SubState::Active) {
+                    let topic = subscription.topic.clone();
+                    self.push(&topic, &body, conn, now);
+                }
+            }
+            // Anything else ends the subscription.
+            reply => {
+                let Some(subscription) = self.subscriptions.remove(&request) else {
+                    return;
+                };
+                let key = subscription.key();
+                match subscription.state {
+                    SubState::Pending { waiters, .. } => {
+                        self.forget_key(&key, request);
+                        self.resolve(waiters, false, conn, now);
+                    }
+                    // The client thinks it is subscribed and no longer is.
+                    // MQTT 3.1.1 cannot tell it, so the connection ends and
+                    // the client starts over.
+                    SubState::Active => {
+                        let lagged = matches!(reply, Reply::Lagged { .. });
+                        let why: &[u8] = if lagged {
+                            b"subscription lagged"
+                        } else {
+                            b"subscription ended"
+                        };
+                        self.abandon(conn, why);
+                    }
+                    SubState::Ending => {}
+                }
+            }
+        }
+    }
+
+    /// Removes a routing key from the client's subscriptions, unless a newer
+    /// subscription has taken it over.
+    fn forget_key(&mut self, key: &[u8], request: RequestId) {
+        if self.by_key.get(key) == Some(&request) {
+            self.by_key.remove(key);
+        }
+    }
+
+    /// Gives SUBACK slots their outcome, and sends each SUBACK that is
+    /// complete with it.
+    fn resolve(&mut self, waiters: Vec<Waiter>, made: bool, conn: &mut dyn Connection, now: Nanos) {
+        for waiter in waiters {
+            let Some(pending) = self.subacks.get_mut(&waiter.suback) else {
+                continue;
+            };
+            if made && let Some(code) = pending.codes.get_mut(waiter.slot) {
+                *code = waiter.granted;
+            }
+            pending.waiting = pending.waiting.saturating_sub(1);
+            if pending.waiting > 0 {
+                continue;
+            }
+            if let Some(PendingSuback {
+                packet_id, codes, ..
+            }) = self.subacks.remove(&waiter.suback)
+            {
+                self.send(&Packet::Suback(Suback { packet_id, codes }), conn, now);
+            }
+        }
+    }
+
+    /// Sends a push to the client as a QoS 0 PUBLISH.
+    fn push(&mut self, topic: &[u8], body: &[u8], conn: &mut dyn Connection, now: Nanos) {
+        let mut head = std::mem::take(&mut self.scratch);
+        head.clear();
+        match codec::encode_publish_head(topic, None, false, false, body.len(), &mut head) {
+            Ok(()) => self.write(conn, &[&head[..], body], now),
+            // Too long for any MQTT packet. Closing shows the client that it
+            // missed something; dropping the push would hide it.
+            Err(_) => self.abandon(conn, b"push cannot be sent"),
+        }
+        self.scratch = head;
+    }
+
+    /// Sends a packet to the client.
+    fn send(&mut self, packet: &Packet, conn: &mut dyn Connection, now: Nanos) {
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        match codec::encode(packet, &mut bytes) {
+            Ok(()) => self.write(conn, &[&bytes[..]], now),
+            Err(_) => self.abandon(conn, b"packet cannot be sent"),
+        }
+        if bytes.capacity() <= KEEP_CAPACITY {
+            self.scratch = bytes;
+        }
+    }
+
+    /// Hands bytes to the connection, or queues what it does not take.
+    fn write(&mut self, conn: &mut dyn Connection, parts: &[&[u8]], now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        match self.out.send(conn, parts, self.config.max_pending_output) {
+            Ok(progress) => self.note_output(progress, now),
+            Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
+            Err(SendError::Failed) => self.abandon(conn, b"write failed"),
+        }
+    }
+
+    /// Writes queued output. Returns false if the connection failed, in
+    /// which case the carrier is finished.
+    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+        match self.out.flush(conn) {
+            Ok(progress) => {
+                self.note_output(progress, now);
+                true
+            }
+            Err(_) => {
+                self.abandon(conn, b"write failed");
+                false
+            }
+        }
+    }
+
+    /// Keeps the deadline for stalled output in step with the queue.
+    fn note_output(&mut self, progress: bool, now: Nanos) {
+        if self.out.pending() == 0 {
+            self.stall = None;
+        } else if progress || self.stall.is_none() {
+            self.stall = Some(now.saturating_add(self.config.write_timeout));
+        }
+    }
+
+    /// Acts on the deadlines that have passed.
+    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if self.phase == Phase::Done || !self.flush(conn, now) {
+            return;
+        }
+        if self.stall.is_some_and(|at| at <= now) {
+            self.abandon(conn, b"client is not reading");
+        } else if self.phase == Phase::Connecting && self.connect_by <= now {
+            self.abandon(conn, b"no CONNECT in time");
+        } else if self.keep_alive_deadline().is_some_and(|at| at <= now) {
+            self.abandon(conn, b"keep-alive timeout");
+        }
+    }
+
+    /// A fresh request id of the given kind.
+    fn next_request(&mut self, kind: u64) -> RequestId {
+        self.requests = self.requests.wrapping_add(1);
+        (self.requests << KIND_BITS) | kind
+    }
+
+    /// Marks a message with what every message from this connection
+    /// carries.
+    fn stamp(&self, mut message: Message, early: bool) -> Message {
+        message.credential = self.credential.clone();
+        message.early = early;
+        message
+    }
+
+    /// Gives the connection up, without sending what is queued.
+    fn abandon(&mut self, conn: &mut dyn Connection, why: &[u8]) {
+        if self.phase != Phase::Done {
+            conn.close(ABANDONED, why);
+            self.finished();
+        }
+    }
+
+    /// Enters the final state and lets go of everything held.
+    fn finished(&mut self) {
+        self.phase = Phase::Done;
+        self.decoder = Decoder::new(0);
+        self.out = Outbox::default();
+        self.carry = Vec::new();
+        self.scratch = Vec::new();
+        self.credential = Bytes::new();
+        self.stall = None;
+        self.inflight.clear();
+        self.subscriptions.clear();
+        self.by_key.clear();
+        self.subacks.clear();
+    }
+}
+
+impl Carrier for MqttCarrier {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        if !self.started {
+            self.started = true;
+            self.connect_by = now.saturating_add(self.config.connect_timeout);
+            // On a transport with many streams, the client has to open the
+            // stream before it can be read.
+            self.readable = !conn.is_multi_stream();
+        }
+        while let Some(event) = conn.poll_event() {
+            match event {
+                // Read at once, so that what the client sent before it went
+                // away is handled before its going away is.
+                ConnEvent::Readable { stream } if stream == StreamId::SINGLE => {
+                    self.readable = true;
+                    self.pump(conn, gateway, now);
+                }
+                ConnEvent::Writable { stream } if stream == StreamId::SINGLE => {
+                    self.out.blocked = false;
+                }
+                ConnEvent::Opened { stream, .. } if stream == StreamId::SINGLE => {
+                    self.readable = true;
+                }
+                // MQTT runs on one stream. Others are turned away.
+                ConnEvent::Opened { stream, kind } => {
+                    conn.stop(stream, ABANDONED);
+                    if kind == StreamKind::Bi {
+                        conn.reset(stream, ABANDONED);
+                    }
+                }
+                ConnEvent::Reset { stream, .. } | ConnEvent::Stopped { stream, .. }
+                    if stream == StreamId::SINGLE =>
+                {
+                    self.abandon(conn, b"stream abandoned by the client");
+                }
+                ConnEvent::Closed { .. } => self.finished(),
+                _ => {}
+            }
+            if self.phase == Phase::Done {
+                return;
+            }
+        }
+        self.expire(conn, now);
+        self.pump(conn, gateway, now);
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        // Once the connection is ending, nothing more is sent on it.
+        if !self.reading() {
+            return;
+        }
+        let was_paused = self.paused();
+        match out.request & KIND_MASK {
+            KIND_QOS0 => self.on_qos0_reply(out.reply, conn),
+            KIND_QOS1 => self.on_qos1_reply(out.request, out.reply, conn, now),
+            KIND_SUBSCRIPTION => {
+                self.on_subscription_reply(out.request, out.reply, conn, gateway, now)
+            }
+            _ => {}
+        }
+        if was_paused && !self.paused() {
+            // The silence while nothing was read does not count.
+            self.last_heard = now;
+        }
+        self.pump(conn, gateway, now);
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        if !self.started {
+            // Ask to be driven at once, to learn the time.
+            return Some(0);
+        }
+        let deadline = match self.phase {
+            Phase::Connecting => Some(self.connect_by),
+            _ => self.keep_alive_deadline(),
+        };
+        [deadline, self.stall].into_iter().flatten().min()
+    }
+
+    fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+}
+
+/// Whether a refusal with this code would be given again however often the
+/// message were repeated.
+fn never_succeeds(code: RefusalCode) -> bool {
+    matches!(
+        code,
+        RefusalCode::Unauthorized
+            | RefusalCode::Forbidden
+            | RefusalCode::TooLarge
+            | RefusalCode::BadMessage
+            | RefusalCode::Unsupported
+            | RefusalCode::NotFound
+    )
+}

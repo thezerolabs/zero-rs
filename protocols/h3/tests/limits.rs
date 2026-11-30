@@ -1,0 +1,445 @@
+//! Limits, timers and shutdown.
+
+mod support;
+
+use bytes::Bytes;
+use support::*;
+use zero_rs_h3::error::*;
+use zero_rs_h3::{H3Carrier, H3Config, frame};
+use zr_core::Nanos;
+use zr_gateway::testing::{MemConn, Recorder};
+use zr_gateway::{Carrier, CloseReason, ConnEvent, Connection, StreamId};
+use zr_http::{HttpOut, HttpResponse};
+
+fn respond(stream: StreamId, body: &'static str) -> HttpOut {
+    HttpOut::Response {
+        stream: stream.0,
+        response: HttpResponse::new(200).body(body),
+    }
+}
+
+/// The frames the carrier has sent on its control stream after the stream
+/// type.
+fn control_frames(h: &mut Harness) -> Vec<(u64, Vec<u8>)> {
+    h.pull(StreamId(3));
+    let bytes = &h.inbox[&3].bytes;
+    assert_eq!(bytes[0], 0x00);
+    frames(&bytes[1..])
+}
+
+// The idle timer.
+
+#[test]
+fn a_request_head_that_stops_arriving_is_answered_408() {
+    let config = H3Config {
+        request_idle_timeout: 10 * SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    assert_eq!(h.carrier.next_timeout(), None);
+    let wire = get("/hello");
+    let stream = h.begin(&wire[..5]);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 10 * SECOND));
+    h.advance(9 * SECOND);
+    assert!(h.read(stream).bytes.is_empty());
+
+    // A byte arriving moves the deadline.
+    h.write(stream, &wire[5..6]);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 10 * SECOND));
+    h.advance(9 * SECOND);
+    assert!(h.read(stream).bytes.is_empty());
+    h.advance(SECOND - 1);
+    assert!(h.read(stream).bytes.is_empty());
+    h.advance(1);
+
+    let reply = h.reply(stream);
+    assert_eq!(reply.status, 408);
+    assert_eq!(reply.header("content-length"), Some("0"));
+    assert_eq!(reply.header("date"), Some(DATE));
+    assert_eq!(reply.frames, [frame::HEADERS]);
+    // The client is asked to send no more; the response itself is complete,
+    // so nothing is reset.
+    assert_eq!(h.stops(stream), [H3_NO_ERROR]);
+    assert!(h.resets(stream).is_empty());
+    assert!(h.script().requests.is_empty());
+    assert!(h.script().closed.is_empty());
+    assert_eq!(h.carrier.open_requests(), 0);
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.expect_open();
+}
+
+#[test]
+fn a_request_body_that_stops_arriving_is_answered_408() {
+    let config = H3Config {
+        request_idle_timeout: 5 * SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let mut wire = request("POST", "/echo", &[("content-length", "10")]);
+    wire.extend(data(b"12345"));
+    let stream = h.begin(&wire);
+    h.advance(4 * SECOND);
+    // One more byte of the body, split from its frame header.
+    h.write(stream, &[0x00, 0x05]);
+    h.advance(4 * SECOND);
+    h.write(stream, b"6");
+    h.advance(4 * SECOND);
+    assert!(h.read(stream).bytes.is_empty());
+    h.advance(SECOND);
+    assert_eq!(h.reply(stream).status, 408);
+    assert_eq!(h.stops(stream), [H3_NO_ERROR]);
+    assert!(h.script().requests.is_empty());
+    h.expect_open();
+}
+
+#[test]
+fn a_stream_that_is_opened_and_stays_silent_is_answered_408() {
+    let config = H3Config {
+        request_idle_timeout: 5 * SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let stream = h.open();
+    h.drive();
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 5 * SECOND));
+    h.advance(5 * SECOND);
+    assert_eq!(h.reply(stream).status, 408);
+    h.expect_open();
+}
+
+#[test]
+fn each_stream_has_its_own_deadline() {
+    let config = H3Config {
+        request_idle_timeout: 10 * SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let start = h.now;
+    let wire = get("/hello");
+    let first = h.begin(&wire[..3]);
+    h.advance(3 * SECOND);
+    let second = h.begin(&wire[..3]);
+    h.advance(3 * SECOND);
+    let third = h.begin(&wire[..3]);
+    assert_eq!(h.carrier.next_timeout(), Some(start + 10 * SECOND));
+    // The second completes in time.
+    h.write(second, &wire[3..]);
+    h.finish(second);
+    assert_eq!(h.reply(second).status, 200);
+
+    h.advance(4 * SECOND);
+    assert_eq!(h.reply(first).status, 408);
+    assert!(h.read(third).bytes.is_empty());
+    assert_eq!(h.carrier.next_timeout(), Some(start + 16 * SECOND));
+    h.advance(6 * SECOND);
+    assert_eq!(h.reply(third).status, 408);
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.expect_open();
+}
+
+#[test]
+fn no_timer_runs_for_a_request_the_handler_holds() {
+    let config = H3Config {
+        request_idle_timeout: SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let waiting = h.send(&get("/later"));
+    let streaming = h.send(&get("/events"));
+    let tunnel = h.begin(&connect("/tunnel"));
+    let held = h.begin(&connect("/later"));
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.advance(1000 * SECOND);
+    assert_eq!(h.carrier.open_requests(), 4);
+    assert!(h.script().closed.is_empty());
+    for stream in [waiting, streaming, tunnel, held] {
+        assert!(h.resets(stream).is_empty() && h.stops(stream).is_empty());
+    }
+    h.expect_open();
+}
+
+#[test]
+fn a_timeout_too_long_to_count_means_no_timer() {
+    let config = H3Config {
+        request_idle_timeout: Nanos::MAX,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let wire = get("/hello");
+    let stream = h.begin(&wire[..3]);
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.advance(1_000_000 * SECOND);
+    h.write(stream, &wire[3..]);
+    h.finish(stream);
+    assert_eq!(h.reply(stream).status, 200);
+}
+
+#[test]
+fn the_next_timeout_is_the_earlier_of_the_carriers_and_the_handlers() {
+    let config = H3Config {
+        request_idle_timeout: 10 * SECOND,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let stream = h.begin(&get("/hello")[..3]);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 10 * SECOND));
+    h.carrier.handler_mut().timer = Some(h.now + 3 * SECOND);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 3 * SECOND));
+    h.carrier.handler_mut().timer = Some(h.now + 30 * SECOND);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 10 * SECOND));
+    // The carrier's timer coming due is no reason to call the handler.
+    h.advance(10 * SECOND);
+    assert_eq!(h.reply(stream).status, 408);
+    assert!(h.script().ticks.is_empty());
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 20 * SECOND));
+    h.advance(20 * SECOND);
+    assert_eq!(h.script().ticks, [h.now]);
+}
+
+#[test]
+fn what_the_handler_asks_for_at_a_tick_is_done() {
+    let mut h = Harness::new();
+    let waiting = h.send(&get("/later"));
+    h.carrier.handler_mut().timer = Some(h.now + SECOND);
+    h.carrier.handler_mut().at_tick = vec![respond(waiting, "at last")];
+    h.advance(SECOND);
+    assert_eq!(h.reply(waiting).text(), "at last");
+    assert_eq!(h.script().ticks.len(), 1);
+}
+
+// The limits on streams.
+
+#[test]
+fn request_streams_beyond_the_limit_are_refused() {
+    let config = H3Config {
+        max_request_streams: 3,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let open: Vec<StreamId> = (0..3).map(|_| h.send(&get("/later"))).collect();
+    assert_eq!(h.carrier.open_requests(), 3);
+
+    // One more is refused on sight, with the code that says nothing was
+    // done with it.
+    let extra = h.open();
+    h.drive();
+    assert_eq!(h.resets(extra), [H3_REQUEST_REJECTED]);
+    assert_eq!(h.stops(extra), [H3_REQUEST_REJECTED]);
+    assert!(h.client.write(extra, &get("/hello")).is_err());
+    h.drive();
+    assert_eq!(h.script().requests.len(), 3);
+    assert_eq!(h.carrier.open_requests(), 3);
+    h.expect_open();
+
+    // When one ends there is room again.
+    h.deliver(vec![respond(open[0], "done")]);
+    assert_eq!(h.reply(open[0]).text(), "done");
+    let again = h.send(&get("/hello"));
+    assert_eq!(h.reply(again).text(), "hello");
+    assert!(h.script().closed.is_empty());
+    h.expect_open();
+}
+
+#[test]
+fn requests_still_arriving_have_a_limit_of_their_own() {
+    let config = H3Config {
+        max_partial_requests: 2,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    // Requests the handler holds do not count.
+    for _ in 0..5 {
+        h.send(&get("/later"));
+    }
+    let first = h.begin(&request("POST", "/echo", &[]));
+    let second = h.begin(&request("POST", "/echo", &[]));
+    let third = h.begin(&[]);
+    assert_eq!(h.resets(third), [H3_REQUEST_REJECTED]);
+    assert_eq!(h.stops(third), [H3_REQUEST_REJECTED]);
+    assert!(h.resets(first).is_empty() && h.resets(second).is_empty());
+
+    // One of them completing makes room.
+    h.finish(first);
+    assert_eq!(h.reply(first).status, 200);
+    let fourth = h.begin(&request("POST", "/echo", &[]));
+    assert!(h.resets(fourth).is_empty());
+    h.finish(fourth);
+    h.finish(second);
+    assert_eq!(h.reply(fourth).status, 200);
+    assert_eq!(h.reply(second).status, 200);
+    h.expect_open();
+}
+
+#[test]
+fn a_transport_with_one_stream_cannot_carry_http3() {
+    let (mut client, mut server) = MemConn::pair_single();
+    let mut gateway = Recorder::new();
+    let mut carrier = H3Carrier::new(Script::default(), H3Config::default());
+    carrier.drive(&mut server, &mut gateway, 0);
+    assert!(carrier.is_done());
+    assert!(matches!(
+        client.events().last(),
+        Some(ConnEvent::Closed {
+            reason: CloseReason::Peer {
+                code: H3_INTERNAL_ERROR,
+                ..
+            }
+        })
+    ));
+}
+
+// Shutdown.
+
+#[test]
+fn shutting_down_an_idle_connection_sends_goaway_and_closes() {
+    let mut h = Harness::new();
+    assert_eq!(h.roundtrip(&get("/hello")).status, 200);
+    assert!(!h.carrier.is_shutting_down());
+    h.carrier.shutdown();
+    assert!(h.carrier.is_shutting_down());
+    // Nothing is written until the carrier is driven, which it asks for.
+    assert_eq!(h.carrier.next_timeout(), Some(0));
+    assert!(!h.carrier.is_done());
+    h.drive();
+    assert!(h.carrier.is_done());
+    assert_eq!(h.carrier.next_timeout(), None);
+
+    // GOAWAY names the first request stream that was not served: one
+    // request was, on stream 0.
+    let sent = control_frames(&mut h);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, frame::SETTINGS);
+    assert_eq!(sent[1], (frame::GOAWAY, vec![0x04]));
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+}
+
+#[test]
+fn shutting_down_before_any_request_names_stream_zero() {
+    let mut h = Harness::new();
+    h.carrier.shutdown();
+    h.carrier.shutdown();
+    h.drive();
+    let sent = control_frames(&mut h);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], (frame::GOAWAY, vec![0x00]));
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+    assert!(h.carrier.is_done());
+}
+
+#[test]
+fn shutting_down_lets_open_exchanges_finish_and_refuses_new_ones() {
+    let mut h = Harness::new();
+    let waiting = h.send(&get("/later"));
+    let streaming = h.send(&get("/events"));
+    h.carrier.shutdown();
+    h.drive();
+    assert!(!h.carrier.is_done());
+    assert_eq!(h.carrier.next_timeout(), None);
+    let sent = control_frames(&mut h);
+    assert_eq!(sent[1], (frame::GOAWAY, vec![0x08]));
+
+    // A request the client sent before it saw the GOAWAY is refused, with
+    // the code that tells it the request may be sent again elsewhere.
+    let late = h.begin(&get("/hello"));
+    assert_eq!(late, StreamId(8));
+    assert_eq!(h.resets(late), [H3_REQUEST_REJECTED]);
+    assert_eq!(h.stops(late), [H3_REQUEST_REJECTED]);
+    assert_eq!(h.script().requests.len(), 2);
+
+    // The exchanges that were open are carried through.
+    h.deliver(vec![respond(waiting, "served")]);
+    assert_eq!(h.reply(waiting).text(), "served");
+    assert!(!h.carrier.is_done());
+    assert!(h.closed().is_none());
+    h.deliver(vec![
+        HttpOut::Data {
+            stream: streaming.0,
+            data: Bytes::from_static(b"last event"),
+        },
+        HttpOut::End {
+            stream: streaming.0,
+        },
+    ]);
+    // With the last of them over, the connection is closed without error.
+    assert!(h.carrier.is_done());
+    assert_eq!(h.reply(streaming).text(), "last event");
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+    assert!(h.script().closed.is_empty());
+    // Only one GOAWAY was sent.
+    assert_eq!(control_frames(&mut h).len(), 2);
+}
+
+#[test]
+fn shutting_down_waits_for_a_response_the_client_is_slow_to_read() {
+    let mut h = Harness::new();
+    h.client.set_window(500);
+    let stream = h.send(&get("/big?n=20000"));
+    h.carrier.shutdown();
+    h.drive();
+    assert!(!h.carrier.is_done());
+    let reply = h.reply(stream);
+    assert_eq!(reply.body, pattern(20_000));
+    assert!(h.carrier.is_done());
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+}
+
+#[test]
+fn shutting_down_counts_streams_that_were_refused_as_seen() {
+    let config = H3Config {
+        max_request_streams: 1,
+        ..H3Config::default()
+    };
+    let mut h = Harness::with(config);
+    let waiting = h.send(&get("/later"));
+    let refused = h.begin(&get("/hello"));
+    assert_eq!(h.resets(refused), [H3_REQUEST_REJECTED]);
+    h.carrier.shutdown();
+    h.drive();
+    // Streams 0 and 4 were seen. What became of each the client knows from
+    // the stream itself.
+    assert_eq!(control_frames(&mut h)[1], (frame::GOAWAY, vec![0x08]));
+    h.deliver(vec![respond(waiting, "served")]);
+    assert!(h.carrier.is_done());
+    assert_eq!(h.reply(waiting).text(), "served");
+}
+
+#[test]
+fn shutting_down_before_the_control_stream_exists_still_closes() {
+    let mut h = Harness::bare(H3Config::default());
+    h.server.set_max_streams(0);
+    h.drive();
+    h.carrier.shutdown();
+    h.drive();
+    assert!(h.carrier.is_done());
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+}
+
+#[test]
+fn shutting_down_a_connection_that_is_over_does_nothing() {
+    let mut h = Harness::new();
+    h.client.close(H3_NO_ERROR, b"bye");
+    h.drive();
+    assert!(h.carrier.is_done());
+    h.carrier.shutdown();
+    assert!(!h.carrier.is_shutting_down());
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.drive();
+    assert!(h.carrier.is_done());
+}
+
+#[test]
+fn a_tunnel_keeps_a_connection_that_is_shutting_down_open_until_it_ends() {
+    let mut h = Harness::new();
+    let tunnel = h.begin(&connect("/tunnel"));
+    h.carrier.shutdown();
+    h.drive();
+    h.advance(3600 * SECOND);
+    assert!(!h.carrier.is_done());
+    // The tunnel still works.
+    h.write(tunnel, &data(b"still here"));
+    assert_eq!(h.script().tunnel[&tunnel.0], b"still here");
+    h.write(tunnel, &data(b"bye"));
+    assert!(h.carrier.is_done());
+    assert_eq!(h.read(tunnel).tail, Tail::Finished);
+    assert_eq!(h.closed(), Some((H3_NO_ERROR, String::new())));
+}

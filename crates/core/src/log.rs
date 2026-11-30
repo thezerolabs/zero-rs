@@ -1,0 +1,191 @@
+//! The log backend interface.
+
+use crate::error::LogError;
+use crate::ids::Lsn;
+
+/// A batch of record payloads laid end to end in one buffer.
+///
+/// The engine fills one of these for each group commit, so a whole batch
+/// reaches the log as a single write.
+#[derive(Clone, Debug, Default)]
+pub struct Records {
+    bytes: Vec<u8>,
+    ends: Vec<u32>,
+}
+
+impl Records {
+    /// An empty batch.
+    pub fn new() -> Records {
+        Records::default()
+    }
+
+    /// Removes every record and keeps the buffers.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// The number of records.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether there are no records.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// The total size of all payloads in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The size of the batch once every record carries a four-byte length in
+    /// front of it, which is how a log stores it. Logs state their limit in
+    /// this measure; see [`Log::max_batch`].
+    pub fn framed_len(&self) -> usize {
+        self.bytes.len() + 4 * self.ends.len()
+    }
+
+    /// Appends one record whose payload is written by `fill`.
+    pub fn push_with(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
+        fill(&mut self.bytes);
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    /// Appends one record with the given payload.
+    pub fn push(&mut self, payload: &[u8]) {
+        self.bytes.extend_from_slice(payload);
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    /// Removes the last record. Used when a command is rejected after its
+    /// record was started.
+    pub fn pop(&mut self) {
+        if self.ends.pop().is_some() {
+            let end = self.ends.last().copied().unwrap_or(0) as usize;
+            self.bytes.truncate(end);
+        }
+    }
+
+    /// The payload of record `i`.
+    pub fn get(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.bytes[start..self.ends[i] as usize]
+    }
+
+    /// The payloads in order.
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(move |i| self.get(i))
+    }
+}
+
+/// An append-only log for one partition.
+///
+/// The contract every backend keeps:
+///
+/// * Records get consecutive positions starting at 1.
+/// * `poll_append` returns `Ok` only when every record of the batch is
+///   durable: it survives a crash or power loss.
+/// * After a write or a sync fails, the log is stopped. Every later append
+///   fails with [`LogError::Stopped`]. The sync is never retried, because a
+///   retry can report success for data that was lost.
+/// * Opening a log cuts off a torn tail: a last batch that is incomplete or
+///   fails its checksum. Damage anywhere else is an error.
+pub trait Log: Send + 'static {
+    /// The position of the last durable record, or zero for an empty log.
+    fn last(&self) -> Lsn;
+
+    /// The position of the first record still held, or `last() + 1` if none.
+    fn first(&self) -> Lsn;
+
+    /// The largest batch an append may hold, as [`Records::framed_len`]. A
+    /// bigger batch is turned down without being written and without
+    /// stopping the log.
+    fn max_batch(&self) -> usize {
+        1 << 30
+    }
+
+    /// Starts appending `records` after the current end and syncing them.
+    /// They get the positions `last() + 1` onwards. Only one append may be in
+    /// flight; a second call before the first completes returns
+    /// [`LogError::Busy`].
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError>;
+
+    /// The outcome of the append in flight: `None` while it is pending, then
+    /// once `Some(Ok(last))` with the new last durable position, or the error.
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>>;
+
+    /// Calls `visit` with each durable record from `from` onwards, in order.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the visitor is spelled out for implementations to copy"
+    )]
+    fn replay(
+        &mut self,
+        from: Lsn,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError>;
+
+    /// Lets the log drop storage that only holds records before `lsn`. The
+    /// log may keep more than asked.
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError>;
+
+    /// A reader for another thread: outbox, sinks and projections follow the
+    /// log with one of these.
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError>;
+}
+
+/// Reads durable records from another thread than the writer's.
+pub trait LogReader: Send + 'static {
+    /// The last durable position, as of now.
+    fn last(&self) -> Lsn;
+
+    /// Calls `visit` with up to `max` durable records starting at `from`.
+    /// Returns the position after the last record visited, which is `from`
+    /// if there was nothing to read.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the visitor is spelled out for implementations to copy"
+    )]
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError>;
+
+    /// Lets the log drop storage that only holds records before `lsn`, the
+    /// same as [`Log::release_before`], but from this reader's thread, so
+    /// that removing files never holds up the writer.
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_push_get_pop() {
+        let mut r = Records::new();
+        r.push(b"one");
+        r.push_with(|b| b.extend_from_slice(b"three"));
+        r.push(b"");
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.byte_len(), 8);
+        assert_eq!(r.framed_len(), 20);
+        assert_eq!(
+            r.iter().collect::<Vec<_>>(),
+            vec![&b"one"[..], b"three", b""]
+        );
+        r.pop();
+        r.pop();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.get(0), b"one");
+        assert_eq!(r.byte_len(), 3);
+        r.pop();
+        r.pop();
+        assert!(r.is_empty());
+        assert_eq!(r.byte_len(), 0);
+    }
+}

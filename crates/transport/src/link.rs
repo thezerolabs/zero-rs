@@ -1,0 +1,344 @@
+//! What the single-stream transports share: the interface an event loop
+//! drives them through, their buffer limits and their event bookkeeping.
+
+use zr_core::Nanos;
+use zr_gateway::{CloseReason, ConnEvent, Connection, StreamId};
+
+/// A connection carried by one ordered byte stream, such as a TCP socket.
+///
+/// The event loop owns the socket and this object owns everything else. The
+/// loop hands in what it read with [`feed`](ByteLink::feed), takes what to
+/// write with [`take_output`](ByteLink::take_output), and lets a carrier use
+/// the object through [`Connection`]. Nothing here blocks or does I/O.
+///
+/// One round of the loop, for one connection:
+///
+/// 1. While the socket is readable and [`read_paused`](ByteLink::read_paused)
+///    is false, read and call `feed`. On end of stream call
+///    [`feed_eof`](ByteLink::feed_eof); on a socket error call
+///    [`fail`](ByteLink::fail).
+/// 2. Drive the carrier.
+/// 3. While [`has_output`](ByteLink::has_output), call `take_output` and write
+///    the bytes to the socket.
+/// 4. If [`wants_write_shutdown`](ByteLink::wants_write_shutdown), shut down
+///    the sending side of the socket, once. If
+///    [`wants_shutdown`](ByteLink::wants_shutdown), close the socket and drop
+///    the connection.
+///
+/// Taking output makes room, and room is reported to a waiting writer as an
+/// event. So when step 3 took bytes, drive the carrier again before the loop
+/// goes to sleep.
+pub trait ByteLink: Connection {
+    /// Hands in bytes read from the socket.
+    ///
+    /// `now` is the monotonic time. The byte links keep no timers, so it is
+    /// not used today; it is part of the call so that they can.
+    fn feed(&mut self, data: &[u8], now: Nanos);
+
+    /// Says the peer ended its side of the socket: a read returned zero.
+    fn feed_eof(&mut self);
+
+    /// Says the socket failed. The connection closes with
+    /// [`CloseReason::Failed`] carrying `reason`, and pending output is
+    /// dropped because it can no longer be sent.
+    fn fail(&mut self, reason: &str);
+
+    /// Appends up to `max` bytes to `out` for the event loop to write to the
+    /// socket. Returns how many were appended.
+    ///
+    /// Bytes handed out are gone from the link. If the socket takes only part
+    /// of them, the event loop keeps the rest.
+    fn take_output(&mut self, out: &mut Vec<u8>, max: usize) -> usize;
+
+    /// Whether [`take_output`](ByteLink::take_output) has something to give.
+    fn has_output(&self) -> bool;
+
+    /// Whether the connection is over and everything has been handed out, so
+    /// the socket should now be closed.
+    fn wants_shutdown(&self) -> bool;
+
+    /// Whether the event loop should stop reading the socket for now: the
+    /// receive buffer is full because the carrier is not reading.
+    ///
+    /// A link fed well past a full buffer fails the connection instead of
+    /// growing without limit.
+    fn read_paused(&self) -> bool;
+
+    /// Whether the sending side of the socket should now be shut down while
+    /// the receiving side stays open: this side finished its stream and
+    /// everything written has been handed out.
+    ///
+    /// It stays true once it is, so the event loop acts on it once. Links
+    /// that mark the end of their stream in the bytes themselves, as TLS
+    /// does, never ask for this.
+    fn wants_write_shutdown(&self) -> bool {
+        false
+    }
+}
+
+/// Buffer limits of a byte link.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LinkLimits {
+    /// How many received bytes the link holds for a carrier that is not
+    /// reading before [`ByteLink::read_paused`] turns true.
+    pub recv: usize,
+    /// How many written bytes the link holds for the socket. A write that
+    /// would go past this is cut short.
+    pub send: usize,
+}
+
+impl LinkLimits {
+    /// The default for both limits: 256 KiB.
+    pub const DEFAULT: usize = 256 * 1024;
+
+    /// The same limits with zero raised to one byte, so that a link can
+    /// always make progress.
+    pub(crate) fn usable(self) -> LinkLimits {
+        LinkLimits {
+            recv: self.recv.max(1),
+            send: self.send.max(1),
+        }
+    }
+
+    /// The length at which a receive buffer stops being fed and fails the
+    /// connection. It leaves room for one more read past the pause mark.
+    pub(crate) fn hard_recv(self) -> usize {
+        self.recv.saturating_add(self.recv.max(64 * 1024))
+    }
+}
+
+impl Default for LinkLimits {
+    fn default() -> LinkLimits {
+        LinkLimits {
+            recv: LinkLimits::DEFAULT,
+            send: LinkLimits::DEFAULT,
+        }
+    }
+}
+
+/// The reason given when a link is fed past its hard receive limit.
+pub(crate) const OVERRUN: &str = "receive buffer overrun";
+
+/// The pending events of a single-stream connection.
+///
+/// Events are flags, not a queue, so they take the same memory however busy
+/// the connection is. They are handed out in a fixed order: connected,
+/// readable, writable, closed.
+#[derive(Debug)]
+pub(crate) struct Signals {
+    connected: bool,
+    readable: bool,
+    writable: bool,
+    closed: Option<CloseReason>,
+    over: bool,
+    reader_armed: bool,
+    writer_waiting: bool,
+}
+
+impl Signals {
+    /// No events pending, and the first data will be reported.
+    pub(crate) fn new() -> Signals {
+        Signals {
+            connected: false,
+            readable: false,
+            writable: false,
+            closed: None,
+            over: false,
+            reader_armed: true,
+            writer_waiting: false,
+        }
+    }
+
+    /// The handshake finished.
+    pub(crate) fn connected(&mut self) {
+        if !self.ended() {
+            self.connected = true;
+        }
+    }
+
+    /// There is something to read, or the stream reached its end. Reported
+    /// only if the reader has seen everything that came before.
+    pub(crate) fn data_ready(&mut self) {
+        if self.reader_armed && !self.ended() {
+            self.reader_armed = false;
+            self.readable = true;
+        }
+    }
+
+    /// A read found nothing. The next arrival is reported again.
+    pub(crate) fn read_blocked(&mut self) {
+        self.reader_armed = true;
+        self.readable = false;
+    }
+
+    /// A write took fewer bytes than offered.
+    pub(crate) fn write_short(&mut self) {
+        self.writer_waiting = true;
+    }
+
+    /// Whether a writer is waiting for room.
+    pub(crate) fn writer_waiting(&self) -> bool {
+        self.writer_waiting
+    }
+
+    /// There is room to write again. Reported only to a waiting writer.
+    pub(crate) fn room(&mut self) {
+        if self.writer_waiting && !self.ended() {
+            self.writer_waiting = false;
+            self.writable = true;
+        }
+    }
+
+    /// The connection is over. Only the first reason counts.
+    pub(crate) fn close(&mut self, reason: CloseReason) {
+        if !self.ended() {
+            self.closed = Some(reason);
+        }
+    }
+
+    /// Whether the close has been decided, reported or not.
+    fn ended(&self) -> bool {
+        self.over || self.closed.is_some()
+    }
+
+    /// The next event to hand to the carrier.
+    pub(crate) fn poll(&mut self) -> Option<ConnEvent> {
+        if self.over {
+            return None;
+        }
+        if self.connected {
+            self.connected = false;
+            return Some(ConnEvent::Connected);
+        }
+        if self.readable {
+            self.readable = false;
+            return Some(ConnEvent::Readable {
+                stream: StreamId::SINGLE,
+            });
+        }
+        if self.writable {
+            self.writable = false;
+            return Some(ConnEvent::Writable {
+                stream: StreamId::SINGLE,
+            });
+        }
+        if let Some(reason) = self.closed.take() {
+            self.over = true;
+            return Some(ConnEvent::Closed { reason });
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(sig: &mut Signals) -> Vec<ConnEvent> {
+        std::iter::from_fn(|| sig.poll()).collect()
+    }
+
+    const READABLE: ConnEvent = ConnEvent::Readable {
+        stream: StreamId::SINGLE,
+    };
+    const WRITABLE: ConnEvent = ConnEvent::Writable {
+        stream: StreamId::SINGLE,
+    };
+
+    #[test]
+    fn readable_is_reported_once_until_the_reader_blocks() {
+        let mut sig = Signals::new();
+        sig.data_ready();
+        sig.data_ready();
+        assert_eq!(drain(&mut sig), vec![READABLE]);
+        sig.data_ready();
+        assert!(drain(&mut sig).is_empty());
+        sig.read_blocked();
+        sig.data_ready();
+        assert_eq!(drain(&mut sig), vec![READABLE]);
+    }
+
+    #[test]
+    fn a_blocked_read_withdraws_a_stale_readable() {
+        let mut sig = Signals::new();
+        sig.data_ready();
+        sig.read_blocked();
+        assert!(drain(&mut sig).is_empty());
+        sig.data_ready();
+        assert_eq!(drain(&mut sig), vec![READABLE]);
+    }
+
+    #[test]
+    fn writable_is_reported_only_to_a_waiting_writer() {
+        let mut sig = Signals::new();
+        sig.room();
+        assert!(drain(&mut sig).is_empty());
+        sig.write_short();
+        assert!(sig.writer_waiting());
+        sig.room();
+        sig.room();
+        assert_eq!(drain(&mut sig), vec![WRITABLE]);
+        assert!(!sig.writer_waiting());
+    }
+
+    #[test]
+    fn events_come_in_a_fixed_order_and_closed_is_last() {
+        let mut sig = Signals::new();
+        sig.write_short();
+        sig.room();
+        sig.data_ready();
+        sig.connected();
+        sig.close(CloseReason::Local);
+        sig.close(CloseReason::TimedOut);
+        assert_eq!(
+            drain(&mut sig),
+            vec![
+                ConnEvent::Connected,
+                READABLE,
+                WRITABLE,
+                ConnEvent::Closed {
+                    reason: CloseReason::Local
+                }
+            ]
+        );
+        sig.read_blocked();
+        sig.data_ready();
+        sig.write_short();
+        sig.room();
+        sig.connected();
+        sig.close(CloseReason::TimedOut);
+        assert!(drain(&mut sig).is_empty());
+    }
+
+    #[test]
+    fn nothing_new_is_raised_once_the_close_is_decided() {
+        let mut sig = Signals::new();
+        sig.write_short();
+        sig.close(CloseReason::Failed("gone".into()));
+        sig.data_ready();
+        sig.room();
+        sig.connected();
+        assert_eq!(
+            drain(&mut sig),
+            vec![ConnEvent::Closed {
+                reason: CloseReason::Failed("gone".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn limits_default_to_256_kib_and_never_reach_zero() {
+        let limits = LinkLimits::default();
+        assert_eq!(limits.recv, 256 * 1024);
+        assert_eq!(limits.send, 256 * 1024);
+        assert_eq!(limits.hard_recv(), 512 * 1024);
+        let tiny = LinkLimits { recv: 0, send: 0 }.usable();
+        assert_eq!(tiny, LinkLimits { recv: 1, send: 1 });
+        assert_eq!(tiny.hard_recv(), 1 + 64 * 1024);
+        let huge = LinkLimits {
+            recv: usize::MAX,
+            send: 1,
+        };
+        assert_eq!(huge.hard_recv(), usize::MAX);
+    }
+}

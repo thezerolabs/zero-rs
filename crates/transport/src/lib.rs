@@ -1,0 +1,45 @@
+//! TLS over TCP and QUIC as state machines with no I/O inside, behind the gateway connection interface.
+//!
+//! An event loop owns the sockets. It feeds the objects in this crate the
+//! bytes and datagrams it reads, and takes from them what to send. Protocol
+//! code sees every transport the same way, as a
+//! [`zr_gateway::Connection`]:
+//!
+//! - [`TcpLink`]: plain TCP. One stream, the bytes as they are.
+//! - [`TlsLink`] and [`TlsClientLink`]: TLS over TCP, server and client side.
+//!   One stream.
+//! - [`QuicEndpoint`]: QUIC, as server, client or both. It holds every
+//!   connection made through one UDP socket; each is a [`QuicConn`] with
+//!   many streams.
+//!
+//! The three single-stream transports are driven through [`ByteLink`]; the
+//! QUIC endpoint has its own calls, described on [`QuicEndpoint`].
+//!
+//! Nothing here opens a socket or a file, starts a thread or waits. Time is
+//! passed in as [`zr_core::Nanos`], so the same code runs in production, in
+//! tests and in a simulator. Every buffer and queue has a limit, and input
+//! from the network, however malformed, ends at worst in a closed
+//! connection.
+//!
+//! The TLS configurations for all of this come from [`server_config`],
+//! [`client_config`] and [`insecure_client_config`]. The TLS library itself
+//! is re-exported as [`rustls`], and its certificate and key types as
+//! [`pki_types`].
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod buffer;
+mod error;
+mod link;
+mod quic;
+mod tcp;
+mod tls;
+
+pub use error::TransportError;
+pub use link::{ByteLink, LinkLimits};
+pub use quic::{QuicConfig, QuicConn, QuicEndpoint, QuicHandle, Transmit};
+pub use rustls;
+pub use rustls::pki_types;
+pub use tcp::TcpLink;
+pub use tls::{TlsClientLink, TlsLink, client_config, insecure_client_config, server_config};

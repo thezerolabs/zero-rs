@@ -1,0 +1,68 @@
+//! The runtime: one thread per partition, and everything around them.
+//!
+//! A [`Runtime`] opens the partitions of an application, gives each its own
+//! thread and its own log, and runs the followers that take snapshots, feed
+//! views and deliver to sinks. It is what an embedding program starts, and
+//! what the server is built on.
+//!
+//! ```
+//! # use zr_testkit::ledger::{Command, Ledger, Query};
+//! use zero_rs_runtime::{Outcome, Runtime};
+//!
+//! let runtime = Runtime::builder(Ledger::default()).memory().start().unwrap();
+//! let handle = runtime.handle();
+//!
+//! let outcome = handle.command("alice", Command::Deposit(5)).wait();
+//! assert!(matches!(outcome, Outcome::Accepted { .. }));
+//!
+//! let outcome = handle.query("alice", Query::Balance).wait();
+//! assert!(matches!(outcome, Outcome::Answer { .. }));
+//! runtime.shutdown();
+//! ```
+//!
+//! # Threads
+//!
+//! * One thread per partition. It owns the partition's engine and is the
+//!   only writer of its log. It never blocks: requests reach it through a
+//!   bounded queue, and when the queue is full the sender is refused.
+//! * Follower threads. They read the log behind the partitions and do the
+//!   work that may take time: snapshots, views, sinks.
+//! * One blob worker, when a blob store is configured.
+//!
+//! Callers are either threads of the embedding program, which use a
+//! [`Handle`], or threads that own connections, which use an [`EdgePort`].
+//!
+//! # What a caller can rely on
+//!
+//! * Every request gets exactly one answer, whatever happens: an outcome
+//!   from the engine, or a refusal that says why not.
+//! * An answer to a command is given only after its facts are durable.
+//! * A partition whose log fails stops and stays stopped. Its requests are
+//!   refused from then on, and [`Runtime::health`] says so.
+//! * Nothing queues without bound. A slow subscriber is cut off and told so
+//!   rather than held for.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod blob;
+mod config;
+mod edge;
+mod error;
+mod follow;
+mod partition;
+mod request;
+mod runtime;
+mod shared;
+mod slot;
+mod storage;
+mod stream;
+
+pub use config::RuntimeConfig;
+pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
+pub use error::RuntimeError;
+pub use runtime::{Builder, Handle, Health, Runtime, View};
+pub use slot::Call;
+pub use storage::{DirStorage, Storage};
+pub use stream::{Next, Subscription, TimedOut};
+pub use zr_engine::{Durability, EngineConfig, EngineStats, Outcome};

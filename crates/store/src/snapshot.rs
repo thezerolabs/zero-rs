@@ -1,0 +1,519 @@
+//! Snapshots kept as files, one file per snapshot.
+//!
+//! # Files
+//!
+//! A snapshot taken at position `P` is the file `snap-<P>.snap`, where `<P>`
+//! is the position as twenty decimal digits, padded with zeros, so that the
+//! names sort in the order of the positions. While a snapshot is being
+//! written it is called `snap-<P>.tmp`. The store touches no other file in
+//! its directory.
+//!
+//! # Format
+//!
+//! All numbers are little-endian. A snapshot file is a 32-byte header
+//! followed by the snapshot's bytes.
+//!
+//! | Bytes  | Field                                           |
+//! |--------|-------------------------------------------------|
+//! | 0..4   | magic, the ASCII letters `ZRSS`                 |
+//! | 4..8   | format version, `1`                             |
+//! | 8..16  | position the snapshot was taken at              |
+//! | 16..24 | payload length in bytes                         |
+//! | 24..28 | CRC-32C of the payload                          |
+//! | 28..32 | CRC-32C of bytes 0..28                          |
+//! | 32..   | payload                                         |
+//!
+//! The file is exactly `32 + payload length` bytes long.
+//!
+//! # Saving
+//!
+//! `save` writes the temporary file, syncs it, renames it to its final name
+//! and syncs the directory. Only then does it remove the snapshots beyond
+//! the number to keep, oldest first. A crash at any moment therefore leaves
+//! the previous newest snapshot or the new one, never neither. Removing old
+//! snapshots is best effort: one that could not be removed is tried again
+//! after the next save.
+//!
+//! # Reading
+//!
+//! `latest` tries the files from the newest position down and returns the
+//! first that is intact. A file is damaged when it is shorter than a header,
+//! its magic or header checksum is wrong, the position in its header is not
+//! the one in its name, its length does not match its header, or its payload
+//! fails its checksum. A damaged file is skipped and left where it is.
+//!
+//! Two things are not treated as damage, because skipping past a snapshot
+//! that may be good is worse than stopping: a header that checks out but
+//! carries a version this code does not know, and a payload longer than the
+//! store's size limit. For those `latest` returns [`StoreError::Corrupt`].
+//!
+//! # Failures
+//!
+//! When any storage operation of a `save` fails, the store stops: that call
+//! and every later `save` and `latest` return an error, and the store does
+//! not touch the disk again. Opening the store again starts from what the
+//! directory really holds. Opening removes temporary files left behind and
+//! syncs the directory, so every snapshot `latest` can return is durable.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::Arc;
+
+use zr_base::crc32c;
+use zr_core::{Lsn, SnapshotStore, StoreError};
+use zr_io::Dir;
+
+use crate::util::{le_u32, le_u64, parse_number, read_full, remove_if_present, stopped, zeroed};
+
+/// The number of snapshots [`FileSnapshotStore::new`] keeps.
+pub const DEFAULT_KEEP: usize = 2;
+
+/// The largest snapshot a store accepts or reads unless told otherwise:
+/// 16 GiB.
+pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 1 << 34;
+
+const MAGIC: [u8; 4] = *b"ZRSS";
+const VERSION: u32 = 1;
+const HEADER: usize = 32;
+
+/// What a file name in the directory is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Snapshot,
+    Temp,
+}
+
+fn snapshot_name(lsn: u64) -> String {
+    format!("snap-{lsn:020}.snap")
+}
+
+fn temp_name(lsn: u64) -> String {
+    format!("snap-{lsn:020}.tmp")
+}
+
+/// The position and kind of a file name the store owns, or `None` for any
+/// other name.
+fn parse_name(name: &str) -> Option<(u64, Kind)> {
+    let rest = name.strip_prefix("snap-")?;
+    let (digits, kind) = if let Some(digits) = rest.strip_suffix(".snap") {
+        (digits, Kind::Snapshot)
+    } else {
+        (rest.strip_suffix(".tmp")?, Kind::Temp)
+    };
+    Some((parse_number(digits)?, kind))
+}
+
+fn header(lsn: u64, payload: &[u8]) -> [u8; HEADER] {
+    let mut header = [0u8; HEADER];
+    header[0..4].copy_from_slice(&MAGIC);
+    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&lsn.to_le_bytes());
+    header[16..24].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    header[24..28].copy_from_slice(&crc32c(payload).to_le_bytes());
+    let crc = crc32c(&header[..28]);
+    header[28..32].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+/// A [`SnapshotStore`] that keeps each snapshot as a file in a directory.
+///
+/// The module documentation describes the files, their format and what a
+/// crash or a damaged file leads to.
+pub struct FileSnapshotStore {
+    dir: Arc<dyn Dir>,
+    keep: usize,
+    max_bytes: u64,
+    /// The positions of the snapshot files in the directory.
+    held: BTreeSet<u64>,
+    failed: bool,
+}
+
+impl FileSnapshotStore {
+    /// Opens the store in `dir`, keeping the newest [`DEFAULT_KEEP`]
+    /// snapshots.
+    pub fn new(dir: Arc<dyn Dir>) -> Result<FileSnapshotStore, StoreError> {
+        FileSnapshotStore::open(dir, DEFAULT_KEEP)
+    }
+
+    /// Opens the store in `dir`, keeping the newest `keep` snapshots.
+    ///
+    /// `keep` must be at least 1; zero is [`StoreError::Invalid`]. Keeping
+    /// more than one lets `latest` fall back to an older snapshot when the
+    /// newest is damaged. Temporary files left by a crash are removed and the
+    /// directory is synced. Snapshots are not read here, and none is removed.
+    pub fn open(dir: Arc<dyn Dir>, keep: usize) -> Result<FileSnapshotStore, StoreError> {
+        if keep == 0 {
+            return Err(StoreError::Invalid(
+                "a snapshot store must keep at least one snapshot".into(),
+            ));
+        }
+        let mut held = BTreeSet::new();
+        for name in dir.list()? {
+            match parse_name(&name) {
+                Some((lsn, Kind::Snapshot)) => {
+                    held.insert(lsn);
+                }
+                Some((_, Kind::Temp)) => remove_if_present(&*dir, &name)?,
+                None => {}
+            }
+        }
+        dir.sync()?;
+        Ok(FileSnapshotStore {
+            dir,
+            keep,
+            max_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
+            held,
+            failed: false,
+        })
+    }
+
+    /// Sets the largest snapshot, in bytes, the store accepts in `save` and
+    /// reads in `latest`. The default is [`DEFAULT_MAX_SNAPSHOT_BYTES`].
+    pub fn set_max_bytes(&mut self, max: u64) {
+        self.max_bytes = max;
+    }
+
+    /// The largest snapshot, in bytes, the store accepts and reads.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// The number of snapshots the store keeps.
+    pub fn keep(&self) -> usize {
+        self.keep
+    }
+
+    /// The positions of the snapshot files in the directory, oldest first.
+    /// A file counts whether or not it is intact.
+    pub fn held(&self) -> Vec<Lsn> {
+        self.held.iter().map(|&lsn| Lsn(lsn)).collect()
+    }
+
+    /// Whether a storage operation has failed, so that the store refuses
+    /// every further call until it is opened again.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Writes the snapshot under its temporary name, makes it durable and
+    /// gives it its final name.
+    fn write(&self, lsn: u64, bytes: &[u8]) -> io::Result<()> {
+        let temp = temp_name(lsn);
+        let mut file = self.dir.create(&temp)?;
+        file.write_at(0, &header(lsn, bytes))?;
+        if !bytes.is_empty() {
+            file.write_at(HEADER as u64, bytes)?;
+        }
+        file.sync()?;
+        drop(file);
+        self.dir.rename(&temp, &snapshot_name(lsn))?;
+        self.dir.sync()
+    }
+
+    /// Removes the oldest snapshots beyond the number to keep. A failure
+    /// leaves the rest for the next save.
+    fn prune(&mut self) {
+        while self.held.len() > self.keep {
+            let Some(&oldest) = self.held.first() else {
+                return;
+            };
+            if remove_if_present(&*self.dir, &snapshot_name(oldest)).is_err() {
+                return;
+            }
+            self.held.remove(&oldest);
+        }
+    }
+
+    /// Reads the snapshot at `lsn`. `None` means the file is damaged or gone.
+    fn read(&self, lsn: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let name = snapshot_name(lsn);
+        let file = match self.dir.open(&name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let len = file.len()?;
+        let mut header = [0u8; HEADER];
+        if len < HEADER as u64 || !read_full(&*file, 0, &mut header)? {
+            return Ok(None);
+        }
+        if header[0..4] != MAGIC || le_u32(&header, 28) != crc32c(&header[..28]) {
+            return Ok(None);
+        }
+        let version = le_u32(&header, 4);
+        if version != VERSION {
+            return Err(StoreError::Corrupt(format!(
+                "snapshot file {name} has format version {version}; this code reads version \
+                 {VERSION}"
+            )));
+        }
+        let payload_len = le_u64(&header, 16);
+        if le_u64(&header, 8) != lsn || payload_len != len - HEADER as u64 {
+            return Ok(None);
+        }
+        if payload_len > self.max_bytes {
+            return Err(StoreError::Corrupt(format!(
+                "snapshot file {name} holds {payload_len} bytes, over the limit of {} bytes",
+                self.max_bytes
+            )));
+        }
+        let Ok(size) = usize::try_from(payload_len) else {
+            return Err(StoreError::Corrupt(format!(
+                "snapshot file {name} holds {payload_len} bytes, more than this machine can \
+                 address"
+            )));
+        };
+        let mut bytes = zeroed(size)?;
+        if !read_full(&*file, HEADER as u64, &mut bytes)? {
+            return Ok(None);
+        }
+        if crc32c(&bytes) != le_u32(&header, 24) {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+}
+
+impl SnapshotStore for FileSnapshotStore {
+    /// Saves a snapshot taken at `lsn` and returns once it is durable.
+    ///
+    /// A position below the newest snapshot file in the directory is
+    /// [`StoreError::Invalid`], as is a snapshot over the size limit; neither
+    /// stops the store. Saving again at the newest position replaces that
+    /// snapshot atomically.
+    fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(stopped("snapshot"));
+        }
+        if let Some(&newest) = self.held.last()
+            && lsn.0 < newest
+        {
+            return Err(StoreError::Invalid(format!(
+                "a snapshot at {lsn} is older than the newest one held, at {newest}"
+            )));
+        }
+        if bytes.len() as u64 > self.max_bytes {
+            return Err(StoreError::Invalid(format!(
+                "a snapshot of {} bytes is over the limit of {} bytes",
+                bytes.len(),
+                self.max_bytes
+            )));
+        }
+        if let Err(e) = self.write(lsn.0, bytes) {
+            self.failed = true;
+            return Err(e.into());
+        }
+        self.held.insert(lsn.0);
+        self.prune();
+        Ok(())
+    }
+
+    /// The newest snapshot that reads back intact, falling back to older
+    /// ones past damaged files. `None` if no file is intact.
+    fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        if self.failed {
+            return Err(stopped("snapshot"));
+        }
+        for &lsn in self.held.iter().rev() {
+            if let Some(bytes) = self.read(lsn)? {
+                return Ok(Some((Lsn(lsn), bytes)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_io::{SimClock, SimDisk};
+
+    fn disk() -> SimDisk {
+        SimDisk::new(11, SimClock::new(0))
+    }
+
+    fn names(dir: &Arc<dyn Dir>) -> Vec<String> {
+        let mut names = dir.list().unwrap();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn names_sort_by_position_and_parse_back() {
+        assert_eq!(snapshot_name(42), "snap-00000000000000000042.snap");
+        assert_eq!(temp_name(42), "snap-00000000000000000042.tmp");
+        assert!(snapshot_name(9) < snapshot_name(10));
+        assert!(snapshot_name(u64::MAX - 1) < snapshot_name(u64::MAX));
+        for lsn in [0, 1, 42, u64::MAX] {
+            assert_eq!(parse_name(&snapshot_name(lsn)), Some((lsn, Kind::Snapshot)));
+            assert_eq!(parse_name(&temp_name(lsn)), Some((lsn, Kind::Temp)));
+        }
+        for other in [
+            "",
+            "snap-",
+            "snap-42.snap",
+            "snap-00000000000000000042",
+            "snap-00000000000000000042.snap.bak",
+            "snap-0000000000000000004x.snap",
+            "snap-99999999999999999999.snap",
+            "view-00000000000000000042.snap",
+            "notes.txt",
+        ] {
+            assert_eq!(parse_name(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn the_header_is_laid_out_as_documented() {
+        let header = header(0x0102_0304_0506_0708, b"abc");
+        assert_eq!(&header[0..4], b"ZRSS");
+        assert_eq!(header[4..8], [1, 0, 0, 0]);
+        assert_eq!(header[8..16], [8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(header[16..24], [3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(header[24..28], crc32c(b"abc").to_le_bytes());
+        assert_eq!(header[28..32], crc32c(&header[..28]).to_le_bytes());
+    }
+
+    #[test]
+    fn keeping_no_snapshot_is_refused() {
+        let disk = disk();
+        assert!(matches!(
+            FileSnapshotStore::open(disk.dir("s"), 0),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(FileSnapshotStore::new(disk.dir("s")).unwrap().keep(), 2);
+    }
+
+    #[test]
+    fn only_the_newest_snapshots_are_kept() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        for lsn in [5u64, 9, 12, 30] {
+            store
+                .save(Lsn(lsn), format!("at {lsn}").as_bytes())
+                .unwrap();
+        }
+        assert_eq!(store.held(), vec![Lsn(12), Lsn(30)]);
+        assert_eq!(names(&dir), vec![snapshot_name(12), snapshot_name(30)]);
+        assert_eq!(store.latest().unwrap(), Some((Lsn(30), b"at 30".to_vec())));
+    }
+
+    #[test]
+    fn an_older_position_is_refused_and_the_same_one_replaces() {
+        let disk = disk();
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        assert!(matches!(
+            store.save(Lsn(9), b"nine"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(!store.is_failed());
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+        store.save(Lsn(10), b"ten again").unwrap();
+        assert_eq!(
+            store.latest().unwrap(),
+            Some((Lsn(10), b"ten again".to_vec()))
+        );
+        assert_eq!(store.held(), vec![Lsn(10)]);
+    }
+
+    #[test]
+    fn a_snapshot_over_the_limit_is_refused() {
+        let disk = disk();
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        assert_eq!(store.max_bytes(), DEFAULT_MAX_SNAPSHOT_BYTES);
+        store.set_max_bytes(4);
+        store.save(Lsn(1), b"four").unwrap();
+        assert!(matches!(
+            store.save(Lsn(2), b"fiver"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(!store.is_failed());
+        assert_eq!(store.latest().unwrap(), Some((Lsn(1), b"four".to_vec())));
+        // A stored snapshot over a lowered limit is reported, not skipped.
+        store.set_max_bytes(3);
+        assert!(matches!(store.latest(), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn opening_removes_temporary_files_and_leaves_other_files_alone() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(3), b"three").unwrap();
+        drop(store);
+        drop(dir.create(&temp_name(7)).unwrap());
+        drop(dir.create("unrelated.txt").unwrap());
+        drop(dir.create("snap-7.snap").unwrap());
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        assert_eq!(
+            names(&dir),
+            vec![
+                snapshot_name(3),
+                "snap-7.snap".to_string(),
+                "unrelated.txt".to_string()
+            ]
+        );
+        assert_eq!(store.held(), vec![Lsn(3)]);
+        assert_eq!(store.latest().unwrap(), Some((Lsn(3), b"three".to_vec())));
+    }
+
+    #[test]
+    fn an_unknown_version_is_reported_and_not_skipped() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        store.save(Lsn(2), b"two").unwrap();
+        let mut newer = header(2, b"two");
+        newer[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let crc = crc32c(&newer[..28]);
+        newer[28..32].copy_from_slice(&crc.to_le_bytes());
+        dir.open(&snapshot_name(2))
+            .unwrap()
+            .write_at(0, &newer)
+            .unwrap();
+        assert!(matches!(store.latest(), Err(StoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn a_file_under_the_wrong_name_is_skipped() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        store.save(Lsn(2), b"two").unwrap();
+        drop(store);
+        dir.rename(&snapshot_name(2), &snapshot_name(8)).unwrap();
+        let mut store = FileSnapshotStore::new(dir).unwrap();
+        assert_eq!(store.held(), vec![Lsn(1), Lsn(8)]);
+        assert_eq!(store.latest().unwrap(), Some((Lsn(1), b"one".to_vec())));
+    }
+
+    #[test]
+    fn a_failed_save_stops_the_store() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        disk.fail_next_syncs(1);
+        assert!(matches!(store.save(Lsn(2), b"two"), Err(StoreError::Io(_))));
+        assert!(store.is_failed());
+        let before = disk.stats();
+        assert!(matches!(
+            store.save(Lsn(3), b"three"),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(store.latest(), Err(StoreError::Io(_))));
+        assert_eq!(
+            disk.stats(),
+            before,
+            "a stopped store leaves the disk alone"
+        );
+        drop(store);
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(1), b"one".to_vec())));
+        assert_eq!(names(&dir), vec![snapshot_name(1)]);
+    }
+}

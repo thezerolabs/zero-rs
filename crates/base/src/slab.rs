@@ -1,0 +1,219 @@
+//! A table of values with stable keys that are never confused after reuse.
+
+/// A key into a [`Slab`]: a slot number and the slot's generation.
+///
+/// A key stops matching once its value is removed, even if the slot is used
+/// again, so a late message for a closed connection cannot reach the
+/// connection that took its place.
+pub type Key = u64;
+
+fn make(index: u32, generation: u32) -> Key {
+    ((generation as u64) << 32) | index as u64
+}
+
+enum Entry<T> {
+    Full { generation: u32, value: T },
+    Free { generation: u32, next: u32 },
+}
+
+const NONE: u32 = u32::MAX;
+
+/// A bounded table of values addressed by [`Key`].
+pub struct Slab<T> {
+    entries: Vec<Entry<T>>,
+    free: u32,
+    len: usize,
+    limit: usize,
+}
+
+impl<T> Slab<T> {
+    /// A table that holds at most `limit` values.
+    pub fn new(limit: usize) -> Slab<T> {
+        Slab {
+            entries: Vec::new(),
+            free: NONE,
+            len: 0,
+            limit: limit.min(NONE as usize - 1),
+        }
+    }
+
+    /// The number of values held.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the table is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the table is at its limit.
+    pub fn is_full(&self) -> bool {
+        self.len >= self.limit
+    }
+
+    /// Stores a value and returns its key, or hands the value back if the
+    /// table is full.
+    pub fn insert(&mut self, value: T) -> Result<Key, T> {
+        if self.is_full() {
+            return Err(value);
+        }
+        let key = self.next_key();
+        self.put(key, value);
+        Ok(key)
+    }
+
+    /// Stores the value `make_value` builds from the key it will get. Returns
+    /// `None`, without calling `make_value`, if the table is full.
+    pub fn insert_with(&mut self, make_value: impl FnOnce(Key) -> T) -> Option<Key> {
+        if self.is_full() {
+            return None;
+        }
+        let key = self.next_key();
+        let value = make_value(key);
+        self.put(key, value);
+        Some(key)
+    }
+
+    /// The key the next insert will get.
+    fn next_key(&self) -> Key {
+        if self.free != NONE {
+            match &self.entries[self.free as usize] {
+                Entry::Free { generation, .. } => make(self.free, *generation),
+                Entry::Full { .. } => unreachable!("free list points at a full slot"),
+            }
+        } else {
+            make(self.entries.len() as u32, 0)
+        }
+    }
+
+    fn put(&mut self, key: Key, value: T) {
+        let index = key as u32;
+        let generation = (key >> 32) as u32;
+        self.len += 1;
+        if (index as usize) < self.entries.len() {
+            if let Entry::Free { next, .. } = self.entries[index as usize] {
+                self.free = next;
+            }
+            self.entries[index as usize] = Entry::Full { generation, value };
+        } else {
+            self.entries.push(Entry::Full { generation, value });
+        }
+    }
+
+    /// The value for `key`, if it is still there.
+    pub fn get(&self, key: Key) -> Option<&T> {
+        match self.entries.get(key as u32 as usize) {
+            Some(Entry::Full { generation, value }) if *generation == (key >> 32) as u32 => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    /// The value for `key`, if it is still there.
+    pub fn get_mut(&mut self, key: Key) -> Option<&mut T> {
+        match self.entries.get_mut(key as u32 as usize) {
+            Some(Entry::Full { generation, value }) if *generation == (key >> 32) as u32 => {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `key` still names a value.
+    pub fn contains(&self, key: Key) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Removes and returns the value for `key`.
+    pub fn remove(&mut self, key: Key) -> Option<T> {
+        let index = key as u32;
+        match self.entries.get(index as usize) {
+            Some(Entry::Full { generation, .. }) if *generation == (key >> 32) as u32 => {}
+            _ => return None,
+        }
+        let generation = (key >> 32) as u32;
+        let old = std::mem::replace(
+            &mut self.entries[index as usize],
+            Entry::Free {
+                generation: generation.wrapping_add(1),
+                next: self.free,
+            },
+        );
+        self.free = index;
+        self.len -= 1;
+        match old {
+            Entry::Full { value, .. } => Some(value),
+            Entry::Free { .. } => unreachable!("checked above"),
+        }
+    }
+
+    /// The keys of every value held, in slot order.
+    pub fn keys(&self) -> Vec<Key> {
+        self.iter().map(|(k, _)| k).collect()
+    }
+
+    /// Every key and value, in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = (Key, &T)> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                Entry::Full { generation, value } => Some((make(i as u32, *generation), value)),
+                Entry::Free { .. } => None,
+            })
+    }
+
+    /// Every key and value, in slot order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (Key, &mut T)> {
+        self.entries
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                Entry::Full { generation, value } => Some((make(i as u32, *generation), value)),
+                Entry::Free { .. } => None,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_do_not_survive_removal() {
+        let mut slab = Slab::new(2);
+        let a = slab.insert("a").unwrap();
+        let b = slab.insert("b").unwrap();
+        assert_eq!(slab.insert("c"), Err("c"));
+        assert!(slab.is_full());
+        assert_eq!(slab.get(a), Some(&"a"));
+        assert_eq!(slab.remove(a), Some("a"));
+        assert_eq!(slab.remove(a), None);
+        assert_eq!(slab.get(a), None);
+        let c = slab.insert("c").unwrap();
+        assert_ne!(a, c, "a reused slot gets a new key");
+        assert_eq!(a as u32, c as u32, "the slot is reused");
+        assert_eq!(slab.get(a), None);
+        assert_eq!(slab.get(c), Some(&"c"));
+        assert_eq!(slab.len(), 2);
+        assert_eq!(slab.keys(), vec![c, b]);
+        *slab.get_mut(b).unwrap() = "B";
+        assert_eq!(
+            slab.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            vec!["c", "B"]
+        );
+    }
+
+    #[test]
+    fn insert_with_sees_its_own_key() {
+        let mut slab = Slab::new(8);
+        let k = slab.insert_with(|k| k).unwrap();
+        assert_eq!(slab.get(k), Some(&k));
+        slab.remove(k);
+        let k2 = slab.insert_with(|k| k).unwrap();
+        assert_eq!(slab.get(k2), Some(&k2));
+        assert_ne!(k, k2);
+    }
+}

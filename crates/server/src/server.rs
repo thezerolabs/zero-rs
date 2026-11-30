@@ -1,0 +1,333 @@
+//! Starting and stopping a server.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+
+use mio::{Interest, Poll, Waker};
+use zr_core::App;
+use zr_gateway::Checks;
+use zr_h1::H1Config;
+use zr_h2::H2Config;
+use zr_http::HttpBinding;
+use zr_io::SystemClock;
+use zr_runtime::Runtime;
+use zr_transport::{QuicEndpoint, rustls};
+use zr_web::{PlainBinding, Router};
+
+use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
+use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
+use crate::error::ServerError;
+use crate::health::HealthBinding;
+
+/// What every edge thread of a server shares.
+pub(crate) struct Shared {
+    pub(crate) config: ServerConfig,
+    /// HTTP/1.1 and HTTP/2 settings, with `alt-svc` filled in when HTTP/3
+    /// is advertised.
+    pub(crate) h1: H1Config,
+    pub(crate) h2: H2Config,
+    /// TLS over TCP.
+    pub(crate) tls_tcp: Option<Arc<rustls::ServerConfig>>,
+    /// The HTTP bindings, in the order they are asked.
+    pub(crate) router: Arc<Router>,
+    /// Set when the server is to stop.
+    pub(crate) stop: AtomicBool,
+    /// One clock for every edge, so their times compare.
+    pub(crate) clock: SystemClock,
+}
+
+/// Sets up a server over a runtime.
+pub struct ServerBuilder<'r, A: App> {
+    runtime: &'r Runtime<A>,
+    config: ServerConfig,
+    checks: Box<dyn FnMut(usize) -> Checks + 'r>,
+    bindings: Vec<Arc<dyn HttpBinding>>,
+}
+
+impl<'r, A: App> ServerBuilder<'r, A> {
+    /// Replaces the whole configuration.
+    pub fn config(mut self, config: ServerConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Changes the configuration in place.
+    pub fn configure(mut self, change: impl FnOnce(&mut ServerConfig)) -> Self {
+        change(&mut self.config);
+        self
+    }
+
+    /// Adds a listener.
+    pub fn listen(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
+        self.config.listeners.push(Listener { protocol, addr });
+        self
+    }
+
+    /// Sets the certificate for HTTPS and HTTP/3.
+    pub fn tls(mut self, tls: TlsSettings) -> Self {
+        self.config.tls = Some(tls);
+        self
+    }
+
+    /// Sets how the check slots of each edge thread are filled. It is called
+    /// once per edge thread with the thread's index, because every edge
+    /// keeps its own checks and their state.
+    pub fn checks(mut self, make: impl FnMut(usize) -> Checks + 'r) -> Self {
+        self.checks = Box::new(make);
+        self
+    }
+
+    /// Adds an HTTP binding. Bindings are asked in the order they were added,
+    /// after `/healthz` and before the plain binding.
+    pub fn binding(mut self, binding: Arc<dyn HttpBinding>) -> Self {
+        self.bindings.push(binding);
+        self
+    }
+
+    /// Binds every listener and starts the edge threads.
+    pub fn start(mut self) -> Result<Server, ServerError> {
+        let config = self.config.clone();
+        if config.listeners.is_empty() {
+            return Err(ServerError::Config("no listener was given".into()));
+        }
+        if config.edges == 0 {
+            return Err(ServerError::Config("edges must be at least one".into()));
+        }
+        if config.listeners.iter().any(|l| l.protocol.needs_tls()) && config.tls.is_none() {
+            return Err(ServerError::Config(
+                "HTTPS and HTTP/3 listeners need a certificate: call tls()".into(),
+            ));
+        }
+
+        // Every listener keeps its place in the configuration, which gives
+        // its poll token.
+        let mut bound = Vec::new();
+        let mut udp = Vec::new();
+        let mut addrs = Vec::new();
+        for (i, listener) in config.listeners.iter().enumerate() {
+            if listener.protocol.is_udp() {
+                let socket = std::net::UdpSocket::bind(listener.addr).map_err(|e| {
+                    ServerError::io(format!("could not listen on {} (UDP)", listener.addr), e)
+                })?;
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|e| ServerError::io("could not make a UDP socket non-blocking", e))?;
+                let addr = socket
+                    .local_addr()
+                    .map_err(|e| ServerError::io("could not read a UDP socket's address", e))?;
+                addrs.push((listener.protocol, addr));
+                udp.push((i, socket, addr));
+                continue;
+            }
+            let socket = std::net::TcpListener::bind(listener.addr).map_err(|e| {
+                ServerError::io(format!("could not listen on {}", listener.addr), e)
+            })?;
+            socket
+                .set_nonblocking(true)
+                .map_err(|e| ServerError::io("could not make a listener non-blocking", e))?;
+            let addr = socket
+                .local_addr()
+                .map_err(|e| ServerError::io("could not read a listener's address", e))?;
+            addrs.push((listener.protocol, addr));
+            bound.push((i, listener.protocol, socket));
+        }
+
+        // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
+        // and it takes early data, which the gateway lets through only for
+        // requests that are safe to repeat.
+        let tls_quic = match (&config.tls, udp.is_empty()) {
+            (Some(tls), false) => {
+                let tls = tls.clone();
+                Some(
+                    zr_transport::server_config(tls.cert_chain, tls.key, &[b"h3"], true)
+                        .map_err(|e| ServerError::Tls(e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+        let mut h1 = config.h1.clone();
+        let mut h2 = config.h2.clone();
+        if let Some((_, h3)) = addrs.iter().find(|(p, _)| p.is_udp())
+            && config.advertise_h3
+        {
+            let alt_svc = format!("h3=\":{}\"; ma=86400", h3.port());
+            h1.alt_svc.get_or_insert_with(|| alt_svc.clone());
+            h2.alt_svc.get_or_insert(alt_svc);
+        }
+
+        let tls_tcp = match (
+            &config.tls,
+            config
+                .listeners
+                .iter()
+                .any(|l| l.protocol == Protocol::Https),
+        ) {
+            (Some(tls), true) => {
+                let alpn: &[&[u8]] = &[b"h2", b"http/1.1", zr_wire::ALPN];
+                let tls = tls.clone();
+                Some(
+                    zr_transport::server_config(tls.cert_chain, tls.key, alpn, false)
+                        .map_err(|e| ServerError::Tls(e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+
+        let handle = self.runtime.handle();
+        let mut router = Router::new().mount(Arc::new(HealthBinding::new(move || handle.health())));
+        for binding in self.bindings.drain(..) {
+            router = router.mount(binding);
+        }
+        let router = router.mount(Arc::new(PlainBinding::new(config.plain.clone())));
+
+        let shared = Arc::new(Shared {
+            h1,
+            h2,
+            config,
+            tls_tcp,
+            router: Arc::new(router),
+            stop: AtomicBool::new(false),
+            clock: SystemClock::new(),
+        });
+
+        let mut server = Server {
+            shared: shared.clone(),
+            wakers: Vec::new(),
+            threads: Vec::new(),
+            addrs,
+        };
+        for index in 0..shared.config.edges {
+            let poll = Poll::new().map_err(|e| ServerError::io("could not make a poll", e))?;
+            let waker = Arc::new(
+                Waker::new(poll.registry(), WAKER)
+                    .map_err(|e| ServerError::io("could not make a waker", e))?,
+            );
+            let wake = waker.clone();
+            let port = self.runtime.edge(move || {
+                let _ = wake.wake();
+            })?;
+            let mut listeners: Vec<_> = (0..shared.config.listeners.len()).map(|_| None).collect();
+            for (i, protocol, socket) in &bound {
+                let clone = socket
+                    .try_clone()
+                    .map_err(|e| ServerError::io("could not share a listener", e))?;
+                let mut listener = mio::net::TcpListener::from_std(clone);
+                poll.registry()
+                    .register(&mut listener, listener_token(*i), Interest::READABLE)
+                    .map_err(|e| ServerError::io("could not watch a listener", e))?;
+                listeners[*i] = Some((*protocol, listener));
+            }
+            // A QUIC connection is known by the addresses of its datagrams
+            // and by its connection IDs, so one endpoint holds all of a
+            // socket's connections: the first edge serves HTTP/3.
+            let mut quic = Vec::new();
+            if index == 0
+                && let Some(tls) = &tls_quic
+            {
+                for (i, socket, addr) in udp.drain(..) {
+                    let mut seed = [0u8; 32];
+                    rustls::crypto::ring::default_provider()
+                        .secure_random
+                        .fill(&mut seed)
+                        .map_err(|_| ServerError::Tls("could not draw random bytes".into()))?;
+                    let mut endpoint =
+                        QuicEndpoint::new(shared.config.quic.clone(), Some(tls.clone()), seed)
+                            .map_err(|e| ServerError::Config(format!("HTTP/3: {e}")))?;
+                    endpoint.set_local_addr(addr);
+                    let mut socket = mio::net::UdpSocket::from_std(socket);
+                    poll.registry()
+                        .register(
+                            &mut socket,
+                            listener_token(i),
+                            Interest::READABLE | Interest::WRITABLE,
+                        )
+                        .map_err(|e| ServerError::io("could not watch a UDP socket", e))?;
+                    quic.push(QuicSide::new(i, socket, endpoint));
+                }
+            }
+            let parts = EdgeParts {
+                index,
+                poll,
+                port,
+                checks: (self.checks)(index),
+                listeners,
+                quic,
+                shared: shared.clone(),
+            };
+            let core = shared.config.pin_from.map(|first| first + index);
+            let thread =
+                zr_io::thread::spawn(&format!("zr-edge-{index}"), core, move || edge::run(parts))
+                    .map_err(|e| ServerError::io("could not start an edge thread", e))?;
+            server.wakers.push(waker);
+            server.threads.push(thread);
+        }
+        Ok(server)
+    }
+}
+
+/// A running server. Dropping it stops it.
+pub struct Server {
+    shared: Arc<Shared>,
+    wakers: Vec<Arc<Waker>>,
+    threads: Vec<JoinHandle<()>>,
+    addrs: Vec<(Protocol, SocketAddr)>,
+}
+
+impl Server {
+    /// Starts setting up a server over `runtime`.
+    pub fn builder<A: App>(runtime: &Runtime<A>) -> ServerBuilder<'_, A> {
+        ServerBuilder {
+            runtime,
+            config: ServerConfig::default(),
+            checks: Box::new(|_| Checks::new()),
+            bindings: Vec::new(),
+        }
+    }
+
+    /// The addresses the server listens on, with what each speaks, in the
+    /// order the listeners were given.
+    pub fn addrs(&self) -> &[(Protocol, SocketAddr)] {
+        &self.addrs
+    }
+
+    /// The address of the first listener for `protocol`.
+    pub fn addr(&self, protocol: Protocol) -> Option<SocketAddr> {
+        self.addrs
+            .iter()
+            .find(|(p, _)| *p == protocol)
+            .map(|(_, addr)| *addr)
+    }
+
+    /// The configuration the server runs with.
+    pub fn config(&self) -> &ServerConfig {
+        &self.shared.config
+    }
+
+    /// Stops taking connections, closes each one once it has nothing on its
+    /// way, and returns when every edge thread has finished, or once
+    /// [`ServerConfig::shutdown_grace`] has passed.
+    ///
+    /// The runtime keeps running. Shut it down after the server, so the
+    /// answers on their way still reach their connections.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        for waker in &self.wakers {
+            let _ = waker.wake();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

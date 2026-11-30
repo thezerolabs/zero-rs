@@ -1,0 +1,57 @@
+//! Server mode: the embedded runtime behind network listeners.
+//!
+//! A server owns a set of edge threads. Each runs one event loop over its
+//! own connections: it reads their sockets, lets the protocol's carrier turn
+//! what arrives into gateway messages, passes them through the gateway's
+//! limits and checks, decodes them and queues them for the partition that
+//! owns their key. What the partitions answer comes back to the same edge
+//! thread, is encoded there and written out. A partition core never touches
+//! a socket, and no edge thread ever waits for a partition.
+//!
+//! What a listener speaks is set per listener:
+//!
+//! - [`Protocol::Http`]: HTTP/1.1 over plain TCP, and HTTP/2 for a client
+//!   that starts with the HTTP/2 preface.
+//! - [`Protocol::Https`]: HTTP/2 or HTTP/1.1 over TLS, as ALPN chooses, and
+//!   the native protocol for ALPN `zr1`.
+//! - [`Protocol::Http3`]: HTTP/3 over QUIC, on UDP, served by the first edge
+//!   thread. HTTP/1.1 and HTTP/2 responses then advertise it with `alt-svc`.
+//! - [`Protocol::Native`]: the native protocol over plain TCP.
+//! - [`Protocol::Mqtt`] and [`Protocol::Smtp`].
+//!
+//! Every HTTP request goes through the same bindings: `GET /healthz`, any
+//! bindings the product adds with [`ServerBuilder::binding`], such as JMAP,
+//! and the plain binding (`POST /c/{name}`, `GET /q/{name}`, `GET /sub`,
+//! `GET /ws` and the rest).
+//!
+//! ```no_run
+//! use zr_runtime::Runtime;
+//! use zero_rs_server::{Protocol, Server};
+//! # use zr_testkit::Ledger;
+//!
+//! let runtime = Runtime::builder(Ledger).dir("data").start()?;
+//! let server = Server::builder(&runtime)
+//!     .listen(Protocol::Http, "127.0.0.1:8080".parse()?)
+//!     .listen(Protocol::Native, "127.0.0.1:7070".parse()?)
+//!     .start()?;
+//! // ...
+//! server.shutdown();
+//! runtime.shutdown();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod backend;
+mod config;
+mod conn;
+mod edge;
+mod error;
+mod health;
+mod server;
+
+pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
+pub use error::ServerError;
+pub use server::{Server, ServerBuilder};
+pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Slot, Verdict};

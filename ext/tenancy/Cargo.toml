@@ -1,0 +1,15 @@
+[package]
+name = "zero-rs-tenancy"
+description = "zero-rs: check slots: tenant resolution and per-tenant rate limits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-gateway.workspace = true
+zr-core.workspace = true
+
+[dev-dependencies]
+zr-base.workspace = true

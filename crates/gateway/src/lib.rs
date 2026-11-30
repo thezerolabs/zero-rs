@@ -1,0 +1,27 @@
+//! The gateway message, the adapter and connection interfaces, check slots,
+//! routing and delivery.
+//!
+//! Every protocol the server speaks is turned into the same [`Message`] and
+//! answered with the same [`Outbound`]. A [`Carrier`] does that for one
+//! protocol on one [`Connection`]; the gateway behind [`Dispatch`] applies
+//! limits and [`Check`]s and routes the message to the partition that owns
+//! its key.
+
+#![forbid(unsafe_code)]
+
+pub mod carrier;
+pub mod check;
+pub mod codec;
+pub mod conn;
+pub mod gate;
+pub mod message;
+pub mod testing;
+
+pub use carrier::{Carrier, Dispatch};
+pub use check::{Check, CheckCtx, Checks, Slot, Verdict};
+pub use conn::{
+    CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
+    Transport,
+};
+pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits};
+pub use message::{Kind, Message, Outbound, Reply, RequestId};

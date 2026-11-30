@@ -1,0 +1,16 @@
+[package]
+name = "zero-rs-store"
+description = "zero-rs: file-backed snapshot store and view store with checkpoints written in the same write."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-core.workspace = true
+zr-base.workspace = true
+zr-io.workspace = true
+
+[dev-dependencies]
+zr-testkit.workspace = true

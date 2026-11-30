@@ -1,0 +1,341 @@
+//! Latency and throughput benchmarks for zero-rs.
+//!
+//! Three ways to load the engine, each reporting latency percentiles and
+//! the rate it reached:
+//!
+//! - **closed loop**: each of `threads` callers keeps `depth` commands on
+//!   their way and sends the next as soon as one is answered. This finds the
+//!   most the engine does, and the latency at that load.
+//! - **open loop**: commands are sent at a fixed rate whatever happens, and
+//!   each latency is measured from when its command was due, not from when
+//!   it was sent, so a stall is counted against every command it delays.
+//! - **network**: `clients` connections of the native protocol, each with
+//!   one command on its way, against a server on the loopback interface.
+//!
+//! Every command is a deposit of 1 into the sample ledger, spread over
+//! `keys` keys.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use zr_base::Histogram;
+use zr_client::{Client, Reply};
+use zr_runtime::{Call, Handle, Outcome};
+use zr_testkit::Ledger;
+use zr_testkit::ledger::Command;
+
+/// What one run measured.
+pub struct Report {
+    /// What was run.
+    pub name: String,
+    /// Commands answered.
+    pub ops: u64,
+    /// Commands that were refused or rejected.
+    pub failed: u64,
+    /// The commands that were not accepted, counted by the reason: the
+    /// refusal code, or `Rejected`. Empty where the reason is not known.
+    pub refused: BTreeMap<String, u64>,
+    /// How long the run took.
+    pub elapsed: Duration,
+    /// Latencies, in nanoseconds.
+    pub latency: Histogram,
+}
+
+impl Report {
+    /// Commands answered per second.
+    pub fn rate(&self) -> f64 {
+        self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+}
+
+fn micros(nanos: u64) -> f64 {
+    nanos as f64 / 1000.0
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let h = &self.latency;
+        writeln!(f, "{}", self.name)?;
+        write!(
+            f,
+            "  {} commands in {:.2} s: {:.0}/s, {} failed",
+            self.ops,
+            self.elapsed.as_secs_f64(),
+            self.rate(),
+            self.failed
+        )?;
+        if !self.refused.is_empty() {
+            let why: Vec<String> = self
+                .refused
+                .iter()
+                .map(|(reason, n)| format!("{reason} {n}"))
+                .collect();
+            write!(f, " ({})", why.join(", "))?;
+        }
+        writeln!(f)?;
+        write!(
+            f,
+            "  latency µs: min {:.1}  p50 {:.1}  p90 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}",
+            micros(h.min()),
+            micros(h.quantile(0.5)),
+            micros(h.quantile(0.9)),
+            micros(h.quantile(0.99)),
+            micros(h.quantile(0.999)),
+            micros(h.max()),
+        )
+    }
+}
+
+fn key(i: u64, keys: u64) -> String {
+    format!("k{}", i % keys.max(1))
+}
+
+fn accepted(outcome: &Outcome<Ledger>) -> bool {
+    matches!(outcome, Outcome::Accepted { .. })
+}
+
+/// Counts an outcome that was not an acceptance under its reason.
+fn tally(outcome: &Outcome<Ledger>, refused: &mut BTreeMap<String, u64>) {
+    let why = match outcome {
+        Outcome::Refused(refusal) => format!("{:?}", refusal.code),
+        Outcome::Rejected(_) => "Rejected".to_string(),
+        _ => "Other".to_string(),
+    };
+    *refused.entry(why).or_default() += 1;
+}
+
+/// Keeps `depth` commands on their way from each of `threads` threads for
+/// `duration`.
+pub fn closed_loop(
+    handle: &Handle<Ledger>,
+    threads: usize,
+    depth: usize,
+    keys: u64,
+    duration: Duration,
+) -> Report {
+    let started = Instant::now();
+    let deadline = started + duration;
+    let workers: Vec<_> = (0..threads.max(1))
+        .map(|t| {
+            let handle = handle.clone();
+            std::thread::spawn(move || {
+                let mut latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut refused = BTreeMap::new();
+                let mut next = t as u64 * 1_000_003;
+                let mut waiting: VecDeque<(Instant, Call<Outcome<Ledger>>)> = VecDeque::new();
+                loop {
+                    let now = Instant::now();
+                    if now < deadline {
+                        while waiting.len() < depth.max(1) {
+                            next += 1;
+                            let call = handle.command(key(next, keys), Command::Deposit(1));
+                            waiting.push_back((Instant::now(), call));
+                        }
+                    }
+                    let Some((sent, call)) = waiting.pop_front() else {
+                        break;
+                    };
+                    let outcome = call.wait();
+                    latency.record(sent.elapsed().as_nanos() as u64);
+                    ops += 1;
+                    if !accepted(&outcome) {
+                        failed += 1;
+                        tally(&outcome, &mut refused);
+                    }
+                }
+                (ops, failed, latency, refused)
+            })
+        })
+        .collect();
+    let mut report = Report {
+        name: format!("closed loop: {threads} threads x {depth} on their way, {keys} keys"),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed: Duration::ZERO,
+        latency: Histogram::new(),
+    };
+    for worker in workers {
+        let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
+    }
+    report.elapsed = started.elapsed();
+    report
+}
+
+/// Sends `rate` commands a second for `duration`, measuring each from when
+/// it was due.
+pub fn open_loop(handle: &Handle<Ledger>, rate: u64, keys: u64, duration: Duration) -> Report {
+    let interval = Duration::from_secs_f64(1.0 / rate.max(1) as f64);
+    let started = Instant::now();
+    let deadline = started + duration;
+    let mut latency = Histogram::new();
+    let (mut ops, mut failed, mut sent) = (0u64, 0u64, 0u64);
+    let mut refused = BTreeMap::new();
+    // Answers come back in order within a partition, so the calls of each
+    // partition wait in a queue of their own and only its front is looked
+    // at: a pass costs the same however many calls are waiting, and the
+    // sender does not fall behind its rate when the engine does. A call
+    // answered at once, as a refusal at the door is, is taken at once.
+    let mut waiting: Vec<VecDeque<(Instant, Call<Outcome<Ledger>>)>> =
+        (0..handle.partitions()).map(|_| VecDeque::new()).collect();
+    let mut outstanding = 0usize;
+    let mut finish = |was_due: Instant, call: Call<Outcome<Ledger>>| {
+        let outcome = call.wait();
+        latency.record(was_due.elapsed().as_nanos() as u64);
+        ops += 1;
+        if !accepted(&outcome) {
+            failed += 1;
+            tally(&outcome, &mut refused);
+        }
+    };
+    let mut due = started;
+    loop {
+        let now = Instant::now();
+        while due <= now && due < deadline {
+            sent += 1;
+            let key = key(sent, keys);
+            let partition = handle.partition_of(key.as_bytes()) as usize;
+            let call = handle.command(key, Command::Deposit(1));
+            if call.is_ready() {
+                finish(due, call);
+            } else {
+                waiting[partition].push_back((due, call));
+                outstanding += 1;
+            }
+            due += interval;
+        }
+        for queue in &mut waiting {
+            while queue.front().is_some_and(|(_, call)| call.is_ready()) {
+                let (was_due, call) = queue.pop_front().expect("the front is there");
+                outstanding -= 1;
+                finish(was_due, call);
+            }
+        }
+        if due >= deadline && outstanding == 0 {
+            break;
+        }
+        std::hint::spin_loop();
+    }
+    Report {
+        name: format!("open loop: {rate}/s, {keys} keys"),
+        ops,
+        failed,
+        refused,
+        elapsed: started.elapsed(),
+        latency,
+    }
+}
+
+/// Runs `clients` native-protocol connections against `addr`, each with one
+/// command on its way, for `duration`.
+pub fn network(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Report {
+    let started = Instant::now();
+    let deadline = started + duration;
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..clients.max(1))
+        .map(|c| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut latency = Histogram::new();
+                let (mut ops, mut failed) = (0u64, 0u64);
+                let mut client = Client::connect(addr).expect("could not connect");
+                client
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .expect("timeout");
+                let mut next = c as u64 * 1_000_003;
+                while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                    next += 1;
+                    let sent = Instant::now();
+                    let reply = client.command("deposit", key(next, keys), "1");
+                    latency.record(sent.elapsed().as_nanos() as u64);
+                    ops += 1;
+                    match reply {
+                        Ok(Reply::Accepted { .. }) => {}
+                        Ok(_) => failed += 1,
+                        Err(_) => {
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+                (ops, failed, latency)
+            })
+        })
+        .collect();
+    let mut report = Report {
+        name: format!(
+            "network: {clients} native clients, one command each on its way, {keys} keys"
+        ),
+        ops: 0,
+        failed: 0,
+        refused: BTreeMap::new(),
+        elapsed: Duration::ZERO,
+        latency: Histogram::new(),
+    };
+    for worker in workers {
+        let (ops, failed, latency) = worker.join().expect("a client thread panicked");
+        report.ops += ops;
+        report.failed += failed;
+        report.latency.merge(&latency);
+    }
+    stop.store(true, Ordering::Relaxed);
+    report.elapsed = started.elapsed();
+    report
+}
+
+/// Command-line options of the form `--name value`.
+pub struct Args {
+    pairs: Vec<(String, String)>,
+    /// Words that are not options, in order.
+    pub words: Vec<String>,
+}
+
+impl Args {
+    /// Reads the program's arguments.
+    pub fn parse() -> Args {
+        let mut pairs = Vec::new();
+        let mut words = Vec::new();
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if let Some(name) = arg.strip_prefix("--") {
+                let value = args.next().unwrap_or_default();
+                pairs.push((name.to_string(), value));
+            } else {
+                words.push(arg);
+            }
+        }
+        Args { pairs, words }
+    }
+
+    /// The value of `--name`, if given.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The value of `--name` parsed, or `default`.
+    pub fn num<T: std::str::FromStr>(&self, name: &str, default: T) -> T {
+        match self.get(name) {
+            Some(text) => text
+                .parse()
+                .unwrap_or_else(|_| panic!("--{name} {text}: not a number")),
+            None => default,
+        }
+    }
+}

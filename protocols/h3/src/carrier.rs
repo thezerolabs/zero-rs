@@ -1,0 +1,1735 @@
+//! The connection state machine.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use bytes::{Buf, Bytes};
+use zr_core::Nanos;
+use zr_gateway::{
+    Carrier, ConnEvent, Connection, Dispatch, Outbound, Read, StreamError, StreamId, StreamKind,
+};
+use zr_http::{Headers, HttpHandler, HttpOut};
+
+use crate::config::H3Config;
+use crate::control::ControlStream;
+use crate::date::{DATE_LEN, http_date};
+use crate::error::{
+    ConnectionError, H3_CLOSED_CRITICAL_STREAM, H3_EXCESSIVE_LOAD, H3_FRAME_ERROR,
+    H3_FRAME_UNEXPECTED, H3_INTERNAL_ERROR, H3_MESSAGE_ERROR, H3_NO_ERROR, H3_REQUEST_CANCELLED,
+    H3_REQUEST_INCOMPLETE, H3_REQUEST_REJECTED, H3_STREAM_CREATION_ERROR,
+    QPACK_DECODER_STREAM_ERROR, QPACK_DECOMPRESSION_FAILED, QPACK_ENCODER_STREAM_ERROR,
+};
+use crate::frame::{self, FrameHeaderReader, Settings, stream_type};
+use crate::qpack::{self, DecodeError, DecoderStream, EncoderStream};
+use crate::request::{self, Head};
+use crate::varint::{self, VarIntReader};
+
+/// How much is read from a stream at a time.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// Bodies and pieces up to this size are copied behind the frame header
+/// that precedes them, so that they reach the connection in one write.
+/// Larger ones are queued as they are, without a copy.
+const COALESCE: usize = 4 * 1024;
+
+/// How many of the client's one-way streams may be open at once without
+/// having said what they are. A client needs three one-way streams in all.
+const MAX_UNTYPED_STREAMS: usize = 16;
+
+/// Where a request stream is in what the client sends on it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Recv {
+    /// The header section has not arrived in full.
+    Head,
+    /// The header section is in. Content or a trailer section may follow.
+    Content,
+    /// The trailer section is in. Only the end of the stream may follow.
+    Trailers,
+    /// A `CONNECT` request is with the handler, which has not answered yet.
+    /// Nothing is read until it does.
+    Held,
+    /// The stream is a tunnel.
+    Tunnel,
+    /// Nothing more is read: the client finished, or was asked to stop.
+    Closed,
+}
+
+/// Where the reader of a request stream is within a frame.
+#[derive(Copy, Clone, Debug)]
+enum Frame {
+    /// Between frames, or inside a frame header.
+    Header,
+    /// Inside the payload of a HEADERS frame.
+    Fields { left: usize },
+    /// Inside the payload of a DATA frame.
+    Data { left: u64 },
+    /// Inside the payload of a frame that is ignored.
+    Skip { left: u64 },
+}
+
+/// What has been said in answer on a request stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Send {
+    /// Nothing yet.
+    Idle,
+    /// The start of a response whose body follows in pieces.
+    Streaming,
+    /// The response that accepts a tunnel.
+    Tunnel,
+    /// All of it. The stream is finished as soon as it has been written.
+    Closing,
+}
+
+/// What the reader of a request stream came upon.
+enum Step<'a> {
+    /// The input ran out.
+    More,
+    /// A whole HEADERS frame has been collected.
+    Fields,
+    /// Part of the payload of a DATA frame.
+    Data(&'a [u8]),
+    /// A HEADERS frame is longer than this endpoint accepts.
+    TooLarge,
+    /// The client broke a rule that ends the connection.
+    Error(ConnectionError),
+}
+
+/// How the `content-length` of a response is decided.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Length {
+    /// Whatever the handler said, if anything.
+    Keep,
+    /// None, even if the handler gave one.
+    Omit,
+    /// This many bytes, whatever the handler said.
+    Set(usize),
+}
+
+/// One request stream and the exchange on it.
+struct Exchange {
+    recv: Recv,
+    reader: FrameHeaderReader,
+    frame: Frame,
+    /// The payload of the HEADERS frame being received.
+    block: Vec<u8>,
+    /// The request, from its header section until it is handed over.
+    head: Option<Head>,
+    /// The content received so far.
+    body: Vec<u8>,
+    /// The most content the handler accepts for this request.
+    body_limit: usize,
+    /// What was read from the stream behind a `CONNECT` request before the
+    /// handler answered it. At most one read.
+    held: Vec<u8>,
+    /// When the request is given up on, while it is still arriving.
+    deadline: Option<Nanos>,
+    /// The handler was given the request and neither side has told the
+    /// other since that the exchange is over.
+    live: bool,
+    /// The request is a `CONNECT`.
+    connect: bool,
+    /// The request is a `HEAD`.
+    head_method: bool,
+    /// The response has no content, so pieces of a body are not sent.
+    bodiless: bool,
+    send: Send,
+    /// Output the connection has not taken yet.
+    out: VecDeque<Bytes>,
+    /// The number of bytes in `out`.
+    pending: usize,
+}
+
+impl Exchange {
+    /// A stream on which nothing has arrived yet.
+    fn new(deadline: Option<Nanos>) -> Exchange {
+        Exchange {
+            recv: Recv::Head,
+            reader: FrameHeaderReader::new(),
+            frame: Frame::Header,
+            block: Vec::new(),
+            head: None,
+            body: Vec::new(),
+            body_limit: 0,
+            held: Vec::new(),
+            deadline,
+            live: false,
+            connect: false,
+            head_method: false,
+            bodiless: false,
+            send: Send::Idle,
+            out: VecDeque::new(),
+            pending: 0,
+        }
+    }
+
+    /// Whether the request is still arriving.
+    fn is_partial(&self) -> bool {
+        matches!(self.recv, Recv::Head | Recv::Content | Recv::Trailers)
+    }
+
+    /// Whether the stream is read when it has bytes.
+    fn is_read(&self) -> bool {
+        !matches!(self.recv, Recv::Held | Recv::Closed)
+    }
+
+    /// Drops everything kept for a request that will not be handed over.
+    fn forget_request(&mut self) {
+        self.block = Vec::new();
+        self.head = None;
+        self.body = Vec::new();
+        self.held = Vec::new();
+        self.deadline = None;
+    }
+
+    /// Adds output: `head`, followed by `body`.
+    fn queue(&mut self, mut head: Vec<u8>, body: Bytes) {
+        self.pending += head.len() + body.len();
+        if body.len() <= COALESCE {
+            head.extend_from_slice(&body);
+            if !head.is_empty() {
+                self.out.push_back(head.into());
+            }
+        } else {
+            if !head.is_empty() {
+                self.out.push_back(head.into());
+            }
+            self.out.push_back(body);
+        }
+    }
+
+    /// Reads frames from the front of `input` until there is something to
+    /// act on, and moves `input` past what was read.
+    ///
+    /// `max_block` is the longest HEADERS frame accepted.
+    fn advance<'a>(&mut self, input: &mut &'a [u8], max_block: usize) -> Step<'a> {
+        loop {
+            let bytes: &'a [u8] = input;
+            match self.frame {
+                Frame::Header => {
+                    let Some(header) = self.reader.feed(input) else {
+                        return Step::More;
+                    };
+                    match header.ty {
+                        frame::DATA => {
+                            if !matches!(self.recv, Recv::Content | Recv::Tunnel) {
+                                return Step::Error(ConnectionError::new(
+                                    H3_FRAME_UNEXPECTED,
+                                    "DATA frame out of place",
+                                ));
+                            }
+                            if header.len > 0 {
+                                self.frame = Frame::Data { left: header.len };
+                            }
+                        }
+                        frame::HEADERS => {
+                            if !matches!(self.recv, Recv::Head | Recv::Content) {
+                                return Step::Error(ConnectionError::new(
+                                    H3_FRAME_UNEXPECTED,
+                                    "HEADERS frame out of place",
+                                ));
+                            }
+                            if header.len > max_block as u64 {
+                                return Step::TooLarge;
+                            }
+                            self.block.clear();
+                            if header.len == 0 {
+                                return Step::Fields;
+                            }
+                            self.frame = Frame::Fields {
+                                left: header.len as usize,
+                            };
+                        }
+                        frame::CANCEL_PUSH
+                        | frame::SETTINGS
+                        | frame::PUSH_PROMISE
+                        | frame::GOAWAY
+                        | frame::MAX_PUSH_ID => {
+                            return Step::Error(ConnectionError::new(
+                                H3_FRAME_UNEXPECTED,
+                                "frame not allowed on a request stream",
+                            ));
+                        }
+                        ty if frame::is_reserved(ty) => {
+                            return Step::Error(ConnectionError::new(
+                                H3_FRAME_UNEXPECTED,
+                                "HTTP/2 frame type",
+                            ));
+                        }
+                        // Frames of types this endpoint does not know are
+                        // ignored, wherever they appear.
+                        _ => {
+                            if header.len > 0 {
+                                self.frame = Frame::Skip { left: header.len };
+                            }
+                        }
+                    }
+                }
+                Frame::Fields { left } => {
+                    if bytes.is_empty() {
+                        return Step::More;
+                    }
+                    let take = left.min(bytes.len());
+                    self.block.extend_from_slice(&bytes[..take]);
+                    *input = &bytes[take..];
+                    if take < left {
+                        self.frame = Frame::Fields { left: left - take };
+                        return Step::More;
+                    }
+                    self.frame = Frame::Header;
+                    return Step::Fields;
+                }
+                Frame::Data { left } => {
+                    if bytes.is_empty() {
+                        return Step::More;
+                    }
+                    let take = left.min(bytes.len() as u64) as usize;
+                    *input = &bytes[take..];
+                    self.frame = if take as u64 == left {
+                        Frame::Header
+                    } else {
+                        Frame::Data {
+                            left: left - take as u64,
+                        }
+                    };
+                    return Step::Data(&bytes[..take]);
+                }
+                Frame::Skip { left } => {
+                    let take = left.min(bytes.len() as u64) as usize;
+                    *input = &bytes[take..];
+                    if (take as u64) < left {
+                        self.frame = Frame::Skip {
+                            left: left - take as u64,
+                        };
+                        return Step::More;
+                    }
+                    self.frame = Frame::Header;
+                }
+            }
+        }
+    }
+}
+
+/// One of the client's one-way streams.
+enum Uni {
+    /// Its type has not arrived in full.
+    Untyped(VarIntReader),
+    /// The control stream.
+    Control(ControlStream),
+    /// The QPACK encoder stream.
+    Encoder(EncoderStream),
+    /// The QPACK decoder stream.
+    Decoder(DecoderStream),
+}
+
+/// HTTP/3 on one connection, for a server.
+///
+/// It reads requests off the streams of a multi-stream [`Connection`], hands
+/// each to the [`HttpHandler`] it was built with, and writes what the
+/// handler asks for. See the [crate documentation](crate) for its rules.
+pub struct H3Carrier<H: HttpHandler> {
+    handler: H,
+    config: H3Config,
+    /// The time of the latest call.
+    now: Nanos,
+    /// `drive` has been called at least once.
+    started: bool,
+    /// There is something to do that no event will announce.
+    wake: bool,
+    /// The connection is over.
+    done: bool,
+    /// This side's control stream, once it could be opened.
+    control: Option<StreamId>,
+    /// What is still to be written to it.
+    control_out: Vec<u8>,
+    /// The stream id sent in GOAWAY: requests from it on are refused.
+    goaway: Option<u64>,
+    /// The client's one-way streams that are open.
+    uni: BTreeMap<u64, Uni>,
+    /// The lowest id of a one-way stream the client has not opened yet.
+    next_uni: u64,
+    peer_control: Option<u64>,
+    peer_encoder: Option<u64>,
+    peer_decoder: Option<u64>,
+    peer_settings: Option<Settings>,
+    peer_goaway: Option<u64>,
+    /// The request streams that are open.
+    requests: BTreeMap<u64, Exchange>,
+    /// The lowest id of a request stream the client has not opened yet.
+    next_request: u64,
+    /// Tunnels whose streams are to be read without waiting for an event.
+    resume: VecDeque<u64>,
+    /// What the handler asked for and has not been done yet.
+    outs: Vec<HttpOut>,
+    /// The last `date` value formatted, and the second it is for.
+    date: Option<(u64, [u8; DATE_LEN])>,
+}
+
+impl<H: HttpHandler> H3Carrier<H> {
+    /// A carrier for a new connection, with `handler` deciding what each
+    /// request means.
+    pub fn new(handler: H, config: H3Config) -> H3Carrier<H> {
+        // The control stream starts with its type and the settings. The
+        // dynamic table is never used, so both of its settings are zero.
+        let mut control_out = Vec::with_capacity(32);
+        varint::encode(stream_type::CONTROL, &mut control_out);
+        Settings {
+            qpack_max_table_capacity: 0,
+            max_field_section_size: Some(config.max_field_section_size as u64),
+            qpack_blocked_streams: 0,
+            enable_connect_protocol: true,
+        }
+        .encode_frame(&mut control_out);
+        H3Carrier {
+            handler,
+            config,
+            now: 0,
+            started: false,
+            wake: true,
+            done: false,
+            control: None,
+            control_out,
+            goaway: None,
+            uni: BTreeMap::new(),
+            next_uni: 2,
+            peer_control: None,
+            peer_encoder: None,
+            peer_decoder: None,
+            peer_settings: None,
+            peer_goaway: None,
+            requests: BTreeMap::new(),
+            next_request: 0,
+            resume: VecDeque::new(),
+            outs: Vec::new(),
+            date: None,
+        }
+    }
+
+    /// The handler.
+    pub fn handler(&self) -> &H {
+        &self.handler
+    }
+
+    /// The handler, to change.
+    pub fn handler_mut(&mut self) -> &mut H {
+        &mut self.handler
+    }
+
+    /// The settings the client announced, once its SETTINGS frame has
+    /// arrived.
+    pub fn peer_settings(&self) -> Option<&Settings> {
+        self.peer_settings.as_ref()
+    }
+
+    /// The push id of the client's latest GOAWAY frame, if it sent one. A
+    /// client sends GOAWAY when it is about to stop making requests.
+    pub fn peer_goaway(&self) -> Option<u64> {
+        self.peer_goaway
+    }
+
+    /// The number of request streams that are open.
+    pub fn open_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Whether [`H3Carrier::shutdown`] has been called.
+    pub fn is_shutting_down(&self) -> bool {
+        self.goaway.is_some()
+    }
+
+    /// Starts a graceful shutdown.
+    ///
+    /// The client is sent a GOAWAY frame naming the first request stream
+    /// that will not be served. Requests on that stream and later ones are
+    /// refused with `H3_REQUEST_REJECTED`; the exchanges already open are
+    /// carried through. When the last of them is over the connection is
+    /// closed with `H3_NO_ERROR` and [`Carrier::is_done`] turns true.
+    ///
+    /// Nothing is written here. Call [`Carrier::drive`] afterwards;
+    /// [`Carrier::next_timeout`] asks for that.
+    pub fn shutdown(&mut self) {
+        if self.done || self.goaway.is_some() {
+            return;
+        }
+        let id = self.next_request;
+        let mut payload = Vec::with_capacity(8);
+        varint::encode(id, &mut payload);
+        frame::encode_frame(frame::GOAWAY, &payload, &mut self.control_out);
+        self.goaway = Some(id);
+        self.wake = true;
+    }
+
+    /// Everything one call to `drive` does.
+    fn run(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> Result<(), ConnectionError> {
+        if !self.started {
+            self.started = true;
+            if !conn.is_multi_stream() {
+                return Err(ConnectionError::new(
+                    H3_INTERNAL_ERROR,
+                    "HTTP/3 needs a transport with streams",
+                ));
+            }
+        }
+        self.flush_control(conn)?;
+        self.pump(conn, gateway, true)?;
+        if !self.done {
+            self.expire(conn, gateway, now);
+            self.pump(conn, gateway, true)?;
+        }
+        self.settle(conn, gateway)
+    }
+
+    /// Does what the handler asked for, reads the streams that were waiting
+    /// for the handler and, if `events` is set, handles every event the
+    /// connection has.
+    fn pump(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        events: bool,
+    ) -> Result<(), ConnectionError> {
+        let mut buf = [0u8; READ_CHUNK];
+        while !self.done {
+            self.apply_outs(conn, gateway);
+            if let Some(id) = self.resume.pop_front() {
+                self.read_request(conn, gateway, id, &mut buf)?;
+                continue;
+            }
+            if !events {
+                break;
+            }
+            let Some(event) = conn.poll_event() else {
+                break;
+            };
+            self.event(conn, gateway, event, &mut buf)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what is left for the control stream and, when a shutdown has
+    /// nothing more to wait for, closes the connection.
+    fn settle(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), ConnectionError> {
+        if self.done {
+            return Ok(());
+        }
+        self.flush_control(conn)?;
+        if self.goaway.is_some() && self.requests.is_empty() {
+            conn.close(H3_NO_ERROR, b"");
+            self.teardown(gateway);
+        }
+        Ok(())
+    }
+
+    /// Handles one event of the connection.
+    fn event(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        event: ConnEvent,
+        buf: &mut [u8],
+    ) -> Result<(), ConnectionError> {
+        match event {
+            ConnEvent::Connected => {}
+            ConnEvent::Opened { stream, .. } | ConnEvent::Readable { stream } => {
+                // The two lowest bits of a stream id say who opened it and
+                // whether it is one-way.
+                match stream.0 & 3 {
+                    0 => {
+                        self.accept_request(conn, stream.0);
+                        self.read_request(conn, gateway, stream.0, buf)?;
+                    }
+                    2 => {
+                        self.accept_uni(stream.0)?;
+                        self.read_uni(conn, stream.0, buf)?;
+                    }
+                    // This side reads nothing on the streams it opened.
+                    _ => {}
+                }
+            }
+            ConnEvent::Writable { stream } => {
+                if self.control == Some(stream) {
+                    self.flush_control(conn)?;
+                } else {
+                    self.flush(conn, gateway, stream.0);
+                }
+            }
+            ConnEvent::Reset { stream, .. } => match stream.0 & 3 {
+                0 => self.peer_reset(conn, gateway, stream.0),
+                2 => self.uni_closed(stream.0)?,
+                _ => {}
+            },
+            ConnEvent::Stopped { stream, code } => {
+                if self.control == Some(stream) {
+                    return Err(ConnectionError::new(
+                        H3_CLOSED_CRITICAL_STREAM,
+                        "control stream stopped",
+                    ));
+                }
+                // The client does not want the rest of a response.
+                self.abandon(conn, gateway, stream.0, code);
+            }
+            ConnEvent::Closed { .. } => self.teardown(gateway),
+        }
+        Ok(())
+    }
+
+    /// Opens this side's control stream if that is still to be done, and
+    /// writes what is waiting for it.
+    fn flush_control(&mut self, conn: &mut dyn Connection) -> Result<(), ConnectionError> {
+        if self.control_out.is_empty() {
+            return Ok(());
+        }
+        let stream = match self.control {
+            Some(stream) => stream,
+            None => match conn.open(StreamKind::Uni) {
+                Ok(stream) => {
+                    self.control = Some(stream);
+                    stream
+                }
+                // The client does not allow a stream yet, or the connection
+                // is closing. The next call tries again.
+                Err(_) => return Ok(()),
+            },
+        };
+        match conn.write(stream, &self.control_out) {
+            Ok(n) => {
+                self.control_out.drain(..n.min(self.control_out.len()));
+                Ok(())
+            }
+            Err(StreamError::Stopped(_)) => Err(ConnectionError::new(
+                H3_CLOSED_CRITICAL_STREAM,
+                "control stream stopped",
+            )),
+            // The connection is closing; an event says so.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Starts keeping track of a request stream the client opened, unless
+    /// it is known already or has to be refused.
+    fn accept_request(&mut self, conn: &mut dyn Connection, id: u64) {
+        if id < self.next_request {
+            return;
+        }
+        self.next_request = id.saturating_add(4);
+        let partial = self.requests.values().filter(|x| x.is_partial()).count();
+        let refuse = self.goaway.is_some()
+            || self.requests.len() >= self.config.max_request_streams
+            || partial >= self.config.max_partial_requests;
+        if refuse {
+            // Nothing of the request was looked at, so the client may send
+            // it again, here or on another connection.
+            conn.reset(StreamId(id), H3_REQUEST_REJECTED);
+            conn.stop(StreamId(id), H3_REQUEST_REJECTED);
+            return;
+        }
+        let deadline = self.now.checked_add(self.config.request_idle_timeout);
+        self.requests.insert(id, Exchange::new(deadline));
+    }
+
+    /// Reads a request stream until it has nothing more, or until what is
+    /// on it has to wait for the handler.
+    fn read_request(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Result<(), ConnectionError> {
+        // First what was read before the handler accepted the tunnel.
+        let held = match self.requests.get_mut(&id) {
+            Some(x) if x.recv != Recv::Held => std::mem::take(&mut x.held),
+            _ => Vec::new(),
+        };
+        if !held.is_empty() {
+            self.request_bytes(conn, gateway, id, &held)?;
+        }
+        loop {
+            let Some(x) = self.requests.get_mut(&id) else {
+                return Ok(());
+            };
+            if !x.is_read() {
+                return Ok(());
+            }
+            match conn.read(StreamId(id), buf) {
+                // A read never reports zero bytes. If one did, going round
+                // again would never end.
+                Ok(Read::Blocked) | Ok(Read::Data(0)) => return Ok(()),
+                Ok(Read::Data(n)) => {
+                    if x.is_partial() {
+                        x.deadline = self.now.checked_add(self.config.request_idle_timeout);
+                    }
+                    let n = n.min(buf.len());
+                    self.request_bytes(conn, gateway, id, &buf[..n])?;
+                }
+                Ok(Read::End) => return self.request_end(conn, gateway, id),
+                Err(StreamError::Reset(_)) => {
+                    self.peer_reset(conn, gateway, id);
+                    return Ok(());
+                }
+                // The connection is closing; an event says so.
+                Err(StreamError::Closed) => return Ok(()),
+                Err(_) => {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    /// Takes bytes that arrived on a request stream.
+    fn request_bytes(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        mut data: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let max_block = self.config.max_field_section_size;
+        loop {
+            // The stream is looked up each time round: what the handler
+            // asks for can change it, or end it.
+            let Some(x) = self.requests.get_mut(&id) else {
+                return Ok(());
+            };
+            match x.recv {
+                Recv::Closed => return Ok(()),
+                Recv::Held => {
+                    x.held.extend_from_slice(data);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            match x.advance(&mut data, max_block) {
+                Step::More => return Ok(()),
+                Step::Fields => self.fields(conn, gateway, id)?,
+                Step::Data(bytes) => self.content(conn, gateway, id, bytes),
+                Step::TooLarge => self.refuse(conn, gateway, id, 431),
+                Step::Error(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Takes the HEADERS frame a request stream has collected: the header
+    /// section of the request, or its trailer section.
+    fn fields(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+    ) -> Result<(), ConnectionError> {
+        let max_size = self.config.max_field_section_size;
+        let Some(x) = self.requests.get_mut(&id) else {
+            return Ok(());
+        };
+        let block = std::mem::take(&mut x.block);
+        let trailers = x.recv == Recv::Content;
+        let fields = match qpack::decode_field_section(&block, max_size) {
+            Ok(fields) => fields,
+            Err(DecodeError::TooLarge) => {
+                self.refuse(conn, gateway, id, 431);
+                return Ok(());
+            }
+            // A number too large to decode is the one decoding failure
+            // that concerns only its stream (RFC 9204, section 7.4).
+            Err(DecodeError::IntegerOverflow) => {
+                self.abandon(conn, gateway, id, QPACK_DECOMPRESSION_FAILED);
+                return Ok(());
+            }
+            Err(_) => {
+                return Err(ConnectionError::new(
+                    QPACK_DECOMPRESSION_FAILED,
+                    "field section cannot be decoded",
+                ));
+            }
+        };
+        if trailers {
+            // Trailers are checked and then dropped.
+            match request::check_trailers(fields) {
+                Ok(()) => x.recv = Recv::Trailers,
+                Err(_) => self.abandon(conn, gateway, id, H3_MESSAGE_ERROR),
+            }
+            return Ok(());
+        }
+        let head = match request::request_head(fields) {
+            Ok(head) => head,
+            Err(_) => {
+                self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                return Ok(());
+            }
+        };
+        if head.connect {
+            // A CONNECT request is complete with its header section. What
+            // follows on the stream belongs to the tunnel, if the handler
+            // accepts one.
+            x.recv = Recv::Held;
+            x.connect = true;
+            x.live = true;
+            x.deadline = None;
+            let mut request = head.request;
+            request.early = conn.in_early_data();
+            self.handler.request(id, request, gateway, &mut self.outs);
+            self.apply_outs(conn, gateway);
+            return Ok(());
+        }
+        let body_limit = self.handler.body_limit(&head.request);
+        if head.content_length.is_some_and(|n| n > body_limit as u64) {
+            self.refuse(conn, gateway, id, 413);
+            return Ok(());
+        }
+        x.body_limit = body_limit;
+        x.head_method = head.head_method;
+        x.head = Some(head);
+        x.recv = Recv::Content;
+        Ok(())
+    }
+
+    /// Takes part of the payload of a DATA frame.
+    fn content(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        data: &[u8],
+    ) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        match x.recv {
+            Recv::Content => {
+                let total = x.body.len() + data.len();
+                let declared = x.head.as_ref().and_then(|head| head.content_length);
+                if total > x.body_limit {
+                    self.refuse(conn, gateway, id, 413);
+                } else if declared.is_some_and(|n| total as u64 > n) {
+                    self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                } else {
+                    x.body.extend_from_slice(data);
+                }
+            }
+            Recv::Tunnel => {
+                self.handler.tunnel_data(id, data, gateway, &mut self.outs);
+                self.apply_outs(conn, gateway);
+            }
+            _ => {}
+        }
+    }
+
+    /// The client finished its side of a request stream.
+    fn request_end(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+    ) -> Result<(), ConnectionError> {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return Ok(());
+        };
+        if x.reader.is_partial() || !matches!(x.frame, Frame::Header) {
+            return Err(ConnectionError::new(
+                H3_FRAME_ERROR,
+                "stream ended inside a frame",
+            ));
+        }
+        x.deadline = None;
+        match std::mem::replace(&mut x.recv, Recv::Closed) {
+            // Not even a header section: there is nothing to answer.
+            Recv::Head => self.abandon(conn, gateway, id, H3_REQUEST_INCOMPLETE),
+            Recv::Content | Recv::Trailers => {
+                let Some(head) = x.head.take() else {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return Ok(());
+                };
+                let body = std::mem::take(&mut x.body);
+                if head.content_length.is_some_and(|n| n != body.len() as u64) {
+                    self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                    return Ok(());
+                }
+                x.live = true;
+                let mut request = head.request;
+                request.body = Bytes::from(body);
+                request.early = conn.in_early_data();
+                self.handler.request(id, request, gateway, &mut self.outs);
+                self.apply_outs(conn, gateway);
+            }
+            Recv::Tunnel => {
+                // The client closed its side of the tunnel. The handler is
+                // told, and this side is closed too once everything the
+                // handler sent has been written.
+                x.send = Send::Closing;
+                if std::mem::replace(&mut x.live, false) {
+                    self.handler.stream_closed(id, gateway);
+                }
+                self.flush(conn, gateway, id);
+            }
+            Recv::Held | Recv::Closed => {}
+        }
+        Ok(())
+    }
+
+    /// The client abandoned its side of a request stream.
+    fn peer_reset(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        if x.recv == Recv::Closed {
+            // This is how a client answers being asked to stop sending. The
+            // response goes on.
+            return;
+        }
+        // If the handler never saw the request, nothing was done with it.
+        let code = if x.is_partial() {
+            H3_REQUEST_REJECTED
+        } else {
+            H3_REQUEST_CANCELLED
+        };
+        x.recv = Recv::Closed;
+        self.abandon(conn, gateway, id, code);
+    }
+
+    /// Starts keeping track of a one-way stream the client opened, unless
+    /// it is known already.
+    fn accept_uni(&mut self, id: u64) -> Result<(), ConnectionError> {
+        if id < self.next_uni {
+            return Ok(());
+        }
+        self.next_uni = id.saturating_add(4);
+        let untyped = self
+            .uni
+            .values()
+            .filter(|stream| matches!(stream, Uni::Untyped(_)))
+            .count();
+        if untyped >= MAX_UNTYPED_STREAMS {
+            return Err(ConnectionError::new(
+                H3_EXCESSIVE_LOAD,
+                "too many streams without a type",
+            ));
+        }
+        self.uni.insert(id, Uni::Untyped(VarIntReader::new()));
+        Ok(())
+    }
+
+    /// Reads one of the client's one-way streams until it has nothing more.
+    fn read_uni(
+        &mut self,
+        conn: &mut dyn Connection,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Result<(), ConnectionError> {
+        while self.uni.contains_key(&id) {
+            match conn.read(StreamId(id), buf) {
+                Ok(Read::End) | Err(StreamError::Reset(_)) => return self.uni_closed(id),
+                Ok(Read::Blocked) | Ok(Read::Data(0)) | Err(_) => break,
+                Ok(Read::Data(n)) => {
+                    let n = n.min(buf.len());
+                    self.uni_bytes(conn, id, &buf[..n])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes bytes that arrived on one of the client's one-way streams.
+    fn uni_bytes(
+        &mut self,
+        conn: &mut dyn Connection,
+        id: u64,
+        mut data: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let Some(stream) = self.uni.get_mut(&id) else {
+            return Ok(());
+        };
+        if let Uni::Untyped(reader) = stream {
+            let Some(ty) = reader.feed(&mut data) else {
+                return Ok(());
+            };
+            let (slot, typed) = match ty {
+                stream_type::CONTROL => {
+                    (&mut self.peer_control, Uni::Control(ControlStream::new()))
+                }
+                stream_type::QPACK_ENCODER => {
+                    (&mut self.peer_encoder, Uni::Encoder(EncoderStream::new()))
+                }
+                stream_type::QPACK_DECODER => {
+                    (&mut self.peer_decoder, Uni::Decoder(DecoderStream::new()))
+                }
+                stream_type::PUSH => {
+                    return Err(ConnectionError::new(
+                        H3_STREAM_CREATION_ERROR,
+                        "push stream from a client",
+                    ));
+                }
+                // A stream of a type this endpoint does not know is not an
+                // error. It is not read.
+                _ => {
+                    self.uni.remove(&id);
+                    conn.stop(StreamId(id), H3_STREAM_CREATION_ERROR);
+                    return Ok(());
+                }
+            };
+            if slot.replace(id).is_some() {
+                return Err(ConnectionError::new(
+                    H3_STREAM_CREATION_ERROR,
+                    "second stream of a type that allows one",
+                ));
+            }
+            *stream = typed;
+        }
+        match stream {
+            Uni::Control(control) => {
+                let result = control.feed(data);
+                self.peer_settings = control.settings().copied();
+                self.peer_goaway = control.goaway();
+                result
+            }
+            Uni::Encoder(encoder) => encoder.feed(data).map_err(|_| {
+                ConnectionError::new(
+                    QPACK_ENCODER_STREAM_ERROR,
+                    "encoder instruction for a dynamic table of no capacity",
+                )
+            }),
+            Uni::Decoder(decoder) => decoder.feed(data).map_err(|_| {
+                ConnectionError::new(
+                    QPACK_DECODER_STREAM_ERROR,
+                    "decoder instruction for a dynamic table that was never used",
+                )
+            }),
+            Uni::Untyped(_) => Ok(()),
+        }
+    }
+
+    /// The client finished or abandoned one of its one-way streams.
+    fn uni_closed(&mut self, id: u64) -> Result<(), ConnectionError> {
+        match self.uni.remove(&id) {
+            // A stream may end before it has said what it is.
+            None | Some(Uni::Untyped(_)) => Ok(()),
+            Some(_) => Err(ConnectionError::new(
+                H3_CLOSED_CRITICAL_STREAM,
+                "critical stream closed",
+            )),
+        }
+    }
+
+    /// Does everything the handler asked for.
+    fn apply_outs(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
+        if self.outs.is_empty() {
+            return;
+        }
+        let mut outs = std::mem::take(&mut self.outs);
+        for out in outs.drain(..) {
+            if !self.done {
+                self.apply(conn, gateway, out);
+            }
+        }
+        // Nothing done above asks the handler for more, so the list is
+        // still empty and its allocation can be used again.
+        if self.outs.is_empty() {
+            self.outs = outs;
+        }
+    }
+
+    /// Does one thing the handler asked for.
+    fn apply(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, out: HttpOut) {
+        let (HttpOut::Response { stream: id, .. }
+        | HttpOut::Head { stream: id, .. }
+        | HttpOut::Tunnel { stream: id, .. }
+        | HttpOut::Data { stream: id, .. }
+        | HttpOut::End { stream: id }
+        | HttpOut::Reset { stream: id }) = out;
+        let date = self.date(gateway);
+        // What is said about an exchange the handler does not hold is
+        // ignored: the exchange is over, or was never handed out.
+        let Some(x) = self.requests.get_mut(&id).filter(|x| x.live) else {
+            return;
+        };
+        let stream = StreamId(id);
+        match out {
+            HttpOut::Response { response, .. } => {
+                x.live = false;
+                if x.send != Send::Idle {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return;
+                }
+                let status = response.status;
+                let bodiless = x.head_method || never_has_content(status);
+                let length = if has_no_length(status, x.connect) {
+                    Length::Omit
+                } else if status == 304 || (x.head_method && response.body.is_empty()) {
+                    // What a GET would have sent is for the handler to say.
+                    Length::Keep
+                } else {
+                    Length::Set(response.body.len())
+                };
+                let mut head = Vec::with_capacity(128);
+                encode_response(status, &response.headers, length, &date, &mut head);
+                let body = if bodiless {
+                    Bytes::new()
+                } else {
+                    response.body
+                };
+                if !body.is_empty() {
+                    frame::encode_header(frame::DATA, body.len() as u64, &mut head);
+                }
+                x.queue(head, body);
+                x.send = Send::Closing;
+                if x.recv != Recv::Closed {
+                    // A CONNECT request that is not given a tunnel.
+                    conn.stop(stream, H3_NO_ERROR);
+                    x.recv = Recv::Closed;
+                    x.held = Vec::new();
+                }
+                self.flush(conn, gateway, id);
+            }
+            HttpOut::Head { response, .. } => {
+                if x.send != Send::Idle {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return;
+                }
+                let status = response.status;
+                let length = if has_no_length(status, x.connect) {
+                    Length::Omit
+                } else {
+                    Length::Keep
+                };
+                let mut head = Vec::with_capacity(128);
+                encode_response(status, &response.headers, length, &date, &mut head);
+                x.queue(head, Bytes::new());
+                x.send = Send::Streaming;
+                x.bodiless = x.head_method || never_has_content(status);
+                if x.recv != Recv::Closed {
+                    conn.stop(stream, H3_NO_ERROR);
+                    x.recv = Recv::Closed;
+                    x.held = Vec::new();
+                }
+                self.send_data(conn, gateway, id, response.body);
+            }
+            HttpOut::Tunnel { response, .. } => {
+                // Only a CONNECT request leaves its stream open for a
+                // tunnel.
+                if x.send != Send::Idle || x.recv != Recv::Held {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return;
+                }
+                let status = response.status;
+                let length = if has_no_length(status, true) {
+                    Length::Omit
+                } else {
+                    Length::Keep
+                };
+                let mut head = Vec::with_capacity(128);
+                encode_response(status, &response.headers, length, &date, &mut head);
+                x.queue(head, Bytes::new());
+                x.send = Send::Tunnel;
+                x.recv = Recv::Tunnel;
+                // The stream may hold bytes that no event will announce
+                // again.
+                self.resume.push_back(id);
+                self.flush(conn, gateway, id);
+            }
+            HttpOut::Data { data, .. } => {
+                if !matches!(x.send, Send::Streaming | Send::Tunnel) {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return;
+                }
+                self.send_data(conn, gateway, id, data);
+            }
+            HttpOut::End { .. } => {
+                x.live = false;
+                if !matches!(x.send, Send::Streaming | Send::Tunnel) {
+                    self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
+                    return;
+                }
+                x.send = Send::Closing;
+                if x.recv != Recv::Closed {
+                    // The client may still be sending into the tunnel.
+                    conn.stop(stream, H3_NO_ERROR);
+                    x.recv = Recv::Closed;
+                }
+                self.flush(conn, gateway, id);
+            }
+            HttpOut::Reset { .. } => {
+                x.live = false;
+                self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+
+    /// Sends a piece of a streamed body, or bytes of a tunnel, as a DATA
+    /// frame. Gives the exchange up if the client has let too much pile up.
+    fn send_data(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        data: Bytes,
+    ) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        if !data.is_empty() && !x.bodiless {
+            let mut header = Vec::with_capacity(8 + data.len().min(COALESCE));
+            frame::encode_header(frame::DATA, data.len() as u64, &mut header);
+            x.queue(header, data);
+        }
+        self.flush(conn, gateway, id);
+        let limit = self.config.max_pending_output;
+        if self.requests.get(&id).is_some_and(|x| x.pending > limit) {
+            self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+        }
+    }
+
+    /// Writes as much of an exchange's output as the stream takes, and
+    /// finishes the stream when that was all of it.
+    fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let stream = StreamId(id);
+        let mut failed = None;
+        while let Some(front) = x.out.front_mut() {
+            match conn.write(stream, front) {
+                Ok(n) => {
+                    let n = n.min(front.len());
+                    x.pending -= n;
+                    if n < front.len() {
+                        // The stream is full. A `Writable` event follows.
+                        front.advance(n);
+                        return;
+                    }
+                    x.out.pop_front();
+                }
+                // The connection is closing; an event says so.
+                Err(StreamError::Closed) => return,
+                Err(StreamError::Stopped(code)) => {
+                    failed = Some(code);
+                    break;
+                }
+                Err(_) => {
+                    failed = Some(H3_INTERNAL_ERROR);
+                    break;
+                }
+            }
+        }
+        if let Some(code) = failed {
+            self.abandon(conn, gateway, id, code);
+            return;
+        }
+        if x.send != Send::Closing {
+            return;
+        }
+        if let Err(StreamError::Stopped(code)) = conn.finish(stream) {
+            conn.reset(stream, code);
+        }
+        if x.recv != Recv::Closed {
+            conn.stop(stream, H3_NO_ERROR);
+        }
+        self.requests.remove(&id);
+    }
+
+    /// Answers a request the handler is not given with a response of the
+    /// carrier's own, and stops reading the request.
+    fn refuse(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        status: u16,
+    ) {
+        let date = self.date(gateway);
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        if x.recv != Recv::Closed {
+            // The rest of the request is of no use. This is not an error:
+            // the response that follows is complete.
+            conn.stop(StreamId(id), H3_NO_ERROR);
+            x.recv = Recv::Closed;
+        }
+        x.forget_request();
+        let mut head = Vec::with_capacity(64);
+        encode_response(status, &Headers::new(), Length::Set(0), &date, &mut head);
+        x.queue(head, Bytes::new());
+        x.send = Send::Closing;
+        self.flush(conn, gateway, id);
+    }
+
+    /// Gives up an exchange: resets the stream, asks the client to stop
+    /// sending on it, and tells the handler if it holds the exchange.
+    fn abandon(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        code: u64,
+    ) {
+        let Some(x) = self.requests.remove(&id) else {
+            return;
+        };
+        conn.reset(StreamId(id), code);
+        if x.recv != Recv::Closed {
+            conn.stop(StreamId(id), code);
+        }
+        if x.live {
+            self.handler.stream_closed(id, gateway);
+        }
+    }
+
+    /// Does what has come due: gives up requests that stopped arriving, and
+    /// lets the handler do its timed work.
+    fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        let due = |x: &Exchange| x.deadline.is_some_and(|at| at <= now);
+        if self.requests.values().any(due) {
+            let late: Vec<u64> = self
+                .requests
+                .iter()
+                .filter(|(_, x)| due(x))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in late {
+                self.refuse(conn, gateway, id, 408);
+            }
+        }
+        if self.handler.next_timeout().is_some_and(|at| at <= now) {
+            self.handler.tick(now, gateway, &mut self.outs);
+            self.apply_outs(conn, gateway);
+        }
+    }
+
+    /// The value of the `date` field for a response sent now.
+    fn date(&mut self, gateway: &dyn Dispatch) -> [u8; DATE_LEN] {
+        let secs = gateway.wall().0 / 1_000_000_000;
+        match self.date {
+            Some((at, date)) if at == secs => date,
+            _ => {
+                let date = http_date(secs);
+                self.date = Some((secs, date));
+                date
+            }
+        }
+    }
+
+    /// Closes the connection because the client broke the protocol.
+    fn fail(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        error: ConnectionError,
+    ) {
+        if !self.done {
+            conn.close(error.code, error.reason.as_bytes());
+            self.teardown(gateway);
+        }
+    }
+
+    /// Forgets everything about a connection that is over, and tells the
+    /// handler about each exchange it still holds.
+    fn teardown(&mut self, gateway: &mut dyn Dispatch) {
+        self.done = true;
+        self.wake = false;
+        for (id, x) in std::mem::take(&mut self.requests) {
+            if x.live {
+                self.handler.stream_closed(id, gateway);
+            }
+        }
+        self.uni.clear();
+        self.resume.clear();
+        self.outs.clear();
+        self.control_out.clear();
+    }
+}
+
+impl<H: HttpHandler> Carrier for H3Carrier<H> {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        self.now = now;
+        self.wake = false;
+        if self.done {
+            // Nothing that happens now matters.
+            while conn.poll_event().is_some() {}
+            return;
+        }
+        if let Err(error) = self.run(conn, gateway, now) {
+            self.fail(conn, gateway, error);
+        }
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        self.now = now;
+        if self.done {
+            return;
+        }
+        self.handler.outbound(out, gateway, &mut self.outs);
+        let mut result = self.pump(conn, gateway, false);
+        if result.is_ok() {
+            result = self.settle(conn, gateway);
+        }
+        if let Err(error) = result {
+            self.fail(conn, gateway, error);
+        }
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.done {
+            return None;
+        }
+        if self.wake {
+            // A time that has always passed: `drive` is wanted at once.
+            return Some(0);
+        }
+        self.requests
+            .values()
+            .filter_map(|x| x.deadline)
+            .chain(self.handler.next_timeout())
+            .min()
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// Sends GOAWAY, carries the open exchanges through and then closes; see
+    /// [`H3Carrier::shutdown`].
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        H3Carrier::shutdown(self);
+        self.drive(conn, gateway, now);
+        true
+    }
+}
+
+/// Whether a response with this status never has content (RFC 9110,
+/// section 6.4.1).
+fn never_has_content(status: u16) -> bool {
+    status < 200 || status == 204 || status == 304
+}
+
+/// Whether a response must go without a `content-length` field: one with a
+/// 1xx or 204 status, and a 2xx response to a `CONNECT` request (RFC 9110,
+/// section 8.6).
+fn has_no_length(status: u16, connect: bool) -> bool {
+    status < 200 || status == 204 || (connect && (200..300).contains(&status))
+}
+
+/// Appends a HEADERS frame with the header section of a response to `out`.
+///
+/// Fields that HTTP/3 cannot carry are left out: those about the connection,
+/// and those whose name or value is not valid. A `date` field is added
+/// unless the handler supplied one.
+fn encode_response(
+    status: u16,
+    headers: &Headers,
+    length: Length,
+    date: &[u8; DATE_LEN],
+    out: &mut Vec<u8>,
+) {
+    let status = if (100..=999).contains(&status) {
+        status
+    } else {
+        500
+    };
+    let mut section = Vec::with_capacity(96);
+    qpack::encode_prefix(&mut section);
+    let code = [
+        b'0' + (status / 100) as u8,
+        b'0' + (status / 10 % 10) as u8,
+        b'0' + (status % 10) as u8,
+    ];
+    qpack::encode_field(b":status", &code, &mut section);
+    let mut has_date = false;
+    let mut lowered = Vec::new();
+    for (name, value) in headers.iter() {
+        let name: &[u8] = if name.iter().any(u8::is_ascii_uppercase) {
+            lowered.clear();
+            lowered.extend(name.iter().map(u8::to_ascii_lowercase));
+            &lowered
+        } else {
+            name
+        };
+        if !request::sendable(name, value) {
+            continue;
+        }
+        if name == b"content-length" && length != Length::Keep {
+            continue;
+        }
+        has_date |= name == b"date";
+        qpack::encode_field(name, value, &mut section);
+    }
+    if let Length::Set(n) = length {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        let mut n = n;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        qpack::encode_field(b"content-length", &digits[at..], &mut section);
+    }
+    // An origin server with a clock dates its final responses (RFC 9110,
+    // section 6.6.1).
+    if !has_date && status >= 200 {
+        qpack::encode_field(b"date", date, &mut section);
+    }
+    frame::encode_frame(frame::HEADERS, &section, out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qpack::{Field, decode_field_section};
+
+    const DATE: &[u8; DATE_LEN] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+
+    /// Encodes a response head and decodes it again.
+    fn head(status: u16, headers: &[(&str, &str)], length: Length) -> Vec<(String, String)> {
+        let mut list = Headers::new();
+        for (name, value) in headers {
+            list.set(name, value.as_bytes().to_vec());
+        }
+        let mut wire = Vec::new();
+        encode_response(status, &list, length, DATE, &mut wire);
+        let (ty, taken) = varint::decode(&wire).unwrap();
+        assert_eq!(ty, frame::HEADERS);
+        let (len, more) = varint::decode(&wire[taken..]).unwrap();
+        let section = &wire[taken + more..];
+        assert_eq!(len as usize, section.len());
+        decode_field_section(section, 1 << 20)
+            .unwrap()
+            .into_iter()
+            .map(|Field { name, value }| {
+                (
+                    String::from_utf8(name.to_vec()).unwrap(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_response_head_starts_with_the_status_and_ends_with_the_date() {
+        assert_eq!(
+            head(200, &[("content-type", "text/plain")], Length::Set(1234567)),
+            pairs(&[
+                (":status", "200"),
+                ("content-type", "text/plain"),
+                ("content-length", "1234567"),
+                ("date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ])
+        );
+        assert_eq!(
+            head(404, &[], Length::Set(0)),
+            pairs(&[
+                (":status", "404"),
+                ("content-length", "0"),
+                ("date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ])
+        );
+    }
+
+    #[test]
+    fn the_length_is_set_kept_or_left_out_as_asked() {
+        let given = [("content-length", "99"), ("x-a", "1")];
+        let lengths = |length| -> Vec<String> {
+            head(200, &given, length)
+                .into_iter()
+                .filter(|(name, _)| name == "content-length")
+                .map(|(_, value)| value)
+                .collect()
+        };
+        assert_eq!(lengths(Length::Keep), ["99"]);
+        assert_eq!(lengths(Length::Set(5)), ["5"]);
+        assert!(lengths(Length::Omit).is_empty());
+        assert_eq!(
+            head(200, &[], Length::Set(usize::MAX))[1].1,
+            usize::MAX.to_string()
+        );
+    }
+
+    #[test]
+    fn a_date_from_the_handler_is_kept_and_interim_responses_get_none() {
+        assert_eq!(
+            head(
+                200,
+                &[("date", "Mon, 01 Jan 2024 00:00:00 GMT")],
+                Length::Omit
+            ),
+            pairs(&[
+                (":status", "200"),
+                ("date", "Mon, 01 Jan 2024 00:00:00 GMT")
+            ])
+        );
+        assert_eq!(head(103, &[], Length::Omit), pairs(&[(":status", "103")]));
+    }
+
+    #[test]
+    fn fields_http3_cannot_carry_are_left_out() {
+        let sent = head(
+            200,
+            &[
+                ("connection", "close"),
+                ("keep-alive", "timeout=5"),
+                ("transfer-encoding", "chunked"),
+                ("upgrade", "websocket"),
+                ("proxy-connection", "keep-alive"),
+                ("x-bad value", "1"),
+                ("x-split", "a\r\nb: c"),
+                (":path", "/"),
+                ("X-Upper", "kept"),
+                ("x-ok", "yes"),
+            ],
+            Length::Omit,
+        );
+        assert_eq!(
+            sent,
+            pairs(&[
+                (":status", "200"),
+                ("x-upper", "kept"),
+                ("x-ok", "yes"),
+                ("date", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_written_becomes_500() {
+        assert_eq!(head(0, &[], Length::Omit)[0].1, "500");
+        assert_eq!(head(99, &[], Length::Omit)[0].1, "500");
+        assert_eq!(head(1000, &[], Length::Omit)[0].1, "500");
+        assert_eq!(head(999, &[], Length::Omit)[0].1, "999");
+        assert_eq!(head(100, &[], Length::Omit)[0].1, "100");
+    }
+
+    #[test]
+    fn statuses_without_content_or_length_are_the_ones_http_names() {
+        for status in [100, 101, 103, 199, 204, 304] {
+            assert!(never_has_content(status), "{status}");
+        }
+        for status in [200, 201, 205, 206, 301, 400, 404, 500] {
+            assert!(!never_has_content(status), "{status}");
+        }
+        assert!(has_no_length(100, false));
+        assert!(has_no_length(204, false));
+        assert!(!has_no_length(304, false));
+        assert!(!has_no_length(200, false));
+        assert!(has_no_length(200, true));
+        assert!(has_no_length(299, true));
+        assert!(!has_no_length(403, true));
+    }
+
+    #[test]
+    fn the_frame_reader_of_a_request_stream_keeps_frames_in_order() {
+        let mut wire = Vec::new();
+        frame::encode_frame(0x21, b"ignored", &mut wire);
+        frame::encode_frame(frame::HEADERS, b"head", &mut wire);
+        frame::encode_frame(frame::DATA, b"body", &mut wire);
+        frame::encode_frame(frame::DATA, b"", &mut wire);
+        frame::encode_frame(frame::HEADERS, b"trailers", &mut wire);
+        // Whole, and one byte at a time.
+        for chunk in [wire.len(), 1] {
+            let mut x = Exchange::new(None);
+            let mut seen = Vec::new();
+            for piece in wire.chunks(chunk) {
+                let mut input = piece;
+                loop {
+                    match x.advance(&mut input, 64) {
+                        Step::More => break,
+                        Step::Fields => {
+                            seen.push(format!("fields {}", String::from_utf8_lossy(&x.block)));
+                            x.recv = if x.recv == Recv::Head {
+                                Recv::Content
+                            } else {
+                                Recv::Trailers
+                            };
+                        }
+                        Step::Data(bytes) => {
+                            seen.push(format!("data {}", String::from_utf8_lossy(bytes)));
+                        }
+                        Step::TooLarge => seen.push("too large".into()),
+                        Step::Error(error) => seen.push(format!("error {:#x}", error.code)),
+                    }
+                }
+                assert!(input.is_empty());
+            }
+            let text = seen
+                .join(", ")
+                .replace("data b, data o, data d, data y", "data body");
+            assert_eq!(text, "fields head, data body, fields trailers");
+            assert!(matches!(x.frame, Frame::Header) && !x.reader.is_partial());
+        }
+    }
+
+    #[test]
+    fn frames_out_of_place_are_named_by_the_reader() {
+        let step = |recv: Recv, ty: u64, len: u64| {
+            let mut wire = Vec::new();
+            frame::encode_header(ty, len, &mut wire);
+            let mut x = Exchange::new(None);
+            x.recv = recv;
+            let mut input = &wire[..];
+            match x.advance(&mut input, 64) {
+                Step::More => "more",
+                Step::Fields => "fields",
+                Step::Data(_) => "data",
+                Step::TooLarge => "too large",
+                Step::Error(error) => crate::error::name(error.code),
+            }
+        };
+        assert_eq!(step(Recv::Head, frame::DATA, 1), "H3_FRAME_UNEXPECTED");
+        assert_eq!(step(Recv::Trailers, frame::DATA, 1), "H3_FRAME_UNEXPECTED");
+        assert_eq!(
+            step(Recv::Trailers, frame::HEADERS, 1),
+            "H3_FRAME_UNEXPECTED"
+        );
+        assert_eq!(step(Recv::Tunnel, frame::HEADERS, 1), "H3_FRAME_UNEXPECTED");
+        assert_eq!(step(Recv::Content, frame::DATA, 1), "more");
+        assert_eq!(step(Recv::Tunnel, frame::DATA, 1), "more");
+        assert_eq!(step(Recv::Head, frame::HEADERS, 64), "more");
+        assert_eq!(step(Recv::Head, frame::HEADERS, 65), "too large");
+        assert_eq!(step(Recv::Head, frame::HEADERS, 0), "fields");
+        for ty in [
+            frame::CANCEL_PUSH,
+            frame::SETTINGS,
+            frame::PUSH_PROMISE,
+            frame::GOAWAY,
+            frame::MAX_PUSH_ID,
+            0x02,
+            0x06,
+            0x08,
+            0x09,
+        ] {
+            for recv in [Recv::Head, Recv::Content, Recv::Trailers, Recv::Tunnel] {
+                assert_eq!(step(recv, ty, 0), "H3_FRAME_UNEXPECTED", "{ty:#x}");
+            }
+        }
+        // Unknown types are skipped everywhere.
+        for recv in [Recv::Head, Recv::Content, Recv::Trailers, Recv::Tunnel] {
+            assert_eq!(step(recv, 0x21, 0), "more");
+            assert_eq!(step(recv, 0x0f_0700, 1 << 40), "more");
+        }
+    }
+}

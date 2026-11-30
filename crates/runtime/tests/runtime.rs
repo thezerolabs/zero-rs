@@ -1,0 +1,1455 @@
+//! The runtime, driven the way an embedding program and a server drive it.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zero_rs_runtime::{
+    DirStorage, EdgeEvent, EdgePort, Handle, Origin, Outcome, Runtime, RuntimeConfig, RuntimeError,
+    Storage,
+};
+use zr_core::{
+    App, ApplyCtx, BlobRef, CodecError, Committed, DecideCtx, IdemKey, Log, Lsn, PartitionId,
+    Position, Projection, QueryCtx, RefusalCode, Sink, SinkError, SnapshotStore, StoreError,
+    Timestamp, ViewBatch,
+};
+use zr_io::{Faults, SimClock, SimDisk};
+use zr_store::{MemSnapshotStore, MemViewStore};
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn accepted(outcome: Outcome<Ledger>) -> (Position, u64) {
+    match outcome {
+        Outcome::Accepted {
+            position,
+            reply: Balance(balance),
+            ..
+        } => (position, balance),
+        other => panic!("expected the command to be accepted, got {other:?}"),
+    }
+}
+
+fn answer(outcome: Outcome<Ledger>) -> u64 {
+    match outcome {
+        Outcome::Answer {
+            answer: Answer(n), ..
+        } => n,
+        other => panic!("expected an answer, got {other:?}"),
+    }
+}
+
+fn refused(outcome: Outcome<Ledger>) -> RefusalCode {
+    match outcome {
+        Outcome::Refused(refusal) => refusal.code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn push(outcome: Option<Outcome<Ledger>>) -> String {
+    match outcome {
+        Some(Outcome::Push { body, .. }) => String::from_utf8(body.to_vec()).unwrap(),
+        other => panic!("expected an item, got {other:?}"),
+    }
+}
+
+/// A key that the runtime routes to `partition`.
+fn key_for(handle: &Handle<Ledger>, partition: PartitionId) -> String {
+    (0..)
+        .map(|i| format!("probe-{i}"))
+        .find(|k| handle.partition_of(k.as_bytes()) == partition)
+        .unwrap()
+}
+
+/// The sum of every account in every partition.
+fn total(handle: &Handle<Ledger>) -> u64 {
+    (0..handle.partitions())
+        .map(|p| answer(handle.query(key_for(handle, p), Query::Total).wait()))
+        .sum()
+}
+
+/// A disk in memory that outlives the runtimes opened on it.
+fn disk() -> SimDisk {
+    let disk = SimDisk::new(1, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk
+}
+
+/// Storage whose logs the test can hold up and break.
+#[derive(Clone)]
+struct MemStorage {
+    logs: Vec<MemLog>,
+    snaps: Vec<MemSnapshotStore>,
+}
+
+impl MemStorage {
+    fn new(partitions: usize) -> MemStorage {
+        MemStorage {
+            logs: (0..partitions).map(|_| MemLog::new()).collect(),
+            snaps: (0..partitions).map(|_| MemSnapshotStore::new()).collect(),
+        }
+    }
+}
+
+impl Storage for MemStorage {
+    fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        Ok(Box::new(self.logs[partition as usize].reopen()))
+    }
+
+    fn snapshots(
+        &mut self,
+        partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        Ok(Some(Box::new(self.snaps[partition as usize].clone())))
+    }
+}
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + LONG;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn every_deposit_from_every_thread_is_counted_once() {
+    let runtime = Runtime::builder(Ledger)
+        .partitions(4)
+        .memory()
+        .start()
+        .unwrap();
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let handle = runtime.handle();
+            std::thread::spawn(move || {
+                let key = format!("account-{t}");
+                let mut last = Lsn::ZERO;
+                let mut calls = VecDeque::new();
+                let mut seen = 0;
+                for sent in 0..2_000u64 {
+                    calls.push_back(handle.command(key.clone(), Command::Deposit(1)));
+                    // Keep a window of commands in flight, as a busy caller
+                    // would.
+                    if calls.len() == 32 || sent == 1_999 {
+                        for call in calls.drain(..) {
+                            let (position, balance) = accepted(call.wait());
+                            seen += 1;
+                            assert_eq!(balance, seen, "replies come in the order of the commands");
+                            assert!(position.lsn > last);
+                            last = position.lsn;
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let handle = runtime.handle();
+    assert_eq!(total(&handle), 16_000);
+    for t in 0..8 {
+        assert_eq!(
+            answer(handle.query(format!("account-{t}"), Query::Balance).wait()),
+            2_000
+        );
+    }
+    let mut records = 0;
+    for p in 0..4 {
+        let stats = handle.stats(p).wait().unwrap();
+        assert!(!stats.stopped);
+        assert_eq!(stats.durable, stats.assigned);
+        records += stats.records;
+    }
+    assert_eq!(records, 16_000);
+    assert!(runtime.health().is_ok());
+    runtime.shutdown();
+}
+
+#[test]
+fn a_call_is_a_future_too() {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    fn block_on<F: Future>(future: F) -> F::Output {
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        let mut future = pin!(future);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+            std::thread::park_timeout(Duration::from_secs(1));
+        }
+    }
+
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    let balance = block_on(async {
+        accepted(handle.command("alice", Command::Deposit(3)).await);
+        accepted(handle.command("alice", Command::Deposit(4)).await).1
+    });
+    assert_eq!(balance, 7);
+    let mut subscription = handle.subscribe("alice");
+    let first = block_on(subscription.next());
+    assert!(
+        matches!(first, Some(Outcome::Subscribed { .. })),
+        "{first:?}"
+    );
+    accepted(handle.command("alice", Command::Deposit(1)).wait());
+    assert_eq!(push(block_on(subscription.next())), "deposited 1");
+}
+
+#[test]
+fn a_reply_is_given_only_once_its_record_is_durable() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger).storage(storage).start().unwrap();
+    let handle = runtime.handle();
+    accepted(handle.command("alice", Command::Deposit(10)).wait());
+
+    log.hold(true);
+    let deposit = handle.command("alice", Command::Deposit(5));
+    let deposit = deposit
+        .wait_timeout(Duration::from_millis(100))
+        .expect_err("not durable yet");
+    // A query sees the deposit, so its answer waits with it.
+    let balance = handle.query("alice", Query::Balance);
+    let balance = balance
+        .wait_timeout(Duration::from_millis(50))
+        .expect_err("rests on it");
+    // More commands are decided meanwhile and go out together afterwards.
+    let more: Vec<_> = (0..10)
+        .map(|_| handle.command("alice", Command::Deposit(1)))
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!deposit.is_ready() && !balance.is_ready());
+    assert!(more.iter().all(|call| !call.is_ready()));
+    let before = log.appends();
+
+    log.hold(false);
+    assert_eq!(accepted(deposit.wait()).1, 15);
+    assert_eq!(answer(balance.wait()), 15);
+    let balances: Vec<u64> = more
+        .into_iter()
+        .map(|call| accepted(call.wait()).1)
+        .collect();
+    assert_eq!(balances, (16..=25).collect::<Vec<u64>>());
+    // Eleven commands were decided while the disk was busy with one write.
+    // They did not take eleven more.
+    let appends = log.appends() - before;
+    assert!(
+        (1..=3).contains(&appends),
+        "{appends} appends for 11 commands"
+    );
+    runtime.shutdown();
+}
+
+#[test]
+fn a_partition_whose_log_fails_stops_and_still_answers_everyone() {
+    let storage = MemStorage::new(2);
+    let logs = storage.logs.clone();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(storage)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let broken = key_for(&handle, 0);
+    let healthy = key_for(&handle, 1);
+    accepted(handle.command(broken.clone(), Command::Deposit(10)).wait());
+    let mut subscription = handle.subscribe(broken.clone());
+    assert!(matches!(
+        subscription.recv(),
+        Some(Outcome::Subscribed { .. })
+    ));
+
+    logs[0].fail_next_appends(1);
+    assert_eq!(
+        refused(handle.command(broken.clone(), Command::Deposit(5)).wait()),
+        RefusalCode::Stopped
+    );
+    // It stays stopped: nothing is retried, nothing is decided on it.
+    assert_eq!(
+        refused(handle.command(broken.clone(), Command::Deposit(1)).wait()),
+        RefusalCode::Stopped
+    );
+    assert_eq!(
+        refused(handle.query(broken.clone(), Query::Balance).wait()),
+        RefusalCode::Stopped
+    );
+    // The subscriber is told that it is over, once.
+    match subscription.recv() {
+        Some(Outcome::Ended { refusal, .. }) => assert_eq!(refusal.code, RefusalCode::Stopped),
+        other => panic!("expected the end of the subscription, got {other:?}"),
+    }
+    assert!(subscription.recv().is_none());
+    wait_for("the stop to show in health", || !runtime.health().is_ok());
+    let health = runtime.health();
+    assert_eq!(health.stopped.len(), 1);
+    assert_eq!(health.stopped[0].0, 0);
+    assert!(handle.stats(0).wait().unwrap().stopped);
+
+    // The other partition has its own log and carries on.
+    assert_eq!(
+        accepted(handle.command(healthy.clone(), Command::Deposit(7)).wait()).1,
+        7
+    );
+    runtime.shutdown();
+
+    // After a restart the partition is what its log says: the failed deposit
+    // is not there.
+    let storage = MemStorage {
+        logs,
+        snaps: vec![MemSnapshotStore::new(), MemSnapshotStore::new()],
+    };
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(storage)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    assert_eq!(answer(handle.query(broken, Query::Balance).wait()), 10);
+    assert_eq!(answer(handle.query(healthy, Query::Balance).wait()), 7);
+}
+
+#[test]
+fn shutdown_answers_every_request_and_keeps_what_it_acknowledged() {
+    let disk = disk();
+    let storage = || DirStorage::new(disk.dir("data"));
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(storage())
+        .start()
+        .unwrap();
+    let senders: Vec<_> = (0..4)
+        .map(|t| {
+            let handle = runtime.handle();
+            std::thread::spawn(move || {
+                let key = format!("account-{t}");
+                let mut accepted = 0u64;
+                let mut calls = VecDeque::new();
+                let mut over = false;
+                while !over || !calls.is_empty() {
+                    if !over {
+                        calls.push_back(handle.command(key.clone(), Command::Deposit(1)));
+                    }
+                    if calls.len() >= 16 || over {
+                        let call = calls.pop_front().unwrap();
+                        let outcome = call
+                            .wait_timeout(LONG)
+                            .ok()
+                            .expect("every call is answered");
+                        match outcome {
+                            Outcome::Accepted { .. } => accepted += 1,
+                            Outcome::Refused(refusal) => match refusal.code {
+                                RefusalCode::Overloaded => {}
+                                RefusalCode::ShuttingDown => over = true,
+                                other => panic!("unexpected refusal {other:?}"),
+                            },
+                            other => panic!("unexpected outcome {other:?}"),
+                        }
+                    }
+                }
+                accepted
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(100));
+    runtime.shutdown();
+    let acknowledged: u64 = senders.into_iter().map(|t| t.join().unwrap()).sum();
+    assert!(acknowledged > 0);
+
+    // What was acknowledged is there after a restart, and nothing that was
+    // refused is.
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(storage())
+        .start()
+        .unwrap();
+    assert_eq!(total(&runtime.handle()), acknowledged);
+}
+
+#[test]
+fn a_handle_that_outlives_the_runtime_is_refused() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    let mut subscription = handle.subscribe("alice");
+    assert!(matches!(
+        subscription.recv(),
+        Some(Outcome::Subscribed { .. })
+    ));
+    runtime.shutdown();
+    match subscription.recv() {
+        Some(Outcome::Ended { refusal, .. }) => assert_eq!(refusal.code, RefusalCode::ShuttingDown),
+        other => panic!("expected the end of the subscription, got {other:?}"),
+    }
+    assert_eq!(
+        refused(handle.command("alice", Command::Deposit(1)).wait()),
+        RefusalCode::ShuttingDown
+    );
+    assert_eq!(
+        refused(handle.query("alice", Query::Balance).wait()),
+        RefusalCode::ShuttingDown
+    );
+    let mut late = handle.subscribe("alice");
+    assert_eq!(refused(late.recv().unwrap()), RefusalCode::ShuttingDown);
+    assert!(late.recv().is_none());
+    assert_eq!(
+        handle.stats(0).wait().unwrap_err().code,
+        RefusalCode::ShuttingDown
+    );
+}
+
+#[test]
+fn a_full_queue_refuses_instead_of_waiting() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger)
+        .storage(storage)
+        .configure(|cfg| {
+            cfg.request_queue = 8;
+            cfg.engine.max_waiting = 4;
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    log.hold(true);
+    // With the disk held up the engine fills, then the queue in front of it.
+    let calls: Vec<_> = (0..64)
+        .map(|_| handle.command("alice", Command::Deposit(1)))
+        .collect();
+    std::thread::sleep(Duration::from_millis(50));
+    let refused_now = calls.iter().filter(|call| call.is_ready()).count();
+    assert!(
+        refused_now >= 64 - 4 - 8 - 1,
+        "only {refused_now} of 64 were turned away at once"
+    );
+    log.hold(false);
+    let mut accepted_count = 0;
+    for call in calls {
+        match call.wait() {
+            Outcome::Accepted { .. } => accepted_count += 1,
+            Outcome::Refused(refusal) => {
+                assert_eq!(refusal.code, RefusalCode::Overloaded);
+                assert!(refusal.retry_after_ms > 0);
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+    assert!(
+        (1..=13).contains(&accepted_count),
+        "{accepted_count} accepted"
+    );
+    assert_eq!(
+        answer(handle.query("alice", Query::Balance).wait()),
+        accepted_count
+    );
+}
+
+#[test]
+fn a_partition_restarts_from_its_snapshot_and_the_rest_of_its_log() {
+    let files = |snapshot_every: u64| {
+        let disk = disk();
+        let storage = || DirStorage::new(disk.dir("data")).segment_size(16 << 10);
+        let start = || {
+            Runtime::builder(Ledger)
+                .storage(storage())
+                .configure(|cfg| cfg.snapshot_every = snapshot_every)
+                .start()
+                .unwrap()
+        };
+        let runtime = start();
+        let handle = runtime.handle();
+        let mut calls = VecDeque::new();
+        for i in 0..3_000u64 {
+            calls.push_back(handle.command(format!("account-{}", i % 7), Command::Deposit(i)));
+            if calls.len() == 64 {
+                calls.drain(..).for_each(|call| {
+                    accepted(call.wait());
+                });
+            }
+        }
+        calls.drain(..).for_each(|call| {
+            accepted(call.wait());
+        });
+        let expected: u64 = (0..3_000).sum();
+        assert_eq!(total(&handle), expected);
+        runtime.shutdown();
+
+        let part = disk.dir("data").subdir("p0000").unwrap();
+        let logs = part.subdir("log").unwrap().list().unwrap().len();
+        let snaps = part.subdir("snap").unwrap().list().unwrap().len();
+
+        // Twice, so that the second start begins from the snapshot the first
+        // shutdown left.
+        for _ in 0..2 {
+            let runtime = start();
+            let handle = runtime.handle();
+            assert_eq!(total(&handle), expected);
+            assert_eq!(
+                answer(handle.query("account-3", Query::Balance).wait()),
+                (0..3_000).filter(|i| i % 7 == 3).sum::<u64>()
+            );
+            accepted(handle.command("account-3", Command::Touch).wait());
+            assert!(runtime.health().is_ok(), "{:?}", runtime.health());
+            runtime.shutdown();
+        }
+        (logs, snaps)
+    };
+    let (logs_without, snaps_without) = files(0);
+    let (logs_with, snaps_with) = files(200);
+    assert_eq!(snaps_without, 0);
+    assert!(snaps_with >= 1);
+    assert!(
+        logs_with < logs_without,
+        "snapshots let the log be shortened: {logs_with} segments against {logs_without}"
+    );
+}
+
+#[test]
+fn storage_made_for_one_number_of_partitions_refuses_another() {
+    let disk = disk();
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::new(disk.dir("data")))
+        .start()
+        .unwrap();
+    accepted(
+        runtime
+            .handle()
+            .command("alice", Command::Deposit(1))
+            .wait(),
+    );
+    runtime.shutdown();
+    let again = Runtime::builder(Ledger)
+        .partitions(3)
+        .storage(DirStorage::new(disk.dir("data")))
+        .start();
+    match again {
+        Err(RuntimeError::Storage(StoreError::Invalid(why))) => {
+            assert!(why.contains("2 partitions"), "{why}")
+        }
+        Err(other) => panic!("the wrong error: {other}"),
+        Ok(_) => panic!("opened with another number of partitions"),
+    }
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(DirStorage::new(disk.dir("data")))
+        .start()
+        .unwrap();
+    assert_eq!(total(&runtime.handle()), 1);
+}
+
+#[test]
+fn a_runtime_needs_to_be_told_where_to_keep_things() {
+    assert!(matches!(
+        Runtime::builder(Ledger).start(),
+        Err(RuntimeError::Config(_))
+    ));
+    assert!(matches!(
+        Runtime::builder(Ledger).memory().partitions(0).start(),
+        Err(RuntimeError::Config(_))
+    ));
+}
+
+#[test]
+fn a_command_sent_twice_with_one_key_is_decided_once() {
+    let disk = disk();
+    let start = || {
+        Runtime::builder(Ledger)
+            .storage(DirStorage::new(disk.dir("data")))
+            .start()
+            .unwrap()
+    };
+    let runtime = start();
+    let handle = runtime.handle();
+    let first = handle
+        .command_once("alice", IdemKey(7), Command::Deposit(5))
+        .wait();
+    let again = handle
+        .command_once("alice", IdemKey(7), Command::Deposit(5))
+        .wait();
+    let (
+        Outcome::Accepted {
+            position,
+            duplicate: false,
+            ..
+        },
+        Outcome::Accepted {
+            position: same,
+            duplicate: true,
+            reply: Balance(5),
+        },
+    ) = (first, again)
+    else {
+        panic!("expected the first reply twice");
+    };
+    assert_eq!(position, same);
+    runtime.shutdown();
+    let runtime = start();
+    let handle = runtime.handle();
+    let later = handle
+        .command_once("alice", IdemKey(7), Command::Deposit(5))
+        .wait();
+    assert!(
+        matches!(
+            later,
+            Outcome::Accepted {
+                duplicate: true,
+                reply: Balance(5),
+                ..
+            }
+        ),
+        "{later:?}"
+    );
+    assert_eq!(answer(handle.query("alice", Query::Balance).wait()), 5);
+}
+
+#[test]
+fn a_query_can_ask_to_see_at_least_what_a_command_saw() {
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let here = key_for(&handle, 0);
+    let there = key_for(&handle, 1);
+    let (position, _) = accepted(handle.command(here.clone(), Command::Deposit(5)).wait());
+    assert_eq!(
+        answer(
+            handle
+                .query_after(here.clone(), position, Query::Balance)
+                .wait()
+        ),
+        5
+    );
+    let ahead = Position {
+        partition: position.partition,
+        lsn: Lsn(position.lsn.0 + 10),
+    };
+    assert!(matches!(
+        handle
+            .query_after(here.clone(), ahead, Query::Balance)
+            .wait(),
+        Outcome::Refused(_)
+    ));
+    assert_eq!(
+        refused(handle.query_after(there, position, Query::Balance).wait()),
+        RefusalCode::BadMessage
+    );
+}
+
+#[test]
+fn a_subscriber_gets_what_is_published_for_its_key_in_order() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    let mut alice = handle.subscribe("alice");
+    let mut second = handle.subscribe("alice");
+    assert!(matches!(alice.recv(), Some(Outcome::Subscribed { .. })));
+    assert!(matches!(second.recv(), Some(Outcome::Subscribed { .. })));
+    assert_eq!(alice.key(), b"alice");
+
+    accepted(handle.command("alice", Command::Deposit(5)).wait());
+    accepted(handle.command("bob", Command::Deposit(9)).wait());
+    accepted(handle.command("alice", Command::Withdraw(2)).wait());
+    assert!(matches!(
+        handle.signal("alice", "hello").wait(),
+        Outcome::Signalled
+    ));
+    for subscription in [&mut alice, &mut second] {
+        assert_eq!(push(subscription.recv()), "deposited 5");
+        assert_eq!(push(subscription.recv()), "withdrew 2");
+        assert_eq!(push(subscription.recv()), "hello");
+    }
+    assert!(alice.try_recv().is_none());
+    assert!(alice.recv_timeout(Duration::from_millis(20)).is_err());
+
+    // Dropping a subscription ends it; the other one goes on.
+    drop(second);
+    wait_for("the dropped subscription to be removed", || {
+        handle.stats(0).wait().unwrap().subscriptions == 1
+    });
+    accepted(handle.command("alice", Command::Deposit(1)).wait());
+    assert_eq!(push(alice.recv()), "deposited 1");
+    runtime.shutdown();
+    match alice.recv() {
+        Some(Outcome::Ended { key, refusal }) => {
+            assert_eq!(&key[..], b"alice");
+            assert_eq!(refusal.code, RefusalCode::ShuttingDown);
+        }
+        other => panic!("expected the end of the subscription, got {other:?}"),
+    }
+    assert!(alice.recv().is_none());
+    assert!(alice.is_ended());
+}
+
+#[test]
+fn a_subscriber_that_does_not_read_is_cut_off_and_told() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| cfg.subscription_buffer = 8)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let mut slow = handle.subscribe("alice");
+    let mut reader = handle.subscribe("alice");
+    assert!(matches!(reader.recv(), Some(Outcome::Subscribed { .. })));
+    for i in 1..=50u64 {
+        accepted(handle.command("alice", Command::Deposit(i)).wait());
+        assert_eq!(push(reader.recv()), format!("deposited {i}"));
+    }
+    // The slow one gets what fitted, in order and without a gap, and then
+    // the news that it missed the rest.
+    assert!(matches!(slow.recv(), Some(Outcome::Subscribed { .. })));
+    let mut next = 1;
+    loop {
+        match slow.recv() {
+            Some(Outcome::Push { body, .. }) => {
+                assert_eq!(&body[..], format!("deposited {next}").as_bytes());
+                next += 1;
+            }
+            Some(Outcome::Lagged { key, .. }) => {
+                assert_eq!(&key[..], b"alice");
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!((2..=9).contains(&next), "it had read up to {next}");
+    assert!(slow.recv().is_none());
+    assert_eq!(handle.stats(0).wait().unwrap().subscriptions, 1);
+}
+
+#[test]
+fn a_reminder_comes_due_without_anyone_asking() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    let mut subscription = handle.subscribe("alice");
+    assert!(matches!(
+        subscription.recv(),
+        Some(Outcome::Subscribed { .. })
+    ));
+    let set = Instant::now();
+    accepted(
+        handle
+            .command(
+                "alice",
+                Command::Remind {
+                    id: 1,
+                    after: 30_000_000,
+                    note: b"tea".to_vec(),
+                },
+            )
+            .wait(),
+    );
+    // The partition is asleep by now. The timer wakes it.
+    let item = subscription
+        .recv_timeout(LONG)
+        .expect("the reminder never came");
+    assert_eq!(push(item), "reminded tea");
+    assert!(
+        set.elapsed() >= Duration::from_millis(30),
+        "it came early: {:?}",
+        set.elapsed()
+    );
+    assert_eq!(answer(handle.query("alice", Query::Reminded).wait()), 1);
+}
+
+fn poll_n<A: App>(port: &mut EdgePort<A>, n: usize) -> Vec<EdgeEvent<A>> {
+    let deadline = Instant::now() + LONG;
+    let mut events = Vec::new();
+    while events.len() < n {
+        match port.poll() {
+            Some(event) => events.push(event),
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "only {} of {n} events came",
+                    events.len()
+                );
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+    events
+}
+
+fn outcome_of(event: EdgeEvent<Ledger>) -> (u64, u64, Outcome<Ledger>) {
+    match event {
+        EdgeEvent::Outcome {
+            conn,
+            request,
+            outcome,
+        } => (conn, request, outcome),
+        _ => panic!("expected an outcome"),
+    }
+}
+
+#[test]
+fn an_edge_port_gets_one_answer_for_every_request_it_sends() {
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .start()
+        .unwrap();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let counter = woken.clone();
+    let mut port = runtime
+        .edge(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    assert_eq!(port.partitions(), 2);
+    let app = port.app().clone();
+
+    // The edge decodes on its own thread, as an adapter would.
+    let mut sent = 0;
+    for conn in 1..=4u64 {
+        for request in 1..=50u64 {
+            let command = app.decode_command("deposit", b"2").unwrap();
+            let from = Origin::key(format!("account-{conn}"));
+            port.command(conn, request, from, None, command).unwrap();
+            sent += 1;
+        }
+    }
+    assert_eq!(port.outstanding(), sent);
+    let mut balances = [0u64; 5];
+    let mut last_request = [0u64; 5];
+    for event in poll_n(&mut port, sent) {
+        assert!(event.is_answer());
+        let (conn, request, outcome) = outcome_of(event);
+        let (_, balance) = accepted(outcome);
+        // Answers for one key come back in the order they were sent.
+        assert!(request > last_request[conn as usize]);
+        last_request[conn as usize] = request;
+        balances[conn as usize] = balance;
+    }
+    assert_eq!(balances, [0, 100, 100, 100, 100]);
+    assert_eq!(port.outstanding(), 0);
+    assert!(port.poll().is_none());
+
+    // An edge that says it sleeps is woken when something arrives.
+    assert!(port.sleep());
+    let before = woken.load(Ordering::SeqCst);
+    let query = app.decode_query("balance", b"").unwrap();
+    port.query(9, 1, Origin::key("account-1"), None, query)
+        .unwrap();
+    wait_for("the wake", || woken.load(Ordering::SeqCst) > before);
+    port.awake();
+    let (conn, request, outcome) = outcome_of(poll_n(&mut port, 1).pop().unwrap());
+    assert_eq!((conn, request, answer(outcome)), (9, 1, 100));
+    // With something waiting, it is told not to sleep at all.
+    port.query(9, 2, Origin::key("account-1"), None, Query::Balance)
+        .unwrap();
+    wait_for("the answer to be queued", || !port.sleep());
+    assert_eq!(poll_n(&mut port, 1).len(), 1);
+    runtime.shutdown();
+}
+
+#[test]
+fn an_edge_port_takes_no_more_requests_than_it_has_room_to_answer() {
+    let storage = MemStorage::new(1);
+    let log = storage.logs[0].clone();
+    let runtime = Runtime::builder(Ledger)
+        .storage(storage)
+        .configure(|cfg| cfg.edge_queue = 16)
+        .start()
+        .unwrap();
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!(port.limit(), 8);
+    log.hold(true);
+    for request in 1..=8 {
+        port.command(1, request, Origin::key("alice"), None, Command::Deposit(1))
+            .unwrap();
+    }
+    for request in 9..=12 {
+        let refusal = port.command(1, request, Origin::key("alice"), None, Command::Deposit(1));
+        assert_eq!(refusal.unwrap_err().code, RefusalCode::Overloaded);
+        assert_eq!(
+            port.query(1, request, Origin::key("alice"), None, Query::Balance)
+                .unwrap_err()
+                .code,
+            RefusalCode::Overloaded
+        );
+        assert_eq!(
+            port.subscribe(1, request, Bytes::from_static(b"alice"))
+                .unwrap_err()
+                .code,
+            RefusalCode::Overloaded
+        );
+    }
+    assert!(port.poll().is_none());
+    log.hold(false);
+    let events = poll_n(&mut port, 8);
+    let requests: Vec<u64> = events.into_iter().map(|e| outcome_of(e).1).collect();
+    assert_eq!(requests, (1..=8).collect::<Vec<u64>>());
+    assert_eq!(port.outstanding(), 0);
+    // And there is room again.
+    port.query(1, 13, Origin::key("alice"), None, Query::Balance)
+        .unwrap();
+    assert_eq!(answer(outcome_of(poll_n(&mut port, 1).pop().unwrap()).2), 8);
+}
+
+#[test]
+fn an_edge_that_does_not_keep_up_loses_its_subscriptions_and_no_answer() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| cfg.edge_queue = 32)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let mut port = runtime.edge(|| {}).unwrap();
+    port.subscribe(1, 100, Bytes::from_static(b"alice"))
+        .unwrap();
+    port.subscribe(2, 200, Bytes::from_static(b"bob")).unwrap();
+    wait_for("both subscriptions", || {
+        handle.stats(0).wait().unwrap().subscriptions == 2
+    });
+
+    // Far more is published for alice than the port has room for, and the
+    // edge reads none of it.
+    for i in 1..=200u64 {
+        accepted(handle.command("alice", Command::Deposit(i)).wait());
+    }
+    assert_eq!(
+        handle.stats(0).wait().unwrap().subscriptions,
+        1,
+        "alice's was ended"
+    );
+    // Requests are still answered: their room was never given away.
+    port.command(1, 101, Origin::key("alice"), None, Command::Deposit(1))
+        .unwrap();
+    port.query(2, 201, Origin::key("bob"), None, Query::Balance)
+        .unwrap();
+
+    let mut items = 0;
+    let mut lagged = false;
+    let mut answers = Vec::new();
+    let deadline = Instant::now() + LONG;
+    while !(lagged && answers.len() == 4) {
+        assert!(
+            Instant::now() < deadline,
+            "lagged {lagged}, answers {answers:?}"
+        );
+        let Some(event) = port.poll() else {
+            std::thread::sleep(Duration::from_micros(200));
+            continue;
+        };
+        let (conn, request, outcome) = outcome_of(event);
+        match (conn, request, outcome) {
+            (1, 100, Outcome::Subscribed { .. }) => answers.push(100),
+            (2, 200, Outcome::Subscribed { .. }) => answers.push(200),
+            (
+                1,
+                101,
+                Outcome::Accepted {
+                    reply: Balance(balance),
+                    ..
+                },
+            ) => {
+                assert_eq!(balance, 20_101);
+                answers.push(101)
+            }
+            (
+                2,
+                201,
+                Outcome::Answer {
+                    answer: Answer(0), ..
+                },
+            ) => answers.push(201),
+            (1, 100, Outcome::Push { body, .. }) => {
+                assert!(!lagged, "an item came after the subscription was ended");
+                items += 1;
+                // What did arrive is the beginning, in order, with no gap.
+                assert_eq!(&body[..], format!("deposited {items}").as_bytes());
+            }
+            (1, 100, Outcome::Lagged { key, .. }) => {
+                assert_eq!(&key[..], b"alice");
+                assert!(!lagged, "told twice");
+                lagged = true;
+            }
+            (conn, request, other) => panic!("unexpected {other:?} for {conn}/{request}"),
+        }
+    }
+    assert!((1..200).contains(&items), "{items} items");
+    assert_eq!(port.outstanding(), 0);
+
+    // Bob's subscription was never touched: with the port read again, his
+    // items arrive.
+    accepted(handle.command("bob", Command::Deposit(3)).wait());
+    let (conn, request, outcome) = outcome_of(poll_n(&mut port, 1).pop().unwrap());
+    assert_eq!((conn, request), (2, 200));
+    assert_eq!(push(Some(outcome)), "deposited 3");
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(port.poll().is_none(), "nothing more");
+}
+
+#[test]
+fn an_edge_port_can_unsubscribe_and_be_dropped() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    let mut port = runtime.edge(|| {}).unwrap();
+    let key = Bytes::from_static(b"alice");
+    port.subscribe(1, 100, key.clone()).unwrap();
+    port.signal(1, 101, key.clone(), Bytes::from_static(b"one"))
+        .unwrap();
+    port.unsubscribe(1, 100, key.clone()).unwrap();
+    port.signal(1, 102, key.clone(), Bytes::from_static(b"two"))
+        .unwrap();
+    let seen: Vec<String> = poll_n(&mut port, 5)
+        .into_iter()
+        .map(|event| {
+            let (_, request, outcome) = outcome_of(event);
+            match outcome {
+                Outcome::Subscribed { .. } => format!("{request} subscribed"),
+                Outcome::Push { body, .. } => {
+                    format!("{request} push {}", String::from_utf8_lossy(&body))
+                }
+                Outcome::Signalled => format!("{request} signalled"),
+                Outcome::Unsubscribed => format!("{request} unsubscribed"),
+                other => panic!("unexpected {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "100 subscribed",
+            "100 push one",
+            "101 signalled",
+            "100 unsubscribed",
+            "102 signalled"
+        ]
+    );
+
+    // A subscription whose connection is gone is ended without an answer.
+    port.subscribe(2, 1, key.clone()).unwrap();
+    poll_n(&mut port, 1);
+    assert!(port.drop_subscription(2, 1, key.clone()));
+    wait_for("the subscription to go", || {
+        handle.stats(0).wait().unwrap().subscriptions == 0
+    });
+
+    // A port that is dropped with a subscription in place stops costing the
+    // partition anything the next time something is published.
+    port.subscribe(3, 1, key.clone()).unwrap();
+    poll_n(&mut port, 1);
+    drop(port);
+    accepted(handle.command("alice", Command::Deposit(1)).wait());
+    wait_for("the subscription to go", || {
+        handle.stats(0).wait().unwrap().subscriptions == 0
+    });
+    assert!(runtime.edge(|| {}).is_ok());
+}
+
+#[test]
+fn only_so_many_edge_ports_are_given_out() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| cfg.max_edges = 2)
+        .start()
+        .unwrap();
+    let _one = runtime.edge(|| {}).unwrap();
+    let _two = runtime.edge(|| {}).unwrap();
+    assert!(matches!(runtime.edge(|| {}), Err(RuntimeError::Config(_))));
+}
+
+#[test]
+fn blobs_are_stored_and_loaded_off_the_partition_cores() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .configure(|cfg| cfg.max_blob = 1 << 20)
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let blob = handle.store_blob(data.clone()).wait().unwrap();
+    assert_eq!(blob.len, data.len() as u64);
+    assert_eq!(
+        handle.store_blob(data.clone()).wait().unwrap(),
+        blob,
+        "the name is the content"
+    );
+    assert_eq!(&handle.load_blob(blob).wait().unwrap()[..], &data[..]);
+    let empty = handle.store_blob(Bytes::new()).wait().unwrap();
+    assert!(handle.load_blob(empty).wait().unwrap().is_empty());
+
+    let missing = BlobRef {
+        hash: [7; 32],
+        len: 10,
+    };
+    assert_eq!(
+        handle.load_blob(missing).wait().unwrap_err().code,
+        RefusalCode::NotFound
+    );
+    let large = vec![0u8; (1 << 20) + 1];
+    assert_eq!(
+        handle.store_blob(large).wait().unwrap_err().code,
+        RefusalCode::TooLarge
+    );
+
+    // The same through an edge port.
+    let mut port = runtime.edge(|| {}).unwrap();
+    port.store_blob(1, 1, Bytes::from(data.clone())).unwrap();
+    let stored = match poll_n(&mut port, 1).pop().unwrap() {
+        EdgeEvent::BlobStored {
+            conn: 1,
+            request: 1,
+            result,
+        } => result.unwrap(),
+        _ => panic!("expected the name of the blob"),
+    };
+    assert_eq!(stored, blob);
+    port.load_blob(1, 2, blob).unwrap();
+    port.load_blob(1, 3, missing).unwrap();
+    assert_eq!(port.outstanding(), 2);
+    for event in poll_n(&mut port, 2) {
+        match event {
+            EdgeEvent::Blob {
+                request: 2, result, ..
+            } => {
+                let (name, content) = result.unwrap();
+                assert_eq!(name, blob);
+                assert_eq!(&content[..], &data[..]);
+            }
+            EdgeEvent::Blob {
+                request: 3, result, ..
+            } => {
+                assert_eq!(result.unwrap_err().code, RefusalCode::NotFound)
+            }
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert_eq!(port.outstanding(), 0);
+    runtime.shutdown();
+    assert_eq!(
+        handle.store_blob(data).wait().unwrap_err().code,
+        RefusalCode::ShuttingDown
+    );
+}
+
+#[test]
+fn without_a_blob_store_blobs_are_refused() {
+    let runtime = Runtime::builder(Ledger).memory().start().unwrap();
+    let handle = runtime.handle();
+    assert_eq!(
+        handle.store_blob("x").wait().unwrap_err().code,
+        RefusalCode::Unsupported
+    );
+    let blob = BlobRef {
+        hash: [0; 32],
+        len: 0,
+    };
+    assert_eq!(
+        handle.load_blob(blob).wait().unwrap_err().code,
+        RefusalCode::Unsupported
+    );
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!(
+        port.store_blob(1, 1, Bytes::new()).unwrap_err().code,
+        RefusalCode::Unsupported
+    );
+    assert_eq!(port.outstanding(), 0);
+}
+
+/// Every deposit, under the account and the position it was recorded at.
+struct Deposits;
+
+impl Projection<Ledger> for Deposits {
+    fn name(&self) -> &str {
+        "deposits"
+    }
+
+    fn project(&mut self, lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        if let Fact::Deposited(amount) = fact {
+            let mut name = key.to_vec();
+            name.push(b'/');
+            name.extend_from_slice(&lsn.0.to_be_bytes());
+            out.puts.push((name, amount.to_le_bytes().to_vec()));
+        }
+    }
+}
+
+/// What a sink was given, record by record.
+type Given = Vec<(PartitionId, Lsn, Vec<u8>, usize)>;
+
+#[derive(Clone, Default)]
+struct Collected(Arc<Mutex<Given>>, Arc<AtomicBool>);
+
+impl Sink for Collected {
+    fn name(&self) -> &str {
+        "collected"
+    }
+
+    fn position(&mut self, partition: PartitionId) -> Result<Lsn, SinkError> {
+        let seen = self.0.lock().unwrap();
+        Ok(seen
+            .iter()
+            .filter(|r| r.0 == partition)
+            .map(|r| r.1)
+            .max()
+            .unwrap_or(Lsn::ZERO))
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if self.1.swap(false, Ordering::SeqCst) {
+            return Err(SinkError("the sink is having a moment".to_string()));
+        }
+        let mut seen = self.0.lock().unwrap();
+        for record in batch {
+            seen.push((
+                record.partition,
+                record.lsn,
+                record.key.to_vec(),
+                record.facts.len(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn views_and_sinks_follow_the_log_and_resume_where_they_were() {
+    let disk = disk();
+    let views: Vec<MemViewStore> = (0..2).map(|_| MemViewStore::new()).collect();
+    let sink = Collected::default();
+    let start = || {
+        let views = views.clone();
+        let sink = sink.clone();
+        Runtime::builder(Ledger)
+            .partitions(2)
+            .storage(DirStorage::new(disk.dir("data")))
+            .view(move |partition| {
+                Ok((
+                    Box::new(Deposits) as Box<dyn Projection<Ledger>>,
+                    Box::new(views[partition as usize].clone()) as _,
+                ))
+            })
+            .sink(move |_| Box::new(sink.clone()))
+            .start()
+            .unwrap()
+    };
+    let deposits_of = |handle: &Handle<Ledger>, account: &str, upto: Position| -> Vec<u64> {
+        let view = handle.view("deposits").expect("the view is there");
+        assert_eq!(view.partitions(), 2);
+        wait_for("the view to catch up", || {
+            view.checkpoint(upto.partition).unwrap() >= upto.lsn
+        });
+        let mut amounts = Vec::new();
+        view.scan(
+            upto.partition,
+            format!("{account}/").as_bytes(),
+            |_, value| {
+                amounts.push(u64::from_le_bytes(value.try_into().unwrap()));
+                true
+            },
+        )
+        .unwrap();
+        amounts
+    };
+
+    let runtime = start();
+    let handle = runtime.handle();
+    assert!(handle.view("no such view").is_none());
+    let mut last = Position::default();
+    for i in 1..=20u64 {
+        last = accepted(handle.command("alice", Command::Deposit(i)).wait()).0;
+        accepted(handle.command("bob", Command::Deposit(100 + i)).wait());
+    }
+    accepted(handle.command("alice", Command::Withdraw(1)).wait());
+    assert_eq!(
+        deposits_of(&handle, "alice", last),
+        (1..=20).collect::<Vec<u64>>()
+    );
+    // A sink that fails is tried again, and health says so meanwhile.
+    sink.1.store(true, Ordering::SeqCst);
+    accepted(handle.command("alice", Command::Deposit(21)).wait());
+    let records = |sink: &Collected| sink.0.lock().unwrap().len();
+    wait_for("the sink to be delivered everything", || {
+        records(&sink) == 42
+    });
+    wait_for("health to recover", || runtime.health().is_ok());
+    runtime.shutdown();
+
+    let runtime = start();
+    let handle = runtime.handle();
+    let last = accepted(handle.command("alice", Command::Deposit(22)).wait()).0;
+    assert_eq!(
+        deposits_of(&handle, "alice", last),
+        (1..=22).collect::<Vec<u64>>()
+    );
+    wait_for("the sink to be delivered the new record", || {
+        records(&sink) == 43
+    });
+    runtime.shutdown();
+
+    // Every record once, in order within its partition.
+    let seen = sink.0.lock().unwrap();
+    for partition in 0..2 {
+        let positions: Vec<u64> = seen
+            .iter()
+            .filter(|r| r.0 == partition)
+            .map(|r| r.1.0)
+            .collect();
+        assert_eq!(
+            positions,
+            (1..=positions.len() as u64).collect::<Vec<u64>>()
+        );
+    }
+    assert!(seen.iter().all(|r| r.3 == 1));
+    assert_eq!(seen.iter().filter(|r| r.2 == b"alice").count(), 23);
+}
+
+/// An application that panics when it is asked to decide thirteen.
+struct Fragile;
+
+impl App for Fragile {
+    type Command = u64;
+    type Query = ();
+    type Fact = u64;
+    type Reply = u64;
+    type Answer = u64;
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        state: &u64,
+        command: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<u64, ()> {
+        assert!(*command != 13, "thirteen is unlucky");
+        facts.push(*command);
+        Ok(state + command)
+    }
+
+    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+        *state += fact;
+    }
+
+    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| CodecError::new("not eight bytes"))
+    }
+
+    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        self.decode_fact(bytes)
+    }
+}
+
+#[test]
+fn an_application_that_panics_stops_its_partition_and_nothing_else() {
+    let disk = disk();
+    let start = || {
+        Runtime::builder(Fragile)
+            .partitions(2)
+            .storage(DirStorage::new(disk.dir("data")))
+            .start()
+            .unwrap()
+    };
+    let runtime = start();
+    let handle = runtime.handle();
+    let key = |partition| {
+        (0..)
+            .map(|i| format!("k{i}"))
+            .find(|k| handle.partition_of(k.as_bytes()) == partition)
+            .unwrap()
+    };
+    let (doomed, fine) = (key(0), key(1));
+    assert!(matches!(
+        handle.command(doomed.clone(), 5).wait(),
+        Outcome::Accepted { reply: 5, .. }
+    ));
+    let mut port = runtime.edge(|| {}).unwrap();
+    port.command(1, 1, Origin::key(doomed.clone()), None, 13)
+        .unwrap();
+    let event = poll_n(&mut port, 1).pop().unwrap();
+    let EdgeEvent::Outcome {
+        conn: 1,
+        request: 1,
+        outcome: Outcome::Refused(refusal),
+    } = event
+    else {
+        panic!("the request that hit the panic still gets its answer");
+    };
+    assert_eq!(refusal.code, RefusalCode::Internal);
+    assert_eq!(port.outstanding(), 0);
+    let Outcome::Refused(refusal) = handle.command(doomed.clone(), 1).wait() else {
+        panic!("a stopped partition decides nothing");
+    };
+    assert_eq!(refusal.code, RefusalCode::Stopped);
+    assert!(
+        refusal.detail.contains("thirteen is unlucky"),
+        "{}",
+        refusal.detail
+    );
+    assert!(matches!(
+        handle.command(fine.clone(), 2).wait(),
+        Outcome::Accepted { reply: 2, .. }
+    ));
+    assert_eq!(runtime.health().stopped.len(), 1);
+    runtime.shutdown();
+
+    // What was durable before the panic is what a restart finds.
+    let runtime = start();
+    let handle = runtime.handle();
+    assert!(matches!(
+        handle.query(doomed, ()).wait(),
+        Outcome::Answer { answer: 5, .. }
+    ));
+    assert!(matches!(
+        handle.query(fine, ()).wait(),
+        Outcome::Answer { answer: 2, .. }
+    ));
+}
+
+#[test]
+fn the_defaults_are_sane() {
+    let cfg = RuntimeConfig::default();
+    assert_eq!(cfg.partitions, 1);
+    assert!(
+        cfg.edge_queue / 2 >= cfg.request_queue,
+        "an edge can fill a partition's queue"
+    );
+    assert!(cfg.snapshot_on_shutdown);
+}

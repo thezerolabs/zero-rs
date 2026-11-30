@@ -1,0 +1,1103 @@
+//! The connection state machine.
+
+use std::collections::VecDeque;
+use std::io::Write as _;
+
+use bytes::{Buf, Bytes, BytesMut};
+use zr_core::Nanos;
+use zr_gateway::{Carrier, ConnEvent, Connection, Dispatch, Outbound, Read, StreamId};
+use zr_http::{Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, reason};
+
+use crate::config::H1Config;
+use crate::date::{DATE_LEN, http_date};
+use crate::parse::{self, Chunked, Framing, Head, Reject};
+
+/// How much is read from the connection at a time.
+const READ_CHUNK: usize = 8 * 1024;
+
+/// Bodies and pieces up to this size are copied behind their head so that
+/// they reach the connection in one write. Larger ones are queued as they
+/// are, without a copy.
+const COALESCE: usize = 16 * 1024;
+
+/// The code given to `Connection::close` when the connection is given up
+/// rather than ended cleanly.
+const ABANDONED: u64 = 1;
+
+/// What the carrier is doing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Waiting for a request head, or holding part of one.
+    Head,
+    /// Reading the body of a request.
+    Body,
+    /// A request is with the handler and its response has not started.
+    Handling,
+    /// A response body is being sent in pieces.
+    Streaming,
+    /// The connection is a tunnel.
+    Tunnel,
+    /// Everything to send is queued. The connection ends once it is written.
+    Closing,
+    /// Finished.
+    Done,
+}
+
+/// A request whose body is still arriving.
+struct Incoming {
+    request: HttpRequest,
+    body: BytesMut,
+    /// Bytes still to come, for a body with a length.
+    remaining: u64,
+    /// The decoder, for a chunked body.
+    chunked: Option<Chunked>,
+    /// The most the body may hold.
+    limit: usize,
+}
+
+/// What must be remembered about the request being answered.
+#[derive(Copy, Clone, Debug, Default)]
+struct Exchange {
+    /// The number the handler knows the exchange by.
+    stream: u64,
+    /// The request was `HEAD`: the response has no body.
+    head_only: bool,
+    /// The client spoke HTTP/1.0.
+    http10: bool,
+    /// The connection ends after this exchange.
+    close: bool,
+    /// A streamed body is sent with the chunked transfer coding.
+    chunked: bool,
+    /// A streamed body is not sent at all, because the response may not
+    /// carry one.
+    bodiless: bool,
+}
+
+/// The outcome of trying to read from the connection.
+enum Fill {
+    /// This many bytes were read.
+    Data(usize),
+    /// Nothing to read now.
+    Blocked,
+    /// The client finished sending.
+    End,
+    /// The connection failed.
+    Failed,
+}
+
+/// HTTP/1.1 on one connection.
+///
+/// It parses requests off a single-stream [`Connection`], hands each to the
+/// [`HttpHandler`] it was built with, and writes what the handler asks for.
+/// See the [crate documentation](crate) for its rules.
+pub struct H1Carrier<H: HttpHandler> {
+    handler: H,
+    config: H1Config,
+    phase: Phase,
+    /// Bytes read and not yet used.
+    inbuf: BytesMut,
+    /// How much of `inbuf` has been looked at without finding a whole head.
+    scanned: usize,
+    incoming: Option<Incoming>,
+    exchange: Exchange,
+    next_stream: u64,
+    /// Output the connection has not taken yet.
+    out: VecDeque<Bytes>,
+    /// The number of bytes in `out`.
+    pending: usize,
+    /// The stream may have bytes: it has not said `Blocked` since the last
+    /// `Readable`.
+    readable: bool,
+    /// A write was cut short and no `Writable` has followed yet.
+    write_blocked: bool,
+    /// The client finished sending.
+    peer_end: bool,
+    /// `drive` has been called at least once.
+    started: bool,
+    /// Part of a request head has arrived.
+    head_started: bool,
+    /// When the head, the body or the idle wait runs out.
+    deadline: Option<Nanos>,
+    /// When unsent output is given up on.
+    stall: Option<Nanos>,
+    scratch: Vec<HttpOut>,
+    /// The last `Date` value formatted, and the second it is for.
+    date: Option<(u64, [u8; DATE_LEN])>,
+}
+
+impl<H: HttpHandler> H1Carrier<H> {
+    /// A carrier for a new connection, with `handler` deciding what each
+    /// request means.
+    pub fn new(handler: H, config: H1Config) -> H1Carrier<H> {
+        H1Carrier {
+            handler,
+            config,
+            phase: Phase::Head,
+            inbuf: BytesMut::new(),
+            scanned: 0,
+            incoming: None,
+            exchange: Exchange::default(),
+            next_stream: 1,
+            out: VecDeque::new(),
+            pending: 0,
+            readable: true,
+            write_blocked: false,
+            peer_end: false,
+            started: false,
+            head_started: false,
+            deadline: None,
+            stall: None,
+            scratch: Vec::new(),
+            date: None,
+        }
+    }
+
+    /// The handler.
+    pub fn handler(&self) -> &H {
+        &self.handler
+    }
+
+    /// The handler, to change.
+    pub fn handler_mut(&mut self) -> &mut H {
+        &mut self.handler
+    }
+
+    /// Whether the handler has been given a request it has not finished
+    /// answering.
+    fn exchange_open(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Handling | Phase::Streaming | Phase::Tunnel
+        )
+    }
+
+    /// Does everything that can be done now: writes, reads, requests.
+    fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        loop {
+            if self.phase == Phase::Done {
+                return;
+            }
+            if !self.flush(conn, now) {
+                self.abandon(conn, gateway, b"write failed");
+                return;
+            }
+            let bounded = matches!(self.phase, Phase::Streaming | Phase::Tunnel);
+            if bounded && self.pending > self.config.max_pending_output {
+                self.abandon(conn, gateway, b"client is not reading");
+                return;
+            }
+            let again = match self.phase {
+                // The next request is not looked at until the last response
+                // has been handed to the connection in full.
+                Phase::Head => self.out.is_empty() && self.advance_head(conn, gateway, now),
+                Phase::Body => self.advance_body(conn, gateway, now),
+                Phase::Tunnel => self.advance_tunnel(conn, gateway, now),
+                Phase::Streaming => self.watch_streaming(conn, gateway),
+                Phase::Closing => {
+                    if self.out.is_empty() {
+                        // An error here means the connection is already gone.
+                        let _ = conn.finish(StreamId::SINGLE);
+                        self.finished();
+                    }
+                    false
+                }
+                Phase::Handling | Phase::Done => false,
+            };
+            if !again {
+                return;
+            }
+        }
+    }
+
+    /// Makes progress on a request head. Returns whether to go round again.
+    fn advance_head(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if !self.head_started {
+            self.skip_empty_lines();
+        }
+        if !self.inbuf.is_empty() {
+            if !self.head_started {
+                self.head_started = true;
+                self.deadline = Some(now.saturating_add(self.config.head_timeout));
+            }
+            // Parsing starts over each time, so it is tried only when a line
+            // has been completed since the last try, or the limit is reached.
+            let full = self.inbuf.len() >= self.config.max_head_bytes;
+            let scanned = self.scanned.min(self.inbuf.len());
+            if scanned == 0 || full || self.inbuf[scanned..].contains(&b'\n') {
+                let secure = conn.info().is_secure();
+                let (max_head, max_headers) = (self.config.max_head_bytes, self.config.max_headers);
+                match parse::parse_head(&mut self.inbuf, max_head, max_headers, secure) {
+                    Ok(Some(head)) => {
+                        self.scanned = 0;
+                        self.begin(head, conn, gateway, now);
+                        return true;
+                    }
+                    Ok(None) => self.scanned = self.inbuf.len(),
+                    Err(reject) => {
+                        self.reject(reject, false, gateway);
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.peer_end {
+            if self.inbuf.is_empty() {
+                self.deadline = None;
+                self.phase = Phase::Closing;
+            } else {
+                self.reject(Reject::new(400, "incomplete request"), false, gateway);
+            }
+            return true;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match self.read(conn, &mut buf) {
+            Fill::Data(n) => {
+                self.inbuf.extend_from_slice(&buf[..n]);
+                true
+            }
+            Fill::End => true,
+            Fill::Blocked => false,
+            Fill::Failed => {
+                self.abandon(conn, gateway, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Reads while a response streams, so that a client that has gone is
+    /// noticed. What arrives waits in the buffer for the next exchange, up
+    /// to the size of a request head; then nothing more is read until the
+    /// response ends.
+    ///
+    /// A client that ends its side during a streamed response ends the
+    /// exchange: the handler is told the stream closed, what is queued is
+    /// still sent, and the connection is closed. A stream of events has no
+    /// end of its own, so this is how a client that has gone stops holding
+    /// what the stream holds.
+    fn watch_streaming(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+        if self.inbuf.len() >= self.config.max_head_bytes {
+            return false;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        let room = (self.config.max_head_bytes - self.inbuf.len()).min(READ_CHUNK);
+        match self.read(conn, &mut buf[..room]) {
+            Fill::Data(n) => {
+                self.inbuf.extend_from_slice(&buf[..n]);
+                true
+            }
+            Fill::End => {
+                self.handler.stream_closed(self.exchange.stream, gateway);
+                self.deadline = None;
+                self.phase = Phase::Closing;
+                true
+            }
+            Fill::Blocked => false,
+            Fill::Failed => {
+                self.abandon(conn, gateway, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Drops empty lines before a request line, as RFC 9112 section 2.2
+    /// asks. They do not count as the start of a request.
+    fn skip_empty_lines(&mut self) {
+        loop {
+            if self.inbuf.starts_with(b"\r\n") {
+                self.inbuf.advance(2);
+            } else if self.inbuf.starts_with(b"\n") {
+                self.inbuf.advance(1);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Takes a parsed head: checks the body against the handler's limit and
+    /// either starts reading the body or hands the request over.
+    fn begin(
+        &mut self,
+        head: Head,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        let Head {
+            request,
+            framing,
+            http10,
+            close,
+            expect_continue,
+            head_only,
+        } = head;
+        self.exchange = Exchange {
+            stream: self.next_stream,
+            head_only,
+            http10,
+            close,
+            ..Exchange::default()
+        };
+        self.next_stream += 1;
+        let limit = self.handler.body_limit(&request);
+        let (length, chunked) = match framing {
+            Framing::Length(n) => (n, None),
+            Framing::Chunked => (0, Some(Chunked::new())),
+        };
+        if length > limit as u64 {
+            self.reject(
+                Reject::new(413, "request body too large"),
+                head_only,
+                gateway,
+            );
+            return;
+        }
+        if length == 0 && chunked.is_none() {
+            self.dispatch(request, Bytes::new(), conn, gateway, now);
+            return;
+        }
+        if expect_continue {
+            self.queue(Bytes::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"));
+        }
+        self.deadline = Some(now.saturating_add(self.config.body_timeout));
+        self.incoming = Some(Incoming {
+            request,
+            body: BytesMut::new(),
+            remaining: length,
+            chunked,
+            limit,
+        });
+        self.phase = Phase::Body;
+    }
+
+    /// Makes progress on a request body. Returns whether to go round again.
+    fn advance_body(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        let Some(mut incoming) = self.incoming.take() else {
+            self.phase = Phase::Closing;
+            return true;
+        };
+        let complete = match incoming.chunked.as_mut() {
+            Some(chunked) => {
+                let (max_bytes, max_fields) = (self.config.max_head_bytes, self.config.max_headers);
+                let (input, body) = (&mut self.inbuf, &mut incoming.body);
+                match chunked.decode(input, body, incoming.limit, max_bytes, max_fields) {
+                    Ok(done) => done,
+                    Err(reject) => {
+                        self.reject(reject, self.exchange.head_only, gateway);
+                        return true;
+                    }
+                }
+            }
+            None => {
+                let take = incoming.remaining.min(self.inbuf.len() as u64) as usize;
+                if take > 0 {
+                    if incoming.body.is_empty() && take as u64 == incoming.remaining {
+                        // The whole body arrived with the head: no copy.
+                        incoming.body = self.inbuf.split_to(take);
+                    } else {
+                        incoming.body.extend_from_slice(&self.inbuf[..take]);
+                        self.inbuf.advance(take);
+                    }
+                    incoming.remaining -= take as u64;
+                }
+                incoming.remaining == 0
+            }
+        };
+        if complete {
+            let Incoming { request, body, .. } = incoming;
+            self.dispatch(request, body.freeze(), conn, gateway, now);
+            return true;
+        }
+        if self.peer_end {
+            let head_only = self.exchange.head_only;
+            self.reject(
+                Reject::new(400, "incomplete request body"),
+                head_only,
+                gateway,
+            );
+            return true;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        // A body with a length is read no further than its end, so that a
+        // request behind it stays in the transport.
+        let want = match incoming.chunked {
+            Some(_) => READ_CHUNK,
+            None => incoming.remaining.min(READ_CHUNK as u64) as usize,
+        };
+        let again = match self.read(conn, &mut buf[..want]) {
+            Fill::Data(n) => {
+                if incoming.chunked.is_some() {
+                    self.inbuf.extend_from_slice(&buf[..n]);
+                } else {
+                    incoming.body.extend_from_slice(&buf[..n]);
+                    incoming.remaining -= n as u64;
+                }
+                true
+            }
+            Fill::End => true,
+            Fill::Blocked => false,
+            Fill::Failed => {
+                self.abandon(conn, gateway, b"read failed");
+                return false;
+            }
+        };
+        self.incoming = Some(incoming);
+        again
+    }
+
+    /// Passes what the client sent on a tunnel to the handler. Returns
+    /// whether to go round again.
+    fn advance_tunnel(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if !self.inbuf.is_empty() {
+            // Bytes that arrived behind the request that opened the tunnel.
+            let early = self.inbuf.split();
+            self.tunnel_in(&early, conn, gateway, now);
+            return true;
+        }
+        if self.peer_end {
+            // The client ended its side without the handler ending the
+            // tunnel. What is queued is still sent.
+            self.handler.stream_closed(self.exchange.stream, gateway);
+            self.phase = Phase::Closing;
+            return true;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match self.read(conn, &mut buf) {
+            Fill::Data(n) => {
+                self.tunnel_in(&buf[..n], conn, gateway, now);
+                true
+            }
+            Fill::End => true,
+            Fill::Blocked => false,
+            Fill::Failed => {
+                self.abandon(conn, gateway, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Hands tunnel bytes to the handler and does what it asks.
+    fn tunnel_in(
+        &mut self,
+        data: &[u8],
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        let mut outs = std::mem::take(&mut self.scratch);
+        self.handler
+            .tunnel_data(self.exchange.stream, data, gateway, &mut outs);
+        self.apply(&mut outs, conn, gateway, now);
+        self.scratch = outs;
+    }
+
+    /// Reads from the connection, keeping track of what it said last.
+    fn read(&mut self, conn: &mut dyn Connection, buf: &mut [u8]) -> Fill {
+        if self.peer_end {
+            return Fill::End;
+        }
+        if !self.readable || buf.is_empty() {
+            return Fill::Blocked;
+        }
+        match conn.read(StreamId::SINGLE, buf) {
+            Ok(Read::Data(n)) if n > 0 => Fill::Data(n.min(buf.len())),
+            Ok(Read::Data(_)) | Ok(Read::Blocked) => {
+                self.readable = false;
+                Fill::Blocked
+            }
+            Ok(Read::End) => {
+                self.readable = false;
+                self.peer_end = true;
+                Fill::End
+            }
+            Err(_) => Fill::Failed,
+        }
+    }
+
+    /// Hands a complete request to the handler and does what it asks.
+    fn dispatch(
+        &mut self,
+        mut request: HttpRequest,
+        body: Bytes,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        request.body = body;
+        request.early = conn.in_early_data();
+        self.deadline = None;
+        self.phase = Phase::Handling;
+        let mut outs = std::mem::take(&mut self.scratch);
+        self.handler
+            .request(self.exchange.stream, request, gateway, &mut outs);
+        self.apply(&mut outs, conn, gateway, now);
+        self.scratch = outs;
+    }
+
+    /// Carries out what the handler asked for, in order.
+    fn apply(
+        &mut self,
+        outs: &mut Vec<HttpOut>,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
+        for out in outs.drain(..) {
+            let stream = match &out {
+                HttpOut::Response { stream, .. }
+                | HttpOut::Head { stream, .. }
+                | HttpOut::Tunnel { stream, .. }
+                | HttpOut::Data { stream, .. }
+                | HttpOut::End { stream }
+                | HttpOut::Reset { stream } => *stream,
+            };
+            // Output for an exchange that is over is dropped.
+            if stream != self.exchange.stream || !self.exchange_open() {
+                continue;
+            }
+            match (out, self.phase) {
+                (HttpOut::Response { response, .. }, Phase::Handling) => {
+                    self.send_response(response, gateway);
+                    self.end_exchange(now);
+                }
+                (HttpOut::Head { response, .. }, Phase::Handling) => {
+                    self.send_head(response, gateway);
+                }
+                (HttpOut::Tunnel { response, .. }, Phase::Handling) => self.send_tunnel(response),
+                (HttpOut::Data { data, .. }, Phase::Streaming) => self.send_piece(data),
+                (HttpOut::Data { data, .. }, Phase::Tunnel) => self.queue(data),
+                (HttpOut::End { .. }, Phase::Streaming) => {
+                    if self.exchange.chunked {
+                        self.queue(Bytes::from_static(b"0\r\n\r\n"));
+                    }
+                    self.end_exchange(now);
+                }
+                (HttpOut::End { .. }, Phase::Tunnel) => self.phase = Phase::Closing,
+                // The handler gave the exchange up, or ended one it never
+                // answered. Either way there is nothing coherent left to
+                // send on this connection.
+                (HttpOut::Reset { .. }, _) | (HttpOut::End { .. }, Phase::Handling) => {
+                    conn.close(ABANDONED, b"exchange reset");
+                    self.finished();
+                }
+                // Anything else is out of order for the exchange; ignore it.
+                _ => {}
+            }
+        }
+    }
+
+    /// The exchange is over. Either wait for the next request or end the
+    /// connection.
+    fn end_exchange(&mut self, now: Nanos) {
+        if self.exchange.close || self.peer_end {
+            self.phase = Phase::Closing;
+            return;
+        }
+        self.phase = Phase::Head;
+        self.head_started = false;
+        self.scanned = 0;
+        self.deadline = Some(now.saturating_add(self.config.idle_timeout));
+        if self.inbuf.is_empty() {
+            // Do not keep a read buffer for a connection that sits idle.
+            self.inbuf = BytesMut::new();
+        }
+    }
+
+    /// Queues a whole response.
+    fn send_response(&mut self, response: HttpResponse, gateway: &dyn Dispatch) {
+        let HttpResponse {
+            status,
+            headers,
+            body,
+        } = response;
+        if headers.has_token("connection", "close") {
+            self.exchange.close = true;
+        }
+        let mut head = Vec::with_capacity(256 + body.len().min(COALESCE));
+        let options = self.write_head(&mut head, status, &headers, gateway);
+        if !has_no_content(status) {
+            let _ = write!(head, "content-length: {}\r\n", body.len());
+        }
+        write_connection(&mut head, &options, self.exchange.close);
+        head.extend_from_slice(b"\r\n");
+        if self.exchange.head_only || has_no_content(status) || body.is_empty() {
+            self.queue(head.into());
+        } else if body.len() <= COALESCE {
+            head.extend_from_slice(&body);
+            self.queue(head.into());
+        } else {
+            self.queue(head.into());
+            self.queue(body);
+        }
+    }
+
+    /// Queues the start of a response whose body follows in pieces.
+    fn send_head(&mut self, response: HttpResponse, gateway: &dyn Dispatch) {
+        let HttpResponse {
+            status,
+            headers,
+            body,
+        } = response;
+        if headers.has_token("connection", "close") {
+            self.exchange.close = true;
+        }
+        let bodiless = self.exchange.head_only || has_no_content(status);
+        // An HTTP/1.0 client does not know the chunked coding, so for it the
+        // body runs to the end of the connection.
+        let chunked = !bodiless && !self.exchange.http10;
+        if !bodiless && !chunked {
+            self.exchange.close = true;
+        }
+        let mut head = Vec::with_capacity(256);
+        let options = self.write_head(&mut head, status, &headers, gateway);
+        if chunked {
+            head.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
+        write_connection(&mut head, &options, self.exchange.close);
+        head.extend_from_slice(b"\r\n");
+        self.queue(head.into());
+        self.exchange.chunked = chunked;
+        self.exchange.bodiless = bodiless;
+        self.phase = Phase::Streaming;
+        self.send_piece(body);
+    }
+
+    /// Queues one piece of a streamed body.
+    fn send_piece(&mut self, data: Bytes) {
+        // An empty chunk would end the body, so an empty piece sends nothing.
+        if data.is_empty() || self.exchange.bodiless {
+            return;
+        }
+        if !self.exchange.chunked {
+            self.queue(data);
+            return;
+        }
+        let mut frame = Vec::with_capacity(20 + data.len().min(COALESCE));
+        let _ = write!(frame, "{:x}\r\n", data.len());
+        if data.len() <= COALESCE {
+            frame.extend_from_slice(&data);
+            frame.extend_from_slice(b"\r\n");
+            self.queue(frame.into());
+        } else {
+            self.queue(frame.into());
+            self.queue(data);
+            self.queue(Bytes::from_static(b"\r\n"));
+        }
+    }
+
+    /// Queues the response that accepts a tunnel, exactly as the handler
+    /// gave it, and turns the connection into one.
+    fn send_tunnel(&mut self, response: HttpResponse) {
+        let HttpResponse {
+            status,
+            headers,
+            body,
+        } = response;
+        let mut head = Vec::with_capacity(256 + body.len());
+        write_status_line(&mut head, status);
+        for (name, value) in headers.iter() {
+            write_field(&mut head, name, value);
+        }
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(&body);
+        self.queue(head.into());
+        self.exchange.close = true;
+        self.phase = Phase::Tunnel;
+    }
+
+    /// Queues a response of the carrier's own, for a request it turns down,
+    /// and ends the connection after it.
+    fn reject(&mut self, reject: Reject, head_only: bool, gateway: &dyn Dispatch) {
+        let mut head = Vec::with_capacity(256);
+        let _ = self.write_head(&mut head, reject.status, &Headers::new(), gateway);
+        head.extend_from_slice(b"content-type: text/plain; charset=utf-8\r\n");
+        let _ = write!(head, "content-length: {}\r\n", reject.detail.len() + 1);
+        head.extend_from_slice(b"connection: close\r\n\r\n");
+        if !head_only {
+            head.extend_from_slice(reject.detail.as_bytes());
+            head.push(b'\n');
+        }
+        self.queue(head.into());
+        self.incoming = None;
+        self.deadline = None;
+        self.phase = Phase::Closing;
+    }
+
+    /// Writes the status line and the header fields that do not depend on
+    /// how the body is framed: the handler's own, `date` and `alt-svc`.
+    ///
+    /// Returns the connection options the handler asked for other than
+    /// `close` and `keep-alive`, such as the `Upgrade` that goes with a 426,
+    /// for the one `connection` field the carrier writes.
+    fn write_head(
+        &mut self,
+        out: &mut Vec<u8>,
+        status: u16,
+        headers: &Headers,
+        gateway: &dyn Dispatch,
+    ) -> Vec<u8> {
+        write_status_line(out, status);
+        let (mut has_date, mut has_alt_svc) = (false, false);
+        let mut options = Vec::new();
+        for (name, value) in headers.iter() {
+            // Framing is the carrier's business.
+            if &name[..] == b"connection" {
+                for option in value.split(|&b| b == b',').map(|o| o.trim_ascii()) {
+                    let ours = option.eq_ignore_ascii_case(b"close")
+                        || option.eq_ignore_ascii_case(b"keep-alive");
+                    if !ours && is_token(option) {
+                        if !options.is_empty() {
+                            options.extend_from_slice(b", ");
+                        }
+                        options.extend_from_slice(option);
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                &name[..],
+                b"content-length" | b"transfer-encoding" | b"keep-alive"
+            ) {
+                continue;
+            }
+            has_date |= &name[..] == b"date";
+            has_alt_svc |= &name[..] == b"alt-svc";
+            write_field(out, name, value);
+        }
+        if !has_date {
+            let secs = gateway.wall().0 / 1_000_000_000;
+            let date = match self.date {
+                Some((at, date)) if at == secs => date,
+                _ => http_date(secs),
+            };
+            self.date = Some((secs, date));
+            write_field(out, b"date", &date);
+        }
+        if !has_alt_svc && let Some(alt_svc) = &self.config.alt_svc {
+            write_field(out, b"alt-svc", alt_svc.as_bytes());
+        }
+        options
+    }
+
+    /// Adds bytes to the output queue.
+    fn queue(&mut self, data: Bytes) {
+        if !data.is_empty() {
+            self.pending += data.len();
+            self.out.push_back(data);
+        }
+    }
+
+    /// Writes as much queued output as the connection takes. Returns false
+    /// if the connection failed.
+    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+        let mut progress = false;
+        while !self.write_blocked {
+            let Some(front) = self.out.front_mut() else {
+                break;
+            };
+            match conn.write(StreamId::SINGLE, front) {
+                Ok(n) => {
+                    let n = n.min(front.len());
+                    self.pending -= n;
+                    progress |= n > 0;
+                    if n == front.len() {
+                        self.out.pop_front();
+                    } else {
+                        front.advance(n);
+                        self.write_blocked = true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        if self.out.is_empty() {
+            let was_waiting = self.stall.take().is_some();
+            if was_waiting && self.phase == Phase::Head && !self.head_started {
+                // The wait for the next request starts when the last
+                // response has left, however long the client took over it.
+                self.deadline = Some(now.saturating_add(self.config.idle_timeout));
+            }
+        } else if progress || self.stall.is_none() {
+            self.stall = Some(now.saturating_add(self.config.write_timeout));
+        }
+        true
+    }
+
+    /// Acts on the deadlines that have passed.
+    fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        if !self.flush(conn, now) {
+            self.abandon(conn, gateway, b"write failed");
+            return;
+        }
+        if self.stall.is_some_and(|at| at <= now) {
+            self.abandon(conn, gateway, b"client is not reading");
+            return;
+        }
+        if self.deadline.is_some_and(|at| at <= now) {
+            self.deadline = None;
+            match self.phase {
+                // Nothing of a request has arrived: close without a word.
+                // While the last response is still leaving, the deadline
+                // for stalled output is the one that counts.
+                Phase::Head if !self.head_started => {
+                    if self.out.is_empty() {
+                        self.phase = Phase::Closing;
+                    }
+                }
+                Phase::Head => self.reject(Reject::new(408, "request timed out"), false, gateway),
+                Phase::Body => {
+                    let head_only = self.exchange.head_only;
+                    self.reject(Reject::new(408, "request timed out"), head_only, gateway);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Calls the handler's `tick` if its time has come.
+    fn tick(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase != Phase::Done && self.handler.next_timeout().is_some_and(|at| at <= now) {
+            let mut outs = std::mem::take(&mut self.scratch);
+            self.handler.tick(now, gateway, &mut outs);
+            self.apply(&mut outs, conn, gateway, now);
+            self.scratch = outs;
+        }
+    }
+
+    /// Gives the connection up: tells the handler, if it has an exchange
+    /// open, and closes without sending what is queued.
+    fn abandon(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, why: &[u8]) {
+        if self.exchange_open() {
+            self.handler.stream_closed(self.exchange.stream, gateway);
+        }
+        conn.close(ABANDONED, why);
+        self.finished();
+    }
+
+    /// Enters the final state and lets go of every buffer.
+    fn finished(&mut self) {
+        self.phase = Phase::Done;
+        self.out = VecDeque::new();
+        self.pending = 0;
+        self.inbuf = BytesMut::new();
+        self.incoming = None;
+        self.deadline = None;
+        self.stall = None;
+    }
+}
+
+impl<H: HttpHandler> Carrier for H1Carrier<H> {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        if !self.started {
+            self.started = true;
+            self.deadline = Some(now.saturating_add(self.config.head_timeout));
+        }
+        while let Some(event) = conn.poll_event() {
+            match event {
+                ConnEvent::Readable { .. } => self.readable = true,
+                ConnEvent::Writable { .. } => self.write_blocked = false,
+                ConnEvent::Closed { .. } => {
+                    if self.exchange_open() {
+                        self.handler.stream_closed(self.exchange.stream, gateway);
+                    }
+                    self.finished();
+                    return;
+                }
+                ConnEvent::Reset { .. } | ConnEvent::Stopped { .. } => {
+                    self.abandon(conn, gateway, b"stream abandoned by the client");
+                    return;
+                }
+                ConnEvent::Connected | ConnEvent::Opened { .. } => {}
+            }
+        }
+        // A second round only if handling what arrived made the handler want
+        // a tick at once.
+        for _ in 0..2 {
+            self.tick(conn, gateway, now);
+            self.expire(conn, gateway, now);
+            self.pump(conn, gateway, now);
+            if !self.handler.next_timeout().is_some_and(|at| at <= now) {
+                break;
+            }
+        }
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        let mut outs = std::mem::take(&mut self.scratch);
+        self.handler.outbound(out, gateway, &mut outs);
+        self.apply(&mut outs, conn, gateway, now);
+        self.scratch = outs;
+        self.pump(conn, gateway, now);
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        if !self.started {
+            // Ask to be driven at once, to learn the time.
+            return Some(0);
+        }
+        [self.deadline, self.stall, self.handler.next_timeout()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+}
+
+/// Whether a response with this status never carries content (RFC 9110
+/// section 6.4.1).
+fn has_no_content(status: u16) -> bool {
+    (100..200).contains(&status) || status == 204 || status == 304
+}
+
+/// Writes a status line. A status that is not three digits cannot be sent
+/// and becomes 500.
+fn write_status_line(out: &mut Vec<u8>, status: u16) {
+    let status = if (100..=999).contains(&status) {
+        status
+    } else {
+        500
+    };
+    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason_phrase(status));
+}
+
+/// The reason phrase for a status, including some the shared table lacks.
+fn reason_phrase(status: u16) -> &'static str {
+    match reason(status) {
+        "" => match status {
+            406 => "Not Acceptable",
+            410 => "Gone",
+            412 => "Precondition Failed",
+            416 => "Range Not Satisfiable",
+            417 => "Expectation Failed",
+            428 => "Precondition Required",
+            502 => "Bad Gateway",
+            504 => "Gateway Timeout",
+            _ => "",
+        },
+        phrase => phrase,
+    }
+}
+
+/// Whether `bytes` is a token (RFC 9110 section 5.6.2): what a field name or
+/// a connection option must be.
+fn is_token(bytes: &[u8]) -> bool {
+    let tchar = |&b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !bytes.is_empty() && bytes.iter().all(tchar)
+}
+
+/// Writes the `connection` field, if there is anything to say in it.
+fn write_connection(out: &mut Vec<u8>, options: &[u8], close: bool) {
+    if options.is_empty() && !close {
+        return;
+    }
+    out.extend_from_slice(b"connection: ");
+    out.extend_from_slice(options);
+    if close {
+        out.extend_from_slice(if options.is_empty() {
+            b"close"
+        } else {
+            b", close"
+        });
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Writes one header field, unless its name or value could not be sent
+/// without changing what the response means.
+fn write_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    if !is_token(name) {
+        return;
+    }
+    if value.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+        return;
+    }
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_that_would_split_a_response_are_left_out() {
+        let mut out = Vec::new();
+        write_field(&mut out, b"x-ok", b"fine value");
+        write_field(&mut out, b"x-bad", b"a\r\nset-cookie: stolen");
+        write_field(&mut out, b"x-bad", b"a\nb");
+        write_field(&mut out, b"x-bad", b"a\0b");
+        write_field(&mut out, b"bad name", b"v");
+        write_field(&mut out, b"bad:name", b"v");
+        write_field(&mut out, b"", b"v");
+        write_field(&mut out, b"x-empty", b"");
+        assert_eq!(out, b"x-ok: fine value\r\nx-empty: \r\n");
+    }
+
+    #[test]
+    fn the_connection_field_joins_the_handlers_options_with_close() {
+        let line = |options: &[u8], close| {
+            let mut out = Vec::new();
+            write_connection(&mut out, options, close);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(line(b"", false), "");
+        assert_eq!(line(b"", true), "connection: close\r\n");
+        assert_eq!(line(b"Upgrade", false), "connection: Upgrade\r\n");
+        assert_eq!(line(b"Upgrade", true), "connection: Upgrade, close\r\n");
+        assert!(is_token(b"Upgrade") && !is_token(b"") && !is_token(b"a b") && !is_token(b"a\r"));
+    }
+
+    #[test]
+    fn status_lines_and_content_rules() {
+        let mut out = Vec::new();
+        write_status_line(&mut out, 200);
+        write_status_line(&mut out, 406);
+        write_status_line(&mut out, 599);
+        write_status_line(&mut out, 7);
+        write_status_line(&mut out, 1000);
+        assert_eq!(
+            out,
+            b"HTTP/1.1 200 OK\r\nHTTP/1.1 406 Not Acceptable\r\nHTTP/1.1 599 \r\n\
+              HTTP/1.1 500 Internal Server Error\r\nHTTP/1.1 500 Internal Server Error\r\n"
+        );
+        assert!(has_no_content(100) && has_no_content(101) && has_no_content(204));
+        assert!(has_no_content(304) && !has_no_content(200) && !has_no_content(404));
+    }
+}

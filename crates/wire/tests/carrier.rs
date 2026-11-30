@@ -1,0 +1,2055 @@
+//! The server side of the protocol, driven over an in-memory connection
+//! with a gateway that records what it is handed.
+
+use bytes::Bytes;
+use zero_rs_wire::frame::{self, Direction, FrameDecoder, HEADER_LEN};
+use zero_rs_wire::{
+    ABANDONED, ClientCodec, ClientConfig, ClientError, ClientEvent, PREFACE, REFUSED_STREAM,
+    WireCarrier, WireConfig,
+};
+use zr_core::{BlobRef, IdemKey, Lsn, Nanos, Position, Refusal, RefusalCode};
+use zr_gateway::testing::{MemConn, Recorder};
+use zr_gateway::{
+    Carrier, CloseReason, ConnEvent, Connection, Kind, Message, Outbound, Read, Reply, RequestId,
+    StreamError, StreamId, StreamKind,
+};
+
+const SECOND: Nanos = 1_000_000_000;
+const S: StreamId = StreamId::SINGLE;
+
+/// A carrier on the server end of an in-memory connection, and the client
+/// end to talk to it with.
+struct Rig {
+    client: MemConn,
+    server: MemConn,
+    carrier: WireCarrier,
+    gateway: Recorder,
+    now: Nanos,
+    /// Decodes what the server sends.
+    decoder: FrameDecoder,
+    /// The server ended its side of the stream.
+    ended: bool,
+    /// How the server closed the connection, if it did.
+    closed: Option<(u64, String)>,
+}
+
+impl Rig {
+    /// A connection on which nothing has been sent yet.
+    fn new(config: WireConfig) -> Rig {
+        let (client, server) = MemConn::pair_single();
+        let decoder = FrameDecoder::new(Direction::ToClient, config.limits());
+        Rig {
+            client,
+            server,
+            carrier: WireCarrier::new(config),
+            gateway: Recorder::new(),
+            now: 1_000 * SECOND,
+            decoder,
+            ended: false,
+            closed: None,
+        }
+    }
+
+    /// A connection whose preface has been taken.
+    fn open(config: WireConfig) -> Rig {
+        let mut rig = Rig::new(config);
+        rig.send(&PREFACE);
+        rig
+    }
+
+    fn drive(&mut self) {
+        self.carrier
+            .drive(&mut self.server, &mut self.gateway, self.now);
+    }
+
+    /// Writes bytes from the client and lets the carrier act on them.
+    fn send(&mut self, bytes: &[u8]) {
+        self.client.write_all(S, bytes);
+        self.drive();
+    }
+
+    fn deliver(&mut self, request: RequestId, reply: Reply) {
+        let out = Outbound { request, reply };
+        self.carrier
+            .deliver(&mut self.server, &mut self.gateway, out, self.now);
+    }
+
+    /// Reads what the server has sent so far and decodes the frames it
+    /// completes. Also says how many bytes there were.
+    fn read_counted(&mut self) -> (Vec<ClientEvent>, usize) {
+        let (bytes, end) = self.client.read_available(S).expect("read failed");
+        self.ended |= end;
+        let mut input = &bytes[..];
+        let mut events = Vec::new();
+        while let Some(frame) = self.decoder.decode(&mut input).expect("a bad frame") {
+            events.push(ClientEvent::parse(frame).expect("a bad body"));
+        }
+        (events, bytes.len())
+    }
+
+    /// Reads and decodes what the server has sent so far.
+    fn read(&mut self) -> Vec<ClientEvent> {
+        self.read_counted().0
+    }
+
+    /// Reads what the server has sent, lets the carrier continue, and goes
+    /// on until no more bytes come.
+    fn read_all(&mut self) -> Vec<ClientEvent> {
+        let mut events = Vec::new();
+        loop {
+            let (more, bytes) = self.read_counted();
+            events.extend(more);
+            self.drive();
+            if bytes == 0 {
+                return events;
+            }
+        }
+    }
+
+    /// How many requests are in flight and how many subscriptions are
+    /// counted.
+    fn counts(&self) -> (usize, usize) {
+        (self.carrier.in_flight(), self.carrier.subscriptions())
+    }
+
+    /// How the server closed the connection, if it did: the code and the
+    /// reason it gave.
+    fn closed(&mut self) -> Option<(u64, String)> {
+        for event in self.client.events() {
+            if let ConnEvent::Closed {
+                reason: CloseReason::Peer { code, reason },
+            } = event
+            {
+                self.closed = Some((code, String::from_utf8_lossy(&reason).into_owned()));
+            }
+        }
+        self.closed.clone()
+    }
+
+    /// Whether the server closed the connection without having sent
+    /// anything that is still unread.
+    fn nothing_to_read(&mut self) -> bool {
+        matches!(
+            self.client.read(S, &mut [0u8; 64]),
+            Err(StreamError::Closed) | Ok(Read::Blocked) | Ok(Read::End)
+        )
+    }
+
+    /// Answers everything the gateway holds with a refusal.
+    fn refuse_everything(&mut self) {
+        let mut requests: Vec<RequestId> = Vec::new();
+        requests.extend(self.gateway.take().iter().map(|m| m.request));
+        requests.extend(self.gateway.stored.drain(..).map(|(request, _)| request));
+        requests.extend(self.gateway.loaded.drain(..).map(|(request, _)| request));
+        for request in requests {
+            let refusal = Refusal::new(RefusalCode::ShuttingDown, "");
+            self.deliver(request, Reply::Refused(refusal));
+        }
+    }
+}
+
+fn abandoned(why: &str) -> Option<(u64, String)> {
+    Some((ABANDONED, why.to_string()))
+}
+
+fn position(lsn: u64) -> Position {
+    Position {
+        partition: 3,
+        lsn: Lsn(lsn),
+    }
+}
+
+fn command(request: RequestId) -> Message {
+    Message::command(request, "set", format!("key-{request}"), "value")
+}
+
+fn query(request: RequestId) -> Message {
+    Message::query(request, "get", format!("key-{request}"), "")
+}
+
+fn answer(len: usize) -> Reply {
+    Reply::Answer {
+        position: position(1),
+        body: Bytes::from(vec![b'a'; len]),
+    }
+}
+
+fn push(len: usize) -> Reply {
+    Reply::Push {
+        topic: Bytes::from_static(b"topic"),
+        position: position(2),
+        body: Bytes::from(vec![b'p'; len]),
+    }
+}
+
+fn refused(code: RefusalCode, detail: &str) -> Reply {
+    Reply::Refused(Refusal::new(code, detail))
+}
+
+fn message_frame(message: &Message) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::put_message(&mut out, message, usize::MAX).unwrap();
+    out
+}
+
+fn ping_frame(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::put_ping(&mut out, body).unwrap();
+    out
+}
+
+fn outbound_frame(request: RequestId, reply: &Reply) -> Vec<u8> {
+    let mut out = Vec::new();
+    let outbound = Outbound {
+        request,
+        reply: reply.clone(),
+    };
+    frame::put_outbound(&mut out, &outbound, usize::MAX).unwrap();
+    out
+}
+
+/// A frame header that promises `len` bytes of type `kind`.
+fn header(len: u32, kind: u8) -> Vec<u8> {
+    let mut out = len.to_le_bytes().to_vec();
+    out.push(kind);
+    out
+}
+
+fn reply_event(request: RequestId, reply: Reply) -> ClientEvent {
+    ClientEvent::Outbound(Outbound { request, reply })
+}
+
+fn pong(body: &'static [u8]) -> ClientEvent {
+    ClientEvent::Pong(Bytes::from_static(body))
+}
+
+/// Expects the server to have said goodbye with `code` as the last thing it
+/// sent, to have ended its side of the stream and to be done. Returns the
+/// events before the goodbye and its detail.
+fn expect_goaway(rig: &mut Rig, code: RefusalCode) -> (Vec<ClientEvent>, String) {
+    let mut events = rig.read_all();
+    let Some(ClientEvent::GoAway { code: got, detail }) = events.pop() else {
+        panic!("no GOAWAY at the end of {events:?}");
+    };
+    assert_eq!(got, code, "{detail}");
+    assert!(rig.ended, "the server did not end the stream");
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), None);
+    assert_eq!(rig.closed(), None, "a GOAWAY ends the stream cleanly");
+    (events, detail)
+}
+
+/// A deterministic source of pseudo-random numbers.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+#[test]
+fn a_carrier_can_move_between_threads() {
+    fn is_send<T: Send>() {}
+    is_send::<WireCarrier>();
+}
+
+#[test]
+fn every_frame_type_travels_both_ways() {
+    let mut rig = Rig::new(WireConfig::default());
+    let deposit = Message::command(1, "deposit", "acct-1", "100")
+        .with_idem(IdemKey(7))
+        .with_credential("token");
+    let mut balance = Message::query(2, "balance", "acct-1", "");
+    balance.after = Some(position(4));
+    let typing = Message::signal(3, "typing", "room-9", "x");
+    let subscribe = Message::subscribe(4, "room-9");
+    let blob = BlobRef {
+        hash: [9; 32],
+        len: 5,
+    };
+
+    let mut bytes = PREFACE.to_vec();
+    for message in [&deposit, &balance, &typing, &subscribe] {
+        bytes.extend_from_slice(&message_frame(message));
+    }
+    frame::put_store_blob(&mut bytes, 5, b"hello", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 6, &blob);
+    frame::put_ping(&mut bytes, b"12345678").unwrap();
+    rig.send(&bytes);
+
+    assert_eq!(
+        rig.gateway.messages,
+        vec![deposit, balance, typing, subscribe]
+    );
+    assert_eq!(rig.gateway.stored, vec![(5, Bytes::from_static(b"hello"))]);
+    assert_eq!(rig.gateway.loaded, vec![(6, blob)]);
+    assert_eq!(rig.carrier.in_flight(), 6);
+    assert_eq!(rig.read(), vec![pong(b"12345678")]);
+
+    let replies = vec![
+        (
+            1,
+            Reply::Accepted {
+                position: position(10),
+                body: "ok".into(),
+            },
+        ),
+        (
+            2,
+            Reply::Answer {
+                position: position(10),
+                body: "100".into(),
+            },
+        ),
+        (3, Reply::Signalled),
+        (
+            4,
+            Reply::Subscribed {
+                position: position(10),
+            },
+        ),
+        (
+            4,
+            Reply::Push {
+                topic: "room-9".into(),
+                position: position(11),
+                body: "hi".into(),
+            },
+        ),
+        (5, Reply::BlobStored { blob }),
+        (
+            6,
+            Reply::Blob {
+                blob,
+                body: "hello".into(),
+            },
+        ),
+    ];
+    for (request, reply) in &replies {
+        rig.deliver(*request, reply.clone());
+    }
+    let expected: Vec<ClientEvent> = replies
+        .into_iter()
+        .map(|(request, reply)| reply_event(request, reply))
+        .collect();
+    assert_eq!(rig.read(), expected);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.subscriptions(), 1);
+
+    // The replies not seen yet: a rejection, the end of a subscription both
+    // ways, and a refusal.
+    let unsubscribe = Message::unsubscribe(4, "room-9");
+    let mut bytes = message_frame(&unsubscribe);
+    bytes.extend_from_slice(&message_frame(&command(7)));
+    bytes.extend_from_slice(&message_frame(&Message::subscribe(8, "room-1")));
+    bytes.extend_from_slice(&message_frame(&query(9)));
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.messages[4], unsubscribe);
+    let replies = vec![
+        (4, Reply::Unsubscribed),
+        (
+            7,
+            Reply::Rejected {
+                body: "no funds".into(),
+            },
+        ),
+        (
+            8,
+            Reply::Subscribed {
+                position: position(12),
+            },
+        ),
+        (
+            8,
+            Reply::Lagged {
+                topic: "room-1".into(),
+                position: position(13),
+            },
+        ),
+        (9, refused(RefusalCode::NotFound, "no such query")),
+    ];
+    for (request, reply) in &replies {
+        rig.deliver(*request, reply.clone());
+    }
+    let expected: Vec<ClientEvent> = replies
+        .into_iter()
+        .map(|(request, reply)| reply_event(request, reply))
+        .collect();
+    assert_eq!(rig.read(), expected);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.subscriptions(), 0);
+
+    // And the goodbye.
+    rig.carrier.go_away(
+        &mut rig.server,
+        RefusalCode::ShuttingDown,
+        "restarting",
+        rig.now,
+    );
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::ShuttingDown);
+    assert!(before.is_empty());
+    assert_eq!(detail, "restarting");
+}
+
+#[test]
+fn many_requests_in_one_write_are_answered_in_any_order() {
+    let mut rig = Rig::open(WireConfig::default());
+    let count = 600u64;
+    let mut bytes = Vec::new();
+    for request in 1..=count {
+        bytes.extend_from_slice(&message_frame(&command(request)));
+    }
+    rig.send(&bytes);
+    let expected: Vec<Message> = (1..=count).map(command).collect();
+    assert_eq!(rig.gateway.messages, expected);
+    assert_eq!(rig.carrier.in_flight(), count as usize);
+
+    // Answer them in an order that has nothing to do with the order asked.
+    let mut order: Vec<u64> = (1..=count).collect();
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below(i + 1));
+    }
+    assert_ne!(order, (1..=count).collect::<Vec<_>>());
+    for &request in &order {
+        rig.deliver(
+            request,
+            Reply::Accepted {
+                position: position(request),
+                body: Bytes::from(request.to_string()),
+            },
+        );
+    }
+    let expected: Vec<ClientEvent> = order
+        .iter()
+        .map(|&request| {
+            reply_event(
+                request,
+                Reply::Accepted {
+                    position: position(request),
+                    body: Bytes::from(request.to_string()),
+                },
+            )
+        })
+        .collect();
+    assert_eq!(rig.read_all(), expected);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert!(!rig.carrier.is_done());
+}
+
+/// A stream with every kind of client frame, and a check that a carrier
+/// took all of it.
+fn sample_stream() -> Vec<u8> {
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&message_frame(&command(1)));
+    frame::put_ping(&mut bytes, b"a").unwrap();
+    frame::put_store_blob(&mut bytes, 2, &[0x5a; 300], usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 3, &sample_blob());
+    bytes.extend_from_slice(&message_frame(&query(4)));
+    frame::put_ping(&mut bytes, b"").unwrap();
+    bytes.extend_from_slice(&message_frame(&Message::subscribe(5, "topic")));
+    bytes
+}
+
+fn sample_blob() -> BlobRef {
+    BlobRef {
+        hash: [0x11; 32],
+        len: 300,
+    }
+}
+
+fn assert_sample_taken(rig: &mut Rig, what: &str) {
+    assert_eq!(
+        rig.gateway.messages,
+        vec![command(1), query(4), Message::subscribe(5, "topic")],
+        "{what}"
+    );
+    assert_eq!(
+        rig.gateway.stored,
+        vec![(2, Bytes::from(vec![0x5a; 300]))],
+        "{what}"
+    );
+    assert_eq!(rig.gateway.loaded, vec![(3, sample_blob())], "{what}");
+    assert_eq!(rig.read(), vec![pong(b"a"), pong(b"")], "{what}");
+    assert_eq!(rig.carrier.in_flight(), 5, "{what}");
+    assert!(!rig.carrier.is_done(), "{what}");
+}
+
+#[test]
+fn frames_split_at_any_byte_boundary_are_taken_alike() {
+    let bytes = sample_stream();
+    for cut in 0..=bytes.len() {
+        let mut rig = Rig::new(WireConfig::default());
+        rig.send(&bytes[..cut]);
+        rig.send(&bytes[cut..]);
+        assert_sample_taken(&mut rig, &format!("split at {cut}"));
+    }
+    for size in [1, 2, 3, 5, 7, 13, 100] {
+        let mut rig = Rig::new(WireConfig::default());
+        for piece in bytes.chunks(size) {
+            rig.send(piece);
+        }
+        assert_sample_taken(&mut rig, &format!("pieces of {size}"));
+    }
+}
+
+#[test]
+fn a_frame_larger_than_the_connection_holds_arrives_in_pieces() {
+    let mut rig = Rig::open(WireConfig::default());
+    let data: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, 1, &data, usize::MAX).unwrap();
+    bytes.extend_from_slice(&message_frame(&command(2)));
+    let mut rest = &bytes[..];
+    let mut rounds = 0;
+    while !rest.is_empty() {
+        let taken = rig.client.write(S, rest).unwrap();
+        rest = &rest[taken..];
+        rig.drive();
+        rounds += 1;
+        assert!(rounds < 1000, "the carrier stopped reading");
+    }
+    assert!(rounds > 10);
+    assert_eq!(rig.gateway.stored.len(), 1);
+    assert_eq!(rig.gateway.stored[0].0, 1);
+    assert_eq!(&rig.gateway.stored[0].1[..], &data[..]);
+    assert_eq!(rig.gateway.messages, vec![command(2)]);
+
+    // And a large reply goes back out the same way.
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: data.len() as u64,
+    };
+    let reply = Reply::Blob {
+        blob,
+        body: Bytes::from(data),
+    };
+    rig.deliver(1, reply.clone());
+    assert!(rig.carrier.pending_output() > 900_000);
+    assert_eq!(rig.read_all(), vec![reply_event(1, reply)]);
+    assert_eq!(rig.carrier.pending_output(), 0);
+}
+
+#[test]
+fn the_in_flight_limit_stops_reading_and_answers_resume_it() {
+    let config = WireConfig {
+        max_in_flight: 2,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    // Sixty requests of about a kilobyte, far more than the carrier reads
+    // in one go, and a ping at the very end.
+    let requests: Vec<Message> = (1..=60)
+        .map(|request| Message::command(request, "put", "key", vec![request as u8; 1000]))
+        .collect();
+    let mut bytes = Vec::new();
+    for message in &requests {
+        bytes.extend_from_slice(&message_frame(message));
+    }
+    frame::put_ping(&mut bytes, b"end").unwrap();
+    assert!(bytes.len() > 60_000);
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.messages, requests[..2]);
+    assert_eq!(rig.carrier.in_flight(), 2);
+
+    // Nothing more is read however often the carrier is driven: most of
+    // what was written is still in the connection, which therefore has
+    // little room for more.
+    rig.drive();
+    rig.drive();
+    assert_eq!(rig.gateway.messages.len(), 2);
+    let room = rig.client.write(S, &[0u8; 64 * 1024]).unwrap();
+    assert!(room < 32 * 1024, "the carrier read ahead: room for {room}");
+    // What was just written is not a frame, so take the connection no
+    // further in this test than the requests already in it.
+    assert!(rig.read().is_empty());
+
+    // While the carrier is the one not reading, the client is not idle.
+    rig.now += 3600 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), None);
+
+    // Each answer lets exactly one more request through, in order.
+    for answered in 1..=58u64 {
+        rig.deliver(answered, Reply::Signalled);
+        assert_eq!(rig.gateway.messages.len(), answered as usize + 2);
+        assert_eq!(rig.carrier.in_flight(), 2);
+    }
+    assert_eq!(rig.gateway.messages, requests);
+    let replies = rig.read_all();
+    assert_eq!(replies.len(), 58);
+    assert_eq!(replies[57], reply_event(58, Reply::Signalled));
+}
+
+#[test]
+fn a_ping_behind_the_in_flight_limit_waits_its_turn() {
+    let config = WireConfig {
+        max_in_flight: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = message_frame(&command(1));
+    bytes.extend_from_slice(&ping_frame(b"one"));
+    bytes.extend_from_slice(&message_frame(&command(2)));
+    bytes.extend_from_slice(&ping_frame(b"two"));
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.messages, vec![command(1)]);
+    assert!(rig.read().is_empty());
+
+    rig.deliver(1, Reply::Signalled);
+    assert_eq!(rig.gateway.messages, vec![command(1), command(2)]);
+    assert_eq!(
+        rig.read(),
+        vec![reply_event(1, Reply::Signalled), pong(b"one")]
+    );
+
+    rig.deliver(2, Reply::Signalled);
+    assert_eq!(
+        rig.read(),
+        vec![reply_event(2, Reply::Signalled), pong(b"two")]
+    );
+    assert_eq!(rig.carrier.in_flight(), 0);
+}
+
+#[test]
+fn output_waits_for_a_small_window_and_goes_on_when_there_is_room() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut bytes = Vec::new();
+    for request in 1..=20 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.messages.len(), 20);
+
+    rig.client.set_window(48);
+    let mut total = 0;
+    for request in 1..=20 {
+        rig.deliver(request, answer(100));
+        total += outbound_frame(request, &answer(100)).len();
+    }
+    // The connection took what fits its window and the carrier kept the
+    // rest.
+    assert_eq!(rig.carrier.pending_output(), total - 48);
+    // Driving it changes nothing until the client reads.
+    rig.drive();
+    rig.drive();
+    assert_eq!(rig.carrier.pending_output(), total - 48);
+
+    let mut events = Vec::new();
+    let mut waiting = rig.carrier.pending_output();
+    let mut rounds = 0;
+    while events.len() < 20 {
+        events.extend(rig.read());
+        rig.drive();
+        // Each time the client reads, exactly one window more goes out.
+        let now_waiting = rig.carrier.pending_output();
+        assert_eq!(now_waiting, waiting.saturating_sub(48));
+        waiting = now_waiting;
+        rounds += 1;
+        assert!(rounds < 1000, "the carrier stopped writing");
+    }
+    let expected: Vec<ClientEvent> = (1..=20)
+        .map(|request| reply_event(request, answer(100)))
+        .collect();
+    assert_eq!(events, expected);
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert_eq!(rig.carrier.in_flight(), 0);
+}
+
+#[test]
+fn a_client_too_slow_for_its_pushes_is_closed() {
+    let config = WireConfig {
+        max_pending_output: 2000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&Message::subscribe(1, "topic")));
+    rig.client.set_window(100);
+    let subscribed = Reply::Subscribed {
+        position: position(1),
+    };
+    rig.deliver(1, subscribed.clone());
+    let mut written = outbound_frame(1, &subscribed).len();
+    let each = outbound_frame(1, &push(100)).len();
+
+    // The client reads nothing. Pushes pile up until one of them leaves
+    // more waiting than is allowed.
+    let mut pushes = 0;
+    loop {
+        rig.deliver(1, push(100));
+        pushes += 1;
+        written += each;
+        // The connection holds the first hundred bytes; the rest waits.
+        let waiting = written - 100;
+        if waiting > 2000 {
+            break;
+        }
+        assert!(!rig.carrier.is_done(), "closed after {pushes} pushes");
+        assert_eq!(rig.carrier.pending_output(), waiting);
+    }
+    assert!(pushes > 10);
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert_eq!(rig.carrier.next_timeout(), None);
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+    // More pushes for the closed connection are dropped.
+    rig.deliver(1, push(100));
+    assert!(rig.carrier.is_done());
+}
+
+#[test]
+fn replies_are_kept_however_slow_the_client_is() {
+    let config = WireConfig {
+        max_pending_output: 2000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = Vec::new();
+    for request in 1..=50 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    rig.send(&bytes);
+    rig.client.set_window(100);
+    for request in 1..=50 {
+        rig.deliver(request, answer(100));
+    }
+    // Far more than the limit is waiting, and the connection is still open.
+    assert!(rig.carrier.pending_output() > 5000);
+    assert!(!rig.carrier.is_done());
+
+    // While that much is waiting no further request is read: not even a
+    // ping is answered.
+    let mut more = ping_frame(b"wait");
+    more.extend_from_slice(&message_frame(&query(51)));
+    rig.send(&more);
+    assert_eq!(rig.gateway.messages.len(), 50);
+
+    // Once the client reads, everything arrives, in order, and reading goes
+    // on.
+    let mut expected: Vec<ClientEvent> = (1..=50)
+        .map(|request| reply_event(request, answer(100)))
+        .collect();
+    expected.push(pong(b"wait"));
+    assert_eq!(rig.read_all(), expected);
+    assert_eq!(rig.gateway.messages.len(), 51);
+    assert_eq!(rig.gateway.messages[50], query(51));
+}
+
+#[test]
+fn a_push_on_top_of_waiting_replies_closes_the_connection() {
+    let config = WireConfig {
+        max_pending_output: 2000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = message_frame(&Message::subscribe(1, "topic"));
+    for request in 2..=40 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    rig.send(&bytes);
+    rig.deliver(
+        1,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    assert_eq!(rig.read().len(), 1);
+    rig.client.set_window(100);
+    for request in 2..=40 {
+        rig.deliver(request, answer(100));
+    }
+    assert!(rig.carrier.pending_output() > 2000);
+    assert!(!rig.carrier.is_done());
+    rig.deliver(1, push(1));
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn a_large_push_to_a_client_that_reads_is_no_reason_to_close() {
+    let config = WireConfig {
+        max_pending_output: 2000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&Message::subscribe(1, "topic")));
+    rig.deliver(
+        1,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    // The push alone is larger than what may wait, but the connection takes
+    // all of it at once, so nothing waits.
+    rig.deliver(1, push(10_000));
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert_eq!(rig.read().len(), 2);
+}
+
+#[test]
+fn a_ping_flood_from_a_client_that_does_not_read_is_held_back() {
+    let config = WireConfig {
+        max_pending_output: 1024,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let ping = ping_frame(b"0123456789abcdef");
+    let batch: Vec<u8> = ping.repeat(1000);
+    let mut sent = 0usize;
+    let mut stalled = 0;
+    for _ in 0..200 {
+        let taken = rig.client.write(S, &batch).unwrap();
+        // Only whole pings count as sent; cut the rest off by finishing the
+        // partial one in the next round.
+        sent += taken;
+        rig.drive();
+        // Whatever the client does, the answers waiting for it stay within
+        // the limit and one pong more.
+        assert!(rig.carrier.pending_output() < 1024 + ping.len());
+        if taken == 0 {
+            stalled += 1;
+        }
+        if !taken.is_multiple_of(ping.len()) {
+            // Complete the ping that was cut, if the connection lets us.
+            let cut = taken % ping.len();
+            let rest = &ping[cut..];
+            let more = rig.client.write(S, rest).unwrap();
+            sent += more;
+            if more < rest.len() {
+                break;
+            }
+            rig.drive();
+        }
+    }
+    // The carrier stopped reading, so the connection filled up and the
+    // client could not write any more.
+    assert!(stalled > 0 || sent < 200 * batch.len());
+    assert!(rig.carrier.pending_output() >= 1024);
+    assert!(!rig.carrier.is_done());
+
+    // When the client finally reads, every whole ping is answered.
+    let whole = sent / ping.len();
+    let pongs = rig.read_all();
+    assert_eq!(pongs.len(), whole);
+    assert!(pongs.iter().all(|e| *e == pong(b"0123456789abcdef")));
+    assert_eq!(rig.carrier.pending_output(), 0);
+}
+
+#[test]
+fn a_connection_that_does_not_send_the_preface_in_time_is_closed() {
+    let mut rig = Rig::new(WireConfig::default());
+    // Before its first call the carrier does not know the time, so it asks
+    // to be driven at once.
+    assert_eq!(rig.carrier.next_timeout(), Some(0));
+    rig.drive();
+    let deadline = rig.now + 5 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // Part of the preface does not stop the clock.
+    rig.now += SECOND;
+    rig.send(b"ZR");
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), None);
+    assert_eq!(rig.closed(), abandoned("preface timeout"));
+    assert!(rig.nothing_to_read());
+}
+
+#[test]
+fn the_preface_in_time_starts_the_idle_clock_instead() {
+    let mut rig = Rig::new(WireConfig::default());
+    rig.drive();
+    rig.now += 4 * SECOND;
+    rig.send(b"ZRW");
+    rig.now += SECOND - 1;
+    rig.send(b"1");
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+    rig.now += 30 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+}
+
+#[test]
+fn a_quiet_connection_is_closed_after_the_idle_timeout() {
+    let mut rig = Rig::open(WireConfig::default());
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+
+    // A ping starts the clock afresh.
+    rig.now += 59 * SECOND;
+    rig.send(&ping_frame(b"still here"));
+    let deadline = rig.now + 60 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    assert_eq!(rig.read(), vec![pong(b"still here")]);
+
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("idle timeout"));
+    assert!(rig.nothing_to_read());
+}
+
+#[test]
+fn a_frame_that_arrives_with_the_deadline_keeps_the_connection() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.now += 60 * SECOND;
+    rig.send(&ping_frame(b""));
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+}
+
+#[test]
+fn part_of_a_frame_does_not_count_against_the_idle_timeout() {
+    let mut rig = Rig::open(WireConfig::default());
+    let deadline = rig.now + 60 * SECOND;
+    let frame = message_frame(&command(1));
+    rig.now += 30 * SECOND;
+    rig.send(&frame[..3]);
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now += 29 * SECOND;
+    rig.send(&frame[3..frame.len() - 1]);
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("idle timeout"));
+    assert!(rig.gateway.messages.is_empty());
+}
+
+#[test]
+fn the_idle_clock_stops_while_the_client_waits_for_the_server() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&query(1)));
+    // With a request unanswered there is nothing to wait for but the
+    // gateway.
+    assert_eq!(rig.carrier.next_timeout(), None);
+    rig.now += 3600 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+
+    // The answer starts the clock afresh.
+    rig.deliver(1, answer(10));
+    let deadline = rig.now + 60 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("idle timeout"));
+}
+
+#[test]
+fn a_subscriber_still_has_to_show_it_is_there() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&Message::subscribe(1, "topic")));
+    rig.deliver(
+        1,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    let deadline = rig.now + 60 * SECOND;
+    // Pushes that the connection takes do not move the deadline.
+    rig.now += 30 * SECOND;
+    rig.deliver(1, push(10));
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    // A ping does.
+    rig.send(&ping_frame(b""));
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+}
+
+#[test]
+fn a_client_that_takes_no_output_is_closed_after_the_write_timeout() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&query(1)));
+    rig.client.set_window(10);
+    rig.deliver(1, answer(1000));
+    assert!(rig.carrier.pending_output() > 900);
+    let deadline = rig.now + 30 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // Taking some of it moves the deadline.
+    rig.now += 20 * SECOND;
+    assert_eq!(rig.client.read(S, &mut [0u8; 5]), Ok(Read::Data(5)));
+    rig.drive();
+    let deadline = rig.now + 30 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn early_data_is_marked_as_such() {
+    let config = WireConfig {
+        max_in_flight: 2,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::new(config);
+    rig.client.set_early(true);
+    let mut bytes = PREFACE.to_vec();
+    for request in 1..=3 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.messages.len(), 2);
+    assert!(rig.gateway.messages.iter().all(|m| m.early));
+
+    // The handshake finishes. What arrives from here on is not early.
+    rig.client.set_early(false);
+    rig.send(&message_frame(&query(4)));
+    // The third request was read as early data, and is still marked so
+    // although it is handed over only now.
+    rig.deliver(1, answer(1));
+    rig.deliver(2, answer(1));
+    let early: Vec<(RequestId, bool)> = rig
+        .gateway
+        .messages
+        .iter()
+        .map(|m| (m.request, m.early))
+        .collect();
+    assert_eq!(early, vec![(1, true), (2, true), (3, true), (4, false)]);
+}
+
+#[test]
+fn anything_but_the_preface_closes_the_connection_at_once() {
+    let cases: [&[u8]; 7] = [
+        b"GET / HTTP/1.1\r\n\r\n",
+        b"ZRW2",
+        b"zrw1",
+        b"Z!",
+        b"\0",
+        b"ZRWW1",
+        b"\x16\x03\x01\x02\x00",
+    ];
+    for case in cases {
+        let mut rig = Rig::new(WireConfig::default());
+        rig.send(case);
+        assert!(rig.carrier.is_done(), "{case:?}");
+        assert_eq!(rig.closed(), abandoned("bad preface"), "{case:?}");
+        assert!(rig.nothing_to_read(), "{case:?}");
+        assert!(rig.gateway.messages.is_empty());
+    }
+    // A wrong byte is noticed as soon as it arrives, however the preface is
+    // split.
+    let mut rig = Rig::new(WireConfig::default());
+    rig.send(b"Z");
+    rig.send(b"R");
+    assert!(!rig.carrier.is_done());
+    rig.send(b"X");
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("bad preface"));
+}
+
+#[test]
+fn an_oversize_frame_is_refused_from_its_header_alone() {
+    let config = WireConfig {
+        max_frame: 2000,
+        max_blob_frame: 5000,
+        ..WireConfig::default()
+    };
+    let cases = [
+        (header(2001, frame::MESSAGE), "over the limit of 2000"),
+        (header(5001, frame::STORE_BLOB), "over the limit of 5000"),
+        (header(50, frame::LOAD_BLOB), "over the limit of 49"),
+        (header(18, frame::PING), "over the limit of 17"),
+        (header(u32::MAX, frame::MESSAGE), "over the limit of 2000"),
+    ];
+    for (bytes, expected) in cases {
+        let mut rig = Rig::open(config.clone());
+        rig.send(&bytes);
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(before.is_empty());
+        assert!(detail.contains(expected), "{detail}");
+    }
+    // The largest frames allowed are still fine.
+    let mut rig = Rig::open(config);
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, 1, &[1u8; 5000 - 9], usize::MAX).unwrap();
+    let mut message = Message::command(2, "n", "k", Vec::new());
+    let overhead = message_frame(&message).len() - 4;
+    message.payload = Bytes::from(vec![2u8; 2000 - overhead - 1]);
+    let frame = message_frame(&message);
+    assert_eq!(frame.len() - 4, 2000);
+    bytes.extend_from_slice(&frame);
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.stored.len(), 1);
+    assert_eq!(rig.gateway.messages, vec![message]);
+    assert!(!rig.carrier.is_done());
+}
+
+#[test]
+fn an_unknown_frame_type_or_a_zero_length_gets_a_goaway() {
+    let cases = [
+        (header(1, 0), "unknown frame type 0"),
+        (header(1, 5), "unknown frame type 5"),
+        (header(9, 99), "unknown frame type 99"),
+        (header(1, 255), "unknown frame type 255"),
+        (vec![0, 0, 0, 0], "frame length is zero"),
+    ];
+    for (bytes, expected) in cases {
+        let mut rig = Rig::open(WireConfig::default());
+        // A good request and a ping go first, then the bad frame, then a
+        // request that must not be looked at.
+        let mut stream = message_frame(&command(1));
+        stream.extend_from_slice(&ping_frame(b"hi"));
+        stream.extend_from_slice(&bytes);
+        stream.extend_from_slice(&message_frame(&command(2)));
+        rig.send(&stream);
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert_eq!(before, vec![pong(b"hi")]);
+        assert_eq!(detail, expected);
+        assert_eq!(rig.gateway.messages, vec![command(1)]);
+        // An answer that comes after the goodbye is dropped.
+        rig.deliver(1, Reply::Signalled);
+        rig.drive();
+        assert!(rig.read().is_empty());
+    }
+}
+
+#[test]
+fn a_body_that_does_not_decode_gets_a_goaway() {
+    let raw = |kind: u8, body: &[u8]| {
+        let mut bytes = header(body.len() as u32 + 1, kind);
+        bytes.extend_from_slice(body);
+        bytes
+    };
+    let cases = [
+        (raw(frame::MESSAGE, b""), "bad MESSAGE frame"),
+        (raw(frame::MESSAGE, b"\x09\x00\x01"), "bad MESSAGE frame"),
+        (raw(frame::MESSAGE, &[0xff; 40]), "bad MESSAGE frame"),
+        (raw(frame::STORE_BLOB, b"1234567"), "bad STORE_BLOB frame"),
+        (raw(frame::STORE_BLOB, b""), "bad STORE_BLOB frame"),
+        (raw(frame::LOAD_BLOB, &[0u8; 47]), "bad LOAD_BLOB frame"),
+        (raw(frame::LOAD_BLOB, b""), "bad LOAD_BLOB frame"),
+    ];
+    for (bytes, expected) in cases {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&bytes);
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(before.is_empty());
+        assert!(detail.starts_with(expected), "{detail}");
+        assert!(rig.gateway.messages.is_empty());
+        assert!(rig.gateway.stored.is_empty());
+        assert!(rig.gateway.loaded.is_empty());
+    }
+}
+
+#[test]
+fn every_truncation_of_a_message_body_gets_a_goaway() {
+    let mut whole = Message::command(77, "transfer", "acct-9", "amount=5")
+        .with_idem(IdemKey(0xfeed))
+        .with_credential("bearer");
+    whole.after = Some(position(8));
+    let frame = message_frame(&whole);
+    let body = &frame[HEADER_LEN..];
+    for cut in 0..body.len() {
+        let mut bytes = header(cut as u32 + 1, frame::MESSAGE);
+        bytes.extend_from_slice(&body[..cut]);
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&bytes);
+        let (_, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(
+            detail.starts_with("bad MESSAGE frame"),
+            "cut {cut}: {detail}"
+        );
+        assert!(rig.gateway.messages.is_empty(), "cut {cut}");
+    }
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&frame);
+    assert_eq!(rig.gateway.messages, vec![whole]);
+}
+
+#[test]
+fn what_was_queued_before_a_goaway_is_sent_first() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut bytes = Vec::new();
+    for request in 1..=5 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    rig.send(&bytes);
+    // The client is slow, so the answers wait in the carrier.
+    rig.client.set_window(16);
+    for request in 1..=3 {
+        rig.deliver(request, answer(200));
+    }
+    assert!(rig.carrier.pending_output() > 400);
+    rig.send(&header(1, 200)[..]);
+    assert!(!rig.carrier.is_done());
+    // An answer after the goodbye is dropped: the goodbye stays last.
+    rig.deliver(4, answer(200));
+
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    let expected: Vec<ClientEvent> = (1..=3)
+        .map(|request| reply_event(request, answer(200)))
+        .collect();
+    assert_eq!(before, expected);
+    assert_eq!(detail, "unknown frame type 200");
+}
+
+#[test]
+fn a_goodbye_the_client_does_not_take_is_given_up_after_the_write_timeout() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.client.set_window(4);
+    rig.carrier.go_away(
+        &mut rig.server,
+        RefusalCode::ShuttingDown,
+        "maintenance",
+        rig.now,
+    );
+    assert!(!rig.carrier.is_done());
+    assert!(rig.carrier.pending_output() > 0);
+    let deadline = rig.now + 30 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // Taking a little of it now and then does not buy more time.
+    rig.now += 20 * SECOND;
+    assert_eq!(rig.client.read(S, &mut [0u8; 2]), Ok(Read::Data(2)));
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // Nothing is read once the carrier is closing.
+    rig.client.set_window(1024);
+    rig.send(&message_frame(&command(1)));
+    assert!(rig.gateway.messages.is_empty());
+    rig.client.set_window(4);
+
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn a_goodbye_can_be_said_before_the_preface_and_only_once() {
+    let mut rig = Rig::new(WireConfig::default());
+    rig.carrier
+        .go_away(&mut rig.server, RefusalCode::Overloaded, "full", rig.now);
+    rig.carrier
+        .go_away(&mut rig.server, RefusalCode::Internal, "again", rig.now);
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::Overloaded);
+    assert!(before.is_empty());
+    assert_eq!(detail, "full");
+    // And after the end it does nothing at all.
+    rig.carrier
+        .go_away(&mut rig.server, RefusalCode::Internal, "late", rig.now);
+    rig.drive();
+    assert!(rig.read().is_empty());
+}
+
+#[test]
+fn a_refusal_from_the_gateway_goes_back_at_once() {
+    let mut rig = Rig::open(WireConfig::default());
+    let blob = BlobRef {
+        hash: [4; 32],
+        len: 1,
+    };
+    rig.gateway.refuse.push_back(Refusal::overloaded(250));
+    rig.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::TooLarge, "blob too big"));
+    rig.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Unauthorized, "who are you"));
+    let mut bytes = message_frame(&command(1));
+    frame::put_store_blob(&mut bytes, 2, b"x", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 3, &blob);
+    bytes.extend_from_slice(&message_frame(&command(4)));
+    rig.send(&bytes);
+
+    assert_eq!(
+        rig.read(),
+        vec![
+            reply_event(1, Reply::Refused(Refusal::overloaded(250))),
+            reply_event(2, refused(RefusalCode::TooLarge, "blob too big")),
+            reply_event(3, refused(RefusalCode::Unauthorized, "who are you")),
+        ]
+    );
+    // What was refused is not in flight; what was taken is.
+    assert_eq!(rig.gateway.messages, vec![command(4)]);
+    assert!(rig.gateway.stored.is_empty());
+    assert!(rig.gateway.loaded.is_empty());
+    assert_eq!(rig.carrier.in_flight(), 1);
+}
+
+#[test]
+fn a_subscription_is_counted_apart_from_requests_in_flight() {
+    let config = WireConfig {
+        max_in_flight: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&Message::subscribe(1, "a")));
+    assert_eq!(rig.carrier.in_flight(), 1);
+    assert_eq!(rig.carrier.subscriptions(), 1);
+
+    // Once it is in place it no longer holds a request slot, however long
+    // it stays open and however many pushes it brings.
+    rig.deliver(
+        1,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.subscriptions(), 1);
+    for _ in 0..10 {
+        rig.deliver(1, push(10));
+    }
+    assert_eq!(rig.carrier.in_flight(), 0);
+    rig.send(&message_frame(&query(2)));
+    assert_eq!(rig.gateway.messages.len(), 2);
+    assert_eq!(rig.carrier.in_flight(), 1);
+    rig.deliver(2, answer(1));
+    assert_eq!(rig.carrier.subscriptions(), 1);
+
+    // The unsubscribe is a request, answered by the end of the
+    // subscription.
+    rig.send(&message_frame(&Message::unsubscribe(1, "a")));
+    assert_eq!(rig.carrier.in_flight(), 1);
+    assert_eq!(rig.carrier.subscriptions(), 1);
+    rig.deliver(1, Reply::Unsubscribed);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.subscriptions(), 0);
+    assert_eq!(rig.read().len(), 13);
+}
+
+#[test]
+fn the_ways_a_subscription_ends_are_all_accounted_for() {
+    let mut rig = Rig::open(WireConfig::default());
+    let subscribed = Reply::Subscribed {
+        position: position(1),
+    };
+    let lagged = Reply::Lagged {
+        topic: "t".into(),
+        position: position(2),
+    };
+
+    // A subscribe that is refused later was never a subscription.
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    rig.deliver(1, refused(RefusalCode::Forbidden, ""));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // The gateway drops one for lagging: no request was waiting for that.
+    rig.send(&message_frame(&Message::subscribe(2, "t")));
+    rig.send(&message_frame(&query(3)));
+    rig.deliver(2, subscribed.clone());
+    assert_eq!(rig.counts(), (1, 1));
+    rig.deliver(2, lagged.clone());
+    assert_eq!(rig.counts(), (1, 0));
+    rig.deliver(3, answer(1));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // An unsubscribe crosses with the drop: the unsubscribe still gets its
+    // own answer, and that is what frees its slot.
+    rig.send(&message_frame(&Message::subscribe(4, "t")));
+    rig.deliver(4, subscribed.clone());
+    rig.send(&message_frame(&Message::unsubscribe(4, "t")));
+    rig.deliver(4, lagged.clone());
+    assert_eq!(rig.counts(), (1, 0));
+    rig.deliver(4, refused(RefusalCode::NotFound, "no such subscription"));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // An unsubscribe that is refused leaves the subscription counted.
+    rig.send(&message_frame(&Message::subscribe(5, "t")));
+    rig.deliver(5, subscribed.clone());
+    rig.send(&message_frame(&Message::unsubscribe(5, "t")));
+    rig.deliver(5, refused(RefusalCode::Stopped, ""));
+    assert_eq!(rig.counts(), (0, 1));
+    rig.send(&message_frame(&Message::unsubscribe(5, "t")));
+    rig.deliver(5, Reply::Unsubscribed);
+    assert_eq!(rig.counts(), (0, 0));
+
+    // A subscribe refused at once by the gateway leaves no trace.
+    rig.gateway.refuse.push_back(Refusal::overloaded(1));
+    rig.send(&message_frame(&Message::subscribe(6, "t")));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // Surplus answers never take the counts below zero.
+    rig.deliver(6, Reply::Unsubscribed);
+    rig.deliver(6, Reply::Signalled);
+    rig.deliver(6, lagged);
+    assert_eq!(rig.counts(), (0, 0));
+    assert!(!rig.carrier.is_done());
+}
+
+#[test]
+fn a_request_id_used_twice_does_not_lose_a_slot() {
+    let mut rig = Rig::open(WireConfig::default());
+    let subscribed = Reply::Subscribed {
+        position: position(1),
+    };
+    // The same id is subscribed twice before either is answered.
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    assert_eq!(rig.counts(), (2, 1));
+    rig.deliver(1, subscribed.clone());
+    rig.deliver(1, subscribed.clone());
+    assert_eq!(rig.counts(), (0, 1));
+
+    // A query borrows the id of the open subscription and is refused.
+    rig.send(&message_frame(&query(1)));
+    rig.deliver(1, refused(RefusalCode::NotFound, ""));
+    assert_eq!(rig.counts(), (0, 1));
+    rig.send(&message_frame(&query(1)));
+    rig.deliver(1, answer(1));
+    assert_eq!(rig.counts(), (0, 1));
+}
+
+#[test]
+fn the_subscription_limit_refuses_at_once() {
+    let config = WireConfig {
+        max_subscriptions: 2,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = Vec::new();
+    for request in 1..=3 {
+        bytes.extend_from_slice(&message_frame(&Message::subscribe(request, "t")));
+    }
+    rig.send(&bytes);
+    // The third never reached the gateway.
+    assert_eq!(rig.gateway.messages.len(), 2);
+    assert_eq!(rig.carrier.subscriptions(), 2);
+    assert_eq!(rig.carrier.in_flight(), 2);
+    let events = rig.read();
+    assert_eq!(events.len(), 1);
+    let ClientEvent::Outbound(Outbound {
+        request: 3,
+        reply: Reply::Refused(refusal),
+    }) = &events[0]
+    else {
+        panic!("expected a refusal for request 3, got {events:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::RateLimited);
+    assert!(refusal.detail.contains("2 subscriptions"), "{refusal}");
+
+    // Other requests are not affected, and when a subscription ends there
+    // is room for another.
+    rig.send(&message_frame(&query(4)));
+    assert_eq!(rig.gateway.messages.len(), 3);
+    for request in 1..=2 {
+        rig.deliver(
+            request,
+            Reply::Subscribed {
+                position: position(1),
+            },
+        );
+    }
+    rig.send(&message_frame(&Message::unsubscribe(1, "t")));
+    rig.deliver(1, Reply::Unsubscribed);
+    rig.send(&message_frame(&Message::subscribe(5, "t")));
+    assert_eq!(rig.gateway.messages.len(), 5);
+    assert_eq!(rig.carrier.subscriptions(), 2);
+}
+
+#[test]
+fn a_reply_too_large_for_a_frame_becomes_a_refusal() {
+    let config = WireConfig {
+        max_frame: 1024,
+        max_blob_frame: 2048,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&query(1)));
+    rig.send(&message_frame(&query(2)));
+    rig.deliver(1, answer(5000));
+    rig.deliver(2, answer(1500));
+    let events = rig.read();
+    assert_eq!(events.len(), 2);
+    let ClientEvent::Outbound(Outbound {
+        request: 1,
+        reply: Reply::Refused(refusal),
+    }) = &events[0]
+    else {
+        panic!("expected a refusal for request 1, got {events:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::TooLarge);
+    assert!(
+        refusal.detail.contains("over the limit of 2048"),
+        "{refusal}"
+    );
+    // A reply may be as large as the larger of the two limits.
+    assert_eq!(events[1], reply_event(2, answer(1500)));
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert!(!rig.carrier.is_done());
+}
+
+#[test]
+fn a_refusal_with_a_huge_detail_still_gets_through_as_a_refusal() {
+    let config = WireConfig {
+        max_frame: 0,
+        max_blob_frame: 0,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Forbidden, "x".repeat(5000)));
+    rig.send(&message_frame(&query(u64::MAX)));
+    let events = rig.read();
+    let ClientEvent::Outbound(Outbound {
+        request: u64::MAX,
+        reply: Reply::Refused(refusal),
+    }) = &events[0]
+    else {
+        panic!("expected a refusal, got {events:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::TooLarge);
+}
+
+#[test]
+fn a_push_too_large_for_a_frame_ends_the_connection() {
+    let config = WireConfig {
+        max_frame: 1024,
+        max_blob_frame: 1024,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&Message::subscribe(1, "topic")));
+    let subscribed = Reply::Subscribed {
+        position: position(1),
+    };
+    rig.deliver(1, subscribed.clone());
+    rig.deliver(1, push(100));
+    rig.deliver(1, push(5000));
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::TooLarge);
+    assert_eq!(
+        before,
+        vec![reply_event(1, subscribed), reply_event(1, push(100))]
+    );
+    assert!(
+        detail.starts_with("a push does not fit a frame"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_client_may_end_its_side_and_still_gets_its_answers() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut bytes = message_frame(&query(1));
+    bytes.extend_from_slice(&message_frame(&query(2)));
+    bytes.extend_from_slice(&ping_frame(b"bye"));
+    rig.client.write_all(S, &bytes);
+    rig.client.finish(S).unwrap();
+    rig.drive();
+    assert_eq!(rig.gateway.messages.len(), 2);
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.read(), vec![pong(b"bye")]);
+    assert!(!rig.ended);
+
+    // Waiting for the gateway is not being idle.
+    rig.now += 3600 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+
+    rig.deliver(2, answer(3));
+    assert!(!rig.carrier.is_done());
+    rig.deliver(1, answer(4));
+    assert!(rig.carrier.is_done());
+    assert_eq!(
+        rig.read(),
+        vec![reply_event(2, answer(3)), reply_event(1, answer(4))]
+    );
+    assert!(rig.ended);
+    assert_eq!(rig.closed(), None);
+}
+
+#[test]
+fn a_client_that_ends_its_side_with_nothing_open_is_let_go_at_once() {
+    // Before the preface, inside it, and right after it.
+    for sent in [&b""[..], &b"ZR"[..], &PREFACE[..]] {
+        let mut rig = Rig::new(WireConfig::default());
+        rig.client.write_all(S, sent);
+        rig.client.finish(S).unwrap();
+        rig.drive();
+        assert!(rig.carrier.is_done(), "{sent:?}");
+        assert!(rig.read().is_empty());
+        assert!(rig.ended, "{sent:?}");
+        assert_eq!(rig.closed(), None);
+    }
+    // With a subscription open: the client can no longer end it, so it does
+    // not keep the connection.
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&Message::subscribe(1, "topic")));
+    rig.deliver(
+        1,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    rig.client.finish(S).unwrap();
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.read().len(), 1);
+    assert!(rig.ended);
+}
+
+#[test]
+fn slow_answers_to_a_client_that_ended_its_side_are_still_sent_in_full() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.client.write_all(S, &message_frame(&query(1)));
+    rig.client.finish(S).unwrap();
+    rig.drive();
+    rig.client.set_window(32);
+    rig.deliver(1, answer(500));
+    assert!(!rig.carrier.is_done());
+    assert!(rig.carrier.pending_output() > 0);
+    assert_eq!(rig.read_all(), vec![reply_event(1, answer(500))]);
+    assert!(rig.carrier.is_done());
+    assert!(rig.ended);
+}
+
+#[test]
+fn every_truncation_of_a_valid_stream_ends_cleanly() {
+    let bytes = sample_stream();
+    // Where frames end, counted from the start of the stream.
+    let mut boundaries = vec![PREFACE.len()];
+    let mut at = PREFACE.len();
+    while at < bytes.len() {
+        let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        at += 4 + len;
+        boundaries.push(at);
+    }
+    for cut in 0..=bytes.len() {
+        let mut rig = Rig::new(WireConfig::default());
+        rig.client.write_all(S, &bytes[..cut]);
+        rig.drive();
+        // Cut short but not ended, the stream is simply waited for.
+        assert!(!rig.carrier.is_done(), "cut at {cut}");
+
+        rig.client.finish(S).unwrap();
+        rig.drive();
+        rig.refuse_everything();
+        let mut events = rig.read_all();
+        assert!(rig.carrier.is_done(), "cut at {cut}");
+        assert!(rig.ended, "cut at {cut}");
+        assert_eq!(rig.closed(), None, "cut at {cut}");
+        let inside_a_frame = cut > PREFACE.len() && !boundaries.contains(&cut);
+        if inside_a_frame {
+            assert_eq!(
+                events.pop(),
+                Some(ClientEvent::GoAway {
+                    code: RefusalCode::BadMessage,
+                    detail: "the stream ended inside a frame".into(),
+                }),
+                "cut at {cut}"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, ClientEvent::GoAway { .. })),
+            "cut at {cut}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn garbage_after_the_preface_never_panics_and_always_ends() {
+    let config = WireConfig {
+        max_frame: 1024,
+        max_blob_frame: 2048,
+        max_in_flight: 8,
+        max_subscriptions: 4,
+        max_pending_output: 4096,
+        ..WireConfig::default()
+    };
+    let sample = sample_stream();
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    for round in 0..1500 {
+        let mut bytes = match round % 3 {
+            // Pure noise.
+            0 => (0..rng.below(300)).map(|_| rng.next() as u8).collect(),
+            // A valid stream with some bytes changed.
+            1 => {
+                let mut bytes = sample[PREFACE.len()..].to_vec();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(bytes.len());
+                    bytes[at] = rng.next() as u8;
+                }
+                bytes
+            }
+            // Plausible headers with noise for bodies.
+            _ => {
+                let mut bytes = Vec::new();
+                for _ in 0..1 + rng.below(6) {
+                    let len = rng.below(120) as u32;
+                    bytes.extend_from_slice(&len.to_le_bytes());
+                    bytes.push(1 + rng.below(5) as u8);
+                    bytes.extend((0..rng.below(120)).map(|_| rng.next() as u8));
+                }
+                bytes
+            }
+        };
+        if round % 7 == 0 {
+            bytes.truncate(rng.below(bytes.len() + 1));
+        }
+
+        let mut rig = Rig::new(config.clone());
+        rig.send(&PREFACE);
+        let mut rest = &bytes[..];
+        while !rest.is_empty() && !rig.carrier.is_done() {
+            let (piece, more) = rest.split_at(1 + rng.below(rest.len()));
+            rest = more;
+            rig.send(piece);
+            assert!(rig.carrier.in_flight() <= 8, "round {round}");
+            assert!(rig.carrier.subscriptions() <= 4, "round {round}");
+            assert!(rig.carrier.pending_output() <= 4096 + 2048, "round {round}");
+            if rng.below(3) == 0 {
+                rig.refuse_everything();
+            }
+        }
+        // Whatever came, once the client ends its side and the gateway has
+        // answered, the carrier finishes.
+        if !rig.carrier.is_done() {
+            rig.client.finish(S).unwrap();
+            rig.drive();
+        }
+        for _ in 0..4 {
+            rig.refuse_everything();
+            rig.read_all();
+        }
+        assert!(rig.carrier.is_done(), "round {round}: {bytes:?}");
+        assert_eq!(rig.carrier.in_flight(), 0);
+        assert_eq!(rig.carrier.pending_output(), 0);
+        assert_eq!(rig.carrier.next_timeout(), None);
+    }
+}
+
+#[test]
+fn garbage_in_place_of_the_preface_closes_the_connection() {
+    let mut rng = Rng(0xdead_beef_cafe_f00d);
+    for round in 0..500 {
+        let len = 1 + rng.below(64);
+        let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        if bytes.starts_with(&PREFACE) || PREFACE.starts_with(&bytes) {
+            continue;
+        }
+        let mut rig = Rig::new(WireConfig::default());
+        for piece in bytes.chunks(1 + rng.below(8)) {
+            if rig.carrier.is_done() {
+                break;
+            }
+            rig.send(piece);
+        }
+        assert!(rig.carrier.is_done(), "round {round}: {bytes:?}");
+        assert_eq!(rig.closed(), abandoned("bad preface"));
+        assert!(rig.gateway.messages.is_empty());
+    }
+}
+
+#[test]
+fn answers_with_no_request_to_go_with_are_harmless() {
+    // Before the preface they are dropped.
+    let mut rig = Rig::new(WireConfig::default());
+    rig.deliver(1, answer(10));
+    rig.deliver(1, push(10));
+    rig.drive();
+    assert!(rig.nothing_to_read());
+    assert!(!rig.carrier.is_done());
+    rig.send(&PREFACE);
+    assert!(rig.nothing_to_read());
+
+    // On an open connection they are passed on, and the counts stay at
+    // zero.
+    rig.deliver(9, answer(10));
+    rig.deliver(9, Reply::Unsubscribed);
+    assert_eq!(rig.read().len(), 2);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.subscriptions(), 0);
+
+    // After the end they are dropped again.
+    rig.client.close(0, b"");
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    rig.deliver(1, answer(10));
+    rig.drive();
+    assert!(rig.carrier.is_done());
+}
+
+#[test]
+fn the_client_closing_the_connection_finishes_the_carrier() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&query(1)));
+    rig.client.set_window(8);
+    rig.deliver(1, answer(100));
+    assert!(rig.carrier.pending_output() > 0);
+    rig.client.close(7, b"gone");
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert_eq!(rig.carrier.in_flight(), 0);
+    assert_eq!(rig.carrier.next_timeout(), None);
+    // The carrier did not close it a second time.
+    assert_eq!(
+        rig.server.events(),
+        Vec::<ConnEvent>::new(),
+        "nothing more happens on a closed connection"
+    );
+}
+
+#[test]
+fn a_write_that_fails_gives_the_connection_up() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&query(1)));
+    // The server's side of the stream is finished behind the carrier's
+    // back, so its next write fails.
+    rig.server.finish(S).unwrap();
+    rig.deliver(1, answer(10));
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("write failed"));
+}
+
+#[test]
+fn on_a_transport_with_many_streams_the_protocol_has_stream_zero() {
+    let (mut client, mut server) = MemConn::pair_multi();
+    let mut carrier = WireCarrier::new(WireConfig::default());
+    let mut gateway = Recorder::new();
+    let mut now = 5 * SECOND;
+    // Nothing is open yet, which is no error.
+    carrier.drive(&mut server, &mut gateway, now);
+    assert!(!carrier.is_done());
+
+    let stream = client.open(StreamKind::Bi).unwrap();
+    assert_eq!(stream, StreamId(0));
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&ping_frame(b"q"));
+    bytes.extend_from_slice(&message_frame(&command(1)));
+    client.write_all(stream, &bytes);
+    now += SECOND;
+    carrier.drive(&mut server, &mut gateway, now);
+    assert_eq!(gateway.messages, vec![command(1)]);
+
+    // Other streams are refused, and the protocol's own stream goes on.
+    let second = client.open(StreamKind::Bi).unwrap();
+    let one_way = client.open(StreamKind::Uni).unwrap();
+    client.write_all(second, b"ZRW1");
+    client.write_all(one_way, b"ZRW1");
+    client.events();
+    carrier.drive(&mut server, &mut gateway, now);
+    assert!(!carrier.is_done());
+    let events = client.events();
+    for expected in [
+        ConnEvent::Stopped {
+            stream: second,
+            code: REFUSED_STREAM,
+        },
+        ConnEvent::Reset {
+            stream: second,
+            code: REFUSED_STREAM,
+        },
+        ConnEvent::Stopped {
+            stream: one_way,
+            code: REFUSED_STREAM,
+        },
+    ] {
+        assert!(events.contains(&expected), "{expected:?} not in {events:?}");
+    }
+
+    let out = Outbound {
+        request: 1,
+        reply: Reply::Signalled,
+    };
+    carrier.deliver(&mut server, &mut gateway, out.clone(), now);
+    let (bytes, end) = client.read_available(stream).unwrap();
+    assert!(!end);
+    let mut decoder = FrameDecoder::new(Direction::ToClient, WireConfig::default().limits());
+    let mut input = &bytes[..];
+    let mut events = Vec::new();
+    while let Some(frame) = decoder.decode(&mut input).unwrap() {
+        events.push(ClientEvent::parse(frame).unwrap());
+    }
+    assert_eq!(events, vec![pong(b"q"), ClientEvent::Outbound(out)]);
+
+    // The client abandoning the protocol's stream ends the connection.
+    client.reset(stream, 3);
+    carrier.drive(&mut server, &mut gateway, now);
+    assert!(carrier.is_done());
+    assert!(client.events().contains(&ConnEvent::Closed {
+        reason: CloseReason::Peer {
+            code: ABANDONED,
+            reason: Bytes::from_static(b"stream abandoned by the client"),
+        }
+    }));
+}
+
+/// Reads what the server has sent, has the client's own codec decode it,
+/// lets the carrier continue, and goes on until no more bytes come.
+fn receive_all(rig: &mut Rig, codec: &mut ClientCodec) -> Vec<ClientEvent> {
+    let mut events = Vec::new();
+    loop {
+        let (bytes, end) = rig.client.read_available(S).expect("read failed");
+        rig.ended |= end;
+        let mut input = &bytes[..];
+        while let Some(event) = codec.receive(&mut input).expect("a bad frame") {
+            events.push(event);
+        }
+        rig.drive();
+        if bytes.is_empty() {
+            return events;
+        }
+    }
+}
+
+#[test]
+fn the_client_side_and_the_server_side_understand_each_other() {
+    let mut rig = Rig::new(WireConfig::default());
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    codec.set_credential("token");
+    let blob = BlobRef {
+        hash: [9; 32],
+        len: 5,
+    };
+
+    // The preface and one request of every kind, as the client's codec
+    // writes them, handed to the server a few bytes at a time.
+    let deposit = Message::command(0, "deposit", "acct-1", "100").with_idem(IdemKey(7));
+    let deposit = codec.request(deposit).unwrap();
+    let balance = Message::query(0, "balance", "acct-1", "");
+    let balance = codec.request(balance).unwrap();
+    let typing = Message::signal(0, "typing", "room-9", "x");
+    let typing = codec.request(typing).unwrap();
+    let watch = codec.request(Message::subscribe(0, "room-9")).unwrap();
+    let stored = codec.store_blob(b"hello").unwrap();
+    let loaded = codec.load_blob(&blob).unwrap();
+    codec.ping(b"12345678").unwrap();
+    while !codec.output().is_empty() {
+        let n = codec.output().len().min(7);
+        let piece = codec.output()[..n].to_vec();
+        codec.advance(n);
+        rig.send(&piece);
+    }
+
+    let taken: Vec<(Kind, RequestId, &[u8])> = rig
+        .gateway
+        .messages
+        .iter()
+        .map(|message| (message.kind, message.request, &message.credential[..]))
+        .collect();
+    assert_eq!(
+        taken,
+        vec![
+            (Kind::Command, deposit, &b"token"[..]),
+            (Kind::Query, balance, &b"token"[..]),
+            (Kind::Signal, typing, &b"token"[..]),
+            (Kind::Subscribe, watch, &b"token"[..]),
+        ]
+    );
+    assert_eq!(rig.gateway.messages[0].idem, Some(IdemKey(7)));
+    assert_eq!(
+        rig.gateway.stored,
+        vec![(stored, Bytes::from_static(b"hello"))]
+    );
+    assert_eq!(rig.gateway.loaded, vec![(loaded, blob)]);
+    assert_eq!(rig.counts(), (6, 1));
+
+    // The server's answers, in another order than the requests, with a push
+    // among them.
+    let replies = vec![
+        (
+            loaded,
+            Reply::Blob {
+                blob,
+                body: "hello".into(),
+            },
+        ),
+        (
+            watch,
+            Reply::Subscribed {
+                position: position(10),
+            },
+        ),
+        (typing, Reply::Signalled),
+        (
+            watch,
+            Reply::Push {
+                topic: "room-9".into(),
+                position: position(11),
+                body: "hi".into(),
+            },
+        ),
+        (
+            balance,
+            Reply::Answer {
+                position: position(10),
+                body: "100".into(),
+            },
+        ),
+        (stored, Reply::BlobStored { blob }),
+        (deposit, refused(RefusalCode::Overloaded, "busy")),
+    ];
+    for (request, reply) in &replies {
+        rig.deliver(*request, reply.clone());
+    }
+    let mut expected = vec![pong(b"12345678")];
+    expected.extend(
+        replies
+            .into_iter()
+            .map(|(request, reply)| reply_event(request, reply)),
+    );
+    assert_eq!(receive_all(&mut rig, &mut codec), expected);
+    assert_eq!(rig.counts(), (0, 1));
+
+    // The subscription is ended with the id it was made with.
+    let unsubscribe = codec.request(Message::unsubscribe(watch, "room-9"));
+    assert_eq!(unsubscribe, Ok(watch));
+    let sent = codec.output().to_vec();
+    codec.advance(sent.len());
+    rig.send(&sent);
+    let last = rig.gateway.messages.last().unwrap();
+    assert_eq!((last.kind, last.request), (Kind::Unsubscribe, watch));
+    rig.deliver(watch, Reply::Unsubscribed);
+    assert_eq!(
+        receive_all(&mut rig, &mut codec),
+        vec![reply_event(watch, Reply::Unsubscribed)]
+    );
+    assert_eq!(rig.counts(), (0, 0));
+
+    // The server says goodbye, and the client's codec knows that the
+    // connection is over and why.
+    let now = rig.now;
+    rig.carrier.go_away(
+        &mut rig.server,
+        RefusalCode::ShuttingDown,
+        "restarting",
+        now,
+    );
+    let goodbye = ClientEvent::GoAway {
+        code: RefusalCode::ShuttingDown,
+        detail: "restarting".into(),
+    };
+    assert_eq!(receive_all(&mut rig, &mut codec), vec![goodbye]);
+    assert!(rig.ended);
+    assert!(rig.carrier.is_done());
+    let over = ClientError::GoneAway {
+        code: RefusalCode::ShuttingDown,
+        detail: "restarting".into(),
+    };
+    assert_eq!(codec.end_of_stream(), over);
+    assert_eq!(codec.request(command(0)), Err(over));
+}

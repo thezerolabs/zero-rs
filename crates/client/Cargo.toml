@@ -1,0 +1,14 @@
+[package]
+name = "zero-rs-client"
+description = "zero-rs: a Rust client for the native protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-gateway.workspace = true
+zr-wire.workspace = true
+zr-core.workspace = true
+bytes.workspace = true

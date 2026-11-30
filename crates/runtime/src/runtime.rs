@@ -1,0 +1,733 @@
+//! Building, running and stopping a runtime.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+
+use bytes::Bytes;
+use zr_base::mpsc;
+use zr_core::{
+    App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Position, Projection, Refusal,
+    RefusalCode, Sink, StoreError, ViewStore,
+};
+use zr_engine::{
+    Core, Engine, EngineConfig, EngineStats, Outcome, Replica, SharedView, SinkFollower,
+    ViewFollower, view_checkpoint, view_get, view_scan,
+};
+use zr_io::{Clock, StdOptions, SystemClock};
+
+use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
+use crate::config::RuntimeConfig;
+use crate::edge::{EdgePort, Notify, Origin};
+use crate::error::RuntimeError;
+use crate::follow::{self, PartFollowers};
+use crate::partition::Partition;
+use crate::request::{Request, Token};
+use crate::shared::{PartShared, Shared};
+use crate::slot::{self, Call};
+use crate::storage::{DirStorage, Storage};
+use crate::stream::Subscription;
+
+type MakeView<A> =
+    Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
+type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
+
+/// Sets a runtime up. Made by [`Runtime::builder`].
+pub struct Builder<A: App, H: Hooks<A> = ()> {
+    app: Arc<A>,
+    cfg: RuntimeConfig,
+    storage: Option<Result<Box<dyn Storage>, RuntimeError>>,
+    hooks: Box<dyn FnMut(PartitionId) -> H>,
+    views: Vec<MakeView<A>>,
+    sinks: Vec<MakeSink>,
+    blobs: Option<Box<dyn BlobStore>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl<A: App, H: Hooks<A>> Builder<A, H> {
+    /// Replaces every setting.
+    pub fn config(mut self, cfg: RuntimeConfig) -> Self {
+        self.cfg = cfg;
+        self
+    }
+
+    /// Sets the number of partitions.
+    pub fn partitions(mut self, partitions: u32) -> Self {
+        self.cfg.partitions = partitions;
+        self
+    }
+
+    /// Sets the limits of each partition's engine.
+    pub fn engine(mut self, engine: EngineConfig) -> Self {
+        self.cfg.engine = engine;
+        self
+    }
+
+    /// Changes settings in place.
+    pub fn configure(mut self, change: impl FnOnce(&mut RuntimeConfig)) -> Self {
+        change(&mut self.cfg);
+        self
+    }
+
+    /// Keeps the partitions in `storage`.
+    pub fn storage(mut self, storage: impl Storage) -> Self {
+        self.storage = Some(Ok(Box::new(storage)));
+        self
+    }
+
+    /// Keeps the partitions in a directory, created if it is not there.
+    pub fn dir(self, path: impl AsRef<Path>) -> Self {
+        self.dir_with(path, StdOptions::default())
+    }
+
+    /// Keeps the partitions in a directory, with options for how files are
+    /// written.
+    pub fn dir_with(mut self, path: impl AsRef<Path>, options: StdOptions) -> Self {
+        self.storage = Some(match DirStorage::open_with(path, options) {
+            Ok(storage) => Ok(Box::new(storage) as Box<dyn Storage>),
+            Err(e) => Err(RuntimeError::Storage(StoreError::Io(e))),
+        });
+        self
+    }
+
+    /// Keeps the partitions in memory. Nothing survives the process. For
+    /// tests and for trying things out.
+    pub fn memory(mut self) -> Self {
+        self.storage = Some(Ok(Box::new(DirStorage::memory())));
+        self
+    }
+
+    /// Gives each partition its hooks. `make` is called once per partition.
+    pub fn hooks<H2: Hooks<A>>(
+        self,
+        make: impl FnMut(PartitionId) -> H2 + 'static,
+    ) -> Builder<A, H2> {
+        Builder {
+            app: self.app,
+            cfg: self.cfg,
+            storage: self.storage,
+            hooks: Box::new(make),
+            views: self.views,
+            sinks: self.sinks,
+            blobs: self.blobs,
+            clock: self.clock,
+        }
+    }
+
+    /// Adds a view: a projection of the facts into a store that can be read
+    /// from any thread. `make` is called once per partition and gives the
+    /// projection and the store for that partition's part of the view.
+    ///
+    /// A view follows the log, so it is a little behind the partition. It
+    /// resumes where its store left off.
+    pub fn view(
+        mut self,
+        make: impl FnMut(
+            PartitionId,
+        ) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>
+        + 'static,
+    ) -> Self {
+        self.views.push(Box::new(make));
+        self
+    }
+
+    /// Adds a sink: something downstream that is given every durable record.
+    /// `make` is called once per partition.
+    pub fn sink(mut self, make: impl FnMut(PartitionId) -> Box<dyn Sink> + 'static) -> Self {
+        self.sinks.push(Box::new(make));
+        self
+    }
+
+    /// Adds a blob store, for payloads too large to travel through the log.
+    pub fn blobs(mut self, blobs: impl BlobStore) -> Self {
+        self.blobs = Some(Box::new(blobs));
+        self
+    }
+
+    /// Replaces the clock that stamps records and fires timers.
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Opens every partition, replays what has to be replayed, and starts
+    /// the threads.
+    pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
+        let Builder {
+            app,
+            cfg,
+            storage,
+            mut hooks,
+            mut views,
+            mut sinks,
+            blobs,
+            clock,
+        } = self;
+        let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
+        if cfg.partitions == 0 {
+            return bad("there must be at least one partition");
+        }
+        if cfg.request_queue < 2 || cfg.edge_queue < 4 || cfg.blob_queue < 1 {
+            return bad("a queue is too small to be of use");
+        }
+        if cfg.edge_queue < 4 * (cfg.partitions as usize + 1) {
+            return bad("edge_queue must be at least four times the number of partitions plus one");
+        }
+        if cfg.intake_burst == 0 || cfg.follower_threads == 0 || cfg.max_edges == 0 {
+            return bad("intake_burst, follower_threads and max_edges must be at least one");
+        }
+        let Some(storage) = storage else {
+            return bad("no storage was given: call dir(), memory() or storage()");
+        };
+        let mut storage = storage?;
+        storage.check_partitions(cfg.partitions)?;
+
+        let mut engines = Vec::new();
+        let mut followers = Vec::new();
+        let mut view_stores: Vec<(String, Vec<SharedView>)> =
+            views.iter().map(|_| (String::new(), Vec::new())).collect();
+        for partition in 0..cfg.partitions {
+            let failed = |error| RuntimeError::Partition { partition, error };
+            let log = storage.log(partition)?;
+            let mut snapshots = storage.snapshots(partition)?;
+            let snapshot = match &mut snapshots {
+                Some(store) => store.latest()?,
+                None => None,
+            };
+            let engine_cfg = EngineConfig {
+                partition,
+                ..cfg.engine.clone()
+            };
+            let engine: Engine<A, Token<A>, H> = Engine::open(
+                app.clone(),
+                hooks(partition),
+                log,
+                snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
+                engine_cfg,
+            )
+            .map_err(failed)?;
+            let reader = || engine.reader().map_err(|e| failed(e.into()));
+
+            let mut part = PartFollowers::new(partition);
+            if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
+                // The copy that snapshots are taken from starts from what is
+                // on disk, never from the live partition: a copy of the live
+                // partition would claim a snapshot that does not exist.
+                let core = match &snapshot {
+                    Some((lsn, bytes)) => Core::restore(
+                        app.clone(),
+                        partition,
+                        cfg.engine.idem_entries,
+                        cfg.engine.idem_bytes,
+                        *lsn,
+                        bytes,
+                    )
+                    .map_err(failed)?,
+                    None => Core::new(
+                        app.clone(),
+                        partition,
+                        cfg.engine.idem_entries,
+                        cfg.engine.idem_bytes,
+                    ),
+                };
+                part.replica = Some(Replica::new(core, reader()?, store, cfg.snapshot_every));
+            }
+            drop(snapshot);
+            for (at, make) in views.iter_mut().enumerate() {
+                let (projection, store) = make(partition)?;
+                if partition == 0 {
+                    view_stores[at].0 = projection.name().to_string();
+                }
+                let store: SharedView = Arc::new(Mutex::new(store));
+                view_stores[at].1.push(store.clone());
+                part.others.push(Box::new(ViewFollower::new(
+                    app.clone(),
+                    projection,
+                    store,
+                    reader()?,
+                )));
+            }
+            for make in sinks.iter_mut() {
+                part.others.push(Box::new(SinkFollower::new(
+                    partition,
+                    make(partition),
+                    reader()?,
+                )));
+            }
+            engines.push(engine);
+            followers.push(part);
+        }
+
+        let mut parts = Vec::new();
+        let mut queues = Vec::new();
+        for _ in 0..cfg.partitions {
+            let (tx, rx) = mpsc::channel(cfg.request_queue);
+            parts.push(PartShared {
+                tx,
+                sleeping: AtomicBool::new(false),
+                thread: OnceLock::new(),
+                stopped: AtomicBool::new(false),
+                reason: Mutex::new(None),
+            });
+            queues.push(rx);
+        }
+        let blob_queue = blobs.as_ref().map(|_| mpsc::channel(cfg.blob_queue));
+        let (blob_shared, blob_rx) = match blob_queue {
+            Some((tx, rx)) => (
+                Some(BlobShared {
+                    tx,
+                    sleeping: AtomicBool::new(false),
+                    thread: OnceLock::new(),
+                    max_blob: cfg.max_blob,
+                }),
+                Some(rx),
+            ),
+            None => (None, None),
+        };
+        let shared = Arc::new(Shared {
+            app,
+            clock,
+            parts,
+            edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
+            next_edge: AtomicU32::new(0),
+            blobs: blob_shared,
+            views: view_stores,
+            shutdown: AtomicBool::new(false),
+            workers_stop: AtomicBool::new(false),
+            follower_errors: Mutex::new(Vec::new()),
+            cfg,
+        });
+
+        let mut runtime = Runtime {
+            shared: shared.clone(),
+            partitions: Vec::new(),
+            workers: Vec::new(),
+            down: false,
+        };
+        let thread = RuntimeError::Thread;
+        for (partition, (engine, rx)) in engines.into_iter().zip(queues).enumerate() {
+            let core = shared.cfg.pin_from.map(|first| first + partition);
+            let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx);
+            let handle =
+                zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
+                    .map_err(thread)?;
+            runtime.partitions.push(handle);
+        }
+        let threads = shared.cfg.follower_threads;
+        let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
+        for (at, part) in followers.into_iter().enumerate() {
+            if !part.is_empty() {
+                groups[at % threads].push(part);
+            }
+        }
+        for (at, group) in groups.into_iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            let shared = shared.clone();
+            let handle = zr_io::thread::spawn(&format!("zr-follow-{at}"), None, move || {
+                follow::run(shared, group)
+            })
+            .map_err(thread)?;
+            runtime.workers.push(handle);
+        }
+        if let (Some(blobs), Some(rx)) = (blobs, blob_rx) {
+            let shared = shared.clone();
+            let handle =
+                zr_io::thread::spawn("zr-blobs", None, move || blob::run(shared, blobs, rx))
+                    .map_err(thread)?;
+            runtime.workers.push(handle);
+        }
+        Ok(runtime)
+    }
+}
+
+/// A running engine: its partitions, their followers and its workers.
+///
+/// Dropping the runtime shuts it down.
+pub struct Runtime<A: App> {
+    shared: Arc<Shared<A>>,
+    partitions: Vec<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+    down: bool,
+}
+
+impl<A: App> Runtime<A> {
+    /// Starts setting a runtime up for `app`.
+    pub fn builder(app: impl Into<Arc<A>>) -> Builder<A, ()> {
+        Builder {
+            app: app.into(),
+            cfg: RuntimeConfig::default(),
+            storage: None,
+            hooks: Box::new(|_| ()),
+            views: Vec::new(),
+            sinks: Vec::new(),
+            blobs: None,
+            clock: Arc::new(SystemClock::new()),
+        }
+    }
+
+    /// A handle for sending requests from any thread.
+    pub fn handle(&self) -> Handle<A> {
+        Handle {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Opens a port for a thread that owns connections. `notify` wakes that
+    /// thread when it sleeps and something has arrived for it.
+    ///
+    /// A runtime has a fixed number of ports over its lifetime; a port that
+    /// is dropped is not given out again.
+    pub fn edge(&self, notify: impl Notify) -> Result<EdgePort<A>, RuntimeError> {
+        let id = self.shared.next_edge.fetch_add(1, Ordering::SeqCst);
+        let Some(place) = self.shared.edges.get(id as usize) else {
+            return Err(RuntimeError::Config(format!(
+                "all {} edge ports have been given out",
+                self.shared.edges.len()
+            )));
+        };
+        let (port, me) = EdgePort::new(id, self.shared.clone(), Box::new(notify));
+        let _ = place.set(me);
+        Ok(port)
+    }
+
+    /// The settings the runtime was started with.
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.shared.cfg
+    }
+
+    /// How the partitions and their followers are doing.
+    pub fn health(&self) -> Health {
+        health(&self.shared)
+    }
+
+    /// Stops the runtime: requests still queued are refused, what was
+    /// decided is given time to reach the disk, subscribers are told, the
+    /// followers catch up and every thread is joined.
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if std::mem::replace(&mut self.down, true) {
+            return;
+        }
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        for handle in &self.partitions {
+            handle.thread().unpark();
+        }
+        for handle in self.partitions.drain(..) {
+            let _ = handle.join();
+        }
+        self.shared.workers_stop.store(true, Ordering::SeqCst);
+        for handle in &self.workers {
+            handle.thread().unpark();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<A: App> Drop for Runtime<A> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn health<A: App>(shared: &Shared<A>) -> Health {
+    let stopped = shared
+        .parts
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| part.stopped.load(Ordering::SeqCst))
+        .map(|(partition, part)| {
+            let reason = part
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (partition as PartitionId, reason.clone().unwrap_or_default())
+        })
+        .collect();
+    let followers = shared
+        .follower_errors
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    Health {
+        partitions: shared.parts.len() as u32,
+        stopped,
+        followers,
+    }
+}
+
+/// How a runtime is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    /// The number of partitions.
+    pub partitions: u32,
+    /// The partitions that have stopped, each with the reason. A stopped
+    /// partition refuses everything until the process is restarted.
+    pub stopped: Vec<(PartitionId, String)>,
+    /// The followers that are failing: partition, follower, error. They are
+    /// tried again; the partition itself is not affected.
+    pub followers: Vec<(PartitionId, String, String)>,
+}
+
+impl Health {
+    /// Whether every partition is running and no follower is failing.
+    pub fn is_ok(&self) -> bool {
+        self.stopped.is_empty() && self.followers.is_empty()
+    }
+}
+
+/// Sends requests to a runtime from any thread. Cheap to clone.
+///
+/// Every method returns at once. A request whose partition has no room is
+/// answered with a refusal that says so; nothing here waits for room.
+pub struct Handle<A: App> {
+    shared: Arc<Shared<A>>,
+}
+
+impl<A: App> Clone for Handle<A> {
+    fn clone(&self) -> Handle<A> {
+        Handle {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl<A: App> Handle<A> {
+    /// The application.
+    pub fn app(&self) -> &Arc<A> {
+        &self.shared.app
+    }
+
+    /// The number of partitions.
+    pub fn partitions(&self) -> u32 {
+        self.shared.parts.len() as u32
+    }
+
+    /// The partition that owns `key`.
+    pub fn partition_of(&self, key: &[u8]) -> PartitionId {
+        self.shared.partition_of(key)
+    }
+
+    fn request(&self, key: &[u8], make: impl FnOnce(Token<A>) -> Request<A>) -> Call<Outcome<A>> {
+        let (tx, call) = slot::pair();
+        let tx = Arc::new(tx);
+        let partition = self.shared.partition_of(key);
+        if let Err((_, refusal)) = self.shared.send(partition, make(Token::Slot(tx.clone()))) {
+            tx.fill(Outcome::Refused(refusal));
+        }
+        call
+    }
+
+    /// Offers a command for `key`. The call resolves once the command's
+    /// facts are durable, or with the reason it was not accepted.
+    pub fn command(&self, key: impl Into<Bytes>, command: A::Command) -> Call<Outcome<A>> {
+        self.command_from(Origin::key(key), None, command)
+    }
+
+    /// Offers a command that is decided at most once: sending it again with
+    /// the same idempotency key and routing key returns the first reply.
+    pub fn command_once(
+        &self,
+        key: impl Into<Bytes>,
+        idem: IdemKey,
+        command: A::Command,
+    ) -> Call<Outcome<A>> {
+        self.command_from(Origin::key(key), Some(idem), command)
+    }
+
+    /// Offers a command with everything spelled out.
+    pub fn command_from(
+        &self,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+    ) -> Call<Outcome<A>> {
+        let Origin {
+            key,
+            principal,
+            tenant,
+        } = from;
+        self.request(&key.clone(), |to| Request::Command {
+            to,
+            key,
+            principal,
+            tenant,
+            idem,
+            command,
+        })
+    }
+
+    /// Asks a question about the state of the partition that owns `key`.
+    pub fn query(&self, key: impl Into<Bytes>, query: A::Query) -> Call<Outcome<A>> {
+        self.query_from(Origin::key(key), None, query)
+    }
+
+    /// Asks a question that must see at least what `after` saw: the position
+    /// returned with an earlier outcome. Refused if `after` is from another
+    /// partition or the partition has not reached it.
+    pub fn query_after(
+        &self,
+        key: impl Into<Bytes>,
+        after: Position,
+        query: A::Query,
+    ) -> Call<Outcome<A>> {
+        let key = key.into();
+        if after.partition != self.shared.partition_of(&key) {
+            return slot::done(Outcome::Refused(Refusal::new(
+                RefusalCode::BadMessage,
+                "the position is from another partition than the key's",
+            )));
+        }
+        self.query_from(Origin::key(key), Some(after.lsn), query)
+    }
+
+    /// Asks a question with everything spelled out.
+    pub fn query_from(
+        &self,
+        from: Origin,
+        after: Option<Lsn>,
+        query: A::Query,
+    ) -> Call<Outcome<A>> {
+        let Origin {
+            key,
+            principal,
+            tenant,
+        } = from;
+        self.request(&key.clone(), |to| Request::Query {
+            to,
+            key,
+            principal,
+            tenant,
+            after,
+            query,
+        })
+    }
+
+    /// Passes `payload` on to the subscribers of `key`. Nothing is written.
+    pub fn signal(&self, key: impl Into<Bytes>, payload: impl Into<Bytes>) -> Call<Outcome<A>> {
+        let key = key.into();
+        let payload = payload.into();
+        self.request(&key.clone(), |to| Request::Signal { to, key, payload })
+    }
+
+    /// Subscribes to what is published for `key`.
+    pub fn subscribe(&self, key: impl Into<Bytes>) -> Subscription<A> {
+        Subscription::open(&self.shared, key.into())
+    }
+
+    /// Stores `data` as a blob and resolves to its name.
+    pub fn store_blob(&self, data: impl Into<Bytes>) -> Call<Result<BlobRef, Refusal>> {
+        let (tx, call) = slot::pair();
+        let data = data.into();
+        if let Err((job, refusal)) = self.shared.blob(BlobJob::Store {
+            to: StoreTo::Slot(tx),
+            data,
+        }) && let BlobJob::Store {
+            to: StoreTo::Slot(tx),
+            ..
+        } = job
+        {
+            tx.fill(Err(refusal));
+        }
+        call
+    }
+
+    /// Loads a blob.
+    pub fn load_blob(&self, blob: BlobRef) -> Call<Result<Bytes, Refusal>> {
+        let (tx, call) = slot::pair();
+        if let Err((job, refusal)) = self.shared.blob(BlobJob::Load {
+            to: LoadTo::Slot(tx),
+            blob,
+        }) && let BlobJob::Load {
+            to: LoadTo::Slot(tx),
+            ..
+        } = job
+        {
+            tx.fill(Err(refusal));
+        }
+        call
+    }
+
+    /// The counters of one partition's engine.
+    pub fn stats(&self, partition: PartitionId) -> Call<Result<EngineStats, Refusal>> {
+        let (tx, call) = slot::pair();
+        if partition as usize >= self.shared.parts.len() {
+            tx.fill(Err(Refusal::new(
+                RefusalCode::NotFound,
+                "no such partition",
+            )));
+            return call;
+        }
+        if let Err((request, refusal)) = self.shared.send(partition, Request::Stats(tx))
+            && let Request::Stats(tx) = request
+        {
+            tx.fill(Err(refusal));
+        }
+        call
+    }
+
+    /// A view by the name of its projection.
+    pub fn view(&self, name: &str) -> Option<View> {
+        let (_, stores) = self.shared.views.iter().find(|(view, _)| view == name)?;
+        Some(View {
+            stores: stores.clone(),
+        })
+    }
+
+    /// How the partitions and their followers are doing.
+    pub fn health(&self) -> Health {
+        health(&self.shared)
+    }
+}
+
+/// A view, for reading from any thread.
+///
+/// A view has one part per partition, fed from that partition's log, and
+/// each part is a little behind its partition. To read your own write, wait
+/// until [`View::checkpoint`] has reached the position the command was
+/// accepted at.
+#[derive(Clone)]
+pub struct View {
+    stores: Vec<SharedView>,
+}
+
+impl View {
+    /// The number of partitions.
+    pub fn partitions(&self) -> u32 {
+        self.stores.len() as u32
+    }
+
+    /// The value for `key` in one partition's part of the view.
+    pub fn get(&self, partition: PartitionId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        view_get(self.store(partition)?, key)
+    }
+
+    /// Visits the entries of one partition's part of the view whose keys
+    /// start with `prefix`, in key order, until `visit` returns false.
+    pub fn scan(
+        &self,
+        partition: PartitionId,
+        prefix: &[u8],
+        mut visit: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        view_scan(self.store(partition)?, prefix, &mut visit)
+    }
+
+    /// The position up to which one partition's facts are in the view.
+    pub fn checkpoint(&self, partition: PartitionId) -> Result<Lsn, StoreError> {
+        Ok(view_checkpoint(self.store(partition)?))
+    }
+
+    fn store(&self, partition: PartitionId) -> Result<&SharedView, StoreError> {
+        self.stores
+            .get(partition as usize)
+            .ok_or_else(|| StoreError::Invalid(format!("there is no partition {partition}")))
+    }
+}

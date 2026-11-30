@@ -1,0 +1,1529 @@
+//! A key-value view held in memory and made durable by a journal.
+//!
+//! The whole view lives in a sorted map. Every committed batch is first
+//! appended to a journal file and synced; only then does the map change.
+//! When the journal has grown large compared with the live data, the map is
+//! written out whole as a new base file and a new, empty journal is started.
+//!
+//! # Files
+//!
+//! The store's state has a generation number, which goes up by one at each
+//! compaction. A number `<G>` in a file name is the generation as twenty
+//! decimal digits, padded with zeros.
+//!
+//! * `view-<G>.base` holds every entry and the checkpoint as they were when
+//!   generation `G` began. Generation 0 has no base file: it began empty,
+//!   with checkpoint zero.
+//! * `view-<G>.journal` holds the batches committed during generation `G`,
+//!   in order.
+//! * `view-<G>.base.tmp` and `view-<G>.journal.tmp` are files being written.
+//!   Each gets its final name only after it has been synced.
+//!
+//! The store touches no other file in its directory. All numbers in the
+//! files are little-endian.
+//!
+//! # Journal format
+//!
+//! A journal file is a 20-byte header followed by records, with nothing
+//! between or after them.
+//!
+//! | Bytes  | Field                                 |
+//! |--------|---------------------------------------|
+//! | 0..4   | magic, the ASCII letters `ZRVJ`       |
+//! | 4..8   | format version, `1`                   |
+//! | 8..16  | generation                            |
+//! | 16..20 | CRC-32C of bytes 0..16                |
+//!
+//! A record is one committed batch: a 16-byte header and a payload.
+//!
+//! | Bytes  | Field                                                         |
+//! |--------|---------------------------------------------------------------|
+//! | 0..4   | magic, the ASCII letters `ZRVR`                               |
+//! | 4..8   | payload length in bytes, at most [`MAX_BATCH_BYTES`]          |
+//! | 8..12  | CRC-32C of the payload                                        |
+//! | 12..16 | CRC-32C of: the generation (8 bytes), the offset of this      |
+//! |        | record in the file (8 bytes), then bytes 0..12 of this header |
+//!
+//! Because the header checksum covers the generation and the offset, bytes
+//! that were a record somewhere else are not taken for a record here.
+//!
+//! The payload is:
+//!
+//! | Bytes  | Field                                                         |
+//! |--------|---------------------------------------------------------------|
+//! | 0..8   | checkpoint of the batch                                       |
+//! | 8..12  | number of puts                                                |
+//! | 12..16 | number of deletes                                             |
+//! | ..     | each put: key length (4 bytes), value length (4 bytes), key,  |
+//! |        | value                                                         |
+//! | ..     | each delete: key length (4 bytes), key                        |
+//!
+//! Puts and deletes are in the order the batch gave them, and replaying a
+//! record applies its puts and then its deletes, as a commit does.
+//!
+//! # Base format
+//!
+//! A base file is a 48-byte header followed by the entries.
+//!
+//! | Bytes  | Field                                           |
+//! |--------|-------------------------------------------------|
+//! | 0..4   | magic, the ASCII letters `ZRVB`                 |
+//! | 4..8   | format version, `1`                             |
+//! | 8..16  | generation                                      |
+//! | 16..24 | checkpoint                                      |
+//! | 24..32 | number of entries                               |
+//! | 32..40 | length in bytes of everything after the header  |
+//! | 40..44 | CRC-32C of everything after the header          |
+//! | 44..48 | CRC-32C of bytes 0..44                          |
+//!
+//! Each entry is the key length (4 bytes), the value length (4 bytes), the
+//! key and the value. Entries are in strictly ascending order of their keys,
+//! compared byte by byte.
+//!
+//! # Committing
+//!
+//! A commit is one record, written with one write at the end of the journal
+//! and followed by one sync. The map and the checkpoint change only after
+//! the sync has succeeded, so a commit that returns an error has changed
+//! nothing that can be read. A batch that is empty and repeats the current
+//! checkpoint changes nothing and writes nothing.
+//!
+//! # Compaction
+//!
+//! Before a commit appends its record, it checks the journal. If the
+//! records in it take at least `compact_min_bytes`, and at least
+//! `compact_ratio` times the size of the live entries, the store first moves
+//! to the next generation:
+//!
+//! 1. the base file of the new generation is written under its temporary
+//!    name, synced and renamed, and the directory is synced;
+//! 2. the journal of the new generation, holding only its header, is
+//!    written under its temporary name, synced and renamed, and the
+//!    directory is synced;
+//! 3. the files of the old generation are removed.
+//!
+//! The directory is synced after each rename, and not once after both, so
+//! that the journal of a generation never has its name before the base file
+//! of that generation is durable. Nothing then depends on the order in
+//! which a file system saves changes to a directory that were not synced.
+//!
+//! # Opening
+//!
+//! Opening decides which files count from their names alone. Temporary
+//! files are removed. The generation is the highest one that has a base
+//! file, or 0 if there is no base file. The state is that base file with
+//! that generation's journal replayed on top. If that journal does not
+//! exist, a compaction stopped between steps 1 and 2: the directory is
+//! synced, as step 1 does, and an empty journal is created. A journal of a
+//! higher generation than any base file means a base file has been lost,
+//! which is [`StoreError::Corrupt`]. Once the directory has been synced,
+//! files of lower generations are removed. A crash at any step of a
+//! compaction therefore opens as the old generation or as the new one, and
+//! both hold the same entries.
+//!
+//! Replaying the journal stops at the first record that is incomplete or
+//! fails a checksum. If the header of any record follows it, the damage is
+//! in the middle of the journal and opening fails with
+//! [`StoreError::Corrupt`]. Otherwise it is a tail torn by a crash: the
+//! batch was never acknowledged, and the file is cut back to the end of the
+//! last good record. A damaged base file, a damaged journal header, a
+//! record that cannot be parsed and a checkpoint that goes backwards are
+//! also [`StoreError::Corrupt`].
+//!
+//! Before opening returns, the last good record is written again in place
+//! (together with the file header when it is the first record) and the
+//! journal is synced. This matters after a sync has failed without a crash:
+//! the record then still looks complete in the cache, but the failed sync
+//! may not have saved it, and no later sync would. Only the last record can
+//! be in that state, because nothing is appended after a failure.
+//!
+//! One case is knowingly decided on the safe side. If a batch carries, at
+//! exactly the right place, bytes that form a record header for that place,
+//! and a crash tears that batch's record, the leftover bytes look like a
+//! record after a damaged one and opening reports corruption instead of
+//! cutting the tail. Nothing is lost by that, and a view can always be
+//! rebuilt from the log.
+//!
+//! # Failures
+//!
+//! When a storage operation of a commit or a compaction fails, the store
+//! stops: that call and every later `commit` and `compact` return an error
+//! and the store does not touch the disk again. Reads keep answering from
+//! the map, which holds exactly the batches known to be durable. Opening the
+//! store again starts from what the files really hold.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use zr_base::crc::crc32c_append;
+use zr_base::crc32c;
+use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
+use zr_io::{Dir, File};
+
+use crate::util::{
+    Reader, le_u32, le_u64, out_of_memory, parse_number, read_full, remove_if_present, stopped,
+    zeroed,
+};
+
+/// The largest batch the journal format can hold, measured as the payload of
+/// its record: 1 GiB. [`ViewConfig::max_batch_bytes`] cannot be set higher.
+pub const MAX_BATCH_BYTES: usize = 1 << 30;
+
+const BASE_MAGIC: [u8; 4] = *b"ZRVB";
+const JOURNAL_MAGIC: [u8; 4] = *b"ZRVJ";
+const RECORD_MAGIC: [u8; 4] = *b"ZRVR";
+const VERSION: u32 = 1;
+const BASE_HEADER: usize = 48;
+const JOURNAL_HEADER: usize = 20;
+const RECORD_HEADER: usize = 16;
+/// The part of a record's payload before its puts: checkpoint and counts.
+const RECORD_FIXED: usize = 16;
+/// How much of a file is read at a time while opening.
+const READ_BUFFER: usize = 256 * 1024;
+/// How much of a base file is gathered before it is written out.
+const WRITE_BUFFER: usize = 1024 * 1024;
+
+/// Limits and compaction settings of a [`FileViewStore`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewConfig {
+    /// The longest key a batch may put or delete, in bytes. Default 4096.
+    pub max_key_bytes: usize,
+    /// The longest value a batch may put, in bytes. Default 16 MiB.
+    pub max_value_bytes: usize,
+    /// The largest batch, measured as the payload of its journal record: 16
+    /// bytes, plus 8 bytes and the key and value for each put, plus 4 bytes
+    /// and the key for each delete. Default 64 MiB; at most
+    /// [`MAX_BATCH_BYTES`].
+    pub max_batch_bytes: usize,
+    /// The journal is not compacted while its records take fewer bytes than
+    /// this. Default 1 MiB.
+    pub compact_min_bytes: u64,
+    /// The journal is compacted once its records take at least this many
+    /// times the size of the live entries, where an entry counts as 8 bytes
+    /// plus its key and value. Default 2. With 0, `compact_min_bytes` alone
+    /// decides.
+    pub compact_ratio: u32,
+}
+
+impl Default for ViewConfig {
+    fn default() -> ViewConfig {
+        ViewConfig {
+            max_key_bytes: 4096,
+            max_value_bytes: 16 * 1024 * 1024,
+            max_batch_bytes: 64 * 1024 * 1024,
+            compact_min_bytes: 1024 * 1024,
+            compact_ratio: 2,
+        }
+    }
+}
+
+/// What a file name in the directory is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Base,
+    Journal,
+    Temp,
+}
+
+fn base_name(generation: u64) -> String {
+    format!("view-{generation:020}.base")
+}
+
+fn journal_name(generation: u64) -> String {
+    format!("view-{generation:020}.journal")
+}
+
+fn temp_name(name: &str) -> String {
+    format!("{name}.tmp")
+}
+
+/// The generation and kind of a file name the store owns, or `None` for any
+/// other name.
+fn parse_name(name: &str) -> Option<(u64, Kind)> {
+    let rest = name.strip_prefix("view-")?;
+    let (rest, temp) = match rest.strip_suffix(".tmp") {
+        Some(rest) => (rest, true),
+        None => (rest, false),
+    };
+    let (digits, kind) = if let Some(digits) = rest.strip_suffix(".base") {
+        (digits, Kind::Base)
+    } else {
+        (rest.strip_suffix(".journal")?, Kind::Journal)
+    };
+    let generation = parse_number(digits)?;
+    Some((generation, if temp { Kind::Temp } else { kind }))
+}
+
+/// The size an entry counts for: what it takes in a base file.
+fn entry_size(key: usize, value: usize) -> u64 {
+    8 + key as u64 + value as u64
+}
+
+/// The entries and the checkpoint.
+#[derive(Default)]
+struct State {
+    entries: BTreeMap<Vec<u8>, Vec<u8>>,
+    checkpoint: u64,
+    /// The sum of [`entry_size`] over the entries.
+    live_bytes: u64,
+}
+
+impl State {
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        let key_len = key.len();
+        self.live_bytes += entry_size(key_len, value.len());
+        if let Some(old) = self.entries.insert(key, value) {
+            self.live_bytes -= entry_size(key_len, old.len());
+        }
+    }
+
+    fn delete(&mut self, key: &[u8]) {
+        if let Some(old) = self.entries.remove(key) {
+            self.live_bytes -= entry_size(key.len(), old.len());
+        }
+    }
+}
+
+fn journal_header(generation: u64) -> [u8; JOURNAL_HEADER] {
+    let mut header = [0u8; JOURNAL_HEADER];
+    header[0..4].copy_from_slice(&JOURNAL_MAGIC);
+    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&generation.to_le_bytes());
+    let crc = crc32c(&header[..16]);
+    header[16..20].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+/// The checksum in a record header, over the generation, the record's
+/// offset and the first twelve bytes of the header.
+fn record_header_crc(generation: u64, offset: u64, start: &[u8]) -> u32 {
+    let crc = crc32c(&generation.to_le_bytes());
+    let crc = crc32c_append(crc, &offset.to_le_bytes());
+    crc32c_append(crc, start)
+}
+
+/// Replaces the content of `buf` with the record for `batch`, as it is
+/// written at `offset` of the journal of `generation`.
+fn encode_record(
+    buf: &mut Vec<u8>,
+    generation: u64,
+    offset: u64,
+    batch: &ViewBatch,
+    checkpoint: u64,
+) {
+    buf.clear();
+    buf.extend_from_slice(&[0u8; RECORD_HEADER]);
+    buf.extend_from_slice(&checkpoint.to_le_bytes());
+    buf.extend_from_slice(&(batch.puts.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(batch.deletes.len() as u32).to_le_bytes());
+    for (key, value) in &batch.puts {
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
+    }
+    for key in &batch.deletes {
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key);
+    }
+    let payload_len = (buf.len() - RECORD_HEADER) as u32;
+    let payload_crc = crc32c(&buf[RECORD_HEADER..]);
+    buf[0..4].copy_from_slice(&RECORD_MAGIC);
+    buf[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    buf[8..12].copy_from_slice(&payload_crc.to_le_bytes());
+    let crc = record_header_crc(generation, offset, &buf[..12]);
+    buf[12..16].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Applies the payload of a record to `state`. The error says what is wrong
+/// with the payload, as the end of a sentence about the record.
+fn apply_record(payload: &[u8], state: &mut State) -> Result<(), String> {
+    if payload.len() < RECORD_FIXED {
+        return Err("is too short for a checkpoint and counts".into());
+    }
+    let checkpoint = le_u64(payload, 0);
+    let puts = le_u32(payload, 8);
+    let deletes = le_u32(payload, 12);
+    if checkpoint < state.checkpoint {
+        return Err(format!(
+            "moves the checkpoint back from {} to {checkpoint}",
+            state.checkpoint
+        ));
+    }
+    let mut rest = &payload[RECORD_FIXED..];
+    for _ in 0..puts {
+        if rest.len() < 8 {
+            return Err("ends inside its puts".into());
+        }
+        let key_len = le_u32(rest, 0) as usize;
+        let value_len = le_u32(rest, 4) as usize;
+        rest = &rest[8..];
+        if key_len > rest.len() || value_len > rest.len() - key_len {
+            return Err("has a put longer than the record".into());
+        }
+        let (key, tail) = rest.split_at(key_len);
+        let (value, tail) = tail.split_at(value_len);
+        state.put(key.to_vec(), value.to_vec());
+        rest = tail;
+    }
+    for _ in 0..deletes {
+        if rest.len() < 4 {
+            return Err("ends inside its deletes".into());
+        }
+        let key_len = le_u32(rest, 0) as usize;
+        rest = &rest[4..];
+        if key_len > rest.len() {
+            return Err("has a delete longer than the record".into());
+        }
+        let (key, tail) = rest.split_at(key_len);
+        state.delete(key);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err("has bytes after its last delete".into());
+    }
+    state.checkpoint = checkpoint;
+    Ok(())
+}
+
+/// Reads the record that `reader` stands at, which is at `offset` of the
+/// journal, into `payload`. Returns the record's whole length, or `None` if
+/// no intact record starts there.
+fn read_record(
+    reader: &mut Reader<'_>,
+    generation: u64,
+    offset: u64,
+    payload: &mut Vec<u8>,
+) -> Result<Option<u64>, StoreError> {
+    let mut header = [0u8; RECORD_HEADER];
+    if !reader.read(&mut header)? {
+        return Ok(None);
+    }
+    if header[0..4] != RECORD_MAGIC
+        || le_u32(&header, 12) != record_header_crc(generation, offset, &header[..12])
+    {
+        return Ok(None);
+    }
+    let len = le_u32(&header, 4) as usize;
+    if len > MAX_BATCH_BYTES || len as u64 > reader.remaining() {
+        return Ok(None);
+    }
+    payload.clear();
+    payload.try_reserve(len).map_err(|_| out_of_memory(len))?;
+    payload.resize(len, 0);
+    if !reader.read(payload)? || crc32c(payload) != le_u32(&header, 8) {
+        return Ok(None);
+    }
+    Ok(Some((RECORD_HEADER + len) as u64))
+}
+
+/// Looks for the header of a record of this journal anywhere in
+/// `from..len`, and returns the offset of the first one.
+///
+/// A header counts when its magic is right and its checksum fits the
+/// generation and the offset it is found at. Each offset costs a comparison
+/// and, where the magic matches, one small checksum, so the search is linear
+/// in the bytes searched whatever they hold.
+fn find_record_header(
+    file: &dyn File,
+    generation: u64,
+    from: u64,
+    len: u64,
+) -> io::Result<Option<u64>> {
+    let mut window = Vec::new();
+    let mut at = from;
+    while len.saturating_sub(at) >= RECORD_HEADER as u64 {
+        let size = (len - at).min(READ_BUFFER as u64) as usize;
+        window.resize(size, 0);
+        if !read_full(file, at, &mut window)? {
+            // The file ends sooner than its length said: nothing more to find.
+            return Ok(None);
+        }
+        let starts = size - RECORD_HEADER + 1;
+        for i in 0..starts {
+            let header = &window[i..i + RECORD_HEADER];
+            if header[0..4] == RECORD_MAGIC
+                && le_u32(header, 12) == record_header_crc(generation, at + i as u64, &header[..12])
+            {
+                return Ok(Some(at + i as u64));
+            }
+        }
+        at += starts as u64;
+    }
+    Ok(None)
+}
+
+/// Creates the journal of `generation` with only its header, synced, under
+/// its final name. The caller syncs the directory.
+fn create_journal(dir: &dyn Dir, generation: u64) -> io::Result<Box<dyn File>> {
+    let name = journal_name(generation);
+    let temp = temp_name(&name);
+    let mut file = dir.create(&temp)?;
+    file.write_at(0, &journal_header(generation))?;
+    file.sync()?;
+    dir.rename(&temp, &name)?;
+    Ok(file)
+}
+
+/// Opens the journal of `generation` and replays it onto `state`. A torn
+/// tail is cut off and the last record is made durable again; see the
+/// module documentation. Returns the file and its length.
+fn open_journal(
+    dir: &dyn Dir,
+    generation: u64,
+    state: &mut State,
+) -> Result<(Box<dyn File>, u64), StoreError> {
+    let name = journal_name(generation);
+    let corrupt = |what: String| StoreError::Corrupt(format!("journal {name}: {what}"));
+    let mut file = dir.open(&name)?;
+    let len = file.len()?;
+    let mut header = [0u8; JOURNAL_HEADER];
+    if len < JOURNAL_HEADER as u64 || !read_full(&*file, 0, &mut header)? {
+        return Err(corrupt("the file is shorter than its header".into()));
+    }
+    if header[0..4] != JOURNAL_MAGIC || le_u32(&header, 16) != crc32c(&header[..16]) {
+        return Err(corrupt("the header is damaged".into()));
+    }
+    let version = le_u32(&header, 4);
+    if version != VERSION {
+        return Err(corrupt(format!(
+            "format version {version}; this code reads version {VERSION}"
+        )));
+    }
+    if le_u64(&header, 8) != generation {
+        return Err(corrupt(format!(
+            "the header says generation {}",
+            le_u64(&header, 8)
+        )));
+    }
+
+    let mut end = JOURNAL_HEADER as u64;
+    let mut last = None;
+    let mut torn = false;
+    {
+        let mut reader = Reader::new(&*file, len, end, READ_BUFFER);
+        let mut payload = Vec::new();
+        while end < len {
+            let Some(total) = read_record(&mut reader, generation, end, &mut payload)? else {
+                torn = true;
+                break;
+            };
+            apply_record(&payload, state)
+                .map_err(|what| corrupt(format!("the record at offset {end} {what}")))?;
+            last = Some((end, total));
+            end += total;
+        }
+    }
+    if torn {
+        if let Some(found) = find_record_header(&*file, generation, end + 1, len)? {
+            return Err(corrupt(format!(
+                "the record at offset {end} is damaged and another record follows it at offset \
+                 {found}"
+            )));
+        }
+        file.set_len(end)?;
+    }
+    if let Some((offset, total)) = last {
+        let from = if offset == JOURNAL_HEADER as u64 {
+            0
+        } else {
+            offset
+        };
+        let mut bytes = zeroed((offset + total - from) as usize)?;
+        if !read_full(&*file, from, &mut bytes)? {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("journal {name} changed while it was being opened"),
+            )));
+        }
+        file.write_at(from, &bytes)?;
+    }
+    if torn || last.is_some() {
+        file.sync()?;
+    }
+    Ok((file, end))
+}
+
+/// Writes the base file of `generation` from `state`, synced, under its
+/// final name. The caller syncs the directory. `buf` is scratch space.
+fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) -> io::Result<()> {
+    let name = base_name(generation);
+    let temp = temp_name(&name);
+    let mut file = dir.create(&temp)?;
+    let mut offset = BASE_HEADER as u64;
+    let mut crc = 0;
+    buf.clear();
+    for (key, value) in &state.entries {
+        buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(value);
+        if buf.len() >= WRITE_BUFFER {
+            crc = crc32c_append(crc, buf);
+            file.write_at(offset, buf)?;
+            offset += buf.len() as u64;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        crc = crc32c_append(crc, buf);
+        file.write_at(offset, buf)?;
+        offset += buf.len() as u64;
+        buf.clear();
+    }
+    let mut header = [0u8; BASE_HEADER];
+    header[0..4].copy_from_slice(&BASE_MAGIC);
+    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..16].copy_from_slice(&generation.to_le_bytes());
+    header[16..24].copy_from_slice(&state.checkpoint.to_le_bytes());
+    header[24..32].copy_from_slice(&(state.entries.len() as u64).to_le_bytes());
+    header[32..40].copy_from_slice(&(offset - BASE_HEADER as u64).to_le_bytes());
+    header[40..44].copy_from_slice(&crc.to_le_bytes());
+    let header_crc = crc32c(&header[..44]);
+    header[44..48].copy_from_slice(&header_crc.to_le_bytes());
+    file.write_at(0, &header)?;
+    file.sync()?;
+    drop(file);
+    dir.rename(&temp, &name)
+}
+
+/// Reads the base file of `generation`. Any damage is an error.
+fn load_base(dir: &dyn Dir, generation: u64) -> Result<State, StoreError> {
+    let name = base_name(generation);
+    let corrupt = |what: String| StoreError::Corrupt(format!("base file {name}: {what}"));
+    let file = dir.open(&name)?;
+    let len = file.len()?;
+    let mut header = [0u8; BASE_HEADER];
+    if len < BASE_HEADER as u64 || !read_full(&*file, 0, &mut header)? {
+        return Err(corrupt("the file is shorter than its header".into()));
+    }
+    if header[0..4] != BASE_MAGIC || le_u32(&header, 44) != crc32c(&header[..44]) {
+        return Err(corrupt("the header is damaged".into()));
+    }
+    let version = le_u32(&header, 4);
+    if version != VERSION {
+        return Err(corrupt(format!(
+            "format version {version}; this code reads version {VERSION}"
+        )));
+    }
+    if le_u64(&header, 8) != generation {
+        return Err(corrupt(format!(
+            "the header says generation {}",
+            le_u64(&header, 8)
+        )));
+    }
+    let count = le_u64(&header, 24);
+    let body_len = le_u64(&header, 32);
+    if body_len != len - BASE_HEADER as u64 {
+        return Err(corrupt(format!(
+            "the header says {body_len} bytes of entries, the file holds {}",
+            len - BASE_HEADER as u64
+        )));
+    }
+    if count > body_len / 8 {
+        return Err(corrupt(format!(
+            "the header says {count} entries, more than {body_len} bytes can hold"
+        )));
+    }
+
+    let mut state = State {
+        checkpoint: le_u64(&header, 16),
+        ..State::default()
+    };
+    let mut reader = Reader::new(&*file, len, BASE_HEADER as u64, READ_BUFFER);
+    let mut crc = 0;
+    for index in 0..count {
+        let mut lens = [0u8; 8];
+        if !reader.read(&mut lens)? {
+            return Err(corrupt(format!("the file ends before entry {index}")));
+        }
+        let key_len = le_u32(&lens, 0) as u64;
+        let value_len = le_u32(&lens, 4) as u64;
+        if key_len + value_len > reader.remaining() {
+            return Err(corrupt(format!("entry {index} is longer than the file")));
+        }
+        let mut key = zeroed(key_len as usize)?;
+        let mut value = zeroed(value_len as usize)?;
+        if !reader.read(&mut key)? || !reader.read(&mut value)? {
+            return Err(corrupt(format!("the file ends inside entry {index}")));
+        }
+        crc = crc32c_append(crc, &lens);
+        crc = crc32c_append(crc, &key);
+        crc = crc32c_append(crc, &value);
+        if let Some((previous, _)) = state.entries.last_key_value()
+            && key <= *previous
+        {
+            return Err(corrupt(format!("entry {index} is out of key order")));
+        }
+        state.live_bytes += entry_size(key.len(), value.len());
+        state.entries.insert(key, value);
+    }
+    if reader.remaining() != 0 {
+        return Err(corrupt(format!(
+            "{} bytes follow the last entry",
+            reader.remaining()
+        )));
+    }
+    if crc != le_u32(&header, 40) {
+        return Err(corrupt("the entries fail their checksum".into()));
+    }
+    Ok(state)
+}
+
+/// A [`ViewStore`] that keeps the view in memory and makes it durable with
+/// a journal and base files in a directory.
+///
+/// The module documentation describes the files, their formats, compaction,
+/// and what a crash or a damaged file leads to.
+pub struct FileViewStore {
+    dir: Arc<dyn Dir>,
+    config: ViewConfig,
+    state: State,
+    generation: u64,
+    journal: Box<dyn File>,
+    /// The length of the journal file, which is where the next record goes.
+    journal_len: u64,
+    /// Scratch space for the record or base file being written.
+    buf: Vec<u8>,
+    failed: bool,
+}
+
+impl FileViewStore {
+    /// Opens the store in `dir` with the default [`ViewConfig`].
+    pub fn new(dir: Arc<dyn Dir>) -> Result<FileViewStore, StoreError> {
+        FileViewStore::open(dir, ViewConfig::default())
+    }
+
+    /// Opens the store in `dir`, reading back what its files hold.
+    ///
+    /// A `max_batch_bytes` over [`MAX_BATCH_BYTES`] is
+    /// [`StoreError::Invalid`]. Damage other than a torn tail of the journal
+    /// is [`StoreError::Corrupt`]. The limits of `config` apply to new
+    /// batches only: entries already stored are read whatever their size.
+    pub fn open(dir: Arc<dyn Dir>, config: ViewConfig) -> Result<FileViewStore, StoreError> {
+        if config.max_batch_bytes > MAX_BATCH_BYTES {
+            return Err(StoreError::Invalid(format!(
+                "max_batch_bytes is {}, over the format's limit of {MAX_BATCH_BYTES}",
+                config.max_batch_bytes
+            )));
+        }
+        let mut bases = BTreeSet::new();
+        let mut journals = BTreeSet::new();
+        for name in dir.list()? {
+            match parse_name(&name) {
+                Some((generation, Kind::Base)) => {
+                    bases.insert(generation);
+                }
+                Some((generation, Kind::Journal)) => {
+                    journals.insert(generation);
+                }
+                Some((_, Kind::Temp)) => remove_if_present(&*dir, &name)?,
+                None => {}
+            }
+        }
+        let newest_base = bases.last().copied();
+        let generation = newest_base.unwrap_or(0);
+        if let Some(&newest) = journals.last()
+            && newest > generation
+        {
+            return Err(StoreError::Corrupt(format!(
+                "journal {} has no base file; the newest base file is of generation \
+                     {generation}",
+                journal_name(newest)
+            )));
+        }
+        let mut state = match newest_base {
+            Some(generation) => load_base(&*dir, generation)?,
+            None => State::default(),
+        };
+        let (journal, journal_len) = if journals.contains(&generation) {
+            open_journal(&*dir, generation, &mut state)?
+        } else {
+            if newest_base.is_some() {
+                // As in a compaction: the base file is durable before the
+                // journal gets its name.
+                dir.sync()?;
+            }
+            (create_journal(&*dir, generation)?, JOURNAL_HEADER as u64)
+        };
+        dir.sync()?;
+        // Superseded files are removed on a best-effort basis: one that stays
+        // is ignored by every later open and removed by one of them.
+        for &old in bases.range(..generation) {
+            let _ = remove_if_present(&*dir, &base_name(old));
+        }
+        for &old in journals.range(..generation) {
+            let _ = remove_if_present(&*dir, &journal_name(old));
+        }
+        Ok(FileViewStore {
+            dir,
+            config,
+            state,
+            generation,
+            journal,
+            journal_len,
+            buf: Vec::new(),
+            failed: false,
+        })
+    }
+
+    /// The limits and compaction settings the store was opened with.
+    pub fn config(&self) -> &ViewConfig {
+        &self.config
+    }
+
+    /// The current generation: the number of compactions since the store
+    /// was first created.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The bytes the records in the current journal take.
+    pub fn journal_bytes(&self) -> u64 {
+        self.journal_len - JOURNAL_HEADER as u64
+    }
+
+    /// The size of the live entries, where an entry counts as 8 bytes plus
+    /// its key and value. This is what a compaction writes.
+    pub fn live_bytes(&self) -> u64 {
+        self.state.live_bytes
+    }
+
+    /// The number of entries.
+    pub fn len(&self) -> usize {
+        self.state.entries.len()
+    }
+
+    /// Whether the view has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.state.entries.is_empty()
+    }
+
+    /// Whether a storage operation has failed, so that the store refuses
+    /// every further `commit` and `compact` until it is opened again.
+    pub fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Compacts now, whatever the size of the journal: writes the entries
+    /// as the base file of the next generation and starts a new journal.
+    pub fn compact(&mut self) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        if self.generation == u64::MAX {
+            return Err(StoreError::Invalid(
+                "the store is at its last generation and cannot be compacted".into(),
+            ));
+        }
+        if let Err(e) = self.next_generation() {
+            self.failed = true;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Whether the journal has grown enough to be compacted before the next
+    /// record is appended.
+    fn compaction_due(&self) -> bool {
+        let records = self.journal_bytes();
+        let relative = (self.config.compact_ratio as u64).saturating_mul(self.state.live_bytes);
+        records > 0
+            && records >= self.config.compact_min_bytes.max(relative)
+            && self.generation < u64::MAX
+    }
+
+    /// Moves to the next generation. The caller has checked there is one.
+    fn next_generation(&mut self) -> io::Result<()> {
+        let next = self.generation + 1;
+        write_base(&*self.dir, next, &self.state, &mut self.buf)?;
+        // The base file is durable before the journal gets its name: a
+        // journal is never found without the base file it builds on.
+        self.dir.sync()?;
+        let journal = create_journal(&*self.dir, next)?;
+        self.dir.sync()?;
+        let old = self.generation;
+        self.generation = next;
+        self.journal = journal;
+        self.journal_len = JOURNAL_HEADER as u64;
+        // Best effort, as at open.
+        if old > 0 {
+            let _ = remove_if_present(&*self.dir, &base_name(old));
+        }
+        let _ = remove_if_present(&*self.dir, &journal_name(old));
+        Ok(())
+    }
+
+    /// Checks `batch` against the limits and returns the size of its record
+    /// payload.
+    fn check(&self, batch: &ViewBatch) -> Result<usize, StoreError> {
+        let config = &self.config;
+        let key_too_long = |key: &[u8]| {
+            StoreError::Invalid(format!(
+                "a key of {} bytes is over the limit of {} bytes",
+                key.len(),
+                config.max_key_bytes
+            ))
+        };
+        let mut size = RECORD_FIXED as u64;
+        for (key, value) in &batch.puts {
+            if key.len() > config.max_key_bytes {
+                return Err(key_too_long(key));
+            }
+            if value.len() > config.max_value_bytes {
+                return Err(StoreError::Invalid(format!(
+                    "a value of {} bytes is over the limit of {} bytes",
+                    value.len(),
+                    config.max_value_bytes
+                )));
+            }
+            size = size.saturating_add(entry_size(key.len(), value.len()));
+        }
+        for key in &batch.deletes {
+            if key.len() > config.max_key_bytes {
+                return Err(key_too_long(key));
+            }
+            size = size.saturating_add(4 + key.len() as u64);
+        }
+        if size > config.max_batch_bytes as u64 {
+            return Err(StoreError::Invalid(format!(
+                "a batch of {size} bytes is over the limit of {} bytes",
+                config.max_batch_bytes
+            )));
+        }
+        Ok(size as usize)
+    }
+}
+
+impl ViewStore for FileViewStore {
+    fn checkpoint(&self) -> Lsn {
+        Lsn(self.state.checkpoint)
+    }
+
+    /// Applies `batch` and moves the checkpoint, durably and as one.
+    ///
+    /// A checkpoint below the current one, a key or value over its limit and
+    /// a batch over its limit are [`StoreError::Invalid`]; none of them
+    /// stops the store or changes anything. The checkpoint may stay where it
+    /// is. When this returns an error, nothing that can be read has changed.
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        if self.failed {
+            return Err(stopped("view"));
+        }
+        if checkpoint.0 < self.state.checkpoint {
+            return Err(StoreError::Invalid(format!(
+                "a commit at checkpoint {checkpoint} is behind the current checkpoint {}",
+                self.state.checkpoint
+            )));
+        }
+        let size = self.check(batch)?;
+        if batch.is_empty() && checkpoint.0 == self.state.checkpoint {
+            return Ok(());
+        }
+        if self.compaction_due()
+            && let Err(e) = self.next_generation()
+        {
+            self.failed = true;
+            return Err(e.into());
+        }
+        self.buf.clear();
+        self.buf
+            .try_reserve(RECORD_HEADER + size)
+            .map_err(|_| out_of_memory(RECORD_HEADER + size))?;
+        encode_record(
+            &mut self.buf,
+            self.generation,
+            self.journal_len,
+            batch,
+            checkpoint.0,
+        );
+        let written = self
+            .journal
+            .write_at(self.journal_len, &self.buf)
+            .and_then(|()| self.journal.sync());
+        if let Err(e) = written {
+            self.failed = true;
+            return Err(e.into());
+        }
+        self.journal_len += self.buf.len() as u64;
+        for (key, value) in &batch.puts {
+            self.state.put(key.clone(), value.clone());
+        }
+        for key in &batch.deletes {
+            self.state.delete(key);
+        }
+        self.state.checkpoint = checkpoint.0;
+        if self.buf.capacity() > WRITE_BUFFER {
+            self.buf = Vec::new();
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.state.entries.get(key).cloned())
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        let from = (Bound::Included(prefix), Bound::Unbounded);
+        for (key, value) in self.state.entries.range::<[u8], _>(from) {
+            if !key.starts_with(prefix) || !visit(key, value) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_io::{SimClock, SimDisk};
+
+    fn disk() -> SimDisk {
+        SimDisk::new(21, SimClock::new(0))
+    }
+
+    fn names(dir: &Arc<dyn Dir>) -> Vec<String> {
+        let mut names = dir.list().unwrap();
+        names.sort();
+        names
+    }
+
+    fn batch(puts: &[(&str, &str)], deletes: &[&str]) -> ViewBatch {
+        let mut batch = ViewBatch::new();
+        for (key, value) in puts {
+            batch.put(*key, *value);
+        }
+        for key in deletes {
+            batch.delete(*key);
+        }
+        batch
+    }
+
+    fn entries(store: &FileViewStore) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        store
+            .scan(b"", &mut |key, value| {
+                found.push((
+                    String::from_utf8(key.to_vec()).unwrap(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                ));
+                true
+            })
+            .unwrap();
+        found
+    }
+
+    fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn names_carry_the_generation_and_parse_back() {
+        assert_eq!(base_name(3), "view-00000000000000000003.base");
+        assert_eq!(journal_name(3), "view-00000000000000000003.journal");
+        assert_eq!(
+            temp_name(&base_name(3)),
+            "view-00000000000000000003.base.tmp"
+        );
+        for generation in [0, 1, 77, u64::MAX] {
+            assert_eq!(
+                parse_name(&base_name(generation)),
+                Some((generation, Kind::Base))
+            );
+            assert_eq!(
+                parse_name(&journal_name(generation)),
+                Some((generation, Kind::Journal))
+            );
+            assert_eq!(
+                parse_name(&temp_name(&base_name(generation))),
+                Some((generation, Kind::Temp))
+            );
+            assert_eq!(
+                parse_name(&temp_name(&journal_name(generation))),
+                Some((generation, Kind::Temp))
+            );
+        }
+        for other in [
+            "",
+            "view-",
+            "view-3.base",
+            "view-00000000000000000003",
+            "view-00000000000000000003.tmp",
+            "view-00000000000000000003.base.bak",
+            "view-00000000000000000003.journal.tmp.tmp",
+            "view-99999999999999999999.base",
+            "snap-00000000000000000003.base",
+        ] {
+            assert_eq!(parse_name(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_is_laid_out_as_documented() {
+        let mut buf = Vec::new();
+        encode_record(&mut buf, 7, 20, &batch(&[("k", "vv")], &["d"]), 0x0102);
+        assert_eq!(&buf[0..4], b"ZRVR");
+        let payload = buf[16..].to_vec();
+        assert_eq!(buf[4..8], (payload.len() as u32).to_le_bytes());
+        assert_eq!(buf[8..12], crc32c(&payload).to_le_bytes());
+        let mut covered = Vec::new();
+        covered.extend_from_slice(&7u64.to_le_bytes());
+        covered.extend_from_slice(&20u64.to_le_bytes());
+        covered.extend_from_slice(&buf[0..12]);
+        assert_eq!(buf[12..16], crc32c(&covered).to_le_bytes());
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&0x0102u64.to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(b"kvv");
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(b"d");
+        assert_eq!(payload, expected);
+
+        let header = journal_header(7);
+        assert_eq!(&header[0..4], b"ZRVJ");
+        assert_eq!(header[4..8], 1u32.to_le_bytes());
+        assert_eq!(header[8..16], 7u64.to_le_bytes());
+        assert_eq!(header[16..20], crc32c(&header[..16]).to_le_bytes());
+    }
+
+    #[test]
+    fn a_record_header_is_tied_to_its_place() {
+        let mut buf = Vec::new();
+        encode_record(&mut buf, 7, 20, &batch(&[("k", "v")], &[]), 1);
+        let stored = le_u32(&buf, 12);
+        assert_eq!(stored, record_header_crc(7, 20, &buf[..12]));
+        assert_ne!(stored, record_header_crc(7, 21, &buf[..12]));
+        assert_ne!(stored, record_header_crc(8, 20, &buf[..12]));
+    }
+
+    #[test]
+    fn a_payload_that_does_not_parse_is_refused() {
+        let mut buf = Vec::new();
+        encode_record(&mut buf, 0, 20, &batch(&[("key", "value")], &["gone"]), 9);
+        let good = buf[RECORD_HEADER..].to_vec();
+        let mut state = State::default();
+        apply_record(&good, &mut state).unwrap();
+        assert_eq!(state.checkpoint, 9);
+        assert_eq!(state.entries.len(), 1);
+
+        for cut in 0..good.len() {
+            assert!(
+                apply_record(&good[..cut], &mut State::default()).is_err(),
+                "cut at {cut}"
+            );
+        }
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(apply_record(&longer, &mut State::default()).is_err());
+        let mut many_puts = good.clone();
+        many_puts[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(apply_record(&many_puts, &mut State::default()).is_err());
+        let mut many_deletes = good.clone();
+        many_deletes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(apply_record(&many_deletes, &mut State::default()).is_err());
+        let mut long_key = good.clone();
+        long_key[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(apply_record(&long_key, &mut State::default()).is_err());
+        let mut long_value = good.clone();
+        long_value[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(apply_record(&long_value, &mut State::default()).is_err());
+
+        let mut ahead = State {
+            checkpoint: 10,
+            ..State::default()
+        };
+        assert!(apply_record(&good, &mut ahead).is_err());
+    }
+
+    #[test]
+    fn live_bytes_follow_puts_and_deletes() {
+        let mut state = State::default();
+        state.put(b"a".to_vec(), b"12345".to_vec());
+        state.put(b"bb".to_vec(), Vec::new());
+        assert_eq!(state.live_bytes, (8 + 1 + 5) + (8 + 2));
+        state.put(b"a".to_vec(), b"1".to_vec());
+        assert_eq!(state.live_bytes, (8 + 1 + 1) + (8 + 2));
+        state.delete(b"missing");
+        state.delete(b"bb");
+        assert_eq!(state.live_bytes, 8 + 1 + 1);
+        state.delete(b"a");
+        assert_eq!(state.live_bytes, 0);
+    }
+
+    #[test]
+    fn a_record_header_is_found_wherever_it_lies() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        for target in [
+            100u64,
+            READ_BUFFER as u64 - 20,
+            READ_BUFFER as u64 - 15,
+            READ_BUFFER as u64 - 8,
+            READ_BUFFER as u64,
+            2 * READ_BUFFER as u64 - 31,
+            2 * READ_BUFFER as u64 + 5,
+        ] {
+            let name = format!("f{target}");
+            let mut file = dir.create(&name).unwrap();
+            let mut record = Vec::new();
+            encode_record(&mut record, 4, target, &ViewBatch::new(), 1);
+            // Magic numbers that are not headers must not stop the search.
+            file.write_at(40, &RECORD_MAGIC).unwrap();
+            file.write_at(target, &record).unwrap();
+            let len = file.len().unwrap();
+            assert_eq!(
+                find_record_header(&*file, 4, 1, len).unwrap(),
+                Some(target),
+                "target {target}"
+            );
+            assert_eq!(
+                find_record_header(&*file, 4, target, len).unwrap(),
+                Some(target)
+            );
+            assert_eq!(
+                find_record_header(&*file, 4, target + 1, len).unwrap(),
+                None
+            );
+            assert_eq!(find_record_header(&*file, 5, 1, len).unwrap(), None);
+            assert_eq!(
+                find_record_header(&*file, 4, 1, target + 15).unwrap(),
+                None,
+                "a header cut short is not a header"
+            );
+            assert_eq!(find_record_header(&*file, 4, len + 10, len).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_new_store_is_empty_and_has_a_journal() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let store = FileViewStore::new(dir.clone()).unwrap();
+        assert_eq!(store.checkpoint(), Lsn::ZERO);
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.generation(), 0);
+        assert_eq!(store.journal_bytes(), 0);
+        assert_eq!(store.live_bytes(), 0);
+        assert_eq!(store.config(), &ViewConfig::default());
+        assert_eq!(names(&dir), vec![journal_name(0)]);
+        assert_eq!(
+            disk.read_file("v", &journal_name(0)).unwrap(),
+            journal_header(0)
+        );
+    }
+
+    #[test]
+    fn commits_survive_reopening_without_compaction() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store
+            .commit(&batch(&[("a", "1"), ("b", "2")], &[]), Lsn(3))
+            .unwrap();
+        store.commit(&batch(&[("c", "3")], &["a"]), Lsn(4)).unwrap();
+        assert_eq!(store.live_bytes(), 2 * (8 + 1 + 1));
+        let journal_bytes = store.journal_bytes();
+        drop(store);
+        let store = FileViewStore::new(dir).unwrap();
+        assert_eq!(store.checkpoint(), Lsn(4));
+        assert_eq!(entries(&store), pairs(&[("b", "2"), ("c", "3")]));
+        assert_eq!(store.generation(), 0);
+        assert_eq!(store.journal_bytes(), journal_bytes);
+        assert_eq!(store.live_bytes(), 2 * (8 + 1 + 1));
+    }
+
+    #[test]
+    fn an_empty_batch_at_the_current_checkpoint_writes_nothing() {
+        let disk = disk();
+        let mut store = FileViewStore::new(disk.dir("v")).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(3)).unwrap();
+        let before = (disk.stats(), store.journal_bytes());
+        store.commit(&ViewBatch::new(), Lsn(3)).unwrap();
+        assert_eq!((disk.stats(), store.journal_bytes()), before);
+        store.commit(&ViewBatch::new(), Lsn(4)).unwrap();
+        assert!(store.journal_bytes() > before.1);
+        assert_eq!(store.checkpoint(), Lsn(4));
+    }
+
+    #[test]
+    fn limits_are_enforced_without_stopping_the_store() {
+        let disk = disk();
+        let config = ViewConfig {
+            max_key_bytes: 4,
+            max_value_bytes: 8,
+            max_batch_bytes: 64,
+            ..ViewConfig::default()
+        };
+        let mut store = FileViewStore::open(disk.dir("v"), config).unwrap();
+        store
+            .commit(&batch(&[("key4", "value888")], &["del4"]), Lsn(1))
+            .unwrap();
+        let refused = [
+            batch(&[("key45", "v")], &[]),
+            batch(&[("k", "value8889")], &[]),
+            batch(&[], &["del45"]),
+            // 16 + 3 * (8 + 4 + 8) = 76 bytes.
+            batch(
+                &[
+                    ("key1", "value888"),
+                    ("key2", "value888"),
+                    ("key3", "value888"),
+                ],
+                &[],
+            ),
+        ];
+        for batch in &refused {
+            assert!(matches!(
+                store.commit(batch, Lsn(2)),
+                Err(StoreError::Invalid(_))
+            ));
+        }
+        // 16 + 2 * (8 + 4 + 8) + (4 + 4) = 64 bytes: exactly the limit.
+        store
+            .commit(
+                &batch(&[("key1", "value888"), ("key2", "value888")], &["key4"]),
+                Lsn(2),
+            )
+            .unwrap();
+        assert!(!store.is_failed());
+        assert_eq!(store.checkpoint(), Lsn(2));
+        assert_eq!(
+            entries(&store),
+            pairs(&[("key1", "value888"), ("key2", "value888")])
+        );
+        assert!(matches!(
+            store.commit(&ViewBatch::new(), Lsn(1)),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn a_batch_limit_over_the_format_limit_is_refused() {
+        let disk = disk();
+        let config = ViewConfig {
+            max_batch_bytes: MAX_BATCH_BYTES + 1,
+            ..ViewConfig::default()
+        };
+        assert!(matches!(
+            FileViewStore::open(disk.dir("v"), config),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn compaction_moves_to_the_next_generation_and_keeps_everything() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store
+            .commit(&batch(&[("a", "1"), ("b", "2"), ("c", "3")], &[]), Lsn(5))
+            .unwrap();
+        store
+            .commit(&batch(&[("b", "two")], &["c"]), Lsn(6))
+            .unwrap();
+        store.compact().unwrap();
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.journal_bytes(), 0);
+        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        store.commit(&batch(&[("d", "4")], &[]), Lsn(7)).unwrap();
+        store.compact().unwrap();
+        assert_eq!(names(&dir), vec![base_name(2), journal_name(2)]);
+        store.commit(&batch(&[], &["a"]), Lsn(8)).unwrap();
+        let expected = pairs(&[("b", "two"), ("d", "4")]);
+        assert_eq!(entries(&store), expected);
+        drop(store);
+        let store = FileViewStore::new(dir).unwrap();
+        assert_eq!(store.generation(), 2);
+        assert_eq!(store.checkpoint(), Lsn(8));
+        assert_eq!(entries(&store), expected);
+        assert_eq!(store.live_bytes(), (8 + 1 + 3) + (8 + 1 + 1));
+    }
+
+    #[test]
+    fn the_journal_is_compacted_when_it_outgrows_the_live_data() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let config = ViewConfig {
+            compact_min_bytes: 200,
+            compact_ratio: 3,
+            ..ViewConfig::default()
+        };
+        let mut store = FileViewStore::open(dir.clone(), config).unwrap();
+        let value = "x".repeat(40);
+        let mut generations = Vec::new();
+        for round in 0..60u64 {
+            // The same few keys over and over: the journal grows, the live
+            // data does not.
+            let key = format!("key-{}", round % 3);
+            store
+                .commit(&batch(&[(&key, &value)], &[]), Lsn(round + 1))
+                .unwrap();
+            generations.push(store.generation());
+            let threshold = 200.max(3 * store.live_bytes());
+            assert!(
+                store.journal_bytes() < threshold + 100,
+                "the journal stays near its threshold"
+            );
+        }
+        assert!(store.generation() >= 3, "compaction ran several times");
+        assert!(generations.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(store.len(), 3);
+        assert_eq!(
+            names(&dir),
+            vec![
+                base_name(store.generation()),
+                journal_name(store.generation())
+            ]
+        );
+        let generation = store.generation();
+        drop(store);
+        let store = FileViewStore::new(dir).unwrap();
+        assert_eq!(store.generation(), generation);
+        assert_eq!(store.checkpoint(), Lsn(60));
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.get(b"key-2").unwrap(), Some(value.into_bytes()));
+    }
+
+    #[test]
+    fn opening_removes_temporary_and_superseded_files_only() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(1)).unwrap();
+        store.compact().unwrap();
+        store.compact().unwrap();
+        drop(store);
+        for name in [
+            temp_name(&base_name(3)),
+            temp_name(&journal_name(3)),
+            temp_name(&journal_name(0)),
+            journal_name(0),
+            base_name(1),
+            journal_name(1),
+            "unrelated.txt".to_string(),
+        ] {
+            drop(dir.create(&name).unwrap());
+        }
+        let store = FileViewStore::new(dir.clone()).unwrap();
+        assert_eq!(store.generation(), 2);
+        assert_eq!(entries(&store), pairs(&[("a", "1")]));
+        assert_eq!(
+            names(&dir),
+            vec!["unrelated.txt".to_string(), base_name(2), journal_name(2)]
+        );
+    }
+
+    #[test]
+    fn a_base_without_its_journal_gets_a_new_journal() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(4)).unwrap();
+        store.compact().unwrap();
+        drop(store);
+        dir.remove(&journal_name(1)).unwrap();
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.checkpoint(), Lsn(4));
+        assert_eq!(entries(&store), pairs(&[("a", "1")]));
+        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        store.commit(&batch(&[("b", "2")], &[]), Lsn(5)).unwrap();
+        drop(store);
+        let store = FileViewStore::new(dir).unwrap();
+        assert_eq!(entries(&store), pairs(&[("a", "1"), ("b", "2")]));
+    }
+
+    #[test]
+    fn a_journal_without_its_base_is_corrupt() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(4)).unwrap();
+        store.compact().unwrap();
+        drop(store);
+        dir.remove(&base_name(1)).unwrap();
+        assert!(matches!(
+            FileViewStore::new(dir),
+            Err(StoreError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_commit_stops_the_store_and_changes_nothing() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut store = FileViewStore::new(dir.clone()).unwrap();
+        store.commit(&batch(&[("a", "1")], &[]), Lsn(1)).unwrap();
+        disk.fail_next_syncs(1);
+        assert!(matches!(
+            store.commit(&batch(&[("b", "2")], &[]), Lsn(2)),
+            Err(StoreError::Io(_))
+        ));
+        assert!(store.is_failed());
+        assert_eq!(store.checkpoint(), Lsn(1));
+        assert_eq!(entries(&store), pairs(&[("a", "1")]));
+        let before = disk.stats();
+        assert!(matches!(
+            store.commit(&batch(&[("c", "3")], &[]), Lsn(3)),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(store.compact(), Err(StoreError::Io(_))));
+        assert_eq!(
+            disk.stats(),
+            before,
+            "a stopped store leaves the disk alone"
+        );
+        assert_eq!(store.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn a_scan_starts_at_the_prefix_and_stops_after_it() {
+        let disk = disk();
+        let mut store = FileViewStore::new(disk.dir("v")).unwrap();
+        store
+            .commit(
+                &batch(
+                    &[
+                        ("a", "0"),
+                        ("b/1", "1"),
+                        ("b/2", "2"),
+                        ("b0", "3"),
+                        ("c", "4"),
+                    ],
+                    &[],
+                ),
+                Lsn(1),
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        store
+            .scan(b"b/", &mut |key, _| {
+                seen.push(key.to_vec());
+                true
+            })
+            .unwrap();
+        assert_eq!(seen, vec![b"b/1".to_vec(), b"b/2".to_vec()]);
+        let mut count = 0;
+        store
+            .scan(b"", &mut |_, _| {
+                count += 1;
+                count < 2
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+}

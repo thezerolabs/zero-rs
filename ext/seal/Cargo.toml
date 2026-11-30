@@ -1,0 +1,15 @@
+[package]
+name = "zero-rs-seal"
+description = "zero-rs: encryption at rest: facts, replies and snapshots sealed with authenticated encryption, with key rotation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-core.workspace = true
+ring.workspace = true
+
+[dev-dependencies]
+zr-base.workspace = true

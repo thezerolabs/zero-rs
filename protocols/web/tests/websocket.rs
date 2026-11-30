@@ -1,0 +1,1420 @@
+//! WebSockets through the handler: the opening handshake, the plain
+//! binding's session, request ids, subscriptions, closing, and bad input.
+
+mod support;
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use support::*;
+use zero_rs_web::ws::{self, Opcode, WsEvent};
+use zero_rs_web::{Router, WebLimits};
+use zr_core::{IdemKey, Refusal, RefusalCode};
+use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
+use zr_http::{
+    HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step, Version, WsAction,
+    WsSession,
+};
+
+/// The response that accepted a tunnel, which must be all there is in `out`.
+fn accepted(out: Vec<HttpOut>, stream: u64) -> HttpResponse {
+    match <[HttpOut; 1]>::try_from(out) {
+        Ok(
+            [
+                HttpOut::Tunnel {
+                    stream: s,
+                    response,
+                },
+            ],
+        ) if s == stream => response,
+        Ok(other) => panic!("expected a tunnel on stream {stream}, got {other:?}"),
+        Err(other) => panic!("expected a tunnel on stream {stream}, got {other:?}"),
+    }
+}
+
+/// Opens a WebSocket over HTTP/1.1 whose upgrade carried a bearer token.
+fn open(f: &mut Fixture, stream: u64) {
+    let request = with(upgrade(), &[("authorization", "Bearer t")]);
+    assert_eq!(accepted(f.request(stream, request), stream).status, 101);
+}
+
+/// Opens a WebSocket over HTTP/2.
+fn open_h2(f: &mut Fixture, stream: u64) {
+    assert_eq!(
+        accepted(f.request(stream, extended_connect()), stream).status,
+        200
+    );
+}
+
+/// A gateway message as the client puts it on the wire.
+fn wire(message: &Message) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    codec::encode_message(message, &mut encoded);
+    client_binary(&encoded)
+}
+
+/// The client sends a gateway message.
+fn say(f: &mut Fixture, stream: u64, message: &Message) -> Vec<HttpOut> {
+    f.tunnel(stream, &wire(message))
+}
+
+/// The replies and pushes the server sent on a WebSocket that stays open.
+fn heard(out: &[HttpOut], stream: u64) -> Vec<Outbound> {
+    let (bytes, ended) = sent(out, stream);
+    assert!(!ended, "the WebSocket was closed");
+    server_events(&bytes)
+        .into_iter()
+        .map(|event| match event {
+            WsEvent::Message { data, binary: true } => {
+                codec::decode_outbound(&data).expect("a reply in the gateway's encoding")
+            }
+            other => panic!("expected a binary message, got {other:?}"),
+        })
+        .collect()
+}
+
+/// The Close the server sent last, after which it must have ended the tunnel.
+fn closed_with(out: &[HttpOut], stream: u64) -> (Option<u16>, String) {
+    let (bytes, ended) = sent(out, stream);
+    assert!(ended, "the tunnel was not ended");
+    match server_events(&bytes).pop() {
+        Some(WsEvent::Close { code, reason }) => (code, reason),
+        other => panic!("expected a Close frame, got {other:?}"),
+    }
+}
+
+fn answer(body: &'static str) -> Reply {
+    Reply::Answer {
+        position: at(0, 1),
+        body: Bytes::from_static(body.as_bytes()),
+    }
+}
+
+fn push(body: &'static str) -> Reply {
+    Reply::Push {
+        topic: Bytes::from_static(b"room"),
+        position: at(0, 2),
+        body: Bytes::from_static(body.as_bytes()),
+    }
+}
+
+/// A binding whose WebSocket session does what the client's text says.
+struct Scripted;
+
+impl HttpBinding for Scripted {
+    fn matches(&self, _head: &HttpRequest) -> bool {
+        true
+    }
+
+    fn start(&self, _request: HttpRequest, _conn: &ConnInfo) -> Step {
+        Step::WebSocket {
+            session: Box::new(Script { stubborn: false }),
+        }
+    }
+
+    fn resume(&self, _state: State, _reply: Reply) -> Step {
+        Step::Respond(HttpResponse::new(500))
+    }
+}
+
+struct Script {
+    /// Whether a refused request is asked again at once.
+    stubborn: bool,
+}
+
+fn say_text(text: impl Into<String>) -> WsAction {
+    WsAction::Send {
+        data: Bytes::from(text.into()),
+        binary: false,
+    }
+}
+
+impl WsSession for Script {
+    fn subprotocol(&self) -> Option<&str> {
+        None
+    }
+
+    fn on_message(&mut self, data: Bytes, binary: bool, out: &mut Vec<WsAction>) {
+        let text = String::from_utf8_lossy(&data).to_string();
+        match text.as_str() {
+            "bye" => out.push(WsAction::Close {
+                code: 4000,
+                reason: "bye".to_string(),
+            }),
+            "bad-code" => out.push(WsAction::Close {
+                code: 1005,
+                reason: "unsendable".to_string(),
+            }),
+            "long-reason" => out.push(WsAction::Close {
+                code: 1000,
+                reason: "r".repeat(300),
+            }),
+            "invalid" => {
+                out.push(WsAction::Send {
+                    data: Bytes::from_static(&[0xff, 0xfe]),
+                    binary: false,
+                });
+            }
+            "stubborn" => {
+                self.stubborn = true;
+                out.push(WsAction::Submit(Message::query(1, "q", "k", "")));
+            }
+            "order" => {
+                out.push(say_text("before"));
+                out.push(WsAction::Submit(Message::query(1, "q", "k", "")));
+                out.push(say_text("after"));
+            }
+            "close-then-more" => {
+                out.push(WsAction::Close {
+                    code: 1000,
+                    reason: String::new(),
+                });
+                out.push(say_text("never sent"));
+                out.push(WsAction::Submit(Message::query(1, "q", "k", "")));
+            }
+            other => out.push(WsAction::Send {
+                data: Bytes::from(format!("echo {other}")),
+                binary,
+            }),
+        }
+    }
+
+    fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
+        match outbound.reply {
+            Reply::Refused(_) if self.stubborn => {
+                out.push(WsAction::Submit(Message::query(
+                    outbound.request,
+                    "q",
+                    "k",
+                    "",
+                )));
+            }
+            Reply::Refused(refusal) => out.push(say_text(format!("refused {:?}", refusal.code))),
+            _ => out.push(say_text(format!("reply to {}", outbound.request))),
+        }
+    }
+}
+
+fn scripted() -> Fixture {
+    let mut f = Fixture::with(
+        Router::new().mount(Arc::new(Scripted)),
+        WebLimits::default(),
+    );
+    assert_eq!(accepted(f.request(1, upgrade()), 1).status, 101);
+    f
+}
+
+/// The text messages the server sent, and the Close that ended them if any.
+fn texts(out: &[HttpOut], stream: u64) -> (Vec<String>, Option<(Option<u16>, String)>) {
+    let (bytes, ended) = sent(out, stream);
+    let mut texts = Vec::new();
+    let mut close = None;
+    for event in server_events(&bytes) {
+        match event {
+            WsEvent::Message {
+                data,
+                binary: false,
+            } => {
+                texts.push(String::from_utf8(data.to_vec()).expect("text"));
+            }
+            WsEvent::Close { code, reason } => close = Some((code, reason)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        ended,
+        close.is_some(),
+        "a Close and the end of the tunnel go together"
+    );
+    (texts, close)
+}
+
+#[test]
+fn the_opening_handshake_over_http11() {
+    let mut f = Fixture::plain();
+    let response = accepted(f.request(1, upgrade()), 1);
+    assert_eq!(response.status, 101);
+    assert_eq!(field(&response, "upgrade"), Some("websocket"));
+    assert_eq!(field(&response, "connection"), Some("Upgrade"));
+    assert_eq!(field(&response, "sec-websocket-accept"), Some(ACCEPT));
+    assert_eq!(field(&response, "sec-websocket-protocol"), Some("zr.v1"));
+    assert_eq!(response.headers.len(), 4);
+    assert!(response.body.is_empty());
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 0)
+    );
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn the_opening_handshake_over_http2_and_http3() {
+    for version in [Version::H2, Version::H3] {
+        let mut f = Fixture::plain();
+        let mut request = extended_connect();
+        request.version = version;
+        let response = accepted(f.request(4, request), 4);
+        assert_eq!(response.status, 200);
+        assert_eq!(field(&response, "sec-websocket-protocol"), Some("zr.v1"));
+        assert_eq!(response.headers.len(), 1);
+        assert_eq!(
+            (f.handler.open_exchanges(), f.handler.open_requests()),
+            (1, 0)
+        );
+
+        // The WebSocket works as it does over HTTP/1.1.
+        assert!(say(&mut f, 4, &Message::query(1, "q", "k", "")).is_empty());
+        assert_eq!(
+            heard(&f.reply(1, answer("yes")), 4),
+            vec![Outbound {
+                request: 1,
+                reply: answer("yes")
+            }]
+        );
+    }
+}
+
+#[test]
+fn handshakes_that_are_turned_down() {
+    let mut f = Fixture::plain();
+
+    let mut old = upgrade();
+    old.headers.set("sec-websocket-version", "8");
+    let response = only_response(f.request(1, old), 1);
+    assert_eq!(response.status, 426);
+    assert_eq!(field(&response, "sec-websocket-version"), Some("13"));
+    assert_eq!(field(&response, "upgrade"), Some("websocket"));
+    assert_eq!(field(&response, "connection"), Some("Upgrade"));
+
+    let mut unversioned = upgrade();
+    unversioned.headers.remove("sec-websocket-version");
+    assert_eq!(only_response(f.request(1, unversioned), 1).status, 426);
+
+    let mut keyless = upgrade();
+    keyless.headers.remove("sec-websocket-key");
+    let response = only_response(f.request(1, keyless), 1);
+    assert_eq!(response.status, 400);
+    assert!(text(&response).starts_with("{\"error\":\"badmessage\""));
+
+    let mut bad_key = upgrade();
+    bad_key.headers.set("sec-websocket-key", "too short");
+    assert_eq!(only_response(f.request(1, bad_key), 1).status, 400);
+
+    // A request that never asked for a WebSocket.
+    let response = only_response(f.request(1, get("/ws")), 1);
+    assert_eq!(response.status, 426);
+    assert_eq!(field(&response, "upgrade"), Some("websocket"));
+    let response = only_response(f.request(1, HttpRequest::new(Version::H2, "GET", "/ws")), 1);
+    assert_eq!(response.status, 405);
+    assert_eq!(field(&response, "allow"), Some("CONNECT"));
+
+    // One that came as early data, which could be replayed.
+    let mut early = upgrade();
+    early.early = true;
+    let response = only_response(f.request(1, early), 1);
+    assert_eq!(response.status, 425);
+    assert!(text(&response).starts_with("{\"error\":\"tooearly\""));
+
+    // Over HTTP/2 another version is turned down without upgrade fields.
+    let mut old = extended_connect();
+    old.headers.set("sec-websocket-version", "8");
+    let response = only_response(f.request(1, old), 1);
+    assert_eq!(response.status, 400);
+    assert_eq!(field(&response, "sec-websocket-version"), Some("13"));
+    assert_eq!(field(&response, "upgrade"), None);
+
+    assert!(f.is_idle());
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn an_extended_connect_for_another_protocol_is_not_implemented() {
+    // RFC 9220 section 3: a protocol the server does not know is answered
+    // 501, whatever path it names and whichever version carries it.
+    let mut f = Fixture::plain();
+    for version in [Version::H2, Version::H3] {
+        for path in ["/ws", "/c/open", "/nowhere"] {
+            for protocol in ["webtransport", "connect-udp", "websockets"] {
+                let mut request = extended_connect();
+                request.version = version;
+                request.path = Bytes::from_static(path.as_bytes());
+                request.protocol = Bytes::from_static(protocol.as_bytes());
+                let response = only_response(f.request(1, request), 1);
+                assert_eq!(response.status, 501, "{protocol} at {path}");
+                assert!(text(&response).starts_with("{\"error\":\"unsupported\""));
+                assert_eq!(field(&response, "allow"), None);
+            }
+        }
+    }
+    // So is a CONNECT that names no protocol: a request for a tunnel to
+    // another host, which has no path.
+    for (version, path) in [(Version::H2, ""), (Version::H3, ""), (Version::H2, "/ws")] {
+        let mut request = HttpRequest::new(version, "CONNECT", path);
+        request.authority = Bytes::from_static(b"example.com:443");
+        let response = only_response(f.request(1, request), 1);
+        assert_eq!(response.status, 501);
+        assert!(text(&response).starts_with("{\"error\":\"unsupported\""));
+    }
+    // The name is matched whatever its case.
+    let mut shouted = extended_connect();
+    shouted.protocol = Bytes::from_static(b"WebSocket");
+    assert_eq!(accepted(f.request(1, shouted), 1).status, 200);
+    f.closed(1);
+
+    assert!(f.is_idle());
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn the_subprotocol_is_confirmed_only_if_the_client_offered_it() {
+    let offer = |offers: &[&'static str]| {
+        let mut f = Fixture::plain();
+        let mut request = upgrade();
+        request.headers.remove("sec-websocket-protocol");
+        for value in offers {
+            request.headers.push("sec-websocket-protocol", *value);
+        }
+        let response = accepted(f.request(1, request), 1);
+        field(&response, "sec-websocket-protocol").map(str::to_string)
+    };
+    assert_eq!(offer(&[]), None);
+    assert_eq!(offer(&["chat"]), None);
+    assert_eq!(offer(&["chat, zr.v1"]), Some("zr.v1".to_string()));
+    assert_eq!(offer(&["chat", "zr.v1"]), Some("zr.v1".to_string()));
+    assert_eq!(offer(&["zr.v10"]), None);
+
+    // A session without a subprotocol confirms none, whatever is offered.
+    let mut f = Fixture::with(
+        Router::new().mount(Arc::new(Scripted)),
+        WebLimits::default(),
+    );
+    let response = accepted(f.request(1, upgrade()), 1);
+    assert_eq!(field(&response, "sec-websocket-protocol"), None);
+}
+
+#[test]
+fn a_command_and_its_reply_cross_the_websocket() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let command = Message::command(7, "open", "acct-1", "payload").with_idem(IdemKey(3));
+    assert!(say(&mut f, 1, &command).is_empty());
+    // The gateway sees a connection-wide id, and the credential of the
+    // upgrade request because the message brought none.
+    let mut expected = command.clone().with_credential("t");
+    expected.request = 1;
+    assert_eq!(f.gateway.take(), vec![expected]);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 1)
+    );
+
+    let reply = Reply::Accepted {
+        position: at(2, 9),
+        body: Bytes::from_static(b"done"),
+    };
+    let out = f.reply(1, reply.clone());
+    assert_eq!(heard(&out, 1), vec![Outbound { request: 7, reply }]);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 0)
+    );
+
+    // A message that brings its own credential keeps it.
+    let own = Message::query(8, "q", "k", "").with_credential("mine");
+    assert!(say(&mut f, 1, &own).is_empty());
+    assert_eq!(&f.gateway.take()[0].credential[..], b"mine");
+}
+
+#[test]
+fn every_kind_of_reply_is_passed_on() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let blob = zr_core::BlobRef {
+        hash: [7; 32],
+        len: 3,
+    };
+    let replies = [
+        Reply::Accepted {
+            position: at(1, 2),
+            body: Bytes::from_static(b"a"),
+        },
+        Reply::Rejected {
+            body: Bytes::from_static(b"no"),
+        },
+        Reply::Answer {
+            position: at(1, 3),
+            body: Bytes::from_static(b"b"),
+        },
+        Reply::Signalled,
+        Reply::BlobStored { blob },
+        Reply::Blob {
+            blob,
+            body: Bytes::from_static(b"abc"),
+        },
+        Reply::Refused(Refusal::new(RefusalCode::Forbidden, "not yours")),
+    ];
+    for (local, reply) in (100u64..).zip(replies) {
+        assert!(say(&mut f, 1, &Message::command(local, "c", "k", "")).is_empty());
+        let request = f.gateway.take()[0].request;
+        let out = f.reply(request, reply.clone());
+        assert_eq!(
+            heard(&out, 1),
+            vec![Outbound {
+                request: local,
+                reply
+            }]
+        );
+        assert_eq!(f.handler.open_requests(), 0);
+    }
+}
+
+#[test]
+fn sessions_number_their_own_requests() {
+    let mut f = Fixture::plain();
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    // Both WebSockets call their first request 1.
+    assert!(say(&mut f, 1, &Message::query(1, "a", "k", "")).is_empty());
+    assert!(say(&mut f, 3, &Message::query(1, "b", "k", "")).is_empty());
+    assert!(f.request(5, post("/c/x", b"")).is_empty());
+    assert!(say(&mut f, 1, &Message::query(2, "c", "k", "")).is_empty());
+    let asked: Vec<(u64, String)> = f
+        .gateway
+        .take()
+        .iter()
+        .map(|m| (m.request, m.name_str().to_string()))
+        .collect();
+    assert_eq!(
+        asked,
+        vec![
+            (1, "a".to_string()),
+            (2, "b".to_string()),
+            (3, "x".to_string()),
+            (4, "c".to_string())
+        ]
+    );
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (3, 4)
+    );
+
+    // Each reply goes back to its own WebSocket under that WebSocket's id.
+    assert_eq!(
+        heard(&f.reply(2, answer("b")), 3),
+        vec![Outbound {
+            request: 1,
+            reply: answer("b")
+        }]
+    );
+    assert_eq!(
+        heard(&f.reply(4, answer("c")), 1),
+        vec![Outbound {
+            request: 2,
+            reply: answer("c")
+        }]
+    );
+    assert_eq!(
+        heard(&f.reply(1, answer("a")), 1),
+        vec![Outbound {
+            request: 1,
+            reply: answer("a")
+        }]
+    );
+    assert_eq!(only_response(f.reply(3, Reply::Signalled), 5).status, 202);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (2, 0)
+    );
+
+    // An id whose request is over can be used again.
+    assert!(say(&mut f, 3, &Message::query(1, "d", "k", "")).is_empty());
+    assert_eq!(f.gateway.take()[0].request, 5);
+    assert_eq!(
+        heard(&f.reply(5, answer("d")), 3),
+        vec![Outbound {
+            request: 1,
+            reply: answer("d")
+        }]
+    );
+    // A reply that comes twice is dropped.
+    assert!(f.reply(5, answer("d")).is_empty());
+    assert!(f.reply(2, answer("b")).is_empty());
+}
+
+#[test]
+fn a_refusal_known_at_once_reaches_the_session_at_once() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    f.gateway.refuse.push_back(Refusal::overloaded(250));
+    let out = say(&mut f, 1, &Message::command(9, "c", "k", ""));
+    assert_eq!(
+        heard(&out, 1),
+        vec![Outbound {
+            request: 9,
+            reply: Reply::Refused(Refusal::overloaded(250))
+        }]
+    );
+    assert!(f.gateway.messages.is_empty());
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 0)
+    );
+
+    // Nothing was left open under that id.
+    assert!(say(&mut f, 1, &Message::command(9, "c", "k", "")).is_empty());
+    assert_eq!(f.gateway.take().len(), 1);
+}
+
+#[test]
+fn a_subscription_over_the_websocket() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(5, "room")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "room").with_credential("t")]
+    );
+
+    let subscribed = Reply::Subscribed { position: at(0, 1) };
+    assert_eq!(
+        heard(&f.reply(1, subscribed.clone()), 1),
+        vec![Outbound {
+            request: 5,
+            reply: subscribed
+        }]
+    );
+    for body in ["one", "two"] {
+        assert_eq!(
+            heard(&f.reply(1, push(body)), 1),
+            vec![Outbound {
+                request: 5,
+                reply: push(body)
+            }]
+        );
+    }
+    assert_eq!(f.handler.open_requests(), 1);
+
+    // The unsubscribe names the subscribe, so it travels under its id.
+    assert!(say(&mut f, 1, &Message::unsubscribe(5, "room")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "room").with_credential("t")]
+    );
+    assert_eq!(f.handler.open_requests(), 1);
+    assert_eq!(
+        heard(&f.reply(1, Reply::Unsubscribed), 1),
+        vec![Outbound {
+            request: 5,
+            reply: Reply::Unsubscribed
+        }]
+    );
+    assert_eq!(f.handler.open_requests(), 0);
+
+    // It is over: closing has nothing left to end.
+    let out = f.tunnel(1, &client_close(Some(1000), ""));
+    assert_eq!(closed_with(&out, 1), (Some(1000), String::new()));
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn an_unsubscribe_goes_to_the_key_that_was_subscribed() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(5, "room")).is_empty());
+    f.gateway.take();
+    assert!(say(&mut f, 1, &Message::unsubscribe(5, "another key")).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "room").with_credential("t")]
+    );
+}
+
+#[test]
+fn a_subscription_the_gateway_drops_is_forgotten() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(5, "room")).is_empty());
+    f.gateway.take();
+    let lagged = Reply::Lagged {
+        topic: Bytes::from_static(b"room"),
+        position: at(0, 9),
+    };
+    assert_eq!(
+        heard(&f.reply(1, lagged.clone()), 1),
+        vec![Outbound {
+            request: 5,
+            reply: lagged
+        }]
+    );
+    assert_eq!(f.handler.open_requests(), 0);
+    f.closed(1);
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn closing_ends_every_subscription_that_is_still_open() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    assert!(
+        say(
+            &mut f,
+            1,
+            &Message::subscribe(2, "b").with_credential("own")
+        )
+        .is_empty()
+    );
+    assert!(say(&mut f, 1, &Message::command(3, "c", "k", "")).is_empty());
+    assert!(say(&mut f, 1, &Message::subscribe(4, "d")).is_empty());
+    // One is already being ended by the client itself.
+    assert!(say(&mut f, 1, &Message::unsubscribe(4, "d")).is_empty());
+    assert_eq!(f.gateway.take().len(), 5);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 4)
+    );
+
+    let out = f.tunnel(1, &client_close(Some(1001), "going away"));
+    // The Close is echoed with the client's code, and the tunnel ended.
+    assert_eq!(closed_with(&out, 1), (Some(1001), String::new()));
+    assert_eq!(
+        f.gateway.take(),
+        vec![
+            Message::unsubscribe(1, "a").with_credential("t"),
+            Message::unsubscribe(2, "b").with_credential("own"),
+        ]
+    );
+    assert!(f.is_idle());
+
+    // Replies that are still on their way, and bytes the client still sends,
+    // have nowhere to go.
+    assert!(f.reply(3, answer("late")).is_empty());
+    assert!(f.reply(1, push("late")).is_empty());
+    assert!(f.reply(4, Reply::Unsubscribed).is_empty());
+    assert!(
+        f.tunnel(1, &wire(&Message::query(9, "q", "k", "")))
+            .is_empty()
+    );
+    f.closed(1);
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn a_client_that_vanishes_ends_its_subscriptions() {
+    let mut f = Fixture::plain();
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    assert!(say(&mut f, 3, &Message::subscribe(1, "b")).is_empty());
+    assert!(say(&mut f, 1, &Message::subscribe(2, "c")).is_empty());
+    f.gateway.take();
+
+    f.closed(1);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a"), Message::unsubscribe(3, "c")]
+    );
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 1)
+    );
+    // The other WebSocket is untouched.
+    assert_eq!(
+        heard(&f.reply(2, push("b")), 3),
+        vec![Outbound {
+            request: 1,
+            reply: push("b")
+        }]
+    );
+    assert!(f.reply(1, push("a")).is_empty());
+
+    f.closed(3);
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(2, "b")]);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_text_message_closes_the_websocket_with_1003() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    f.gateway.take();
+    let out = f.tunnel(1, &client_text("{\"kind\":\"command\"}"));
+    assert_eq!(
+        closed_with(&out, 1),
+        (Some(1003), "messages must be binary".to_string())
+    );
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(1, "a").with_credential("t")]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_message_that_cannot_be_decoded_closes_the_websocket_with_1007() {
+    for garbage in [
+        &b""[..],
+        b"\x00",
+        b"\x09\x00\x01",
+        b"\x01\x00",
+        b"\xff\xff\xff\xff\xff",
+    ] {
+        let mut f = Fixture::plain();
+        open(&mut f, 1);
+        let out = f.tunnel(1, &client_binary(garbage));
+        let (code, reason) = closed_with(&out, 1);
+        assert_eq!(code, Some(1007), "{garbage:?}");
+        assert!(reason.starts_with("not a gateway message"), "{reason}");
+        assert!(f.gateway.messages.is_empty());
+        assert!(f.is_idle());
+    }
+    // What follows a message that closed the WebSocket is not looked at.
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let mut bytes = client_binary(b"\x00");
+    bytes.extend_from_slice(&wire(&Message::query(1, "q", "k", "")));
+    assert_eq!(closed_with(&f.tunnel(1, &bytes), 1).0, Some(1007));
+    assert!(f.gateway.messages.is_empty());
+}
+
+#[test]
+fn pings_are_answered_and_fragments_joined_however_the_bytes_arrive() {
+    let command = Message::command(7, "open", "acct-1", "a payload of some length");
+    let mut encoded = Vec::new();
+    codec::encode_message(&command, &mut encoded);
+    let mut bytes = Vec::new();
+    ws::encode_frame(&mut bytes, false, Opcode::Binary, &encoded[..3], Some(MASK));
+    ws::encode_ping(&mut bytes, b"are you there", Some(MASK));
+    ws::encode_frame(
+        &mut bytes,
+        false,
+        Opcode::Continuation,
+        &encoded[3..10],
+        Some(MASK),
+    );
+    ws::encode_frame(
+        &mut bytes,
+        true,
+        Opcode::Continuation,
+        &encoded[10..],
+        Some(MASK),
+    );
+    ws::encode_pong(&mut bytes, b"unasked", Some(MASK));
+
+    let check = |pieces: Vec<&[u8]>| {
+        let mut f = Fixture::plain();
+        open(&mut f, 1);
+        let mut out = Vec::new();
+        for piece in pieces {
+            out.extend(f.tunnel(1, piece));
+        }
+        let (sent, ended) = sent(&out, 1);
+        assert!(!ended);
+        assert_eq!(
+            server_events(&sent),
+            vec![WsEvent::Pong(Bytes::from_static(b"are you there"))]
+        );
+        let mut expected = command.clone().with_credential("t");
+        expected.request = 1;
+        assert_eq!(f.gateway.take(), vec![expected]);
+    };
+    check(vec![&bytes[..]]);
+    for cut in 1..bytes.len() {
+        check(vec![&bytes[..cut], &bytes[cut..]]);
+    }
+    check(bytes.chunks(1).collect());
+    check(bytes.chunks(7).collect());
+}
+
+#[test]
+fn several_messages_in_one_read_are_all_handled() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let mut bytes = Vec::new();
+    for local in 1..=5 {
+        bytes.extend_from_slice(&wire(&Message::query(local, "q", "k", "")));
+    }
+    // The gateway turns down the second and the fourth on the spot. The
+    // recording gateway refuses whatever comes next, so the read is split
+    // where each refusal has to fall.
+    let one = bytes.len() / 5;
+    assert!(f.tunnel(1, &bytes[..one]).is_empty());
+    f.gateway.refuse.push_back(Refusal::overloaded(5));
+    let out = f.tunnel(1, &bytes[one..3 * one]);
+    assert_eq!(
+        heard(&out, 1),
+        vec![Outbound {
+            request: 2,
+            reply: Reply::Refused(Refusal::overloaded(5))
+        }]
+    );
+    f.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Stopped, "not now"));
+    let out = f.tunnel(1, &bytes[3 * one..]);
+    assert_eq!(
+        heard(&out, 1),
+        vec![Outbound {
+            request: 4,
+            reply: Reply::Refused(Refusal::new(RefusalCode::Stopped, "not now")),
+        }]
+    );
+    // The others went through, each under an id of the connection's own.
+    let asked: Vec<u64> = f.gateway.take().iter().map(|m| m.request).collect();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(f.handler.open_requests(), 3);
+
+    // Five in a single read, none refused.
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(f.tunnel(1, &bytes).is_empty());
+    let asked: Vec<u64> = f.gateway.take().iter().map(|m| m.request).collect();
+    assert_eq!(asked, vec![1, 2, 3, 4, 5]);
+    assert_eq!(f.handler.open_requests(), 5);
+}
+
+#[test]
+fn a_frame_that_breaks_the_protocol_closes_the_websocket() {
+    let unmasked = {
+        let mut bytes = Vec::new();
+        ws::encode_message(&mut bytes, b"x", true, None);
+        bytes
+    };
+    let reserved = {
+        let mut bytes = client_binary(b"x");
+        bytes[0] |= 0x40;
+        bytes
+    };
+    let unknown = {
+        let mut bytes = client_binary(b"x");
+        bytes[0] = 0x83;
+        bytes
+    };
+    let stray = {
+        let mut bytes = Vec::new();
+        ws::encode_frame(&mut bytes, true, Opcode::Continuation, b"x", Some(MASK));
+        bytes
+    };
+    let long_ping = {
+        let mut bytes = Vec::new();
+        ws::encode_frame(&mut bytes, true, Opcode::Ping, &[0; 126], Some(MASK));
+        bytes
+    };
+    for bytes in [unmasked, reserved, unknown, stray, long_ping] {
+        let mut f = Fixture::plain();
+        open(&mut f, 1);
+        assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+        f.gateway.take();
+        let out = f.tunnel(1, &bytes);
+        assert_eq!(closed_with(&out, 1).0, Some(1002), "{bytes:02x?}");
+        assert_eq!(
+            f.gateway.take(),
+            vec![Message::unsubscribe(1, "a").with_credential("t")]
+        );
+        assert!(f.is_idle());
+    }
+
+    // Text that is not UTF-8.
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let mut bytes = Vec::new();
+    ws::encode_frame(&mut bytes, true, Opcode::Text, &[0xff], Some(MASK));
+    assert_eq!(closed_with(&f.tunnel(1, &bytes), 1).0, Some(1007));
+}
+
+#[test]
+fn a_message_over_the_limit_closes_the_websocket_with_1009() {
+    let limits = WebLimits {
+        max_ws_message: 64,
+        ..WebLimits::default()
+    };
+    let mut f = Fixture::plain_with(limits);
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::command(1, "c", "k", vec![0u8; 20])).is_empty());
+    assert_eq!(f.gateway.take().len(), 1);
+    let out = say(&mut f, 1, &Message::command(2, "c", "k", vec![0u8; 80]));
+    assert_eq!(closed_with(&out, 1).0, Some(1009));
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+
+    // The limit is on the whole message, not on a frame.
+    let mut f = Fixture::plain_with(WebLimits {
+        max_ws_message: 64,
+        ..WebLimits::default()
+    });
+    open(&mut f, 1);
+    let mut bytes = Vec::new();
+    ws::encode_frame(&mut bytes, false, Opcode::Binary, &[0; 40], Some(MASK));
+    assert!(f.tunnel(1, &bytes).is_empty());
+    bytes.clear();
+    ws::encode_frame(
+        &mut bytes,
+        false,
+        Opcode::Continuation,
+        &[0; 40],
+        Some(MASK),
+    );
+    assert_eq!(closed_with(&f.tunnel(1, &bytes), 1).0, Some(1009));
+}
+
+#[test]
+fn an_unsubscribe_must_name_an_open_subscription() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let not_found = |request| Outbound {
+        request,
+        reply: Reply::Refused(Refusal::new(
+            RefusalCode::NotFound,
+            "no subscription is open with this request id",
+        )),
+    };
+    // Nothing is open under the id.
+    assert_eq!(
+        heard(&say(&mut f, 1, &Message::unsubscribe(9, "room")), 1),
+        vec![not_found(9)]
+    );
+    // What is open under the id is not a subscription.
+    assert!(say(&mut f, 1, &Message::command(3, "c", "k", "")).is_empty());
+    assert_eq!(
+        heard(&say(&mut f, 1, &Message::unsubscribe(3, "k")), 1),
+        vec![not_found(3)]
+    );
+    assert_eq!(f.gateway.take().len(), 1);
+    assert_eq!(f.handler.open_requests(), 1);
+
+    // An unsubscribe the gateway refuses at once leaves the subscription
+    // open, to be ended when the WebSocket closes.
+    assert!(say(&mut f, 1, &Message::subscribe(5, "room")).is_empty());
+    f.gateway.take();
+    f.gateway.refuse.push_back(Refusal::overloaded(1));
+    let out = say(&mut f, 1, &Message::unsubscribe(5, "room"));
+    assert_eq!(
+        heard(&out, 1),
+        vec![Outbound {
+            request: 5,
+            reply: Reply::Refused(Refusal::overloaded(1))
+        }]
+    );
+    f.closed(1);
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::unsubscribe(2, "room").with_credential("t")]
+    );
+}
+
+#[test]
+fn a_request_id_cannot_be_open_twice() {
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    assert!(say(&mut f, 1, &Message::query(1, "first", "k", "")).is_empty());
+    let out = say(&mut f, 1, &Message::query(1, "second", "k", ""));
+    let refusal = Refusal::new(
+        RefusalCode::BadMessage,
+        "a request with this id is still open",
+    );
+    assert_eq!(
+        heard(&out, 1),
+        vec![Outbound {
+            request: 1,
+            reply: Reply::Refused(refusal)
+        }]
+    );
+    let asked = f.gateway.take();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].name_str(), "first");
+    // The first is still waiting, and still answered.
+    assert_eq!(
+        heard(&f.reply(1, answer("first")), 1),
+        vec![Outbound {
+            request: 1,
+            reply: answer("first")
+        }]
+    );
+}
+
+#[test]
+fn the_request_table_bounds_what_websockets_can_open() {
+    let limits = WebLimits {
+        max_requests: 2,
+        ..WebLimits::default()
+    };
+    let mut f = Fixture::plain_with(limits);
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    assert!(say(&mut f, 3, &Message::query(1, "q", "k", "")).is_empty());
+    let out = say(&mut f, 1, &Message::query(2, "q", "k", ""));
+    let [
+        Outbound {
+            request: 2,
+            reply: Reply::Refused(refusal),
+        },
+    ] = &heard(&out, 1)[..]
+    else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(
+        (refusal.code, refusal.retry_after_ms),
+        (RefusalCode::Overloaded, 1000)
+    );
+    assert_eq!(f.gateway.take().len(), 2);
+
+    // A reply makes room.
+    assert_eq!(heard(&f.reply(2, answer("x")), 3).len(), 1);
+    assert!(say(&mut f, 1, &Message::query(2, "q", "k", "")).is_empty());
+    assert_eq!(f.gateway.take().len(), 1);
+}
+
+#[test]
+fn an_idle_websocket_is_pinged() {
+    let mut f = Fixture::plain();
+    assert_eq!(f.handler.next_timeout(), None);
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    assert_eq!(f.handler.next_timeout(), Some(0));
+    assert!(f.tick(50 * SECOND).is_empty());
+    assert_eq!(f.handler.next_timeout(), Some(65 * SECOND));
+    assert!(f.tick(64 * SECOND).is_empty());
+
+    let out = f.tick(65 * SECOND);
+    assert_eq!(out.len(), 2);
+    for (item, stream) in out.iter().zip([1, 3]) {
+        let (bytes, ended) = sent(std::slice::from_ref(item), stream);
+        assert!(!ended);
+        assert_eq!(server_events(&bytes), vec![WsEvent::Ping(Bytes::new())]);
+    }
+    // The client's answer is taken without a word.
+    let mut pong = Vec::new();
+    ws::encode_pong(&mut pong, b"", Some(MASK));
+    assert!(f.tunnel(1, &pong).is_empty());
+
+    assert!(
+        closed_with(&f.tunnel(1, &client_close(None, "")), 1)
+            .0
+            .is_none()
+    );
+    assert_eq!(f.tick(80 * SECOND).len(), 1);
+    f.closed(3);
+    assert_eq!(f.handler.next_timeout(), None);
+    assert!(f.tick(95 * SECOND).is_empty());
+}
+
+#[test]
+fn a_session_can_send_text_and_close() {
+    let mut f = scripted();
+    assert_eq!(
+        texts(&f.tunnel(1, &client_text("hello")), 1),
+        (vec!["echo hello".to_string()], None)
+    );
+    // A binary message is echoed as binary.
+    let (bytes, _) = sent(&f.tunnel(1, &client_binary(b"raw")), 1);
+    assert_eq!(
+        server_events(&bytes),
+        vec![WsEvent::Message {
+            data: Bytes::from_static(b"echo raw"),
+            binary: true
+        }]
+    );
+    let out = f.tunnel(1, &client_text("bye"));
+    assert_eq!(
+        texts(&out, 1),
+        (vec![], Some((Some(4000), "bye".to_string())))
+    );
+    assert!(f.is_idle());
+    // The client's Close in return is not waited for, and is ignored.
+    assert!(f.tunnel(1, &client_close(Some(4000), "bye")).is_empty());
+}
+
+#[test]
+fn what_a_session_asks_for_after_closing_is_not_done() {
+    let mut f = scripted();
+    let out = f.tunnel(1, &client_text("close-then-more"));
+    assert_eq!(texts(&out, 1), (vec![], Some((Some(1000), String::new()))));
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn close_frames_from_a_session_are_made_fit_to_send() {
+    // A code that may not travel is left out, with its reason.
+    let mut f = scripted();
+    assert_eq!(
+        texts(&f.tunnel(1, &client_text("bad-code")), 1).1,
+        Some((None, String::new()))
+    );
+    // A reason that is too long for a control frame is cut.
+    let mut f = scripted();
+    let (_, close) = texts(&f.tunnel(1, &client_text("long-reason")), 1);
+    assert_eq!(close, Some((Some(1000), "r".repeat(123))));
+}
+
+#[test]
+fn text_from_a_session_must_be_text() {
+    let mut f = scripted();
+    let out = f.tunnel(1, &client_text("invalid"));
+    let (said, close) = texts(&out, 1);
+    assert!(said.is_empty());
+    assert_eq!(close.map(|(code, _)| code), Some(Some(1011)));
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_refusal_is_heard_before_what_the_session_asked_for_next() {
+    let mut f = scripted();
+    f.gateway.refuse.push_back(Refusal::overloaded(1));
+    let out = f.tunnel(1, &client_text("order"));
+    let expected = vec![
+        "before".to_string(),
+        "refused Overloaded".to_string(),
+        "after".to_string(),
+    ];
+    assert_eq!(texts(&out, 1), (expected, None));
+
+    // Without a refusal the reply comes later.
+    let out = f.tunnel(1, &client_text("order"));
+    assert_eq!(
+        texts(&out, 1),
+        (vec!["before".to_string(), "after".to_string()], None)
+    );
+    assert_eq!(
+        texts(&f.reply(2, answer("x")), 1),
+        (vec!["reply to 1".to_string()], None)
+    );
+}
+
+#[test]
+fn a_session_that_never_gives_up_is_closed() {
+    let mut f = scripted();
+    f.gateway
+        .refuse
+        .extend((0..5000).map(|_| Refusal::overloaded(1)));
+    let out = f.tunnel(1, &client_text("stubborn"));
+    let (said, close) = texts(&out, 1);
+    assert!(said.is_empty());
+    assert_eq!(
+        close,
+        Some((Some(1011), "too many refused requests".to_string()))
+    );
+    assert_eq!(f.gateway.refuse.len(), 5000 - 1025);
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+
+    // One that gets through in the end is left to.
+    let mut f = scripted();
+    f.gateway
+        .refuse
+        .extend((0..1000).map(|_| Refusal::overloaded(1)));
+    assert!(f.tunnel(1, &client_text("stubborn")).is_empty());
+    assert_eq!(f.gateway.take(), vec![Message::query(1001, "q", "k", "")]);
+    assert_eq!(
+        texts(&f.reply(1001, answer("x")), 1),
+        (vec!["reply to 1".to_string()], None)
+    );
+}
+
+#[test]
+fn bytes_for_something_that_is_not_a_websocket_are_ignored() {
+    let mut f = Fixture::plain();
+    assert!(f.tunnel(1, &client_binary(b"x")).is_empty());
+    assert!(f.request(1, post("/c/x", b"")).is_empty());
+    assert!(f.request(3, subscribe_to("k")).is_empty());
+    assert!(f.tunnel(1, &client_binary(b"x")).is_empty());
+    assert!(f.tunnel(3, &client_close(Some(1000), "")).is_empty());
+    assert!(f.tunnel(1, &[]).is_empty());
+    // Both exchanges are still there, and still answered.
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (2, 2)
+    );
+    assert_eq!(only_response(f.reply(1, Reply::Signalled), 1).status, 202);
+}
+
+#[test]
+fn every_truncation_of_a_conversation_is_safe() {
+    let mut conversation = Vec::new();
+    conversation.extend_from_slice(&wire(&Message::subscribe(1, "room")));
+    ws::encode_ping(&mut conversation, b"ping", Some(MASK));
+    conversation.extend_from_slice(&wire(&Message::command(
+        2,
+        "open",
+        "acct-1",
+        vec![7u8; 200],
+    )));
+    let mut query = Vec::new();
+    codec::encode_message(&Message::query(3, "q", "k", "ask"), &mut query);
+    ws::encode_frame(
+        &mut conversation,
+        false,
+        Opcode::Binary,
+        &query[..2],
+        Some(MASK),
+    );
+    ws::encode_frame(
+        &mut conversation,
+        true,
+        Opcode::Continuation,
+        &query[2..],
+        Some(MASK),
+    );
+    conversation.extend_from_slice(&wire(&Message::unsubscribe(1, "room")));
+    conversation.extend_from_slice(&client_close(Some(1000), "done"));
+
+    for cut in 0..=conversation.len() {
+        // The client stops after `cut` bytes.
+        let mut whole = Fixture::plain();
+        open(&mut whole, 1);
+        let out = whole.tunnel(1, &conversation[..cut]);
+        let (_, ended) = sent(&out, 1);
+        assert_eq!(ended, cut == conversation.len(), "cut at {cut}");
+
+        // The same bytes one at a time come to the same thing.
+        let mut pieces = Fixture::plain();
+        open(&mut pieces, 1);
+        let mut dribbled = Vec::new();
+        for byte in &conversation[..cut] {
+            dribbled.extend(pieces.tunnel(1, std::slice::from_ref(byte)));
+        }
+        assert_eq!(sent(&dribbled, 1), sent(&out, 1), "cut at {cut}");
+        assert_eq!(
+            pieces.gateway.messages, whole.gateway.messages,
+            "cut at {cut}"
+        );
+
+        // Then the client goes away, and nothing is left behind.
+        whole.closed(1);
+        assert!(whole.is_idle(), "cut at {cut}");
+        let ends = whole
+            .gateway
+            .messages
+            .iter()
+            .filter(|m| m.kind == Kind::Unsubscribe)
+            .count();
+        let subscribed = whole
+            .gateway
+            .messages
+            .iter()
+            .any(|m| m.kind == Kind::Subscribe);
+        assert_eq!(ends, usize::from(subscribed), "cut at {cut}");
+    }
+
+    // The whole conversation, for the record.
+    let mut f = Fixture::plain();
+    open(&mut f, 1);
+    let out = f.tunnel(1, &conversation);
+    let (bytes, ended) = sent(&out, 1);
+    assert!(ended);
+    assert_eq!(
+        server_events(&bytes),
+        vec![
+            WsEvent::Pong(Bytes::from_static(b"ping")),
+            WsEvent::Close {
+                code: Some(1000),
+                reason: String::new()
+            },
+        ]
+    );
+    let kinds: Vec<(Kind, u64)> = f
+        .gateway
+        .take()
+        .iter()
+        .map(|m| (m.kind, m.request))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (Kind::Subscribe, 1),
+            (Kind::Command, 2),
+            (Kind::Query, 3),
+            (Kind::Unsubscribe, 1)
+        ]
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
+fn garbage_on_a_tunnel_never_panics_and_always_ends_cleanly() {
+    let mut rng = Rng(0x5eed_1234_abcd_ef01);
+    for round in 0..3000 {
+        let mut f = Fixture::plain();
+        open(&mut f, 1);
+        let mut out = Vec::new();
+        let pieces = 1 + rng.below(6);
+        for _ in 0..pieces {
+            let len = rng.below(40);
+            let mut piece = rng.bytes(len);
+            // Now and then make the start look like a frame a client could
+            // send, so that more than the first two bytes are looked at.
+            if round % 3 == 0 && piece.len() >= 2 {
+                piece[0] = [0x82, 0x02, 0x80, 0x81, 0x89, 0x8a, 0x88, 0x00][rng.below(8)];
+                piece[1] |= 0x80;
+            }
+            out.extend(f.tunnel(1, &piece));
+        }
+        // Whatever was sent is frames a client can read, and nothing follows
+        // the end of the tunnel.
+        let (bytes, ended) = sent(&out, 1);
+        let events = server_events(&bytes);
+        if ended {
+            assert!(
+                matches!(events.last(), Some(WsEvent::Close { .. })),
+                "round {round}"
+            );
+            assert!(f.is_idle(), "round {round}");
+        }
+        f.closed(1);
+        assert!(f.is_idle(), "round {round}");
+        assert!(f.tunnel(1, &[0x82, 0x80, 0, 0, 0, 0]).is_empty());
+    }
+}
+
+#[test]
+fn damaged_conversations_never_panic() {
+    let mut conversation = Vec::new();
+    conversation.extend_from_slice(&wire(&Message::subscribe(1, "room")));
+    conversation.extend_from_slice(&wire(&Message::command(2, "open", "acct-1", "payload")));
+    ws::encode_ping(&mut conversation, b"ping", Some(MASK));
+    conversation.extend_from_slice(&wire(&Message::unsubscribe(1, "room")));
+    conversation.extend_from_slice(&wire(&Message::query(3, "q", "k", "")));
+
+    let mut rng = Rng(0x0dd_ba11_5eed);
+    for round in 0..4000 {
+        let mut bytes = conversation.clone();
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(bytes.len());
+            match rng.below(3) {
+                0 => bytes[at] = rng.next() as u8,
+                1 => {
+                    bytes.remove(at);
+                }
+                _ => bytes.insert(at, rng.next() as u8),
+            }
+        }
+        let mut f = Fixture::plain();
+        open(&mut f, 1);
+        // Some gateways are busy.
+        if round % 4 == 0 {
+            f.gateway.refuse.push_back(Refusal::overloaded(1));
+        }
+        let mut out = Vec::new();
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let take = (1 + rng.below(30)).min(rest.len());
+            out.extend(f.tunnel(1, &rest[..take]));
+            rest = &rest[take..];
+        }
+        // Replies for whatever got through, wanted or not.
+        for request in 1..=4 {
+            out.extend(f.reply(request, answer("x")));
+        }
+        let (sent, ended) = sent(&out, 1);
+        server_events(&sent);
+        if !ended {
+            f.closed(1);
+        }
+        assert!(f.is_idle(), "round {round}");
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "zero-rs-h3"
+description = "zero-rs: the HTTP/3 carrier."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-http.workspace = true
+zr-hcodec.workspace = true
+zr-gateway.workspace = true
+zr-core.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+zr-base.workspace = true

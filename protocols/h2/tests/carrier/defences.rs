@@ -1,0 +1,723 @@
+//! The limits that keep one client from costing more than its share, and
+//! the timers. The time is whatever the test says it is.
+
+use bytes::Bytes;
+use zero_rs_h2::H2Config;
+use zr_gateway::CloseReason;
+use zr_http::{HttpOut, HttpResponse};
+
+use crate::script::{Answer, Script};
+use crate::session::{SECOND, Session, get_fields};
+use crate::wire::{self, Event, PREFACE, code, setting};
+
+/// The fields of a POST without a length.
+const POST: [(&str, &str); 4] = [
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+];
+
+fn respond(stream: u64) -> HttpOut {
+    HttpOut::Response {
+        stream,
+        response: HttpResponse::text(200, "done"),
+    }
+}
+
+#[test]
+fn a_client_that_resets_stream_after_stream_loses_the_connection() {
+    let config = H2Config {
+        max_resets: 10,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config.clone(), Script::new(Answer::Hold), &[]);
+    for n in 0..10 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    assert!(s.events.is_empty());
+    assert_eq!(s.script().closed.len(), 10);
+    s.expect_alive();
+    s.get(21, "/");
+    s.send(&wire::rst_stream(21, code::CANCEL));
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 21);
+    assert_eq!(why, "too many streams reset");
+    assert_eq!(s.script().closed.len(), 11);
+    assert!(s.script().held().is_empty());
+
+    // The same all at once, which is how it is done in earnest: a hundred
+    // requests, each taken back in the same breath.
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    let mut bytes = Vec::new();
+    for n in 0..100 {
+        let block = s.block(&get_fields("/"));
+        bytes.extend(wire::headers(1 + 2 * n, &block, true));
+        bytes.extend(wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.send(&bytes);
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 21);
+    assert_eq!(why, "too many streams reset");
+    // The handler was given eleven requests of the hundred, and no more.
+    assert_eq!(s.script().requests.len(), 11);
+    assert_eq!(s.script().closed.len(), 11);
+    assert!(s.events.is_empty());
+}
+
+#[test]
+fn the_count_of_resets_starts_again_after_a_while() {
+    let config = H2Config {
+        max_resets: 10,
+        reset_window: 30 * SECOND,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    let mut stream = 1;
+    for _ in 0..5 {
+        for _ in 0..10 {
+            s.get(stream, "/");
+            s.send(&wire::rst_stream(stream, code::CANCEL));
+            stream += 2;
+        }
+        s.advance(30 * SECOND);
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    // A little less than that long is not long enough.
+    for _ in 0..10 {
+        s.get(stream, "/");
+        s.send(&wire::rst_stream(stream, code::CANCEL));
+        stream += 2;
+    }
+    s.advance(30 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.get(stream, "/");
+    s.send(&wire::rst_stream(stream, code::CANCEL));
+    s.expect_goaway(code::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn resets_that_answer_what_the_client_did_wrong_count_too() {
+    // Requests that are malformed.
+    let config = H2Config {
+        max_resets: 3,
+        ..H2Config::default()
+    };
+    let mut s = Session::open(config.clone());
+    for n in 0..3 {
+        s.request(1 + 2 * n, &[(":method", "GET")], true);
+        s.expect_reset(1 + 2 * n, code::PROTOCOL_ERROR);
+    }
+    s.request(7, &[(":method", "GET")], true);
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 0);
+    assert_eq!(why, "too many streams reset");
+    assert!(s.events.is_empty());
+    assert!(s.script().requests.is_empty());
+
+    // Streams beyond the limit.
+    let mut s = Session::open_with(
+        H2Config {
+            max_concurrent_streams: 1,
+            ..config.clone()
+        },
+        Script::new(Answer::Hold),
+        &[],
+    );
+    s.get(1, "/");
+    for n in 1..4 {
+        s.get(1 + 2 * n, "/");
+        s.expect_reset(1 + 2 * n, code::REFUSED_STREAM);
+    }
+    s.get(9, "/");
+    let (last, _) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 1);
+    assert_eq!(s.script().closed, [1]);
+
+    // Frames on streams that are closed. Each such stream is reset once:
+    // what else arrives for it is dropped, and costs the client nothing.
+    let mut s = Session::open(config);
+    for n in 0..4 {
+        s.get(1 + 2 * n, "/");
+        assert_eq!(s.exchange(1 + 2 * n).status(), 200);
+    }
+    for n in 0..3 {
+        s.send(&wire::data(1 + 2 * n, b"late", false));
+        s.expect_reset(1 + 2 * n, code::STREAM_CLOSED);
+        for _ in 0..10 {
+            s.send(&wire::data(1 + 2 * n, b"later", false));
+        }
+        assert!(s.events.is_empty());
+    }
+    s.send(&wire::data(7, b"late", false));
+    let (last, _) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 7);
+}
+
+#[test]
+fn resets_that_are_the_servers_own_doing_do_not_count() {
+    let mut script = Script::new(Answer::Hold);
+    script.limits = vec![("/small", 1)];
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 2,
+            ..H2Config::default()
+        },
+        script,
+        &[],
+    );
+    // A handler that resets its streams.
+    for n in 0..5 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![HttpOut::Reset {
+            stream: u64::from(1 + 2 * n),
+        }]);
+        s.expect_reset(1 + 2 * n, code::INTERNAL_ERROR);
+    }
+    // Responses that end before their requests do.
+    for n in 5..10 {
+        let mut fields = POST.to_vec();
+        fields[3] = (":path", "/small");
+        fields.push(("content-length", "5"));
+        s.request(1 + 2 * n, &fields, false);
+        let got = s.exchange(1 + 2 * n);
+        assert_eq!(got.status(), 413);
+        assert_eq!(got.reset, Some(code::NO_ERROR));
+    }
+    // Nor does a client's reset of a stream that is closed already.
+    for n in 0..10 {
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    // What is left to the client is what the limit says.
+    for n in 10..12 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.expect_alive();
+    s.get(25, "/");
+    s.send(&wire::rst_stream(25, code::CANCEL));
+    s.expect_goaway(code::ENHANCE_YOUR_CALM);
+}
+
+/// A header block of exactly `length` bytes: a request, and one more field
+/// to make up the length.
+fn block_of(s: &mut Session, length: usize) -> Vec<u8> {
+    let mut block = s.block(&get_fields("/"));
+    // The field takes six bytes more than its value.
+    let value = vec![b'v'; length - block.len() - 6];
+    block.extend(wire::literal(0x00, "x", &value));
+    assert_eq!(block.len(), length);
+    block
+}
+
+#[test]
+fn a_header_block_has_a_limit_however_many_frames_it_comes_in() {
+    let config = H2Config {
+        max_header_block_size: 1_000,
+        ..H2Config::default()
+    };
+    // In one frame: at the limit, and one byte over it.
+    let mut s = Session::open(config.clone());
+    let block = block_of(&mut s, 1_000);
+    s.send(&wire::headers(1, &block, true));
+    assert_eq!(s.exchange(1).status(), 200);
+    let block = block_of(&mut s, 1_001);
+    s.send(&wire::headers(3, &block, true));
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 1);
+    assert_eq!(why, "header block too large");
+    assert_eq!(s.script().requests.len(), 1);
+
+    // In several frames: the same.
+    let mut s = Session::open(config.clone());
+    let block = block_of(&mut s, 1_000);
+    s.send(&wire::headers_start(1, &block[..600], true));
+    s.send(&wire::continuation(1, &block[600..900], false));
+    s.send(&wire::continuation(1, &block[900..], true));
+    assert_eq!(s.exchange(1).status(), 200);
+    let block = block_of(&mut s, 1_001);
+    s.send(&wire::headers_start(3, &block[..600], true));
+    s.send(&wire::continuation(3, &block[600..900], false));
+    assert!(s.events.is_empty());
+    // The block is given up as soon as it is too large, not when it ends.
+    s.send(&wire::continuation(3, &block[900..], false));
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "header block too large");
+
+    // In a great many small frames: the same again.
+    let mut s = Session::open(config);
+    s.send(&wire::headers_start(1, &[0x82], true));
+    let mut bytes = Vec::new();
+    for _ in 0..999 {
+        bytes.extend(wire::continuation(1, &[0x82], false));
+    }
+    s.send(&bytes);
+    assert!(s.events.is_empty());
+    s.send(&wire::continuation(1, &[0x82], false));
+    s.expect_goaway(code::ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn frames_with_nothing_in_them_are_counted() {
+    let config = H2Config {
+        max_empty_frames: 3,
+        ..H2Config::default()
+    };
+    let why = "too many empty frames";
+
+    // DATA frames without data.
+    let mut s = Session::open(config.clone());
+    s.request(1, &POST, false);
+    for _ in 0..3 {
+        s.send(&wire::data(1, &[], false));
+    }
+    assert!(s.events.is_empty());
+    s.send(&wire::data(1, &[], false));
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+
+    // A frame with something in it starts the count again, and the frame
+    // that ends a stream needs nothing in it.
+    let mut s = Session::open(config.clone());
+    s.request(1, &POST, false);
+    for _ in 0..5 {
+        for _ in 0..3 {
+            s.send(&wire::data(1, &[], false));
+        }
+        s.send(&wire::data(1, b"x", false));
+    }
+    s.send(&wire::data(1, &[], true));
+    assert_eq!(s.exchange(1).body, b"xxxxx");
+    for n in 1..10 {
+        s.request(1 + 2 * n, &POST, false);
+        s.send(&wire::data(1 + 2 * n, &[], true));
+        assert_eq!(s.exchange(1 + 2 * n).status(), 200);
+    }
+
+    // Padding is not something in a frame.
+    let mut s = Session::open(config.clone());
+    s.request(1, &POST, false);
+    for _ in 0..3 {
+        s.send(&wire::padded_data(1, &[], 200, false));
+    }
+    assert!(s.events.is_empty());
+    s.send(&wire::padded_data(1, &[], 200, false));
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+
+    // The frames of a header block without any of the block.
+    let mut s = Session::open(config.clone());
+    let block = s.block(&get_fields("/"));
+    s.send(&wire::headers_start(1, &[], true));
+    s.send(&wire::continuation(1, &[], false));
+    s.send(&wire::continuation(1, &[], false));
+    assert!(s.events.is_empty());
+    s.send(&wire::continuation(1, &block, true));
+    assert_eq!(s.exchange(1).status(), 200);
+    s.send(&wire::headers_start(3, &[], true));
+    s.send(&wire::continuation(3, &[], false));
+    s.send(&wire::continuation(3, &[], false));
+    assert!(s.events.is_empty());
+    s.send(&wire::continuation(3, &[], false));
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+
+    // The count is one for the connection, whatever the frames are.
+    let mut s = Session::open(config);
+    s.request(1, &POST, false);
+    s.send(&wire::data(1, &[], false));
+    s.send(&wire::data(1, &[], false));
+    s.send(&wire::headers_start(3, &[], true));
+    assert!(s.events.is_empty());
+    s.send(&wire::continuation(3, &[], false));
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+}
+
+/// Sends `count` copies of a frame that asks for an acknowledgement to a
+/// server whose client reads nothing meanwhile, and then reads everything.
+/// The connection holds twenty bytes that the client has not read.
+fn unread(config: H2Config, frame: &[u8], count: usize) -> Session {
+    let mut s = Session::open(config);
+    s.client.set_window(20);
+    for _ in 0..count {
+        s.write(frame);
+        s.drive();
+    }
+    s.client.set_window(64 * 1024);
+    s.pump();
+    s
+}
+
+#[test]
+fn acknowledgements_that_the_client_leaves_unread_are_bounded() {
+    let config = H2Config {
+        max_queued_ping_acks: 4,
+        max_queued_settings_acks: 4,
+        ..H2Config::default()
+    };
+    let why = "too many acknowledgements left unread";
+
+    // An acknowledgement of a PING is seventeen bytes. The connection
+    // takes the first and three bytes of the second, and four more may
+    // wait.
+    let ping = wire::ping(*b"12345678");
+    let mut s = unread(config.clone(), &ping, 5);
+    for _ in 0..5 {
+        assert_eq!(s.next(), Event::PingAck(*b"12345678"));
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    let mut s = unread(config.clone(), &ping, 6);
+    for _ in 0..6 {
+        assert_eq!(s.next(), Event::PingAck(*b"12345678"));
+    }
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+
+    // An acknowledgement of SETTINGS is nine bytes. The connection takes
+    // two and two bytes of the third.
+    let settings = wire::settings(&[]);
+    let mut s = unread(config.clone(), &settings, 6);
+    for _ in 0..6 {
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    let mut s = unread(config.clone(), &settings, 7);
+    for _ in 0..7 {
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    assert_eq!(s.expect_goaway(code::ENHANCE_YOUR_CALM).1, why);
+
+    // A client that reads what it is sent may ask as often as it likes.
+    let mut s = Session::open(config);
+    for n in 0..1_000u32 {
+        s.send(&wire::ping([n as u8; 8]));
+        assert_eq!(s.next(), Event::PingAck([n as u8; 8]));
+        s.send(&settings);
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    s.expect_alive();
+}
+
+#[test]
+fn a_client_that_does_not_start_in_time_is_let_go() {
+    // Not a byte from the client.
+    let mut s = Session::start(H2Config::default(), Script::new(Answer::Echo));
+    s.pump();
+    assert!(matches!(s.next(), Event::Settings(_)));
+    assert!(matches!(s.next(), Event::WindowUpdate { stream: 0, .. }));
+    assert_eq!(s.next_timeout(), Some(s.now + 10 * SECOND));
+    s.advance(10 * SECOND - 1);
+    assert!(s.events.is_empty());
+    assert!(!s.is_done());
+    s.advance(1);
+    let (last, why) = s.expect_goaway(code::SETTINGS_TIMEOUT);
+    assert_eq!(last, 0);
+    assert_eq!(why, "handshake timed out");
+
+    // Part of the start, sent a while after the connection was made. What
+    // counts is when the whole of it is there.
+    let config = H2Config {
+        handshake_timeout: 3 * SECOND,
+        idle_timeout: 100 * SECOND,
+        ..H2Config::default()
+    };
+    let mut started = PREFACE.to_vec();
+    started.extend_from_slice(&wire::settings(&[])[..5]);
+    for sent in [&PREFACE[..10], PREFACE, &started[..]] {
+        let mut s = Session::start(config.clone(), Script::new(Answer::Echo));
+        s.pump();
+        s.advance(2 * SECOND);
+        s.send(sent);
+        s.events.clear();
+        s.advance(SECOND - 1);
+        assert!(s.events.is_empty());
+        s.advance(1);
+        s.expect_goaway(code::SETTINGS_TIMEOUT);
+    }
+
+    // With the client's SETTINGS the start is over, and what the carrier
+    // waits for next is a request. It does not wait for its own SETTINGS
+    // to be acknowledged.
+    let mut s = Session::start(config, Script::new(Answer::Echo));
+    s.pump();
+    s.advance(2 * SECOND);
+    s.send(PREFACE);
+    s.send(&wire::settings(&[]));
+    assert_eq!(s.next_timeout(), Some(s.now + 100 * SECOND));
+    s.advance(50 * SECOND);
+    s.events.clear();
+    s.get(1, "/");
+    assert_eq!(s.exchange(1).status(), 200);
+}
+
+#[test]
+fn a_connection_with_nothing_open_is_shut_down_after_a_while() {
+    let mut s = Session::open(H2Config::default());
+    assert_eq!(s.advance_to_timeout(), 60 * SECOND);
+    assert_eq!(s.expect_goaway(code::NO_ERROR), (0, String::new()));
+
+    // The wait is for as long as nothing is open, and starts when the
+    // last stream closes. A handler may take as long as it likes.
+    let mut s = Session::open_held();
+    s.advance(50 * SECOND);
+    s.get(1, "/");
+    s.get(3, "/");
+    assert_eq!(s.next_timeout(), None);
+    s.advance(500 * SECOND);
+    s.reply(vec![respond(3)]);
+    assert_eq!(s.exchange(3).status(), 200);
+    s.advance(500 * SECOND);
+    s.reply(vec![respond(1)]);
+    assert_eq!(s.exchange(1).status(), 200);
+    s.advance(60 * SECOND - 1);
+    // A PING shows that the client is there, and is no reason to stay.
+    s.expect_alive();
+    assert!(s.events.is_empty());
+    s.advance(1);
+    assert_eq!(s.expect_goaway(code::NO_ERROR), (3, String::new()));
+}
+
+#[test]
+fn a_request_that_stops_arriving_is_answered_408() {
+    let mut s = Session::open(H2Config::default());
+    s.request(1, &POST, false);
+    s.send(&wire::data(1, b"some", false));
+    s.advance(30 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 408);
+    assert_eq!(got.body, b"request timed out\n");
+    assert!(got.ended);
+    // The client is told to keep the rest.
+    assert_eq!(got.reset, Some(code::NO_ERROR));
+    assert!(s.script().requests.is_empty());
+    s.send(&wire::data(1, b"the rest", true));
+    assert!(s.events.is_empty());
+    s.expect_alive();
+
+    // Every piece of the body gives the request its time again. A frame
+    // without any does not.
+    s.request(3, &POST, false);
+    for _ in 0..5 {
+        s.advance(20 * SECOND);
+        s.send(&wire::data(3, b"x", false));
+    }
+    assert!(s.events.is_empty());
+    s.advance(20 * SECOND);
+    s.send(&wire::data(3, &[], false));
+    s.advance(10 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    assert_eq!(s.exchange(3).status(), 408);
+    assert!(s.script().requests.is_empty());
+
+    // In time is in time.
+    s.request(5, &POST, false);
+    s.advance(30 * SECOND - 1);
+    s.send(&wire::data(5, b"just", true));
+    assert_eq!(s.exchange(5).body, b"just");
+}
+
+#[test]
+fn a_response_the_client_leaves_no_room_for_is_given_up() {
+    // The client allows no data on its streams, and does not change its
+    // mind.
+    let mut s = Session::open_with(
+        H2Config::default(),
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    s.get(1, "/");
+    s.reply(vec![
+        HttpOut::Head {
+            stream: 1,
+            response: HttpResponse::new(200),
+        },
+        HttpOut::Data {
+            stream: 1,
+            data: Bytes::from_static(b"waiting"),
+        },
+    ]);
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 200);
+    assert!(got.data_frames.is_empty());
+    s.advance(30 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    s.expect_reset(1, code::CANCEL);
+    // The handler held the exchange, so it is told.
+    assert_eq!(s.script().closed, [1]);
+    s.expect_alive();
+
+    // After a whole response the handler holds nothing.
+    s.get(3, "/");
+    s.reply(vec![respond(3)]);
+    assert_eq!(s.exchange(3).status(), 200);
+    s.advance(30 * SECOND);
+    s.expect_reset(3, code::CANCEL);
+    assert_eq!(s.script().closed, [1]);
+
+    // Room, however little, gives the response its time again.
+    s.get(5, "/");
+    s.reply(vec![respond(5)]);
+    assert_eq!(s.exchange(5).status(), 200);
+    for _ in 0..3 {
+        s.advance(20 * SECOND);
+        s.grant(5, 1);
+    }
+    let got = s.exchange(5);
+    assert_eq!(got.body, b"don");
+    assert_eq!(got.reset, None);
+    s.advance(30 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    s.expect_reset(5, code::CANCEL);
+
+    // The same when it is the window of the connection that stays shut.
+    let mut s = Session::open_with(
+        H2Config::default(),
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+    );
+    s.get(1, "/");
+    s.reply(vec![HttpOut::Response {
+        stream: 1,
+        response: HttpResponse::new(200).body(vec![0u8; 100_000]),
+    }]);
+    assert_eq!(s.exchange(1).body.len(), 65_535);
+    s.advance(30 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    s.expect_reset(1, code::CANCEL);
+    s.expect_alive();
+}
+
+#[test]
+fn a_header_block_has_to_arrive_in_time() {
+    let mut s = Session::open(H2Config::default());
+    let block = s.block(&get_fields("/"));
+    s.send(&wire::headers_start(1, &block[..5], true));
+    // More of the block does not buy more time: sending it a byte at a
+    // time is the very thing the limit is for.
+    s.advance(20 * SECOND);
+    s.send(&wire::continuation(1, &block[5..7], false));
+    s.advance(10 * SECOND - 1);
+    assert!(s.events.is_empty());
+    s.advance(1);
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 0);
+    assert_eq!(why, "header block timed out");
+    assert!(s.script().requests.is_empty());
+
+    let mut s = Session::open(H2Config::default());
+    let block = s.block(&get_fields("/"));
+    s.send(&wire::headers_start(1, &block[..5], true));
+    s.advance(30 * SECOND - 1);
+    s.send(&wire::continuation(1, &block[5..], true));
+    assert_eq!(s.exchange(1).status(), 200);
+    s.advance(30 * SECOND);
+    s.expect_alive();
+}
+
+#[test]
+fn a_connection_that_takes_nothing_is_given_up() {
+    let config = H2Config {
+        write_timeout: 7 * SECOND,
+        ..H2Config::default()
+    };
+    let gone = Some(CloseReason::Peer {
+        code: 1,
+        reason: Bytes::from_static(b"write timed out"),
+    });
+
+    let mut s = Session::open_with(config.clone(), Script::new(Answer::Hold), &[]);
+    s.get(1, "/");
+    s.get(3, "/");
+    // The connection takes ten bytes of the response, and then no more.
+    s.client.set_window(10);
+    s.deliver(vec![respond(3)]);
+    assert_eq!(s.next_timeout(), Some(s.now + 7 * SECOND));
+    s.now += 7 * SECOND - 1;
+    s.drive();
+    assert!(!s.is_done());
+    s.now += 1;
+    s.drive();
+    assert!(s.is_done());
+    assert_eq!(s.next_timeout(), None);
+    // The exchange that was still open is over, and the handler is told.
+    assert_eq!(s.script().closed, [1]);
+    s.read();
+    assert!(!s.finished);
+    assert_eq!(s.closed, gone);
+
+    // A connection that takes a little now and then is kept, for as long
+    // as it does.
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    s.get(1, "/");
+    s.client.set_window(10);
+    s.deliver(vec![respond(1)]);
+    for _ in 0..5 {
+        s.now += 6 * SECOND;
+        assert_eq!(s.read_up_to(3), 3);
+        s.drive();
+        assert!(!s.is_done());
+    }
+    s.now += 7 * SECOND - 1;
+    s.drive();
+    assert!(!s.is_done());
+    s.now += 1;
+    s.drive();
+    assert!(s.is_done());
+    s.read();
+    assert_eq!(s.closed, gone);
+}
+
+#[test]
+fn a_client_that_does_not_read_is_not_read_from() {
+    let mut s = Session::open_held();
+    s.get(1, "/");
+    // A response head of some 350,000 bytes, of which the connection takes
+    // 65,536 while the client reads nothing.
+    s.deliver(vec![HttpOut::Response {
+        stream: 1,
+        response: HttpResponse::new(200).header("x-large", vec![b'x'; 400_000]),
+    }]);
+    // The next request stays where it is.
+    let block = s.block(&get_fields("/second"));
+    s.write(&wire::headers(3, &block, true));
+    s.drive();
+    assert_eq!(s.script().requests.len(), 1);
+    // When the client reads, it is read from again.
+    s.pump();
+    assert_eq!(s.script().requests.len(), 2);
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.header("x-large").map(str::len), Some(400_000));
+    assert!(got.head_frames[0] > 16);
+    assert!(s.events.is_empty());
+}
+
+#[test]
+fn only_so_many_closed_streams_are_remembered() {
+    let script = Script::with(|stream, _| vec![HttpOut::Reset { stream }]);
+    let mut s = Session::open_with(H2Config::default(), script, &[]);
+    for n in 0..300 {
+        s.get(1 + 2 * n, "/");
+        s.expect_reset(1 + 2 * n, code::INTERNAL_ERROR);
+    }
+    // The carrier closed these streams itself. The client may not have
+    // known when it sent what arrives for them now, so that is dropped.
+    s.send(&wire::data(599, b"late", false));
+    s.send(&wire::data(89, b"late", false));
+    assert!(s.events.is_empty());
+    // That is remembered for the last 256 streams. One closed longer ago
+    // is simply closed.
+    s.send(&wire::data(87, b"late", false));
+    s.expect_reset(87, code::STREAM_CLOSED);
+    s.send(&wire::data(1, b"late", false));
+    s.expect_reset(1, code::STREAM_CLOSED);
+    s.expect_alive();
+}

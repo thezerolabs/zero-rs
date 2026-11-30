@@ -1,0 +1,16 @@
+[package]
+name = "zero-rs-io"
+description = "zero-rs: the only layer that touches the disk and the clock, with a simulated backend that injects crashes and faults."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-base.workspace = true
+zr-core.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"

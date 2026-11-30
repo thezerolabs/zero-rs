@@ -1,0 +1,1208 @@
+//! The request handler: runs bindings against the gateway.
+//!
+//! A [`GatewayHandler`] belongs to one connection. A framing layer hands it
+//! each complete request; it finds the binding for the request in the
+//! [`Router`], asks the binding what to do, and does it:
+//!
+//! * a response is sent;
+//! * a message, or a blob to store or load, goes to the gateway, and the
+//!   binding is asked again when the reply arrives, or at once if the
+//!   gateway refuses;
+//! * a subscription is streamed as server-sent events;
+//! * a WebSocket is accepted and its session run.
+//!
+//! Two kinds of request never reach a binding: one for a path no binding
+//! handles is answered 404, and a `CONNECT` that does not ask for a
+//! WebSocket, whether it names another protocol or none, is answered 501.
+//!
+//! The handler owns the connection's gateway request ids. Every message it
+//! submits gets the next id from one counter, whichever exchange it belongs
+//! to, and a table says where the replies to each open id go. A WebSocket
+//! session numbers its own requests; the handler maps those numbers to
+//! connection-wide ids on the way in and back again on the way out, so any
+//! number of WebSockets and ordinary requests can share one HTTP/2 or HTTP/3
+//! connection.
+//!
+//! Both tables are bounded by [`WebLimits`]. A reply for an id or an exchange
+//! the handler has forgotten is dropped without a word.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use zr_core::{Nanos, Refusal, RefusalCode};
+use zr_gateway::{ConnInfo, Dispatch, Kind, Message, Outbound, Reply, RequestId};
+use zr_http::{
+    HttpBinding, HttpHandler, HttpOut, HttpRequest, HttpResponse, State, Step, Version, WsAction,
+    WsSession,
+};
+
+use crate::error::{error_body, error_response, refusal_name, refusal_response};
+use crate::router::Router;
+use crate::sse;
+use crate::ws::{self, Received, ServerSocket};
+
+const SECOND: Nanos = 1_000_000_000;
+
+/// How many times in a row the gateway may refuse the steps of one exchange,
+/// or the requests one WebSocket message leads to, before the handler gives
+/// up on a binding or session that keeps asking.
+const MAX_REFUSALS: usize = 1024;
+
+/// Limits and settings of one connection's handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebLimits {
+    /// The largest request body accepted, in bytes, where the binding names
+    /// no limit of its own, and for a request no binding handles.
+    pub max_body: usize,
+    /// The most exchanges that may be open at once: requests waiting for the
+    /// gateway, event streams and WebSockets. While the table is full a
+    /// further one is answered 503.
+    pub max_exchanges: usize,
+    /// The most gateway requests that may be open at once on the connection:
+    /// one for each waiting request and event stream, and one for each
+    /// request and subscription a WebSocket has open. While the table is
+    /// full a further one is refused as overloaded.
+    pub max_requests: usize,
+    /// The largest WebSocket message accepted from a client, in bytes. A
+    /// larger one closes the WebSocket with code 1009.
+    pub max_ws_message: usize,
+    /// How often an event stream is sent a comment and a WebSocket a ping,
+    /// so that an idle one is not taken for a dead one and a dead one is
+    /// noticed. Zero turns this off.
+    pub keep_alive: Nanos,
+}
+
+impl Default for WebLimits {
+    /// A 1 MiB body, 1024 open exchanges, 4096 open gateway requests, 1 MiB
+    /// WebSocket messages and a keep-alive every 15 seconds.
+    fn default() -> WebLimits {
+        WebLimits {
+            max_body: 1024 * 1024,
+            max_exchanges: 1024,
+            max_requests: 4096,
+            max_ws_message: ws::DEFAULT_MAX_MESSAGE,
+            keep_alive: 15 * SECOND,
+        }
+    }
+}
+
+/// The response to a request for a WebSocket resource that did not ask to
+/// open a WebSocket.
+///
+/// Over HTTP/1.1 that is 426 with `upgrade: websocket`. HTTP/2 and HTTP/3
+/// have no upgrade, so there it is 405 with `allow: CONNECT`.
+pub fn upgrade_required(version: Version) -> HttpResponse {
+    if version == Version::H1 {
+        error_response(426, "upgraderequired", "this resource is a WebSocket")
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+    } else {
+        error_response(
+            405,
+            "methodnotallowed",
+            "this resource is a WebSocket: open it with an extended CONNECT",
+        )
+        .header("allow", "CONNECT")
+    }
+}
+
+/// Where the replies to one open gateway request go.
+#[derive(Copy, Clone, Debug)]
+struct Route {
+    /// The exchange that opened the request.
+    stream: u64,
+    /// The id a WebSocket session knows the request by. Unused otherwise.
+    local: RequestId,
+}
+
+/// What an exchange remembers of the request that began it.
+struct Origin {
+    /// The HTTP version it arrived over.
+    version: Version,
+    /// Whether it arrived as early data.
+    early: bool,
+    /// The fields of a WebSocket opening handshake, if it asked for one.
+    handshake: Option<Handshake>,
+}
+
+/// The fields of a WebSocket opening handshake.
+struct Handshake {
+    /// Whether the client named version 13. `None` if it named no version.
+    version_13: Option<bool>,
+    /// The `sec-websocket-key`, if there is exactly one and it is valid.
+    key: Option<String>,
+    /// The values of the `sec-websocket-protocol` fields.
+    protocols: Vec<Bytes>,
+}
+
+impl Origin {
+    fn of(request: &HttpRequest) -> Origin {
+        let handshake = request.wants_websocket().then(|| {
+            let mut versions = request.headers.get_all("sec-websocket-version");
+            let version_13 = match (versions.next(), versions.next()) {
+                (None, _) => None,
+                (Some(version), None) => Some(version.trim_ascii() == b"13"),
+                (Some(_), Some(_)) => Some(false),
+            };
+            let mut keys = request.headers.get_all("sec-websocket-key");
+            let key = match (keys.next(), keys.next()) {
+                (Some(key), None) => std::str::from_utf8(key)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|key| ws::is_valid_key(key))
+                    .map(str::to_string),
+                _ => None,
+            };
+            let protocols = request
+                .headers
+                .get_all("sec-websocket-protocol")
+                .cloned()
+                .collect();
+            Handshake {
+                version_13,
+                key,
+                protocols,
+            }
+        });
+        Origin {
+            version: request.version,
+            early: request.early,
+            handshake,
+        }
+    }
+}
+
+/// Decides a WebSocket opening handshake: the response that accepts the
+/// tunnel, or the response that turns the request down.
+fn accept(origin: &Origin, subprotocol: Option<&str>) -> Result<HttpResponse, HttpResponse> {
+    let h1 = origin.version == Version::H1;
+    let Some(handshake) = &origin.handshake else {
+        return Err(upgrade_required(origin.version));
+    };
+    if origin.early {
+        // Nothing says which of the frames that follow were early data too,
+        // so the client is asked to come back when the handshake is done.
+        return Err(error_response(
+            425,
+            "tooearly",
+            "a WebSocket cannot be opened in early data",
+        ));
+    }
+    // RFC 8441 leaves the version field in place for HTTP/2, but clients
+    // that leave it out there are let in; over HTTP/1.1 it is required.
+    if !handshake.version_13.unwrap_or(!h1) {
+        let detail = "only version 13 of the WebSocket protocol is supported";
+        let response = if h1 {
+            error_response(426, "upgraderequired", detail)
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+        } else {
+            error_response(400, "badmessage", detail)
+        };
+        return Err(response.header("sec-websocket-version", "13"));
+    }
+    let mut response = if h1 {
+        let Some(key) = &handshake.key else {
+            return Err(error_response(
+                400,
+                "badmessage",
+                "sec-websocket-key must be one 16-byte value in base64",
+            ));
+        };
+        HttpResponse::new(101)
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("sec-websocket-accept", ws::accept_key(key))
+    } else {
+        HttpResponse::new(200)
+    };
+    if let Some(name) = subprotocol {
+        let offered = handshake
+            .protocols
+            .iter()
+            .flat_map(|value| value.split(|&b| b == b','))
+            .any(|offer| offer.trim_ascii() == name.as_bytes());
+        if offered {
+            response = response.header("sec-websocket-protocol", name.to_string());
+        }
+    }
+    Ok(response)
+}
+
+/// A subscription the handler has to end when its exchange goes away.
+struct Subscription {
+    /// The key subscribed to.
+    key: Bytes,
+    /// The credential the subscribe carried, sent again with the
+    /// unsubscribe.
+    credential: Bytes,
+    /// Whether an unsubscribe is already on its way.
+    ending: bool,
+}
+
+impl Subscription {
+    fn of(message: &Message) -> Subscription {
+        Subscription {
+            key: message.key.clone(),
+            credential: message.credential.clone(),
+            ending: false,
+        }
+    }
+
+    /// The message that ends the subscription opened with `request`.
+    fn end(&self, request: RequestId) -> Message {
+        Message::unsubscribe(request, self.key.clone()).with_credential(self.credential.clone())
+    }
+}
+
+/// An exchange that is waiting for the reply to a step of its binding.
+struct Call {
+    binding: Arc<dyn HttpBinding>,
+    state: State,
+    /// The gateway request the reply will carry.
+    request: RequestId,
+    origin: Origin,
+    /// Set if the step submitted a subscribe, so that a subscription the
+    /// binding has no way to keep is ended again.
+    subscription: Option<Subscription>,
+}
+
+/// A subscription streamed as server-sent events.
+struct Events {
+    /// The gateway request of the subscribe.
+    request: RequestId,
+    subscription: Subscription,
+    /// Whether the response has begun.
+    started: bool,
+}
+
+/// An open WebSocket.
+struct Socket {
+    socket: ServerSocket,
+    session: Box<dyn WsSession>,
+    /// The gateway request behind each request the session has open, by the
+    /// session's own id.
+    open: BTreeMap<RequestId, RequestId>,
+    /// The subscriptions the session has open, by gateway request.
+    subscriptions: BTreeMap<RequestId, Subscription>,
+}
+
+/// One open exchange.
+enum Exchange {
+    Call(Call),
+    Events(Events),
+    Socket(Box<Socket>),
+}
+
+/// The refusal for a full table.
+fn too_many() -> Refusal {
+    Refusal {
+        code: RefusalCode::Overloaded,
+        retry_after_ms: 1000,
+        detail: "too many requests are open on this connection".to_string(),
+    }
+}
+
+/// Handles the HTTP requests of one connection by running bindings against
+/// the gateway.
+///
+/// It works unchanged under HTTP/1.1, HTTP/2 and HTTP/3: the framing layer
+/// is the only thing that differs.
+pub struct GatewayHandler {
+    router: Arc<Router>,
+    limits: WebLimits,
+    conn: ConnInfo,
+    /// The last gateway request id handed out.
+    last_request: RequestId,
+    /// Where the replies to each open gateway request go.
+    requests: BTreeMap<RequestId, Route>,
+    /// The open exchanges, by stream.
+    exchanges: BTreeMap<u64, Exchange>,
+    /// How many of the open exchanges are event streams or WebSockets.
+    long_lived: usize,
+    /// When the next keep-alive is due. `None` until `tick` has been told
+    /// the time since the first long-lived exchange opened.
+    keep_alive_at: Option<Nanos>,
+}
+
+impl GatewayHandler {
+    /// A handler for one connection.
+    ///
+    /// `conn` describes the connection; bindings are shown it with each
+    /// request.
+    pub fn new(router: Arc<Router>, limits: WebLimits, conn: ConnInfo) -> GatewayHandler {
+        GatewayHandler {
+            router,
+            limits,
+            conn,
+            last_request: 0,
+            requests: BTreeMap::new(),
+            exchanges: BTreeMap::new(),
+            long_lived: 0,
+            keep_alive_at: None,
+        }
+    }
+
+    /// The number of open exchanges: requests waiting for the gateway, event
+    /// streams and WebSockets.
+    pub fn open_exchanges(&self) -> usize {
+        self.exchanges.len()
+    }
+
+    /// The number of gateway requests that are open on the connection.
+    pub fn open_requests(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// The next gateway request id.
+    fn next_request(&mut self) -> RequestId {
+        loop {
+            self.last_request = self.last_request.wrapping_add(1);
+            if !self.requests.contains_key(&self.last_request) {
+                return self.last_request;
+            }
+        }
+    }
+
+    /// Takes a gateway request id for an exchange that is about to wait on
+    /// the gateway, if both tables have room.
+    fn reserve(&mut self, stream: u64) -> Result<RequestId, Refusal> {
+        if self.exchanges.len() >= self.limits.max_exchanges
+            || self.requests.len() >= self.limits.max_requests
+        {
+            return Err(too_many());
+        }
+        let request = self.next_request();
+        self.requests.insert(request, Route { stream, local: 0 });
+        Ok(request)
+    }
+
+    /// Counts one more event stream or WebSocket.
+    fn long_lived_opened(&mut self) {
+        self.long_lived += 1;
+    }
+
+    /// Counts one event stream or WebSocket less.
+    fn long_lived_closed(&mut self) {
+        self.long_lived = self.long_lived.saturating_sub(1);
+        if self.long_lived == 0 {
+            self.keep_alive_at = None;
+        }
+    }
+
+    /// Carries out a step of an exchange, and the steps that follow it for
+    /// as long as the gateway refuses at once.
+    fn advance(
+        &mut self,
+        stream: u64,
+        binding: Arc<dyn HttpBinding>,
+        mut step: Step,
+        origin: Origin,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        for _ in 0..MAX_REFUSALS {
+            let (state, asked) = match step {
+                Step::Respond(response) => {
+                    out.push(HttpOut::Response { stream, response });
+                    return;
+                }
+                Step::Events { message } => {
+                    self.open_events(stream, message, &origin, gateway, out);
+                    return;
+                }
+                Step::WebSocket { session } => {
+                    self.open_socket(stream, session, &origin, out);
+                    return;
+                }
+                Step::Submit { mut message, state } => {
+                    let asked = self.reserve(stream).and_then(|request| {
+                        message.request = request;
+                        message.early |= origin.early;
+                        let subscription =
+                            (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
+                        match gateway.submit(message) {
+                            Ok(()) => Ok((request, subscription)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
+                            }
+                        }
+                    });
+                    (state, asked)
+                }
+                Step::StoreBlob { data, state } => {
+                    let asked = self.reserve(stream).and_then(|request| {
+                        match gateway.store_blob(request, data) {
+                            Ok(()) => Ok((request, None)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
+                            }
+                        }
+                    });
+                    (state, asked)
+                }
+                Step::LoadBlob { blob, state } => {
+                    let asked = self.reserve(stream).and_then(|request| {
+                        match gateway.load_blob(request, blob) {
+                            Ok(()) => Ok((request, None)),
+                            Err(refusal) => {
+                                self.requests.remove(&request);
+                                Err(refusal)
+                            }
+                        }
+                    });
+                    (state, asked)
+                }
+            };
+            match asked {
+                Ok((request, subscription)) => {
+                    let call = Call {
+                        binding,
+                        state,
+                        request,
+                        origin,
+                        subscription,
+                    };
+                    self.exchanges.insert(stream, Exchange::Call(call));
+                    return;
+                }
+                Err(refusal) => step = binding.resume(state, Reply::Refused(refusal)),
+            }
+        }
+        let response = error_response(
+            500,
+            "internal",
+            "the request was given up after too many refusals in a row",
+        );
+        out.push(HttpOut::Response { stream, response });
+    }
+
+    /// Opens the subscription behind an event stream.
+    fn open_events(
+        &mut self,
+        stream: u64,
+        mut message: Message,
+        origin: &Origin,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        if message.kind != Kind::Subscribe {
+            let response = error_response(500, "internal", "an event stream needs a subscription");
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        let asked = self.reserve(stream).and_then(|request| {
+            message.request = request;
+            message.early |= origin.early;
+            let subscription = Subscription::of(&message);
+            match gateway.submit(message) {
+                Ok(()) => Ok((request, subscription)),
+                Err(refusal) => {
+                    self.requests.remove(&request);
+                    Err(refusal)
+                }
+            }
+        });
+        match asked {
+            Ok((request, subscription)) => {
+                let events = Events {
+                    request,
+                    subscription,
+                    started: false,
+                };
+                self.exchanges.insert(stream, Exchange::Events(events));
+                self.long_lived_opened();
+            }
+            Err(refusal) => {
+                out.push(HttpOut::Response {
+                    stream,
+                    response: refusal_response(&refusal),
+                });
+            }
+        }
+    }
+
+    /// Answers a WebSocket opening handshake and, if it is accepted, starts
+    /// the tunnel.
+    fn open_socket(
+        &mut self,
+        stream: u64,
+        session: Box<dyn WsSession>,
+        origin: &Origin,
+        out: &mut Vec<HttpOut>,
+    ) {
+        let response = match accept(origin, session.subprotocol()) {
+            Ok(response) => response,
+            Err(response) => {
+                out.push(HttpOut::Response { stream, response });
+                return;
+            }
+        };
+        if self.exchanges.len() >= self.limits.max_exchanges {
+            out.push(HttpOut::Response {
+                stream,
+                response: refusal_response(&too_many()),
+            });
+            return;
+        }
+        out.push(HttpOut::Tunnel { stream, response });
+        let socket = Socket {
+            socket: ServerSocket::new(self.limits.max_ws_message),
+            session,
+            open: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+        };
+        self.exchanges
+            .insert(stream, Exchange::Socket(Box::new(socket)));
+        self.long_lived_opened();
+    }
+
+    /// Gives a waiting exchange the reply to its last step.
+    fn call_reply(
+        &mut self,
+        stream: u64,
+        call: Call,
+        request: RequestId,
+        reply: Reply,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        self.requests.remove(&request);
+        if call.request != request {
+            self.exchanges.insert(stream, Exchange::Call(call));
+            return;
+        }
+        let Call {
+            binding,
+            state,
+            origin,
+            subscription,
+            ..
+        } = call;
+        if let Some(subscription) = subscription.filter(|_| !reply.is_final()) {
+            // A step that is answered once cannot keep a subscription open.
+            let _ = gateway.submit(subscription.end(request));
+        }
+        let step = binding.resume(state, reply);
+        self.advance(stream, binding, step, origin, gateway, out);
+    }
+
+    /// Turns a reply for an event stream into events.
+    fn events_reply(
+        &mut self,
+        stream: u64,
+        mut events: Events,
+        reply: Reply,
+        out: &mut Vec<HttpOut>,
+    ) {
+        let mut data = Vec::new();
+        let (over, failure) = match reply {
+            Reply::Subscribed { .. } => (false, None),
+            Reply::Push { position, body, .. } => {
+                sse::push(&mut data, position, &body);
+                (false, None)
+            }
+            Reply::Lagged { position, .. } => {
+                sse::lagged(&mut data, position);
+                (true, None)
+            }
+            Reply::Refused(refusal) => {
+                let body = error_body(refusal_name(refusal.code), &refusal.detail);
+                sse::event(&mut data, None, "refused", body.as_bytes());
+                (true, Some(refusal_response(&refusal)))
+            }
+            _ => {
+                let detail = "the subscription ended before it began";
+                (true, Some(error_response(500, "internal", detail)))
+            }
+        };
+        match failure {
+            // Nothing has been sent yet, so the failure can still be an
+            // ordinary response.
+            Some(response) if !events.started => {
+                out.push(HttpOut::Response { stream, response });
+            }
+            _ => {
+                if !events.started {
+                    events.started = true;
+                    let response = sse::response_head().body(data);
+                    out.push(HttpOut::Head { stream, response });
+                } else if !data.is_empty() {
+                    out.push(HttpOut::Data {
+                        stream,
+                        data: data.into(),
+                    });
+                }
+                if over {
+                    out.push(HttpOut::End { stream });
+                }
+            }
+        }
+        if over {
+            self.requests.remove(&events.request);
+            self.long_lived_closed();
+        } else {
+            self.exchanges.insert(stream, Exchange::Events(events));
+        }
+    }
+
+    /// Gives a WebSocket session a reply or a push for one of its requests.
+    #[allow(clippy::too_many_arguments)]
+    fn socket_reply(
+        &mut self,
+        stream: u64,
+        mut socket: Box<Socket>,
+        request: RequestId,
+        local: RequestId,
+        reply: Reply,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        if reply.is_final() {
+            self.requests.remove(&request);
+            socket.open.remove(&local);
+            socket.subscriptions.remove(&request);
+        }
+        let mut actions = Vec::new();
+        socket.session.on_outbound(
+            Outbound {
+                request: local,
+                reply,
+            },
+            &mut actions,
+        );
+        let mut frames = Vec::new();
+        let closed = self.perform(stream, &mut socket, actions, gateway, &mut frames);
+        self.settle_socket(stream, socket, frames, closed, gateway, out);
+    }
+
+    /// Carries out what a WebSocket session asked for. Frames for the client
+    /// are appended to `frames`. Returns true if the WebSocket was closed.
+    fn perform(
+        &mut self,
+        stream: u64,
+        socket: &mut Socket,
+        actions: Vec<WsAction>,
+        gateway: &mut dyn Dispatch,
+        frames: &mut Vec<u8>,
+    ) -> bool {
+        let mut queue: VecDeque<WsAction> = actions.into();
+        let mut answers = Vec::new();
+        let mut refusals = 0;
+        while let Some(action) = queue.pop_front() {
+            match action {
+                WsAction::Send { data, binary } => {
+                    if !binary && std::str::from_utf8(&data).is_err() {
+                        let reason = "the server produced text that is not UTF-8";
+                        socket
+                            .socket
+                            .close(ws::close::INTERNAL_ERROR, reason, frames);
+                        return true;
+                    }
+                    socket.socket.send(&data, binary, frames);
+                }
+                WsAction::Close { code, reason } => {
+                    socket.socket.close(code, &reason, frames);
+                    return true;
+                }
+                WsAction::Submit(message) => {
+                    let local = message.request;
+                    let Err(refusal) = self.submit_for(stream, socket, message, gateway) else {
+                        continue;
+                    };
+                    refusals += 1;
+                    if refusals > MAX_REFUSALS {
+                        let reason = "too many refused requests";
+                        socket
+                            .socket
+                            .close(ws::close::INTERNAL_ERROR, reason, frames);
+                        return true;
+                    }
+                    // The session hears of the refusal at once, and what it
+                    // asks for in return is done before anything else.
+                    let refused = Outbound {
+                        request: local,
+                        reply: Reply::Refused(refusal),
+                    };
+                    socket.session.on_outbound(refused, &mut answers);
+                    for answer in answers.drain(..).rev() {
+                        queue.push_front(answer);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Hands a WebSocket session's message to the gateway under a
+    /// connection-wide request id. An error is the refusal the session is to
+    /// be given at once.
+    fn submit_for(
+        &mut self,
+        stream: u64,
+        socket: &mut Socket,
+        mut message: Message,
+        gateway: &mut dyn Dispatch,
+    ) -> Result<(), Refusal> {
+        let local = message.request;
+        if message.kind == Kind::Unsubscribe {
+            // An unsubscribe names the subscribe it ends, so it travels
+            // under that subscribe's id, and to the key that was subscribed.
+            let found = socket.open.get(&local).and_then(|request| {
+                socket
+                    .subscriptions
+                    .get_mut(request)
+                    .map(|subscription| (*request, subscription))
+            });
+            let Some((request, subscription)) = found else {
+                let detail = "no subscription is open with this request id";
+                return Err(Refusal::new(RefusalCode::NotFound, detail));
+            };
+            message.request = request;
+            message.key = subscription.key.clone();
+            gateway.submit(message)?;
+            subscription.ending = true;
+            return Ok(());
+        }
+        if socket.open.contains_key(&local) {
+            let detail = "a request with this id is still open";
+            return Err(Refusal::new(RefusalCode::BadMessage, detail));
+        }
+        if self.requests.len() >= self.limits.max_requests {
+            return Err(too_many());
+        }
+        let request = self.next_request();
+        message.request = request;
+        let subscription = (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
+        gateway.submit(message)?;
+        self.requests.insert(request, Route { stream, local });
+        socket.open.insert(local, request);
+        if let Some(subscription) = subscription {
+            socket.subscriptions.insert(request, subscription);
+        }
+        Ok(())
+    }
+
+    /// Sends what a turn of a WebSocket produced, then keeps the WebSocket
+    /// or, if it was closed, lets go of it.
+    fn settle_socket(
+        &mut self,
+        stream: u64,
+        socket: Box<Socket>,
+        frames: Vec<u8>,
+        closed: bool,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        if !frames.is_empty() {
+            out.push(HttpOut::Data {
+                stream,
+                data: frames.into(),
+            });
+        }
+        if closed {
+            out.push(HttpOut::End { stream });
+            self.release_socket(&socket, gateway);
+        } else {
+            self.exchanges.insert(stream, Exchange::Socket(socket));
+        }
+    }
+
+    /// Forgets a WebSocket's open requests and ends its subscriptions.
+    fn release_socket(&mut self, socket: &Socket, gateway: &mut dyn Dispatch) {
+        for (request, subscription) in &socket.subscriptions {
+            if !subscription.ending {
+                let _ = gateway.submit(subscription.end(*request));
+            }
+        }
+        for request in socket.open.values() {
+            self.requests.remove(request);
+        }
+        self.long_lived_closed();
+    }
+}
+
+impl HttpHandler for GatewayHandler {
+    fn body_limit(&self, head: &HttpRequest) -> usize {
+        self.router
+            .route(head)
+            .and_then(|binding| binding.body_limit(head))
+            .unwrap_or(self.limits.max_body)
+    }
+
+    fn request(
+        &mut self,
+        stream: u64,
+        request: HttpRequest,
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        // A stream names one exchange. If a framing layer uses a name again,
+        // the exchange that had it is over.
+        if self.exchanges.contains_key(&stream) {
+            self.stream_closed(stream, gateway);
+        }
+        let connect = request.method.as_ref() == b"CONNECT" || !request.protocol.is_empty();
+        if connect && !request.wants_websocket() {
+            // A CONNECT to another host, or an extended CONNECT for a
+            // protocol other than WebSocket. No binding can serve either, so
+            // both are turned away here, with the status RFC 9220 section 3
+            // asks for.
+            let response = error_response(
+                501,
+                refusal_name(RefusalCode::Unsupported),
+                "CONNECT can open only a WebSocket here",
+            );
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        let Some(binding) = self.router.route(&request).cloned() else {
+            let response = error_response(404, "notfound", "no such resource");
+            out.push(HttpOut::Response { stream, response });
+            return;
+        };
+        let origin = Origin::of(&request);
+        let step = binding.start(request, &self.conn);
+        self.advance(stream, binding, step, origin, gateway, out);
+    }
+
+    fn tunnel_data(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        gateway: &mut dyn Dispatch,
+        out: &mut Vec<HttpOut>,
+    ) {
+        let mut socket = match self.exchanges.remove(&stream) {
+            Some(Exchange::Socket(socket)) => socket,
+            Some(other) => {
+                self.exchanges.insert(stream, other);
+                return;
+            }
+            None => return,
+        };
+        let mut input = data;
+        let mut frames = Vec::new();
+        let mut closed = false;
+        while !closed && !input.is_empty() {
+            match socket.socket.receive(&mut input, &mut frames) {
+                None => break,
+                Some(Received::Message { data, binary }) => {
+                    let mut actions = Vec::new();
+                    socket.session.on_message(data, binary, &mut actions);
+                    closed = self.perform(stream, &mut socket, actions, gateway, &mut frames);
+                }
+                Some(Received::Closed { .. }) => closed = true,
+            }
+        }
+        self.settle_socket(stream, socket, frames, closed, gateway, out);
+    }
+
+    fn stream_closed(&mut self, stream: u64, gateway: &mut dyn Dispatch) {
+        match self.exchanges.remove(&stream) {
+            None => {}
+            Some(Exchange::Call(call)) => {
+                self.requests.remove(&call.request);
+                if let Some(subscription) = &call.subscription {
+                    let _ = gateway.submit(subscription.end(call.request));
+                }
+            }
+            Some(Exchange::Events(events)) => {
+                self.requests.remove(&events.request);
+                let _ = gateway.submit(events.subscription.end(events.request));
+                self.long_lived_closed();
+            }
+            Some(Exchange::Socket(socket)) => self.release_socket(&socket, gateway),
+        }
+    }
+
+    fn outbound(&mut self, outbound: Outbound, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
+        let Outbound { request, reply } = outbound;
+        let Some(route) = self.requests.get(&request).copied() else {
+            return;
+        };
+        let stream = route.stream;
+        match self.exchanges.remove(&stream) {
+            None => {
+                self.requests.remove(&request);
+            }
+            Some(Exchange::Call(call)) => {
+                self.call_reply(stream, call, request, reply, gateway, out);
+            }
+            Some(Exchange::Events(events)) => self.events_reply(stream, events, reply, out),
+            Some(Exchange::Socket(socket)) => {
+                self.socket_reply(stream, socket, request, route.local, reply, gateway, out);
+            }
+        }
+    }
+
+    fn tick(&mut self, now: Nanos, _gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
+        if self.long_lived == 0 || self.limits.keep_alive == 0 {
+            self.keep_alive_at = None;
+            return;
+        }
+        if let Some(at) = self.keep_alive_at {
+            if now < at {
+                return;
+            }
+            for (&stream, exchange) in self.exchanges.iter_mut() {
+                match exchange {
+                    Exchange::Events(events) if events.started => {
+                        let data = Bytes::from_static(sse::KEEP_ALIVE);
+                        out.push(HttpOut::Data { stream, data });
+                    }
+                    Exchange::Socket(socket) => {
+                        let mut frame = Vec::new();
+                        socket.socket.ping(b"", &mut frame);
+                        if !frame.is_empty() {
+                            out.push(HttpOut::Data {
+                                stream,
+                                data: frame.into(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The first call only learns the time: the handler is not told it
+        // when an exchange opens.
+        self.keep_alive_at = Some(now.saturating_add(self.limits.keep_alive));
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.long_lived == 0 || self.limits.keep_alive == 0 {
+            return None;
+        }
+        // Zero asks for a call as soon as possible, to learn the time.
+        Some(self.keep_alive_at.unwrap_or(0))
+    }
+}
+
+impl fmt::Debug for GatewayHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayHandler")
+            .field("conn", &self.conn.id)
+            .field("exchanges", &self.exchanges.len())
+            .field("requests", &self.requests.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upgrade(version: Version, fields: &[(&'static str, &'static str)]) -> Origin {
+        let mut request = HttpRequest::new(version, "GET", "/ws");
+        request.protocol = Bytes::from_static(b"websocket");
+        for (name, value) in fields {
+            request.headers.push(*name, *value);
+        }
+        Origin::of(&request)
+    }
+
+    const KEY: (&str, &str) = ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    const V13: (&str, &str) = ("sec-websocket-version", "13");
+
+    fn status(result: &Result<HttpResponse, HttpResponse>) -> (bool, u16) {
+        match result {
+            Ok(response) => (true, response.status),
+            Err(response) => (false, response.status),
+        }
+    }
+
+    #[test]
+    fn the_opening_handshake_of_rfc_6455_section_1_3() {
+        let origin = upgrade(
+            Version::H1,
+            &[KEY, V13, ("sec-websocket-protocol", "chat, superchat")],
+        );
+        let response = accept(&origin, Some("chat")).unwrap();
+        assert_eq!(response.status, 101);
+        assert_eq!(response.headers.get_str("upgrade"), Some("websocket"));
+        assert_eq!(response.headers.get_str("connection"), Some("Upgrade"));
+        assert_eq!(
+            response.headers.get_str("sec-websocket-accept"),
+            Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        );
+        assert_eq!(
+            response.headers.get_str("sec-websocket-protocol"),
+            Some("chat")
+        );
+        assert!(response.body.is_empty());
+    }
+
+    #[test]
+    fn a_subprotocol_is_confirmed_only_if_it_was_offered() {
+        let named = |fields: &[(&'static str, &'static str)], name: Option<&str>| {
+            let response = accept(&upgrade(Version::H1, fields), name).unwrap();
+            response
+                .headers
+                .get_str("sec-websocket-protocol")
+                .map(str::to_string)
+        };
+        let offer = ("sec-websocket-protocol", "a,zr.v1 ,  b");
+        assert_eq!(
+            named(&[KEY, V13, offer], Some("zr.v1")),
+            Some("zr.v1".to_string())
+        );
+        assert_eq!(named(&[KEY, V13, offer], Some("b")), Some("b".to_string()));
+        assert_eq!(named(&[KEY, V13, offer], Some("zr")), None);
+        assert_eq!(named(&[KEY, V13, offer], None), None);
+        assert_eq!(named(&[KEY, V13], Some("zr.v1")), None);
+        // Offers may come in several fields.
+        let two = [
+            KEY,
+            V13,
+            ("sec-websocket-protocol", "a"),
+            ("sec-websocket-protocol", "zr.v1"),
+        ];
+        assert_eq!(named(&two, Some("zr.v1")), Some("zr.v1".to_string()));
+    }
+
+    #[test]
+    fn the_version_must_be_13() {
+        for fields in [
+            vec![KEY],
+            vec![KEY, ("sec-websocket-version", "8")],
+            vec![KEY, ("sec-websocket-version", "13, 8")],
+            vec![KEY, V13, V13],
+            vec![KEY, ("sec-websocket-version", "")],
+        ] {
+            let response = accept(&upgrade(Version::H1, &fields), None).unwrap_err();
+            assert_eq!(response.status, 426, "{fields:?}");
+            assert_eq!(
+                response.headers.get_str("sec-websocket-version"),
+                Some("13")
+            );
+            assert_eq!(response.headers.get_str("upgrade"), Some("websocket"));
+            assert_eq!(response.headers.get_str("connection"), Some("Upgrade"));
+        }
+        let padded = upgrade(Version::H1, &[KEY, ("sec-websocket-version", " 13 ")]);
+        assert_eq!(status(&accept(&padded, None)), (true, 101));
+    }
+
+    #[test]
+    fn the_key_must_be_one_valid_value() {
+        for fields in [
+            vec![V13],
+            vec![V13, ("sec-websocket-key", "")],
+            vec![V13, ("sec-websocket-key", "c2hvcnQ=")],
+            vec![V13, ("sec-websocket-key", "not base64 at all!!!!!!!")],
+            vec![V13, KEY, KEY],
+        ] {
+            let response = accept(&upgrade(Version::H1, &fields), None).unwrap_err();
+            assert_eq!(response.status, 400, "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn over_http2_and_http3_the_answer_is_200_without_a_key() {
+        for version in [Version::H2, Version::H3] {
+            let mut origin = upgrade(version, &[V13, ("sec-websocket-protocol", "zr.v1")]);
+            let response = accept(&origin, Some("zr.v1")).unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.headers.len(), 1);
+            assert_eq!(
+                response.headers.get_str("sec-websocket-protocol"),
+                Some("zr.v1")
+            );
+
+            // A key is neither needed nor used, and a missing version is let
+            // pass.
+            assert_eq!(status(&accept(&upgrade(version, &[]), None)), (true, 200));
+            assert_eq!(
+                status(&accept(&upgrade(version, &[KEY]), None)),
+                (true, 200)
+            );
+
+            let old = upgrade(version, &[("sec-websocket-version", "8")]);
+            let response = accept(&old, None).unwrap_err();
+            assert_eq!(response.status, 400);
+            assert_eq!(
+                response.headers.get_str("sec-websocket-version"),
+                Some("13")
+            );
+            assert_eq!(response.headers.get("upgrade"), None);
+            assert_eq!(response.headers.get("connection"), None);
+
+            origin.early = true;
+            assert_eq!(status(&accept(&origin, None)), (false, 425));
+        }
+    }
+
+    #[test]
+    fn a_request_that_did_not_ask_for_a_websocket_is_told_how() {
+        let plain = Origin::of(&HttpRequest::new(Version::H1, "GET", "/ws"));
+        let response = accept(&plain, None).unwrap_err();
+        assert_eq!(response, upgrade_required(Version::H1));
+        assert_eq!(response.status, 426);
+        assert_eq!(response.headers.get_str("upgrade"), Some("websocket"));
+        assert_eq!(response.headers.get_str("connection"), Some("Upgrade"));
+
+        let plain = Origin::of(&HttpRequest::new(Version::H2, "GET", "/ws"));
+        let response = accept(&plain, None).unwrap_err();
+        assert_eq!(response.status, 405);
+        assert_eq!(response.headers.get_str("allow"), Some("CONNECT"));
+        assert_eq!(response.headers.get("upgrade"), None);
+    }
+
+    #[test]
+    fn an_upgrade_in_early_data_is_asked_to_come_back() {
+        let mut origin = upgrade(Version::H1, &[KEY, V13]);
+        origin.early = true;
+        assert_eq!(status(&accept(&origin, None)), (false, 425));
+    }
+
+    #[test]
+    fn the_default_limits() {
+        let limits = WebLimits::default();
+        assert_eq!(limits.max_body, 1 << 20);
+        assert_eq!(limits.max_exchanges, 1024);
+        assert_eq!(limits.max_requests, 4096);
+        assert_eq!(limits.max_ws_message, 1 << 20);
+        assert_eq!(limits.keep_alive, 15 * SECOND);
+    }
+
+    #[test]
+    fn request_ids_skip_those_still_open() {
+        let router = Arc::new(Router::new());
+        let mut handler = GatewayHandler::new(router, WebLimits::default(), ConnInfo::memory(7));
+        assert_eq!(handler.next_request(), 1);
+        assert_eq!(handler.next_request(), 2);
+        handler.last_request = u64::MAX - 1;
+        handler.requests.insert(
+            u64::MAX,
+            Route {
+                stream: 1,
+                local: 0,
+            },
+        );
+        handler.requests.insert(
+            0,
+            Route {
+                stream: 1,
+                local: 0,
+            },
+        );
+        handler.requests.insert(
+            1,
+            Route {
+                stream: 1,
+                local: 0,
+            },
+        );
+        assert_eq!(handler.next_request(), 2);
+        assert_eq!(handler.open_requests(), 3);
+        assert_eq!(handler.open_exchanges(), 0);
+        assert_eq!(
+            format!("{handler:?}"),
+            "GatewayHandler { conn: 7, exchanges: 0, requests: 3 }"
+        );
+    }
+}

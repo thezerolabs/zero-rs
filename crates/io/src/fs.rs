@@ -1,0 +1,141 @@
+//! The storage interfaces: a directory of files, and a file.
+
+use std::io;
+use std::sync::Arc;
+
+/// A buffer handed to an asynchronous write and handed back when it is done,
+/// so the same allocation is used for every write.
+pub type IoBuf = Vec<u8>;
+
+/// A flat directory of files.
+///
+/// Changes to the directory itself (creating, removing and renaming files)
+/// are durable only after [`Dir::sync`] returns. File names are single path
+/// components; see [`check_name`].
+pub trait Dir: Send + Sync + 'static {
+    /// The names of the files in the directory, in no particular order.
+    fn list(&self) -> io::Result<Vec<String>>;
+
+    /// Whether a file with this name exists.
+    fn exists(&self, name: &str) -> io::Result<bool>;
+
+    /// Opens an existing file for reading and writing.
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>>;
+
+    /// Creates a new, empty file. Fails if the name is taken.
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>>;
+
+    /// Removes a file.
+    fn remove(&self, name: &str) -> io::Result<()>;
+
+    /// Renames a file, replacing any file already at `to` atomically.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+
+    /// Makes creations, removals and renames so far durable.
+    fn sync(&self) -> io::Result<()>;
+
+    /// A directory inside this one, created if it does not exist.
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>>;
+
+    /// Starts creating a file of `len` zero bytes that is durable, name and
+    /// content, by the time the returned handle reports success. The work
+    /// happens away from the caller's thread where the backend can manage it.
+    /// Fails if the name is taken.
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending>;
+}
+
+/// Work in progress on another thread.
+pub trait Pending: Send {
+    /// `None` while the work is going on, then its outcome, once.
+    fn poll(&mut self) -> Option<io::Result<()>>;
+}
+
+/// A [`Pending`] whose outcome is already known.
+pub struct Ready(pub Option<io::Result<()>>);
+
+impl Pending for Ready {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        self.0.take()
+    }
+}
+
+/// An open file.
+///
+/// A write is durable only after a sync that follows it returns success.
+/// When a write or a sync fails, the caller must treat everything since the
+/// last successful sync as possibly lost, and must not sync again in the hope
+/// of a better answer: a later sync can succeed without having saved it.
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "the length is a fallible query of the file, and an empty file is not a special case"
+)]
+pub trait File: Send {
+    /// The size of the file in bytes.
+    fn len(&self) -> io::Result<u64>;
+
+    /// Reads into `buf` at `offset`. Returns the number of bytes read, which
+    /// is less than `buf.len()` only at the end of the file.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
+
+    /// Writes all of `data` at `offset`, extending the file if needed.
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
+
+    /// Makes the file's content durable.
+    fn sync(&mut self) -> io::Result<()>;
+
+    /// Sets the size of the file. New bytes read as zero.
+    fn set_len(&mut self, len: u64) -> io::Result<()>;
+
+    /// Starts writing `buf` at `offset` and then syncing the file, without
+    /// waiting for either. Only one such operation may be in flight for a
+    /// file; a second call before the first is collected fails with
+    /// [`io::ErrorKind::WouldBlock`] and drops nothing.
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()>;
+
+    /// The outcome of the operation in flight: `None` while it is pending,
+    /// then once the buffer together with the result. Success means the data
+    /// is durable.
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)>;
+}
+
+/// Checks that `name` is a plain file name: not empty, at most 255 bytes, no
+/// path separator, not `.` or `..`, no NUL.
+pub fn check_name(name: &str) -> io::Result<()> {
+    let bad = name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.bytes().any(|b| b == b'/' || b == b'\\' || b == 0);
+    if bad {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid file name {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_must_be_single_components() {
+        for good in ["a", "0000000001.seg", "snapshot.tmp", "a b"] {
+            assert!(check_name(good).is_ok(), "{good}");
+        }
+        let long = "x".repeat(256);
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "/etc/passwd",
+            "a\\b",
+            "a\0b",
+            long.as_str(),
+        ] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+}

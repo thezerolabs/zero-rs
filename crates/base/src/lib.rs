@@ -1,0 +1,21 @@
+//! Building blocks shared by the zero-rs crates: bounded queues, a checksum,
+//! a seeded random number generator, a latency histogram and a slab.
+//!
+//! Nothing here does I/O or reads a clock. This crate and `zero-rs-io` are the
+//! only ones in the workspace that contain `unsafe` code.
+
+#![warn(missing_docs)]
+
+pub mod crc;
+pub mod hist;
+pub mod mpsc;
+pub mod pad;
+pub mod rng;
+pub mod slab;
+pub mod spsc;
+
+pub use crc::crc32c;
+pub use hist::Histogram;
+pub use pad::CachePadded;
+pub use rng::Rng;
+pub use slab::Slab;

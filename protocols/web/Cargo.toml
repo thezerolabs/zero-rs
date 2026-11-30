@@ -1,0 +1,19 @@
+[package]
+name = "zero-rs-web"
+description = "zero-rs: HTTP on the gateway: the request handler, WebSocket, server-sent events and the plain binding."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-http.workspace = true
+zr-gateway.workspace = true
+zr-core.workspace = true
+bytes.workspace = true
+sha1.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+zr-h1.workspace = true

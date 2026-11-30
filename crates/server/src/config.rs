@@ -1,0 +1,196 @@
+//! How a server is set up.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use zr_gateway::Limits;
+use zr_h1::H1Config;
+use zr_h2::H2Config;
+use zr_h3::H3Config;
+use zr_mqtt::MqttConfig;
+use zr_smtp::SmtpConfig;
+use zr_transport::pki_types::pem::PemObject;
+use zr_transport::pki_types::{CertificateDer, PrivateKeyDer};
+use zr_transport::{LinkLimits, QuicConfig};
+use zr_web::{PlainConfig, WebLimits};
+use zr_wire::WireConfig;
+
+use crate::error::ServerError;
+
+/// What a listener speaks.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    /// HTTP over plain TCP: HTTP/1.1, or HTTP/2 for a client that starts
+    /// with the HTTP/2 preface.
+    Http,
+    /// HTTP over TLS. The handshake chooses HTTP/2 or HTTP/1.1, or the native
+    /// protocol for ALPN `zr1`. Needs [`ServerConfig::tls`].
+    Https,
+    /// HTTP/3 over QUIC, on UDP. Needs [`ServerConfig::tls`].
+    Http3,
+    /// The native protocol over plain TCP.
+    Native,
+    /// MQTT 3.1.1 over plain TCP.
+    Mqtt,
+    /// SMTP over plain TCP.
+    Smtp,
+}
+
+impl Protocol {
+    /// Whether the listener uses UDP.
+    pub fn is_udp(self) -> bool {
+        self == Protocol::Http3
+    }
+
+    /// Whether the listener needs a certificate.
+    pub fn needs_tls(self) -> bool {
+        matches!(self, Protocol::Https | Protocol::Http3)
+    }
+}
+
+/// One address to listen on.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Listener {
+    /// What is spoken there.
+    pub protocol: Protocol,
+    /// The address. Port zero picks a free port; see `Server::addrs`.
+    pub addr: SocketAddr,
+}
+
+/// The certificate chain and private key the server presents.
+pub struct TlsSettings {
+    /// The certificate chain, the server's own certificate first.
+    pub cert_chain: Vec<CertificateDer<'static>>,
+    /// The private key of the first certificate.
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl TlsSettings {
+    /// Reads a certificate chain and a private key from PEM files.
+    pub fn from_pem_files(
+        cert: impl AsRef<Path>,
+        key: impl AsRef<Path>,
+    ) -> Result<TlsSettings, ServerError> {
+        let (cert, key) = (cert.as_ref(), key.as_ref());
+        let cert_chain = CertificateDer::pem_file_iter(cert)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| ServerError::Tls(format!("{}: {e}", cert.display())))?;
+        if cert_chain.is_empty() {
+            return Err(ServerError::Tls(format!(
+                "{}: no certificate in the file",
+                cert.display()
+            )));
+        }
+        let key = PrivateKeyDer::from_pem_file(key)
+            .map_err(|e| ServerError::Tls(format!("{}: {e}", key.display())))?;
+        Ok(TlsSettings { cert_chain, key })
+    }
+
+    /// A self-signed certificate for the given names, made now. For tests and
+    /// local development only: clients must be told to accept it.
+    pub fn self_signed(names: &[&str]) -> Result<TlsSettings, ServerError> {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let made = rcgen::generate_simple_self_signed(names)
+            .map_err(|e| ServerError::Tls(format!("could not make a certificate: {e}")))?;
+        Ok(TlsSettings {
+            cert_chain: vec![made.cert.der().clone()],
+            key: PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into()),
+        })
+    }
+}
+
+impl Clone for TlsSettings {
+    fn clone(&self) -> TlsSettings {
+        TlsSettings {
+            cert_chain: self.cert_chain.clone(),
+            key: self.key.clone_key(),
+        }
+    }
+}
+
+impl fmt::Debug for TlsSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsSettings")
+            .field("certificates", &self.cert_chain.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything a server is set up with.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    /// Where to listen.
+    pub listeners: Vec<Listener>,
+    /// How many edge threads serve connections. Each takes connections from
+    /// every TCP listener; QUIC is served by the first.
+    pub edges: usize,
+    /// Pin edge thread `i` to core `pin_from + i`.
+    pub pin_from: Option<usize>,
+    /// The certificate, for HTTPS and HTTP/3.
+    pub tls: Option<TlsSettings>,
+    /// The gateway's limits.
+    pub limits: Limits,
+    /// Buffer limits of each TCP connection.
+    pub link: LinkLimits,
+    /// The most TCP connections one edge thread holds. Past it, a new
+    /// connection is closed as soon as it is accepted.
+    pub max_connections: usize,
+    /// How long a new connection may take to send its first bytes or finish
+    /// its TLS handshake.
+    pub handshake_timeout: Duration,
+    /// How long a closing connection may take to flush what it was sent.
+    pub linger: Duration,
+    /// How long shutdown waits for answers still on their way.
+    pub shutdown_grace: Duration,
+    /// Advertise HTTP/3 with `alt-svc` on HTTP/1.1 and HTTP/2 responses when
+    /// there is an HTTP/3 listener.
+    pub advertise_h3: bool,
+    /// HTTP/1.1.
+    pub h1: H1Config,
+    /// HTTP/2.
+    pub h2: H2Config,
+    /// HTTP/3.
+    pub h3: H3Config,
+    /// QUIC, under HTTP/3. Its `max_connections` is the bound for HTTP/3
+    /// connections; [`ServerConfig::max_connections`] is for TCP.
+    pub quic: QuicConfig,
+    /// The HTTP handler shared by every HTTP version.
+    pub web: WebLimits,
+    /// The plain HTTP binding.
+    pub plain: PlainConfig,
+    /// The native protocol.
+    pub wire: WireConfig,
+    /// MQTT.
+    pub mqtt: MqttConfig,
+    /// SMTP.
+    pub smtp: SmtpConfig,
+}
+
+impl Default for ServerConfig {
+    fn default() -> ServerConfig {
+        ServerConfig {
+            listeners: Vec::new(),
+            edges: 1,
+            pin_from: None,
+            tls: None,
+            limits: Limits::default(),
+            link: LinkLimits::default(),
+            max_connections: 100_000,
+            handshake_timeout: Duration::from_secs(10),
+            linger: Duration::from_secs(10),
+            shutdown_grace: Duration::from_secs(5),
+            advertise_h3: true,
+            h1: H1Config::default(),
+            h2: H2Config::default(),
+            h3: H3Config::default(),
+            quic: QuicConfig::default(),
+            web: WebLimits::default(),
+            plain: PlainConfig::default(),
+            wire: WireConfig::default(),
+            mqtt: MqttConfig::default(),
+            smtp: SmtpConfig::default(),
+        }
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "zero-rs-base"
+description = "zero-rs: building blocks with no I/O: bounded rings, slab, timer wheel, checksums, hashes and histograms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

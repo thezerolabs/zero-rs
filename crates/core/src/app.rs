@@ -1,0 +1,220 @@
+//! The application: commands in, facts out.
+
+use crate::error::CodecError;
+use crate::ids::{Lsn, PartitionId, Timestamp};
+
+/// An application built on the engine.
+///
+/// One type implements this trait for the whole application, and the engine
+/// is generic over it, so every call on the hot path is a direct call.
+///
+/// The rules the engine keeps for you:
+///
+/// * `decide` and `apply` for one partition never run at the same time, and
+///   commands for one key are decided in the order they arrived.
+/// * A reply is released only after the facts behind it are durable.
+/// * A command that carries an [`IdemKey`](crate::IdemKey) the partition
+///   still remembers is not decided again; the stored reply is returned.
+/// * `apply` is also how state is rebuilt after a restart, so it must depend
+///   only on the state, the fact and the context it is given.
+pub trait App: Send + Sync + Sized + 'static {
+    /// A request to change state.
+    type Command: Send + 'static;
+    /// A request to read state.
+    type Query: Send + 'static;
+    /// Something that happened. Facts are what the log stores.
+    type Fact: Send + 'static;
+    /// What the caller gets back when a command is accepted.
+    type Reply: Send + 'static;
+    /// What the caller gets back from a query.
+    type Answer: Send + 'static;
+    /// What the caller gets back when a command is turned down.
+    type Rejection: Send + 'static;
+    /// The in-memory state of one partition.
+    type State: Send + 'static;
+
+    /// The state of an empty partition.
+    fn init(&self, partition: PartitionId) -> Self::State;
+
+    /// Decides a command: push the facts it causes onto `facts` and return
+    /// the reply, or reject it.
+    ///
+    /// Must not do I/O, read a clock or use randomness. Everything it may
+    /// depend on is in `state`, `command` and `ctx`.
+    fn decide(
+        &self,
+        state: &Self::State,
+        command: &Self::Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Self::Fact>,
+    ) -> Result<Self::Reply, Self::Rejection>;
+
+    /// Folds one fact into the state.
+    fn apply(&self, state: &mut Self::State, fact: &Self::Fact, ctx: &mut ApplyCtx<'_>);
+
+    /// Answers a query from the state.
+    ///
+    /// The state holds every fact decided so far, whether or not its record
+    /// has reached the disk yet. The engine holds the answer back until all
+    /// of them are durable, so a caller never sees an answer built on
+    /// something that could still be lost.
+    fn query(&self, state: &Self::State, query: &Self::Query, ctx: &QueryCtx<'_>) -> Self::Answer;
+
+    /// Says what the subscribers of a key are sent when a fact is recorded
+    /// for that key: write the item to `out` and return `true`, or return
+    /// `false` to send nothing for this fact, which is the default.
+    ///
+    /// Called only when the key has subscribers. The item is sent once the
+    /// fact is durable.
+    fn publish(&self, _fact: &Self::Fact, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
+    /// Turns a due timer into a command. Returning `None` drops the timer.
+    fn on_timer(&self, _state: &Self::State, _timer: &Timer) -> Option<Self::Command> {
+        None
+    }
+
+    // ---- what the log and the snapshot store hold
+
+    /// Encodes a fact for the log.
+    fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>);
+    /// Decodes a fact read from the log.
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Self::Fact, CodecError>;
+    /// Encodes a reply for the log, which keeps it so that a repeated command
+    /// gets the same reply. Server mode sends clients what
+    /// [`App::encode_client_reply`] writes, which by default is the same.
+    fn encode_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>);
+    /// Decodes a stored reply for a repeated command.
+    fn decode_reply(&self, bytes: &[u8]) -> Result<Self::Reply, CodecError>;
+
+    /// Writes a snapshot of the state to `out` and returns `true`, or returns
+    /// `false` if this application does not support snapshots. Without
+    /// snapshots a restart replays the whole log.
+    fn snapshot(&self, _state: &Self::State, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+    /// Rebuilds the state from a snapshot written by [`App::snapshot`].
+    fn restore(&self, _partition: PartitionId, _bytes: &[u8]) -> Result<Self::State, CodecError> {
+        Err(CodecError::unsupported())
+    }
+
+    // ---- what crosses the network (server mode only)
+
+    /// Decodes a command that arrived through the gateway. `name` is the
+    /// command's name as the protocol binding gave it; it may be empty.
+    fn decode_command(&self, _name: &str, _payload: &[u8]) -> Result<Self::Command, CodecError> {
+        Err(CodecError::unsupported())
+    }
+    /// Decodes a query that arrived through the gateway.
+    fn decode_query(&self, _name: &str, _payload: &[u8]) -> Result<Self::Query, CodecError> {
+        Err(CodecError::unsupported())
+    }
+    /// Encodes a reply for the network. By default it is what
+    /// [`App::encode_reply`] writes for the log. An application whose stored
+    /// form is not for clients, such as one that encrypts what it stores,
+    /// writes the client's form here.
+    fn encode_client_reply(&self, reply: &Self::Reply, out: &mut Vec<u8>) {
+        self.encode_reply(reply, out)
+    }
+    /// Encodes an answer for the network.
+    fn encode_answer(&self, _answer: &Self::Answer, _out: &mut Vec<u8>) {}
+    /// Encodes a rejection for the network.
+    fn encode_rejection(&self, _rejection: &Self::Rejection, _out: &mut Vec<u8>) {}
+}
+
+/// What a decider may know besides the state and the command.
+#[derive(Clone, Debug)]
+pub struct DecideCtx<'a> {
+    /// The time stamped on this command's record.
+    pub now: Timestamp,
+    /// The partition deciding the command.
+    pub partition: PartitionId,
+    /// The position the command's record gets if it is accepted. It is unique
+    /// and increasing, so it can seed identifiers.
+    pub lsn: Lsn,
+    /// The routing key the command arrived with.
+    pub key: &'a [u8],
+    /// Who sent it, as a check slot established. Empty when unknown.
+    pub principal: &'a [u8],
+    /// The tenant, as a check slot established. Empty when unknown.
+    pub tenant: &'a [u8],
+}
+
+/// What `apply` may know and do besides changing the state.
+pub struct ApplyCtx<'a> {
+    /// The position of the record the fact is in.
+    pub lsn: Lsn,
+    /// The time stamped on that record.
+    pub at: Timestamp,
+    /// The routing key of the command that caused the fact.
+    pub key: &'a [u8],
+    /// True while the log is being replayed after a restart.
+    pub replay: bool,
+    /// The partition's durable timers.
+    pub timers: &'a mut dyn TimerOps,
+}
+
+/// What a query may know besides the state.
+#[derive(Clone, Debug)]
+pub struct QueryCtx<'a> {
+    /// The partition answering.
+    pub partition: PartitionId,
+    /// The position of the last record decided. The state reflects exactly
+    /// this, and the answer is released once it is durable.
+    pub lsn: Lsn,
+    /// The routing key the query arrived with.
+    pub key: &'a [u8],
+    /// Who asked, as a check slot established. Empty when unknown.
+    pub principal: &'a [u8],
+    /// The tenant, as a check slot established. Empty when unknown.
+    pub tenant: &'a [u8],
+}
+
+/// A durable timer. Timers are set and cancelled while applying facts, so they
+/// are rebuilt by replay and survive a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Timer {
+    /// Chosen by the application. Setting a timer with an id that exists
+    /// replaces it.
+    pub id: u64,
+    /// When it is due.
+    pub due: Timestamp,
+    /// The routing key the resulting command is decided under.
+    pub key: Vec<u8>,
+    /// Anything the application wants back when the timer fires.
+    pub payload: Vec<u8>,
+}
+
+/// Timer operations available while applying a fact.
+pub trait TimerOps {
+    /// Sets or replaces a timer.
+    fn set(&mut self, timer: Timer);
+    /// Cancels a timer. Returns whether it existed.
+    fn cancel(&mut self, id: u64) -> bool;
+}
+
+/// Extension points that run on the partition core around `decide`.
+///
+/// The unit type implements it with no behaviour.
+pub trait Hooks<A: App>: Send + 'static {
+    /// Whether [`Hooks::after_commit`] is wanted. The engine keeps a
+    /// record's facts until the record is durable only if this is `true`.
+    const AFTER_COMMIT: bool = false;
+
+    /// Runs before `decide`, and may change the command or reject it. This is
+    /// where work such as sealing fields belongs.
+    fn before_decide(
+        &mut self,
+        _command: &mut A::Command,
+        _ctx: &DecideCtx<'_>,
+    ) -> Result<(), A::Rejection> {
+        Ok(())
+    }
+
+    /// Runs after a record is durable, with its facts, if
+    /// [`Hooks::AFTER_COMMIT`] is `true`. Must not block.
+    fn after_commit(&mut self, _lsn: Lsn, _key: &[u8], _facts: &[A::Fact]) {}
+}
+
+impl<A: App> Hooks<A> for () {}

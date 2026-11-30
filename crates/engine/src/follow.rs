@@ -1,0 +1,414 @@
+//! Followers: everything that reads the log behind the partition core.
+//!
+//! A follower runs on another thread and only ever sees durable records,
+//! because that is all a log reader gives out. There are three: a replica
+//! that rebuilds the partition's state to take snapshots, a view follower
+//! that feeds a projection into a view store, and a sink follower that
+//! delivers records downstream.
+//!
+//! Each does a bounded amount of work per step and reports how far it has
+//! got, so one thread can run several in turn and the log can be released up
+//! to the slowest of them.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use zr_core::record::RecordView;
+use zr_core::{
+    App, Committed, LogError, LogReader, Lsn, PartitionId, Projection, Sink, SnapshotStore,
+    StoreError, ViewBatch, ViewStore,
+};
+
+use crate::error::EngineError;
+use crate::part::Core;
+
+/// Something that follows the log.
+pub trait Follower: Send {
+    /// A name for logs and metrics.
+    fn name(&self) -> &str;
+
+    /// Does a bounded amount of work. Returns whether it did any.
+    ///
+    /// After an error the follower has kept its place and the step can be
+    /// tried again.
+    fn step(&mut self) -> Result<bool, EngineError>;
+
+    /// The last position this follower will never need to read again. The
+    /// log may be released up to here as far as this follower is concerned.
+    fn settled(&self) -> Lsn;
+}
+
+/// Runs `visit` over up to `max` records from `from`, carrying an engine
+/// error out through the log's visitor.
+fn read_records(
+    reader: &mut dyn LogReader,
+    from: Lsn,
+    max: usize,
+    mut visit: impl FnMut(Lsn, &[u8]) -> Result<(), EngineError>,
+) -> Result<Lsn, EngineError> {
+    let mut failed = None;
+    let read = reader.read(from, max, &mut |lsn, payload| {
+        visit(lsn, payload).map_err(|e| {
+            let detail = e.to_string();
+            failed = Some(e);
+            LogError::Corrupt { lsn, detail }
+        })
+    });
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    Ok(read?)
+}
+
+/// A second copy of a partition's state, kept up to date from the log on a
+/// follower thread and saved as a snapshot every so often.
+///
+/// The partition core never stops for a snapshot: this copy is the one that
+/// is serialised.
+pub struct Replica<A: App> {
+    core: Core<A>,
+    reader: Box<dyn LogReader>,
+    store: Box<dyn SnapshotStore>,
+    every: u64,
+    max: usize,
+    /// The position of the newest snapshot saved or restored from.
+    newest: Lsn,
+    /// The position of the one before it.
+    older: Lsn,
+    buf: Vec<u8>,
+    unsupported: bool,
+}
+
+impl<A: App> Replica<A> {
+    /// A replica starting from `core`, which must hold what the partition
+    /// was opened from: a restored snapshot, or an empty partition.
+    ///
+    /// A snapshot is saved once `every` records have been applied since the
+    /// last one. Zero means never, except through [`Replica::save`].
+    pub fn new(
+        core: Core<A>,
+        reader: Box<dyn LogReader>,
+        store: Box<dyn SnapshotStore>,
+        every: u64,
+    ) -> Replica<A> {
+        let at = core.applied();
+        Replica {
+            core,
+            reader,
+            store,
+            every,
+            max: 1024,
+            newest: at,
+            // Where the snapshot before this one was taken is not known
+            // here, so nothing is released until this replica has saved a
+            // snapshot of its own.
+            older: Lsn::ZERO,
+            buf: Vec::new(),
+            unsupported: false,
+        }
+    }
+
+    /// The copy of the partition.
+    pub fn core(&self) -> &Core<A> {
+        &self.core
+    }
+
+    /// The position of the newest snapshot.
+    pub fn newest(&self) -> Lsn {
+        self.newest
+    }
+
+    /// Whether the application turned out not to support snapshots. Such a
+    /// replica does nothing useful and can be dropped.
+    pub fn is_unsupported(&self) -> bool {
+        self.unsupported
+    }
+
+    /// Saves a snapshot of the copy as it stands. Returns false if there is
+    /// nothing new to save or the application does not support snapshots.
+    pub fn save(&mut self) -> Result<bool, EngineError> {
+        if self.unsupported || self.core.applied() == self.newest {
+            return Ok(false);
+        }
+        if !self.core.snapshot(&mut self.buf) {
+            self.unsupported = true;
+            return Ok(false);
+        }
+        self.store.save(self.core.applied(), &self.buf)?;
+        self.older = self.newest;
+        self.newest = self.core.applied();
+        Ok(true)
+    }
+
+    /// Lets the log drop what neither this replica nor a follower settled at
+    /// `others` still needs.
+    ///
+    /// The log is kept from the snapshot before the newest one, so that if
+    /// the newest turns out to be damaged the one before it can still be
+    /// brought up to date.
+    pub fn release(&mut self, others: Lsn) -> Result<(), EngineError> {
+        let upto = self.older.min(others);
+        if upto > Lsn::ZERO {
+            self.reader.release_before(upto.next())?;
+        }
+        Ok(())
+    }
+}
+
+impl<A: App> Follower for Replica<A> {
+    fn name(&self) -> &str {
+        "snapshots"
+    }
+
+    fn step(&mut self) -> Result<bool, EngineError> {
+        let from = self.core.applied().next();
+        let core = &mut self.core;
+        let next = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+            core.apply_record(lsn, payload)
+        })?;
+        let mut progress = next != from;
+        if self.every > 0 && self.core.applied().0 - self.newest.0 >= self.every {
+            progress |= self.save()?;
+        }
+        Ok(progress)
+    }
+
+    fn settled(&self) -> Lsn {
+        self.older
+    }
+}
+
+/// A view store shared between the follower that writes it and the callers
+/// that read it.
+pub type SharedView = Arc<Mutex<Box<dyn ViewStore>>>;
+
+fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
+    view.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Feeds a projection from the log into a view store.
+///
+/// The view's checkpoint is written in the same write as the changes it
+/// covers, so after a crash the follower resumes exactly where the view
+/// left off and no fact is projected twice or skipped.
+pub struct ViewFollower<A: App> {
+    app: Arc<A>,
+    name: String,
+    projection: Box<dyn Projection<A>>,
+    store: SharedView,
+    reader: Box<dyn LogReader>,
+    /// How far the projection has read.
+    at: Lsn,
+    /// The checkpoint in the store.
+    stored: Lsn,
+    batch: ViewBatch,
+    max: usize,
+    /// How far the projection may run ahead of the stored checkpoint when
+    /// the records it reads change nothing in the view.
+    slack: u64,
+}
+
+impl<A: App> ViewFollower<A> {
+    /// A follower that resumes from the store's checkpoint.
+    pub fn new(
+        app: Arc<A>,
+        projection: Box<dyn Projection<A>>,
+        store: SharedView,
+        reader: Box<dyn LogReader>,
+    ) -> ViewFollower<A> {
+        let at = lock(&store).checkpoint();
+        let name = projection.name().to_string();
+        ViewFollower {
+            app,
+            name,
+            projection,
+            store,
+            reader,
+            at,
+            stored: at,
+            batch: ViewBatch::new(),
+            max: 1024,
+            slack: 4096,
+        }
+    }
+
+    /// The view store, for reading.
+    pub fn view(&self) -> SharedView {
+        self.store.clone()
+    }
+}
+
+impl<A: App> Follower for ViewFollower<A> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn step(&mut self) -> Result<bool, EngineError> {
+        let from = self.at.next();
+        self.batch.clear();
+        let app = &self.app;
+        let projection = &mut self.projection;
+        let batch = &mut self.batch;
+        let read = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+            let view =
+                RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
+            for bytes in view.facts() {
+                let fact = app
+                    .decode_fact(bytes)
+                    .map_err(|error| EngineError::Record { lsn, error })?;
+                projection.project(lsn, view.at, view.key, &fact, batch);
+            }
+            Ok(())
+        });
+        let next = match read {
+            Ok(next) => next,
+            Err(e) => {
+                self.batch.clear();
+                return Err(e);
+            }
+        };
+        if next == from {
+            return Ok(false);
+        }
+        let last = Lsn(next.0 - 1);
+        // Records that change nothing in the view need no write of their
+        // own, but the stored checkpoint must not fall far behind, or the
+        // log could never be released.
+        if !self.batch.is_empty() || last.0 - self.stored.0 >= self.slack {
+            lock(&self.store).commit(&self.batch, last)?;
+            self.stored = last;
+            self.batch.clear();
+        }
+        self.at = last;
+        Ok(true)
+    }
+
+    fn settled(&self) -> Lsn {
+        self.stored
+    }
+}
+
+/// Delivers records from the log to a sink.
+///
+/// Delivery is at least once. The sink says where it had got to, records
+/// after that are delivered in order, and a batch that fails is delivered
+/// again. Every record is delivered, including one with no facts, so that
+/// the sink's position keeps up with the log.
+pub struct SinkFollower {
+    partition: PartitionId,
+    name: String,
+    sink: Box<dyn Sink>,
+    reader: Box<dyn LogReader>,
+    at: Option<Lsn>,
+    max: usize,
+    max_bytes: usize,
+    buf: Vec<u8>,
+    ends: Vec<(Lsn, usize)>,
+}
+
+impl SinkFollower {
+    /// A follower that resumes from the position the sink reports.
+    pub fn new(
+        partition: PartitionId,
+        sink: Box<dyn Sink>,
+        reader: Box<dyn LogReader>,
+    ) -> SinkFollower {
+        let name = sink.name().to_string();
+        SinkFollower {
+            partition,
+            name,
+            sink,
+            reader,
+            at: None,
+            max: 512,
+            max_bytes: 4 << 20,
+            buf: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl Follower for SinkFollower {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn step(&mut self) -> Result<bool, EngineError> {
+        let at = match self.at {
+            Some(at) => at,
+            None => {
+                let at = self
+                    .sink
+                    .position(self.partition)
+                    .map_err(|e| EngineError::Sink(e.to_string()))?;
+                self.at = Some(at);
+                at
+            }
+        };
+        let from = at.next();
+        self.buf.clear();
+        self.ends.clear();
+        let buf = &mut self.buf;
+        let ends = &mut self.ends;
+        let max_bytes = self.max_bytes;
+        // The reader's slices are only good inside the visit, so a batch is
+        // copied out before it is delivered.
+        let mut full = false;
+        let next = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+            if full {
+                return Ok(());
+            }
+            buf.extend_from_slice(payload);
+            ends.push((lsn, buf.len()));
+            full = buf.len() >= max_bytes;
+            Ok(())
+        })?;
+        if next == from || self.ends.is_empty() {
+            return Ok(false);
+        }
+        let mut batch = Vec::with_capacity(self.ends.len());
+        let mut start = 0;
+        for &(lsn, end) in &self.ends {
+            let view = RecordView::parse(&self.buf[start..end])
+                .map_err(|error| EngineError::Record { lsn, error })?;
+            batch.push(Committed {
+                partition: self.partition,
+                lsn,
+                at: view.at,
+                key: view.key,
+                facts: view.facts().collect(),
+            });
+            start = end;
+        }
+        let last = self.ends[self.ends.len() - 1].0;
+        self.sink
+            .deliver(&batch)
+            .map_err(|e| EngineError::Sink(e.to_string()))?;
+        self.at = Some(last);
+        Ok(true)
+    }
+
+    fn settled(&self) -> Lsn {
+        self.at.unwrap_or(Lsn::ZERO)
+    }
+}
+
+/// Reads a value from a shared view.
+pub fn view_get(view: &SharedView, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+    lock(view).get(key)
+}
+
+/// Visits the entries of a shared view whose keys start with `prefix`, in
+/// key order, until `visit` returns false.
+pub fn view_scan(
+    view: &SharedView,
+    prefix: &[u8],
+    visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+) -> Result<(), StoreError> {
+    lock(view).scan(prefix, visit)
+}
+
+/// The checkpoint of a shared view: the position up to which facts have been
+/// projected into it.
+pub fn view_checkpoint(view: &SharedView) -> Lsn {
+    lock(view).checkpoint()
+}

@@ -1,0 +1,1248 @@
+//! The plain binding: the default meaning of HTTP requests.
+//!
+//! | Request | Meaning |
+//! |---|---|
+//! | `POST /c/{name}` | A command. The body is the payload. |
+//! | `GET /q/{name}` | A query. The payload is the `p` query parameter. |
+//! | `POST /q/{name}` | A query. The body is the payload. |
+//! | `POST /s/{name}` | A signal. The body is the payload. |
+//! | `GET /sub?key=K` | A subscription to `K`, as server-sent events. |
+//! | `GET /ws` | A WebSocket that speaks [`SUBPROTOCOL`]. |
+//! | `POST /blobs` | Stores the body as a blob. |
+//! | `GET /blobs/{id}` | The content of a blob. |
+//! | `GET /healthz` | 200 `ok`. |
+//!
+//! `{name}` is everything after the prefix, percent-decoded, so a name may
+//! contain slashes. `HEAD` is accepted wherever `GET` is, except for `/sub`
+//! and `/ws`. Over HTTP/2 and HTTP/3 the WebSocket is opened with an
+//! extended `CONNECT` to `/ws`.
+//!
+//! What a request carries besides its payload:
+//!
+//! * the routing key, in the `key` query parameter or else the `zr-key`
+//!   header field;
+//! * a credential, in `authorization: Bearer <token>`;
+//! * for a command, an idempotency key in `idempotency-key` (see
+//!   [`idem_key`]);
+//! * for a query, `after=<partition>:<lsn>`, to be answered only once that
+//!   position has been applied.
+//!
+//! Replies become responses like this:
+//!
+//! | Reply | Response |
+//! |---|---|
+//! | `Accepted` | 200 with the body, and `zr-position: <partition>:<lsn>` |
+//! | `Rejected` | 422 with the body |
+//! | `Answer` | 200 with the body, and `zr-position` |
+//! | `Signalled` | 202 |
+//! | `BlobStored` | 201 with `{"blob":"<64 hex>","len":N,"id":"<64 hex>-N"}` |
+//! | `Blob` | 200 with the bytes |
+//! | `Refused` | see [`refusal_response`] |
+//!
+//! Over the WebSocket each binary message from the client is one gateway
+//! message in the encoding of [`zr_gateway::codec::decode_message`], and each
+//! reply or push is sent as one binary message in the encoding of
+//! [`zr_gateway::codec::encode_outbound`]. A text message closes the
+//! WebSocket with code 1003, one that cannot be decoded with code 1007.
+
+use bytes::Bytes;
+use zr_core::{BlobRef, IdemKey, Lsn, Position, hash64};
+use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
+use zr_http::{
+    Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, WsAction, WsSession,
+    percent_decode,
+};
+
+use crate::error::{error_response, refusal_response};
+use crate::handler::upgrade_required;
+use crate::sse::position_text;
+use crate::ws::close;
+
+/// The WebSocket subprotocol of the plain binding: gateway messages in their
+/// binary form, one to a WebSocket message.
+pub const SUBPROTOCOL: &str = "zr.v1";
+
+/// Settings of the plain binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlainConfig {
+    /// The largest body accepted, in bytes, on every route but `/blobs`.
+    pub max_body: usize,
+    /// The largest body accepted on `POST /blobs`, in bytes.
+    pub max_blob: usize,
+    /// The `content-type` of the bodies the application answers with.
+    pub content_type: String,
+}
+
+impl Default for PlainConfig {
+    /// 1 MiB bodies, 16 MiB blobs and `application/octet-stream`.
+    fn default() -> PlainConfig {
+        PlainConfig {
+            max_body: 1024 * 1024,
+            max_blob: 16 * 1024 * 1024,
+            content_type: "application/octet-stream".to_string(),
+        }
+    }
+}
+
+/// The default meaning of HTTP requests: paths for commands, queries,
+/// signals, subscriptions, a WebSocket and blobs. The module documentation
+/// has the whole table.
+#[derive(Clone, Debug)]
+pub struct PlainBinding {
+    max_body: usize,
+    max_blob: usize,
+    content_type: Bytes,
+}
+
+impl PlainBinding {
+    /// A plain binding with the given settings.
+    pub fn new(config: PlainConfig) -> PlainBinding {
+        PlainBinding {
+            max_body: config.max_body,
+            max_blob: config.max_blob,
+            content_type: Bytes::from(config.content_type),
+        }
+    }
+
+    /// A response that carries a body from the application.
+    fn with_body(&self, status: u16, body: Bytes) -> HttpResponse {
+        let mut response = HttpResponse::new(status).body(body);
+        response.headers.push(
+            Bytes::from_static(b"content-type"),
+            self.content_type.clone(),
+        );
+        response
+    }
+
+    /// The response for a reply.
+    fn response(&self, reply: Reply) -> HttpResponse {
+        match reply {
+            Reply::Accepted { position, body } | Reply::Answer { position, body } => self
+                .with_body(200, body)
+                .header("zr-position", position_text(position)),
+            Reply::Rejected { body } => self.with_body(422, body),
+            Reply::Signalled => HttpResponse::new(202),
+            Reply::BlobStored { blob } => {
+                let id = blob_id(&blob);
+                let body = format!(
+                    "{{\"blob\":\"{}\",\"len\":{},\"id\":\"{}\"}}",
+                    blob.hex(),
+                    blob.len,
+                    id
+                );
+                HttpResponse::json(201, body).header("location", format!("/blobs/{id}"))
+            }
+            Reply::Blob { body, .. } => HttpResponse::new(200)
+                .header("content-type", "application/octet-stream")
+                .body(body),
+            Reply::Refused(refusal) => refusal_response(&refusal),
+            Reply::Subscribed { .. }
+            | Reply::Unsubscribed
+            | Reply::Push { .. }
+            | Reply::Lagged { .. } => {
+                error_response(500, "internal", "the reply does not fit the request")
+            }
+        }
+    }
+}
+
+impl Default for PlainBinding {
+    fn default() -> PlainBinding {
+        PlainBinding::new(PlainConfig::default())
+    }
+}
+
+/// What a path names.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Route<'a> {
+    /// `/c/{name}`, with the name as it is in the path.
+    Command(&'a [u8]),
+    /// `/q/{name}`.
+    Query(&'a [u8]),
+    /// `/s/{name}`.
+    Signal(&'a [u8]),
+    /// `/sub`.
+    Subscribe,
+    /// `/ws`.
+    Socket,
+    /// `/blobs`.
+    Blobs,
+    /// `/blobs/{id}`, with the id as it is in the path.
+    Blob(&'a [u8]),
+    /// `/healthz`.
+    Health,
+}
+
+impl<'a> Route<'a> {
+    fn of(path: &'a [u8]) -> Option<Route<'a>> {
+        if let Some(name) = path.strip_prefix(b"/c/") {
+            return Some(Route::Command(name));
+        }
+        if let Some(name) = path.strip_prefix(b"/q/") {
+            return Some(Route::Query(name));
+        }
+        if let Some(name) = path.strip_prefix(b"/s/") {
+            return Some(Route::Signal(name));
+        }
+        if let Some(id) = path.strip_prefix(b"/blobs/") {
+            return Some(Route::Blob(id));
+        }
+        match path {
+            b"/sub" => Some(Route::Subscribe),
+            b"/ws" => Some(Route::Socket),
+            b"/blobs" => Some(Route::Blobs),
+            b"/healthz" => Some(Route::Health),
+            _ => None,
+        }
+    }
+}
+
+impl HttpBinding for PlainBinding {
+    /// Whether the path is one of the plain binding's. A path it does not
+    /// know is left for the bindings mounted after it.
+    fn matches(&self, head: &HttpRequest) -> bool {
+        Route::of(&head.path).is_some()
+    }
+
+    fn body_limit(&self, head: &HttpRequest) -> Option<usize> {
+        Some(match Route::of(&head.path) {
+            Some(Route::Blobs) => self.max_blob,
+            _ => self.max_body,
+        })
+    }
+
+    fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
+        let Some(route) = Route::of(&request.path) else {
+            return Step::Respond(error_response(404, "notfound", "no such resource"));
+        };
+        let method = request.method_str();
+        let reading = matches!(method, "GET" | "HEAD");
+        let outcome = match route {
+            Route::Command(name) => match method {
+                "POST" => message(Kind::Command, name, &request).map(|mut message| {
+                    message.idem = request
+                        .headers
+                        .get("idempotency-key")
+                        .map(|value| value.trim_ascii())
+                        .filter(|value| !value.is_empty())
+                        .map(idem_key);
+                    submit(message)
+                }),
+                _ => Err(not_allowed("POST")),
+            },
+            Route::Query(name) => match method {
+                "GET" | "HEAD" | "POST" => {
+                    message(Kind::Query, name, &request).and_then(|mut message| {
+                        if reading {
+                            message.payload = match request.query_param("p") {
+                                Some(payload) => Bytes::from(payload.into_owned()),
+                                None => Bytes::new(),
+                            };
+                        }
+                        if let Some(after) = request.query_param("after") {
+                            let Some(position) = parse_position(&after) else {
+                                return Err(bad_request("after must be <partition>:<lsn>"));
+                            };
+                            message.after = Some(position);
+                        }
+                        Ok(submit(message))
+                    })
+                }
+                _ => Err(not_allowed("GET, HEAD, POST")),
+            },
+            Route::Signal(name) => match method {
+                "POST" => message(Kind::Signal, name, &request).map(submit),
+                _ => Err(not_allowed("POST")),
+            },
+            Route::Subscribe => match method {
+                "GET" => subscribe(&request).map(|message| Step::Events { message }),
+                _ => Err(not_allowed("GET")),
+            },
+            Route::Socket => match method {
+                "GET" | "CONNECT" if request.wants_websocket() => {
+                    let credential = bearer_token(&request.headers);
+                    Ok(Step::WebSocket {
+                        session: Box::new(PlainSession { credential }),
+                    })
+                }
+                "GET" | "CONNECT" => Err(upgrade_required(request.version)),
+                _ => Err(not_allowed("GET")),
+            },
+            Route::Blobs => match method {
+                "POST" => Ok(Step::StoreBlob {
+                    data: request.body.clone(),
+                    state: Box::new(()),
+                }),
+                _ => Err(not_allowed("POST")),
+            },
+            Route::Blob(id) if reading => match parse_blob_id(id) {
+                Some(blob) => Ok(Step::LoadBlob {
+                    blob,
+                    state: Box::new(()),
+                }),
+                None => Err(bad_request(
+                    "a blob id is 64 hex digits, a hyphen and a length",
+                )),
+            },
+            Route::Blob(_) => Err(not_allowed("GET, HEAD")),
+            Route::Health if reading => Ok(Step::Respond(HttpResponse::text(200, "ok"))),
+            Route::Health => Err(not_allowed("GET, HEAD")),
+        };
+        outcome.unwrap_or_else(Step::Respond)
+    }
+
+    fn resume(&self, _state: State, reply: Reply) -> Step {
+        Step::Respond(self.response(reply))
+    }
+}
+
+/// The step that submits a message. The plain binding needs to remember
+/// nothing between a message and its reply.
+fn submit(message: Message) -> Step {
+    Step::Submit {
+        message,
+        state: Box::new(()),
+    }
+}
+
+/// The response for a method the route does not have.
+fn not_allowed(allow: &'static str) -> HttpResponse {
+    error_response(405, "methodnotallowed", "the method is not allowed here").header("allow", allow)
+}
+
+/// The response for a request that cannot be understood.
+fn bad_request(detail: &str) -> HttpResponse {
+    error_response(400, "badmessage", detail)
+}
+
+/// The gateway message for a command, query or signal: its name, key,
+/// payload and credential.
+fn message(kind: Kind, name: &[u8], request: &HttpRequest) -> Result<Message, HttpResponse> {
+    let name = percent_decode(name, false);
+    if name.is_empty() {
+        return Err(error_response(404, "notfound", "no such resource"));
+    }
+    if std::str::from_utf8(&name).is_err() {
+        return Err(bad_request("the name is not UTF-8"));
+    }
+    let mut message = Message::new(kind, 0);
+    message.name = Bytes::from(name.into_owned());
+    message.key = routing_key(request).unwrap_or_default();
+    message.payload = request.body.clone();
+    message.credential = bearer_token(&request.headers);
+    Ok(message)
+}
+
+/// The subscribe message for `GET /sub`.
+fn subscribe(request: &HttpRequest) -> Result<Message, HttpResponse> {
+    if !accepts_event_stream(&request.headers) {
+        let detail = "this resource is an event stream: accept text/event-stream";
+        return Err(error_response(406, "notacceptable", detail));
+    }
+    let Some(key) = routing_key(request) else {
+        return Err(bad_request("a subscription needs a key"));
+    };
+    Ok(Message::subscribe(0, key).with_credential(bearer_token(&request.headers)))
+}
+
+/// The routing key of a request: the `key` query parameter, or else the
+/// `zr-key` header field.
+fn routing_key(request: &HttpRequest) -> Option<Bytes> {
+    match request.query_param("key") {
+        Some(key) => Some(Bytes::from(key.into_owned())),
+        None => request.headers.get("zr-key").cloned(),
+    }
+}
+
+/// Whether the client takes an event stream: it says so, or says nothing
+/// about what it accepts.
+fn accepts_event_stream(headers: &Headers) -> bool {
+    let mut any = false;
+    for value in headers.get_all("accept") {
+        any = true;
+        for range in value.split(|&b| b == b',') {
+            let media = range
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            if [&b"text/event-stream"[..], b"text/*", b"*/*"]
+                .iter()
+                .any(|accepted| media.eq_ignore_ascii_case(accepted))
+            {
+                return true;
+            }
+        }
+    }
+    !any
+}
+
+/// The token of an `authorization: Bearer <token>` header field. Empty if
+/// there is no such field or it uses another scheme.
+pub fn bearer_token(headers: &Headers) -> Bytes {
+    let Some(value) = headers.get("authorization") else {
+        return Bytes::new();
+    };
+    let trimmed = value.trim_ascii();
+    let Some(space) = trimmed.iter().position(|&b| b == b' ') else {
+        return Bytes::new();
+    };
+    if !trimmed[..space].eq_ignore_ascii_case(b"bearer") {
+        return Bytes::new();
+    }
+    value.slice_ref(trimmed[space..].trim_ascii_start())
+}
+
+/// The idempotency key for the value of an `idempotency-key` header field.
+///
+/// A value of exactly 32 hex digits is the key itself, most significant
+/// digit first. Any other value is hashed: the upper half of the key is
+/// [`hash64`] of the byte 1 followed by the value, the lower half is
+/// [`hash64`] of the byte 2 followed by the value.
+pub fn idem_key(value: &[u8]) -> IdemKey {
+    if value.len() == 32 && value.iter().all(u8::is_ascii_hexdigit) {
+        let key = value.iter().fold(0u128, |key, &b| {
+            (key << 4) | (b as char).to_digit(16).unwrap_or(0) as u128
+        });
+        return IdemKey(key);
+    }
+    let mut prefixed = Vec::with_capacity(value.len() + 1);
+    prefixed.push(1);
+    prefixed.extend_from_slice(value);
+    let upper = hash64(&prefixed);
+    prefixed[0] = 2;
+    let lower = hash64(&prefixed);
+    IdemKey(((upper as u128) << 64) | lower as u128)
+}
+
+/// Reads a position written as `<partition>:<lsn>`, both in decimal.
+pub fn parse_position(text: &[u8]) -> Option<Position> {
+    let colon = text.iter().position(|&b| b == b':')?;
+    let partition = parse_decimal(&text[..colon])?;
+    let lsn = parse_decimal(&text[colon + 1..])?;
+    Some(Position {
+        partition: u32::try_from(partition).ok()?,
+        lsn: Lsn(lsn),
+    })
+}
+
+/// The id of a blob as the plain binding writes it: 64 hex digits, a hyphen
+/// and the length in decimal.
+pub fn blob_id(blob: &BlobRef) -> String {
+    format!("{}-{}", blob.hex(), blob.len)
+}
+
+/// Reads a blob id written by [`blob_id`].
+pub fn parse_blob_id(id: &[u8]) -> Option<BlobRef> {
+    if id.len() < 66 || id[64] != b'-' {
+        return None;
+    }
+    let hex = std::str::from_utf8(&id[..64]).ok()?;
+    let len = parse_decimal(&id[65..])?;
+    BlobRef::from_hex(hex, len)
+}
+
+/// Reads a decimal number of one to twenty digits that fits in 64 bits.
+fn parse_decimal(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 20 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |n, &b| {
+        n.checked_mul(10)?.checked_add((b - b'0') as u64)
+    })
+}
+
+/// The WebSocket session of the plain binding.
+struct PlainSession {
+    /// The bearer token of the request that opened the WebSocket: the
+    /// credential of every message that carries none of its own.
+    credential: Bytes,
+}
+
+impl WsSession for PlainSession {
+    fn subprotocol(&self) -> Option<&str> {
+        Some(SUBPROTOCOL)
+    }
+
+    fn on_message(&mut self, data: Bytes, binary: bool, out: &mut Vec<WsAction>) {
+        if !binary {
+            out.push(WsAction::Close {
+                code: close::UNSUPPORTED_DATA,
+                reason: "messages must be binary".to_string(),
+            });
+            return;
+        }
+        match codec::decode_message(&data) {
+            Ok(mut message) => {
+                if message.credential.is_empty() {
+                    message.credential = self.credential.clone();
+                }
+                out.push(WsAction::Submit(message));
+            }
+            Err(error) => out.push(WsAction::Close {
+                code: close::INVALID_PAYLOAD,
+                reason: format!("not a gateway message: {error}"),
+            }),
+        }
+    }
+
+    fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
+        let mut data = Vec::new();
+        codec::encode_outbound(&outbound, &mut data);
+        out.push(WsAction::Send {
+            data: data.into(),
+            binary: true,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zr_core::{Refusal, RefusalCode};
+    use zr_http::Version;
+
+    use super::*;
+
+    fn request(method: &str, target: &str) -> HttpRequest {
+        HttpRequest::new(Version::H1, method, target)
+    }
+
+    fn with(mut request: HttpRequest, fields: &[(&'static str, &'static str)]) -> HttpRequest {
+        for (name, value) in fields {
+            request.headers.push(*name, *value);
+        }
+        request
+    }
+
+    fn start(request: HttpRequest) -> Step {
+        PlainBinding::default().start(request, &ConnInfo::memory(1))
+    }
+
+    fn submitted(request: HttpRequest) -> Message {
+        match start(request) {
+            Step::Submit { message, .. } => message,
+            other => panic!("expected a message, got {}", describe(&other)),
+        }
+    }
+
+    fn responded(request: HttpRequest) -> HttpResponse {
+        match start(request) {
+            Step::Respond(response) => response,
+            other => panic!("expected a response, got {}", describe(&other)),
+        }
+    }
+
+    fn describe(step: &Step) -> String {
+        match step {
+            Step::Respond(response) => format!("a {} response", response.status),
+            Step::Submit { message, .. } => format!("{:?}", message.kind),
+            Step::StoreBlob { .. } => "a blob to store".to_string(),
+            Step::LoadBlob { .. } => "a blob to load".to_string(),
+            Step::Events { .. } => "an event stream".to_string(),
+            Step::WebSocket { .. } => "a WebSocket".to_string(),
+        }
+    }
+
+    fn body_text(response: &HttpResponse) -> &str {
+        std::str::from_utf8(&response.body).unwrap()
+    }
+
+    #[test]
+    fn paths_and_what_they_name() {
+        assert_eq!(Route::of(b"/c/open"), Some(Route::Command(b"open")));
+        assert_eq!(Route::of(b"/c/a/b"), Some(Route::Command(b"a/b")));
+        assert_eq!(Route::of(b"/c/"), Some(Route::Command(b"")));
+        assert_eq!(Route::of(b"/q/balance"), Some(Route::Query(b"balance")));
+        assert_eq!(Route::of(b"/s/typing"), Some(Route::Signal(b"typing")));
+        assert_eq!(Route::of(b"/sub"), Some(Route::Subscribe));
+        assert_eq!(Route::of(b"/ws"), Some(Route::Socket));
+        assert_eq!(Route::of(b"/blobs"), Some(Route::Blobs));
+        assert_eq!(Route::of(b"/blobs/abc"), Some(Route::Blob(b"abc")));
+        assert_eq!(Route::of(b"/healthz"), Some(Route::Health));
+        for path in [
+            "",
+            "/",
+            "/c",
+            "/q",
+            "/s",
+            "/sub/",
+            "/ws/",
+            "/healthz/",
+            "/x",
+            "c/open",
+            "/C/open",
+        ] {
+            assert_eq!(Route::of(path.as_bytes()), None, "{path}");
+            assert!(!PlainBinding::default().matches(&request("GET", path)));
+            assert_eq!(responded(request("GET", path)).status, 404);
+        }
+        assert!(PlainBinding::default().matches(&request("DELETE", "/c/open")));
+    }
+
+    #[test]
+    fn a_command() {
+        let mut post = with(
+            request("POST", "/c/open?key=acct-1"),
+            &[
+                ("authorization", "Bearer s3cret"),
+                ("idempotency-key", "retry-1"),
+                ("zr-key", "ignored"),
+            ],
+        );
+        post.body = Bytes::from_static(b"{\"owner\":\"ann\"}");
+        let message = submitted(post);
+        assert_eq!(message.kind, Kind::Command);
+        assert_eq!(message.name_str(), "open");
+        assert_eq!(&message.key[..], b"acct-1");
+        assert_eq!(&message.payload[..], b"{\"owner\":\"ann\"}");
+        assert_eq!(&message.credential[..], b"s3cret");
+        assert_eq!(message.idem, Some(idem_key(b"retry-1")));
+        assert_eq!(message.after, None);
+        assert!(!message.early);
+    }
+
+    #[test]
+    fn where_the_routing_key_comes_from() {
+        let key = |request: HttpRequest| submitted(request).key;
+        assert_eq!(&key(request("POST", "/c/x"))[..], b"");
+        assert_eq!(
+            &key(with(request("POST", "/c/x"), &[("zr-key", "from header")]))[..],
+            b"from header"
+        );
+        assert_eq!(
+            &key(with(
+                request("POST", "/c/x?key=a%20b+c"),
+                &[("zr-key", "h")]
+            ))[..],
+            b"a b c"
+        );
+        assert_eq!(
+            &key(with(request("POST", "/c/x?key="), &[("zr-key", "h")]))[..],
+            b""
+        );
+        assert_eq!(
+            &key(request("POST", "/c/x?other=1&key=%00%ff"))[..],
+            [0x00, 0xff]
+        );
+    }
+
+    #[test]
+    fn names_are_decoded_and_must_be_text() {
+        assert_eq!(
+            submitted(request("POST", "/c/orders/create")).name_str(),
+            "orders/create"
+        );
+        assert_eq!(
+            submitted(request("POST", "/c/a%20b%2Fc")).name_str(),
+            "a b/c"
+        );
+        assert_eq!(submitted(request("POST", "/c/a+b")).name_str(), "a+b");
+        assert_eq!(responded(request("POST", "/c/")).status, 404);
+        assert_eq!(responded(request("POST", "/c/%ff")).status, 400);
+        assert_eq!(responded(request("GET", "/q/")).status, 404);
+        assert_eq!(responded(request("POST", "/s/%c3")).status, 400);
+    }
+
+    #[test]
+    fn idempotency_keys() {
+        let idem = |value: &'static str| {
+            submitted(with(request("POST", "/c/x"), &[("idempotency-key", value)])).idem
+        };
+        assert_eq!(
+            idem("000000000000000000000000000000ff"),
+            Some(IdemKey(0xff))
+        );
+        assert_eq!(
+            idem("0123456789abcdefFEDCBA9876543210"),
+            Some(IdemKey(0x0123456789abcdef_fedcba9876543210))
+        );
+        assert_eq!(
+            idem("ffffffffffffffffffffffffffffffff"),
+            Some(IdemKey(u128::MAX))
+        );
+        // Anything else is hashed, each half with its own prefix.
+        let hashed = idem("order-42").unwrap().0;
+        assert_eq!((hashed >> 64) as u64, hash64(b"\x01order-42"));
+        assert_eq!(hashed as u64, hash64(b"\x02order-42"));
+        assert_ne!((hashed >> 64) as u64, hashed as u64);
+        // Thirty-one or thirty-three digits are not a key in hex.
+        let short = "0123456789abcdef0123456789abcde";
+        assert_eq!(
+            idem_key(short.as_bytes()).0 as u64,
+            hash64(format!("\x02{short}").as_bytes())
+        );
+        let dashed = "01234567-89ab-cdef-0123-456789abcdef";
+        assert_eq!(
+            idem_key(dashed.as_bytes()).0 as u64,
+            hash64(format!("\x02{dashed}").as_bytes())
+        );
+        assert_eq!(idem("  padded  "), Some(idem_key(b"padded")));
+        assert_eq!(idem(""), None);
+        assert_eq!(idem("   "), None);
+        assert_eq!(submitted(request("POST", "/c/x")).idem, None);
+        // Only a command has one.
+        let signal = submitted(with(request("POST", "/s/x"), &[("idempotency-key", "k")]));
+        assert_eq!(signal.idem, None);
+    }
+
+    #[test]
+    fn bearer_tokens() {
+        let token = |value: &'static str| {
+            let mut headers = Headers::new();
+            headers.push("authorization", value);
+            bearer_token(&headers)
+        };
+        assert_eq!(&token("Bearer abc.def")[..], b"abc.def");
+        assert_eq!(&token("bearer abc")[..], b"abc");
+        assert_eq!(&token("BEARER    abc  ")[..], b"abc");
+        assert_eq!(&token("Bearer a b")[..], b"a b");
+        assert_eq!(&token("Bearer")[..], b"");
+        assert_eq!(&token("Bearer ")[..], b"");
+        assert_eq!(&token("Basic dXNlcjpwYXNz")[..], b"");
+        assert_eq!(&token("Bearertoken")[..], b"");
+        assert_eq!(&token("")[..], b"");
+        assert_eq!(&bearer_token(&Headers::new())[..], b"");
+    }
+
+    #[test]
+    fn a_query_by_get() {
+        let get = with(
+            request(
+                "GET",
+                "/q/balance?key=acct-1&p=%7B%22a%22%3A1%7D&after=3:42",
+            ),
+            &[("authorization", "Bearer t")],
+        );
+        let message = submitted(get);
+        assert_eq!(message.kind, Kind::Query);
+        assert_eq!(message.name_str(), "balance");
+        assert_eq!(&message.key[..], b"acct-1");
+        assert_eq!(&message.payload[..], b"{\"a\":1}");
+        assert_eq!(
+            message.after,
+            Some(Position {
+                partition: 3,
+                lsn: Lsn(42)
+            })
+        );
+        assert_eq!(&message.credential[..], b"t");
+        assert_eq!(message.idem, None);
+
+        let bare = submitted(request("GET", "/q/balance"));
+        assert!(bare.payload.is_empty() && bare.key.is_empty() && bare.after.is_none());
+        assert_eq!(
+            submitted(request("HEAD", "/q/balance?p=x")).kind,
+            Kind::Query
+        );
+        // The body of a GET is not the payload.
+        let mut odd = request("GET", "/q/balance?p=from+query");
+        odd.body = Bytes::from_static(b"from body");
+        assert_eq!(&submitted(odd).payload[..], b"from query");
+    }
+
+    #[test]
+    fn a_query_by_post() {
+        let mut post = request("POST", "/q/search?p=ignored&after=0:7");
+        post.body = Bytes::from_static(b"the body");
+        let message = submitted(post);
+        assert_eq!(message.kind, Kind::Query);
+        assert_eq!(&message.payload[..], b"the body");
+        assert_eq!(
+            message.after,
+            Some(Position {
+                partition: 0,
+                lsn: Lsn(7)
+            })
+        );
+    }
+
+    #[test]
+    fn a_malformed_after_is_a_bad_request() {
+        for after in [
+            "",
+            "1",
+            ":",
+            "1:",
+            ":2",
+            "a:b",
+            "1:2:3",
+            "-1:2",
+            "1:-2",
+            "+1:2",
+            "1: 2",
+            "4294967296:1",
+            "1:18446744073709551616",
+            "1:999999999999999999999",
+            "0x1:2",
+        ] {
+            let response = responded(request("GET", &format!("/q/x?after={after}")));
+            assert_eq!(response.status, 400, "{after:?}");
+            assert_eq!(
+                body_text(&response),
+                "{\"error\":\"badmessage\",\"detail\":\"after must be <partition>:<lsn>\"}"
+            );
+        }
+        let edge = submitted(request("GET", "/q/x?after=4294967295:18446744073709551615"));
+        assert_eq!(
+            edge.after,
+            Some(Position {
+                partition: u32::MAX,
+                lsn: Lsn(u64::MAX)
+            })
+        );
+        assert_eq!(
+            parse_position(b"007:0042"),
+            Some(Position {
+                partition: 7,
+                lsn: Lsn(42)
+            })
+        );
+    }
+
+    #[test]
+    fn a_signal() {
+        let mut post = request("POST", "/s/typing?key=room-9");
+        post.body = Bytes::from_static(b"ann");
+        let message = submitted(post);
+        assert_eq!(message.kind, Kind::Signal);
+        assert_eq!(message.name_str(), "typing");
+        assert_eq!(&message.key[..], b"room-9");
+        assert_eq!(&message.payload[..], b"ann");
+    }
+
+    #[test]
+    fn a_subscription() {
+        let get = with(
+            request("GET", "/sub?key=room-9"),
+            &[
+                ("accept", "text/event-stream"),
+                ("authorization", "Bearer t"),
+            ],
+        );
+        let Step::Events { message } = start(get) else {
+            panic!("expected an event stream");
+        };
+        assert_eq!(
+            message,
+            Message::subscribe(0, "room-9").with_credential("t")
+        );
+
+        let by_header = with(request("GET", "/sub"), &[("zr-key", "k")]);
+        assert!(matches!(start(by_header), Step::Events { message } if &message.key[..] == b"k"));
+        assert_eq!(responded(request("GET", "/sub")).status, 400);
+        let wrong = with(
+            request("GET", "/sub?key=k"),
+            &[("accept", "application/json")],
+        );
+        let response = responded(wrong);
+        assert_eq!(response.status, 406);
+        assert!(body_text(&response).starts_with("{\"error\":\"notacceptable\""));
+    }
+
+    #[test]
+    fn what_counts_as_accepting_an_event_stream() {
+        let accepts = |values: &[&'static str]| {
+            let mut headers = Headers::new();
+            for value in values {
+                headers.push("accept", *value);
+            }
+            accepts_event_stream(&headers)
+        };
+        assert!(accepts(&[]));
+        assert!(accepts(&["text/event-stream"]));
+        assert!(accepts(&["Text/Event-Stream; q=0.9"]));
+        assert!(accepts(&["application/json, text/event-stream"]));
+        assert!(accepts(&["application/json", "text/*"]));
+        assert!(accepts(&["*/*"]));
+        assert!(!accepts(&["application/json"]));
+        assert!(!accepts(&["text/html, application/xml;q=0.9"]));
+        assert!(!accepts(&[""]));
+        assert!(!accepts(&["text/event-streams"]));
+    }
+
+    #[test]
+    fn a_websocket() {
+        let mut get = with(request("GET", "/ws"), &[("authorization", "Bearer t")]);
+        get.protocol = Bytes::from_static(b"websocket");
+        let Step::WebSocket { session } = start(get) else {
+            panic!("expected a WebSocket");
+        };
+        assert_eq!(session.subprotocol(), Some("zr.v1"));
+
+        let mut connect = HttpRequest::new(Version::H3, "CONNECT", "/ws");
+        connect.protocol = Bytes::from_static(b"websocket");
+        assert!(matches!(start(connect), Step::WebSocket { .. }));
+
+        let response = responded(request("GET", "/ws"));
+        assert_eq!(response, upgrade_required(Version::H1));
+        assert_eq!(response.status, 426);
+        let response = responded(HttpRequest::new(Version::H2, "GET", "/ws"));
+        assert_eq!(response.status, 405);
+        assert_eq!(response.headers.get_str("allow"), Some("CONNECT"));
+    }
+
+    #[test]
+    fn the_session_turns_binary_messages_into_gateway_messages() {
+        let mut session = PlainSession {
+            credential: Bytes::from_static(b"upgrade-token"),
+        };
+        let mut out = Vec::new();
+
+        let command = Message::command(7, "open", "acct-1", "payload").with_idem(IdemKey(9));
+        let mut wire = Vec::new();
+        codec::encode_message(&command, &mut wire);
+        session.on_message(Bytes::from(wire), true, &mut out);
+        assert_eq!(
+            out,
+            vec![WsAction::Submit(
+                command.clone().with_credential("upgrade-token")
+            )]
+        );
+
+        // A message with a credential of its own keeps it.
+        out.clear();
+        let own = command.with_credential("own-token");
+        let mut wire = Vec::new();
+        codec::encode_message(&own, &mut wire);
+        session.on_message(Bytes::from(wire), true, &mut out);
+        assert_eq!(out, vec![WsAction::Submit(own)]);
+    }
+
+    #[test]
+    fn the_session_closes_on_text_and_on_what_it_cannot_decode() {
+        let mut session = PlainSession {
+            credential: Bytes::new(),
+        };
+        let mut out = Vec::new();
+        session.on_message(Bytes::from_static(b"hello"), false, &mut out);
+        assert!(matches!(&out[..], [WsAction::Close { code: 1003, .. }]));
+
+        for garbage in [
+            &b""[..],
+            b"\x00",
+            b"\xff\xff\xff\xff",
+            b"\x01",
+            b"\x01\x00\x07\xff\xff\xff\xff\xff\xff",
+        ] {
+            out.clear();
+            session.on_message(Bytes::copy_from_slice(garbage), true, &mut out);
+            assert!(
+                matches!(&out[..], [WsAction::Close { code: 1007, .. }]),
+                "{garbage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_session_sends_replies_as_binary_messages() {
+        let mut session = PlainSession {
+            credential: Bytes::new(),
+        };
+        let outbound = Outbound {
+            request: 7,
+            reply: Reply::Accepted {
+                position: Position {
+                    partition: 1,
+                    lsn: Lsn(5),
+                },
+                body: Bytes::from_static(b"done"),
+            },
+        };
+        let mut out = Vec::new();
+        session.on_outbound(outbound.clone(), &mut out);
+        let [WsAction::Send { data, binary: true }] = &out[..] else {
+            panic!("expected one binary message");
+        };
+        assert_eq!(codec::decode_outbound(data).unwrap(), outbound);
+    }
+
+    #[test]
+    fn blobs() {
+        let mut post = request("POST", "/blobs");
+        post.body = Bytes::from_static(b"content");
+        assert!(matches!(start(post), Step::StoreBlob { data, .. } if &data[..] == b"content"));
+
+        let blob = BlobRef {
+            hash: [0xab; 32],
+            len: 1234,
+        };
+        let id = blob_id(&blob);
+        assert_eq!(id, format!("{}-1234", "ab".repeat(32)));
+        for method in ["GET", "HEAD"] {
+            let step = start(request(method, &format!("/blobs/{id}")));
+            assert!(matches!(step, Step::LoadBlob { blob: got, .. } if got == blob));
+        }
+        assert_eq!(responded(request("GET", "/blobs/nonsense")).status, 400);
+    }
+
+    #[test]
+    fn blob_ids() {
+        let hex = "0123456789abcdef".repeat(4);
+        let blob = parse_blob_id(format!("{hex}-0").as_bytes()).unwrap();
+        assert_eq!((blob.hex(), blob.len), (hex.clone(), 0));
+        let blob = parse_blob_id(format!("{hex}-18446744073709551615").as_bytes()).unwrap();
+        assert_eq!(blob.len, u64::MAX);
+        assert_eq!(parse_blob_id(blob_id(&blob).as_bytes()), Some(blob));
+        for id in [
+            String::new(),
+            hex.clone(),
+            format!("{hex}-"),
+            format!("{hex}-x"),
+            format!("{hex}--1"),
+            format!("{hex}-+1"),
+            format!("{hex}-1 "),
+            format!("{hex}-18446744073709551616"),
+            format!("{hex}-123456789012345678901"),
+            format!("{hex}:12"),
+            format!("{}-12", &hex[1..]),
+            format!("{hex}0-12"),
+            format!("{}g-12", &hex[1..]),
+            format!("{}\u{e9}-12", &hex[2..]),
+        ] {
+            assert_eq!(parse_blob_id(id.as_bytes()), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn every_cut_and_every_damaged_byte_of_an_id_or_a_position_is_safe() {
+        let id = format!("{}-123456", "9f".repeat(32));
+        let position = "4294967295:18446744073709551615";
+        for text in [id.as_str(), position] {
+            let bytes = text.as_bytes();
+            for cut in 0..=bytes.len() {
+                let _ = parse_blob_id(&bytes[..cut]);
+                let _ = parse_blob_id(&bytes[cut..]);
+                let _ = parse_position(&bytes[..cut]);
+                let _ = parse_position(&bytes[cut..]);
+            }
+            for at in 0..bytes.len() {
+                for byte in [0x00, b'-', b':', b'0', b'g', b' ', 0x80, 0xff] {
+                    let mut damaged = bytes.to_vec();
+                    damaged[at] = byte;
+                    let _ = parse_blob_id(&damaged);
+                    let _ = parse_position(&damaged);
+                }
+            }
+        }
+        // What parses is what was written.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let len = (state >> 58) as usize + 60;
+            let noise: Vec<u8> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    b"0123456789abcdef-:x"[(state % 19) as usize]
+                })
+                .collect();
+            if let Some(blob) = parse_blob_id(&noise) {
+                assert_eq!(parse_blob_id(blob_id(&blob).as_bytes()), Some(blob));
+            }
+            if let Some(position) = parse_position(&noise) {
+                assert_eq!(
+                    parse_position(position_text(position).as_bytes()),
+                    Some(position)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn health() {
+        for method in ["GET", "HEAD"] {
+            let response = responded(request(method, "/healthz"));
+            assert_eq!(response.status, 200);
+            assert_eq!(&response.body[..], b"ok");
+        }
+    }
+
+    #[test]
+    fn a_wrong_method_is_told_which_are_right() {
+        for (method, target, allow) in [
+            ("GET", "/c/x", "POST"),
+            ("PUT", "/c/x", "POST"),
+            ("DELETE", "/q/x", "GET, HEAD, POST"),
+            ("GET", "/s/x", "POST"),
+            ("POST", "/sub?key=k", "GET"),
+            ("HEAD", "/sub?key=k", "GET"),
+            ("POST", "/ws", "GET"),
+            ("HEAD", "/ws", "GET"),
+            ("GET", "/blobs", "POST"),
+            ("POST", "/blobs/abc", "GET, HEAD"),
+            ("POST", "/healthz", "GET, HEAD"),
+            ("", "/healthz", "GET, HEAD"),
+        ] {
+            let response = responded(request(method, target));
+            assert_eq!(response.status, 405, "{method} {target}");
+            assert_eq!(
+                response.headers.get_str("allow"),
+                Some(allow),
+                "{method} {target}"
+            );
+            assert_eq!(
+                body_text(&response),
+                "{\"error\":\"methodnotallowed\",\"detail\":\"the method is not allowed here\"}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_limits() {
+        let binding = PlainBinding::default();
+        assert_eq!(
+            binding.body_limit(&request("POST", "/blobs")),
+            Some(16 << 20)
+        );
+        assert_eq!(binding.body_limit(&request("POST", "/c/x")), Some(1 << 20));
+        assert_eq!(
+            binding.body_limit(&request("POST", "/blobs/abc")),
+            Some(1 << 20)
+        );
+        assert_eq!(
+            binding.body_limit(&request("POST", "/elsewhere")),
+            Some(1 << 20)
+        );
+        let config = PlainConfig {
+            max_body: 10,
+            max_blob: 20,
+            ..PlainConfig::default()
+        };
+        let binding = PlainBinding::new(config);
+        assert_eq!(binding.body_limit(&request("POST", "/blobs")), Some(20));
+        assert_eq!(binding.body_limit(&request("POST", "/q/x")), Some(10));
+    }
+
+    #[test]
+    fn replies_become_responses() {
+        let binding = PlainBinding::default();
+        let respond = |reply: Reply| match binding.resume(Box::new(()), reply) {
+            Step::Respond(response) => response,
+            other => panic!("expected a response, got {}", describe(&other)),
+        };
+        let at = Position {
+            partition: 2,
+            lsn: Lsn(77),
+        };
+        let body = Bytes::from_static(b"\x00binary\xff");
+
+        let response = respond(Reply::Accepted {
+            position: at,
+            body: body.clone(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers.get_str("zr-position"), Some("2:77"));
+        assert_eq!(
+            response.headers.get_str("content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(response.body, body);
+
+        let response = respond(Reply::Answer {
+            position: at,
+            body: body.clone(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(response.headers.get_str("zr-position"), Some("2:77"));
+        assert_eq!(response.body, body);
+
+        let response = respond(Reply::Rejected { body: body.clone() });
+        assert_eq!(response.status, 422);
+        assert_eq!(response.headers.get("zr-position"), None);
+        assert_eq!(
+            response.headers.get_str("content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(response.body, body);
+
+        let response = respond(Reply::Signalled);
+        assert_eq!(
+            (response.status, response.body.len(), response.headers.len()),
+            (202, 0, 0)
+        );
+
+        let blob = BlobRef {
+            hash: [0x5a; 32],
+            len: 9,
+        };
+        let hex = "5a".repeat(32);
+        let response = respond(Reply::BlobStored { blob });
+        assert_eq!(response.status, 201);
+        assert_eq!(
+            response.headers.get_str("content-type"),
+            Some("application/json")
+        );
+        assert_eq!(
+            response.headers.get_str("location"),
+            Some(format!("/blobs/{hex}-9").as_str())
+        );
+        assert_eq!(
+            body_text(&response),
+            format!("{{\"blob\":\"{hex}\",\"len\":9,\"id\":\"{hex}-9\"}}")
+        );
+
+        let response = respond(Reply::Blob {
+            blob,
+            body: body.clone(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.get_str("content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(response.body, body);
+
+        let response = respond(Reply::Refused(Refusal::new(
+            RefusalCode::Forbidden,
+            "not yours",
+        )));
+        assert_eq!(response.status, 403);
+        assert_eq!(
+            body_text(&response),
+            "{\"error\":\"forbidden\",\"detail\":\"not yours\"}"
+        );
+
+        for reply in [
+            Reply::Subscribed { position: at },
+            Reply::Unsubscribed,
+            Reply::Push {
+                topic: Bytes::new(),
+                position: at,
+                body: Bytes::new(),
+            },
+            Reply::Lagged {
+                topic: Bytes::new(),
+                position: at,
+            },
+        ] {
+            assert_eq!(respond(reply).status, 500);
+        }
+    }
+
+    #[test]
+    fn the_content_type_is_the_configured_one() {
+        let config = PlainConfig {
+            content_type: "application/json".to_string(),
+            ..PlainConfig::default()
+        };
+        let binding = PlainBinding::new(config);
+        let reply = Reply::Rejected {
+            body: Bytes::from_static(b"{}"),
+        };
+        let Step::Respond(response) = binding.resume(Box::new(()), reply) else {
+            panic!("expected a response");
+        };
+        assert_eq!(
+            response.headers.get_str("content-type"),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn the_default_settings() {
+        let config = PlainConfig::default();
+        assert_eq!(config.max_body, 1 << 20);
+        assert_eq!(config.max_blob, 16 << 20);
+        assert_eq!(config.content_type, "application/octet-stream");
+    }
+}

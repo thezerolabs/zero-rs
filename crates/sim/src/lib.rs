@@ -1,0 +1,172 @@
+//! Deterministic simulator: the engine and the log that run in production,
+//! on a simulated disk and a simulated clock, with seeded faults.
+//!
+//! A [`World`] owns one partition: a [`SimDisk`](zr_io::SimDisk), a
+//! [`SimClock`](zr_io::SimClock), the write-ahead log on that disk, the
+//! engine on that log, and a replica that takes snapshots. Nothing in it
+//! reads a real clock, touches a real file or starts a thread. Every random
+//! choice comes from one seed, so a run that fails can be repeated exactly
+//! from its seed and the calls made.
+//!
+//! The world also keeps a history of the run: every request made through it,
+//! every outcome the engine released, and every record the engine handed to
+//! its log. [`World::check`] uses it to check the rules the engine promises
+//! to keep:
+//!
+//! * Nothing is acknowledged before it is durable. An outcome that comes out
+//!   before the log says its position is durable breaks [`Rule::Early`].
+//!   After a crash, anything acknowledged that is not in the log breaks
+//!   [`Rule::Lost`].
+//! * The log holds only what was written to it ([`Rule::Invented`]).
+//! * The state after a recovery is the state that replaying the log gives,
+//!   from the start and from every snapshot still held
+//!   ([`Rule::Diverged`]).
+//! * A command sent again with its idempotency key is not decided again
+//!   ([`Rule::Duplicate`]).
+//! * Every request gets exactly one answer ([`Rule::Answers`]).
+//! * A stopped engine refuses everything and leaves the disk alone
+//!   ([`Rule::Stopped`]).
+//!
+//! The oracle holds the engine to these rules whatever its configuration
+//! says. An engine set to [`Durability::Relaxed`](zr_engine::Durability)
+//! breaks the first rule by design, and the check says so.
+//!
+//! [`run`] drives a world through a [`Plan`]: a [`Workload`] issues requests
+//! while time passes, the machine crashes, the process restarts, and writes
+//! and syncs fail, all at moments chosen from the seed.
+//!
+//! # Example
+//!
+//! ```
+//! use zero_rs_sim::{SimConfig, World};
+//! use zr_engine::Outcome;
+//! use zr_testkit::Ledger;
+//! use zr_testkit::ledger::Command;
+//!
+//! let mut world = World::new(Ledger, SimConfig { seed: 7, ..SimConfig::default() }).unwrap();
+//! let token = world.command(b"alice", None, Command::Deposit(5));
+//! let outcomes = world.settle();
+//! assert!(matches!(&outcomes[..], [(t, Outcome::Accepted { .. })] if *t == token));
+//!
+//! world.crash().unwrap();
+//! world.check().unwrap();
+//! assert_eq!(world.engine().state().balance(b"alice"), 5);
+//! ```
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod history;
+mod run;
+mod snapshots;
+mod tap;
+mod world;
+
+use std::fmt;
+
+use zr_core::{LogError, Nanos};
+use zr_engine::{EngineConfig, EngineError};
+use zr_io::Faults;
+
+pub use history::{Checked, Rule, Violation};
+pub use run::{Failure, Plan, Report, Workload, drive, run};
+pub use snapshots::SimSnapshots;
+pub use world::{LOG_DIR, Recovery, World, WorldStats};
+
+/// How a [`World`] is set up.
+#[derive(Clone, Debug)]
+pub struct SimConfig {
+    /// The seed of every random choice the world makes.
+    pub seed: u64,
+    /// How the simulated disk misbehaves.
+    pub faults: Faults,
+    /// The size of each segment of the log, in bytes. The log takes sizes
+    /// from 4096 up. A record has to fit in one segment.
+    pub segment_size: u64,
+    /// The engine's limits.
+    pub engine: EngineConfig,
+    /// The replica saves a snapshot once this many records have been applied
+    /// since the last one. Zero means it never does.
+    pub snapshot_every: u64,
+    /// Whether the replica lets the log drop what its snapshots cover, each
+    /// time it has saved one.
+    pub release: bool,
+    /// The wall-clock time at the start, in nanoseconds since the Unix
+    /// epoch.
+    pub wall_base: u64,
+    /// How far [`World::settle`] moves the clock at a time.
+    pub step: Nanos,
+}
+
+impl Default for SimConfig {
+    fn default() -> SimConfig {
+        SimConfig {
+            seed: 0,
+            faults: Faults::default(),
+            segment_size: 64 * 1024,
+            engine: EngineConfig::default(),
+            snapshot_every: 0,
+            release: false,
+            wall_base: 1_700_000_000_000_000_000,
+            step: 50_000,
+        }
+    }
+}
+
+/// Why a world could not go on, or what its check found.
+#[derive(Debug)]
+pub enum SimError {
+    /// The log could not be opened.
+    Log(LogError),
+    /// The log opened, and the engine could not be started on it.
+    Engine(EngineError),
+    /// The world is down: its last recovery failed. Call [`World::crash`] or
+    /// [`World::restart`] to try again.
+    Down,
+    /// Rules were broken. The list holds every violation seen so far.
+    Broken(Vec<Violation>),
+}
+
+impl SimError {
+    /// Whether this is an I/O error from the simulated disk, such as an
+    /// injected failure that struck while the log was being opened. A
+    /// recovery that fails this way can be tried again.
+    pub fn is_io(&self) -> bool {
+        matches!(
+            self,
+            SimError::Log(LogError::Io(_)) | SimError::Engine(EngineError::Log(LogError::Io(_)))
+        )
+    }
+
+    /// The violations, if this is a failed check.
+    pub fn violations(&self) -> &[Violation] {
+        match self {
+            SimError::Broken(list) => list,
+            _ => &[],
+        }
+    }
+
+    /// Whether this is a failed check that broke `rule`.
+    pub fn breaks(&self, rule: Rule) -> bool {
+        self.violations().iter().any(|v| v.rule == rule)
+    }
+}
+
+impl fmt::Display for SimError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SimError::Log(e) => write!(f, "the log could not be opened: {e}"),
+            SimError::Engine(e) => write!(f, "the engine could not be started: {e}"),
+            SimError::Down => f.write_str("the world is down"),
+            SimError::Broken(list) => {
+                write!(f, "{} rule violation(s)", list.len())?;
+                for v in list {
+                    write!(f, "\n  {v}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SimError {}

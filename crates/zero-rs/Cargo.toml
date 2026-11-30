@@ -1,0 +1,67 @@
+[package]
+name = "zero-rs"
+description = "A fast core engine to build applications and platforms on: durable commands, ordered facts and a gateway for many protocols."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/zero-rs"
+keywords = ["event-sourcing", "cqrs", "database", "engine", "http3"]
+categories = ["database-implementations", "network-programming"]
+
+[features]
+default = []
+## Server mode: listeners for HTTP/1.1, HTTPS, the native protocol, MQTT and SMTP.
+server = ["dep:zr-server", "dep:zr-gateway", "dep:zr-transport", "dep:zr-http", "dep:zr-web", "dep:zr-h1", "dep:zr-h2", "dep:zr-h3", "dep:zr-wire", "dep:zr-mqtt", "dep:zr-smtp"]
+## The blocking client for the native protocol.
+client = ["dep:zr-client"]
+## JMAP over HTTP.
+jmap = ["server", "dep:zr-jmap"]
+## Checks for the gateway: credentials, tenants, sealing of facts, sinks.
+auth = ["server", "dep:zr-auth"]
+tenancy = ["server", "dep:zr-tenancy"]
+seal = ["dep:zr-seal"]
+sinks = ["dep:zr-sinks"]
+## The deterministic simulator.
+sim = ["dep:zr-sim"]
+## A sample application and helpers for tests.
+testkit = ["dep:zr-testkit"]
+## Everything.
+full = ["server", "client", "jmap", "auth", "tenancy", "seal", "sinks", "sim", "testkit"]
+
+[dependencies]
+zr-core.workspace = true
+zr-base.workspace = true
+zr-io.workspace = true
+zr-wal.workspace = true
+zr-store.workspace = true
+zr-blob.workspace = true
+zr-engine.workspace = true
+zr-runtime.workspace = true
+zr-server = { workspace = true, optional = true }
+zr-gateway = { workspace = true, optional = true }
+zr-transport = { workspace = true, optional = true }
+zr-http = { workspace = true, optional = true }
+zr-web = { workspace = true, optional = true }
+zr-h1 = { workspace = true, optional = true }
+zr-h2 = { workspace = true, optional = true }
+zr-h3 = { workspace = true, optional = true }
+zr-wire = { workspace = true, optional = true }
+zr-mqtt = { workspace = true, optional = true }
+zr-smtp = { workspace = true, optional = true }
+zr-client = { workspace = true, optional = true }
+zr-jmap = { workspace = true, optional = true }
+zr-auth = { workspace = true, optional = true }
+zr-tenancy = { workspace = true, optional = true }
+zr-seal = { workspace = true, optional = true }
+zr-sinks = { workspace = true, optional = true }
+zr-sim = { workspace = true, optional = true }
+zr-testkit = { workspace = true, optional = true }
+
+[dev-dependencies]
+zr-testkit.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

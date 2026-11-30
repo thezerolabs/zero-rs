@@ -1,0 +1,121 @@
+//! Limits and settings of the native protocol's carrier.
+
+use zr_core::Nanos;
+
+use crate::frame::{DEFAULT_MAX_BLOB_FRAME, DEFAULT_MAX_FRAME, FrameLimits};
+
+const SECOND: Nanos = 1_000_000_000;
+
+/// The smallest value a frame limit is taken to have. A refusal always fits
+/// a frame of this size, so the carrier can always answer.
+pub(crate) const MIN_FRAME_LIMIT: usize = 1024;
+
+/// Limits and settings for one connection that speaks the native protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireConfig {
+    /// The largest `MESSAGE` frame accepted, as the value of its length
+    /// field: the type byte and the encoded message. A larger frame ends the
+    /// connection with a `GOAWAY`. Never taken to be less than 1024.
+    pub max_frame: usize,
+    /// The largest `STORE_BLOB` frame accepted, as the value of its length
+    /// field: the type byte, the request id and the blob. A larger frame ends
+    /// the connection with a `GOAWAY`. Never taken to be less than 1024.
+    ///
+    /// The larger of this and `max_frame` is also the largest `OUTBOUND`
+    /// frame the carrier sends. A reply that would need a larger one is
+    /// replaced by a refusal with the code `TooLarge`.
+    pub max_blob_frame: usize,
+    /// The most requests that may be with the gateway at once. When that
+    /// many are waiting for their replies, the carrier stops reading the
+    /// connection until one is answered, which holds the client back. Never
+    /// taken to be less than 1.
+    pub max_in_flight: usize,
+    /// The most subscriptions the connection may have open or be asking for.
+    /// A subscribe beyond that is refused with the code `RateLimited` and
+    /// never reaches the gateway.
+    pub max_subscriptions: usize,
+    /// The most output, in bytes, that may wait for the connection to take
+    /// it. While that much is waiting the carrier reads no more requests. A
+    /// reply to a request is queued all the same, but if a push leaves more
+    /// than this waiting, the client is taken to be too slow for its
+    /// subscriptions and the connection is closed. Never taken to be less
+    /// than 1.
+    pub max_pending_output: usize,
+    /// How long the connection may go without a complete frame from the
+    /// client before it is closed. A client with nothing to say sends a
+    /// `PING` now and then. Time the client spends waiting for the server
+    /// does not count: while a request is unanswered or output is waiting to
+    /// be sent the clock is stopped, and it starts afresh afterwards.
+    pub idle_timeout: Nanos,
+    /// How long a new connection may take to send the preface before it is
+    /// closed.
+    pub preface_timeout: Nanos,
+    /// How long output may wait without the connection taking any of it
+    /// before the connection is closed. It is also the longest a connection
+    /// is kept open to send what was queued ahead of a `GOAWAY`.
+    pub write_timeout: Nanos,
+}
+
+impl Default for WireConfig {
+    /// Frames of 1 MiB plus 64 bytes, blob frames of 16 MiB plus 64 bytes,
+    /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
+    /// 60 seconds idle, 5 seconds for the preface and 30 seconds for stalled
+    /// output.
+    fn default() -> WireConfig {
+        WireConfig {
+            max_frame: DEFAULT_MAX_FRAME,
+            max_blob_frame: DEFAULT_MAX_BLOB_FRAME,
+            max_in_flight: 1024,
+            max_subscriptions: 1024,
+            max_pending_output: 4 * 1024 * 1024,
+            idle_timeout: 60 * SECOND,
+            preface_timeout: 5 * SECOND,
+            write_timeout: 30 * SECOND,
+        }
+    }
+}
+
+impl WireConfig {
+    /// The frame limits these settings give, with the floors applied.
+    pub fn limits(&self) -> FrameLimits {
+        FrameLimits {
+            max_frame: self.max_frame.max(MIN_FRAME_LIMIT),
+            max_blob_frame: self.max_blob_frame.max(MIN_FRAME_LIMIT),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_as_documented() {
+        let config = WireConfig::default();
+        assert_eq!(config.max_frame, 1024 * 1024 + 64);
+        assert_eq!(config.max_blob_frame, 16 * 1024 * 1024 + 64);
+        assert_eq!(config.max_in_flight, 1024);
+        assert_eq!(config.max_subscriptions, 1024);
+        assert_eq!(config.max_pending_output, 4 * 1024 * 1024);
+        assert_eq!(config.idle_timeout, 60_000_000_000);
+        assert_eq!(config.preface_timeout, 5_000_000_000);
+        assert_eq!(config.write_timeout, 30_000_000_000);
+        assert_eq!(config.limits(), FrameLimits::default());
+    }
+
+    #[test]
+    fn frame_limits_have_a_floor() {
+        let config = WireConfig {
+            max_frame: 0,
+            max_blob_frame: 10,
+            ..WireConfig::default()
+        };
+        assert_eq!(
+            config.limits(),
+            FrameLimits {
+                max_frame: 1024,
+                max_blob_frame: 1024
+            }
+        );
+    }
+}

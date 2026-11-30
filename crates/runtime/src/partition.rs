@@ -1,0 +1,446 @@
+//! The partition core: one thread that owns one partition's engine.
+//!
+//! Nothing here blocks on anyone else. The thread takes requests from its
+//! queue, lets the engine decide them, moves the log along, and hands out
+//! whatever the engine releases. When there is nothing to do it looks again
+//! for a while and then sleeps until a sender wakes it.
+
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{Ordering, fence};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zr_base::mpsc;
+use zr_core::{App, Hooks, PartitionId, Refusal, RefusalCode};
+use zr_engine::{Caller, Engine, Outcome};
+
+use crate::edge::EdgeEvent;
+use crate::request::{Request, Token};
+use crate::shared::{Shared, shutting_down};
+use crate::stream::Offer;
+
+/// How long the thread sleeps at a time while a write is on its way to the
+/// disk and nothing else is happening.
+const FLIGHT_NAP: Duration = Duration::from_micros(50);
+
+/// A subscription of an edge that the partition ended because the edge was
+/// not keeping up. Items for it that the engine had already produced are
+/// dropped, so that nothing follows the item that was lost.
+struct Cut {
+    edge: u32,
+    conn: u64,
+    request: u64,
+    key: Bytes,
+    /// How many of the outcomes the engine held when the subscription was
+    /// cut are still to come out. At zero there can be no more items.
+    left: usize,
+}
+
+pub(crate) struct Partition<A: App, H: Hooks<A>> {
+    id: PartitionId,
+    shared: Arc<Shared<A>>,
+    engine: Engine<A, Token<A>, H>,
+    rx: mpsc::Receiver<Request<A>>,
+    /// Edges that were given something this turn and must be woken.
+    touched: Vec<u32>,
+    cuts: Vec<Cut>,
+    /// The edge request being decided, so that it still gets an answer if
+    /// the application panics while deciding it.
+    current: Option<(u32, u64, u64)>,
+    reported_stop: bool,
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
+impl<A: App, H: Hooks<A>> Partition<A, H> {
+    pub(crate) fn new(
+        id: PartitionId,
+        shared: Arc<Shared<A>>,
+        engine: Engine<A, Token<A>, H>,
+        rx: mpsc::Receiver<Request<A>>,
+    ) -> Partition<A, H> {
+        Partition {
+            id,
+            shared,
+            engine,
+            rx,
+            touched: Vec::new(),
+            cuts: Vec::new(),
+            current: None,
+            reported_stop: false,
+        }
+    }
+
+    /// The thread's body. Returns when the runtime shuts down.
+    pub(crate) fn run(mut self) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        let _ = me.thread.set(std::thread::current());
+        let spin = shared.cfg.spin.max(1);
+        let mut idle: u32 = 0;
+        let mut panics = 0;
+        while !shared.shutdown.load(Ordering::Relaxed) {
+            let worked = match catch_unwind(AssertUnwindSafe(|| self.turn(true))) {
+                Ok(worked) => worked,
+                Err(payload) => {
+                    panics += 1;
+                    self.after_panic(&*payload);
+                    if panics > 1 {
+                        // Stopped engines do next to nothing. If even that
+                        // fails, leave; the queue is closed below and every
+                        // request in it refused.
+                        break;
+                    }
+                    true
+                }
+            };
+            self.report_stop();
+            if worked {
+                idle = 0;
+                continue;
+            }
+            if idle < spin {
+                idle += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            // Nothing to do. Sleep until a sender wakes this thread, until a
+            // timer is due, or, when a write is on its way to the disk, for
+            // a moment.
+            let wait = if self.engine.is_idle() {
+                self.until_timer().min(shared.cfg.max_sleep)
+            } else {
+                FLIGHT_NAP
+            };
+            // A full engine takes nothing from the queue, so a waiting
+            // request is no reason to stay awake.
+            let can_take = self.engine.can_accept();
+            me.sleeping.store(true, Ordering::SeqCst);
+            // Pairs with the fence in `PartShared::wake`: either this thread
+            // sees the request, or the sender sees that it sleeps.
+            fence(Ordering::SeqCst);
+            let waiting = can_take && !self.rx.is_empty();
+            if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
+                std::thread::park_timeout(wait);
+            }
+            me.sleeping.store(false, Ordering::SeqCst);
+        }
+        self.wind_down();
+    }
+
+    fn until_timer(&self) -> Duration {
+        match self.engine.next_timer() {
+            Some(at) => Duration::from_nanos(at.0.saturating_sub(self.shared.clock.wall().0)),
+            None => Duration::MAX,
+        }
+    }
+
+    /// One round of work. Returns whether there was any.
+    fn turn(&mut self, intake: bool) -> bool {
+        let mut worked = false;
+        self.engine.set_time(self.shared.clock.wall());
+        if intake {
+            let mut taken = 0;
+            while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
+                let Some(request) = self.rx.pop() else { break };
+                self.offer(request);
+                taken += 1;
+            }
+            worked |= taken > 0;
+        }
+        worked |= self.engine.tick();
+        worked |= self.release();
+        worked
+    }
+
+    /// Hands out everything the engine releases, and wakes the edges that
+    /// got something.
+    fn release(&mut self) -> bool {
+        let mut any = false;
+        while let Some((token, outcome)) = self.engine.next_outcome() {
+            any = true;
+            let cut = !self.cuts.is_empty() && self.is_cut(&token, &outcome);
+            if !self.cuts.is_empty() {
+                self.cuts.retain_mut(|c| {
+                    c.left = c.left.saturating_sub(1);
+                    c.left > 0
+                });
+            }
+            if !cut {
+                self.deliver(token, outcome);
+            }
+        }
+        for edge in self.touched.drain(..) {
+            if let Some(port) = self.shared.edge(edge) {
+                port.wake();
+            }
+        }
+        any
+    }
+
+    fn is_cut(&self, token: &Token<A>, outcome: &Outcome<A>) -> bool {
+        let (
+            Token::Edge {
+                edge,
+                conn,
+                request,
+            },
+            Outcome::Push { key, .. },
+        ) = (token, outcome)
+        else {
+            return false;
+        };
+        self.cuts
+            .iter()
+            .any(|c| c.edge == *edge && c.conn == *conn && c.request == *request && c.key == *key)
+    }
+
+    fn offer(&mut self, request: Request<A>) {
+        match request {
+            Request::Command {
+                to,
+                key,
+                principal,
+                tenant,
+                idem,
+                command,
+            } => {
+                self.mark(&to);
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
+                self.engine.command(to, &caller, idem, command);
+            }
+            Request::Query {
+                to,
+                key,
+                principal,
+                tenant,
+                after,
+                query,
+            } => {
+                self.mark(&to);
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
+                self.engine.query(to, &caller, after, &query);
+            }
+            Request::Signal { to, key, payload } => {
+                self.mark(&to);
+                self.engine.signal(to, &key, payload);
+            }
+            Request::Subscribe { to, key } => self.engine.subscribe(to, &key),
+            Request::Unsubscribe { to, key } => self.engine.unsubscribe(to, &key),
+            Request::Drop { to, key } => {
+                self.engine.drop_subscription(&to, &key);
+            }
+            Request::Stats(slot) => slot.fill(Ok(self.engine.stats())),
+        }
+        self.current = None;
+    }
+
+    fn mark(&mut self, token: &Token<A>) {
+        if let Token::Edge {
+            edge,
+            conn,
+            request,
+        } = token
+        {
+            self.current = Some((*edge, *conn, *request));
+        }
+    }
+
+    fn touch(&mut self, edge: u32) {
+        if !self.touched.contains(&edge) {
+            self.touched.push(edge);
+        }
+    }
+
+    fn deliver(&mut self, token: Token<A>, outcome: Outcome<A>) {
+        match token {
+            Token::Slot(slot) => slot.fill(outcome),
+            Token::Stream(tx) => match tx.stream.offer(outcome) {
+                Offer::Taken => {}
+                Offer::Full(Outcome::Push { key, position, .. }) => {
+                    // The subscriber is not reading. End the subscription
+                    // rather than hold more for it; the stream takes nothing
+                    // after its last item, so no later item slips through.
+                    self.engine
+                        .drop_subscription(&Token::Stream(tx.clone()), &key);
+                    tx.stream.end(Outcome::Lagged { key, position });
+                }
+                Offer::Gone(Outcome::Push { key, .. }) => {
+                    self.engine
+                        .drop_subscription(&Token::Stream(tx.clone()), &key);
+                }
+                Offer::Full(_) | Offer::Gone(_) => {}
+            },
+            Token::Edge {
+                edge,
+                conn,
+                request,
+            } => {
+                let Some(port) = self.shared.edge(edge).cloned() else {
+                    return;
+                };
+                if port.closed.load(Ordering::Relaxed) {
+                    // Nobody reads this port any more.
+                    if let Outcome::Push { key, .. } = &outcome {
+                        self.engine.drop_subscription(
+                            &Token::Edge {
+                                edge,
+                                conn,
+                                request,
+                            },
+                            key,
+                        );
+                    }
+                    return;
+                }
+                if outcome.is_answer() {
+                    port.answer(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    });
+                } else if matches!(outcome, Outcome::Push { .. }) {
+                    if let Err(event) = port.item(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    }) {
+                        let EdgeEvent::Outcome {
+                            outcome: Outcome::Push { key, position, .. },
+                            ..
+                        } = event
+                        else {
+                            return;
+                        };
+                        // The edge is not keeping up. The subscription ends
+                        // here and its subscriber is told so.
+                        self.engine.drop_subscription(
+                            &Token::Edge {
+                                edge,
+                                conn,
+                                request,
+                            },
+                            &key,
+                        );
+                        let left = self.engine.held();
+                        if left > 0 {
+                            self.cuts.push(Cut {
+                                edge,
+                                conn,
+                                request,
+                                key: key.clone(),
+                                left,
+                            });
+                        }
+                        port.spill(EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome: Outcome::Lagged { key, position },
+                        });
+                    }
+                } else {
+                    port.notice(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    });
+                }
+                self.touch(edge);
+            }
+        }
+    }
+
+    /// Answers a request without the engine.
+    fn refuse(&mut self, request: Request<A>, refusal: Refusal) {
+        match request {
+            Request::Command { to, .. }
+            | Request::Query { to, .. }
+            | Request::Signal { to, .. }
+            | Request::Subscribe { to, .. }
+            | Request::Unsubscribe { to, .. } => self.deliver(to, Outcome::Refused(refusal)),
+            Request::Drop { .. } => {}
+            Request::Stats(slot) => slot.fill(Err(refusal)),
+        }
+    }
+
+    fn after_panic(&mut self, payload: &(dyn Any + Send)) {
+        let reason = format!("the partition failed: {}", panic_text(payload));
+        if let Some((edge, conn, request)) = self.current.take() {
+            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+            self.deliver(
+                Token::Edge {
+                    edge,
+                    conn,
+                    request,
+                },
+                Outcome::Refused(refusal),
+            );
+        }
+        // What the application left behind cannot be trusted. Nothing more
+        // is decided on it; the log has what was durable.
+        self.engine.halt(reason);
+    }
+
+    fn report_stop(&mut self) {
+        if self.reported_stop || !self.engine.is_stopped() {
+            return;
+        }
+        self.reported_stop = true;
+        let me = &self.shared.parts[self.id as usize];
+        let reason = self.engine.stop_reason().unwrap_or("stopped").to_string();
+        *me.reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason);
+        me.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Leaves in order: no request is left without an answer, and what was
+    /// decided is given the chance to reach the disk.
+    fn wind_down(&mut self) {
+        // From here on senders are refused at the door, and whatever is in
+        // the queue is refused here.
+        let mut left = Vec::new();
+        self.rx.close(|request| left.push(request));
+        for request in left {
+            self.refuse(request, shutting_down());
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let deadline = Instant::now() + self.shared.cfg.shutdown_grace;
+            while !self.engine.is_idle() && !self.engine.is_stopped() {
+                if !self.turn(false) {
+                    if Instant::now() >= deadline {
+                        self.engine.halt("shutdown gave up waiting for the disk");
+                        break;
+                    }
+                    std::thread::park_timeout(FLIGHT_NAP);
+                }
+            }
+            self.engine.end_subscriptions(shutting_down());
+            self.release();
+        }));
+        self.report_stop();
+        for edge in self.touched.drain(..) {
+            if let Some(port) = self.shared.edge(edge) {
+                port.wake();
+            }
+        }
+    }
+}

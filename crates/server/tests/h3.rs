@@ -1,0 +1,416 @@
+//! HTTP/3 end to end: a QUIC client on a real UDP socket, talking to the
+//! server's first edge.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+use zero_rs_server::{Protocol, Server, TlsSettings};
+use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamId, StreamKind};
+use zr_h3::error::H3_NO_ERROR;
+use zr_h3::{frame, qpack, varint};
+use zr_runtime::Runtime;
+use zr_testkit::Ledger;
+use zr_transport::{QuicConfig, QuicEndpoint, QuicHandle, insecure_client_config};
+
+fn runtime(partitions: u32) -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .memory()
+        .partitions(partitions)
+        .start()
+        .unwrap()
+}
+
+fn local() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn h3_server(runtime: &Runtime<Ledger>) -> Server {
+    Server::builder(runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .start()
+        .unwrap()
+}
+
+/// One response.
+#[derive(Debug, Default)]
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A small HTTP/3 client: QPACK with the static table only, one control
+/// stream, requests on two-way streams.
+struct H3 {
+    socket: UdpSocket,
+    endpoint: QuicEndpoint,
+    handle: QuicHandle,
+    start: Instant,
+    connected: bool,
+    closed: Option<CloseReason>,
+    /// What arrived on each stream, unparsed.
+    raw: HashMap<u64, Vec<u8>>,
+    /// The streams the server finished.
+    ended: HashSet<u64>,
+    buf: Vec<u8>,
+}
+
+impl H3 {
+    fn connect(server: SocketAddr) -> H3 {
+        let socket = UdpSocket::bind(local()).unwrap();
+        let mut endpoint = QuicEndpoint::new(QuicConfig::default(), None, [7; 32]).unwrap();
+        endpoint.set_local_addr(socket.local_addr().unwrap());
+        let client = insecure_client_config(&[b"h3"]);
+        let handle = endpoint.connect(0, client, server, "localhost").unwrap();
+        let mut h3 = H3 {
+            socket,
+            endpoint,
+            handle,
+            start: Instant::now(),
+            connected: false,
+            closed: None,
+            raw: HashMap::new(),
+            ended: HashSet::new(),
+            buf: vec![0; 65_536],
+        };
+        h3.until("the handshake", |h3| h3.connected);
+        // The control stream, with empty settings: no dynamic table.
+        let conn = h3.conn();
+        let control = conn.open(StreamKind::Uni).unwrap();
+        let mut out = Vec::new();
+        varint::encode(frame::stream_type::CONTROL, &mut out);
+        frame::encode_frame(frame::SETTINGS, &[], &mut out);
+        h3.write_all(control, &out);
+        h3
+    }
+
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_nanos() as u64
+    }
+
+    fn conn(&mut self) -> &mut dyn Connection {
+        self.endpoint
+            .conn(self.handle)
+            .expect("the connection is gone")
+    }
+
+    /// One round: send what is to be sent, wait a little for a datagram,
+    /// fire the timers and take the connection's events.
+    fn step(&mut self) {
+        let now = self.now();
+        loop {
+            let mut tx = Vec::new();
+            let Some(t) = self.endpoint.poll_transmit(now, &mut tx) else {
+                break;
+            };
+            let data = &tx[tx.len() - t.len..];
+            for datagram in data.chunks(t.segment_size.unwrap_or(t.len).max(1)) {
+                self.socket.send_to(datagram, t.peer).unwrap();
+            }
+        }
+        let wait = self
+            .endpoint
+            .next_timeout()
+            .map_or(20_000_000, |at| at.saturating_sub(now))
+            .clamp(1_000_000, 20_000_000);
+        self.socket
+            .set_read_timeout(Some(Duration::from_nanos(wait)))
+            .unwrap();
+        if let Ok((n, peer)) = self.socket.recv_from(&mut self.buf) {
+            let now = self.now();
+            self.endpoint
+                .handle_datagram(now, peer, None, None, &self.buf[..n]);
+        }
+        let now = self.now();
+        if self.endpoint.next_timeout().is_some_and(|at| at <= now) {
+            self.endpoint.handle_timeout(now);
+        }
+        while self.endpoint.poll_ready().is_some() {}
+        let Some(conn) = self.endpoint.conn(self.handle) else {
+            self.closed.get_or_insert(CloseReason::Local);
+            return;
+        };
+        let mut chunk = [0u8; 16 * 1024];
+        while let Some(event) = conn.poll_event() {
+            match event {
+                ConnEvent::Connected => self.connected = true,
+                ConnEvent::Readable { stream } => loop {
+                    match conn.read(stream, &mut chunk) {
+                        Ok(Read::Data(n)) => self
+                            .raw
+                            .entry(stream.0)
+                            .or_default()
+                            .extend_from_slice(&chunk[..n]),
+                        Ok(Read::End) => {
+                            self.ended.insert(stream.0);
+                            break;
+                        }
+                        Ok(Read::Blocked) | Err(_) => break,
+                    }
+                },
+                ConnEvent::Reset { stream, code } => {
+                    panic!("the server reset stream {} with {code:#x}", stream.0)
+                }
+                ConnEvent::Closed { reason } => self.closed = Some(reason),
+                _ => {}
+            }
+        }
+    }
+
+    /// Steps until `done` holds, for ten seconds at most.
+    fn until(&mut self, what: &str, done: impl Fn(&H3) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if !matches!(what, "the close") {
+                assert!(
+                    self.closed.is_none(),
+                    "closed waiting for {what}: {:?}",
+                    self.closed
+                );
+            }
+            self.step();
+        }
+    }
+
+    fn write_all(&mut self, stream: StreamId, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = self.conn().write(stream, data).unwrap();
+            data = &data[n..];
+            if n == 0 {
+                self.step();
+            }
+        }
+    }
+
+    /// Sends a request on a new stream and returns the stream.
+    fn send(&mut self, method: &str, path: &str, body: &[u8]) -> u64 {
+        let stream = self.conn().open(StreamKind::Bi).unwrap();
+        let mut fields = Vec::new();
+        qpack::encode_field_section(
+            [
+                (&b":method"[..], method.as_bytes()),
+                (b":scheme", b"https"),
+                (b":authority", b"localhost"),
+                (b":path", path.as_bytes()),
+            ],
+            &mut fields,
+        );
+        let mut out = Vec::new();
+        frame::encode_frame(frame::HEADERS, &fields, &mut out);
+        if !body.is_empty() {
+            frame::encode_frame(frame::DATA, body, &mut out);
+        }
+        self.write_all(stream, &out);
+        self.conn().finish(stream).unwrap();
+        stream.0
+    }
+
+    /// Waits for the whole response on `stream`.
+    fn response(&mut self, stream: u64) -> Response {
+        self.until("a response", |h3| h3.ended.contains(&stream));
+        let raw = self.raw.remove(&stream).unwrap_or_default();
+        let mut response = Response::default();
+        for (ty, payload) in frames(&raw) {
+            match ty {
+                frame::HEADERS => {
+                    for field in qpack::decode_field_section(payload, 64 << 10).unwrap() {
+                        let name = String::from_utf8(field.name.to_vec()).unwrap();
+                        let value = String::from_utf8(field.value.to_vec()).unwrap();
+                        if name == ":status" {
+                            response.status = value.parse().unwrap();
+                        } else {
+                            response.headers.push((name, value));
+                        }
+                    }
+                }
+                frame::DATA => response.body.extend_from_slice(payload),
+                _ => {}
+            }
+        }
+        response
+    }
+
+    /// Closes the connection as a client does when it is done: what arrived
+    /// is acknowledged and the server is told.
+    fn close(mut self) {
+        self.step();
+        self.conn().close(H3_NO_ERROR, b"");
+        self.step();
+    }
+
+    fn request(&mut self, method: &str, path: &str, body: &str) -> Response {
+        let stream = self.send(method, path, body.as_bytes());
+        self.response(stream)
+    }
+
+    /// The stream ID in the GOAWAY on the server's control stream, if one
+    /// came.
+    fn goaway(&self) -> Option<u64> {
+        // The server's one-way streams have IDs ending in binary 11.
+        for (id, raw) in &self.raw {
+            if id & 3 != 3 {
+                continue;
+            }
+            let Some((ty, used)) = varint::decode(raw) else {
+                continue;
+            };
+            if ty != frame::stream_type::CONTROL {
+                continue;
+            }
+            for (ty, payload) in frames(&raw[used..]) {
+                if ty == frame::GOAWAY {
+                    return varint::decode(payload).map(|(id, _)| id);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The whole frames in `raw`, as type and payload.
+fn frames(mut raw: &[u8]) -> Vec<(u64, &[u8])> {
+    let mut out = Vec::new();
+    while let Some((ty, a)) = varint::decode(raw) {
+        let Some((len, b)) = varint::decode(&raw[a..]) else {
+            break;
+        };
+        let start = a + b;
+        let end = start + len as usize;
+        if end > raw.len() {
+            break;
+        }
+        out.push((ty, &raw[start..end]));
+        raw = &raw[end..];
+    }
+    out
+}
+
+#[test]
+fn http3_serves_commands_and_queries() {
+    let runtime = runtime(2);
+    let server = h3_server(&runtime);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+
+    let response = h3.request("POST", "/c/deposit?key=ivy", "5");
+    assert_eq!(
+        (response.status, response.text()),
+        (200, "5"),
+        "{response:?}"
+    );
+    assert!(response.header("zr-position").is_some(), "{response:?}");
+
+    let response = h3.request("GET", "/q/balance?key=ivy", "");
+    assert_eq!((response.status, response.text()), (200, "5"));
+
+    let response = h3.request("POST", "/c/withdraw?key=ivy", "50");
+    assert_eq!(response.status, 422, "{response:?}");
+
+    let response = h3.request("POST", "/c/frobnicate?key=ivy", "1");
+    assert_eq!(response.status, 400, "{response:?}");
+
+    let response = h3.request("GET", "/healthz", "");
+    assert_eq!(response.status, 200, "{response:?}");
+    assert!(
+        response.text().contains("\"status\":\"ok\""),
+        "{}",
+        response.text()
+    );
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn many_requests_share_one_http3_connection_at_once() {
+    let runtime = runtime(4);
+    let server = h3_server(&runtime);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+
+    // Fifty requests are sent before any response is read.
+    const N: u64 = 50;
+    let streams: Vec<u64> = (0..N)
+        .map(|_| h3.send("POST", "/c/deposit?key=jack", b"1"))
+        .collect();
+    let mut balances: Vec<u64> = streams
+        .iter()
+        .map(|&stream| {
+            let response = h3.response(stream);
+            assert_eq!(response.status, 200, "{response:?}");
+            response.text().parse().unwrap()
+        })
+        .collect();
+    balances.sort_unstable();
+    assert_eq!(balances, (1..=N).collect::<Vec<_>>());
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn http1_responses_advertise_http3_when_it_is_served() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Http3, local())
+        .start()
+        .unwrap();
+    let port = server.addr(Protocol::Http3).unwrap().port();
+
+    let mut tcp = TcpStream::connect(server.addr(Protocol::Http).unwrap()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    tcp.read_to_string(&mut response).unwrap();
+    let expected = format!("alt-svc: h3=\":{port}\"; ma=86400\r\n");
+    assert!(
+        response.to_ascii_lowercase().contains(&expected),
+        "{response}"
+    );
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn http3_clients_are_told_with_goaway_that_the_server_is_shutting_down() {
+    let runtime = runtime(1);
+    let server = h3_server(&runtime);
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let stream = h3.request("POST", "/c/deposit?key=liam", "2");
+    assert_eq!((stream.status, stream.text()), (200, "2"));
+
+    // The server waits for its connections to close, so the client has to
+    // keep answering while it shuts down.
+    let stopping = std::thread::spawn(move || server.shutdown());
+    h3.until("the close", |h3| h3.closed.is_some());
+    // The first request stream the server did not take on: the one after
+    // stream 0.
+    assert_eq!(h3.goaway(), Some(4));
+    match &h3.closed {
+        Some(CloseReason::Peer { code, .. }) => assert_eq!(*code, H3_NO_ERROR),
+        other => panic!("closed with {other:?}"),
+    }
+    stopping.join().unwrap();
+    runtime.shutdown();
+}

@@ -1,0 +1,151 @@
+//! The HTTP/2 carrier.
+//!
+//! [`H2Carrier`] speaks HTTP/2 (RFC 9113) for a server on a single-stream
+//! connection, which in production is a TLS or TCP connection. It owns the
+//! bytes: it reads frames, hands each complete
+//! [`HttpRequest`](zr_http::HttpRequest) to an
+//! [`HttpHandler`](zr_http::HttpHandler), and writes what the handler asks
+//! for. It holds no meaning of its own, does no I/O and reads no clock.
+//!
+//! Header compression is in [`hpack`], which is public for whoever has to
+//! speak the protocol from the other side, as the tests of this crate do.
+//!
+//! # How it behaves
+//!
+//! * At the first `drive` the carrier sends its SETTINGS: the stream limit,
+//!   the stream window, a frame size of 16,384, the header list limit, no
+//!   push, and extended `CONNECT` enabled (RFC 8441). A WINDOW_UPDATE raises
+//!   the connection window to [`H2Config::connection_window_size`]. The
+//!   client has to send the connection preface and then a SETTINGS frame,
+//!   within [`H2Config::handshake_timeout`].
+//! * Every frame is checked as RFC 9113 section 6 asks, and what is wrong is
+//!   answered as section 5.4 asks: with RST_STREAM when one stream is at
+//!   fault and the connection can go on, and otherwise with GOAWAY, after
+//!   which the connection ends once the GOAWAY is written. PRIORITY frames
+//!   and the priority fields of HEADERS are read and not acted on. Frames of
+//!   unknown types are ignored.
+//! * A request is a header block, any number of DATA frames and perhaps a
+//!   block of trailers. It is checked as section 8 asks before a handler
+//!   sees it: the pseudo-header fields a request needs are there, once each
+//!   and before every other field; names are lowercase; no field is about
+//!   the connection, and `te` says nothing but `trailers`; `content-length`
+//!   is the length of the content. A request that fails is malformed: its
+//!   stream is reset with PROTOCOL_ERROR. Trailers are checked and
+//!   discarded.
+//! * A request is handed over when all of it has arrived, with `early` set
+//!   if the connection says its bytes may still be early data. The limit for
+//!   each body comes from the handler; a larger body is answered 413. A
+//!   header list larger than the limit is answered 431, and a request that
+//!   stops arriving is answered 408. The handler sees none of these three.
+//! * A `CONNECT` request with `:protocol` is handed over as soon as its
+//!   header block has arrived, with `protocol` set. If the handler answers
+//!   `HttpOut::Tunnel`, DATA frames carry the tunnel's bytes both ways from
+//!   then on. Bytes the client sends before the handler has answered are
+//!   held, up to one stream window of them. A `CONNECT` without `:protocol`
+//!   is answered 501.
+//! * Flow control is kept in both directions. Room on a stream is given back
+//!   as its body is taken, and room on the connection as soon as DATA
+//!   arrives, padding included in both. Nothing is sent beyond the client's
+//!   windows: what cannot go yet waits on its stream, and the streams that
+//!   can send take turns, one frame each.
+//! * Every buffer is bounded and every wait has a deadline. A streamed body
+//!   or tunnel with more than [`H2Config::max_pending_output`] bytes waiting
+//!   is reset and the handler is told through `stream_closed`. A stream that
+//!   the client leaves waiting for [`H2Config::stream_timeout`] is reset,
+//!   output the connection does not take for [`H2Config::write_timeout`]
+//!   closes it, and a connection with no stream for
+//!   [`H2Config::idle_timeout`] is shut down.
+//! * Clients that are out to waste the server's work are cut off with
+//!   ENHANCE_YOUR_CALM: too many stream resets in a window of time, a header
+//!   block that grows too large or takes too long across CONTINUATION
+//!   frames, too many frames in a row with nothing in them, and PING or
+//!   SETTINGS frames sent faster than their acknowledgements are read.
+//! * [`H2Carrier::shutdown`], a GOAWAY from the client and the idle timeout
+//!   all end the connection in order: GOAWAY names the last stream that was
+//!   taken on, the streams that are open are finished, later ones are
+//!   ignored, and then the stream is finished and `is_done()` is true. The
+//!   `shutdown` of the `Carrier` trait does the same and writes the GOAWAY
+//!   before it returns.
+//!
+//! # What the connection has to provide
+//!
+//! * One stream, `StreamId::SINGLE`, that carries HTTP/2 from its first
+//!   byte. Choosing the protocol, by the name `h2` in the TLS handshake or
+//!   by the look of the first bytes, is the owner's job. Bytes that do not
+//!   begin with the client's connection preface are answered with a GOAWAY.
+//! * The events its contract promises. The carrier reads at the first
+//!   `drive`, and after a read that found nothing it reads again only when
+//!   `ConnEvent::Readable` is reported. After a `write` that took less than
+//!   it was offered, it writes again only when `ConnEvent::Writable` is
+//!   reported.
+//! * A call to `drive` whenever the connection has events and whenever
+//!   `next_timeout` is due. The time it asks for can change with every call.
+//! * On `finish`, delivery of what `write` has accepted. The carrier ends a
+//!   connection by writing its last frames, a GOAWAY among them if there was
+//!   an error, and finishing the stream in the same call.
+//!
+//! # Choices worth knowing
+//!
+//! * Time is never read. Until the first call to `drive`, `next_timeout`
+//!   returns `Some(0)`, which asks the owner to call `drive` at once so the
+//!   first deadline can be set from the time it passes in. It does the same
+//!   after [`H2Carrier::shutdown`], so that the GOAWAY is sent.
+//! * No frame larger than 16,384 bytes is accepted or sent, whatever the
+//!   client allows. A larger frame from the client is a connection error of
+//!   type FRAME_SIZE_ERROR for every frame type.
+//! * A malformed request is reset, not answered 400, as RFC 9113 section
+//!   8.1.1 allows. A stream that is refused or malformed is not counted in
+//!   the last stream id that GOAWAY names.
+//! * A response that is complete before its request is ends the stream with
+//!   RST_STREAM(NO_ERROR) after the response, as section 8.1 describes. This
+//!   is what happens after a 413, a 431 and a 408.
+//! * The stream window that is advertised applies once the client has
+//!   acknowledged the SETTINGS frame. Until then streams are held to the
+//!   65,535 bytes the protocol starts with.
+//! * Response header blocks are compressed with the static table and
+//!   Huffman coding only. Nothing is added to the dynamic table, so nothing
+//!   a response says can be recovered by probing the compression. A table
+//!   size update is sent when the client's SETTINGS_HEADER_TABLE_SIZE asks
+//!   for one.
+//! * Framing fields belong to the carrier. A handler's `content-length` is
+//!   replaced by the length of the body, except in answer to `HEAD`, with a
+//!   304, and on a response whose body is streamed, where the handler's
+//!   value is the only one there is. Fields that may not be sent over HTTP/2
+//!   (connection-specific fields, names that are not lowercase tokens,
+//!   values with a carriage return, line feed or NUL) are left out rather
+//!   than sent. `date` is added unless the handler gave one, and `alt-svc`
+//!   if [`H2Config::alt_svc`] is set.
+//! * `Expect: 100-continue` on a request whose body is still to come is
+//!   answered with a 100 response.
+//! * The end of the client's side of the connection ends the connection:
+//!   every open exchange is closed, what is already in frames is written,
+//!   and the stream is finished. The carrier does not linger to read what a
+//!   client is still sending after a GOAWAY; that is for the side that owns
+//!   the socket.
+//! * An orderly shutdown sends one GOAWAY and has no time limit of its own.
+//!   A stream that a handler holds open, such as a tunnel, keeps a draining
+//!   connection open until the owner drops it.
+//! * The bound on pending output is looked at after an attempt to send, so a
+//!   piece larger than the bound is fine if the client's windows take enough
+//!   of it at once.
+//! * Resets the carrier makes for its own reasons, such as a timeout or a
+//!   handler's `HttpOut::Reset`, do not count against
+//!   [`H2Config::max_resets`]. Resets the client sends for open streams and
+//!   resets that answer a client's mistake do.
+//! * Something a handler asks for that the state of the exchange does not
+//!   allow, such as a second response, resets the stream with
+//!   INTERNAL_ERROR. Output for a stream the handler no longer holds is
+//!   ignored.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod carrier;
+mod config;
+mod date;
+mod frame;
+pub mod hpack;
+mod request;
+
+pub use carrier::H2Carrier;
+pub use config::H2Config;

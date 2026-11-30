@@ -1,0 +1,378 @@
+//! From header blocks and DATA frames to requests (RFC 9113 section 8): the
+//! start of a request, its body, its trailers, and the client's side of a
+//! tunnel.
+
+use bytes::{Bytes, BytesMut};
+use zr_gateway::Dispatch;
+use zr_http::{HttpHandler, HttpResponse};
+
+use super::{Action, H2Carrier, Incoming, PendingHead, Recv, Sending, Stream};
+use crate::frame::{self, error};
+use crate::request::{self, Head, Kind};
+
+/// How many decoded fields the list kept between header blocks may have
+/// room for.
+const FIELDS_KEPT: usize = 64;
+
+impl<H: HttpHandler> H2Carrier<H> {
+    /// Decodes a header block that has arrived in full and does with it
+    /// what was decided when it began.
+    ///
+    /// The block is decoded whatever is to become of it, because every block
+    /// changes the state that later blocks are decoded with.
+    pub(super) fn finish_block(
+        &mut self,
+        id: u32,
+        end_stream: bool,
+        action: Action,
+        block: &[u8],
+        gateway: &mut dyn Dispatch,
+    ) {
+        let mut fields = std::mem::take(&mut self.fields);
+        fields.clear();
+        let outcome = self.decoder.decode(block, &mut fields);
+        // One error leaves the decoder in step with the client: a header
+        // list that is too large.
+        let too_large = outcome.is_err();
+        if outcome.is_err_and(|fault| fault.is_fatal()) {
+            self.connection_error(
+                error::COMPRESSION_ERROR,
+                "header block could not be decoded",
+                gateway,
+            );
+        } else {
+            match action {
+                Action::Request => self.on_request(id, end_stream, too_large, &mut fields, gateway),
+                Action::Trailers => self.on_trailers(id, too_large, &mut fields, gateway),
+                Action::Discard => {
+                    if end_stream {
+                        self.client_ended(id);
+                    }
+                }
+                Action::Refuse => self.stream_error(id, error::REFUSED_STREAM, gateway),
+                Action::Reset(code) => self.stream_error(id, code, gateway),
+            }
+        }
+        fields.clear();
+        if fields.capacity() <= FIELDS_KEPT {
+            self.fields = fields;
+        }
+    }
+
+    /// Notes that the client has ended its side of a stream whose input is
+    /// being thrown away.
+    fn client_ended(&mut self, id: u32) {
+        if let Some(stream) = self.streams.get_mut(&id)
+            && stream.recv == Recv::Discard
+        {
+            stream.recv = Recv::Ended;
+        }
+    }
+
+    /// Puts a new stream in the table.
+    fn open_stream(&mut self, id: u32, stream: Stream) {
+        self.streams.insert(id, stream);
+        self.last_handled = id;
+        self.idle_deadline = None;
+    }
+
+    /// The start of a request: the header block that opens a stream.
+    fn on_request(
+        &mut self,
+        id: u32,
+        end_stream: bool,
+        too_large: bool,
+        fields: &mut Vec<(Bytes, Bytes)>,
+        gateway: &mut dyn Dispatch,
+    ) {
+        if self.after_goaway(id) {
+            // A shutdown began while the block was arriving.
+            return;
+        }
+        let mut stream = Stream::new(i64::from(self.peer_window), i64::from(self.local_window));
+        if end_stream {
+            stream.recv = Recv::Ended;
+        }
+        if too_large {
+            // Only the fields that fit were kept. The method comes before
+            // them all, so it is very likely among them, and it decides
+            // whether the answer may have content.
+            if fields
+                .iter()
+                .any(|(name, value)| &name[..] == b":method" && &value[..] == b"HEAD")
+            {
+                stream.kind = Kind::HeadOnly;
+            }
+            self.open_stream(id, stream);
+            self.reject(id, 431, "request header fields too large", gateway);
+            return;
+        }
+        let Ok(head) = request::request_head(fields) else {
+            // A malformed request is a stream error (section 8.1.1).
+            self.stream_error(id, error::PROTOCOL_ERROR, gateway);
+            return;
+        };
+        let Head {
+            mut request,
+            content_length,
+            kind,
+            expect_continue,
+        } = head;
+        stream.kind = kind;
+        match kind {
+            Kind::Proxy => {
+                self.open_stream(id, stream);
+                self.reject(id, 501, "CONNECT to a host is not implemented", gateway);
+            }
+            Kind::Tunnel => {
+                // An extended CONNECT is complete as it stands, and what
+                // follows on the stream is the tunnel (RFC 8441).
+                stream.recv = Recv::Tunnel;
+                stream.active = true;
+                self.open_stream(id, stream);
+                request.early = self.early;
+                self.dispatch(id, request, gateway);
+                if end_stream {
+                    self.tunnel_ended(id, gateway);
+                }
+            }
+            Kind::Ordinary | Kind::HeadOnly => {
+                if end_stream && content_length.is_some_and(|length| length != 0) {
+                    // It promised a body and sent none (section 8.1.1).
+                    self.stream_error(id, error::PROTOCOL_ERROR, gateway);
+                    return;
+                }
+                let limit = self.handler.body_limit(&request);
+                if content_length.is_some_and(|length| length > limit as u64) {
+                    self.open_stream(id, stream);
+                    self.reject(id, 413, "request body too large", gateway);
+                    return;
+                }
+                if end_stream {
+                    stream.active = true;
+                    self.open_stream(id, stream);
+                    request.early = self.early;
+                    self.dispatch(id, request, gateway);
+                    return;
+                }
+                stream.incoming = Some(Box::new(Incoming {
+                    request,
+                    body: BytesMut::new(),
+                    limit,
+                    expected: content_length,
+                    received: 0,
+                }));
+                if expect_continue {
+                    // The client waits to be told that the body is wanted.
+                    stream.head = Some(PendingHead {
+                        fields: vec![(Bytes::from_static(b":status"), Bytes::from_static(b"100"))],
+                        interim: true,
+                    });
+                }
+                self.open_stream(id, stream);
+                self.wake(id);
+                self.progress(id);
+            }
+        }
+    }
+
+    /// A header block that ends a request: its trailer section. The fields
+    /// are checked and not kept.
+    fn on_trailers(
+        &mut self,
+        id: u32,
+        too_large: bool,
+        fields: &mut Vec<(Bytes, Bytes)>,
+        gateway: &mut dyn Dispatch,
+    ) {
+        let Some(stream) = self.streams.get(&id) else {
+            // The stream was closed while the block was arriving.
+            return;
+        };
+        if stream.recv != Recv::Body {
+            // The request was answered while the block was arriving.
+            self.client_ended(id);
+            return;
+        }
+        if too_large {
+            self.reject(id, 431, "request header fields too large", gateway);
+            self.client_ended(id);
+            return;
+        }
+        let short = stream.incoming.as_ref().is_some_and(|incoming| {
+            incoming
+                .expected
+                .is_some_and(|expected| expected != incoming.received)
+        });
+        if short || request::check_trailers(fields).is_err() {
+            self.stream_error(id, error::PROTOCOL_ERROR, gateway);
+            return;
+        }
+        self.complete(id, gateway);
+    }
+
+    /// The content of a DATA frame, for a stream that is not idle. `length`
+    /// is what the frame counts for in flow control, which is more than
+    /// `data` if the frame was padded.
+    pub(super) fn stream_data(
+        &mut self,
+        id: u32,
+        data: &[u8],
+        length: u32,
+        end_stream: bool,
+        gateway: &mut dyn Dispatch,
+    ) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            // The stream is closed (section 5.1).
+            if !self.discarding(id) {
+                self.stream_error(id, error::STREAM_CLOSED, gateway);
+            }
+            return;
+        };
+        if stream.recv == Recv::Ended {
+            self.stream_error(id, error::STREAM_CLOSED, gateway);
+            return;
+        }
+        // A frame of no length fits in any window, even one that a change
+        // of settings has made negative.
+        if length > 0 && i64::from(length) > stream.recv_window {
+            self.stream_error(id, error::FLOW_CONTROL_ERROR, gateway);
+            return;
+        }
+        stream.recv_window -= i64::from(length);
+        match stream.recv {
+            Recv::Body => {
+                let Some(incoming) = stream.incoming.as_mut() else {
+                    return;
+                };
+                let received = incoming.received + data.len() as u64;
+                let expected = incoming.expected;
+                if expected.is_some_and(|expected| received > expected) {
+                    // More than content-length said (section 8.1.1).
+                    self.stream_error(id, error::PROTOCOL_ERROR, gateway);
+                    return;
+                }
+                if received > incoming.limit as u64 {
+                    self.reject(id, 413, "request body too large", gateway);
+                    if end_stream {
+                        self.client_ended(id);
+                    }
+                    return;
+                }
+                incoming.received = received;
+                incoming.body.extend_from_slice(data);
+                if !end_stream {
+                    self.credit_stream(id, length);
+                    if !data.is_empty() {
+                        self.progress(id);
+                    }
+                } else if expected.is_some_and(|expected| received != expected) {
+                    // Less than content-length said.
+                    self.stream_error(id, error::PROTOCOL_ERROR, gateway);
+                } else {
+                    self.complete(id, gateway);
+                }
+            }
+            Recv::Tunnel => {
+                if stream.sending == Sending::Tunnel {
+                    self.credit_stream(id, length);
+                    if !data.is_empty() {
+                        let mut outs = std::mem::take(&mut self.scratch);
+                        self.handler
+                            .tunnel_data(u64::from(id), data, gateway, &mut outs);
+                        self.apply(&mut outs, gateway);
+                        self.scratch = outs;
+                    }
+                } else {
+                    // The handler has not said yet whether it takes the
+                    // tunnel. The bytes are kept until it does, and their
+                    // room is not given back before then, so the client can
+                    // send no more than one window of them.
+                    stream.held.extend_from_slice(data);
+                    self.credit_stream(id, length - data.len() as u32);
+                }
+                if end_stream {
+                    self.tunnel_ended(id, gateway);
+                }
+            }
+            Recv::Discard => {
+                if end_stream {
+                    stream.recv = Recv::Ended;
+                }
+            }
+            Recv::Ended => {}
+        }
+    }
+
+    /// Gives a stream back room for `amount` bytes that have been taken off
+    /// it. Updates are saved up until they are worth a frame.
+    pub(super) fn credit_stream(&mut self, id: u32, amount: u32) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        stream.recv_credit = stream.recv_credit.saturating_add(amount);
+        if stream.recv_credit > 0 && stream.recv_credit >= self.local_window / 2 {
+            frame::put_window_update(&mut self.out, id, stream.recv_credit);
+            stream.recv_window += i64::from(stream.recv_credit);
+            stream.recv_credit = 0;
+        }
+    }
+
+    /// Hands a request whose body has arrived in full to the handler.
+    fn complete(&mut self, id: u32, gateway: &mut dyn Dispatch) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        let Some(incoming) = stream.incoming.take() else {
+            return;
+        };
+        stream.recv = Recv::Ended;
+        stream.active = true;
+        let Incoming {
+            mut request, body, ..
+        } = *incoming;
+        request.body = body.freeze();
+        request.early = self.early;
+        self.progress(id);
+        self.dispatch(id, request, gateway);
+    }
+
+    /// The client ended its side of a tunnel. The handler is told that the
+    /// exchange is over, and this side is ended too: cleanly if the tunnel
+    /// was open, with a reset if the handler had not answered yet.
+    fn tunnel_ended(&mut self, id: u32, gateway: &mut dyn Dispatch) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if stream.recv != Recv::Tunnel {
+            // The handler ended the exchange first.
+            self.client_ended(id);
+            return;
+        }
+        stream.recv = Recv::Ended;
+        stream.held = BytesMut::new();
+        let open = stream.sending == Sending::Tunnel;
+        if open {
+            stream.sending = Sending::Ended;
+            stream.end = true;
+        }
+        if std::mem::replace(&mut stream.active, false) {
+            self.handler.stream_closed(u64::from(id), gateway);
+        }
+        if open {
+            self.wake(id);
+            self.watch(id);
+        } else {
+            self.reset_stream(id, error::CANCEL, gateway);
+        }
+    }
+
+    /// Answers a request with a response of the carrier's own. What is left
+    /// of the request is thrown away.
+    pub(super) fn reject(&mut self, id: u32, status: u16, detail: &str, gateway: &dyn Dispatch) {
+        let mut body = Vec::with_capacity(detail.len() + 1);
+        body.extend_from_slice(detail.as_bytes());
+        body.push(b'\n');
+        self.queue_response(id, HttpResponse::text(status, body), gateway);
+    }
+}

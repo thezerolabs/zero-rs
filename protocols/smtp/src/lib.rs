@@ -1,0 +1,139 @@
+//! SMTP receiving carrier with a plain binding.
+//!
+//! [`SmtpCarrier`] speaks SMTP (RFC 5321) as the receiving side on a
+//! single-stream connection. It takes messages in and turns each into one
+//! gateway command. It does not deliver, relay or queue anything itself:
+//! what happens to a message is up to the application behind the gateway.
+//!
+//! # The plain binding
+//!
+//! When the line that ends a message arrives, the carrier asks the gateway
+//! to store the content as a blob. Once that is done it submits one
+//! command:
+//!
+//! * its name is [`COMMAND_NAME`], `smtp.message`;
+//! * its routing key is the first recipient's mailbox in lower case;
+//! * its idempotency key comes from the content and the envelope, so that a
+//!   message sent again after a lost reply is not applied twice: see
+//!   [`idem_key`];
+//! * its payload is a JSON object,
+//!   `{"from":"..","to":[".."],"helo":"..","blob":"<64 hex>","len":N}`:
+//!   the sender's mailbox (an empty string for the null reverse-path), the
+//!   recipients' mailboxes in the order given, the name the client gave
+//!   with HELO or EHLO, and the hash and length of the blob. Mailboxes are
+//!   as the client wrote them, without the angle brackets and without any
+//!   source route.
+//!
+//! The reply to the command is the reply to the message:
+//!
+//! * `Accepted` gives `250 2.0.0 OK` followed by the position in the log,
+//!   as `<partition>:<lsn>`;
+//! * `Rejected` gives `550 5.7.1` followed by the application's text, with
+//!   anything that cannot stand in a reply line replaced or cut;
+//! * a refusal that may pass gives a 4yz: `452 4.3.1` for an overloaded
+//!   server, `451 4.3.2` for one that is stopped, shutting down, limiting
+//!   the client's rate, failing, or handed the message too early;
+//! * a refusal that will not pass gives a 5yz: `552 5.3.4` for a message
+//!   that is too large, `554 5.7.1` for the others.
+//!
+//! The same goes for a refusal to store the content.
+//!
+//! # How it behaves
+//!
+//! * The server greets with 220 and takes HELO, EHLO, MAIL, RCPT, DATA,
+//!   RSET, NOOP, QUIT and VRFY. EHLO announces SIZE with the limit,
+//!   8BITMIME, PIPELINING and ENHANCEDSTATUSCODES. VRFY is answered with
+//!   252, a command that is not offered (EXPN, HELP, STARTTLS, AUTH and the
+//!   obsolete SEND, SOML, SAML and TURN) with 502, an unknown one with 500,
+//!   malformed arguments with 501, an unknown MAIL or RCPT parameter with
+//!   555, and a command out of order with 503.
+//! * STARTTLS and AUTH are not offered. Encryption is the business of the
+//!   listener that hands the carrier its connection, and no credential is
+//!   stamped on the command.
+//! * Every reply but the greeting, the replies to HELO and EHLO, and the
+//!   354 carries an enhanced status code, whether the client said EHLO or
+//!   HELO.
+//! * HELO or EHLO must come before MAIL, MAIL before RCPT, and at least one
+//!   accepted RCPT before DATA. EHLO, HELO and RSET drop a message that is
+//!   being put together.
+//! * Commands sent in one batch are answered in order. While a reply waits
+//!   to be written, and while the gateway has a message, nothing more is
+//!   read: what the client sends in the meantime stays in the transport.
+//! * A recipient beyond [`SmtpConfig::max_recipients`] is answered with 452
+//!   and the ones before it stay.
+//! * A MAIL that declares a size over [`SmtpConfig::max_message_size`] is
+//!   answered with 552. A message that turns out larger is read to its end
+//!   without being kept, and then answered with 552.
+//! * A client that takes longer than [`SmtpConfig::command_timeout`] is
+//!   answered with 421 and the connection is closed. So is one that has had
+//!   more than [`SmtpConfig::max_errors`] commands turned down.
+//! * QUIT is answered with 221 and the connection is closed. If the client
+//!   goes away without it, a message it was in the middle of is dropped.
+//! * When the server shuts down, the client is told with `421 4.3.2` and
+//!   the connection is closed. A message the gateway already has is
+//!   answered first. A command or a message the client is in the middle of
+//!   sending is not taken.
+//!
+//! # Choices worth knowing
+//!
+//! * Time is never read. Until the first call to `drive`, `next_timeout`
+//!   returns `Some(0)`, which asks the owner to call `drive` at once so the
+//!   greeting is sent and the first deadline is set from the time it
+//!   passes in.
+//! * Only CR followed by LF ends a line, in commands and in mail data. A
+//!   command line with a CR or an LF on its own in it is turned down like
+//!   one with any other byte that is not printable ASCII. In mail data a CR
+//!   or an LF on its own is content: `LF . LF` does not end a message.
+//! * The syntax of commands is taken literally. There is no space on either
+//!   side of the colon in `MAIL FROM:` and `RCPT TO:`, a path needs its
+//!   angle brackets, and DATA, RSET and QUIT take nothing after the verb,
+//!   not even a space. Two things are let through that the grammar does not
+//!   have: text after the name in HELO and EHLO, which is ignored, and an
+//!   address literal in HELO.
+//! * A mailbox is a local part and a domain or an address literal, checked
+//!   against the grammar and the length limits of RFC 5321. The only
+//!   address literals accepted are IPv4 and `IPv6:` ones. A source route is
+//!   checked and dropped. `<>` is accepted as a sender and `<Postmaster>`
+//!   as a recipient.
+//! * Recipients are not looked up. Every well-formed one is accepted, and
+//!   the application decides about the message as a whole.
+//! * No `Received:` line is added to the content. The content is stored as
+//!   it was sent, so that the same message always has the same blob, and
+//!   the envelope travels in the command instead.
+//! * The size limit counts the content after dot-stuffing is undone,
+//!   including the CRLF that ends each line.
+//! * The command for a message is marked as early data if any of the
+//!   message, from MAIL to the end of its content, was read while the
+//!   connection was still in early data.
+//! * The command timeout counts from the reply to the previous command, or
+//!   from the last mail data received. It does not run while the gateway
+//!   has a message.
+//! * A recipient over the limit and a message over the size limit do not
+//!   count as errors. The count of errors starts again when a message is
+//!   accepted.
+//! * A clean end (after QUIT, a timeout, too many errors, a shutdown, or
+//!   the client finishing its side) writes what is queued and then calls
+//!   `finish` on the stream. A client that does not take a reply for
+//!   [`SmtpConfig::write_timeout`] is dropped: the connection is closed
+//!   with a non-zero code and a short reason, as it is when the transport
+//!   fails.
+//! * On a transport with many streams the carrier uses the first stream the
+//!   client opens, greets on it once it is open, and turns the others away.
+//!   Until that stream is open there is nothing to tell the client of a
+//!   shutdown on, and `shutdown` leaves the closing to the owner.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod address;
+mod carrier;
+mod command;
+mod config;
+mod data;
+mod envelope;
+mod line;
+mod reply;
+
+pub use carrier::SmtpCarrier;
+pub use config::SmtpConfig;
+pub use envelope::{COMMAND_NAME, idem_key};

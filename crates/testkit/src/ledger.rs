@@ -1,0 +1,579 @@
+//! A small application for tests, examples and benchmarks: accounts with
+//! balances, and reminders.
+//!
+//! The routing key is the account. It is deliberately plain, but it uses
+//! every part of the contract: facts, rejections, queries, timers, publishing
+//! to subscribers, snapshots, and the text encodings a gateway needs.
+//!
+//! Over a gateway the commands are `deposit`, `withdraw`, `touch`, `remind`,
+//! `forget` and `pad`, and the queries are `balance`, `total` and `reminded`.
+//! Bodies are plain text: an amount for `deposit` and `withdraw`,
+//! `<id> <milliseconds> <note>` for `remind`, an id for `forget`, a size for
+//! `pad`. Replies and answers are a number in text.
+
+use std::collections::BTreeMap;
+
+use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
+
+/// The sample application.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ledger;
+
+/// What a caller may ask a [`Ledger`] to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Adds to the account.
+    Deposit(u64),
+    /// Takes from the account. Rejected if the balance is too low.
+    Withdraw(u64),
+    /// Replies with the balance and causes no facts.
+    Touch,
+    /// Sets a reminder for the account, due `after` nanoseconds from now.
+    /// Setting an id again replaces the reminder.
+    ///
+    /// What happens when it is due depends on the note: `drop` is dropped
+    /// without a command, `reject` becomes a command that is rejected,
+    /// `again` reminds and sets itself once more, and anything else reminds.
+    Remind {
+        /// The reminder's id, which is the timer's id.
+        id: u64,
+        /// How long from now, in nanoseconds.
+        after: u64,
+        /// What to be reminded of.
+        note: Vec<u8>,
+    },
+    /// Cancels a reminder.
+    Forget {
+        /// The reminder's id.
+        id: u64,
+    },
+    /// What a reminder becomes when it is due. The application issues this
+    /// itself.
+    Fire {
+        /// The reminder's id.
+        id: u64,
+        /// Its note.
+        note: Vec<u8>,
+    },
+    /// Records one fact of this many bytes. For testing size limits.
+    Pad(usize),
+}
+
+/// What happened in a [`Ledger`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fact {
+    /// An amount was added to the account.
+    Deposited(u64),
+    /// An amount was taken from the account.
+    Withdrawn(u64),
+    /// A reminder was set.
+    ReminderSet {
+        /// The reminder's id.
+        id: u64,
+        /// When it is due, in nanoseconds since the epoch.
+        due: u64,
+        /// What to be reminded of.
+        note: Vec<u8>,
+    },
+    /// A reminder was cancelled.
+    ReminderForgotten {
+        /// The reminder's id.
+        id: u64,
+    },
+    /// A reminder came due.
+    Reminded {
+        /// The reminder's id.
+        id: u64,
+        /// Its note.
+        note: Vec<u8>,
+    },
+    /// Bytes of no meaning.
+    Padded(Vec<u8>),
+}
+
+/// The reply to every command: the account's balance afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Balance(pub u64);
+
+/// Why a command was turned down.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The account holds less than was asked for.
+    Insufficient {
+        /// What the account holds.
+        balance: u64,
+        /// What was asked for.
+        wanted: u64,
+    },
+    /// The command was turned down for the reason given.
+    Refused(String),
+}
+
+/// What a caller may ask a [`Ledger`] about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// The balance of the account the query is keyed by.
+    Balance,
+    /// The sum of every account in the partition.
+    Total,
+    /// How many reminders have come due in the partition.
+    Reminded,
+}
+
+/// The answer to every query: a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer(pub u64);
+
+/// One partition of a [`Ledger`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    /// Balances by account. Ordered, so that a snapshot of the same state is
+    /// always the same bytes.
+    pub accounts: BTreeMap<Vec<u8>, u64>,
+    /// How many reminders have come due.
+    pub reminded: u64,
+    /// The note of the last reminder that came due.
+    pub last_note: Vec<u8>,
+    /// How many bytes of padding have been recorded.
+    pub padded: u64,
+}
+
+impl State {
+    /// The balance of `account`, which is zero if it has never been used.
+    pub fn balance(&self, account: &[u8]) -> u64 {
+        self.accounts.get(account).copied().unwrap_or(0)
+    }
+
+    /// The sum of every account.
+    pub fn total(&self) -> u64 {
+        self.accounts.values().sum()
+    }
+}
+
+fn number(text: &[u8]) -> Result<u64, CodecError> {
+    std::str::from_utf8(text)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or_else(|| CodecError::new("expected a number"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64, CodecError> {
+    bytes
+        .get(at..at + 8)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| CodecError::new("ends early"))
+}
+
+impl App for Ledger {
+    type Command = Command;
+    type Query = Query;
+    type Fact = Fact;
+    type Reply = Balance;
+    type Answer = Answer;
+    type Rejection = Rejection;
+    type State = State;
+
+    fn init(&self, _partition: PartitionId) -> State {
+        State::default()
+    }
+
+    fn decide(
+        &self,
+        state: &State,
+        command: &Command,
+        ctx: &DecideCtx<'_>,
+        facts: &mut Vec<Fact>,
+    ) -> Result<Balance, Rejection> {
+        let balance = state.balance(ctx.key);
+        match command {
+            Command::Deposit(amount) => {
+                let Some(after) = balance.checked_add(*amount) else {
+                    return Err(Rejection::Refused("the balance would overflow".into()));
+                };
+                facts.push(Fact::Deposited(*amount));
+                Ok(Balance(after))
+            }
+            Command::Withdraw(amount) => {
+                if *amount > balance {
+                    return Err(Rejection::Insufficient {
+                        balance,
+                        wanted: *amount,
+                    });
+                }
+                facts.push(Fact::Withdrawn(*amount));
+                Ok(Balance(balance - amount))
+            }
+            Command::Touch => Ok(Balance(balance)),
+            Command::Remind { id, after, note } => {
+                facts.push(Fact::ReminderSet {
+                    id: *id,
+                    due: ctx.now.0.saturating_add(*after),
+                    note: note.clone(),
+                });
+                Ok(Balance(balance))
+            }
+            Command::Forget { id } => {
+                facts.push(Fact::ReminderForgotten { id: *id });
+                Ok(Balance(balance))
+            }
+            Command::Fire { id, note } => {
+                if note == b"reject" {
+                    return Err(Rejection::Refused(
+                        "this reminder is always rejected".into(),
+                    ));
+                }
+                facts.push(Fact::Reminded {
+                    id: *id,
+                    note: note.clone(),
+                });
+                if note == b"again" {
+                    facts.push(Fact::ReminderSet {
+                        id: *id,
+                        due: ctx.now.0.saturating_add(1_000_000),
+                        note: b"once more".to_vec(),
+                    });
+                }
+                Ok(Balance(balance))
+            }
+            Command::Pad(len) => {
+                facts.push(Fact::Padded(vec![0xAB; *len]));
+                Ok(Balance(balance))
+            }
+        }
+    }
+
+    fn apply(&self, state: &mut State, fact: &Fact, ctx: &mut ApplyCtx<'_>) {
+        match fact {
+            Fact::Deposited(amount) => {
+                *state.accounts.entry(ctx.key.to_vec()).or_insert(0) += amount;
+            }
+            Fact::Withdrawn(amount) => {
+                *state.accounts.entry(ctx.key.to_vec()).or_insert(0) -= amount;
+            }
+            Fact::ReminderSet { id, due, note } => ctx.timers.set(Timer {
+                id: *id,
+                due: zr_core::Timestamp(*due),
+                key: ctx.key.to_vec(),
+                payload: note.clone(),
+            }),
+            Fact::ReminderForgotten { id } => {
+                ctx.timers.cancel(*id);
+            }
+            Fact::Reminded { note, .. } => {
+                state.reminded += 1;
+                state.last_note = note.clone();
+            }
+            Fact::Padded(bytes) => state.padded += bytes.len() as u64,
+        }
+    }
+
+    fn query(&self, state: &State, query: &Query, ctx: &QueryCtx<'_>) -> Answer {
+        Answer(match query {
+            Query::Balance => state.balance(ctx.key),
+            Query::Total => state.total(),
+            Query::Reminded => state.reminded,
+        })
+    }
+
+    fn publish(&self, fact: &Fact, out: &mut Vec<u8>) -> bool {
+        match fact {
+            Fact::Deposited(amount) => {
+                out.extend_from_slice(format!("deposited {amount}").as_bytes())
+            }
+            Fact::Withdrawn(amount) => {
+                out.extend_from_slice(format!("withdrew {amount}").as_bytes())
+            }
+            Fact::Reminded { note, .. } => {
+                out.extend_from_slice(b"reminded ");
+                out.extend_from_slice(note);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn on_timer(&self, _state: &State, timer: &Timer) -> Option<Command> {
+        if timer.payload == b"drop" {
+            return None;
+        }
+        Some(Command::Fire {
+            id: timer.id,
+            note: timer.payload.clone(),
+        })
+    }
+
+    fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {
+        match fact {
+            Fact::Deposited(amount) => {
+                out.push(1);
+                out.extend_from_slice(&amount.to_le_bytes());
+            }
+            Fact::Withdrawn(amount) => {
+                out.push(2);
+                out.extend_from_slice(&amount.to_le_bytes());
+            }
+            Fact::ReminderSet { id, due, note } => {
+                out.push(3);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&due.to_le_bytes());
+                out.extend_from_slice(note);
+            }
+            Fact::ReminderForgotten { id } => {
+                out.push(4);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            Fact::Reminded { id, note } => {
+                out.push(5);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(note);
+            }
+            Fact::Padded(bytes) => {
+                out.push(6);
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<Fact, CodecError> {
+        let (&tag, rest) = bytes
+            .split_first()
+            .ok_or_else(|| CodecError::new("empty fact"))?;
+        Ok(match tag {
+            1 if rest.len() == 8 => Fact::Deposited(u64_at(rest, 0)?),
+            2 if rest.len() == 8 => Fact::Withdrawn(u64_at(rest, 0)?),
+            3 if rest.len() >= 16 => Fact::ReminderSet {
+                id: u64_at(rest, 0)?,
+                due: u64_at(rest, 8)?,
+                note: rest[16..].to_vec(),
+            },
+            4 if rest.len() == 8 => Fact::ReminderForgotten {
+                id: u64_at(rest, 0)?,
+            },
+            5 if rest.len() >= 8 => Fact::Reminded {
+                id: u64_at(rest, 0)?,
+                note: rest[8..].to_vec(),
+            },
+            6 => Fact::Padded(rest.to_vec()),
+            _ => {
+                return Err(CodecError::new(format!(
+                    "fact of kind {tag} cannot be read"
+                )));
+            }
+        })
+    }
+
+    fn encode_reply(&self, reply: &Balance, out: &mut Vec<u8>) {
+        out.extend_from_slice(reply.0.to_string().as_bytes());
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<Balance, CodecError> {
+        number(bytes).map(Balance)
+    }
+
+    fn snapshot(&self, state: &State, out: &mut Vec<u8>) -> bool {
+        out.extend_from_slice(&(state.accounts.len() as u64).to_le_bytes());
+        for (account, balance) in &state.accounts {
+            out.extend_from_slice(&(account.len() as u64).to_le_bytes());
+            out.extend_from_slice(account);
+            out.extend_from_slice(&balance.to_le_bytes());
+        }
+        out.extend_from_slice(&state.reminded.to_le_bytes());
+        out.extend_from_slice(&state.padded.to_le_bytes());
+        out.extend_from_slice(&state.last_note);
+        true
+    }
+
+    fn restore(&self, _partition: PartitionId, bytes: &[u8]) -> Result<State, CodecError> {
+        let mut state = State::default();
+        let mut at = 8;
+        for _ in 0..u64_at(bytes, 0)? {
+            let len = u64_at(bytes, at)? as usize;
+            at += 8;
+            let account = bytes
+                .get(at..at + len)
+                .ok_or_else(|| CodecError::new("ends early"))?
+                .to_vec();
+            at += len;
+            state.accounts.insert(account, u64_at(bytes, at)?);
+            at += 8;
+        }
+        state.reminded = u64_at(bytes, at)?;
+        state.padded = u64_at(bytes, at + 8)?;
+        state.last_note = bytes[at + 16..].to_vec();
+        Ok(state)
+    }
+
+    fn decode_command(&self, name: &str, payload: &[u8]) -> Result<Command, CodecError> {
+        Ok(match name {
+            "deposit" => Command::Deposit(number(payload)?),
+            "withdraw" => Command::Withdraw(number(payload)?),
+            "touch" => Command::Touch,
+            "forget" => Command::Forget {
+                id: number(payload)?,
+            },
+            "pad" => Command::Pad(number(payload)? as usize),
+            "remind" => {
+                let mut parts = payload.splitn(3, |b| *b == b' ');
+                let id = number(parts.next().unwrap_or_default())?;
+                let millis = number(parts.next().unwrap_or_default())?;
+                let note = parts.next().unwrap_or_default().to_vec();
+                Command::Remind {
+                    id,
+                    after: millis.saturating_mul(1_000_000),
+                    note,
+                }
+            }
+            other => return Err(CodecError::new(format!("no command named {other}"))),
+        })
+    }
+
+    fn decode_query(&self, name: &str, _payload: &[u8]) -> Result<Query, CodecError> {
+        Ok(match name {
+            "balance" => Query::Balance,
+            "total" => Query::Total,
+            "reminded" => Query::Reminded,
+            other => return Err(CodecError::new(format!("no query named {other}"))),
+        })
+    }
+
+    fn encode_answer(&self, answer: &Answer, out: &mut Vec<u8>) {
+        out.extend_from_slice(answer.0.to_string().as_bytes());
+    }
+
+    fn encode_rejection(&self, rejection: &Rejection, out: &mut Vec<u8>) {
+        match rejection {
+            Rejection::Insufficient { balance, wanted } => out.extend_from_slice(
+                format!("insufficient funds: the balance is {balance} and {wanted} was asked for")
+                    .as_bytes(),
+            ),
+            Rejection::Refused(why) => out.extend_from_slice(why.as_bytes()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_core::{Lsn, TimerOps, Timestamp};
+
+    struct NoTimers;
+
+    impl TimerOps for NoTimers {
+        fn set(&mut self, _timer: Timer) {}
+
+        fn cancel(&mut self, _id: u64) -> bool {
+            false
+        }
+    }
+
+    fn ctx(key: &[u8]) -> DecideCtx<'_> {
+        DecideCtx {
+            now: Timestamp(1000),
+            partition: 0,
+            lsn: Lsn(1),
+            key,
+            principal: b"",
+            tenant: b"",
+        }
+    }
+
+    #[test]
+    fn facts_round_trip() {
+        let facts = [
+            Fact::Deposited(5),
+            Fact::Withdrawn(u64::MAX),
+            Fact::ReminderSet {
+                id: 9,
+                due: 77,
+                note: b"tea".to_vec(),
+            },
+            Fact::ReminderSet {
+                id: 9,
+                due: 77,
+                note: vec![],
+            },
+            Fact::ReminderForgotten { id: 3 },
+            Fact::Reminded {
+                id: 4,
+                note: b"x".to_vec(),
+            },
+            Fact::Padded(vec![1, 2, 3]),
+            Fact::Padded(vec![]),
+        ];
+        for fact in &facts {
+            let mut bytes = Vec::new();
+            Ledger.encode_fact(fact, &mut bytes);
+            assert_eq!(&Ledger.decode_fact(&bytes).unwrap(), fact);
+        }
+        assert!(Ledger.decode_fact(&[]).is_err());
+        assert!(Ledger.decode_fact(&[1, 2, 3]).is_err());
+        assert!(Ledger.decode_fact(&[99]).is_err());
+    }
+
+    #[test]
+    fn decide_apply_and_snapshot() {
+        let mut state = Ledger.init(0);
+        let mut facts = Vec::new();
+        assert_eq!(
+            Ledger.decide(&state, &Command::Deposit(10), &ctx(b"a"), &mut facts),
+            Ok(Balance(10))
+        );
+        let mut timers = NoTimers;
+        for fact in facts.drain(..) {
+            let mut actx = ApplyCtx {
+                lsn: Lsn(1),
+                at: Timestamp(1000),
+                key: b"a",
+                replay: false,
+                timers: &mut timers,
+            };
+            Ledger.apply(&mut state, &fact, &mut actx);
+        }
+        assert_eq!(state.balance(b"a"), 10);
+        assert_eq!(
+            Ledger.decide(&state, &Command::Withdraw(11), &ctx(b"a"), &mut facts),
+            Err(Rejection::Insufficient {
+                balance: 10,
+                wanted: 11
+            })
+        );
+        assert!(facts.is_empty());
+        assert_eq!(
+            Ledger.decide(&state, &Command::Touch, &ctx(b"a"), &mut facts),
+            Ok(Balance(10))
+        );
+        assert!(facts.is_empty());
+
+        state.last_note = b"note".to_vec();
+        state.reminded = 3;
+        state.accounts.insert(b"b".to_vec(), 4);
+        let mut bytes = Vec::new();
+        assert!(Ledger.snapshot(&state, &mut bytes));
+        assert_eq!(Ledger.restore(0, &bytes).unwrap(), state);
+        assert!(Ledger.restore(0, &bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn text_forms_for_a_gateway() {
+        assert_eq!(
+            Ledger.decode_command("deposit", b"12").unwrap(),
+            Command::Deposit(12)
+        );
+        assert_eq!(
+            Ledger.decode_command("remind", b"7 250 buy milk").unwrap(),
+            Command::Remind {
+                id: 7,
+                after: 250_000_000,
+                note: b"buy milk".to_vec()
+            }
+        );
+        assert!(Ledger.decode_command("deposit", b"twelve").is_err());
+        assert!(Ledger.decode_command("nothing", b"").is_err());
+        assert_eq!(Ledger.decode_query("total", b"").unwrap(), Query::Total);
+        let mut out = Vec::new();
+        Ledger.encode_reply(&Balance(42), &mut out);
+        assert_eq!(out, b"42");
+        assert_eq!(Ledger.decode_reply(&out).unwrap(), Balance(42));
+    }
+}

@@ -1,0 +1,367 @@
+//! A bounded queue with many producers and one consumer.
+//!
+//! Neither side ever waits: `push` hands the value back when the queue is
+//! full and `pop` returns `None` when it is empty. Each slot carries a
+//! sequence number that says whose turn it is, so producers only contend on
+//! one counter.
+
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::pad::CachePadded;
+
+/// Set in `tail` once the receiver has closed the queue. Positions never get
+/// near this bit.
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
+struct Slot<T> {
+    /// `pos` when the slot is free for the producer at `pos`; `pos + 1` when
+    /// it holds the value written at `pos`.
+    seq: AtomicUsize,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+struct Queue<T> {
+    slots: Box<[Slot<T>]>,
+    mask: usize,
+    /// Next position to write. Advanced by producers with compare-and-swap.
+    tail: CachePadded<AtomicUsize>,
+    /// Next position to read. Written only by the consumer.
+    head: CachePadded<AtomicUsize>,
+}
+
+// SAFETY: a producer writes a slot only after winning the compare-and-swap
+// for its position, and the consumer reads it only after the producer has
+// published the slot's sequence number, so no slot is accessed from two
+// threads at once. Values move between threads, which `T: Send` allows.
+unsafe impl<T: Send> Send for Queue<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Sync for Queue<T> {}
+
+impl<T> Drop for Queue<T> {
+    fn drop(&mut self) {
+        let mut head = *self.head.get_mut();
+        loop {
+            let slot = &mut self.slots[head & self.mask];
+            if *slot.seq.get_mut() != head.wrapping_add(1) {
+                break;
+            }
+            // SAFETY: the sequence number says the slot holds a value that
+            // was never read, and `&mut self` means no endpoint is left.
+            unsafe { slot.value.get_mut().assume_init_drop() };
+            head = head.wrapping_add(1);
+        }
+    }
+}
+
+/// A sending end. Clone it for each producer.
+pub struct Sender<T> {
+    queue: Arc<Queue<T>>,
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        Sender {
+            queue: self.queue.clone(),
+        }
+    }
+}
+
+/// The receiving end.
+pub struct Receiver<T> {
+    queue: Arc<Queue<T>>,
+    head: usize,
+}
+
+/// Creates a queue that holds at least `capacity` values. The capacity is
+/// rounded up to a power of two.
+pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    let cap = capacity.max(2).next_power_of_two();
+    let slots = (0..cap)
+        .map(|i| Slot {
+            seq: AtomicUsize::new(i),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        })
+        .collect();
+    let queue = Arc::new(Queue {
+        slots,
+        mask: cap - 1,
+        tail: CachePadded::new(AtomicUsize::new(0)),
+        head: CachePadded::new(AtomicUsize::new(0)),
+    });
+    (
+        Sender {
+            queue: queue.clone(),
+        },
+        Receiver { queue, head: 0 },
+    )
+}
+
+impl<T> Sender<T> {
+    /// Adds a value, or hands it back if the queue is full or closed.
+    pub fn push(&self, value: T) -> Result<(), T> {
+        let q = &*self.queue;
+        let mut pos = q.tail.load(Ordering::Relaxed);
+        loop {
+            if pos & CLOSED != 0 {
+                return Err(value);
+            }
+            let slot = &q.slots[pos & q.mask];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match q.tail.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        // SAFETY: winning the exchange makes this thread the
+                        // only writer of the slot until `seq` is published.
+                        unsafe { (*slot.value.get()).write(value) };
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return Ok(());
+                    }
+                    Err(now) => pos = now,
+                }
+            } else if diff < 0 {
+                return Err(value);
+            } else {
+                pos = q.tail.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// How many values the queue can hold.
+    pub fn capacity(&self) -> usize {
+        self.queue.mask + 1
+    }
+
+    /// Roughly how many values are waiting.
+    pub fn len(&self) -> usize {
+        let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
+        let head = self.queue.head.load(Ordering::Relaxed);
+        tail.wrapping_sub(head).min(self.queue.mask + 1)
+    }
+
+    /// Whether the receiver has closed the queue. A closed queue takes no
+    /// more values.
+    pub fn is_closed(&self) -> bool {
+        self.queue.tail.load(Ordering::Relaxed) & CLOSED != 0
+    }
+
+    /// Whether nothing is waiting, roughly.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Takes the oldest value, if there is one.
+    ///
+    /// Returns `None` while a producer is in the middle of writing the oldest
+    /// slot, even if later slots are complete.
+    pub fn pop(&mut self) -> Option<T> {
+        let q = &*self.queue;
+        let slot = &q.slots[self.head & q.mask];
+        if slot.seq.load(Ordering::Acquire) != self.head.wrapping_add(1) {
+            return None;
+        }
+        // SAFETY: the sequence number says the producer finished writing the
+        // slot, and only this consumer reads it.
+        let value = unsafe { (*slot.value.get()).assume_init_read() };
+        slot.seq
+            .store(self.head.wrapping_add(q.mask + 1), Ordering::Release);
+        self.head = self.head.wrapping_add(1);
+        q.head.store(self.head, Ordering::Relaxed);
+        Some(value)
+    }
+
+    /// Whether nothing is ready to read right now.
+    pub fn is_empty(&self) -> bool {
+        let q = &*self.queue;
+        q.slots[self.head & q.mask].seq.load(Ordering::Acquire) != self.head.wrapping_add(1)
+    }
+
+    /// Closes the queue and hands every value still in it to `each`.
+    ///
+    /// From the moment this is called no `push` can succeed, and when it
+    /// returns the queue is empty for good. So a value is either handed to
+    /// `each` here, was popped before, or was given back to its sender:
+    /// nothing is left behind unseen.
+    pub fn close(&mut self, mut each: impl FnMut(T)) {
+        let q = &*self.queue;
+        // After this no producer can win the exchange on `tail`: one that
+        // read the old value fails and then sees the bit.
+        let end = q.tail.fetch_or(CLOSED, Ordering::SeqCst) & !CLOSED;
+        while self.head != end {
+            match self.pop() {
+                Some(value) => each(value),
+                // A producer that won its slot before the close is still
+                // writing it.
+                None => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Whether every sender is gone. Values they sent may still be waiting.
+    pub fn is_closed(&self) -> bool {
+        Arc::strong_count(&self.queue) == 1
+    }
+
+    /// How many values the queue can hold.
+    pub fn capacity(&self) -> usize {
+        self.queue.mask + 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_and_drains_in_order() {
+        let (tx, mut rx) = channel::<u32>(4);
+        for i in 0..4 {
+            tx.push(i).unwrap();
+        }
+        assert_eq!(tx.push(9), Err(9));
+        assert_eq!(tx.len(), 4);
+        assert_eq!(rx.pop(), Some(0));
+        tx.push(4).unwrap();
+        for i in 1..5 {
+            assert_eq!(rx.pop(), Some(i));
+        }
+        assert_eq!(rx.pop(), None);
+        assert!(rx.is_empty());
+        // Many laps around the ring.
+        for i in 0..1000 {
+            tx.push(i).unwrap();
+            assert_eq!(rx.pop(), Some(i));
+        }
+    }
+
+    #[test]
+    fn a_closed_queue_takes_nothing_more_and_loses_nothing() {
+        let (tx, mut rx) = channel::<u32>(8);
+        for i in 0..5 {
+            tx.push(i).unwrap();
+        }
+        assert_eq!(rx.pop(), Some(0));
+        assert!(!tx.is_closed());
+        let mut rest = Vec::new();
+        rx.close(|v| rest.push(v));
+        assert_eq!(rest, vec![1, 2, 3, 4]);
+        assert!(tx.is_closed());
+        assert_eq!(tx.push(9), Err(9));
+        assert_eq!(tx.len(), 0);
+        assert_eq!(rx.pop(), None);
+    }
+
+    #[test]
+    fn closing_under_fire_accounts_for_every_value() {
+        // Producers push as fast as they can while the consumer closes. Each
+        // value was either popped, handed over by `close`, or given back.
+        use std::sync::atomic::AtomicU64;
+        for round in 0..20 {
+            let (tx, mut rx) = channel::<u64>(64);
+            let given_back = Arc::new(AtomicU64::new(0));
+            let accepted = Arc::new(AtomicU64::new(0));
+            let producers: Vec<_> = (0..4)
+                .map(|_| {
+                    let tx = tx.clone();
+                    let given_back = given_back.clone();
+                    let accepted = accepted.clone();
+                    std::thread::spawn(move || {
+                        loop {
+                            match tx.push(1) {
+                                Ok(()) => {
+                                    accepted.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(_) if tx.is_closed() => {
+                                    given_back.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                Err(_) => std::hint::spin_loop(),
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let mut seen = 0u64;
+            for _ in 0..(round * 500) {
+                if rx.pop().is_some() {
+                    seen += 1;
+                }
+            }
+            rx.close(|_| seen += 1);
+            for p in producers {
+                p.join().unwrap();
+            }
+            assert_eq!(rx.pop(), None);
+            assert_eq!(seen, accepted.load(Ordering::Relaxed), "round {round}");
+            assert_eq!(given_back.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    #[test]
+    fn drops_what_was_never_read() {
+        let marker = Arc::new(());
+        let (tx, mut rx) = channel::<Arc<()>>(8);
+        for _ in 0..6 {
+            tx.push(marker.clone()).unwrap();
+        }
+        drop(rx.pop());
+        assert_eq!(Arc::strong_count(&marker), 6);
+        drop(tx);
+        assert!(rx.is_closed());
+        drop(rx);
+        assert_eq!(Arc::strong_count(&marker), 1);
+    }
+
+    #[test]
+    fn many_producers_lose_nothing_and_keep_their_own_order() {
+        const PRODUCERS: u64 = 4;
+        const EACH: u64 = 50_000;
+        let (tx, mut rx) = channel::<u64>(128);
+        let threads: Vec<_> = (0..PRODUCERS)
+            .map(|p| {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for i in 0..EACH {
+                        let mut v = (p << 32) | i;
+                        loop {
+                            match tx.push(v) {
+                                Ok(()) => break,
+                                Err(back) => {
+                                    v = back;
+                                    std::thread::yield_now();
+                                }
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut next = [0u64; PRODUCERS as usize];
+        let mut seen = 0;
+        while seen < PRODUCERS * EACH {
+            match rx.pop() {
+                Some(v) => {
+                    let p = (v >> 32) as usize;
+                    assert_eq!(v & 0xffff_ffff, next[p], "producer {p} out of order");
+                    next[p] += 1;
+                    seen += 1;
+                }
+                None => std::thread::yield_now(),
+            }
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(rx.pop(), None);
+    }
+}

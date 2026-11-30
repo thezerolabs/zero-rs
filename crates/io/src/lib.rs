@@ -1,0 +1,32 @@
+//! The only layer of zero-rs that touches the disk and the clock.
+//!
+//! Everything above this crate sees storage through [`Dir`] and [`File`] and
+//! time through [`Clock`]. There are two families of implementations:
+//!
+//! * the real ones: [`StdDir`] over the operating system's files, which on
+//!   Linux uses io_uring for the log's write-and-sync when the kernel allows
+//!   it, and [`SystemClock`];
+//! * the simulated ones: [`SimDisk`], an in-memory disk that loses unsynced
+//!   writes, tears them at sector boundaries, fails writes and syncs and
+//!   forgets directory changes on a simulated crash, and [`SimClock`].
+//!
+//! Because the engine and the log are written against the interfaces only,
+//! the simulator runs exactly the code that runs in production.
+//!
+//! This crate and `zero-rs-base` are the only ones in the workspace that
+//! contain `unsafe` code. Unix only in this version.
+
+#![warn(missing_docs)]
+
+mod clock;
+mod fs;
+mod sim;
+mod std_fs;
+pub mod thread;
+#[cfg(target_os = "linux")]
+mod uring;
+
+pub use clock::{Clock, SimClock, SystemClock};
+pub use fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+pub use sim::{Faults, SimDisk, SimStats};
+pub use std_fs::{StdDir, StdOptions, SyncMode};

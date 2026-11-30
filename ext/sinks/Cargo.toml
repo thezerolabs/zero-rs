@@ -1,0 +1,15 @@
+[package]
+name = "zero-rs-sinks"
+description = "zero-rs: sinks for committed facts: one that keeps them in memory for tests, and one that appends them to JSON Lines files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-core.workspace = true
+
+[dev-dependencies]
+zr-base.workspace = true
+serde_json.workspace = true

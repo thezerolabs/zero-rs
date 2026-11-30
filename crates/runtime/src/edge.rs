@@ -1,0 +1,483 @@
+//! Edge ports: how I/O threads talk to the partition cores.
+//!
+//! An edge is a thread that owns connections: in the server, one per network
+//! core. It hands requests to partitions through its port and gets every
+//! outcome back through the same port, on one queue that the partitions
+//! write and only the edge reads.
+//!
+//! # Why an answer is never lost
+//!
+//! A partition core must never wait for an edge, so the queue towards the
+//! edge is bounded and written without blocking. Half of it is kept for
+//! answers. A port accepts a new request only while it has fewer answers
+//! outstanding than that half, and every request gets exactly one answer, so
+//! an answer always finds room.
+//!
+//! The other half carries what a subscription produces. When it is full, an
+//! item for a subscriber is not queued: the subscription is ended and the
+//! subscriber is told it lagged. Those notices, which are bounded by the
+//! number of subscriptions, go to a small side list when the queue has no
+//! room for them.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use zr_base::mpsc;
+use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, Refusal, RefusalCode};
+use zr_engine::Outcome;
+
+use crate::blob::{BlobJob, LoadTo, StoreTo};
+use crate::request::{Request, Token};
+use crate::shared::Shared;
+
+/// Wakes an edge that is asleep in its poller. Called from other threads.
+pub trait Notify: Send + Sync + 'static {
+    /// Makes the edge's wait return soon. May be called when the edge is not
+    /// waiting; that must be harmless.
+    fn notify(&self);
+}
+
+impl<F: Fn() + Send + Sync + 'static> Notify for F {
+    fn notify(&self) {
+        self()
+    }
+}
+
+/// Something for an edge: the outcome of one of its requests, or an item or
+/// notice for one of its subscriptions.
+pub enum EdgeEvent<A: App> {
+    /// From a partition.
+    Outcome {
+        /// The connection the request came in on.
+        conn: u64,
+        /// The request, as the connection named it.
+        request: u64,
+        /// What happened.
+        outcome: Outcome<A>,
+    },
+    /// The answer to [`EdgePort::store_blob`].
+    BlobStored {
+        /// The connection.
+        conn: u64,
+        /// The request.
+        request: u64,
+        /// The name of the stored blob.
+        result: Result<BlobRef, Refusal>,
+    },
+    /// The answer to [`EdgePort::load_blob`].
+    Blob {
+        /// The connection.
+        conn: u64,
+        /// The request.
+        request: u64,
+        /// The blob's content.
+        result: Result<(BlobRef, Bytes), Refusal>,
+    },
+}
+
+impl<A: App> EdgeEvent<A> {
+    /// Whether this is the one answer to a request, as opposed to an item or
+    /// a notice for a subscription.
+    pub fn is_answer(&self) -> bool {
+        match self {
+            EdgeEvent::Outcome { outcome, .. } => outcome.is_answer(),
+            EdgeEvent::BlobStored { .. } | EdgeEvent::Blob { .. } => true,
+        }
+    }
+
+    /// The connection and request this is for.
+    pub fn target(&self) -> (u64, u64) {
+        match self {
+            EdgeEvent::Outcome { conn, request, .. }
+            | EdgeEvent::BlobStored { conn, request, .. }
+            | EdgeEvent::Blob { conn, request, .. } => (*conn, *request),
+        }
+    }
+}
+
+/// The part of a port that other threads write to.
+pub(crate) struct EdgeShared<A: App> {
+    tx: mpsc::Sender<EdgeEvent<A>>,
+    spilled: Mutex<VecDeque<EdgeEvent<A>>>,
+    has_spilled: AtomicBool,
+    sleeping: AtomicBool,
+    pub(crate) closed: AtomicBool,
+    notify: Box<dyn Notify>,
+    /// Items for subscribers are queued only while fewer than this many
+    /// events are waiting.
+    item_limit: usize,
+}
+
+impl<A: App> EdgeShared<A> {
+    /// Queues an answer. There is always room; if there is not, something is
+    /// wrong with the accounting, and the answer goes to the side list
+    /// rather than being lost.
+    pub(crate) fn answer(&self, event: EdgeEvent<A>) {
+        if let Err(event) = self.tx.push(event) {
+            self.spill(event);
+        }
+    }
+
+    /// Queues a notice that a subscription is over.
+    pub(crate) fn notice(&self, event: EdgeEvent<A>) {
+        if self.tx.len() >= self.item_limit {
+            return self.spill(event);
+        }
+        if let Err(event) = self.tx.push(event) {
+            self.spill(event);
+        }
+    }
+
+    /// Queues an item for a subscriber, or hands it back if the edge is not
+    /// keeping up.
+    pub(crate) fn item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
+        if self.tx.len() >= self.item_limit {
+            return Err(event);
+        }
+        self.tx.push(event)
+    }
+
+    pub(crate) fn spill(&self, event: EdgeEvent<A>) {
+        let mut spilled = self
+            .spilled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        spilled.push_back(event);
+        self.has_spilled.store(true, Ordering::SeqCst);
+    }
+
+    /// Wakes the edge if it is asleep. Call after queueing.
+    pub(crate) fn wake(&self) {
+        // The edge sets `sleeping` and then looks at the queue; this side
+        // queues and then looks at `sleeping`. The fence makes sure that at
+        // least one of the two sees the other.
+        fence(Ordering::SeqCst);
+        if self.sleeping.load(Ordering::Relaxed) && self.sleeping.swap(false, Ordering::SeqCst) {
+            self.notify.notify();
+        }
+    }
+}
+
+/// Who a command or query is from and which key it is for.
+#[derive(Clone, Debug, Default)]
+pub struct Origin {
+    /// The routing key.
+    pub key: Bytes,
+    /// Who sent it. Empty when unknown.
+    pub principal: Bytes,
+    /// The tenant. Empty when unknown.
+    pub tenant: Bytes,
+}
+
+impl Origin {
+    /// An origin known only by the routing key.
+    pub fn key(key: impl Into<Bytes>) -> Origin {
+        Origin {
+            key: key.into(),
+            principal: Bytes::new(),
+            tenant: Bytes::new(),
+        }
+    }
+}
+
+/// One edge's connection to the runtime. Owned by the edge's thread.
+///
+/// Every request names the connection it came from and the request id the
+/// connection gave it; the outcome comes back from [`EdgePort::poll`] with
+/// the same two numbers. Connection ids must never be reused within one
+/// port.
+///
+/// A request that returns `Err` was not queued and nothing will come back
+/// for it.
+pub struct EdgePort<A: App> {
+    id: u32,
+    shared: Arc<Shared<A>>,
+    me: Arc<EdgeShared<A>>,
+    rx: mpsc::Receiver<EdgeEvent<A>>,
+    outstanding: usize,
+    limit: usize,
+}
+
+impl<A: App> EdgePort<A> {
+    pub(crate) fn new(
+        id: u32,
+        shared: Arc<Shared<A>>,
+        notify: Box<dyn Notify>,
+    ) -> (EdgePort<A>, Arc<EdgeShared<A>>) {
+        let (tx, rx) = mpsc::channel(shared.cfg.edge_queue);
+        let capacity = tx.capacity();
+        let limit = capacity / 2;
+        // Several partitions may look at the length at once and each add an
+        // item, so leave them room to overshoot without touching the half
+        // that is kept for answers.
+        let slack = shared.parts.len() + 1;
+        let me = Arc::new(EdgeShared {
+            tx,
+            spilled: Mutex::new(VecDeque::new()),
+            has_spilled: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            notify,
+            item_limit: (capacity - limit).saturating_sub(slack).max(1),
+        });
+        (
+            EdgePort {
+                id,
+                shared,
+                me: me.clone(),
+                rx,
+                outstanding: 0,
+                limit,
+            },
+            me,
+        )
+    }
+
+    /// This port's number.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The application, for decoding requests and encoding outcomes on the
+    /// edge's own thread.
+    pub fn app(&self) -> &Arc<A> {
+        &self.shared.app
+    }
+
+    /// The number of partitions.
+    pub fn partitions(&self) -> u32 {
+        self.shared.parts.len() as u32
+    }
+
+    /// The partition that owns `key`.
+    pub fn partition_of(&self, key: &[u8]) -> PartitionId {
+        self.shared.partition_of(key)
+    }
+
+    /// How many requests are waiting for their answer.
+    pub fn outstanding(&self) -> usize {
+        self.outstanding
+    }
+
+    /// The most requests that may wait for their answer at once.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Whether a partition has stopped.
+    pub fn is_stopped(&self, partition: PartitionId) -> bool {
+        self.shared.parts[partition as usize]
+            .stopped
+            .load(Ordering::Relaxed)
+    }
+
+    fn room(&self) -> Result<(), Refusal> {
+        if self.outstanding >= self.limit {
+            return Err(Refusal::overloaded(self.shared.cfg.engine.retry_after_ms));
+        }
+        Ok(())
+    }
+
+    fn token(&self, conn: u64, request: u64) -> Token<A> {
+        Token::Edge {
+            edge: self.id,
+            conn,
+            request,
+        }
+    }
+
+    fn send(&mut self, key: &[u8], request: Request<A>) -> Result<(), Refusal> {
+        let partition = self.shared.partition_of(key);
+        match self.shared.send(partition, request) {
+            Ok(()) => {
+                self.outstanding += 1;
+                Ok(())
+            }
+            Err((_, refusal)) => Err(refusal),
+        }
+    }
+
+    /// Offers a command to the partition that owns its key.
+    pub fn command(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        idem: Option<IdemKey>,
+        command: A::Command,
+    ) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        let Origin {
+            key,
+            principal,
+            tenant,
+        } = from;
+        let message = Request::Command {
+            to,
+            key: key.clone(),
+            principal,
+            tenant,
+            idem,
+            command,
+        };
+        self.send(&key, message)
+    }
+
+    /// Offers a query. With `after`, it is refused unless the partition has
+    /// reached that position.
+    pub fn query(
+        &mut self,
+        conn: u64,
+        request: u64,
+        from: Origin,
+        after: Option<Lsn>,
+        query: A::Query,
+    ) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        let Origin {
+            key,
+            principal,
+            tenant,
+        } = from;
+        let message = Request::Query {
+            to,
+            key: key.clone(),
+            principal,
+            tenant,
+            after,
+            query,
+        };
+        self.send(&key, message)
+    }
+
+    /// Passes `payload` on to the subscribers of `key`.
+    pub fn signal(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: Bytes,
+        payload: Bytes,
+    ) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        self.send(&key.clone(), Request::Signal { to, key, payload })
+    }
+
+    /// Subscribes the request to `key`. Items and notices for it come back
+    /// under the same connection and request.
+    pub fn subscribe(&mut self, conn: u64, request: u64, key: Bytes) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        self.send(&key.clone(), Request::Subscribe { to, key })
+    }
+
+    /// Ends the subscription that was made with this connection, request and
+    /// key. Answered with `Unsubscribed`.
+    pub fn unsubscribe(&mut self, conn: u64, request: u64, key: Bytes) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        self.send(&key.clone(), Request::Unsubscribe { to, key })
+    }
+
+    /// Ends a subscription without an answer, for a connection that is gone.
+    /// Returns false if the partition's queue was full; try again later.
+    pub fn drop_subscription(&mut self, conn: u64, request: u64, key: Bytes) -> bool {
+        let to = self.token(conn, request);
+        let partition = self.shared.partition_of(&key);
+        self.shared
+            .send(partition, Request::Drop { to, key })
+            .is_ok()
+    }
+
+    /// Stores `data` as a blob. Answered with [`EdgeEvent::BlobStored`].
+    pub fn store_blob(&mut self, conn: u64, request: u64, data: Bytes) -> Result<(), Refusal> {
+        self.room()?;
+        let to = StoreTo::Edge {
+            edge: self.id,
+            conn,
+            request,
+        };
+        self.shared
+            .blob(BlobJob::Store { to, data })
+            .map_err(|(_, refusal)| refusal)?;
+        self.outstanding += 1;
+        Ok(())
+    }
+
+    /// Loads a blob. Answered with [`EdgeEvent::Blob`].
+    pub fn load_blob(&mut self, conn: u64, request: u64, blob: BlobRef) -> Result<(), Refusal> {
+        self.room()?;
+        let to = LoadTo::Edge {
+            edge: self.id,
+            conn,
+            request,
+        };
+        self.shared
+            .blob(BlobJob::Load { to, blob })
+            .map_err(|(_, refusal)| refusal)?;
+        self.outstanding += 1;
+        Ok(())
+    }
+
+    /// The next event, if one is waiting.
+    pub fn poll(&mut self) -> Option<EdgeEvent<A>> {
+        let event = match self.rx.pop() {
+            Some(event) => event,
+            None => {
+                if !self.me.has_spilled.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let mut spilled = self
+                    .me
+                    .spilled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let event = spilled.pop_front();
+                if spilled.is_empty() {
+                    self.me.has_spilled.store(false, Ordering::SeqCst);
+                }
+                event?
+            }
+        };
+        if event.is_answer() {
+            self.outstanding = self.outstanding.saturating_sub(1);
+        }
+        Some(event)
+    }
+
+    /// Says that the edge is about to sleep in its poller.
+    ///
+    /// Returns false if something arrived in the meantime, in which case the
+    /// edge must not sleep. After a `true`, a partition that queues
+    /// something calls the port's [`Notify`]. Call [`EdgePort::awake`] after
+    /// the sleep.
+    pub fn sleep(&self) -> bool {
+        self.me.sleeping.store(true, Ordering::SeqCst);
+        // Pairs with the fence in `EdgeShared::wake`.
+        fence(Ordering::SeqCst);
+        if !self.rx.is_empty() || self.me.has_spilled.load(Ordering::SeqCst) {
+            self.me.sleeping.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Says that the edge is running again.
+    pub fn awake(&self) {
+        self.me.sleeping.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<A: App> Drop for EdgePort<A> {
+    fn drop(&mut self) {
+        self.me.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn no_blobs() -> Refusal {
+    Refusal::new(RefusalCode::Unsupported, "no blob store is configured")
+}

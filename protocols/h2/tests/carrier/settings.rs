@@ -1,0 +1,151 @@
+//! SETTINGS after the start of a connection, and PING.
+
+use zero_rs_h2::H2Config;
+use zr_http::{HttpOut, HttpResponse};
+
+use crate::script::Script;
+use crate::session::Session;
+use crate::wire::{self, Event, flag, kind, setting};
+
+#[test]
+fn every_settings_frame_is_acknowledged_in_its_place() {
+    let mut s = Session::open(H2Config::default());
+    s.settings(&[]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    // Values that mean nothing to a server, and values that mean nothing
+    // to anyone.
+    s.settings(&[
+        (setting::MAX_CONCURRENT_STREAMS, 0),
+        (setting::ENABLE_PUSH, 1),
+        (setting::ENABLE_PUSH, 0),
+        (setting::MAX_HEADER_LIST_SIZE, 10),
+        (setting::ENABLE_CONNECT_PROTOCOL, 1),
+        (0x99, 7),
+        (0xffff, u32::MAX),
+    ]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert!(s.events.is_empty());
+
+    // An acknowledgement keeps its place among the other answers.
+    let mut bytes = wire::ping(*b"first...");
+    bytes.extend(wire::settings(&[]));
+    bytes.extend(wire::ping(*b"second.."));
+    s.wire.sent_settings(&[]);
+    s.send(&bytes);
+    assert_eq!(s.next(), Event::PingAck(*b"first..."));
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert_eq!(s.next(), Event::PingAck(*b"second.."));
+
+    // A frame as full of settings as a frame can be.
+    let many: Vec<(u16, u32)> = (0..2_730).map(|i| (0x100 + i as u16, i)).collect();
+    s.settings(&many);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert!(s.events.is_empty());
+
+    // An acknowledgement of nothing is ignored.
+    s.send(&wire::settings_ack());
+    s.send(&wire::settings_ack());
+    assert!(s.events.is_empty());
+
+    // None of it stands in the way of a request.
+    s.get(1, "/");
+    assert_eq!(s.exchange(1).status(), 200);
+}
+
+#[test]
+fn a_ping_comes_back_as_it_was_sent() {
+    let mut s = Session::open(H2Config::default());
+    for payload in [[0u8; 8], [0xff; 8], [0, 1, 2, 3, 4, 5, 6, 7]] {
+        s.send(&wire::ping(payload));
+        assert_eq!(s.next(), Event::PingAck(payload));
+    }
+    // Flags that a PING does not have are ignored.
+    s.send(&wire::frame(kind::PING, 0xfe, 0, b"flagged!"));
+    assert_eq!(s.next(), Event::PingAck(*b"flagged!"));
+    // An acknowledgement answers nothing that was asked.
+    s.send(&wire::frame(kind::PING, flag::ACK, 0, b"unasked!"));
+    assert!(s.events.is_empty());
+
+    // In the middle of a request, the answer does not wait for it.
+    s.request(
+        1,
+        &[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ],
+        false,
+    );
+    s.send(&wire::data(1, b"half", false));
+    s.send(&wire::ping(*b"between."));
+    assert_eq!(s.next(), Event::PingAck(*b"between."));
+    assert!(s.events.is_empty());
+    s.send(&wire::data(1, b" and half", true));
+    assert_eq!(s.exchange(1).body, b"half and half");
+}
+
+#[test]
+fn a_smaller_header_table_is_taken_up_in_the_next_header_block() {
+    let mut s = Session::open(H2Config::default());
+    // The same response each time, and so the same header block. The
+    // client's decoder, in `wire`, refuses a block that does not begin by
+    // taking up a table that was made smaller.
+    let head_length = |s: &mut Session, stream: u32| {
+        s.get(stream, "/");
+        assert_eq!(s.exchange(stream).status(), 200);
+        let head = s
+            .wire
+            .kinds
+            .iter()
+            .rev()
+            .find(|frame| frame.0 == kind::HEADERS);
+        head.unwrap().3
+    };
+    let plain = head_length(&mut s, 1);
+    s.settings(&[(setting::HEADER_TABLE_SIZE, 0)]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert_eq!(head_length(&mut s, 3), plain + 1);
+    assert_eq!(head_length(&mut s, 5), plain);
+
+    // A larger one is not taken up, so there is nothing to say.
+    s.settings(&[(setting::HEADER_TABLE_SIZE, 1 << 20)]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert_eq!(head_length(&mut s, 7), plain);
+
+    // When it changes twice before the next block, the smallest is what
+    // has to be said.
+    let mut s = Session::open(H2Config::default());
+    let plain = head_length(&mut s, 1);
+    s.settings(&[
+        (setting::HEADER_TABLE_SIZE, 100),
+        (setting::HEADER_TABLE_SIZE, 0),
+        (setting::HEADER_TABLE_SIZE, 4_096),
+    ]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert_eq!(head_length(&mut s, 3), plain + 1);
+    assert_eq!(head_length(&mut s, 5), plain);
+}
+
+#[test]
+fn a_larger_frame_size_from_the_client_is_not_taken_up() {
+    let script = Script::with(|stream, _| {
+        vec![HttpOut::Response {
+            stream,
+            response: HttpResponse::new(200)
+                .header("x-large", vec![b'x'; 40_000])
+                .body(vec![b'y'; 60_000]),
+        }]
+    });
+    let mut s = Session::open_with(
+        H2Config::default(),
+        script,
+        &[(setting::MAX_FRAME_SIZE, 1 << 20)],
+    );
+    s.get(1, "/");
+    let got = s.exchange(1);
+    assert_eq!(got.body, vec![b'y'; 60_000]);
+    assert_eq!(got.data_frames, [16_384, 16_384, 16_384, 10_848]);
+    assert_eq!(got.head_frames, [3]);
+    assert!(s.wire.kinds.iter().all(|frame| frame.3 <= 16_384));
+}

@@ -1,0 +1,10 @@
+[package]
+name = "zero-rs-core"
+description = "zero-rs: the contract an application writes against: deciders, facts, views, positions and the storage interfaces."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -1,0 +1,569 @@
+//! Files of the operating system.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread::{JoinHandle, Thread};
+
+use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+
+/// How hard a sync pushes data towards the medium.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub enum SyncMode {
+    /// Ask the device to flush its own cache too: `fdatasync` on Linux and
+    /// `F_FULLFSYNC` on macOS. This is the only mode that survives power
+    /// loss, and it is the default.
+    #[default]
+    Full,
+    /// Hand the data to the device without asking it to flush its cache. The
+    /// same as `Full` on Linux; much faster and weaker on macOS. For tests
+    /// and development.
+    Os,
+}
+
+/// Options for [`StdDir`].
+#[derive(Copy, Clone, Debug)]
+pub struct StdOptions {
+    /// How hard a sync pushes.
+    pub sync: SyncMode,
+    /// Use io_uring for asynchronous write-and-sync where the kernel allows
+    /// it. Ignored outside Linux. When io_uring is unavailable, a helper
+    /// thread per file does the work instead.
+    pub uring: bool,
+}
+
+impl Default for StdOptions {
+    fn default() -> StdOptions {
+        StdOptions {
+            sync: SyncMode::Full,
+            uring: true,
+        }
+    }
+}
+
+/// A directory of the operating system.
+#[derive(Debug)]
+pub struct StdDir {
+    path: PathBuf,
+    opts: StdOptions,
+    uring: bool,
+}
+
+impl StdDir {
+    /// Opens `path` as a directory, creating it and its parents if needed.
+    pub fn open(path: impl AsRef<Path>, opts: StdOptions) -> io::Result<Arc<StdDir>> {
+        let path = path.as_ref().to_path_buf();
+        fs::create_dir_all(&path)?;
+        let uring = opts.uring && uring_available();
+        Ok(Arc::new(StdDir { path, opts, uring }))
+    }
+
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether asynchronous writes on this directory's files go through
+    /// io_uring.
+    pub fn uses_uring(&self) -> bool {
+        self.uring
+    }
+
+    fn wrap(&self, file: fs::File) -> io::Result<Box<dyn File>> {
+        #[cfg(target_os = "linux")]
+        if self.uring {
+            return Ok(Box::new(crate::uring::UringFile::new(file)?));
+        }
+        Ok(Box::new(StdFile::new(file, self.opts.sync)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn uring_available() -> bool {
+    crate::uring::available()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn uring_available() -> bool {
+    false
+}
+
+/// Syncs a file's content according to `mode`.
+pub(crate) fn sync_file(file: &fs::File, mode: SyncMode) -> io::Result<()> {
+    match mode {
+        SyncMode::Full => file.sync_data(),
+        SyncMode::Os => os_sync(file),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn os_sync(file: &fs::File) -> io::Result<()> {
+    // SAFETY: `fsync` takes a file descriptor, which is valid for as long as
+    // `file` is borrowed, and touches no memory of ours.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_sync(file: &fs::File) -> io::Result<()> {
+    file.sync_data()
+}
+
+fn sync_dir(path: &Path, mode: SyncMode) -> io::Result<()> {
+    let dir = fs::File::open(path)?;
+    if mode == SyncMode::Full && dir.sync_all().is_ok() {
+        return Ok(());
+    }
+    // Some systems refuse a full flush on a directory; a plain fsync is what
+    // they offer for it.
+    // SAFETY: as in `os_sync`.
+    if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+impl Dir for StdDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        check_name(name)?;
+        match fs::metadata(self.path.join(name)) {
+            Ok(m) => Ok(m.is_file()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        check_name(name)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.path.join(name))?;
+        self.wrap(file)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        check_name(name)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        self.wrap(file)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        fs::remove_file(self.path.join(name))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        check_name(from)?;
+        check_name(to)?;
+        fs::rename(self.path.join(from), self.path.join(to))
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        sync_dir(&self.path, self.opts.sync)
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        fs::create_dir_all(&path)?;
+        Ok(Arc::new(StdDir {
+            path,
+            opts: self.opts,
+            uring: self.uring,
+        }))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        if let Err(e) = check_name(name) {
+            return Box::new(Ready(Some(Err(e))));
+        }
+        let path = self.path.join(name);
+        let dir = self.path.clone();
+        let mode = self.opts.sync;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zr-prepare".into())
+            .spawn(move || {
+                let _ = tx.send(prepare(&path, &dir, len, mode));
+            });
+        match spawned {
+            Ok(handle) => Box::new(Preparing {
+                rx,
+                handle: Some(handle),
+            }),
+            Err(e) => Box::new(Ready(Some(Err(e)))),
+        }
+    }
+}
+
+fn prepare(path: &Path, dir: &Path, len: u64, mode: SyncMode) -> io::Result<()> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let result = (|| {
+        // Writing the zeros, instead of only reserving the space, means that
+        // later writes into the file change no metadata, so their syncs have
+        // less to do.
+        let zeros = vec![0u8; (1 << 20).min(len.max(1) as usize)];
+        let mut at = 0;
+        while at < len {
+            let n = zeros.len().min((len - at) as usize);
+            file.write_all_at(&zeros[..n], at)?;
+            at += n as u64;
+        }
+        file.set_len(len)?;
+        sync_file(&file, mode)?;
+        sync_dir(dir, mode)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+struct Preparing {
+    rx: mpsc::Receiver<io::Result<()>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Pending for Preparing {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        match self.rx.try_recv() {
+            Ok(result) => {
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                Some(result)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.handle.take()?;
+                Some(Err(io::Error::other("the preparing thread died")))
+            }
+        }
+    }
+}
+
+struct Job {
+    offset: u64,
+    buf: IoBuf,
+    owner: Thread,
+}
+
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    done: mpsc::Receiver<(IoBuf, io::Result<()>)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// A file whose asynchronous write-and-sync runs on a helper thread.
+///
+/// The helper is started on the first asynchronous write, so a file that is
+/// only read or written directly costs no thread. When the helper finishes it
+/// unparks the thread that started the write.
+pub(crate) struct StdFile {
+    file: Arc<fs::File>,
+    mode: SyncMode,
+    worker: Option<Worker>,
+    in_flight: bool,
+}
+
+impl StdFile {
+    pub(crate) fn new(file: fs::File, mode: SyncMode) -> StdFile {
+        StdFile {
+            file: Arc::new(file),
+            mode,
+            worker: None,
+            in_flight: false,
+        }
+    }
+
+    fn worker(&mut self) -> io::Result<&Worker> {
+        if self.worker.is_none() {
+            let (jobs, job_rx) = mpsc::channel::<Job>();
+            let (done_tx, done) = mpsc::channel();
+            let file = self.file.clone();
+            let mode = self.mode;
+            let handle = std::thread::Builder::new()
+                .name("zr-sync".into())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        let result = file
+                            .write_all_at(&job.buf, job.offset)
+                            .and_then(|()| sync_file(&file, mode));
+                        if done_tx.send((job.buf, result)).is_err() {
+                            break;
+                        }
+                        job.owner.unpark();
+                    }
+                })?;
+            self.worker = Some(Worker {
+                jobs,
+                done,
+                handle: Some(handle),
+            });
+        }
+        Ok(self.worker.as_ref().expect("just set"))
+    }
+}
+
+impl File for StdFile {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            match self.file.read_at(&mut buf[done..], offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, offset)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        sync_file(&self.file, self.mode)
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        if self.in_flight {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let job = Job {
+            offset,
+            buf,
+            owner: std::thread::current(),
+        };
+        self.worker()?
+            .jobs
+            .send(job)
+            .map_err(|_| io::Error::other("the sync thread died"))?;
+        self.in_flight = true;
+        Ok(())
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        if !self.in_flight {
+            return None;
+        }
+        let worker = self.worker.as_ref()?;
+        match worker.done.try_recv() {
+            Ok(done) => {
+                self.in_flight = false;
+                Some(done)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = false;
+                Some((IoBuf::new(), Err(io::Error::other("the sync thread died"))))
+            }
+        }
+    }
+}
+
+impl Drop for StdFile {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            let handle = worker.handle.take();
+            // Dropping the sender ends the helper's loop once the write in
+            // flight, if any, has finished.
+            drop(worker);
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        p.push(format!("zr-io-{tag}-{}-{nanos}", std::process::id()));
+        p
+    }
+
+    fn opts() -> StdOptions {
+        StdOptions {
+            sync: SyncMode::Os,
+            uring: true,
+        }
+    }
+
+    fn wait(file: &mut dyn File) -> (IoBuf, io::Result<()>) {
+        let start = Instant::now();
+        loop {
+            if let Some(done) = file.poll_write_sync() {
+                return done;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "write never completed"
+            );
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn files_and_directory_operations() {
+        let root = temp_dir("ops");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        assert!(dir.list().unwrap().is_empty());
+        assert!(!dir.exists("a").unwrap());
+        let mut a = dir.create("a").unwrap();
+        assert!(dir.create("a").is_err(), "create must not replace");
+        a.write_at(3, b"hello").unwrap();
+        assert_eq!(a.len().unwrap(), 8);
+        let mut buf = [9u8; 16];
+        assert_eq!(a.read_at(0, &mut buf).unwrap(), 8);
+        assert_eq!(&buf[..8], b"\0\0\0hello");
+        assert_eq!(a.read_at(8, &mut buf).unwrap(), 0);
+        a.set_len(4).unwrap();
+        assert_eq!(a.len().unwrap(), 4);
+        a.sync().unwrap();
+        dir.sync().unwrap();
+        dir.rename("a", "b").unwrap();
+        assert!(dir.exists("b").unwrap() && !dir.exists("a").unwrap());
+        let b = dir.open("b").unwrap();
+        assert_eq!(b.len().unwrap(), 4);
+        let sub = dir.subdir("inner").unwrap();
+        drop(sub.create("x").unwrap());
+        assert_eq!(sub.list().unwrap(), vec!["x".to_string()]);
+        assert_eq!(
+            dir.list().unwrap(),
+            vec!["b".to_string()],
+            "subdirectories are not listed"
+        );
+        dir.remove("b").unwrap();
+        assert!(dir.open("b").is_err());
+        assert!(dir.open("../escape").is_err());
+        drop(a);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Set `ZR_EXPECT_URING=1` on a Linux machine that allows io_uring to
+    /// make sure these tests went through it, not through the fallback.
+    #[test]
+    fn io_uring_is_used_where_it_is_expected() {
+        if std::env::var_os("ZR_EXPECT_URING").is_none() {
+            return;
+        }
+        let root = temp_dir("expect");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        assert!(
+            dir.uses_uring(),
+            "io_uring was expected, and is not available"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn asynchronous_write_and_sync() {
+        let root = temp_dir("async");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let mut f = dir.create("log").unwrap();
+        assert!(f.poll_write_sync().is_none());
+        for round in 0..20u8 {
+            let data = vec![round; 3000];
+            f.begin_write_sync(round as u64 * 3000, data).unwrap();
+            assert_eq!(
+                f.begin_write_sync(0, vec![1]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "only one write may be in flight"
+            );
+            let (buf, result) = wait(&mut *f);
+            result.unwrap();
+            assert_eq!(buf.len(), 3000, "the buffer comes back");
+        }
+        assert_eq!(f.len().unwrap(), 60_000);
+        let mut buf = vec![0u8; 3000];
+        assert_eq!(f.read_at(19 * 3000, &mut buf).unwrap(), 3000);
+        assert!(buf.iter().all(|b| *b == 19));
+        drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prepare_creates_a_zeroed_durable_file() {
+        let root = temp_dir("prepare");
+        let dir = StdDir::open(&root, opts()).unwrap();
+        let mut p = dir.begin_prepare("seg", 3 * (1 << 20) + 17);
+        let start = Instant::now();
+        let result = loop {
+            if let Some(r) = p.poll() {
+                break r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        result.unwrap();
+        assert!(p.poll().is_none(), "the outcome is reported once");
+        let f = dir.open("seg").unwrap();
+        assert_eq!(f.len().unwrap(), 3 * (1 << 20) + 17);
+        let mut buf = vec![1u8; 4096];
+        assert_eq!(f.read_at((1 << 20) - 100, &mut buf).unwrap(), 4096);
+        assert!(buf.iter().all(|b| *b == 0));
+
+        let mut again = dir.begin_prepare("seg", 10);
+        let result = loop {
+            if let Some(r) = again.poll() {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            dir.open("seg").unwrap().len().unwrap(),
+            3 * (1 << 20) + 17,
+            "left untouched"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

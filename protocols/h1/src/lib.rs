@@ -1,0 +1,71 @@
+//! The HTTP/1.1 carrier.
+//!
+//! [`H1Carrier`] speaks HTTP/1.1 (and answers HTTP/1.0) on a single-stream
+//! connection. It owns the bytes: it parses requests, hands each complete
+//! [`HttpRequest`](zr_http::HttpRequest) to an
+//! [`HttpHandler`](zr_http::HttpHandler), and writes what the handler asks
+//! for. It holds no meaning of its own.
+//!
+//! # How it behaves
+//!
+//! * One exchange at a time, in order. While a response is pending, or while
+//!   an earlier response has not been fully handed to the connection, nothing
+//!   more is read. Pipelined requests wait in the transport, which is the
+//!   back-pressure. The one exception is a response that streams: then up
+//!   to a request head's worth is read and held, so that a client that ends
+//!   its side is noticed. That ends the exchange, the handler is told the
+//!   stream closed, and the connection closes once what is queued is sent.
+//! * Request bodies are framed by `Content-Length` or by the chunked transfer
+//!   coding. Trailers are checked and discarded. The limit for each body
+//!   comes from the handler; a larger body is answered 413.
+//! * Framing that could be read two ways is refused (RFC 9112 section 6.3):
+//!   `Content-Length` together with `Transfer-Encoding`, differing or
+//!   malformed `Content-Length` values, a `Transfer-Encoding` that does not
+//!   end in `chunked`, and `Transfer-Encoding` in an HTTP/1.0 request.
+//! * A request the carrier turns down gets 400, 408, 413, 414, 431, 501 or
+//!   505 and the connection is closed after the response.
+//! * Every buffer is bounded and every wait has a deadline. A client that
+//!   stops reading a streamed body or a tunnel is cut off once
+//!   [`H1Config::max_pending_output`] bytes are waiting, and any unsent
+//!   output that makes no progress for [`H1Config::write_timeout`] closes the
+//!   connection.
+//!
+//! # Choices worth knowing
+//!
+//! * Time is never read. Until the first call to `drive`, `next_timeout`
+//!   returns `Some(0)`, which asks the owner to call `drive` at once so the
+//!   first deadline can be set from the time it passes in.
+//! * A clean close is `finish` on the stream followed by `is_done()`; the
+//!   owner flushes and drops the connection. The carrier does not linger to
+//!   read what a client is still sending after an error response (RFC 9112
+//!   section 9.6 describes that as a job for the side that owns the socket).
+//!   An abrupt close (`HttpOut::Reset`, a client that stopped reading) uses
+//!   `Connection::close` with a non-zero code.
+//! * `CONNECT` is answered 501: this is an origin server, and HTTP/1.1 has no
+//!   extended `CONNECT`.
+//! * Any HTTP version other than 1.0 and 1.1 is answered 505.
+//! * A response to an HTTP/1.0 request closes the connection. A streamed
+//!   response to an HTTP/1.0 request is not chunked; its end is the close.
+//! * Unknown expectations in `Expect` are ignored. Only `100-continue` is
+//!   acted on.
+//! * Framing fields belong to the carrier. `content-length`,
+//!   `transfer-encoding` and `keep-alive` fields from a handler are left out
+//!   and the carrier writes its own. Of a handler's `connection` field,
+//!   `close` ends the connection after the response, `keep-alive` is dropped,
+//!   and any other option, such as the `Upgrade` that goes with a 426, is
+//!   sent in the one `connection` field the carrier writes. The response
+//!   that opens a tunnel is the exception: it is written as given.
+//! * Header fields a handler supplies with an invalid name, or with a
+//!   carriage return, line feed or NUL in the value, are left out of the
+//!   response rather than sent.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod carrier;
+mod config;
+mod date;
+mod parse;
+
+pub use carrier::H1Carrier;
+pub use config::H1Config;

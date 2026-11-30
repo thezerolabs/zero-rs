@@ -1,0 +1,34 @@
+[package]
+name = "zero-rs-server"
+description = "zero-rs: server mode: edge threads, listeners and protocol wiring over the embedded runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-core.workspace = true
+zr-io.workspace = true
+zr-runtime.workspace = true
+zr-gateway.workspace = true
+zr-transport.workspace = true
+zr-wire.workspace = true
+zr-http.workspace = true
+zr-h1.workspace = true
+zr-h2.workspace = true
+zr-h3.workspace = true
+zr-web.workspace = true
+zr-mqtt.workspace = true
+zr-smtp.workspace = true
+bytes.workspace = true
+mio.workspace = true
+rcgen.workspace = true
+
+[dev-dependencies]
+zr-blob.workspace = true
+zr-client.workspace = true
+zr-jmap.workspace = true
+serde_json.workspace = true
+zr-seal.workspace = true
+zr-testkit.workspace = true

@@ -1,0 +1,696 @@
+//! The server side of the native protocol: a carrier for one connection.
+
+use std::collections::BTreeMap;
+
+use zr_core::{Nanos, Refusal, RefusalCode};
+use zr_gateway::{
+    Carrier, ConnEvent, Connection, Dispatch, Kind, Outbound, Read, Reply, RequestId, StreamError,
+    StreamId, StreamKind,
+};
+
+use crate::PREFACE;
+use crate::config::WireConfig;
+use crate::frame::{self, ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
+
+/// The code the carrier gives to [`Connection::close`] when it gives a
+/// connection up rather than ending it cleanly: after a bad preface, a
+/// timeout, a client that does not read, or a failed read or write.
+pub const ABANDONED: u64 = 1;
+
+/// The code the carrier gives to [`Connection::stop`] and
+/// [`Connection::reset`] for a stream the protocol has no use for.
+pub const REFUSED_STREAM: u64 = 2;
+
+/// The stream that carries the protocol: the only stream of a single-stream
+/// connection, and the first two-way stream a client opens on any other.
+const STREAM: StreamId = StreamId::SINGLE;
+
+/// How many bytes are read from the connection at a time.
+const READ_CHUNK: usize = 16 * 1024;
+
+/// How much room the output buffer keeps once it has been emptied.
+const KEEP_OUTPUT: usize = 64 * 1024;
+
+/// How far along the connection is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The preface has not arrived in full.
+    Preface,
+    /// Frames flow both ways.
+    Open,
+    /// A `GOAWAY` is queued. Nothing more is read. When the queue has been
+    /// sent, the stream is ended.
+    Closing,
+    /// Finished.
+    Done,
+}
+
+/// A subscription the carrier keeps count of.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Sub {
+    /// The subscribe message is with the gateway and has not been answered.
+    Pending,
+    /// `Subscribed` has been delivered.
+    Open,
+}
+
+/// The server side of the native protocol on one connection.
+///
+/// The carrier checks the preface, turns frames into gateway messages and
+/// blob requests, and turns what the gateway delivers into frames. It does
+/// no I/O and reads no clock: the connection and the time are handed to it.
+///
+/// What it holds is bounded. It reads no further than one frame ahead of
+/// what it has handed to the gateway, it stops reading while
+/// [`WireConfig::max_in_flight`] requests are unanswered or
+/// [`WireConfig::max_pending_output`] bytes are waiting to be sent, and it
+/// closes a connection whose client does not keep up with its subscriptions.
+///
+/// On a transport with many streams the protocol runs on stream 0, the first
+/// two-way stream the client opens, and every other stream is refused.
+pub struct WireCarrier {
+    config: WireConfig,
+    limits: FrameLimits,
+    max_in_flight: usize,
+    max_pending: usize,
+    phase: Phase,
+    /// Whether the carrier has been called yet, which is when it first
+    /// learns the time.
+    started: bool,
+    /// How many bytes of the preface have arrived.
+    preface_have: usize,
+    decoder: FrameDecoder,
+    /// The stream may hold bytes that have not been read.
+    readable: bool,
+    /// The client has ended its side of the stream.
+    peer_end: bool,
+    /// Input that was read while reading had to stop, from `kept_from` on.
+    kept: Vec<u8>,
+    kept_from: usize,
+    /// Whether the kept input may have arrived as early data.
+    kept_early: bool,
+    /// Output the connection has not taken yet, from `sent` on.
+    out: Vec<u8>,
+    sent: usize,
+    /// The connection took less than it was offered and has not yet said
+    /// that it can take more.
+    write_blocked: bool,
+    /// Requests that are with the gateway and have not been answered.
+    in_flight: usize,
+    subs: BTreeMap<RequestId, Sub>,
+    preface_at: Option<Nanos>,
+    idle_at: Option<Nanos>,
+    stall_at: Option<Nanos>,
+    closing_at: Option<Nanos>,
+}
+
+impl WireCarrier {
+    /// A carrier for a new connection, held to `config`.
+    pub fn new(config: WireConfig) -> WireCarrier {
+        let limits = config.limits();
+        WireCarrier {
+            limits,
+            max_in_flight: config.max_in_flight.max(1),
+            max_pending: config.max_pending_output.max(1),
+            config,
+            phase: Phase::Preface,
+            started: false,
+            preface_have: 0,
+            decoder: FrameDecoder::new(Direction::ToServer, limits),
+            readable: false,
+            peer_end: false,
+            kept: Vec::new(),
+            kept_from: 0,
+            kept_early: false,
+            out: Vec::new(),
+            sent: 0,
+            write_blocked: false,
+            in_flight: 0,
+            subs: BTreeMap::new(),
+            preface_at: None,
+            idle_at: None,
+            stall_at: None,
+            closing_at: None,
+        }
+    }
+
+    /// How many requests are with the gateway and have not been answered.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// How many subscriptions the connection has open or is asking for.
+    pub fn subscriptions(&self) -> usize {
+        self.subs.len()
+    }
+
+    /// How many bytes of output are waiting for the connection to take them.
+    pub fn pending_output(&self) -> usize {
+        self.out.len() - self.sent
+    }
+
+    /// Starts closing the connection from the server's side, for example
+    /// when the server shuts down.
+    ///
+    /// A `GOAWAY` with `code` and `detail` is queued behind what is already
+    /// waiting to be sent. Nothing more is read, and replies delivered from
+    /// now on are dropped. When the queue has been sent, or
+    /// [`WireConfig::write_timeout`] has passed, the carrier is done.
+    pub fn go_away(
+        &mut self,
+        conn: &mut dyn Connection,
+        code: RefusalCode,
+        detail: &str,
+        now: Nanos,
+    ) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.start(conn, now);
+        self.begin_closing(code, detail, now);
+        self.send(conn, now);
+    }
+
+    /// Notes the time of the first call and what kind of transport this is.
+    fn start(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.preface_at = Some(now.saturating_add(self.config.preface_timeout));
+        // The one stream of a single-stream connection is open from the
+        // start and may already hold bytes. On other transports the stream
+        // does not exist until the client opens it.
+        self.readable = !conn.is_multi_stream();
+    }
+
+    /// Whether frames are still being read.
+    fn reading(&self) -> bool {
+        matches!(self.phase, Phase::Preface | Phase::Open)
+    }
+
+    /// Whether reading has to wait: for the gateway to answer, or for the
+    /// client to take what is queued for it.
+    fn held(&self) -> bool {
+        self.in_flight >= self.max_in_flight || self.pending_output() >= self.max_pending
+    }
+
+    /// Does everything that can be done now: sends, reads, and hands frames
+    /// to the gateway.
+    fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        while self.send(conn, now) && self.take_input(conn, gateway, now) {}
+        self.settle(conn, now);
+    }
+
+    /// Sends what is queued, and ends the stream if the carrier is closing
+    /// and nothing is left. Returns whether frames are still being read.
+    fn send(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
+        if self.phase == Phase::Done {
+            return false;
+        }
+        if self.flush(conn, now).is_err() {
+            self.abandon(conn, b"write failed");
+            return false;
+        }
+        if self.phase == Phase::Closing {
+            if self.pending_output() == 0 {
+                self.end(conn);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Offers queued output to the connection. An error means the stream can
+    /// no longer be written to.
+    fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> Result<(), StreamError> {
+        let mut progress = false;
+        if !self.write_blocked && self.sent < self.out.len() {
+            let offered = self.out.len() - self.sent;
+            let taken = conn.write(STREAM, &self.out[self.sent..])?.min(offered);
+            self.sent += taken;
+            progress = taken > 0;
+            self.write_blocked = taken < offered;
+        }
+        if self.sent == self.out.len() {
+            self.out.clear();
+            self.out.shrink_to(KEEP_OUTPUT);
+            self.sent = 0;
+            self.stall_at = None;
+        } else {
+            if self.sent >= self.out.len() - self.sent {
+                // What was sent is at least as much as what is left, so
+                // moving the rest to the front costs no more than sending
+                // did.
+                self.out.drain(..self.sent);
+                self.sent = 0;
+            }
+            if progress || self.stall_at.is_none() {
+                self.stall_at = Some(now.saturating_add(self.config.write_timeout));
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles one piece of input: what was kept back earlier, or else what
+    /// the connection holds. Returns whether anything happened, in which
+    /// case it is worth sending and trying again.
+    fn take_input(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        if self.peer_end || self.held() {
+            return false;
+        }
+        if self.kept_from < self.kept.len() {
+            let kept = std::mem::take(&mut self.kept);
+            let from = self.kept_from;
+            let used = self.ingest(&kept[from..], self.kept_early, conn, gateway, now);
+            if from + used < kept.len() && self.reading() {
+                self.kept = kept;
+                self.kept_from = from + used;
+            } else {
+                self.kept_from = 0;
+            }
+            return true;
+        }
+        if !self.readable {
+            return false;
+        }
+        let mut buf = [0u8; READ_CHUNK];
+        match conn.read(STREAM, &mut buf) {
+            Ok(Read::Data(n)) if n > 0 => {
+                let n = n.min(buf.len());
+                let early = conn.in_early_data();
+                let used = self.ingest(&buf[..n], early, conn, gateway, now);
+                if used < n && self.reading() {
+                    self.kept.extend_from_slice(&buf[used..n]);
+                    self.kept_from = 0;
+                    self.kept_early = early;
+                }
+                true
+            }
+            Ok(Read::Data(_)) | Ok(Read::Blocked) => {
+                self.readable = false;
+                false
+            }
+            Ok(Read::End) => {
+                self.readable = false;
+                self.peer_end = true;
+                self.on_end(conn, now);
+                true
+            }
+            Err(_) => {
+                self.abandon(conn, b"read failed");
+                false
+            }
+        }
+    }
+
+    /// Works through `data`, which was read while `early` said whether it
+    /// may be early data. Returns how many bytes were used. Fewer than all
+    /// are used only when reading has to wait.
+    fn ingest(
+        &mut self,
+        data: &[u8],
+        early: bool,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> usize {
+        let mut input = data;
+        while !input.is_empty() {
+            match self.phase {
+                Phase::Preface => {
+                    let want = &PREFACE[self.preface_have..];
+                    let n = want.len().min(input.len());
+                    if input[..n] != want[..n] {
+                        self.abandon(conn, b"bad preface");
+                        break;
+                    }
+                    self.preface_have += n;
+                    input = &input[n..];
+                    if self.preface_have == PREFACE.len() {
+                        self.phase = Phase::Open;
+                        self.preface_at = None;
+                    }
+                }
+                Phase::Open => {
+                    if self.held() {
+                        break;
+                    }
+                    match self.decoder.decode(&mut input) {
+                        Ok(Some(frame)) => self.on_frame(frame, early, gateway, now),
+                        Ok(None) => {}
+                        Err(error) => self.fail(&error, now),
+                    }
+                }
+                Phase::Closing | Phase::Done => break,
+            }
+        }
+        data.len() - input.len()
+    }
+
+    /// Acts on one frame from the client.
+    fn on_frame(&mut self, frame: Frame, early: bool, gateway: &mut dyn Dispatch, now: Nanos) {
+        // A frame starts the idle clock afresh: see `settle`.
+        self.idle_at = None;
+        let frame = match ClientFrame::parse(frame) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.fail(&error, now);
+                return;
+            }
+        };
+        match frame {
+            ClientFrame::Message(mut message) => {
+                message.early = early;
+                let request = message.request;
+                let subscribe = message.kind == Kind::Subscribe;
+                if subscribe
+                    && self.subs.len() >= self.config.max_subscriptions
+                    && !self.subs.contains_key(&request)
+                {
+                    let detail = format!(
+                        "the connection already has {} subscriptions, the most allowed",
+                        self.subs.len()
+                    );
+                    self.refuse(request, Refusal::new(RefusalCode::RateLimited, detail));
+                    return;
+                }
+                match gateway.submit(message) {
+                    Ok(()) => {
+                        self.in_flight += 1;
+                        if subscribe {
+                            self.subs.entry(request).or_insert(Sub::Pending);
+                        }
+                    }
+                    Err(refusal) => self.refuse(request, refusal),
+                }
+            }
+            ClientFrame::StoreBlob { request, data } => match gateway.store_blob(request, data) {
+                Ok(()) => self.in_flight += 1,
+                Err(refusal) => self.refuse(request, refusal),
+            },
+            ClientFrame::LoadBlob { request, blob } => match gateway.load_blob(request, blob) {
+                Ok(()) => self.in_flight += 1,
+                Err(refusal) => self.refuse(request, refusal),
+            },
+            ClientFrame::Ping(body) => {
+                // A ping's body is never longer than a pong's may be.
+                let _ = frame::put_pong(&mut self.out, &body);
+            }
+        }
+    }
+
+    /// Queues the answer to a request the gateway would not take.
+    fn refuse(&mut self, request: RequestId, refusal: Refusal) {
+        self.queue(&Outbound {
+            request,
+            reply: Reply::Refused(refusal),
+        });
+    }
+
+    /// Queues a reply as a frame. A reply too large for a frame goes out as
+    /// a refusal that says so, since the client is waiting for an answer.
+    fn queue(&mut self, outbound: &Outbound) {
+        let max = self.limits.max_outbound();
+        if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {
+            let detail = format!("the reply does not fit a frame: {error}");
+            let refused = Outbound {
+                request: outbound.request,
+                reply: Reply::Refused(Refusal::new(RefusalCode::TooLarge, detail)),
+            };
+            // This always fits: a frame limit is never below what a refusal
+            // of this size needs.
+            let _ = frame::put_outbound(&mut self.out, &refused, max);
+        }
+    }
+
+    /// Keeps count of requests and subscriptions as a reply goes out.
+    fn account(&mut self, outbound: &Outbound) {
+        let request = outbound.request;
+        match &outbound.reply {
+            Reply::Push { .. } => {}
+            Reply::Subscribed { .. } => {
+                // The subscribe has been answered. From here on it counts as
+                // a subscription and no longer as a request.
+                self.release();
+                if let Some(sub) = self.subs.get_mut(&request) {
+                    *sub = Sub::Open;
+                } else if self.subs.len() < self.config.max_subscriptions {
+                    self.subs.insert(request, Sub::Open);
+                }
+            }
+            Reply::Unsubscribed => {
+                // The answer to an unsubscribe, and the end of the
+                // subscription.
+                self.subs.remove(&request);
+                self.release();
+            }
+            Reply::Lagged { .. } => {
+                // The gateway dropped the subscription. No request asked
+                // for that, so none is answered, unless the subscribe itself
+                // was still waiting.
+                if self.subs.remove(&request) == Some(Sub::Pending) {
+                    self.release();
+                }
+            }
+            Reply::Refused(_) => {
+                // A refusal answers a message. If the subscribe was still
+                // waiting, it is the subscribe that was refused. An open
+                // subscription stays counted: what was refused may be its
+                // unsubscribe.
+                if self.subs.get(&request) == Some(&Sub::Pending) {
+                    self.subs.remove(&request);
+                }
+                self.release();
+            }
+            Reply::Accepted { .. }
+            | Reply::Rejected { .. }
+            | Reply::Answer { .. }
+            | Reply::Signalled
+            | Reply::BlobStored { .. }
+            | Reply::Blob { .. } => self.release(),
+        }
+    }
+
+    /// One request has been answered.
+    fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// The client ended its side of the stream.
+    fn on_end(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        match self.phase {
+            // The client left before it asked for anything.
+            Phase::Preface => self.end(conn),
+            Phase::Open if self.decoder.is_mid_frame() => {
+                self.begin_closing(
+                    RefusalCode::BadMessage,
+                    "the stream ended inside a frame",
+                    now,
+                );
+            }
+            // Otherwise the client has no more to ask. What it asked is
+            // answered first: see `settle`.
+            _ => {}
+        }
+    }
+
+    /// Looks at where things stand once nothing more can be sent or read.
+    fn settle(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        if self.phase != Phase::Open {
+            return;
+        }
+        if self.in_flight > 0 || self.pending_output() > 0 {
+            // The client is waiting for the server, not the other way
+            // round, so this time is not held against it. It may also be
+            // the carrier that is not reading, with the client's frames,
+            // its pings among them, waiting unread.
+            self.idle_at = None;
+        } else if self.peer_end {
+            // The client has no more to ask and everything has been
+            // answered.
+            self.end(conn);
+        } else if self.idle_at.is_none() {
+            self.idle_at = Some(now.saturating_add(self.config.idle_timeout));
+        }
+    }
+
+    /// Acts on the deadlines that have passed.
+    fn expire(&mut self, conn: &mut dyn Connection, now: Nanos) {
+        let due = |at: Option<Nanos>| at.is_some_and(|at| at <= now);
+        let why: &[u8] = match self.phase {
+            Phase::Done => return,
+            _ if due(self.stall_at) => b"client is not reading",
+            Phase::Closing if due(self.closing_at) => b"client is not reading",
+            Phase::Preface if due(self.preface_at) => b"preface timeout",
+            Phase::Open if due(self.idle_at) => b"idle timeout",
+            _ => return,
+        };
+        self.abandon(conn, why);
+    }
+
+    /// A protocol error: tells the client and starts closing.
+    fn fail(&mut self, error: &FrameError, now: Nanos) {
+        self.begin_closing(RefusalCode::BadMessage, &error.to_string(), now);
+    }
+
+    /// Queues a `GOAWAY` and stops reading.
+    fn begin_closing(&mut self, code: RefusalCode, detail: &str, now: Nanos) {
+        if !self.reading() {
+            return;
+        }
+        frame::put_goaway(&mut self.out, code, detail);
+        self.phase = Phase::Closing;
+        self.closing_at = Some(now.saturating_add(self.config.write_timeout));
+        self.preface_at = None;
+        self.idle_at = None;
+        self.kept = Vec::new();
+        self.kept_from = 0;
+        self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
+    }
+
+    /// Ends the connection cleanly: everything queued has been handed over,
+    /// so this side of the stream is finished and the owner can let go.
+    fn end(&mut self, conn: &mut dyn Connection) {
+        // An error here means the connection is already gone.
+        let _ = conn.finish(STREAM);
+        self.finished();
+    }
+
+    /// Gives the connection up without sending what is queued.
+    fn abandon(&mut self, conn: &mut dyn Connection, why: &[u8]) {
+        conn.close(ABANDONED, why);
+        self.finished();
+    }
+
+    /// Enters the final state and lets go of every buffer.
+    fn finished(&mut self) {
+        self.phase = Phase::Done;
+        self.out = Vec::new();
+        self.sent = 0;
+        self.kept = Vec::new();
+        self.kept_from = 0;
+        self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
+        self.subs = BTreeMap::new();
+        self.in_flight = 0;
+        self.preface_at = None;
+        self.idle_at = None;
+        self.stall_at = None;
+        self.closing_at = None;
+    }
+}
+
+impl Carrier for WireCarrier {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        if self.phase == Phase::Done {
+            return;
+        }
+        self.start(conn, now);
+        while let Some(event) = conn.poll_event() {
+            match event {
+                ConnEvent::Readable { stream } if stream == STREAM => self.readable = true,
+                ConnEvent::Writable { stream } if stream == STREAM => self.write_blocked = false,
+                ConnEvent::Reset { stream, .. } | ConnEvent::Stopped { stream, .. }
+                    if stream == STREAM =>
+                {
+                    self.abandon(conn, b"stream abandoned by the client");
+                    return;
+                }
+                ConnEvent::Closed { .. } => {
+                    self.finished();
+                    return;
+                }
+                ConnEvent::Opened { stream, kind }
+                    if stream != STREAM && conn.is_multi_stream() =>
+                {
+                    conn.stop(stream, REFUSED_STREAM);
+                    if kind == StreamKind::Bi {
+                        conn.reset(stream, REFUSED_STREAM);
+                    }
+                }
+                // The protocol's own stream being opened, the end of the
+                // handshake, and anything on a stream that was refused.
+                _ => {}
+            }
+        }
+        self.pump(conn, gateway, now);
+        self.expire(conn, now);
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        // Before the preface there is no request to answer, and nothing
+        // follows a `GOAWAY`.
+        if self.phase != Phase::Open {
+            return;
+        }
+        self.account(&out);
+        let push = matches!(out.reply, Reply::Push { .. });
+        if push {
+            let max = self.limits.max_outbound();
+            if let Err(error) = frame::put_outbound(&mut self.out, &out, max) {
+                // A push that cannot be sent leaves a gap in a subscription
+                // that the client could not see. The connection ends rather
+                // than hide it.
+                let detail = format!("a push does not fit a frame: {error}");
+                self.begin_closing(RefusalCode::TooLarge, &detail, now);
+            }
+        } else {
+            self.queue(&out);
+        }
+        self.pump(conn, gateway, now);
+        if push && self.phase == Phase::Open && self.pending_output() > self.max_pending {
+            self.abandon(conn, b"client is not reading");
+        }
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        if self.phase == Phase::Done {
+            return None;
+        }
+        if !self.started {
+            // Ask to be driven at once, to learn the time.
+            return Some(0);
+        }
+        [
+            self.preface_at,
+            self.idle_at,
+            self.stall_at,
+            self.closing_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
+    /// Sends GOAWAY with `ShuttingDown`. Replies delivered after it are
+    /// dropped, so the owner calls this once nothing is in flight.
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        _gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        self.go_away(
+            conn,
+            RefusalCode::ShuttingDown,
+            "the server is shutting down",
+            now,
+        );
+        true
+    }
+}
