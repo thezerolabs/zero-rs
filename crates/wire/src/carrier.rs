@@ -210,7 +210,11 @@ impl WireCarrier {
     /// Does everything that can be done now: sends, reads, and hands frames
     /// to the gateway.
     fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
-        while self.send(conn, now) && self.take_input(conn, gateway, now) {}
+        // The reads of one turn share a buffer, made at the first of them.
+        // Zeroing it costs more than copying a small request, and the last
+        // read of a turn mostly finds nothing.
+        let mut buf = None;
+        while self.send(conn, now) && self.take_input(conn, gateway, now, &mut buf) {}
         self.charge_held(conn, gateway, now);
         self.settle(conn, now);
     }
@@ -288,13 +292,15 @@ impl WireCarrier {
     }
 
     /// Handles one piece of input: what was kept back earlier, or else what
-    /// the connection holds. Returns whether anything happened, in which
-    /// case it is worth sending and trying again.
+    /// the connection holds, read into `buf`, which is made if it is not
+    /// there yet. Returns whether anything happened, in which case it is
+    /// worth sending and trying again.
     fn take_input(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         if self.peer_end || self.held() {
             return false;
@@ -314,8 +320,8 @@ impl WireCarrier {
         if !self.readable {
             return false;
         }
-        let mut buf = [0u8; READ_CHUNK];
-        match conn.read(STREAM, &mut buf) {
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
+        match conn.read(STREAM, buf) {
             Ok(Read::Data(n)) if n > 0 => {
                 let n = n.min(buf.len());
                 let early = conn.in_early_data();
