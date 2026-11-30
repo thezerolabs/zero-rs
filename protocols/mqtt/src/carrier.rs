@@ -301,6 +301,10 @@ impl MqttCarrier {
 
     /// Does everything that can be done now: writes, reads, packets.
     fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        // The reads of one turn share a buffer, made at the first of them,
+        // so it is zeroed once a turn rather than once a read: the last read
+        // of a turn mostly finds nothing (D214).
+        let mut buf = None;
         loop {
             if self.phase == Phase::Done || !self.flush(conn, now) {
                 return;
@@ -313,19 +317,20 @@ impl MqttCarrier {
                 }
                 return;
             }
-            if !self.advance(conn, gateway, now) && self.reading() {
+            if !self.advance(conn, gateway, now, &mut buf) && self.reading() {
                 return;
             }
         }
     }
 
-    /// Decodes what has been read, or reads more. Returns whether to go
-    /// round again.
+    /// Decodes what has been read, or reads more into `buf`, which is made
+    /// if it is not there yet. Returns whether to go round again.
     fn advance(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         if self.paused() {
             return false;
@@ -342,8 +347,8 @@ impl MqttCarrier {
         if !self.readable {
             return false;
         }
-        let mut buf = [0u8; READ_CHUNK];
-        match conn.read(StreamId::SINGLE, &mut buf) {
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
+        match conn.read(StreamId::SINGLE, buf) {
             Ok(Read::Data(n)) if n > 0 => {
                 let n = n.min(buf.len());
                 self.last_heard = now;

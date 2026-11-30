@@ -182,6 +182,10 @@ impl<H: HttpHandler> H1Carrier<H> {
 
     /// Does everything that can be done now: writes, reads, requests.
     fn pump(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        // The reads of one turn share a buffer, made at the first of them,
+        // so it is zeroed once a turn rather than once a read: the last read
+        // of a turn mostly finds nothing (D214).
+        let mut buf = None;
         loop {
             if self.phase == Phase::Done {
                 return;
@@ -198,10 +202,12 @@ impl<H: HttpHandler> H1Carrier<H> {
             let again = match self.phase {
                 // The next request is not looked at until the last response
                 // has been handed to the connection in full.
-                Phase::Head => self.out.is_empty() && self.advance_head(conn, gateway, now),
-                Phase::Body => self.advance_body(conn, gateway, now),
-                Phase::Tunnel => self.advance_tunnel(conn, gateway, now),
-                Phase::Streaming => self.watch_streaming(conn, gateway),
+                Phase::Head => {
+                    self.out.is_empty() && self.advance_head(conn, gateway, now, &mut buf)
+                }
+                Phase::Body => self.advance_body(conn, gateway, now, &mut buf),
+                Phase::Tunnel => self.advance_tunnel(conn, gateway, now, &mut buf),
+                Phase::Streaming => self.watch_streaming(conn, gateway, &mut buf),
                 Phase::Closing => {
                     if self.out.is_empty() {
                         // An error here means the connection is already gone.
@@ -241,12 +247,14 @@ impl<H: HttpHandler> H1Carrier<H> {
         false
     }
 
-    /// Makes progress on a request head. Returns whether to go round again.
+    /// Makes progress on a request head, reading into `buf`, which is made
+    /// if it is not there yet. Returns whether to go round again.
     fn advance_head(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         if !self.head_started {
             self.skip_empty_lines();
@@ -286,8 +294,8 @@ impl<H: HttpHandler> H1Carrier<H> {
             }
             return true;
         }
-        let mut buf = [0u8; READ_CHUNK];
-        match self.read(conn, &mut buf) {
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
+        match self.read(conn, buf) {
             Fill::Data(n) => {
                 self.inbuf.extend_from_slice(&buf[..n]);
                 true
@@ -311,11 +319,16 @@ impl<H: HttpHandler> H1Carrier<H> {
     /// still sent, and the connection is closed. A stream of events has no
     /// end of its own, so this is how a client that has gone stops holding
     /// what the stream holds.
-    fn watch_streaming(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+    fn watch_streaming(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        buf: &mut Option<[u8; READ_CHUNK]>,
+    ) -> bool {
         if self.inbuf.len() >= self.config.max_head_bytes {
             return false;
         }
-        let mut buf = [0u8; READ_CHUNK];
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
         let room = (self.config.max_head_bytes - self.inbuf.len()).min(READ_CHUNK);
         match self.read(conn, &mut buf[..room]) {
             Fill::Data(n) => {
@@ -406,12 +419,14 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.phase = Phase::Body;
     }
 
-    /// Makes progress on a request body. Returns whether to go round again.
+    /// Makes progress on a request body, reading into `buf`, which is made
+    /// if it is not there yet. Returns whether to go round again.
     fn advance_body(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         let Some(mut incoming) = self.incoming.take() else {
             self.phase = Phase::Closing;
@@ -458,7 +473,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             );
             return true;
         }
-        let mut buf = [0u8; READ_CHUNK];
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
         // A body with a length is read no further than its end, so that a
         // request behind it stays in the transport.
         let want = match incoming.chunked {
@@ -486,13 +501,15 @@ impl<H: HttpHandler> H1Carrier<H> {
         again
     }
 
-    /// Passes what the client sent on a tunnel to the handler. Returns
-    /// whether to go round again.
+    /// Passes what the client sent on a tunnel to the handler, reading into
+    /// `buf`, which is made if it is not there yet. Returns whether to go
+    /// round again.
     fn advance_tunnel(
         &mut self,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
         now: Nanos,
+        buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
         if !self.inbuf.is_empty() {
             // Bytes that arrived behind the request that opened the tunnel.
@@ -507,8 +524,8 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.phase = Phase::Closing;
             return true;
         }
-        let mut buf = [0u8; READ_CHUNK];
-        match self.read(conn, &mut buf) {
+        let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
+        match self.read(conn, buf) {
             Fill::Data(n) => {
                 self.tunnel_in(&buf[..n], conn, gateway, now);
                 true

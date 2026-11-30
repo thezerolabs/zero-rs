@@ -683,6 +683,10 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// Does everything that can be done now: sends, reads, and acts on what
     /// it read.
     fn advance(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) {
+        // The reads of one turn share a buffer, made at the first of them,
+        // so it is zeroed once a turn rather than once a read: the last read
+        // of a turn mostly finds nothing (D214).
+        let mut buf = None;
         loop {
             if self.phase == Phase::Done {
                 return;
@@ -709,8 +713,12 @@ impl<H: HttpHandler> H2Carrier<H> {
             if !self.readable || self.backlog() >= READ_GATE {
                 return;
             }
-            let mut buf = [0u8; READ_CHUNK];
-            match conn.read(StreamId::SINGLE, &mut buf) {
+            #[allow(
+                clippy::unnecessary_lazy_evaluations,
+                reason = "made eagerly, the buffer would be zeroed at every read"
+            )]
+            let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
+            match conn.read(StreamId::SINGLE, buf) {
                 Ok(zr_gateway::Read::Data(n)) if n > 0 => {
                     self.early = conn.in_early_data();
                     self.receive(&buf[..n.min(READ_CHUNK)], gateway);
