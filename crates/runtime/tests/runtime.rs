@@ -1206,14 +1206,14 @@ fn blobs_are_stored_and_loaded_off_the_partition_cores() {
 /// Holds every write of more than a mebibyte, on every handle of a store,
 /// until it is opened.
 #[derive(Default)]
-struct Gate {
+struct WriteGate {
     open: Mutex<bool>,
     opened: Condvar,
     /// How many writes have come to the gate.
     held: AtomicUsize,
 }
 
-impl Gate {
+impl WriteGate {
     fn pass(&self) {
         self.held.fetch_add(1, Ordering::SeqCst);
         let mut open = self.open.lock().unwrap();
@@ -1228,7 +1228,7 @@ impl Gate {
     }
 
     /// Opens the gate after `timeout`, unless it is opened before.
-    fn open_after(self: &Arc<Gate>, timeout: Duration) -> std::thread::JoinHandle<()> {
+    fn open_after(self: &Arc<WriteGate>, timeout: Duration) -> std::thread::JoinHandle<()> {
         let gate = self.clone();
         std::thread::spawn(move || {
             let open = gate.open.lock().unwrap();
@@ -1245,7 +1245,7 @@ impl Gate {
 /// A blob store whose large writes wait at a gate.
 struct Gated {
     inner: Box<dyn BlobStore>,
-    gate: Arc<Gate>,
+    gate: Arc<WriteGate>,
 }
 
 impl BlobStore for Gated {
@@ -1287,7 +1287,7 @@ impl BlobStore for Gated {
 /// Holds a blob of 4 MiB at the gate while it is being stored, and loads a
 /// small blob meanwhile.
 fn load_while_a_large_blob_is_stored(store: Box<dyn BlobStore>, what: &str) {
-    let gate = Arc::new(Gate::default());
+    let gate = Arc::new(WriteGate::default());
     let runtime = Runtime::builder(Ledger)
         .memory()
         .blobs(Gated {
