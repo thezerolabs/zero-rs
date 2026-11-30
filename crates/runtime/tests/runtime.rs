@@ -1081,12 +1081,19 @@ fn a_drop_that_finds_the_queue_full_is_sent_once_there_is_room() {
     poll_n(&mut port, 1);
     assert_eq!(handle.stats(0).wait().unwrap().subscriptions, 1);
 
-    // With the disk held up the engine fills, then the queue in front of it.
+    // With the disk held up the engine fills, one command at a time so that
+    // each is in the engine before the next is sent. Then, since the engine
+    // takes nothing more, the queue in front of it fills.
     log.hold(true);
-    let calls: Vec<_> = (0..64)
-        .map(|_| handle.command("alice", Command::Deposit(1)))
-        .collect();
-    std::thread::sleep(Duration::from_millis(50));
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        calls.push(handle.command("alice", Command::Deposit(1)));
+        wait_for("the engine to take the command", || handle.queued(0) == 0);
+    }
+    for _ in 0..8 {
+        calls.push(handle.command("alice", Command::Deposit(1)));
+    }
+    assert_eq!(handle.queued(0), 8);
     assert!(
         !port.drop_subscription(7, 1, key.clone()),
         "the queue is full"

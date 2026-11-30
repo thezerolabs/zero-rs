@@ -655,6 +655,17 @@ impl<A: App> Handle<A> {
         call
     }
 
+    /// Roughly how many requests wait in a partition's queue for its engine
+    /// to take them, now. It is read without asking the partition, so it
+    /// answers even when the engine is full. Zero for a partition that does
+    /// not exist.
+    pub fn queued(&self, partition: PartitionId) -> usize {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map_or(0, |part| part.tx.len())
+    }
+
     /// The counters of one partition's engine.
     pub fn stats(&self, partition: PartitionId) -> Call<Result<EngineStats, Refusal>> {
         let (tx, call) = slot::pair();
