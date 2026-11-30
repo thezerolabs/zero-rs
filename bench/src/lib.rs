@@ -95,8 +95,39 @@ impl fmt::Display for Report {
     }
 }
 
-fn key(i: u64, keys: u64) -> String {
-    format!("k{}", i % keys.max(1))
+/// A key of the benchmark, `k` and a number below `keys`, written on the
+/// stack: making one allocates nothing and does not go through `std::fmt`,
+/// so what is measured is the runtime (DX0108).
+struct KeyBuf {
+    bytes: [u8; 21],
+    start: usize,
+}
+
+impl KeyBuf {
+    fn new(i: u64, keys: u64) -> KeyBuf {
+        let mut n = i % keys.max(1);
+        let mut bytes = [0; 21];
+        let mut start = bytes.len();
+        loop {
+            start -= 1;
+            bytes[start] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        start -= 1;
+        bytes[start] = b'k';
+        KeyBuf { bytes, start }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(self.as_bytes()).expect("a key is ASCII")
+    }
 }
 
 fn accepted(outcome: &Outcome<Ledger>) -> bool {
@@ -138,7 +169,8 @@ pub fn closed_loop(
                     if now < deadline {
                         while waiting.len() < depth.max(1) {
                             next += 1;
-                            let call = handle.command(key(next, keys), Command::Deposit(1));
+                            let key = KeyBuf::new(next, keys);
+                            let call = handle.command(key.as_bytes(), Command::Deposit(1));
                             waiting.push_back((Instant::now(), call));
                         }
                     }
@@ -295,9 +327,9 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
         let now = Instant::now();
         while due <= now && due < plan.deadline {
             // Numbered from 1, as the single sender numbered them.
-            let key = key(next + 1, plan.keys);
+            let key = KeyBuf::new(next + 1, plan.keys);
             let partition = handle.partition_of(key.as_bytes()) as usize;
-            let call = handle.command(key, Command::Deposit(1));
+            let call = handle.command(key.as_bytes(), Command::Deposit(1));
             if call.is_ready() {
                 finish(due, call);
             } else {
@@ -348,7 +380,8 @@ pub fn network(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) 
                 while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
                     next += 1;
                     let sent = Instant::now();
-                    let reply = client.command("deposit", key(next, keys), "1");
+                    let key = KeyBuf::new(next, keys).as_str().to_owned();
+                    let reply = client.command("deposit", key, "1");
                     latency.record(sent.elapsed().as_nanos() as u64);
                     ops += 1;
                     match reply {
@@ -402,7 +435,7 @@ pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Re
                 let mut next = c as u64 * 1_000_003;
                 while Instant::now() < deadline {
                     next += 1;
-                    let path = format!("/c/deposit?key={}", key(next, keys));
+                    let path = format!("/c/deposit?key={}", KeyBuf::new(next, keys).as_str());
                     let sent = Instant::now();
                     let status = client.post(&path, b"1");
                     latency.record(sent.elapsed().as_nanos() as u64);
@@ -478,6 +511,28 @@ impl Args {
                 .parse()
                 .unwrap_or_else(|_| panic!("--{name} {text}: not a number")),
             None => default,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_k_and_its_number_below_the_count_of_keys() {
+        for (i, keys) in [
+            (0, 10_000),
+            (9, 10_000),
+            (12_345, 10_000),
+            (10_000, 10_000),
+            (7, 0),
+            (u64::MAX, u64::MAX),
+            (u64::MAX - 1, u64::MAX),
+        ] {
+            let key = KeyBuf::new(i, keys);
+            assert_eq!(key.as_str(), format!("k{}", i % keys.max(1)));
+            assert_eq!(key.as_bytes(), key.as_str().as_bytes());
         }
     }
 }

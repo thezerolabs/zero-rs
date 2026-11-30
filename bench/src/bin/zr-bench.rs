@@ -17,7 +17,7 @@
 //!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. The count includes the
-//! caller's own: the key it formats for each command.
+//! caller's own; it writes each key on the stack, so it adds none.
 
 #![forbid(unsafe_code)]
 
