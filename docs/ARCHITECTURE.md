@@ -233,15 +233,17 @@ Each one plugs into an interface that is already there: a check slot, an
 
 ## Testing
 
-- **`zero-rs-sim`** runs the engine and the real log against the simulated
-  disk, with crashes, restarts, failed writes and syncs, lost and damaged
-  snapshots, all on a seeded schedule. It checks that every request gets
-  exactly one answer, that nothing is acknowledged before it is durable or
-  lost after, that nothing is invented or decided twice, that replays and
-  snapshots give the same state, and that a stopped engine only refuses.
-  It takes no component's word for durability: it reads the log below the
-  engine. It found nine faults while it was written (D115 to D118, D132,
-  D133).
+- **`zero-rs-sim`** runs the engine, the real log and the real snapshot
+  store against the simulated disk, with crashes, restarts, failed writes
+  and syncs, lost and damaged snapshots, and unsynced directory changes
+  that each survive a crash or not, all on a seeded schedule. It checks
+  that every request gets exactly one answer, that nothing is acknowledged
+  before it is durable or lost after, that nothing is invented or decided
+  twice, that replays and snapshots give the same state, that the
+  snapshots a replica falls back on read back intact, and that a stopped
+  engine only refuses. It takes no component's word for durability: it
+  reads the log below the engine. It found nine faults while it was
+  written (D115 to D118, D132, D133), and one more since (D172).
 - **`zero-rs-testkit`** holds the sample ledger application, a log in
   memory and checks that any `Log`, snapshot store or view store must pass.
 - **`zero-rs-bench`** measures latency and throughput, and runs a sample
