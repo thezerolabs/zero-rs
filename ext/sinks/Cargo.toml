@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 zr-core.workspace = true
+zr-io.workspace = true
 
 [dev-dependencies]
 zr-base.workspace = true

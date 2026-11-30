@@ -15,7 +15,9 @@
 //!   can deliver into it.
 //!
 //! Nothing here reads a clock or draws randomness, and nothing starts a
-//! thread. The file sink uses the standard library's files directly.
+//! thread. The file sink reaches its files through the storage interface
+//! of `zero-rs-io`, so it runs on the simulated disk as it does on real
+//! files.
 //!
 //! ```
 //! use zero_rs_sinks::MemorySink;

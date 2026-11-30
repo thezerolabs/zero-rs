@@ -59,7 +59,12 @@
 //! files. Nothing else records it, so there is no moment at which a record
 //! is written and its position is not, or the other way round.
 //!
-//! [`JsonlSink::open`] finds the file with the highest number, reads its
+//! The sink reads and writes its files through the storage interface of
+//! `zero-rs-io`: [`JsonlSink::open`] works in a directory of the system,
+//! and [`JsonlSink::open_in`] in any [`Dir`], such as one on the simulated
+//! disk that the tests crash.
+//!
+//! When it opens, the sink finds the file with the highest number, reads its
 //! header and then every line after it. A last line with no line feed is
 //! the torn end of a write that a crash interrupted; it is cut off. So is
 //! everything from a line that holds a zero byte, which is what a
@@ -117,8 +122,9 @@
 //!   partitions; a record of one more partition is refused.
 //! * Memory does not grow with the size of a file, a batch or a line: files
 //!   are read and written through fixed buffers.
-//! * On Unix the directory is synced after a file is created or renamed. On
-//!   other systems that is left to the filesystem.
+//! * The directory is synced after a file is created or renamed, unless
+//!   the filesystem says it cannot sync a directory. Unix only, as the
+//!   storage interface of `zero-rs-io` is.
 //! * If the process stops in the moment between a failed sync and the cut
 //!   that follows it, and the machine keeps running, the next start can
 //!   count lines as delivered that the failing disk never took.
@@ -129,11 +135,14 @@
 //!   sink resumes: records are then left out, or written again.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fmt;
+use std::fs;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zr_core::{Committed, Lsn, PartitionId, Sink, SinkError};
+use zr_io::{Dir, File, Pending, StdDir, StdOptions, SyncMode, check_name};
 
 use crate::format::{self, HeaderError, RecordLine};
 
@@ -164,6 +173,8 @@ const READ_BUFFER: usize = 64 << 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonlConfig {
     /// The directory the files are kept in. It is created if it is missing.
+    /// A sink opened with [`JsonlSink::open_in`] is given its directory, and
+    /// uses this only to say in an error which files it means.
     pub dir: PathBuf,
     /// The sink's name, which is also the first part of every file name.
     /// One to [`MAX_NAME_LEN`] ASCII letters, digits, `_`, `.` and `-`,
@@ -258,13 +269,14 @@ struct Durable {
 /// One sink serves any number of partitions, up to
 /// [`JsonlConfig::max_partitions`]. To give it to the followers of several
 /// partitions, wrap it in a [`Shared`](crate::Shared).
-#[derive(Debug)]
 pub struct JsonlSink {
     config: JsonlConfig,
+    /// The directory the files are in.
+    dir: Arc<dyn Dir>,
     durable: Durable,
     /// The file being written, at its end. `None` after a failure, until
     /// the files have been read again.
-    writer: Option<BufWriter<File>>,
+    writer: Option<BufWriter<Appender>>,
     /// For the batch in hand: whether each record is new.
     fresh: Vec<bool>,
     /// For the batch in hand: the position it brings each partition to.
@@ -284,9 +296,27 @@ impl JsonlSink {
     pub fn open(config: JsonlConfig) -> Result<JsonlSink, SinkError> {
         config.validate()?;
         make_dir(&config.dir)?;
-        let (durable, file) = recover(&config, true)?;
+        let options = StdOptions {
+            sync: SyncMode::Full,
+            uring: false,
+        };
+        let dir = StdDir::open(&config.dir, options)
+            .map_err(|error| failed("open", &config.dir, error))?;
+        JsonlSink::start(Arc::new(PathDir(dir)), config)
+    }
+
+    /// Opens the sink in `dir`, as [`JsonlSink::open`] does in
+    /// [`JsonlConfig::dir`]. That path then only names the files in errors.
+    pub fn open_in(dir: Arc<dyn Dir>, config: JsonlConfig) -> Result<JsonlSink, SinkError> {
+        config.validate()?;
+        JsonlSink::start(dir, config)
+    }
+
+    fn start(dir: Arc<dyn Dir>, config: JsonlConfig) -> Result<JsonlSink, SinkError> {
+        let (durable, file) = recover(&*dir, &config, true)?;
         Ok(JsonlSink {
             config,
+            dir,
             durable,
             writer: Some(BufWriter::with_capacity(WRITE_BUFFER, file)),
             fresh: Vec::new(),
@@ -321,10 +351,12 @@ impl JsonlSink {
         // the disk, even if a later sync succeeds. They go before anything
         // in the file is believed.
         cut_back(
-            &self.config.file_path(self.durable.number),
+            &*self.dir,
+            &self.config,
+            self.durable.number,
             self.durable.len,
         )?;
-        let (found, file) = recover(&self.config, false)?;
+        let (found, file) = recover(&*self.dir, &self.config, false)?;
         if found.positions != self.durable.positions {
             return Err(SinkError(format!(
                 "the files of sink {} in {} no longer hold what was delivered to it",
@@ -382,7 +414,7 @@ impl JsonlSink {
         // before anything more is written. Nothing is waiting in the writer
         // between batches.
         self.writer = None;
-        create(&self.config, next, &self.durable.positions)?;
+        create(&*self.dir, &self.config, next, &self.durable.positions)?;
         self.ready()
     }
 
@@ -391,11 +423,11 @@ impl JsonlSink {
         if let Some(writer) = self.writer.take() {
             // Taken apart, the writer drops what it still held instead of
             // writing it.
-            let (file, _unwritten) = writer.into_parts();
+            let (mut end, _unwritten) = writer.into_parts();
             // What reached the file since the last sync is cut off now if
             // that works. It is cut off again, and that time checked,
             // before the file is next used.
-            let _ = file.set_len(self.durable.len);
+            let _ = end.file.set_len(self.durable.len);
         }
         failed(
             "write to",
@@ -445,10 +477,111 @@ impl Sink for JsonlSink {
     }
 }
 
+impl fmt::Debug for JsonlSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsonlSink")
+            .field("config", &self.config)
+            .field("durable", &self.durable)
+            .field("open", &self.writer.is_some())
+            .field("repeats", &self.repeats)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The directory of a sink opened by its path: the directory of the system,
+/// except that it sees every name in it and not only those of files. So a
+/// directory or a link under the name of one of the sink's files is in the
+/// sink's way, as a file would be, instead of passed over.
+struct PathDir(Arc<StdDir>);
+
+impl Dir for PathDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.0.path())? {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        check_name(name)?;
+        match fs::symlink_metadata(self.0.path().join(name)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.0.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.0.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        self.0.subdir(name)
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.0.begin_prepare(name, len)
+    }
+}
+
+/// The end of the file being written. Whatever is written to it goes after
+/// what the file held.
+struct Appender {
+    file: Box<dyn File>,
+    /// Where the next byte goes.
+    at: u64,
+}
+
+impl Write for Appender {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write_at(self.at, bytes)?;
+        self.at += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads a file from its start.
+struct Reader<'a> {
+    file: &'a dyn File,
+    /// Where the next byte comes from.
+    at: u64,
+}
+
+impl Read for Reader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(self.at, out)?;
+        self.at += read as u64;
+        Ok(read)
+    }
+}
+
 /// Writes the new records of a batch to the file and syncs it. Returns the
 /// number of bytes written.
 fn append(
-    writer: &mut BufWriter<File>,
+    writer: &mut BufWriter<Appender>,
     batch: &[Committed<'_>],
     fresh: &[bool],
 ) -> io::Result<u64> {
@@ -463,7 +596,7 @@ fn append(
     }
     let written = out.written;
     writer.flush()?;
-    writer.get_ref().sync_data()?;
+    writer.get_mut().file.sync()?;
     Ok(written)
 }
 
@@ -512,17 +645,15 @@ fn make_dir(dir: &Path) -> Result<(), SinkError> {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        sync_dir(parent).map_err(|error| failed("sync", parent, error))?;
+        let synced = fs::File::open(parent).and_then(|parent| parent.sync_all());
+        cannot_sync_dir(synced).map_err(|error| failed("sync", parent, error))?;
     }
     Ok(())
 }
 
-/// Makes the names in a directory durable, so that a file created or
-/// renamed there is still there after a power failure.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    match File::open(dir)?.sync_all() {
-        // Some filesystems cannot sync a directory, and need not.
+/// Some filesystems cannot sync a directory, and need not.
+fn cannot_sync_dir(synced: io::Result<()>) -> io::Result<()> {
+    match synced {
         Err(error)
             if matches!(
                 error.kind(),
@@ -531,72 +662,77 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
         {
             Ok(())
         }
-        result => result,
+        synced => synced,
     }
 }
 
-/// Where a directory cannot be opened to be synced, the names in it are
-/// left to the filesystem.
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
+/// Makes the names in the directory durable, so that a file created or
+/// renamed there is still there after a power failure.
+fn sync_dir(dir: &dyn Dir, config: &JsonlConfig) -> Result<(), SinkError> {
+    cannot_sync_dir(dir.sync()).map_err(|error| failed("sync", &config.dir, error))
 }
 
 /// The highest number among the sink's files in its directory.
-fn newest(config: &JsonlConfig) -> Result<Option<u64>, SinkError> {
-    let list = |error| failed("list", &config.dir, error);
-    let mut newest = None;
-    for entry in fs::read_dir(&config.dir).map_err(list)? {
-        let name = entry.map_err(list)?.file_name();
-        if let Some(number) = name.to_str().and_then(|name| config.number_of(name)) {
-            newest = newest.max(Some(number));
-        }
-    }
-    Ok(newest)
+fn newest(dir: &dyn Dir, config: &JsonlConfig) -> Result<Option<u64>, SinkError> {
+    let names = dir
+        .list()
+        .map_err(|error| failed("list", &config.dir, error))?;
+    Ok(names.iter().filter_map(|name| config.number_of(name)).max())
 }
 
 /// Creates the file with this number, holding only its header, so that it
 /// either exists whole under its name or not at all.
 fn create(
+    dir: &dyn Dir,
     config: &JsonlConfig,
     number: u64,
     positions: &BTreeMap<PartitionId, Lsn>,
 ) -> Result<(), SinkError> {
+    let name = config.file_name(number);
     let path = config.file_path(number);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed("look for", &path, error)),
-        Ok(_) => {
+    match dir.exists(&name) {
+        Ok(false) => {}
+        Ok(true) => {
             return Err(SinkError(format!(
                 "{} is in the way of the sink's next file",
                 path.display()
             )));
         }
+        Err(error) => return Err(failed("look for", &path, error)),
     }
     let mut header = Vec::new();
     format::write_header(&mut header, positions)
         .map_err(|error| failed("write the header of", &path, error))?;
-    let tmp = config.dir.join(format!("{}.tmp", config.file_name(number)));
-    File::create(&tmp)
+    let tmp = format!("{name}.tmp");
+    let tmp_path = config.dir.join(&tmp);
+    // What an earlier try left under the temporary name is replaced.
+    match dir.remove(&tmp) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(failed("remove", &tmp_path, error));
+        }
+        _ => {}
+    }
+    dir.create(&tmp)
         .and_then(|mut file| {
-            file.write_all(&header)?;
-            file.sync_all()
+            file.write_at(0, &header)?;
+            file.sync()
         })
-        .map_err(|error| failed("write", &tmp, error))?;
-    fs::rename(&tmp, &path).map_err(|error| failed("name", &path, error))?;
-    sync_dir(&config.dir).map_err(|error| failed("sync", &config.dir, error))
+        .map_err(|error| failed("write", &tmp_path, error))?;
+    dir.rename(&tmp, &name)
+        .map_err(|error| failed("name", &path, error))?;
+    sync_dir(dir, config)
 }
 
-/// Cuts a file back to `len`, the length it is known to hold durably.
-fn cut_back(path: &Path, len: u64) -> Result<(), SinkError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map_err(|error| failed("open", path, error))?;
+/// Cuts the file with this number back to `len`, the length it is known to
+/// hold durably.
+fn cut_back(dir: &dyn Dir, config: &JsonlConfig, number: u64, len: u64) -> Result<(), SinkError> {
+    let path = config.file_path(number);
+    let mut file = dir
+        .open(&config.file_name(number))
+        .map_err(|error| failed("open", &path, error))?;
     let actual = file
-        .metadata()
-        .map_err(|error| failed("measure", path, error))?
-        .len();
+        .len()
+        .map_err(|error| failed("measure", &path, error))?;
     if actual < len {
         return Err(SinkError(format!(
             "{} is shorter than what was delivered into it",
@@ -605,21 +741,25 @@ fn cut_back(path: &Path, len: u64) -> Result<(), SinkError> {
     }
     if actual > len {
         file.set_len(len)
-            .map_err(|error| failed("cut back", path, error))?;
+            .map_err(|error| failed("cut back", &path, error))?;
     }
-    file.sync_all().map_err(|error| failed("sync", path, error))
+    file.sync().map_err(|error| failed("sync", &path, error))
 }
 
 /// Finds the newest file, reads it, and cuts off a torn end. With
 /// `create_first`, a directory that holds no file of this sink gets the
 /// first one.
 ///
-/// Returns what the files hold and the newest file, open at its end.
-fn recover(config: &JsonlConfig, create_first: bool) -> Result<(Durable, File), SinkError> {
-    let number = match newest(config)? {
+/// Returns what the files hold and the end of the newest file.
+fn recover(
+    dir: &dyn Dir,
+    config: &JsonlConfig,
+    create_first: bool,
+) -> Result<(Durable, Appender), SinkError> {
+    let number = match newest(dir, config)? {
         Some(number) => number,
         None if create_first => {
-            create(config, 1, &BTreeMap::new())?;
+            create(dir, config, 1, &BTreeMap::new())?;
             1
         }
         None => {
@@ -631,14 +771,14 @@ fn recover(config: &JsonlConfig, create_first: bool) -> Result<(Durable, File), 
         }
     };
     let path = config.file_path(number);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
+    let mut file = dir
+        .open(&config.file_name(number))
         .map_err(|error| failed("open", &path, error))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|error| failed("seek in", &path, error))?;
-    let scanned = scan(&file, &path, config.max_partitions)?;
+    let reader = Reader {
+        file: &*file,
+        at: 0,
+    };
+    let scanned = scan(reader, &path, config.max_partitions)?;
     if scanned.torn {
         file.set_len(scanned.len)
             .map_err(|error| failed("cut the torn end off", &path, error))?;
@@ -646,18 +786,19 @@ fn recover(config: &JsonlConfig, create_first: bool) -> Result<(Durable, File), 
     // Lines found here may come from a process that stopped before it
     // synced them. From now on they count as delivered, so they are made
     // durable first, and so is the file's name.
-    file.sync_all()
-        .map_err(|error| failed("sync", &path, error))?;
-    sync_dir(&config.dir).map_err(|error| failed("sync", &config.dir, error))?;
-    file.seek(SeekFrom::Start(scanned.len))
-        .map_err(|error| failed("seek in", &path, error))?;
+    file.sync().map_err(|error| failed("sync", &path, error))?;
+    sync_dir(dir, config)?;
     let durable = Durable {
         positions: scanned.positions,
         number,
         len: scanned.len,
         records: scanned.records,
     };
-    Ok((durable, file))
+    let end = Appender {
+        file,
+        at: scanned.len,
+    };
+    Ok((durable, end))
 }
 
 /// What reading a file found.
@@ -1548,7 +1689,7 @@ mod tests {
         // lines that were never synced, and a torn one.
         let mut left = lines(&next_batch());
         left.extend_from_slice(b"{\"partition\":0,\"position\":5,\"ti");
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(&left).unwrap();
         drop(file);
 
