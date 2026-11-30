@@ -362,7 +362,8 @@ impl Table {
 /// The gateway gives every edge core its own instance, and instances do not
 /// share buckets. A tenant whose connections are spread over several cores
 /// can therefore send up to the limit on each of them. Divide the limit by
-/// the number of cores to bound the total.
+/// the number of cores to bound the total. A connection stays on the core
+/// that took it, so a client with one connection then gets only that share.
 ///
 /// Time is the monotonic [`CheckCtx::now`]; the check never reads a clock.
 #[derive(Clone, Debug)]
