@@ -2,6 +2,7 @@
 
 use crate::error::LogError;
 use crate::ids::Lsn;
+use std::time::Duration;
 
 /// A batch of record payloads laid end to end in one buffer.
 ///
@@ -115,6 +116,15 @@ pub trait Log: Send + 'static {
     /// The outcome of the append in flight: `None` while it is pending, then
     /// once `Some(Ok(last))` with the new last durable position, or the error.
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>>;
+
+    /// Waits until the append in flight may have completed, or until
+    /// `timeout` has passed. It may return early, and says nothing of the
+    /// outcome: [`Log::poll_append`] does. The default parks the thread for
+    /// `timeout` or until it is unparked, which suits a log that unparks the
+    /// thread that began the append when the append is done.
+    fn wait_append(&mut self, timeout: Duration) {
+        std::thread::park_timeout(timeout);
+    }
 
     /// Calls `visit` with each durable record from `from` onwards, in order.
     #[allow(

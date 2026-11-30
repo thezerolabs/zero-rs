@@ -70,6 +70,10 @@ impl Log for Tap {
         self.inner.poll_append()
     }
 
+    fn wait_append(&mut self, timeout: std::time::Duration) {
+        self.inner.wait_append(timeout);
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

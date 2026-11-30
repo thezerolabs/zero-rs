@@ -626,6 +626,13 @@ impl Log for Wal {
         }
     }
 
+    fn wait_append(&mut self, timeout: Duration) {
+        match &self.in_flight {
+            Some(flight) if !flight.empty => self.active.file.wait_write_sync(timeout),
+            _ => std::thread::park_timeout(timeout),
+        }
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

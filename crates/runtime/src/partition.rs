@@ -35,6 +35,10 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// the application panics while deciding it.
     current: Option<(u32, u64, u64)>,
     reported_stop: bool,
+    /// Whether a request has come in while an append was on its way to the
+    /// disk, since the engine was last idle. Then more are likely to come
+    /// in, and the thread waits where their senders can wake it.
+    arriving: bool,
 }
 
 fn panic_text(payload: &(dyn Any + Send)) -> String {
@@ -62,6 +66,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             touched: Vec::new(),
             current: None,
             reported_stop: false,
+            arriving: false,
         }
     }
 
@@ -99,9 +104,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 continue;
             }
             // Nothing to do. Sleep until a sender wakes this thread, until a
-            // timer is due, or, when a write is on its way to the disk, for
-            // a moment.
-            let wait = if self.engine.is_idle() {
+            // timer is due, or, when a write is on its way to the disk, until
+            // it is done or for a moment at most.
+            let at_rest = self.engine.is_idle();
+            let wait = if at_rest {
                 self.until_timer().min(shared.cfg.max_sleep)
             } else {
                 FLIGHT_NAP
@@ -115,7 +121,16 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             fence(Ordering::SeqCst);
             let waiting = can_take && !self.rx.is_empty();
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
-                std::thread::park_timeout(wait);
+                if at_rest || self.arriving {
+                    std::thread::park_timeout(wait);
+                } else {
+                    // Nothing has come in during a write since the engine
+                    // was last idle, as when a client waits for each reply.
+                    // A log on io_uring wakes nothing when its write is done,
+                    // so the wait is made on the log. A sender that comes
+                    // meanwhile is seen when it ends, a few microseconds on.
+                    self.engine.wait(wait);
+                }
             }
             me.sleeping.store(false, Ordering::SeqCst);
         }
@@ -134,12 +149,17 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let mut worked = false;
         self.engine.set_time(self.shared.clock.wall());
         if intake {
+            if self.engine.is_idle() {
+                self.arriving = false;
+            }
+            let appending = self.engine.is_appending();
             let mut taken = 0;
             while taken < self.shared.cfg.intake_burst && self.engine.can_accept() {
                 let Some(request) = self.rx.pop() else { break };
                 self.offer(request);
                 taken += 1;
             }
+            self.arriving |= appending && taken > 0;
             worked |= taken > 0;
         }
         worked |= self.engine.tick();
@@ -380,7 +400,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                         self.engine.halt("shutdown gave up waiting for the disk");
                         break;
                     }
-                    std::thread::park_timeout(FLIGHT_NAP);
+                    self.engine.wait(FLIGHT_NAP);
                 }
             }
             self.engine.end_subscriptions(shutting_down());

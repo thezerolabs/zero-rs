@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A buffer handed to an asynchronous write and handed back when it is done,
 /// so the same allocation is used for every write.
@@ -96,6 +97,15 @@ pub trait File: Send {
     /// then once the buffer together with the result. Success means the data
     /// is durable.
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)>;
+
+    /// Waits until the operation in flight may have finished, or until
+    /// `timeout` has passed. It may return early, and says nothing of the
+    /// outcome: [`File::poll_write_sync`] does. The default parks the thread
+    /// for `timeout` or until it is unparked, which suits a file that unparks
+    /// the thread that began the operation when the operation is done.
+    fn wait_write_sync(&mut self, timeout: Duration) {
+        std::thread::park_timeout(timeout);
+    }
 }
 
 /// Checks that `name` is a plain file name: not empty, at most 255 bytes, no

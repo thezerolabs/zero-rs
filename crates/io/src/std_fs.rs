@@ -76,7 +76,7 @@ impl StdDir {
     fn wrap(&self, file: fs::File) -> io::Result<Box<dyn File>> {
         #[cfg(target_os = "linux")]
         if self.uring {
-            return Ok(Box::new(crate::uring::UringFile::new(file)?));
+            return Ok(Box::new(crate::uring::UringFile::new(file)));
         }
         Ok(Box::new(StdFile::new(file, self.opts.sync)))
     }

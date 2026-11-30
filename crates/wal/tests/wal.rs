@@ -698,6 +698,42 @@ fn a_torn_first_write_of_a_segment_is_handled() {
 }
 
 #[test]
+fn a_wait_ends_once_the_append_is_durable() {
+    let root = std::env::temp_dir().join(format!("zr-wal-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let opts = StdOptions {
+        sync: SyncMode::Os,
+        uring: true,
+    };
+    let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
+    let cfg = WalConfig {
+        segment_size: 64 * 1024,
+    };
+    let mut wal = Wal::open(dir, cfg).unwrap();
+    for i in 0..3u8 {
+        wal.begin_append(&batch(&[vec![i; 100]])).unwrap();
+        let start = std::time::Instant::now();
+        let result = loop {
+            wal.wait_append(std::time::Duration::from_secs(10));
+            if let Some(result) = wal.poll_append() {
+                break result;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        };
+        assert_eq!(result.unwrap(), Lsn(u64::from(i) + 1));
+        // Nothing but the log can wake this thread, so a wait that only
+        // slept would have taken its ten seconds.
+        let waited = start.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+    }
+    drop(wal);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn works_on_a_real_directory() {
     let root = std::env::temp_dir().join(format!("zr-wal-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

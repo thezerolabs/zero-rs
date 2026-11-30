@@ -599,6 +599,22 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.stopped.is_some() || (self.waiting < self.cfg.max_waiting && self.batch_has_room())
     }
 
+    /// Whether an append is on its way to the log.
+    pub fn is_appending(&self) -> bool {
+        self.flying.is_some()
+    }
+
+    /// Waits until the append in flight may have completed, or until
+    /// `timeout` has passed; without one, parks the thread for `timeout` or
+    /// until it is unparked. Then [`Engine::tick`] collects what there is.
+    pub fn wait(&mut self, timeout: std::time::Duration) {
+        if self.flying.is_some() {
+            self.log.wait_append(timeout);
+        } else {
+            std::thread::park_timeout(timeout);
+        }
+    }
+
     /// Whether there is nothing in flight, nothing to write and nothing
     /// waiting to be released. An idle engine needs no ticks until the next
     /// message or [`Engine::next_timer`].
