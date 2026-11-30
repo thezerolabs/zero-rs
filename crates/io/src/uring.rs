@@ -3,14 +3,15 @@
 //! The write and the data sync are submitted as a linked pair, so the kernel
 //! starts the sync as soon as the write finishes, with no thread of ours in
 //! between and no system call to collect the result: completions are read
-//! from memory shared with the kernel.
+//! from memory shared with the kernel. If the kernel does not take both,
+//! the write fails rather than go out without its sync.
 
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 
 use crate::fs::{File, IoBuf};
 
@@ -27,7 +28,8 @@ struct InFlight {
     offset: u64,
     /// Bytes of `buf` already written by earlier, short, writes.
     written: usize,
-    /// Completions still expected for the pair submitted last.
+    /// Whether the completion of the write, and of the sync, of the pair
+    /// submitted last has come, or never will.
     write_done: bool,
     sync_done: bool,
     error: Option<io::Error>,
@@ -40,6 +42,14 @@ pub(crate) struct UringFile {
     file: fs::File,
     ring: IoUring,
     in_flight: Option<InFlight>,
+    /// The submission queue may hold entries the kernel never took. They
+    /// must never run, so the ring takes nothing more.
+    spoiled: bool,
+    /// Tests only: the most entries the next submission may hand the
+    /// kernel. `Some(0)` refuses it as the kernel does when it is short of
+    /// memory; `Some(1)` hands over the write alone.
+    #[cfg(test)]
+    take_at_most: Option<u32>,
 }
 
 impl UringFile {
@@ -48,21 +58,32 @@ impl UringFile {
             file,
             ring: IoUring::new(4)?,
             in_flight: None,
+            spoiled: false,
+            #[cfg(test)]
+            take_at_most: None,
         })
     }
 
-    /// Queues a write of what is left of the buffer, linked to a data sync.
+    /// Queues a write of what is left of the buffer, linked to a data sync,
+    /// and hands both to the kernel.
     ///
-    /// On an error, `write_done` and `sync_done` say which of the two never
-    /// reached the queue, so that nobody waits for a completion that cannot
-    /// come.
+    /// On an error nothing is in flight. What the kernel did not take stays
+    /// in the queue and must never run, so the ring takes nothing more. If
+    /// the kernel takes the write but not the sync, the write is in flight
+    /// and comes back as a failure: without its sync it is not durable.
     fn submit_pair(&mut self) -> io::Result<()> {
         let op = self
             .in_flight
             .as_mut()
             .expect("called with an operation in flight");
-        op.write_done = false;
-        op.sync_done = false;
+        // Until the kernel takes them, no completion is to be waited for.
+        op.write_done = true;
+        op.sync_done = true;
+        if self.spoiled {
+            return Err(io::Error::other(
+                "io_uring takes nothing more after a failed submission",
+            ));
+        }
         let rest = &op.buf[op.written..];
         let len = rest.len().min(1 << 30) as u32;
         let fd = types::Fd(self.file.as_raw_fd());
@@ -80,24 +101,69 @@ impl UringFile {
         // completions have been collected (`poll_write_sync` and `drop` see
         // to that, and leak the buffer if they cannot), and the file
         // descriptor stays open for as long as `self`.
-        unsafe {
+        //
+        // The queue is empty unless a submission failed, and it has room for
+        // four. Both entries go in or the ring is given up: a write queued
+        // alone would go out without its sync.
+        let queued = unsafe {
             let mut sq = self.ring.submission();
-            if sq.push(&write).is_err() {
-                op.write_done = true;
-                op.sync_done = true;
-                return Err(io::Error::other("io_uring submission queue full"));
+            sq.is_empty() && sq.push(&write).is_ok() && sq.push(&sync).is_ok()
+        };
+        if !queued {
+            self.spoiled = true;
+            return Err(io::Error::other("io_uring submission queue full"));
+        }
+        let taken = loop {
+            match self.submit() {
+                Ok(taken) => break taken,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.spoiled = true;
+                    return Err(e);
+                }
             }
-            if sq.push(&sync).is_err() {
-                op.sync_done = true;
-                return Err(io::Error::other("io_uring submission queue full"));
+        };
+        let op = self
+            .in_flight
+            .as_mut()
+            .expect("called with an operation in flight");
+        match taken {
+            0 => {
+                self.spoiled = true;
+                Err(io::Error::other(
+                    "io_uring took neither the write nor its sync",
+                ))
+            }
+            1 => {
+                self.spoiled = true;
+                op.write_done = false;
+                op.error.get_or_insert_with(|| {
+                    io::Error::other("io_uring took the write but not its sync")
+                });
+                Ok(())
+            }
+            _ => {
+                op.write_done = false;
+                op.sync_done = false;
+                Ok(())
             }
         }
-        loop {
-            match self.ring.submit() {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+    }
+
+    /// Hands the queued entries to the kernel. Returns how many it took.
+    #[cfg(not(test))]
+    fn submit(&mut self) -> io::Result<usize> {
+        self.ring.submit()
+    }
+
+    #[cfg(test)]
+    fn submit(&mut self) -> io::Result<usize> {
+        match self.take_at_most.take() {
+            None => self.ring.submit(),
+            Some(0) => Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+            // SAFETY: the arguments ask the kernel to take `n` queued
+            // entries and wait for nothing.
+            Some(n) => unsafe { self.ring.submitter().enter::<libc::sigset_t>(n, 0, 0, None) },
         }
     }
 
@@ -217,7 +283,8 @@ impl File for UringFile {
 
 impl UringFile {
     /// Blocks until the kernel holds no reference to the buffer in flight.
-    /// Returns whether that was achieved.
+    /// Returns whether that was achieved. It hands the kernel nothing: what
+    /// the kernel has not taken by now must never run.
     fn drain(&mut self) -> bool {
         loop {
             self.collect();
@@ -227,7 +294,17 @@ impl UringFile {
             if op.write_done && op.sync_done {
                 return true;
             }
-            match self.ring.submit_and_wait(1) {
+            // SAFETY: the kernel is asked to take nothing and to wait for
+            // one completion.
+            let waited = unsafe {
+                self.ring.submitter().enter::<libc::sigset_t>(
+                    0,
+                    1,
+                    EnterFlags::GETEVENTS.bits(),
+                    None,
+                )
+            };
+            match waited {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return false,
@@ -256,5 +333,110 @@ impl Drop for UringFile {
         if self.in_flight.is_some() {
             drop(self.abandon());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A file of its own in a directory of its own, or `None` where this
+    /// process may not use io_uring and nobody said it would.
+    fn file(tag: &str) -> Option<(std::path::PathBuf, UringFile)> {
+        if !available() {
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "io_uring was expected, and is not available"
+            );
+            return None;
+        }
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("zr-uring-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        Some((dir, UringFile::new(f).unwrap()))
+    }
+
+    /// Waits for the write and sync in flight, for at most five seconds.
+    fn finish(f: &mut UringFile) -> Option<io::Result<()>> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Some((_, result)) = f.poll_write_sync() {
+                return Some(result);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+
+    #[test]
+    fn a_write_and_its_sync() {
+        let Some((dir, mut f)) = file("pair") else {
+            return;
+        };
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        assert!(finish(&mut f).unwrap().is_ok());
+        assert_eq!(f.len().unwrap(), 4096);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_with_no_room_for_its_sync_is_not_queued() {
+        let Some((dir, mut f)) = file("room") else {
+            return;
+        };
+        // Three entries the kernel was never given leave room for one.
+        // SAFETY: a no-op reads no memory.
+        unsafe {
+            let mut sq = f.ring.submission();
+            for _ in 0..3 {
+                sq.push(&opcode::Nop::new().build()).unwrap();
+            }
+        }
+        assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());
+        assert!(f.poll_write_sync().is_none(), "nothing is in flight");
+        assert_eq!(f.len().unwrap(), 0, "the write must not go out alone");
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_submission_the_kernel_refuses_is_not_made_again() {
+        let Some((dir, mut f)) = file("refused") else {
+            return;
+        };
+        f.take_at_most = Some(0);
+        assert!(f.begin_write_sync(0, vec![7; 4096]).is_err());
+        assert!(f.poll_write_sync().is_none(), "nothing is in flight");
+        // Nothing is written, and nothing waited for a write or a sync.
+        assert_eq!(f.len().unwrap(), 0);
+        drop(f);
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_the_kernel_takes_without_its_sync_fails() {
+        let Some((dir, mut f)) = file("half") else {
+            return;
+        };
+        f.take_at_most = Some(1);
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        let result = finish(&mut f).expect("the write never came back");
+        assert!(
+            result.is_err(),
+            "a write whose sync never ran is not durable"
+        );
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
