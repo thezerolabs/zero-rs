@@ -39,11 +39,13 @@ use crate::nonce::{CounterNonces, NONCE_LEN, NonceSource, SeedError};
 ///
 /// # Replies in server mode
 ///
-/// The trait has one encoding of a reply, used both for the copy the log
-/// keeps and, in server mode, for what the client is sent. `Sealed` seals
-/// it, so a client of a sealed application is sent the sealed form of each
-/// reply. [`Sealed::open`] with [`Kind::Reply`] turns that back into what
-/// `A` wrote.
+/// The log keeps each reply as [`encode_reply`](App::encode_reply) writes
+/// it, which `Sealed` seals. What a client is sent is written by
+/// [`encode_client_reply`](App::encode_client_reply) instead, which `Sealed`
+/// hands to `A`: clients get replies in the clear, as `A` writes them, and
+/// so does a client that repeats a command and is answered from the log.
+/// Keeping a reply secret on its way to the client is the work of TLS.
+/// [`Sealed::open`] with [`Kind::Reply`] opens the copy in the log.
 ///
 /// # Keys and nonces
 ///
