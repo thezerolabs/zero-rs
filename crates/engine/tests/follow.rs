@@ -443,6 +443,59 @@ fn a_view_that_nothing_changes_still_moves_its_checkpoint_now_and_then() {
     assert!(f.settled() <= e.durable());
 }
 
+/// Keeps every reminder that is set, by account and id.
+struct Reminders;
+
+impl Projection<Ledger> for Reminders {
+    fn name(&self) -> &str {
+        "reminders"
+    }
+
+    fn project(&mut self, _lsn: Lsn, _at: Timestamp, key: &[u8], fact: &Fact, out: &mut ViewBatch) {
+        let entry = |id: &u64| [key, format!("/{id}").as_bytes()].concat();
+        match fact {
+            Fact::ReminderSet { id, note, .. } => out.put(entry(id), note.clone()),
+            Fact::ReminderForgotten { id } | Fact::Reminded { id, .. } => out.delete(entry(id)),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_key_that_one_fact_removes_and_a_later_one_puts_back_is_kept() {
+    let log = MemLog::new();
+    let store: SharedView = Arc::new(Mutex::new(Box::new(View::default())));
+    let mut e = open(&log, None);
+    let account = Caller::key(b"a");
+    let remind = |id, after, note: &[u8]| Command::Remind {
+        id,
+        after,
+        note: note.to_vec(),
+    };
+    // Reminder 1 is set, forgotten and set again, in three records.
+    e.command(0, &account, None, remind(1, 1 << 40, b"tea"));
+    e.command(1, &account, None, Command::Forget { id: 1 });
+    e.command(2, &account, None, remind(1, 1 << 40, b"cake"));
+    // Reminder 2 comes due and sets itself again, in one record.
+    e.command(3, &account, None, remind(2, 10, b"again"));
+    settle(&mut e);
+    e.set_time(Timestamp(e.now().0 + 100));
+    settle(&mut e);
+
+    let reader = log.reopen().reader().unwrap();
+    let mut f = ViewFollower::new(Arc::new(Ledger), Box::new(Reminders), store.clone(), reader);
+    // One step reads every record, so the changes of all their facts go to
+    // the store together.
+    assert!(f.step().unwrap());
+    assert!(!f.step().unwrap());
+    assert_eq!(f.settled(), e.durable());
+    assert_eq!(view_get(&store, b"a/1").unwrap(), Some(b"cake".to_vec()));
+    assert_eq!(
+        view_get(&store, b"a/2").unwrap(),
+        Some(b"once more".to_vec())
+    );
+}
+
 // ---- sinks
 
 /// Records a sink was given: position, payload and partition count.

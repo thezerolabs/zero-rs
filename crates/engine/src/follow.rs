@@ -10,6 +10,7 @@
 //! got, so one thread can run several in turn and the log can be released up
 //! to the slowest of them.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_core::record::RecordView;
@@ -190,6 +191,10 @@ fn lock(view: &SharedView) -> MutexGuard<'_, Box<dyn ViewStore>> {
 /// The view's checkpoint is written in the same write as the changes it
 /// covers, so after a crash the follower resumes exactly where the view
 /// left off and no fact is projected twice or skipped.
+///
+/// The changes of many facts go to the store in one batch. They count in
+/// the order of the facts: a key that one fact removes and a later fact
+/// puts back is kept.
 pub struct ViewFollower<A: App> {
     app: Arc<A>,
     name: String,
@@ -200,6 +205,12 @@ pub struct ViewFollower<A: App> {
     at: Lsn,
     /// The checkpoint in the store.
     stored: Lsn,
+    /// The changes of one fact.
+    fact: ViewBatch,
+    /// The last change to each key in the records read so far: a value to
+    /// put, or none to remove the key.
+    changes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// The changes, as the store is given them.
     batch: ViewBatch,
     max: usize,
     /// How far the projection may run ahead of the stored checkpoint when
@@ -225,6 +236,8 @@ impl<A: App> ViewFollower<A> {
             reader,
             at,
             stored: at,
+            fact: ViewBatch::new(),
+            changes: BTreeMap::new(),
             batch: ViewBatch::new(),
             max: 1024,
             slack: 4096,
@@ -244,10 +257,11 @@ impl<A: App> Follower for ViewFollower<A> {
 
     fn step(&mut self) -> Result<bool, EngineError> {
         let from = self.at.next();
-        self.batch.clear();
+        self.changes.clear();
         let app = &self.app;
         let projection = &mut self.projection;
-        let batch = &mut self.batch;
+        let one = &mut self.fact;
+        let changes = &mut self.changes;
         let read = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
             let view =
                 RecordView::parse(payload).map_err(|error| EngineError::Record { lsn, error })?;
@@ -255,14 +269,24 @@ impl<A: App> Follower for ViewFollower<A> {
                 let fact = app
                     .decode_fact(bytes)
                     .map_err(|error| EngineError::Record { lsn, error })?;
-                projection.project(lsn, view.at, view.key, &fact, batch);
+                // A batch applies its removals after its puts, so each
+                // fact's changes are gathered on their own and laid over
+                // those of the facts before it.
+                one.clear();
+                projection.project(lsn, view.at, view.key, &fact, one);
+                for (key, value) in one.puts.drain(..) {
+                    changes.insert(key, Some(value));
+                }
+                for key in one.deletes.drain(..) {
+                    changes.insert(key, None);
+                }
             }
             Ok(())
         });
         let next = match read {
             Ok(next) => next,
             Err(e) => {
-                self.batch.clear();
+                self.changes.clear();
                 return Err(e);
             }
         };
@@ -273,7 +297,14 @@ impl<A: App> Follower for ViewFollower<A> {
         // Records that change nothing in the view need no write of their
         // own, but the stored checkpoint must not fall far behind, or the
         // log could never be released.
-        if !self.batch.is_empty() || last.0 - self.stored.0 >= self.slack {
+        if !self.changes.is_empty() || last.0 - self.stored.0 >= self.slack {
+            self.batch.clear();
+            for (key, change) in std::mem::take(&mut self.changes) {
+                match change {
+                    Some(value) => self.batch.puts.push((key, value)),
+                    None => self.batch.deletes.push(key),
+                }
+            }
             lock(&self.store).commit(&self.batch, last)?;
             self.stored = last;
             self.batch.clear();
