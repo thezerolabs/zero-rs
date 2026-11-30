@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use zr_base::SmallBytes;
 use zr_core::{App, PartitionId, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
@@ -134,11 +134,11 @@ pub struct Subscription<A: App> {
     token: Option<Arc<StreamTx<A>>>,
     shared: Arc<Shared<A>>,
     partition: PartitionId,
-    key: Bytes,
+    key: SmallBytes,
 }
 
 impl<A: App> Subscription<A> {
-    pub(crate) fn open(shared: &Arc<Shared<A>>, key: Bytes) -> Subscription<A> {
+    pub(crate) fn open(shared: &Arc<Shared<A>>, key: SmallBytes) -> Subscription<A> {
         let stream = Arc::new(Stream::new(shared.cfg.subscription_buffer));
         let token = Arc::new(StreamTx {
             stream: stream.clone(),

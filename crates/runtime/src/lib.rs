@@ -66,4 +66,5 @@ pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use slot::Call;
 pub use storage::{DirStorage, Storage};
 pub use stream::{Next, Subscription, TimedOut};
+pub use zr_base::SmallBytes;
 pub use zr_engine::{Durability, EngineConfig, EngineStats, Outcome};

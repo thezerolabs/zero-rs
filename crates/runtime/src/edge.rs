@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use zr_base::mpsc;
+use zr_base::{SmallBytes, mpsc};
 use zr_core::{App, BlobRef, IdemKey, Lsn, PartitionId, Refusal, RefusalCode};
 use zr_engine::Outcome;
 
@@ -161,23 +161,26 @@ impl<A: App> EdgeShared<A> {
 }
 
 /// Who a command or query is from and which key it is for.
+///
+/// Each part of up to [`INLINE`](zr_base::small_bytes::INLINE) bytes is
+/// carried without an allocation (DX0103).
 #[derive(Clone, Debug, Default)]
 pub struct Origin {
     /// The routing key.
-    pub key: Bytes,
+    pub key: SmallBytes,
     /// Who sent it. Empty when unknown.
-    pub principal: Bytes,
+    pub principal: SmallBytes,
     /// The tenant. Empty when unknown.
-    pub tenant: Bytes,
+    pub tenant: SmallBytes,
 }
 
 impl Origin {
     /// An origin known only by the routing key.
-    pub fn key(key: impl Into<Bytes>) -> Origin {
+    pub fn key(key: impl Into<SmallBytes>) -> Origin {
         Origin {
             key: key.into(),
-            principal: Bytes::new(),
-            tenant: Bytes::new(),
+            principal: SmallBytes::new(),
+            tenant: SmallBytes::new(),
         }
     }
 }
@@ -292,8 +295,7 @@ impl<A: App> EdgePort<A> {
         }
     }
 
-    fn send(&mut self, key: &[u8], request: Request<A>) -> Result<(), Refusal> {
-        let partition = self.shared.partition_of(key);
+    fn send(&mut self, partition: PartitionId, request: Request<A>) -> Result<(), Refusal> {
         match self.shared.send(partition, request) {
             Ok(()) => {
                 self.outstanding += 1;
@@ -319,15 +321,16 @@ impl<A: App> EdgePort<A> {
             principal,
             tenant,
         } = from;
+        let partition = self.shared.partition_of(&key);
         let message = Request::Command {
             to,
-            key: key.clone(),
+            key,
             principal,
             tenant,
             idem,
             command,
         };
-        self.send(&key, message)
+        self.send(partition, message)
     }
 
     /// Offers a query. With `after`, it is refused unless the partition has
@@ -347,15 +350,16 @@ impl<A: App> EdgePort<A> {
             principal,
             tenant,
         } = from;
+        let partition = self.shared.partition_of(&key);
         let message = Request::Query {
             to,
-            key: key.clone(),
+            key,
             principal,
             tenant,
             after,
             query,
         };
-        self.send(&key, message)
+        self.send(partition, message)
     }
 
     /// Passes `payload` on to the subscribers of `key`.
@@ -363,28 +367,44 @@ impl<A: App> EdgePort<A> {
         &mut self,
         conn: u64,
         request: u64,
-        key: Bytes,
+        key: impl Into<SmallBytes>,
         payload: Bytes,
     ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
-        self.send(&key.clone(), Request::Signal { to, key, payload })
+        let key = key.into();
+        let partition = self.shared.partition_of(&key);
+        self.send(partition, Request::Signal { to, key, payload })
     }
 
     /// Subscribes the request to `key`. Items and notices for it come back
     /// under the same connection and request.
-    pub fn subscribe(&mut self, conn: u64, request: u64, key: Bytes) -> Result<(), Refusal> {
+    pub fn subscribe(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
-        self.send(&key.clone(), Request::Subscribe { to, key })
+        let key = key.into();
+        let partition = self.shared.partition_of(&key);
+        self.send(partition, Request::Subscribe { to, key })
     }
 
     /// Ends the subscription that was made with this connection, request and
     /// key. Answered with `Unsubscribed`.
-    pub fn unsubscribe(&mut self, conn: u64, request: u64, key: Bytes) -> Result<(), Refusal> {
+    pub fn unsubscribe(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
-        self.send(&key.clone(), Request::Unsubscribe { to, key })
+        let key = key.into();
+        let partition = self.shared.partition_of(&key);
+        self.send(partition, Request::Unsubscribe { to, key })
     }
 
     /// Ends a subscription without an answer, for a connection that is gone.
@@ -393,8 +413,14 @@ impl<A: App> EdgePort<A> {
     /// it again each time [`EdgePort::poll`] finds nothing waiting, until
     /// the partition takes it; [`EdgePort::undropped`] counts those kept.
     /// Returns whether it was sent at once.
-    pub fn drop_subscription(&mut self, conn: u64, request: u64, key: Bytes) -> bool {
+    pub fn drop_subscription(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+    ) -> bool {
         let to = self.token(conn, request);
+        let key = key.into();
         let partition = self.shared.partition_of(&key);
         self.send_drop(partition, Request::Drop { to, key })
     }

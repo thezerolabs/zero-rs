@@ -46,9 +46,9 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .decode_command(name, &payload)
                     .map_err(codec_refusal)?;
                 let origin = Origin {
-                    key,
-                    principal,
-                    tenant,
+                    key: key.into(),
+                    principal: principal.into(),
+                    tenant: tenant.into(),
                 };
                 self.port.command(conn, request, origin, idem, command)
             }
@@ -59,9 +59,9 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .decode_query(name, &payload)
                     .map_err(codec_refusal)?;
                 let origin = Origin {
-                    key,
-                    principal,
-                    tenant,
+                    key: key.into(),
+                    principal: principal.into(),
+                    tenant: tenant.into(),
                 };
                 self.port
                     .query(conn, request, origin, after.map(|at| at.lsn), query)

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
-use zr_base::mpsc;
+use zr_base::{SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Position, Projection, Refusal,
     RefusalCode, Sink, StoreError, ViewStore,
@@ -538,6 +538,11 @@ impl Health {
 ///
 /// Every method returns at once. A request whose partition has no room is
 /// answered with a refusal that says so; nothing here waits for room.
+///
+/// A routing key is taken as anything that becomes a [`SmallBytes`]: one of
+/// up to [`INLINE`](zr_base::small_bytes::INLINE) bytes, given as a `&str`,
+/// a `&[u8]` or an owned string, travels to its partition without an
+/// allocation (DX0103).
 pub struct Handle<A: App> {
     shared: Arc<Shared<A>>,
 }
@@ -566,10 +571,13 @@ impl<A: App> Handle<A> {
         self.shared.partition_of(key)
     }
 
-    fn request(&self, key: &[u8], make: impl FnOnce(Token<A>) -> Request<A>) -> Call<Outcome<A>> {
+    fn request(
+        &self,
+        partition: PartitionId,
+        make: impl FnOnce(Token<A>) -> Request<A>,
+    ) -> Call<Outcome<A>> {
         let (tx, call) = slot::pair();
         let tx = Arc::new(tx);
-        let partition = self.shared.partition_of(key);
         if let Err((_, refusal)) = self.shared.send(partition, make(Token::Slot(tx.clone()))) {
             tx.fill(Outcome::Refused(refusal));
         }
@@ -578,7 +586,7 @@ impl<A: App> Handle<A> {
 
     /// Offers a command for `key`. The call resolves once the command's
     /// facts are durable, or with the reason it was not accepted.
-    pub fn command(&self, key: impl Into<Bytes>, command: A::Command) -> Call<Outcome<A>> {
+    pub fn command(&self, key: impl Into<SmallBytes>, command: A::Command) -> Call<Outcome<A>> {
         self.command_from(Origin::key(key), None, command)
     }
 
@@ -586,7 +594,7 @@ impl<A: App> Handle<A> {
     /// the same idempotency key and routing key returns the first reply.
     pub fn command_once(
         &self,
-        key: impl Into<Bytes>,
+        key: impl Into<SmallBytes>,
         idem: IdemKey,
         command: A::Command,
     ) -> Call<Outcome<A>> {
@@ -605,7 +613,8 @@ impl<A: App> Handle<A> {
             principal,
             tenant,
         } = from;
-        self.request(&key.clone(), |to| Request::Command {
+        let partition = self.shared.partition_of(&key);
+        self.request(partition, |to| Request::Command {
             to,
             key,
             principal,
@@ -616,7 +625,7 @@ impl<A: App> Handle<A> {
     }
 
     /// Asks a question about the state of the partition that owns `key`.
-    pub fn query(&self, key: impl Into<Bytes>, query: A::Query) -> Call<Outcome<A>> {
+    pub fn query(&self, key: impl Into<SmallBytes>, query: A::Query) -> Call<Outcome<A>> {
         self.query_from(Origin::key(key), None, query)
     }
 
@@ -625,7 +634,7 @@ impl<A: App> Handle<A> {
     /// partition or the partition has not reached it.
     pub fn query_after(
         &self,
-        key: impl Into<Bytes>,
+        key: impl Into<SmallBytes>,
         after: Position,
         query: A::Query,
     ) -> Call<Outcome<A>> {
@@ -651,7 +660,8 @@ impl<A: App> Handle<A> {
             principal,
             tenant,
         } = from;
-        self.request(&key.clone(), |to| Request::Query {
+        let partition = self.shared.partition_of(&key);
+        self.request(partition, |to| Request::Query {
             to,
             key,
             principal,
@@ -662,14 +672,19 @@ impl<A: App> Handle<A> {
     }
 
     /// Passes `payload` on to the subscribers of `key`. Nothing is written.
-    pub fn signal(&self, key: impl Into<Bytes>, payload: impl Into<Bytes>) -> Call<Outcome<A>> {
+    pub fn signal(
+        &self,
+        key: impl Into<SmallBytes>,
+        payload: impl Into<Bytes>,
+    ) -> Call<Outcome<A>> {
         let key = key.into();
         let payload = payload.into();
-        self.request(&key.clone(), |to| Request::Signal { to, key, payload })
+        let partition = self.shared.partition_of(&key);
+        self.request(partition, |to| Request::Signal { to, key, payload })
     }
 
     /// Subscribes to what is published for `key`.
-    pub fn subscribe(&self, key: impl Into<Bytes>) -> Subscription<A> {
+    pub fn subscribe(&self, key: impl Into<SmallBytes>) -> Subscription<A> {
         Subscription::open(&self.shared, key.into())
     }
 

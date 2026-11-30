@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use zr_base::SmallBytes;
 use zr_core::{App, IdemKey, Lsn, Refusal, RefusalCode};
 use zr_engine::{EngineStats, Outcome};
 
@@ -65,37 +66,37 @@ impl<A: App> PartialEq for Token<A> {
 pub(crate) enum Request<A: App> {
     Command {
         to: Token<A>,
-        key: Bytes,
-        principal: Bytes,
-        tenant: Bytes,
+        key: SmallBytes,
+        principal: SmallBytes,
+        tenant: SmallBytes,
         idem: Option<IdemKey>,
         command: A::Command,
     },
     Query {
         to: Token<A>,
-        key: Bytes,
-        principal: Bytes,
-        tenant: Bytes,
+        key: SmallBytes,
+        principal: SmallBytes,
+        tenant: SmallBytes,
         after: Option<Lsn>,
         query: A::Query,
     },
     Signal {
         to: Token<A>,
-        key: Bytes,
+        key: SmallBytes,
         payload: Bytes,
     },
     Subscribe {
         to: Token<A>,
-        key: Bytes,
+        key: SmallBytes,
     },
     Unsubscribe {
         to: Token<A>,
-        key: Bytes,
+        key: SmallBytes,
     },
     /// End a subscription without an answer: the subscriber is gone.
     Drop {
         to: Token<A>,
-        key: Bytes,
+        key: SmallBytes,
     },
     Stats(SlotTx<Result<EngineStats, Refusal>>),
 }
