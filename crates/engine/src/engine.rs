@@ -57,7 +57,10 @@ pub struct EngineConfig {
     /// The most commands remembered for idempotency.
     pub idem_entries: usize,
     /// The most bytes remembered for idempotency: the replies and the routing
-    /// keys they were sent with.
+    /// keys they were sent with. A command whose routing key and reply are
+    /// longer together is never remembered, so a repeat of it is decided
+    /// again (D147). Keep this at least the longest routing key taken (the
+    /// gateway's `max_key`) plus the longest reply the application gives.
     pub idem_bytes: usize,
     /// The most timers fired in one tick.
     pub timer_burst: usize,

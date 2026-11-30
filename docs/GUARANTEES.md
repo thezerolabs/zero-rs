@@ -85,7 +85,9 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   its entry was forgotten is decided again.
 - **A reply larger than `idem_bytes` is never remembered,** so a repeat of
   its command is always decided again. Nothing else is forgotten to make
-  room for it (D147).
+  room for it (D147). A configuration that lowers `idem_bytes` from its
+  256 MiB default should keep it at least the longest routing key taken
+  plus the longest reply the application gives.
 - **Callers who do not trust each other need unguessable keys.** Anyone who
   can send to a routing key, and who knows or guesses an idempotency key used
   with it, gets that command's reply. Use 128 random bits, or put the
@@ -144,9 +146,10 @@ it (D48).
   still ends it with the key it sent, and its pushes name that key (D149).
 - **Early data (0-RTT) is taken only for what is safe to repeat:** queries,
   subscriptions, unsubscriptions, commands with an idempotency key, and
-  blob requests, since storing the same bytes again changes nothing (D152).
-  Anything else is answered `TooEarly`, which is HTTP 425 (gateway fixed
-  rule 4). Over TLS on TCP, early data is off altogether (D103).
+  blob loads. Anything else is answered `TooEarly`, which is HTTP 425
+  (gateway fixed rule 4), blob stores among them: storing the same bytes
+  again holds them once, but each replay would write and read them again
+  (D241). Over TLS on TCP, early data is off altogether (D103).
 - **Every parser is bounded,** in size, depth and time (gateway fixed rule
   5). Each message is limited too (D96), and so is each connection (D97).
 - **A client that stops reading is closed, not buffered for** (gateway fixed
