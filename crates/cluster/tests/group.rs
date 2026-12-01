@@ -137,6 +137,101 @@ fn a_recovering_replica_does_not_take_its_own_old_view_for_the_groups() {
 }
 
 #[test]
+fn a_replica_that_recovered_takes_no_part_in_a_view_change_until_it_has_followed_a_primary() {
+    let mut g = Group::new(3, 13);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, c) = ((p + 1) % 3, (p + 2) % 3);
+    // The batches are committed by the primary and `b` alone.
+    g.crash(c);
+    let committed = g.commit_batches(3);
+    let first = committed[0].0;
+    // `b` loses its superblock but keeps its log, which holds them.
+    g.crash(b);
+    g.nodes[b].store.superblock = None;
+    // `c` comes back hearing the primary but unable to reach it, so it
+    // follows the view without fetching what it missed.
+    g.blocked[c][p] = true;
+    g.start(c);
+    assert!(g.run_until(1_000, |g| g.replica(c).role() == Role::Backup));
+    assert!(g.replica(c).head() < first);
+    // `b` recovers into the view; before it can bring its log into line,
+    // the primary is cut off.
+    g.start(b);
+    assert!(g.run_until(1_000, |g| g.replica(b).role() == Role::Backup));
+    g.isolate(p, true);
+    g.recording = true;
+    let roles = (g.nodes[b].roles.len(), g.nodes[c].roles.len());
+    g.run(5_000);
+    // Offered with no log view, `b`'s log would rank below `c`'s, which
+    // lacks the committed batches, and a view of the two would lose them.
+    // It says nothing in a view change, and leads none.
+    let spoke = g.sent.iter().any(|(from, _, m, _)| {
+        *from as usize == b && matches!(m.body, Body::StartViewChange | Body::DoViewChange { .. })
+    });
+    assert!(
+        !spoke,
+        "the replica that recovered took part in a view change"
+    );
+    let led = g.nodes[b].roles[roles.0..]
+        .iter()
+        .chain(&g.nodes[c].roles[roles.1..])
+        .any(|&(_, role)| role == Role::Primary);
+    assert!(!led, "a view started without the batches");
+    g.isolate(p, false);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    for &(lsn, hash) in &committed {
+        for i in 0..3 {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(hash), "replica {i}");
+        }
+    }
+}
+
+#[test]
+fn a_primary_alone_with_a_damaged_batch_steps_down_so_that_the_group_goes_on() {
+    let mut g = Group::new(3, 14);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(3);
+    assert!(g.run_until(2_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let view = g.replica(p).view();
+    // A batch only the primary ever holds.
+    g.isolate(p, true);
+    let only = g.submit(p, &[b"only here"]).unwrap();
+    g.run(5);
+    // Every replica goes down. The primary comes back alone and goes
+    // through view changes no one answers until the view is its own again;
+    // then the others come back, and its log, the longest, is chosen.
+    for i in 0..3 {
+        g.crash(i);
+    }
+    g.isolate(p, false);
+    g.start(p);
+    let again = view + 3;
+    assert!(g.run_until(20_000, |g| g.replica(p).view() == again));
+    for i in (0..3).filter(|&i| i != p) {
+        g.start(i);
+    }
+    assert!(g.run_until(5_000, |g| g.replica(p).role() == Role::Primary));
+    assert_eq!(g.replica(p).view(), again);
+    // Now the batch is damaged on its disk, and it is in no replica's
+    // memory: no peer can supply it, nothing after it can commit, and the
+    // backups hear their primary and never time out.
+    g.nodes[p].store.damage_body(only.0);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert!(g.replica(p).counters().found_faulty >= 1);
+    assert_ne!(g.primary(), Some(p), "the primary stepped down");
+    let last = committed[2].0;
+    for i in 0..3 {
+        assert_eq!(g.replica(i).head(), last, "replica {i}");
+        for &(lsn, hash) in &committed {
+            assert_eq!(g.replica(i).hash_at(lsn), Some(hash));
+        }
+    }
+    assert!(g.nodes[p].store.truncated.contains(&last.0));
+}
+
+#[test]
 fn a_damaged_committed_batch_is_repaired_from_a_peer_and_never_truncated() {
     let mut g = Group::new(3, 7);
     assert!(g.run_until(5_000, |g| g.settled()));

@@ -26,6 +26,10 @@
 //!   whose chain hash matches the known one.
 //! * Recovery (DX0510). A replica that cannot trust its superblock asks the
 //!   others for the view with a nonce, and takes no part until it knows.
+//!   Until it has brought its log into line with a primary's, it takes no
+//!   part in view changes and writes no superblock.
+//! * Stepping down (DX0521). A primary held up by a damaged batch above its
+//!   commit point that no peer supplies starts a view change.
 //! * Reads (DX0517). A read waits until the commit point reaches the
 //!   primary's head as it was when the read came, and f backups have
 //!   answered a heartbeat sent after that.
@@ -238,6 +242,16 @@ pub struct Replica {
     status: Status,
     view: u64,
     log_view: u64,
+    /// Whether the replica can vouch for its log view. One that started
+    /// without a superblock it trusts cannot: its log may hold batches it
+    /// acknowledged in a view it no longer knows, and offered under a log
+    /// view lower than that one, the log could lose them to a shorter one
+    /// in a view change. Until it is a backup that has brought its log into
+    /// line with its primary's and taken the view as its log view, it takes
+    /// no part in view changes, recovers again when it loses its primary,
+    /// and writes no superblock, so that a restart finds it unanchored
+    /// still (DX0510).
+    anchored: bool,
     /// The superblock last given to the store, and the last it wrote.
     sb: SuperblockState,
     sb_durable: SuperblockState,
@@ -255,6 +269,9 @@ pub struct Replica {
     round: u64,
     reads: VecDeque<ReadWait>,
     next_heartbeat: Nanos,
+    /// Since when a faulty batch above the commit point has stood with the
+    /// commit point not moving (DX0521).
+    blocked_since: Option<Nanos>,
     // As backup.
     primary_commit: u64,
     seen_round: u64,
@@ -344,6 +361,7 @@ impl Replica {
             status: Status::ViewChange,
             view: 0,
             log_view: 0,
+            anchored: true,
             sb: blank,
             sb_durable: blank,
             ops: VecDeque::new(),
@@ -357,6 +375,7 @@ impl Replica {
             round: 0,
             reads: VecDeque::new(),
             next_heartbeat: now,
+            blocked_since: None,
             primary_commit: 0,
             seen_round: 0,
             sent_ack: 0,
@@ -435,7 +454,12 @@ impl Replica {
                     });
                 }
             }
-            None => r.begin_recovery(now, out),
+            None => {
+                // In a group of one there is no other log to rank its own
+                // against.
+                r.anchored = r.cfg.replicas == 1;
+                r.begin_recovery(now, out);
+            }
         }
         r.progress(now, out);
         Ok(r)
@@ -493,11 +517,17 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
-                    if now >= self.next_heartbeat {
+                    if self.blocked(now) {
+                        self.start_view_change(now, self.view + 1, out);
+                    } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
                 } else if now >= self.last_heard + self.patience {
-                    self.start_view_change(now, self.view + 1, out);
+                    if self.anchored {
+                        self.start_view_change(now, self.view + 1, out);
+                    } else {
+                        self.begin_recovery(now, out);
+                    }
                 }
             }
         }
@@ -824,6 +854,15 @@ impl Replica {
     }
 
     fn write_superblock(&mut self, out: &mut Vec<Output>) {
+        if !self.anchored {
+            // Only the write that takes the view as the log view anchors
+            // the replica; until then its superblock stays one it does not
+            // trust (DX0510).
+            if self.log_view == 0 || self.log_view != self.view {
+                return;
+            }
+            self.anchored = true;
+        }
         let Some(hash) = self.log.hash_at(self.commit) else {
             self.counters.anomalies += 1;
             return;
@@ -906,6 +945,7 @@ impl Replica {
 
     fn set_commit(&mut self, c: u64, out: &mut Vec<Output>) {
         self.commit = c;
+        self.blocked_since = None;
         out.push(Output::Committed { lsn: Lsn(c) });
         let since = self
             .log
@@ -914,6 +954,22 @@ impl Replica {
         if since as u64 >= self.cfg.commit_every {
             self.write_superblock(out);
         }
+    }
+
+    /// Whether this primary has stood behind its own damage for an election
+    /// timeout: a faulty batch above its commit point, and the commit point
+    /// not moving. Either no peer holds the batch, and then it was never
+    /// committed and only a new view, chosen from logs without it, can move
+    /// on; or no peer can be reached, and then a new view is due anyway
+    /// (DX0521).
+    fn blocked(&mut self, now: Nanos) -> bool {
+        let damaged = self.log.faulty().range(self.commit + 1..).next().is_some();
+        if self.cfg.replicas < 2 || !damaged {
+            self.blocked_since = None;
+            return false;
+        }
+        let since = *self.blocked_since.get_or_insert(now);
+        now >= since + self.cfg.election_timeout
     }
 
     /// The highest position up to `upto` below which every batch above the
@@ -964,6 +1020,7 @@ impl Replica {
         self.acks.fill(0);
         self.rounds.fill(0);
         self.round = 0;
+        self.blocked_since = None;
         self.primary_commit = 0;
         self.seen_round = 0;
         self.sent_ack = 0;
@@ -1246,6 +1303,9 @@ impl Replica {
     }
 
     fn on_svc(&mut self, now: Nanos, from: u16, view: u64, out: &mut Vec<Output>) {
+        if !self.anchored {
+            return;
+        }
         if view > self.view {
             self.start_view_change(now, view, out);
         }
@@ -1269,7 +1329,7 @@ impl Replica {
     }
 
     fn on_dvc(&mut self, now: Nanos, from: u16, view: u64, d: Dvc, out: &mut Vec<Output>) {
-        if self.primary_of(view) != self.cfg.replica {
+        if !self.anchored || self.primary_of(view) != self.cfg.replica {
             return;
         }
         if view > self.view {
@@ -1299,15 +1359,15 @@ impl Replica {
     }
 
     fn view_change_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.sb_durable.voted_view < self.view {
+        let me = self.cfg.replica;
+        let primary = self.primary_of(self.view);
+        if !self.anchored || self.sb_durable.voted_view < self.view {
             return;
         }
         if self.svc_sent.is_none() {
             self.send_all(Body::StartViewChange, out);
             self.svc_sent = Some(now);
         }
-        let me = self.cfg.replica;
-        let primary = self.primary_of(self.view);
         if self.dvc_sent.is_none() && self.svc.count_ones() as usize >= self.f && self.clean() {
             let head = self.log.head();
             let d = Dvc {
@@ -1443,6 +1503,7 @@ impl Replica {
             self.start_view_change(now, self.view + 1, out);
             return;
         }
+        self.clear_view_state(out);
         self.status = Status::Recovering;
         self.nonce = self.rng.next_u64();
         self.answers.fill(None);
@@ -1497,9 +1558,10 @@ impl Replica {
         if v != top {
             return;
         }
+        // It writes no superblock yet: it is not anchored until it has
+        // brought its log into line with the primary's (DX0510).
         self.view = top;
         self.clear_view_state(out);
-        self.write_superblock(out);
         self.become_backup(now, out);
         self.primary_commit = commit;
         if let Some(s) = self.sync.as_mut() {
