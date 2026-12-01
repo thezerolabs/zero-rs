@@ -2,8 +2,10 @@
 //!
 //! The replicated cluster moves batches between replicas as the bytes the
 //! log stores, and checks each one against the chain before it keeps it. A
-//! batch here is exactly what a segment holds: the 48-byte header described
-//! in the crate's documentation, then the body.
+//! batch here is what a segment holds, without the padding a log may write
+//! after it for direct writes: the 48-byte header described in the crate's
+//! documentation, then the body. Padding is not part of the chain hash, so a
+//! batch keeps its hash with or without it, and a batch on its own has none.
 
 use std::fmt;
 
@@ -76,7 +78,7 @@ impl std::error::Error for BatchError {}
 
 /// Appends one batch holding `records`, the first of which is at `first`,
 /// written in `view` after the batch whose chain hash is `parent`. Returns
-/// the chain hash of the new batch.
+/// the chain hash of the new batch. The batch has no padding.
 pub fn encode_batch(
     out: &mut Vec<u8>,
     first: Lsn,
@@ -84,7 +86,7 @@ pub fn encode_batch(
     parent: u64,
     records: &Records,
 ) -> u64 {
-    format::encode_frame(out, first, view, parent, records)
+    format::encode_frame(out, first, view, parent, records, 0)
 }
 
 /// The size of the batch that would hold `records`.
@@ -105,6 +107,12 @@ pub fn decode_batch_header(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
     };
     if h.first.0 == 0 {
         return Err(BatchError("batch at position 0"));
+    }
+    // A header that names padding belongs to a segment: on its own, the
+    // bytes after the body would not be there, and a log that wrote this
+    // header as it is would look for them.
+    if h.pad != 0 {
+        return Err(BatchError("a batch on its own names padding"));
     }
     if h.first.0.checked_add(u64::from(h.count)).is_none() {
         return Err(BatchError("batch runs past the last position"));
@@ -199,5 +207,22 @@ mod tests {
         long.push(0);
         assert!(check_batch(&long).is_err());
         assert!(check_batch(&[0; BATCH_HEADER]).is_err());
+    }
+
+    #[test]
+    fn a_batch_as_a_padded_segment_holds_it_is_refused_on_its_own() {
+        let r = records(&[b"payload", b"more"]);
+        let mut plain = Vec::new();
+        let hash = encode_batch(&mut plain, Lsn(1), 0, 0, &r);
+        let mut padded = Vec::new();
+        assert_eq!(
+            format::encode_frame(&mut padded, Lsn(1), 0, 0, &r, 16),
+            hash
+        );
+        assert_eq!(padded.len(), plain.len() + 16);
+        // With its padding, without it, and with only the header changed.
+        assert!(decode_batch_header(&padded).is_err());
+        assert!(check_batch(&padded).is_err());
+        assert!(check_batch(&padded[..plain.len()]).is_err());
     }
 }
