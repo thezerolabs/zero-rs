@@ -1,0 +1,234 @@
+//! The `zr-ctl` binary against a scripted HTTP server on a local socket.
+//!
+//! Each test starts a thread that takes one connection, reads the request's
+//! head and answers with the bytes the test gives it. Against a live
+//! server, `zr-ctl` is tested in the server's own tests.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Output};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const ZR_CTL: &str = env!("CARGO_BIN_EXE_zr-ctl");
+
+/// How long the scripted server waits for `zr-ctl` before it gives the
+/// test up.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Takes one connection on a socket of its own, reads the request's head,
+/// answers with `answer` and closes. The thread returns the head.
+fn answer_once(answer: impl Into<Vec<u8>>) -> (String, JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let answer = answer.into();
+    let thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let head = read_head(&mut stream);
+        stream.write_all(&answer).unwrap();
+        head
+    });
+    (addr, thread)
+}
+
+fn read_head(stream: &mut TcpStream) -> String {
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn zr_ctl(args: &[&str]) -> Output {
+    Command::new(ZR_CTL).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+/// An answer with a body of known length.
+fn answer(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+const METRICS: &str = "# HELP zr_partition_queued Requests waiting.\n\
+    # TYPE zr_partition_queued gauge\n\
+    zr_partition_queued{partition=\"0\"} 8\n\
+    zr_partition_queued{partition=\"1\"} 0\n\
+    # TYPE zr_partition_queue_refused_total counter\n\
+    zr_partition_queue_refused_total{partition=\"0\"} 5\n\
+    zr_partition_queue_refused_total{partition=\"1\"} 0\n\
+    zr_edge_open{edge=\"0\",protocol=\"h1\"} 1\n\
+    zr_edge_open{edge=\"0\",protocol=\"zr1\"} 2\n\
+    zr_gateway_routed_total{edge=\"0\"} 7\n\
+    zr_memory_held_bytes 512\n";
+
+/// [`METRICS`] in two chunks, as a server that does not know the length
+/// ahead sends it.
+fn chunked_metrics() -> String {
+    let (first, second) = METRICS.split_at(100);
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\n\
+         transfer-encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+        first.len(),
+        second.len()
+    )
+}
+
+#[test]
+fn health_says_ok_and_exits_zero_while_every_partition_serves() {
+    let body = r#"{"status":"ok","partitions":4,"stopped":[],"followers":[]}"#;
+    let (addr, server) = answer_once(answer("200 OK", "application/json", body));
+    let output = zr_ctl(&["--addr", &addr, "health"]);
+    let head = server.join().unwrap();
+    assert!(head.starts_with("GET /healthz HTTP/1.1\r\n"), "{head}");
+    assert!(head.contains(&format!("\r\nhost: {addr}\r\n")), "{head}");
+    assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stdout), "ok: 4 partitions\n");
+    assert_eq!(text(&output.stderr), "");
+}
+
+#[test]
+fn health_names_what_has_stopped_and_what_is_failing_and_exits_one() {
+    let body = r#"{"status":"stopped","partitions":4,"stopped":[{"partition":2,"reason":"the log said \"no\"\nand stopped"}],"followers":[{"partition":1,"follower":"views","error":"disk full"}]}"#;
+    let (addr, server) = answer_once(answer("503 Service Unavailable", "application/json", body));
+    let output = zr_ctl(&["--addr", &format!("http://{addr}/"), "health"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "stopped: 4 partitions\n\
+         \x20 partition 2 has stopped: the log said \"no\" and stopped\n\
+         \x20 partition 1, follower views is failing: disk full\n"
+    );
+}
+
+#[test]
+fn health_with_json_writes_the_report_as_it_came() {
+    let body = r#"{"status":"degraded","partitions":1,"stopped":[],"followers":[{"partition":0,"follower":"f","error":"e"}]}"#;
+    let (addr, server) = answer_once(answer("200 OK", "application/json", body));
+    let output = zr_ctl(&["--json", "--addr", &addr, "health"]);
+    server.join().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a failing follower is not well: {output:?}"
+    );
+    assert_eq!(text(&output.stdout), format!("{body}\n"));
+}
+
+#[test]
+fn stats_shows_the_counters_by_partition_and_by_edge() {
+    let (addr, server) = answer_once(chunked_metrics());
+    let output = zr_ctl(&["--addr", &addr, "stats"]);
+    let head = server.join().unwrap();
+    assert!(head.starts_with("GET /metrics HTTP/1.1\r\n"), "{head}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "partition 0\n\
+         \x20 queued             8\n\
+         \x20 queue_refused      5\n\
+         partition 1\n\
+         \x20 queued             0\n\
+         \x20 queue_refused      0\n\
+         edge 0\n\
+         \x20 open               h1 1  zr1 2\n\
+         \x20 gateway_routed     7\n\
+         server\n\
+         \x20 memory_held_bytes  512\n"
+    );
+
+    let (addr, server) = answer_once(chunked_metrics());
+    let output = zr_ctl(&["--addr", &addr, "--json", "stats"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        "{\"partitions\":[{\"partition\":0,\"queued\":8,\"queue_refused\":5},\
+         {\"partition\":1,\"queued\":0,\"queue_refused\":0}],\
+         \"edges\":[{\"edge\":0,\"open\":{\"h1\":1,\"zr1\":2},\"gateway_routed\":7}],\
+         \"server\":{\"memory_held_bytes\":512}}\n"
+    );
+}
+
+#[test]
+fn stats_says_where_the_counters_are_not_served_and_exits_three() {
+    let body = r#"{"error":"notfound","detail":"no such resource"}"#;
+    let (addr, server) = answer_once(answer("404 Not Found", "application/json", body));
+    let output = zr_ctl(&["--addr", &addr, "stats"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert!(
+        text(&output.stderr).contains("metrics_listeners"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn an_answer_that_is_not_http_is_turned_down() {
+    let (addr, server) = answer_once("SSH-2.0-OpenSSH_9.9\r\n\r\n");
+    let output = zr_ctl(&["--addr", &addr, "health"]);
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("not an HTTP/1 answer"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn a_server_that_does_not_answer_in_time_is_given_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (done, wait) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_head(&mut stream);
+        // Say nothing, and hold the connection open until the test is over.
+        let _ = wait.recv_timeout(PATIENCE);
+    });
+    let started = Instant::now();
+    let output = zr_ctl(&["--addr", &addr, "--timeout", "0.2", "health"]);
+    let took = started.elapsed();
+    let _ = done.send(());
+    server.join().unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("did not answer"),
+        "{output:?}"
+    );
+    // The bound is loose: it only catches waiting for the server for good.
+    assert!(took < PATIENCE / 2, "{took:?}");
+}
+
+#[test]
+fn a_command_line_it_does_not_understand_is_refused_with_the_usage() {
+    for args in [
+        &["status"][..],
+        &[],
+        &["--addr", "https://localhost:8443", "health"],
+        &["--timeout", "never", "stats"],
+    ] {
+        let output = zr_ctl(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            text(&output.stderr).contains("usage: zr-ctl"),
+            "{args:?}: {output:?}"
+        );
+        assert_eq!(text(&output.stdout), "", "{args:?}");
+    }
+    let output = zr_ctl(&["--help"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(text(&output.stdout).contains("usage: zr-ctl"));
+}

@@ -96,9 +96,15 @@
 //! the call is waiting on, and a write timeout limits how long sending may
 //! make no progress: see [`Client::set_read_timeout`] and
 //! [`Client::set_write_timeout`].
+//!
+//! # Asking a server how it is
+//!
+//! The `zr-ctl` binary of this crate asks a server's HTTP listener for its
+//! health and its counters. [`ctl`] holds what it does.
 
 #![forbid(unsafe_code)]
 
+pub mod ctl;
 mod inbox;
 
 use std::fmt;

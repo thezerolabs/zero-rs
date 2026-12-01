@@ -1,0 +1,1355 @@
+//! What the `zr-ctl` binary does: it asks a running server how it is.
+//!
+//! ```text
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] health
+//! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
+//! ```
+//!
+//! * `health` asks for `GET /healthz`, which every HTTP listener of a
+//!   server answers, and says whether every partition is serving, which
+//!   have stopped and why, and which followers are failing.
+//! * `stats` asks for `GET /metrics`, which a server answers only on the
+//!   listeners named in its `metrics_listeners`, and shows the counters it
+//!   finds there: those of each partition, those of each edge thread, and
+//!   the memory the connections hold. The server reads them without asking
+//!   its partitions anything, so they come at once even while a partition's
+//!   queue is full.
+//!
+//! `--addr` names the listener: `127.0.0.1:8080` unless given, with or
+//! without `http://` in front. `--timeout` bounds the whole exchange: 5
+//! seconds unless given. With `--json` the answer is one line of JSON: for
+//! `health`, the report as the server sent it; for `stats`, the counters by
+//! partition, by edge, and for the server as a whole.
+//!
+//! `zr-ctl` speaks plain HTTP/1.1, one request per connection, written here
+//! by hand so that the client needs nothing more. A listener that speaks
+//! only TLS, HTTPS or HTTP/3, is out of its reach.
+//!
+//! The exit status says how it went:
+//!
+//! | Status | Meaning |
+//! |---|---|
+//! | 0 | The server answered. For `health`: every partition is serving and no follower is failing. |
+//! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. |
+//! | 2 | The command line is wrong. |
+//! | 3 | No answer: the server could not be reached, did not answer in time, answered something other than what was asked for, or does not serve `/metrics` on that listener. |
+//!
+//! [`run`] is the whole program, so that it can be run against a live
+//! server without starting a process.
+
+use std::fmt::Write as _;
+use std::io::{self, Read as _, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+/// The exit status when the server answered and all is well.
+const OK: i32 = 0;
+/// The exit status when the server's health report says something is
+/// wrong.
+const UNWELL: i32 = 1;
+/// The exit status for a command line that is wrong.
+const USAGE: i32 = 2;
+/// The exit status when no answer could be had.
+const NO_ANSWER: i32 = 3;
+
+/// The listener asked unless `--addr` says otherwise.
+const DEFAULT_ADDR: &str = "127.0.0.1:8080";
+/// How long the whole exchange may take unless `--timeout` says otherwise.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The largest answer read, head and body together.
+const MAX_RESPONSE: usize = 64 << 20;
+/// The largest head of an answer.
+const MAX_HEAD: usize = 64 << 10;
+/// How deep the health report's JSON may nest.
+const MAX_DEPTH: usize = 32;
+
+const USAGE_LINE: &str =
+    "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats>";
+
+const HELP: &str = "\
+zr-ctl: asks a running zero-rs server how it is, over one of its HTTP listeners.
+
+usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats>
+
+  health     whether every partition is serving (GET /healthz)
+  stats      the counters of every partition and every edge (GET /metrics,
+             served only on the listeners named in metrics_listeners)
+
+  --addr     the listener: 127.0.0.1:8080 unless given; plain HTTP only
+  --timeout  how long to wait for the answer, in seconds: 5 unless given
+  --json     write the answer as JSON
+
+exit status: 0 answered and well; 1 a partition has stopped or a follower is
+failing; 2 a wrong command line; 3 no answer
+";
+
+/// Runs `zr-ctl` with `args`, the command line without the program's name.
+/// The answer goes to `out`, and what went wrong to `err`. Returns the exit
+/// status.
+pub fn run<I>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
+where
+    I: IntoIterator,
+    I::Item: Into<String>,
+{
+    let options = match Options::parse(args.into_iter().map(Into::into)) {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            let _ = out.write_all(HELP.as_bytes());
+            return OK;
+        }
+        Err(why) => {
+            let _ = writeln!(err, "zr-ctl: {why}\n{USAGE_LINE}");
+            return USAGE;
+        }
+    };
+    let answered = match options.command {
+        Command::Health => health(&options),
+        Command::Stats => stats(&options),
+    };
+    match answered {
+        Ok((text, status)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => status,
+            Err(e) => {
+                let _ = writeln!(err, "zr-ctl: could not write the answer: {e}");
+                NO_ANSWER
+            }
+        },
+        Err(why) => {
+            let _ = writeln!(err, "zr-ctl: {why}");
+            NO_ANSWER
+        }
+    }
+}
+
+/// What to ask, and of whom.
+#[derive(Debug)]
+struct Options {
+    /// The listener, as `host:port`.
+    addr: String,
+    timeout: Duration,
+    json: bool,
+    command: Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Health,
+    Stats,
+}
+
+impl Options {
+    /// Reads the command line. `None` means help was asked for.
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
+        let mut addr = DEFAULT_ADDR.to_string();
+        let mut timeout = DEFAULT_TIMEOUT;
+        let mut json = false;
+        let mut command = None;
+        while let Some(arg) = args.next() {
+            // `--name=value` is taken as well as `--name value`.
+            let (name, inline) = match arg.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            match name {
+                "-h" | "--help" | "help" if inline.is_none() => return Ok(None),
+                "--json" if inline.is_none() => json = true,
+                "--addr" => addr = value(name, inline, &mut args)?,
+                "--timeout" => timeout = seconds(&value(name, inline, &mut args)?)?,
+                "health" if command.is_none() => command = Some(Command::Health),
+                "stats" if command.is_none() => command = Some(Command::Stats),
+                _ => return Err(format!("{arg}: not understood")),
+            }
+        }
+        let command = command.ok_or("say what to ask: health or stats")?;
+        Ok(Some(Options {
+            addr: listener(&addr)?,
+            timeout,
+            json,
+            command,
+        }))
+    }
+}
+
+/// The value of an option: what follows its `=`, or else the next argument.
+fn value(
+    name: &str,
+    inline: Option<String>,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    inline
+        .or_else(|| args.next())
+        .ok_or_else(|| format!("{name} needs a value"))
+}
+
+fn seconds(text: &str) -> Result<Duration, String> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds > 0.0 && seconds <= 86_400.0 => Ok(Duration::from_secs_f64(seconds)),
+        _ => Err(format!(
+            "--timeout {text}: give a number of seconds, more than none and at most a day"
+        )),
+    }
+}
+
+/// The `host:port` of a listener given with or without `http://`.
+fn listener(addr: &str) -> Result<String, String> {
+    if addr.starts_with("https://") {
+        return Err(format!(
+            "{addr}: zr-ctl speaks plain HTTP only, so it cannot ask a listener that speaks TLS"
+        ));
+    }
+    let bare = addr.strip_prefix("http://").unwrap_or(addr);
+    let bare = bare.strip_suffix('/').unwrap_or(bare);
+    if bare.is_empty() || bare.contains('/') {
+        return Err(format!("{addr}: give the listener as HOST:PORT"));
+    }
+    Ok(bare.to_string())
+}
+
+/// Asks for the health report and says what it holds.
+fn health(options: &Options) -> Result<(String, i32), String> {
+    let response = get(&options.addr, "/healthz", options.timeout)?;
+    // 503 is an answer too: it is how a server says a partition has
+    // stopped.
+    if response.status != 200 && response.status != 503 {
+        return Err(unexpected(&options.addr, "/healthz", &response));
+    }
+    let text = std::str::from_utf8(&response.body)
+        .map_err(|_| "the health report is not UTF-8 text".to_string())?;
+    let report =
+        Json::parse(text).map_err(|why| format!("the health report is not JSON: {why}"))?;
+    let status = report
+        .get("status")
+        .and_then(Json::as_str)
+        .ok_or("the health report has no status")?;
+    let code = if response.status == 200 && status == "ok" {
+        OK
+    } else {
+        UNWELL
+    };
+    let mut out = String::new();
+    if options.json {
+        out.push_str(text.trim_end());
+        out.push('\n');
+        return Ok((out, code));
+    }
+    let partitions = number_at(&report, "partitions");
+    let noun = if partitions == "1" {
+        "partition"
+    } else {
+        "partitions"
+    };
+    let _ = writeln!(out, "{}: {partitions} {noun}", one_line(status));
+    for stopped in report
+        .get("stopped")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {} has stopped: {}",
+            number_at(stopped, "partition"),
+            text_at(stopped, "reason")
+        );
+    }
+    for failing in report
+        .get("followers")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+    {
+        let _ = writeln!(
+            out,
+            "  partition {}, follower {} is failing: {}",
+            number_at(failing, "partition"),
+            text_at(failing, "follower"),
+            text_at(failing, "error")
+        );
+    }
+    Ok((out, code))
+}
+
+/// The number in field `key` of a report's item, as written, or `?`.
+fn number_at<'a>(item: &'a Json, key: &str) -> &'a str {
+    item.get(key).and_then(Json::as_number).unwrap_or("?")
+}
+
+/// The text in field `key` of a report's item, on one line.
+fn text_at(item: &Json, key: &str) -> String {
+    one_line(item.get(key).and_then(Json::as_str).unwrap_or(""))
+}
+
+/// Asks for the counters and writes them out by partition and by edge.
+fn stats(options: &Options) -> Result<(String, i32), String> {
+    let response = get(&options.addr, "/metrics", options.timeout)?;
+    match response.status {
+        200 => {}
+        404 => {
+            return Err(format!(
+                "{} does not serve /metrics: a server serves it only on the listeners named in \
+                 its metrics_listeners",
+                options.addr
+            ));
+        }
+        _ => return Err(unexpected(&options.addr, "/metrics", &response)),
+    }
+    let text = std::str::from_utf8(&response.body)
+        .map_err(|_| "the metrics are not UTF-8 text".to_string())?;
+    let groups = gather(parse_metrics(text)?);
+    let out = if options.json {
+        groups_json(&groups)
+    } else {
+        groups_text(&groups)
+    };
+    Ok((out, OK))
+}
+
+/// Says that `path` was answered with something other than what was asked
+/// for.
+fn unexpected(addr: &str, path: &str, response: &Response) -> String {
+    let mut why = format!("GET {path} on {addr} answered {}", response.status);
+    let body = String::from_utf8_lossy(&response.body);
+    if let Some(first) = body.lines().next().filter(|line| !line.is_empty()) {
+        let first: String = first.chars().take(200).collect();
+        let _ = write!(why, ": {}", one_line(&first));
+    }
+    why
+}
+
+/// `text` with its line breaks and other control characters made spaces,
+/// so that one item takes one line.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// An answer, as much of it as `zr-ctl` reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Response {
+    status: u16,
+    body: Vec<u8>,
+}
+
+/// Asks `addr` for `path` with one `GET`, on a connection of its own, and
+/// reads the answer. The whole exchange takes at most `timeout`.
+fn get(addr: &str, path: &str, timeout: Duration) -> Result<Response, String> {
+    let deadline = Instant::now() + timeout;
+    let late = || format!("{addr} did not answer GET {path} within {timeout:?}");
+    let mut stream = connect(addr, deadline)?;
+    let _ = stream.set_nodelay(true);
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
+         connection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    let wait = left(deadline).ok_or_else(late)?;
+    stream
+        .set_write_timeout(Some(wait))
+        .map_err(|e| format!("{addr}: {e}"))?;
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return Err(match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => late(),
+            _ => format!("sending the request to {addr}: {e}"),
+        });
+    }
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 << 10];
+    loop {
+        let wait = left(deadline).ok_or_else(late)?;
+        stream
+            .set_read_timeout(Some(wait))
+            .map_err(|e| format!("{addr}: {e}"))?;
+        let n = match stream.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(late());
+            }
+            Err(e) => return Err(format!("reading the answer from {addr}: {e}")),
+        };
+        if n == 0 {
+            // At the end of the connection an answer is whole or wrong.
+            return match parse_response(&buf, true) {
+                Ok(Some(response)) => Ok(response),
+                Ok(None) => Err(format!("{addr}: the answer was cut short")),
+                Err(why) => Err(format!("{addr}: {why}")),
+            };
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_RESPONSE {
+            return Err(format!(
+                "the answer from {addr} is longer than {MAX_RESPONSE} bytes"
+            ));
+        }
+        if let Some(response) =
+            parse_response(&buf, false).map_err(|why| format!("{addr}: {why}"))?
+        {
+            return Ok(response);
+        }
+    }
+}
+
+/// Connects to `addr`, trying each address it resolves to in turn.
+fn connect(addr: &str, deadline: Instant) -> Result<TcpStream, String> {
+    let resolved = addr.to_socket_addrs().map_err(|e| format!("{addr}: {e}"))?;
+    let mut last = None;
+    for to in resolved {
+        let Some(wait) = left(deadline) else {
+            return Err(format!("could not connect to {addr} in time"));
+        };
+        match TcpStream::connect_timeout(&to, wait) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        Some(e) => format!("could not connect to {addr}: {e}"),
+        None => format!("{addr} names no address"),
+    })
+}
+
+/// The time left before `deadline`, if any is.
+fn left(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left)
+}
+
+/// Reads a whole answer from `buf`, or says that it is not all there yet.
+/// `eof` says the connection has ended, so that nothing more will come:
+/// the answer is then whole or wrong.
+fn parse_response(buf: &[u8], eof: bool) -> Result<Option<Response>, String> {
+    let mut rest = buf;
+    loop {
+        let Some(end) = find(rest, b"\r\n\r\n") else {
+            if eof {
+                return Err(if buf.is_empty() {
+                    "the connection was closed without an answer".to_string()
+                } else {
+                    "the connection ended inside the head of the answer".to_string()
+                });
+            }
+            if rest.len() > MAX_HEAD {
+                return Err("the head of the answer is too long".to_string());
+            }
+            return Ok(None);
+        };
+        let head = std::str::from_utf8(&rest[..end])
+            .map_err(|_| "the head of the answer is not text".to_string())?;
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let status = status_of(status_line)
+            .ok_or_else(|| format!("not an HTTP/1 answer: {:?}", one_line(status_line)))?;
+        let mut length = None;
+        let mut chunked = false;
+        for line in lines {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| format!("a header field without a colon: {:?}", one_line(line)))?;
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                let parsed = value.parse::<usize>();
+                length = Some(parsed.map_err(|_| format!("content-length {value:?}"))?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value
+                    .rsplit(',')
+                    .next()
+                    .is_some_and(|last| last.trim().eq_ignore_ascii_case("chunked"));
+            }
+        }
+        let body = &rest[end + 4..];
+        // An interim answer, such as 100 Continue, comes before the real
+        // one.
+        if (100..200).contains(&status) {
+            rest = body;
+            continue;
+        }
+        let body = if chunked {
+            // A chunked body ends with an empty line; until one has come
+            // there is no use reading it.
+            if !eof && !body.ends_with(b"\r\n\r\n") {
+                return Ok(None);
+            }
+            match dechunk(body)? {
+                Some(body) => body,
+                None if eof => {
+                    return Err("the connection ended inside the body of the answer".to_string());
+                }
+                None => return Ok(None),
+            }
+        } else if let Some(length) = length {
+            if body.len() < length {
+                if eof {
+                    return Err("the connection ended inside the body of the answer".to_string());
+                }
+                return Ok(None);
+            }
+            body[..length].to_vec()
+        } else if eof {
+            body.to_vec()
+        } else {
+            return Ok(None);
+        };
+        return Ok(Some(Response { status, body }));
+    }
+}
+
+/// The status code of an HTTP/1 status line.
+fn status_of(line: &str) -> Option<u16> {
+    let mut parts = line.splitn(3, ' ');
+    let version = parts.next()?;
+    let code = parts.next()?;
+    if !version.starts_with("HTTP/1.") || code.len() != 3 {
+        return None;
+    }
+    code.parse().ok().filter(|code| (100..600).contains(code))
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// The content of a chunked body, if all of it is there.
+fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(end) = find(body, b"\r\n") else {
+            return Ok(None);
+        };
+        let line = std::str::from_utf8(&body[..end])
+            .map_err(|_| "a chunk size that is not text".to_string())?;
+        let size = line.split(';').next().unwrap_or_default().trim();
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "a chunk size that is not a number: {:?}",
+                one_line(line)
+            ));
+        }
+        let size = usize::from_str_radix(size, 16)
+            .ok()
+            .filter(|&size| size <= MAX_RESPONSE)
+            .ok_or_else(|| "a chunk larger than an answer may be".to_string())?;
+        body = &body[end + 2..];
+        if size == 0 {
+            // Trailer fields, if there are any, end with an empty line.
+            loop {
+                let Some(end) = find(body, b"\r\n") else {
+                    return Ok(None);
+                };
+                if end == 0 {
+                    return Ok(Some(out));
+                }
+                body = &body[end + 2..];
+            }
+        }
+        if body.len() < size + 2 {
+            return Ok(None);
+        }
+        if &body[size..size + 2] != b"\r\n" {
+            return Err("a chunk does not end where its size says".to_string());
+        }
+        out.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+/// One sample of the Prometheus text format: a name, its labels, and its
+/// value as written.
+#[derive(Debug, PartialEq, Eq)]
+struct Sample {
+    name: String,
+    labels: Vec<(String, String)>,
+    value: String,
+}
+
+/// Reads every sample of a scrape. Comments and blank lines are passed
+/// over; a line that is not a sample is an error.
+fn parse_metrics(text: &str) -> Result<Vec<Sample>, String> {
+    let mut samples = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let number = n + 1;
+        let sample = parse_sample(line)
+            .map_err(|why| format!("line {number} of the metrics: {why}: {line:?}"))?;
+        samples.push(sample);
+    }
+    Ok(samples)
+}
+
+/// Reads one sample line: `name{label="value",...} value [timestamp]`.
+fn parse_sample(line: &str) -> Result<Sample, &'static str> {
+    let name_end = line
+        .find(|c: char| c == '{' || c.is_whitespace())
+        .ok_or("no value")?;
+    let name = &line[..name_end];
+    if !is_name(name, true) {
+        return Err("not a metric name");
+    }
+    let mut rest = &line[name_end..];
+    let mut labels = Vec::new();
+    if let Some(after) = rest.strip_prefix('{') {
+        rest = after;
+        loop {
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix('}') {
+                rest = after;
+                break;
+            }
+            let equals = rest.find('=').ok_or("a label without a value")?;
+            let label = rest[..equals].trim();
+            if !is_name(label, false) {
+                return Err("not a label name");
+            }
+            rest = rest[equals + 1..].trim_start();
+            rest = rest
+                .strip_prefix('"')
+                .ok_or("a label value without quotes")?;
+            let mut value = String::new();
+            let mut chars = rest.char_indices();
+            let end = loop {
+                match chars.next() {
+                    None => return Err("a label value without its closing quote"),
+                    Some((at, '"')) => break at,
+                    Some((_, '\\')) => match chars.next() {
+                        Some((_, 'n')) => value.push('\n'),
+                        Some((_, '\\')) => value.push('\\'),
+                        Some((_, '"')) => value.push('"'),
+                        _ => return Err("an unknown escape in a label value"),
+                    },
+                    Some((_, c)) => value.push(c),
+                }
+            };
+            labels.push((label.to_string(), value));
+            rest = rest[end + 1..].trim_start();
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after;
+            } else if !rest.starts_with('}') {
+                return Err("labels not parted by commas");
+            }
+        }
+    }
+    let mut fields = rest.split_whitespace();
+    let value = fields.next().ok_or("no value")?;
+    if value.parse::<f64>().is_err() {
+        return Err("a value that is not a number");
+    }
+    if let Some(timestamp) = fields.next()
+        && timestamp.parse::<i64>().is_err()
+    {
+        return Err("something after the value that is not a timestamp");
+    }
+    if fields.next().is_some() {
+        return Err("more after the timestamp");
+    }
+    Ok(Sample {
+        name: name.to_string(),
+        labels,
+        value: value.to_string(),
+    })
+}
+
+/// Whether `name` is a metric name, or with `metric` false a label name.
+fn is_name(name: &str, metric: bool) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_' || (metric && c == ':');
+    name.chars().next().is_some_and(|c| !c.is_ascii_digit()) && name.chars().all(allowed)
+}
+
+/// What a group of samples is about, in the order they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum About {
+    Partition,
+    Edge,
+    Server,
+}
+
+impl About {
+    /// The label that says which partition or which edge.
+    fn label(self) -> Option<&'static str> {
+        match self {
+            About::Partition => Some("partition"),
+            About::Edge => Some("edge"),
+            About::Server => None,
+        }
+    }
+}
+
+/// The samples about one partition, one edge, or the server as a whole.
+#[derive(Debug)]
+struct Group {
+    about: About,
+    /// The partition's or the edge's number, as labelled. Empty for the
+    /// server.
+    id: String,
+    /// By short name, in the order the server wrote them.
+    figures: Vec<(String, Figure)>,
+}
+
+/// A figure: one value, or values by their other labels.
+#[derive(Debug, PartialEq, Eq)]
+enum Figure {
+    One(String),
+    By(Vec<(String, String)>),
+}
+
+/// Puts samples together by partition, by edge, and for the server. A
+/// sample's short name is its name less `zr_partition_`, `zr_edge_` or
+/// `zr_` and less `_total`: `zr_partition_queue_refused_total` is
+/// `queue_refused` of its partition. Labels other than the partition or
+/// the edge tell apart the values of one figure.
+fn gather(samples: Vec<Sample>) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    for sample in samples {
+        let found = |key: &str| {
+            sample
+                .labels
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let (about, id, prefix) = match (found("partition"), found("edge")) {
+            (Some(id), _) => (About::Partition, id, "zr_partition_"),
+            (None, Some(id)) => (About::Edge, id, "zr_edge_"),
+            (None, None) => (About::Server, String::new(), "zr_"),
+        };
+        let name = sample
+            .name
+            .strip_prefix(prefix)
+            .or_else(|| sample.name.strip_prefix("zr_"))
+            .unwrap_or(&sample.name);
+        let name = name.strip_suffix("_total").unwrap_or(name).to_string();
+        let by: Vec<&str> = sample
+            .labels
+            .iter()
+            .filter(|(k, _)| Some(k.as_str()) != about.label())
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let by = (!by.is_empty()).then(|| by.join(","));
+        let at = match groups.iter().position(|g| g.about == about && g.id == id) {
+            Some(at) => at,
+            None => {
+                groups.push(Group {
+                    about,
+                    id,
+                    figures: Vec::new(),
+                });
+                groups.len() - 1
+            }
+        };
+        let figures = &mut groups[at].figures;
+        let value = sample.value;
+        match (figures.iter().position(|(n, _)| *n == name), by) {
+            (Some(at), Some(by)) => match &mut figures[at].1 {
+                Figure::By(values) => values.push((by, value)),
+                figure => *figure = Figure::By(vec![(by, value)]),
+            },
+            (Some(at), None) => figures[at].1 = Figure::One(value),
+            (None, Some(by)) => figures.push((name, Figure::By(vec![(by, value)]))),
+            (None, None) => figures.push((name, Figure::One(value))),
+        }
+    }
+    let number = |id: &str| id.parse::<u64>().unwrap_or(u64::MAX);
+    groups.sort_by(|a, b| (a.about, number(&a.id), &a.id).cmp(&(b.about, number(&b.id), &b.id)));
+    groups
+}
+
+/// The groups as text, one figure to a line.
+fn groups_text(groups: &[Group]) -> String {
+    let width = groups
+        .iter()
+        .flat_map(|g| &g.figures)
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for group in groups {
+        let _ = match group.about {
+            About::Partition => writeln!(out, "partition {}", one_line(&group.id)),
+            About::Edge => writeln!(out, "edge {}", one_line(&group.id)),
+            About::Server => writeln!(out, "server"),
+        };
+        for (name, figure) in &group.figures {
+            let _ = write!(out, "  {name:<width$}  ");
+            match figure {
+                Figure::One(value) => out.push_str(value),
+                Figure::By(values) => {
+                    for (i, (by, value)) in values.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str("  ");
+                        }
+                        let _ = write!(out, "{} {value}", one_line(by));
+                    }
+                }
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The groups as one line of JSON:
+/// `{"partitions":[{"partition":0,...}],"edges":[{"edge":0,...}],"server":{...}}`.
+fn groups_json(groups: &[Group]) -> String {
+    let mut out = String::from("{\"partitions\":[");
+    groups_of(&mut out, groups, About::Partition);
+    out.push_str("],\"edges\":[");
+    groups_of(&mut out, groups, About::Edge);
+    out.push_str("],\"server\":");
+    match groups.iter().find(|g| g.about == About::Server) {
+        Some(group) => group_json(&mut out, group),
+        None => out.push_str("{}"),
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn groups_of(out: &mut String, groups: &[Group], about: About) {
+    for (i, group) in groups.iter().filter(|g| g.about == about).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        group_json(out, group);
+    }
+}
+
+fn group_json(out: &mut String, group: &Group) {
+    out.push('{');
+    let mut first = true;
+    if let Some(label) = group.about.label() {
+        json_string(out, label);
+        out.push(':');
+        json_number(out, &group.id);
+        first = false;
+    }
+    for (name, figure) in &group.figures {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        json_string(out, name);
+        out.push(':');
+        match figure {
+            Figure::One(value) => json_number(out, value),
+            Figure::By(values) => {
+                out.push('{');
+                for (i, (by, value)) in values.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    json_string(out, by);
+                    out.push(':');
+                    json_number(out, value);
+                }
+                out.push('}');
+            }
+        }
+    }
+    out.push('}');
+}
+
+/// Writes a value as a JSON number, or as a string where JSON has no
+/// number for it, as for NaN and the infinities.
+fn json_number(out: &mut String, value: &str) {
+    if let Ok(n) = value.parse::<u64>() {
+        let _ = write!(out, "{n}");
+    } else if let Ok(n) = value.parse::<i64>() {
+        let _ = write!(out, "{n}");
+    } else if let Ok(n) = value.parse::<f64>()
+        && n.is_finite()
+    {
+        let _ = write!(out, "{n}");
+    } else {
+        json_string(out, value);
+    }
+}
+
+fn json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// A JSON value, as much as reading a health report needs. A number is
+/// kept as it was written.
+#[derive(Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Result<Json, String> {
+        let mut reader = JsonReader {
+            bytes: text.as_bytes(),
+            at: 0,
+        };
+        let value = reader.value(0)?;
+        reader.space();
+        if reader.at != reader.bytes.len() {
+            return Err(format!("something follows the value at byte {}", reader.at));
+        }
+        Ok(value)
+    }
+
+    /// The field `key` of an object.
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn as_number(&self) -> Option<&str> {
+        match self {
+            Json::Number(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Json]> {
+        match self {
+            Json::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl JsonReader<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    /// Takes `byte` if it comes next, after any space.
+    fn eat(&mut self, byte: u8) -> bool {
+        self.space();
+        let found = self.peek() == Some(byte);
+        if found {
+            self.at += 1;
+        }
+        found
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), String> {
+        if self.eat(byte) {
+            Ok(())
+        } else {
+            Err(format!("expected {:?} at byte {}", byte as char, self.at))
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_DEPTH {
+            return Err("nested too deeply".to_string());
+        }
+        self.space();
+        match self.peek() {
+            Some(b'{') => {
+                self.at += 1;
+                let mut fields = Vec::new();
+                if self.eat(b'}') {
+                    return Ok(Json::Object(fields));
+                }
+                loop {
+                    self.space();
+                    let key = self.string()?;
+                    self.expect(b':')?;
+                    fields.push((key, self.value(depth + 1)?));
+                    if !self.eat(b',') {
+                        self.expect(b'}')?;
+                        return Ok(Json::Object(fields));
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = Vec::new();
+                if self.eat(b']') {
+                    return Ok(Json::Array(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if !self.eat(b',') {
+                        self.expect(b']')?;
+                        return Ok(Json::Array(items));
+                    }
+                }
+            }
+            Some(b'"') => Ok(Json::String(self.string()?)),
+            Some(b't') => self.word("true", Json::Bool(true)),
+            Some(b'f') => self.word("false", Json::Bool(false)),
+            Some(b'n') => self.word("null", Json::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(_) => Err(format!("no value at byte {}", self.at)),
+            None => Err("the text ends before its value does".to_string()),
+        }
+    }
+
+    fn word(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        if self.bytes[self.at..].starts_with(word.as_bytes()) {
+            self.at += word.len();
+            Ok(value)
+        } else {
+            Err(format!("no value at byte {}", self.at))
+        }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        let digits = |reader: &mut Self| {
+            let from = reader.at;
+            while matches!(reader.peek(), Some(b'0'..=b'9')) {
+                reader.at += 1;
+            }
+            reader.at > from
+        };
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        let mut whole = digits(self);
+        if whole && self.peek() == Some(b'.') {
+            self.at += 1;
+            whole = digits(self);
+        }
+        if whole && matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            whole = digits(self);
+        }
+        if !whole {
+            return Err(format!("a number cut short at byte {}", self.at));
+        }
+        // Only ASCII was taken, so the slice is text.
+        let text = String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned();
+        Ok(Json::Number(text))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected a string at byte {}", self.at));
+        }
+        self.at += 1;
+        let mut out = String::new();
+        loop {
+            let start = self.at;
+            while let Some(b) = self.peek() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    break;
+                }
+                self.at += 1;
+            }
+            // The run stops only at ASCII, so it ends on a character
+            // boundary of the text.
+            out.push_str(&String::from_utf8_lossy(&self.bytes[start..self.at]));
+            match self.peek() {
+                Some(b'"') => {
+                    self.at += 1;
+                    return Ok(out);
+                }
+                Some(b'\\') => {
+                    self.at += 1;
+                    let escaped = self.peek();
+                    self.at += 1;
+                    let c = match escaped {
+                        Some(b'"') => '"',
+                        Some(b'\\') => '\\',
+                        Some(b'/') => '/',
+                        Some(b'b') => '\u{8}',
+                        Some(b'f') => '\u{c}',
+                        Some(b'n') => '\n',
+                        Some(b'r') => '\r',
+                        Some(b't') => '\t',
+                        Some(b'u') => self.unicode()?,
+                        _ => return Err(format!("an unknown escape at byte {}", self.at - 1)),
+                    };
+                    out.push(c);
+                }
+                Some(_) => {
+                    return Err(format!(
+                        "a control character in a string at byte {}",
+                        self.at
+                    ));
+                }
+                None => return Err("a string without its closing quote".to_string()),
+            }
+        }
+    }
+
+    /// The character of a `\u` escape, whose `\u` has been read. A
+    /// surrogate pair makes one character; a lone surrogate becomes U+FFFD.
+    fn unicode(&mut self) -> Result<char, String> {
+        let first = self.hex4()?;
+        if (0xd800..0xdc00).contains(&first) && self.bytes[self.at..].starts_with(b"\\u") {
+            let mark = self.at;
+            self.at += 2;
+            let second = self.hex4()?;
+            if (0xdc00..0xe000).contains(&second) {
+                let code = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                return Ok(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            self.at = mark;
+        }
+        Ok(char::from_u32(first).unwrap_or('\u{fffd}'))
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let digits = self
+            .bytes
+            .get(self.at..self.at + 4)
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .ok_or_else(|| format!("a \\u escape without four hex digits at byte {}", self.at))?;
+        let mut code = 0;
+        for &digit in digits {
+            code = code * 16 + (digit as char).to_digit(16).unwrap_or(0);
+        }
+        self.at += 4;
+        Ok(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Result<Option<Options>, String> {
+        Options::parse(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn the_command_line_is_read_in_either_form() {
+        let read = options(&[
+            "--addr",
+            "http://10.0.0.1:9090/",
+            "--timeout=0.5",
+            "--json",
+            "stats",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(read.addr, "10.0.0.1:9090");
+        assert_eq!(read.timeout, Duration::from_millis(500));
+        assert!(read.json);
+        assert_eq!(read.command, Command::Stats);
+
+        let read = options(&["health"]).unwrap().unwrap();
+        assert_eq!(read.addr, DEFAULT_ADDR);
+        assert_eq!(read.timeout, DEFAULT_TIMEOUT);
+        assert!(!read.json);
+        assert_eq!(read.command, Command::Health);
+
+        assert!(options(&["--help"]).unwrap().is_none());
+        for wrong in [
+            &[][..],
+            &["health", "stats"],
+            &["status"],
+            &["--addr"],
+            &["--timeout", "0", "health"],
+            &["--timeout", "soon", "health"],
+            &["--addr", "https://127.0.0.1:8443", "health"],
+            &["--addr", "127.0.0.1:8080/metrics", "stats"],
+            &["--json=yes", "stats"],
+        ] {
+            assert!(options(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_is_read_once_it_is_whole() {
+        let whole = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+        for cut in 0..whole.len() {
+            assert_eq!(parse_response(&whole[..cut], false), Ok(None), "{cut}");
+            assert!(parse_response(&whole[..cut], true).is_err(), "{cut}");
+        }
+        let answer = Response {
+            status: 200,
+            body: b"hello".to_vec(),
+        };
+        assert_eq!(parse_response(whole, false), Ok(Some(answer)));
+
+        // Without a length, the body runs to the end of the connection,
+        // and an interim answer comes before the real one.
+        let open = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.0 503 Service Unavailable\r\n\r\ndown";
+        assert_eq!(parse_response(open, false), Ok(None));
+        let answer = Response {
+            status: 503,
+            body: b"down".to_vec(),
+        };
+        assert_eq!(parse_response(open, true), Ok(Some(answer)));
+
+        for wrong in [
+            &b"SSH-2.0-OpenSSH\r\n\r\n"[..],
+            b"HTTP/1.1 2000 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nno colon\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+        ] {
+            assert!(parse_response(wrong, true).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_chunked_body_is_put_together() {
+        let whole = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                      5;name=value\r\nhello\r\n7\r\n, world\r\n0\r\ntrailer: yes\r\n\r\n";
+        let answer = Response {
+            status: 200,
+            body: b"hello, world".to_vec(),
+        };
+        assert_eq!(parse_response(whole, false), Ok(Some(answer)));
+        for cut in 0..whole.len() {
+            assert_eq!(parse_response(&whole[..cut], false), Ok(None), "{cut}");
+        }
+        assert!(dechunk(b"5\r\nhello!\r\n0\r\n\r\n").is_err());
+        assert!(dechunk(b"x\r\n").is_err());
+        assert!(dechunk(b"ffffffffffffffffff\r\n").is_err());
+    }
+
+    #[test]
+    fn samples_are_read_with_their_labels() {
+        let text = "# HELP zr_up Whether it is up.\n# TYPE zr_up gauge\n\nzr_up 1\n\
+                    zr_odd{path=\"a\\\"b\\\\c\\nd\", kind = \"x\",} -2.5 1700000000000\n";
+        let samples = parse_metrics(text).unwrap();
+        assert_eq!(
+            samples,
+            [
+                Sample {
+                    name: "zr_up".into(),
+                    labels: vec![],
+                    value: "1".into(),
+                },
+                Sample {
+                    name: "zr_odd".into(),
+                    labels: vec![
+                        ("path".into(), "a\"b\\c\nd".into()),
+                        ("kind".into(), "x".into())
+                    ],
+                    value: "-2.5".into(),
+                },
+            ]
+        );
+        for wrong in [
+            "zr_up",
+            "zr_up one",
+            "1zr 1",
+            "zr_up{a=\"b\" 1",
+            "zr_up{a=b} 1",
+            "zr_up{a=\"b\"c=\"d\"} 1",
+            "zr_up{a=\"\\x\"} 1",
+            "zr_up 1 soon",
+            "zr_up 1 2 3",
+        ] {
+            assert!(parse_metrics(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn samples_are_gathered_by_partition_and_by_edge() {
+        let text = "zr_partition_queued{partition=\"1\"} 3\n\
+                    zr_partition_queued{partition=\"0\"} 8\n\
+                    zr_partition_queue_refused_total{partition=\"0\"} 5\n\
+                    zr_edge_open{edge=\"0\",protocol=\"h1\"} 2\n\
+                    zr_edge_open{edge=\"0\",protocol=\"ws\"} 1\n\
+                    zr_gateway_refused_total{edge=\"0\",reason=\"backend\"} 4\n\
+                    zr_memory_held_bytes 4096\n\
+                    zr_odd NaN\n";
+        let groups = gather(parse_metrics(text).unwrap());
+        assert_eq!(
+            groups_json(&groups),
+            "{\"partitions\":[{\"partition\":0,\"queued\":8,\"queue_refused\":5},\
+             {\"partition\":1,\"queued\":3}],\
+             \"edges\":[{\"edge\":0,\"open\":{\"h1\":2,\"ws\":1},\"gateway_refused\":{\"backend\":4}}],\
+             \"server\":{\"memory_held_bytes\":4096,\"odd\":\"NaN\"}}\n"
+        );
+        assert_eq!(
+            groups_text(&groups),
+            "partition 0\n  queued             8\n  queue_refused      5\n\
+             partition 1\n  queued             3\n\
+             edge 0\n  open               h1 2  ws 1\n  gateway_refused    backend 4\n\
+             server\n  memory_held_bytes  4096\n  odd                NaN\n"
+        );
+    }
+
+    #[test]
+    fn a_health_report_is_read_as_json() {
+        let text = r#" {"status":"stopped","partitions":4,"stopped":[{"partition":2,
+            "reason":"the log \"failed\"\n\u00e9\ud83d\ude00\/"}],"followers":[],"x":[true,false,null,-1.5e3]} "#;
+        let report = Json::parse(text).unwrap();
+        assert_eq!(report.get("status").and_then(Json::as_str), Some("stopped"));
+        assert_eq!(
+            report.get("partitions").and_then(Json::as_number),
+            Some("4")
+        );
+        let stopped = report.get("stopped").and_then(Json::as_array).unwrap();
+        assert_eq!(
+            stopped[0].get("reason").and_then(Json::as_str),
+            Some("the log \"failed\"\n\u{e9}\u{1f600}/")
+        );
+        assert_eq!(
+            report.get("x"),
+            Some(&Json::Array(vec![
+                Json::Bool(true),
+                Json::Bool(false),
+                Json::Null,
+                Json::Number("-1.5e3".into())
+            ]))
+        );
+        for wrong in [
+            "",
+            "{",
+            "{\"a\":}",
+            "{\"a\":1,}",
+            "[1 2]",
+            "\"\\q\"",
+            "\"\\u12\"",
+            "\"a\nb\"",
+            "-",
+            "1.",
+            "{} {}",
+        ] {
+            assert!(Json::parse(wrong).is_err(), "{wrong:?}");
+        }
+        let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);
+        assert!(Json::parse(&deep).is_err());
+    }
+}
