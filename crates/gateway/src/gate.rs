@@ -13,7 +13,9 @@
 //!    so only a check can set them;
 //! 5. a position to read after, or to catch a subscription up from, must
 //!    come from the partition that owns the key;
-//! 6. the backend, which queues the message for its partition.
+//! 6. for a subscribe, room in the server's budget for the keys the
+//!    subscription keeps;
+//! 7. the backend, which queues the message for its partition.
 //!
 //! A request to store or load a blob passes the size limits, the
 //! connection's bookkeeping and the check slots too, as a command named
@@ -30,7 +32,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
-use crate::budget::Budget;
+use crate::budget::{Budget, Charge};
 use crate::carrier::{Dispatch, SharedCredential};
 use crate::check::{CheckCtx, Checks, Verdict};
 use crate::conn::ConnInfo;
@@ -128,17 +130,53 @@ pub struct GatewayStats {
 }
 
 /// One subscription a connection holds.
+///
+/// Its keys are kept in buffers of their own length. The key a message
+/// arrives with is a part of the frame the message came in, and keeping
+/// that would keep the whole frame, payload and all, for as long as the
+/// subscription lasts (DX11005).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sub {
     /// The key it was made with, after the checks: a tenant check may have
     /// put the tenant in front of it.
     key: Bytes,
-    /// The key the client sent. The client ends the subscription with it,
-    /// and pushes and lag notices name it.
-    sent: Bytes,
+    /// The key the client sent, if a check changed it: see [`Sub::sent`].
+    changed: Option<Bytes>,
     /// An unsubscribe for it has been queued and not answered yet.
     ending: bool,
 }
+
+impl Sub {
+    /// A subscription made with `key`, by a client that sent `sent`.
+    fn new(key: &[u8], sent: &[u8]) -> Sub {
+        Sub {
+            key: Bytes::copy_from_slice(key),
+            changed: (sent != key).then(|| Bytes::copy_from_slice(sent)),
+            ending: false,
+        }
+    }
+
+    /// The key the client sent. The client ends the subscription with it,
+    /// and pushes and lag notices name it.
+    fn sent(&self) -> &Bytes {
+        self.changed.as_ref().unwrap_or(&self.key)
+    }
+
+    /// The bytes a subscription with these keys holds for as long as it
+    /// lasts, which the server's budget is charged.
+    fn held(key: &[u8], sent: &[u8]) -> usize {
+        match sent == key {
+            true => key.len(),
+            false => key.len() + sent.len(),
+        }
+    }
+}
+
+/// How long a client whose subscribe the budget had no room for is asked to
+/// wait before it tries again, in milliseconds. Room comes back as other
+/// subscriptions end and other connections are read, neither of which is
+/// quick.
+const NO_ROOM_RETRY_MS: u32 = 100;
 
 /// The refusal of a request sent under the id of a subscription the
 /// connection holds.
@@ -150,12 +188,19 @@ fn id_in_use() -> Refusal {
 }
 
 /// What the gateway keeps for one connection.
-#[derive(Clone, Debug)]
+///
+/// The keys of the subscriptions it holds are charged to the budget the
+/// gateway was given, and go back as each subscription ends, when the
+/// connection is closed, and when this is dropped.
+#[derive(Debug)]
 pub struct ConnState {
     info: ConnInfo,
     subs: BTreeMap<RequestId, Sub>,
     in_flight: usize,
     closed: bool,
+    /// What is taken from the server's budget for the keys of the
+    /// subscriptions.
+    held: Charge,
 }
 
 impl ConnState {
@@ -166,7 +211,17 @@ impl ConnState {
             subs: BTreeMap::new(),
             in_flight: 0,
             closed: false,
+            held: Charge::new(),
         }
+    }
+
+    /// Ends a subscription, if the connection holds it, and gives back what
+    /// its keys took from the budget.
+    fn end(&mut self, request: RequestId) -> Option<Sub> {
+        let sub = self.subs.remove(&request)?;
+        let held = Sub::held(&sub.key, sub.sent());
+        self.held.shrink(self.held.bytes().saturating_sub(held));
+        Some(sub)
     }
 
     /// What is known about the connection.
@@ -228,7 +283,9 @@ impl<B: Backend> Gateway<B> {
     }
 
     /// Gives the carriers `budget` to charge what their connections hold,
-    /// usually a budget every edge of the server shares.
+    /// usually a budget every edge of the server shares. The gateway
+    /// charges it too, for the keys of the subscriptions each connection
+    /// holds.
     pub fn with_budget(mut self, budget: Budget) -> Gateway<B> {
         self.budget = budget;
         self
@@ -303,7 +360,7 @@ impl<B: Backend> Gateway<B> {
         if let Reply::Push { topic, .. } | Reply::Lagged { topic, .. } = &mut out.reply
             && *topic == sub.key
         {
-            *topic = sub.sent.clone();
+            *topic = sub.sent().clone();
         }
         let ends = match &out.reply {
             Reply::Lagged { .. } | Reply::Refused(_) => true,
@@ -318,7 +375,7 @@ impl<B: Backend> Gateway<B> {
             | Reply::Blob { .. } => false,
         };
         if ends
-            && let Some(sub) = state.subs.remove(&out.request)
+            && let Some(sub) = state.end(out.request)
             && matches!(out.reply, Reply::Refused(_))
             && !sub.ending
         {
@@ -348,7 +405,7 @@ impl<B: Backend> Gateway<B> {
         match state.subs.get(&request) {
             Some(sub) if sub.ending => None,
             Some(_) => {
-                state.subs.remove(&request);
+                state.end(request);
                 Some(Outbound {
                     request,
                     reply: Reply::Refused(refusal),
@@ -371,6 +428,7 @@ impl<B: Backend> Gateway<B> {
         for (request, sub) in std::mem::take(&mut state.subs) {
             self.backend.drop_subscription(id, request, sub.key);
         }
+        state.held.shrink(0);
     }
 
     fn refuse_size(&mut self, what: &str, len: usize, max: usize) -> Result<(), Refusal> {
@@ -432,7 +490,7 @@ impl<B: Backend> Gateway<B> {
                         "this connection holds no subscription with that request id",
                     ));
                 }
-                Some(sub) if sub.sent != message.key => {
+                Some(sub) if *sub.sent() != message.key => {
                     self.stats.bookkeeping += 1;
                     return Err(Refusal::new(
                         RefusalCode::BadMessage,
@@ -523,7 +581,22 @@ impl<B: Backend> Gateway<B> {
         let kind = message.kind;
         let request = message.request;
         let key = message.key.clone();
+        // A subscription lasts as long as the client likes, so what is kept
+        // for it is charged to the server's budget, and a subscribe the
+        // budget has no room for is refused before anything is queued
+        // (DX11005).
+        let held = match kind {
+            Kind::Subscribe => Sub::held(&key, &sent),
+            _ => 0,
+        };
+        if held > 0 && !state.held.hold(&self.budget, state.held.bytes() + held) {
+            self.stats.bookkeeping += 1;
+            let mut refusal = Refusal::overloaded(NO_ROOM_RETRY_MS);
+            refusal.detail = "the server has no room to keep another subscription".into();
+            return Err(refusal);
+        }
         if let Err(refusal) = self.backend.route(state.info.id, message) {
+            state.held.shrink(state.held.bytes() - held);
             self.stats.backend += 1;
             return Err(refusal);
         }
@@ -534,12 +607,7 @@ impl<B: Backend> Gateway<B> {
         state.in_flight += 1;
         match kind {
             Kind::Subscribe => {
-                let sub = Sub {
-                    key,
-                    sent,
-                    ending: false,
-                };
-                state.subs.insert(request, sub);
+                state.subs.insert(request, Sub::new(&key, &sent));
             }
             Kind::Unsubscribe => {
                 if let Some(sub) = state.subs.get_mut(&request) {
@@ -678,7 +746,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     }
 
     fn drop_subscription(&mut self, request: RequestId) {
-        if let Some(sub) = self.state.subs.remove(&request) {
+        if let Some(sub) = self.state.end(request) {
             let id = self.state.info.id;
             self.gateway.backend.drop_subscription(id, request, sub.key);
         }

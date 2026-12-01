@@ -835,6 +835,9 @@ impl Edge {
             "{}: the carrier is not done after the connection closed",
             self.name
         );
+        // The gateway gives back what the connection's subscriptions held,
+        // which leaves what the carrier holds.
+        self.gateway.closed(&mut self.state);
         assert_eq!(
             self.budget.used(),
             0,
@@ -842,7 +845,6 @@ impl Edge {
             self.name
         );
         drop(carrier);
-        self.gateway.closed(&mut self.state);
         assert_eq!(
             self.budget.used(),
             0,
