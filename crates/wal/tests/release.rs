@@ -344,6 +344,32 @@ fn a_hole_between_segments_that_hold_records_is_reported_as_before() {
 }
 
 #[test]
+fn a_log_that_has_stopped_releases_nothing_and_makes_no_call() {
+    let (disk, clock) = sim(1);
+    let (mut wal, mut count) = filled(&disk, &clock, 22);
+    let asked = Lsn(count - 5);
+    let segments = wal.segments();
+    // An append fails, and the log stops.
+    disk.fail_next_syncs_in(DIR, 1);
+    assert!(append_next(&mut wal, &clock, &mut count).is_err());
+    // A release writes and syncs files of the log, and nothing of a log
+    // that has stopped is written or synced before it is opened again.
+    let calls = disk.stats_in(DIR);
+    assert!(wal.release_before(asked).is_err());
+    assert_eq!(disk.stats_in(DIR), calls);
+    assert_eq!(wal.segments(), segments);
+    assert_eq!(wal.first(), Lsn(1));
+    drop(wal);
+    disk.crash();
+    // Opened again, it releases as it was asked.
+    let mut wal = whole(&disk, count, Lsn(1)).unwrap();
+    wal.release_before(asked).unwrap();
+    assert!(wal.segments() < segments);
+    assert!(wal.first() > Lsn(1) && wal.first() <= asked);
+    holds(&wal, count).unwrap();
+}
+
+#[test]
 fn a_reader_in_a_segment_that_is_released_under_it_never_reports_damage() {
     for seed in 0..40 {
         let (disk, clock) = sim(seed);

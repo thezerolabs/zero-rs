@@ -1,7 +1,7 @@
 //! The writer, and opening a log after a crash.
 
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -59,6 +59,10 @@ pub(crate) struct Shared {
     pub durable: AtomicU64,
     /// The highest sequence number of a segment whose header is durable.
     pub headed: AtomicU64,
+    /// Whether the writer has stopped, after a write or a sync of the log
+    /// failed. Nothing of a log that has stopped is written or synced
+    /// before it is opened again, by a release either (DX11323).
+    pub halted: AtomicBool,
     /// The segments in use, oldest first. The last one is being written.
     segments: Mutex<Vec<SegInfo>>,
     /// Held by a release from its start to its end, so that there is one at
@@ -101,6 +105,13 @@ impl Shared {
             return Err(LogError::Io(io::Error::other(
                 "a sync failed while a segment was released: \
                  the log releases nothing more until it is opened again",
+            )));
+        }
+        if self.halted.load(Ordering::Acquire) {
+            // A release writes and syncs files of the log, and a log that
+            // has stopped is left as it is.
+            return Err(LogError::Io(io::Error::other(
+                "the log has stopped: it releases nothing until it is opened again",
             )));
         }
         let mut removed = false;
@@ -1008,6 +1019,7 @@ impl Wal {
             // the one a new log's first segment was just given, whether or
             // not the first append writes it again.
             headed: AtomicU64::new(active.seq),
+            halted: AtomicBool::new(false),
             segments: Mutex::new(valid),
             release_stopped: Mutex::new(false),
         });
@@ -1245,6 +1257,7 @@ impl Wal {
             });
             if let Err(e) = self.roll_on() {
                 self.stopped = true;
+                self.shared.halted.store(true, Ordering::Release);
                 self.in_flight = None;
                 return Err(e);
             }
@@ -1279,6 +1292,7 @@ impl Wal {
         );
         if let Err(e) = self.active.file.begin_write_sync(at, buf) {
             self.stopped = true;
+            self.shared.halted.store(true, Ordering::Release);
             return Err(LogError::Io(e));
         }
         self.in_flight = Some(InFlight {
@@ -1326,6 +1340,7 @@ impl Log for Wal {
         if rolling {
             if let Err(e) = self.roll_on() {
                 self.stopped = true;
+                self.shared.halted.store(true, Ordering::Release);
                 self.in_flight = None;
                 return Some(Err(e));
             }
@@ -1353,6 +1368,7 @@ impl Log for Wal {
                 // The batch may or may not be on disk. Nothing more is
                 // written, and above all nothing is synced again.
                 self.stopped = true;
+                self.shared.halted.store(true, Ordering::Release);
                 Some(Err(LogError::Io(e)))
             }
         }
