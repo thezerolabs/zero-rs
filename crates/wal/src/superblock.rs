@@ -16,6 +16,11 @@ const NEW_NAME: &str = "superblock.new";
 /// was or as it was written, never a mixture.
 const COPY: usize = 512;
 const MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
+/// The magic of a copy that records a released log: format version 2.
+const MAGIC_RELEASED: [u8; 8] = *b"ZRSUP\0\0\x02";
+/// The magic of a copy written by a replica that is recovering: format
+/// version 3.
+const MAGIC_RECOVERING: [u8; 8] = *b"ZRSUP\0\0\x03";
 /// Where the checksum of a copy lies.
 const CRC_AT: usize = COPY - 4;
 
@@ -36,6 +41,26 @@ pub struct SuperblockState {
     /// The chain hash of the log at `commit_lsn`: that of the batch whose
     /// last record it is.
     pub commit_chain_hash: u64,
+    /// The last position the replica released: its log starts after it.
+    /// 0 when nothing was released.
+    pub base: Lsn,
+    /// The chain hash of the log at `base`: the parent of the first batch
+    /// kept. 0 when nothing was released.
+    pub base_chain_hash: u64,
+    /// Whether the replica is recovering: it lost what it knew of the views
+    /// it took part in, with its disk or with a superblock it could not
+    /// trust, and has not yet caught up with a primary since. Such a state
+    /// says only where the log starts, at `base`; its views and commit point
+    /// say nothing, and a replica that starts from it recovers first.
+    pub recovering: bool,
+}
+
+impl SuperblockState {
+    /// Whether the state records a released log, which only format
+    /// version 2 can hold.
+    fn released(&self) -> bool {
+        self.base != Lsn::ZERO || self.base_chain_hash != 0
+    }
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -51,7 +76,13 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 /// The bytes of the copy of `state` at `generation`.
 fn encode(generation: u64, state: &SuperblockState) -> [u8; COPY] {
     let mut b = [0u8; COPY];
-    b[0..8].copy_from_slice(&MAGIC);
+    b[0..8].copy_from_slice(if state.recovering {
+        &MAGIC_RECOVERING
+    } else if state.released() {
+        &MAGIC_RELEASED
+    } else {
+        &MAGIC
+    });
     b[8..16].copy_from_slice(&generation.to_le_bytes());
     b[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
     b[24..28].copy_from_slice(&state.partition.to_le_bytes());
@@ -59,6 +90,10 @@ fn encode(generation: u64, state: &SuperblockState) -> [u8; COPY] {
     b[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
     b[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
     b[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
+    if state.released() || state.recovering {
+        b[64..72].copy_from_slice(&state.base.0.to_le_bytes());
+        b[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
+    }
     let crc = crc32c(&b[..CRC_AT]);
     b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
     b
@@ -68,11 +103,18 @@ fn encode(generation: u64, state: &SuperblockState) -> [u8; COPY] {
 /// the copy of generation `g` is copy `g % 2`, and one found in the other
 /// place was not written there.
 fn decode(b: &[u8], slot: u64) -> Option<(u64, SuperblockState)> {
-    if b[0..8] != MAGIC || crc32c(&b[..CRC_AT]) != u32_at(b, CRC_AT) {
+    let (released, recovering) = match b[0..8].try_into() {
+        Ok(MAGIC) => (false, false),
+        Ok(MAGIC_RELEASED) => (true, false),
+        Ok(MAGIC_RECOVERING) => (true, true),
+        _ => return None,
+    };
+    if crc32c(&b[..CRC_AT]) != u32_at(b, CRC_AT) {
         return None;
     }
-    // Bytes this version does not know the meaning of.
-    if b[28..32].iter().chain(&b[64..CRC_AT]).any(|x| *x != 0) {
+    // Bytes the copy's version does not give a meaning to.
+    let known = if released { 80 } else { 64 };
+    if b[28..32].iter().chain(&b[known..CRC_AT]).any(|x| *x != 0) {
         return None;
     }
     let generation = u64_at(b, 8);
@@ -86,7 +128,15 @@ fn decode(b: &[u8], slot: u64) -> Option<(u64, SuperblockState)> {
         voted_view: u64_at(b, 40),
         commit_lsn: Lsn(u64_at(b, 48)),
         commit_chain_hash: u64_at(b, 56),
+        base: Lsn(if released { u64_at(b, 64) } else { 0 }),
+        base_chain_hash: if released { u64_at(b, 72) } else { 0 },
+        recovering,
     };
+    // A version 2 copy records a release; one that records none is not
+    // one this code writes.
+    if !recovering && released != state.released() {
+        return None;
+    }
     Some((generation, state))
 }
 
@@ -132,7 +182,7 @@ fn make(dir: &dyn Dir) -> io::Result<()> {
 ///
 /// | bytes | content |
 /// |---|---|
-/// | 0..8 | magic `ZRSUP\0\0` and format version 1 |
+/// | 0..8 | magic `ZRSUP\0\0` and format version 1, 2 for a released log, or 3 for a replica that is recovering |
 /// | 8..16 | generation |
 /// | 16..24 | cluster |
 /// | 24..28 | partition |
@@ -141,8 +191,18 @@ fn make(dir: &dyn Dir) -> io::Result<()> {
 /// | 40..48 | the highest view voted in |
 /// | 48..56 | the highest position known to be committed |
 /// | 56..64 | the chain hash at that position |
-/// | 64..508 | zero |
+/// | 64..72 | versions 2 and 3: the last position released (zero in version 1) |
+/// | 72..80 | versions 2 and 3: the chain hash at that position (zero in version 1) |
+/// | 80..508 | zero |
 /// | 508..512 | CRC-32C of bytes 0..508 |
+///
+/// A state that records no release is written as version 1, exactly as
+/// before releases existed, so that a replica that never released keeps a
+/// superblock any earlier version reads. One that records a release is
+/// written as version 2, which an earlier version refuses rather than
+/// misreads as a log that starts at position 1. One of a replica that is
+/// recovering is written as version 3, which an earlier version refuses
+/// rather than takes for views the replica vouches for.
 pub struct Superblock {
     file: Box<dyn File>,
     generation: u64,
@@ -278,6 +338,17 @@ mod tests {
             voted_view: 13,
             commit_lsn: Lsn(1001),
             commit_chain_hash: 0xfeed_f00d_dead_beef,
+            base: Lsn::ZERO,
+            base_chain_hash: 0,
+            recovering: false,
+        }
+    }
+
+    fn released() -> SuperblockState {
+        SuperblockState {
+            base: Lsn(640),
+            base_chain_hash: 0x0bad_cafe_0123_4567,
+            ..state()
         }
     }
 
@@ -322,6 +393,59 @@ mod tests {
     fn a_copy_with_bytes_set_that_this_version_does_not_know_is_refused() {
         for at in (28..32).chain(64..508) {
             let mut b = encode(2, &state());
+            b[at] = 1;
+            let crc = crc32c(&b[..CRC_AT]);
+            b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(decode(&b, 0), None, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_copy_of_a_released_log_is_laid_out_as_version_2_and_reads_back() {
+        let b = encode(7, &released());
+        assert_eq!(&b[0..8], b"ZRSUP\0\0\x02");
+        assert_eq!(u64_at(&b, 48), 1001);
+        assert_eq!(u64_at(&b, 64), 640);
+        assert_eq!(u64_at(&b, 72), 0x0bad_cafe_0123_4567);
+        assert!(b[80..508].iter().all(|x| *x == 0));
+        assert_eq!(decode(&b, 1), Some((7, released())));
+        // A state without a release keeps version 1, byte for byte.
+        assert_eq!(&encode(7, &state())[0..8], b"ZRSUP\0\0\x01");
+    }
+
+    #[test]
+    fn a_copy_of_a_recovering_replica_is_laid_out_as_version_3_and_reads_back() {
+        for base in [Lsn::ZERO, Lsn(640)] {
+            let recovering = SuperblockState {
+                recovering: true,
+                base,
+                ..released()
+            };
+            let b = encode(9, &recovering);
+            assert_eq!(&b[0..8], b"ZRSUP\0\0\x03");
+            assert_eq!(u64_at(&b, 64), base.0);
+            assert_eq!(u64_at(&b, 72), 0x0bad_cafe_0123_4567);
+            assert!(b[80..508].iter().all(|x| *x == 0));
+            assert_eq!(decode(&b, 1), Some((9, recovering)));
+            for at in (28..32).chain(80..508) {
+                let mut b = b;
+                b[at] = 1;
+                let crc = crc32c(&b[..CRC_AT]);
+                b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+                assert_eq!(decode(&b, 1), None, "byte {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_2_copy_that_records_no_release_or_sets_unknown_bytes_is_refused() {
+        let mut b = encode(2, &state());
+        b[0..8].copy_from_slice(b"ZRSUP\0\0\x02");
+        let crc = crc32c(&b[..CRC_AT]);
+        b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(decode(&b, 0), None);
+        for at in (28..32).chain(80..508) {
+            let mut b = encode(2, &released());
             b[at] = 1;
             let crc = crc32c(&b[..CRC_AT]);
             b[CRC_AT..].copy_from_slice(&crc.to_le_bytes());

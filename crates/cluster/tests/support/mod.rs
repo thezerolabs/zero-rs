@@ -39,6 +39,15 @@ pub struct Store {
     pub paused: bool,
     /// Fail the next write or superblock write.
     pub fail_next: bool,
+    /// The `upto` of every release carried out.
+    pub released: Vec<u64>,
+    /// The snapshots, by the position each was taken at.
+    pub snapshots: BTreeMap<u64, Bytes>,
+    /// The snapshot being received from a peer.
+    pub received: Vec<u8>,
+    /// Refuse the next snapshot installed, as a store whose check of it
+    /// failed would.
+    pub refuse_install: bool,
 }
 
 impl Store {
@@ -68,7 +77,7 @@ impl Store {
 
     fn complete(&mut self) -> Option<DiskDone> {
         let op = self.pending.pop_front()?;
-        let writes = !matches!(op, DiskOp::Read { .. });
+        let writes = !matches!(op, DiskOp::Read { .. } | DiskOp::SnapRead { .. });
         if writes && self.fail_next {
             self.fail_next = false;
             return Some(DiskDone::Failed);
@@ -88,7 +97,52 @@ impl Store {
                 self.superblock = Some(state);
                 DiskDone::Done
             }
+            DiskOp::Release { upto } => {
+                self.batches = self.batches.split_off(&(upto + 1));
+                self.released.push(upto);
+                DiskDone::Done
+            }
+            DiskOp::SnapRead { lsn, offset, len } => match self.snapshots.get(&lsn) {
+                None => DiskDone::Chunk {
+                    total: 0,
+                    bytes: Bytes::new(),
+                },
+                Some(s) => {
+                    let at = (offset as usize).min(s.len());
+                    let end = (at + len).min(s.len());
+                    DiskDone::Chunk {
+                        total: s.len() as u64,
+                        bytes: s.slice(at..end),
+                    }
+                }
+            },
+            DiskOp::SnapWrite { offset, bytes } => {
+                if offset == 0 {
+                    self.received.clear();
+                }
+                let end = offset as usize + bytes.len();
+                if self.received.len() < end {
+                    self.received.resize(end, 0);
+                }
+                self.received[offset as usize..end].copy_from_slice(&bytes);
+                DiskDone::Done
+            }
+            DiskOp::SnapInstall { lsn, len } => {
+                let whole = std::mem::take(&mut self.received);
+                if std::mem::take(&mut self.refuse_install) || whole.len() as u64 != len {
+                    DiskDone::Refused
+                } else {
+                    self.snapshots.insert(lsn, Bytes::from(whole));
+                    DiskDone::Done
+                }
+            }
         })
+    }
+
+    /// Keeps `bytes` as the snapshot taken at `lsn`, as a standby that
+    /// saved one would.
+    pub fn save_snapshot(&mut self, lsn: u64, bytes: &[u8]) {
+        self.snapshots.insert(lsn, Bytes::copy_from_slice(bytes));
     }
 
     /// Flips a bit in the last byte of the batch that starts at `first`: its
@@ -120,6 +174,8 @@ pub struct Node {
     pub roles: Vec<(u64, Role)>,
     /// Every read it answered or refused.
     pub reads: Vec<(u64, Result<Lsn, Refusal>)>,
+    /// Every snapshot it reported installed.
+    pub installed: Vec<Lsn>,
 }
 
 /// A group of replicas and the network between them.
@@ -137,6 +193,9 @@ pub struct Group {
     pub sent: Vec<(u16, u16, Message, Option<Role>)>,
     /// Whether to keep every message sent.
     pub recording: bool,
+    /// How many of the next chunks of snapshots sent have a bit flipped on
+    /// their way, their checksum left as it was.
+    pub damage_chunks: usize,
     seed: u64,
     tune: fn(&mut Config),
 }
@@ -158,6 +217,7 @@ impl Group {
             blocked: vec![vec![false; n as usize]; n as usize],
             sent: Vec::new(),
             recording: false,
+            damage_chunks: 0,
             seed,
             tune,
         };
@@ -240,8 +300,17 @@ impl Group {
     fn handle(&mut self, i: usize, out: Vec<Output>) {
         for o in out {
             match o {
-                Output::Send { to, message } => {
+                Output::Send { to, mut message } => {
                     assert_ne!(to as usize, i, "a replica sends to itself");
+                    if let Body::InstallSnap { chunk, .. } = &mut message.body
+                        && !chunk.is_empty()
+                        && self.damage_chunks > 0
+                    {
+                        self.damage_chunks -= 1;
+                        let mut bytes = chunk.to_vec();
+                        bytes[0] ^= 0x10;
+                        *chunk = Bytes::from(bytes);
+                    }
                     let mut buf = Vec::new();
                     message.encode(&mut buf);
                     if self.recording {
@@ -255,6 +324,7 @@ impl Group {
                 Output::ReadReady { id, lsn } => self.nodes[i].reads.push((id, Ok(lsn))),
                 Output::ReadFailed { id, refusal } => self.nodes[i].reads.push((id, Err(refusal))),
                 Output::Role { view, role } => self.nodes[i].roles.push((view, role)),
+                Output::Installed { lsn } => self.nodes[i].installed.push(lsn),
             }
         }
     }

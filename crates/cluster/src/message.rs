@@ -4,6 +4,9 @@
 //! sender's view. A position is the position of a record; a batch is named
 //! by its first position and its chain hash. Batches travel as the bytes the
 //! log stores, and every one is checked against the chain before it is kept.
+//! A snapshot travels as the bytes of its file, in chunks, each checked by
+//! its CRC-32C as it comes and the whole file by its own checksums before it
+//! is installed.
 
 use std::fmt;
 
@@ -98,6 +101,12 @@ pub enum Body {
         after: u64,
         /// The chain hash at `after` in the sender's log.
         after_hash: u64,
+        /// The last position the sender released: its log starts after
+        /// it. When `after` is below it the sender has no headers to give,
+        /// and the asker needs a snapshot unless its own log reaches it.
+        base: u64,
+        /// The chain hash at `base`.
+        base_hash: u64,
         /// The headers, in order. Fewer than asked for when the sender
         /// cannot tell what follows.
         headers: Vec<BatchHeader>,
@@ -115,6 +124,9 @@ pub enum Body {
         first: u64,
         /// Its chain hash.
         hash: u64,
+        /// The last position the sender released. A batch at or below it is
+        /// held by the sender's snapshots, not by its log.
+        base: u64,
         /// The batch, as the log stores it.
         frame: Option<Bytes>,
     },
@@ -132,6 +144,35 @@ pub enum Body {
         commit: u64,
         /// The last position of the sender's log.
         head: u64,
+    },
+    /// A chunk of the sender's snapshot taken at `snap_lsn`, for a replica
+    /// that needs what the sender's log no longer holds. A `total_len` of 0
+    /// says the sender has no such snapshot to give.
+    InstallSnap {
+        /// The position the snapshot was taken at. 0 with no snapshot.
+        snap_lsn: u64,
+        /// The length of the snapshot's file.
+        total_len: u64,
+        /// The last position at or before `snap_lsn` where a batch of the
+        /// sender's log ends: the receiver's log starts after it.
+        base: u64,
+        /// The chain hash at `base`, which the batch after it must name as
+        /// its parent.
+        base_hash: u64,
+        /// Where the chunk starts in the file.
+        offset: u64,
+        /// The CRC-32C of the chunk.
+        crc: u32,
+        /// The bytes.
+        chunk: Bytes,
+    },
+    /// Asks for the chunks of a snapshot from `offset` on: those of the
+    /// sender's newest snapshot when `snap_lsn` is 0.
+    SnapRequest {
+        /// The position of the snapshot wanted, or 0 for the newest.
+        snap_lsn: u64,
+        /// Where in its file to start.
+        offset: u64,
     },
 }
 
@@ -159,6 +200,8 @@ const REPAIR_REQUEST: u8 = 9;
 const REPAIR: u8 = 10;
 const RECOVERY: u8 = 11;
 const RECOVERY_RESPONSE: u8 = 12;
+const INSTALL_SNAP: u8 = 13;
+const SNAP_REQUEST: u8 = 14;
 
 /// The size of one header in a Headers message.
 const HEADER_BYTES: usize = 36;
@@ -192,6 +235,8 @@ impl Message {
             Body::Repair { .. } => REPAIR,
             Body::Recovery { .. } => RECOVERY,
             Body::RecoveryResponse { .. } => RECOVERY_RESPONSE,
+            Body::InstallSnap { .. } => INSTALL_SNAP,
+            Body::SnapRequest { .. } => SNAP_REQUEST,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
@@ -241,6 +286,8 @@ impl Message {
                 head_hash,
                 after,
                 after_hash,
+                base,
+                base_hash,
                 headers,
             } => {
                 out.push(u8::from(*normal));
@@ -249,6 +296,8 @@ impl Message {
                 put_u64(out, *head_hash);
                 put_u64(out, *after);
                 put_u64(out, *after_hash);
+                put_u64(out, *base);
+                put_u64(out, *base_hash);
                 let n = headers.len().min(u16::MAX as usize);
                 out.extend_from_slice(&(n as u16).to_le_bytes());
                 for h in &headers[..n] {
@@ -264,9 +313,15 @@ impl Message {
                 put_u64(out, *first);
                 put_u64(out, *hash);
             }
-            Body::Repair { first, hash, frame } => {
+            Body::Repair {
+                first,
+                hash,
+                base,
+                frame,
+            } => {
                 put_u64(out, *first);
                 put_u64(out, *hash);
+                put_u64(out, *base);
                 match frame {
                     Some(frame) => {
                         out.push(1);
@@ -284,6 +339,27 @@ impl Message {
                 put_u64(out, *nonce);
                 put_u64(out, *commit);
                 put_u64(out, *head);
+            }
+            Body::InstallSnap {
+                snap_lsn,
+                total_len,
+                base,
+                base_hash,
+                offset,
+                crc,
+                chunk,
+            } => {
+                put_u64(out, *snap_lsn);
+                put_u64(out, *total_len);
+                put_u64(out, *base);
+                put_u64(out, *base_hash);
+                put_u64(out, *offset);
+                put_u32(out, *crc);
+                put_frame(out, chunk);
+            }
+            Body::SnapRequest { snap_lsn, offset } => {
+                put_u64(out, *snap_lsn);
+                put_u64(out, *offset);
             }
         }
     }
@@ -336,6 +412,8 @@ impl Message {
                 let head_hash = r.u64()?;
                 let after = r.u64()?;
                 let after_hash = r.u64()?;
+                let base = r.u64()?;
+                let base_hash = r.u64()?;
                 let n = r.u16()? as usize;
                 if n * HEADER_BYTES > r.left() {
                     return Err(DecodeError("more headers than bytes"));
@@ -365,6 +443,8 @@ impl Message {
                     head_hash,
                     after,
                     after_hash,
+                    base,
+                    base_hash,
                     headers,
                 }
             }
@@ -375,18 +455,55 @@ impl Message {
             REPAIR => {
                 let first = r.u64()?;
                 let hash = r.u64()?;
+                let base = r.u64()?;
                 let frame = match r.u8()? {
                     0 => None,
                     1 => Some(r.frame()?),
                     _ => return Err(DecodeError("a flag is neither 0 nor 1")),
                 };
-                Body::Repair { first, hash, frame }
+                Body::Repair {
+                    first,
+                    hash,
+                    base,
+                    frame,
+                }
             }
             RECOVERY => Body::Recovery { nonce: r.u64()? },
             RECOVERY_RESPONSE => Body::RecoveryResponse {
                 nonce: r.u64()?,
                 commit: r.u64()?,
                 head: r.u64()?,
+            },
+            INSTALL_SNAP => {
+                let snap_lsn = r.u64()?;
+                let total_len = r.u64()?;
+                let base = r.u64()?;
+                let base_hash = r.u64()?;
+                let offset = r.u64()?;
+                let crc = r.u32()?;
+                let chunk = r.frame()?;
+                if offset
+                    .checked_add(chunk.len() as u64)
+                    .is_none_or(|end| end > total_len)
+                {
+                    return Err(DecodeError("a chunk past the end of its snapshot"));
+                }
+                if base > snap_lsn {
+                    return Err(DecodeError("a snapshot whose base is after it"));
+                }
+                Body::InstallSnap {
+                    snap_lsn,
+                    total_len,
+                    base,
+                    base_hash,
+                    offset,
+                    crc,
+                    chunk,
+                }
+            }
+            SNAP_REQUEST => Body::SnapRequest {
+                snap_lsn: r.u64()?,
+                offset: r.u64()?,
             },
             _ => return Err(DecodeError("unknown message")),
         };
@@ -502,6 +619,8 @@ mod tests {
                 head_hash: 8,
                 after: 4,
                 after_hash: 77,
+                base: 3,
+                base_hash: 41,
                 headers: vec![h, h],
             },
             Body::Headers {
@@ -511,17 +630,21 @@ mod tests {
                 head_hash: 0,
                 after: 0,
                 after_hash: 0,
+                base: 0,
+                base_hash: 0,
                 headers: Vec::new(),
             },
             Body::RepairRequest { first: 5, hash: 9 },
             Body::Repair {
                 first: 5,
                 hash: 9,
+                base: 0,
                 frame: Some(frame()),
             },
             Body::Repair {
                 first: 5,
                 hash: 9,
+                base: 11,
                 frame: None,
             },
             Body::Recovery { nonce: 12 },
@@ -529,6 +652,28 @@ mod tests {
                 nonce: 12,
                 commit: 3,
                 head: 6,
+            },
+            Body::InstallSnap {
+                snap_lsn: 40,
+                total_len: 100,
+                base: 38,
+                base_hash: 0xabc,
+                offset: 64,
+                crc: 0x1234_5678,
+                chunk: Bytes::from_static(b"thirty-six bytes of a snapshot file"),
+            },
+            Body::InstallSnap {
+                snap_lsn: 0,
+                total_len: 0,
+                base: 0,
+                base_hash: 0,
+                offset: 0,
+                crc: 0,
+                chunk: Bytes::new(),
+            },
+            Body::SnapRequest {
+                snap_lsn: 40,
+                offset: 64,
             },
         ]
     }
@@ -586,6 +731,8 @@ mod tests {
                 head_hash: 0,
                 after: 0,
                 after_hash: 0,
+                base: 0,
+                base_hash: 0,
                 headers: Vec::new(),
             },
         };
@@ -596,6 +743,43 @@ mod tests {
         assert_eq!(
             Message::decode(&Bytes::from(out)),
             Err(DecodeError("more headers than bytes"))
+        );
+    }
+
+    #[test]
+    fn a_chunk_that_reaches_past_its_snapshot_or_a_base_after_the_snapshot_is_refused() {
+        let chunk = |offset: u64, total_len: u64, base: u64| Message {
+            cluster_id: 1,
+            partition: 0,
+            from: 0,
+            view: 0,
+            body: Body::InstallSnap {
+                snap_lsn: 10,
+                total_len,
+                base,
+                base_hash: 0,
+                offset,
+                crc: 0,
+                chunk: Bytes::from_static(b"0123456789"),
+            },
+        };
+        let decode = |m: Message| {
+            let mut out = Vec::new();
+            m.encode(&mut out);
+            Message::decode(&Bytes::from(out))
+        };
+        assert!(decode(chunk(10, 20, 10)).is_ok());
+        assert_eq!(
+            decode(chunk(11, 20, 10)),
+            Err(DecodeError("a chunk past the end of its snapshot"))
+        );
+        assert_eq!(
+            decode(chunk(u64::MAX - 3, u64::MAX, 10)),
+            Err(DecodeError("a chunk past the end of its snapshot"))
+        );
+        assert_eq!(
+            decode(chunk(0, 20, 11)),
+            Err(DecodeError("a snapshot whose base is after it"))
         );
     }
 }

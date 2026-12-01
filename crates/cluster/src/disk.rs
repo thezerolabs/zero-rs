@@ -6,6 +6,11 @@
 //! completes is durable: a write is synced before it is reported. A write or
 //! sync that fails is never retried; the store reports the failure and the
 //! replica stops.
+//!
+//! The store also keeps the replica's snapshots, which its standby saves:
+//! it reads them in chunks for a peer that needs one, and writes one that
+//! arrives from a peer in chunks, then checks it and installs it as the
+//! newest.
 
 use std::fmt;
 
@@ -46,6 +51,39 @@ pub enum DiskOp {
     },
     /// Write the superblock.
     Superblock(SuperblockState),
+    /// Remove every batch that ends at or before `upto`, which ends a
+    /// batch: the log was released there, and the superblock that says so
+    /// is durable.
+    Release {
+        /// The last position released.
+        upto: u64,
+    },
+    /// Read `len` bytes at `offset` of the file of the snapshot taken at
+    /// `lsn`, as it is on disk.
+    SnapRead {
+        /// The snapshot's position.
+        lsn: u64,
+        /// Where the bytes start in the file.
+        offset: u64,
+        /// How many bytes, at most.
+        len: usize,
+    },
+    /// Write a chunk of a snapshot that a peer sends into the file it is
+    /// received in. A chunk at offset 0 starts the file again.
+    SnapWrite {
+        /// Where the chunk starts in the file.
+        offset: u64,
+        /// The chunk.
+        bytes: Bytes,
+    },
+    /// Make the snapshot received durable, check it, and keep it as the
+    /// snapshot taken at `lsn`.
+    SnapInstall {
+        /// The position the snapshot was taken at.
+        lsn: u64,
+        /// The length of its file.
+        len: u64,
+    },
 }
 
 /// How an operation ended.
@@ -56,6 +94,18 @@ pub enum DiskDone {
     /// A read completed: the bytes found, damaged or not, or `None` if
     /// there was nothing to read.
     Read(Option<Bytes>),
+    /// A read of a snapshot completed: the bytes found, and the length of
+    /// the snapshot's file, 0 if there is no such snapshot.
+    Chunk {
+        /// The length of the file.
+        total: u64,
+        /// The bytes read.
+        bytes: Bytes,
+    },
+    /// A snapshot received failed its checks, or there is nowhere to keep
+    /// it. Nothing was installed. It is not a failure of the store, which
+    /// goes on.
+    Refused,
     /// A write or a sync failed. The store has stopped.
     Failed,
 }
@@ -79,7 +129,7 @@ pub struct Found {
 pub struct Boot {
     /// The superblock, if it can be trusted: both copies whole, and written
     /// at least once (DX0509). `None` if it is missing, damaged or was never
-    /// written.
+    /// written. One marked as recovering says only where the log starts.
     pub superblock: Option<SuperblockState>,
     /// Every batch of the log, in order of position.
     pub batches: Vec<Found>,

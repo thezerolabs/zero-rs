@@ -40,17 +40,11 @@ use zr_testkit::ledger::{Answer, Command, Query};
 use zr_wal::batch::batch_records;
 
 use super::history::{Batch, ClusterRule, History};
-use super::store::{CLUSTER_LOG_DIR, Held};
+use super::store::{CLUSTER_LOG_DIR, CLUSTER_SNAP_DIR, Held};
 use super::{ClusterPlan, MS};
 use crate::history::{Rule, name};
 use crate::snapshots::SnapshotFiles;
 
-/// The directory of a replica's snapshots on its disk, in a group that
-/// serves an application.
-pub const CLUSTER_SNAP_DIR: &str = "snap";
-/// A standby saves a snapshot once it has applied this many records since
-/// its last one.
-const SNAPSHOT_EVERY: u64 = 100;
 /// The accounts commands and queries go to.
 const KEYS: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
 /// How many clients send commands.
@@ -97,6 +91,8 @@ pub struct ServedCounts {
     pub refused_at_step_down: u64,
     /// Snapshots the standbys saved.
     pub snapshots: u64,
+    /// Standbys started again from a snapshot installed from a peer.
+    pub restored: u64,
     /// Outcomes checked against the records of the settled log.
     pub records: u64,
     /// Copies of the partition compared with a replay of the settled log:
@@ -236,6 +232,9 @@ pub(crate) struct Served {
     rng: Rng,
     disks: Vec<SimDisk>,
     files: Vec<SnapshotFiles>,
+    /// A standby saves a snapshot once it has applied this many records
+    /// since its last one.
+    every: u64,
     /// f + 1.
     quorum: usize,
     hosts: Vec<Option<Host>>,
@@ -250,6 +249,8 @@ pub(crate) struct Served {
     /// For each replica, the batches its store has made durable and holds:
     /// first position and chain hash.
     held: Vec<BTreeMap<u64, u64>>,
+    /// For each replica, the batches it held when it lost its disk.
+    lost: Vec<BTreeSet<(u64, u64)>>,
     /// The batches found durable on f + 1 replicas: first position and
     /// chain hash.
     durable: BTreeSet<(u64, u64)>,
@@ -282,8 +283,9 @@ fn is_record_of(record: &[u8], key: &[u8], idem: Option<IdemKey>, reply: &[u8]) 
 
 impl Served {
     /// The engine side of a group on `disks`, one per replica, with choices
-    /// drawn from `seed`.
-    pub(crate) fn new(seed: u64, disks: Vec<SimDisk>) -> Served {
+    /// drawn from `seed`, whose standbys save a snapshot every `every`
+    /// records.
+    pub(crate) fn new(seed: u64, disks: Vec<SimDisk>, every: u64) -> Served {
         let n = disks.len();
         let mut rng = Rng::new(seed);
         let roles = (0..WRITERS)
@@ -315,6 +317,7 @@ impl Served {
             quorum: (n - 1) / 2 + 1,
             hosts: (0..n).map(|_| None).collect(),
             files,
+            every,
             disks,
             clients,
             asked: BTreeMap::new(),
@@ -325,6 +328,7 @@ impl Served {
             got: Vec::new(),
             copies: Vec::new(),
             held: vec![BTreeMap::new(); n],
+            lost: vec![BTreeSet::new(); n],
             durable: BTreeSet::new(),
             now: 0,
             counts: ServedCounts::default(),
@@ -383,30 +387,39 @@ impl Served {
 
     // ----- Replicas going up and down -----
 
+    /// A standby of replica `i` from the newest snapshot on its disk, or
+    /// from the start of the log if there is none, reading the log `open`
+    /// opens up to `point`.
+    fn standby(
+        &self,
+        i: usize,
+        open: &OpenReader,
+        point: &ReadPoint,
+    ) -> Result<Standby<Ledger>, String> {
+        let mut store = self.files[i].open().map_err(|e| e.to_string())?;
+        let core = match store.latest().map_err(|e| e.to_string())? {
+            Some((lsn, bytes)) => Core::restore(
+                self.app.clone(),
+                self.cfg.partition,
+                self.cfg.idem_entries,
+                self.cfg.idem_bytes,
+                lsn,
+                &bytes,
+            )
+            .map_err(|e| e.to_string())?,
+            None => self.core(),
+        };
+        let reader = (open)().map_err(|e| e.to_string())?;
+        let reader = Box::new(Bounded::new(reader, point.clone()));
+        Ok(Standby::new(core, reader, store, self.every))
+    }
+
     /// Replica `i` started: a member with no engine, and a standby from the
     /// newest snapshot on its disk.
     pub(crate) fn started(&mut self, i: usize, protocol: &mut History) {
         let point = ReadPoint::new();
         let open: OpenReader = BatchReader::opener(self.disks[i].dir(CLUSTER_LOG_DIR));
-        let built = (|| -> Result<Standby<Ledger>, String> {
-            let mut store = self.files[i].open().map_err(|e| e.to_string())?;
-            let core = match store.latest().map_err(|e| e.to_string())? {
-                Some((lsn, bytes)) => Core::restore(
-                    self.app.clone(),
-                    self.cfg.partition,
-                    self.cfg.idem_entries,
-                    self.cfg.idem_bytes,
-                    lsn,
-                    &bytes,
-                )
-                .map_err(|e| e.to_string())?,
-                None => self.core(),
-            };
-            let reader = (open)().map_err(|e| e.to_string())?;
-            let reader = Box::new(Bounded::new(reader, point.clone()));
-            Ok(Standby::new(core, reader, store, SNAPSHOT_EVERY))
-        })();
-        match built {
+        match self.standby(i, &open, &point) {
             Ok(standby) => {
                 let member = Member::new(self.cfg.clone(), point, open.clone());
                 self.hosts[i] = Some(Host {
@@ -421,6 +434,35 @@ impl Served {
                 format!("replica {i} could not start its standby from its snapshots: {e}"),
             ),
         }
+    }
+
+    /// Replica `i`'s disk was lost: its store holds nothing any more.
+    /// What it made durable before still counts towards what was made
+    /// durable on f + 1 replicas, as damage does not undo it (DX0544):
+    /// losing a disk is one of the f failures the group bears, and the
+    /// replica comes back only through its peers (DX0510, DX0574).
+    pub(crate) fn lost_disk(&mut self, i: usize) {
+        let held = std::mem::take(&mut self.held[i]);
+        self.lost[i].extend(held);
+    }
+
+    /// Has replica `i`'s log released behind its standby's snapshots, at
+    /// the replica's time `now`: the replica learns of the standby's newest
+    /// snapshot, which it can send a peer, and releases what the standby's
+    /// snapshot before it no longer needs.
+    pub(crate) fn keep(
+        &mut self,
+        i: usize,
+        now: Nanos,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(host) = self.hosts[i].as_mut() else {
+            return;
+        };
+        replica.snapshot_saved(host.standby.newest());
+        let wanted = host.member.point().release_wanted();
+        replica.release(now, Lsn(wanted.0.saturating_sub(1)), out);
     }
 
     /// Replica `i` went down: what its clients waited for has an unknown
@@ -505,6 +547,37 @@ impl Served {
         if host.member.engine().is_none() {
             host.catch_up = None;
         }
+        if host.standby.core().applied() < replica.base() {
+            // A snapshot from a peer was installed, and the log now starts
+            // past the standby: it starts again from the newest snapshot.
+            let (open, point) = (host.open.clone(), host.member.point().clone());
+            match self.standby(i, &open, &point) {
+                Ok(standby) if standby.core().applied() >= replica.base() => {
+                    let at = standby.core().applied();
+                    if let Some(host) = self.hosts[i].as_mut() {
+                        host.standby = standby;
+                    }
+                    self.counts.restored += 1;
+                    self.notes
+                        .push(format!("replica {i}: its standby starts again at {at}"));
+                }
+                Ok(standby) => protocol.broke(
+                    ClusterRule::Engine(Rule::Fallback),
+                    format!(
+                        "replica {i}'s log starts after {}, and its newest snapshot is at {}",
+                        replica.base(),
+                        standby.core().applied()
+                    ),
+                ),
+                Err(e) => protocol.broke(
+                    ClusterRule::Engine(Rule::Fallback),
+                    format!("replica {i} could not start its standby again: {e}"),
+                ),
+            }
+        }
+        let Some(host) = self.hosts[i].as_mut() else {
+            return written;
+        };
         let mut failed = None;
         for _ in 0..4 {
             match host.standby.step() {
@@ -515,6 +588,11 @@ impl Served {
                     break;
                 }
             }
+        }
+        if failed.is_none()
+            && let Err(e) = host.standby.release(Lsn(u64::MAX))
+        {
+            failed = Some(e.to_string());
         }
         if let Some(e) = failed {
             protocol.broke(
@@ -537,13 +615,16 @@ impl Served {
         written
     }
 
-    /// Builds the engine of replica `i`, the primary, at `head`.
+    /// Builds the engine of replica `i`, the primary, at `head`, from a
+    /// snapshot only if the log still holds what follows it.
     fn promote(&mut self, i: usize, head: Lsn, replica: &Replica) {
+        let base = replica.base();
         let snapshot = if self.rng.chance(1, 3) {
-            self.files[i]
-                .intact()
-                .ok()
-                .and_then(|all| all.into_iter().rev().find(|(lsn, _)| *lsn <= head))
+            self.files[i].intact().ok().and_then(|all| {
+                all.into_iter()
+                    .rev()
+                    .find(|(lsn, _)| *lsn <= head && *lsn >= base)
+            })
         } else {
             None
         };
@@ -695,6 +776,9 @@ impl Served {
             Held::Above { after } => {
                 held.split_off(&(after + 1));
             }
+            // Released behind a durable snapshot, what the batches held
+            // is still durable on the replica.
+            Held::Below { .. } => {}
         }
     }
 
@@ -703,8 +787,16 @@ impl Served {
     /// ground truth: a batch is durable on a replica once its store has
     /// synced it, its persist record and its name, until the store writes
     /// another over it or removes it. Damage done since does not undo that
-    /// it was made durable (DX0544).
+    /// it was made durable (DX0544), nor does losing the disk (DX0574).
     fn early(&mut self, replica: &Replica, p: Lsn) -> Option<String> {
+        let base = replica.base();
+        if p <= base || (p == base.next() && p > replica.head()) {
+            // Released behind a durable snapshot after the group committed
+            // it, or the first position of a log that holds nothing after
+            // its snapshot yet, which a subscription that lagged is told
+            // of: nothing it rests on is the replica's to lose (DX0574).
+            return None;
+        }
         let Some(b) = replica.batch_holding(p) else {
             return Some(format!("its replica holds no batch at {p}"));
         };
@@ -714,10 +806,15 @@ impl Served {
             return None;
         }
         // The chain hashes held at its first position, with how many
-        // replicas hold each.
+        // replicas hold each, or held it when they lost their disks.
         let mut holders: BTreeMap<u64, usize> = BTreeMap::new();
-        for held in &self.held {
-            if let Some(&hash) = held.get(&b.first.0) {
+        for (held, lost) in self.held.iter().zip(&self.lost) {
+            let now = held.get(&b.first.0).copied();
+            let before = lost
+                .range((b.first.0, 0)..=(b.first.0, u64::MAX))
+                .map(|&(_, hash)| hash);
+            let hashes: BTreeSet<u64> = now.into_iter().chain(before).collect();
+            for hash in hashes {
                 *holders.entry(hash).or_default() += 1;
             }
         }

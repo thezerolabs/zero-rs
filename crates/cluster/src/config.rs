@@ -39,9 +39,10 @@ pub struct Config {
     pub scrub_interval: Nanos,
     /// The most batches the primary has sent and not yet seen committed.
     pub pipeline: usize,
-    /// The most batches the log may hold. Releasing the log comes with
-    /// snapshot transfer, which this version does not have: once the log is
-    /// full, the primary refuses appends (DX0519).
+    /// The most batches the log may hold. The log is released behind the
+    /// snapshots of the replica's standby, so a group that keeps snapshots
+    /// stays below it; while the log is full, the primary refuses appends
+    /// (DX0519).
     pub max_batches: usize,
     /// The largest batch, header included, that a replica accepts.
     pub max_batch_bytes: usize,
@@ -54,6 +55,16 @@ pub struct Config {
     /// How many batches are committed between two writes of the commit
     /// point to the superblock.
     pub commit_every: u64,
+    /// The most batches released in one step: one superblock write, then
+    /// the removal of their files.
+    pub release_step: usize,
+    /// The most bytes of a snapshot in one message. It must leave room for
+    /// the rest of the message within the largest message the links carry.
+    pub snapshot_chunk: usize,
+    /// The most chunks of a snapshot asked for at once: what the sender
+    /// reads and sends for one request, and what the receiver holds ahead
+    /// of what it has written.
+    pub snapshot_window: usize,
 }
 
 impl Config {
@@ -76,6 +87,9 @@ impl Config {
             fetch_window: 8,
             reads_waiting: 1024,
             commit_every: 16,
+            release_step: 4096,
+            snapshot_chunk: 1 << 20,
+            snapshot_window: 4,
         }
     }
 
@@ -110,6 +124,9 @@ impl Config {
             || self.fetch_window == 0
             || self.reads_waiting == 0
             || self.commit_every == 0
+            || self.release_step == 0
+            || self.snapshot_chunk == 0
+            || self.snapshot_window == 0
         {
             return Err("a bound is zero");
         }

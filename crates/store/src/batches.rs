@@ -16,6 +16,17 @@
 //! never retried: the store reports it and stops, and opening it again
 //! reads back what the files really hold.
 //!
+//! The log is released from its front: once the superblock that names the
+//! last position released is durable, the store removes the files of the
+//! batches up to there. A start removes any such file a crash left behind,
+//! and never reports it.
+//!
+//! The store also reads and writes the replica's snapshots, which its
+//! standby keeps with a [`FileSnapshotStore`] in
+//! a directory of their own: chunks of a snapshot read for a peer, and a
+//! snapshot received from a peer, written to [`RECEIVED_SNAPSHOT`] and
+//! checked whole before it takes its place among the others.
+//!
 //! A batch is never written over in place unless the replica asks for it:
 //! [`DiskOp::Replace`] writes a damaged batch again with the bytes of the
 //! one that was there, in its own file, so a write torn by a crash harms no
@@ -32,9 +43,16 @@ use zr_io::{Dir, File};
 use zr_wal::batch::{BATCH_HEADER, BatchHeader, batch_records, check_batch, decode_batch_header};
 use zr_wal::{SUPERBLOCK_NAME, Superblock, SuperblockState};
 
+use crate::snapshot::HEADER as SNAPSHOT_HEADER;
+use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
+
 /// Where a batch starts in its file. The sector before it holds the
 /// persist record.
 pub const BATCH_AT: u64 = 512;
+
+/// The file in the snapshot directory that a snapshot received from a peer
+/// is written to, until it is checked and installed.
+pub const RECEIVED_SNAPSHOT: &str = "received.part";
 
 const SECTOR: usize = 512;
 
@@ -116,6 +134,12 @@ pub enum Held {
         /// The last position kept.
         after: u64,
     },
+    /// The batches that end at or before `upto` are being removed: the log
+    /// was released up to there, behind a snapshot.
+    Below {
+        /// The last position released.
+        upto: u64,
+    },
 }
 
 /// The chain hash of the batch in `frame`, if it has a header.
@@ -158,6 +182,8 @@ pub struct BootStats {
     pub recorded: u64,
     /// Superblocks whose two copies were both damaged, made again.
     pub remade: u64,
+    /// Files of batches released before a crash, removed.
+    pub leftovers: u64,
     /// Superblocks that could not be trusted.
     pub untrusted: u64,
 }
@@ -171,6 +197,16 @@ pub struct StoreStats {
     pub replaced: u64,
     /// Batch files removed by truncation.
     pub removed: u64,
+    /// Batch files removed as the log was released.
+    pub released: u64,
+    /// Chunks of snapshots read for peers.
+    pub chunks_read: u64,
+    /// Chunks of snapshots received from peers written.
+    pub chunks_written: u64,
+    /// Snapshots received from peers installed.
+    pub installed: u64,
+    /// Snapshots received from peers that failed their checks.
+    pub refused: u64,
     /// Batches read.
     pub read: u64,
     /// Superblocks written.
@@ -194,6 +230,24 @@ enum Job {
         first: u64,
     },
     Superblock(SuperblockState),
+    /// The files of released batches: removed in one phase, and the
+    /// directory synced in the next.
+    Release {
+        names: Vec<String>,
+    },
+    SnapRead {
+        lsn: u64,
+        offset: u64,
+        len: usize,
+    },
+    SnapWrite {
+        offset: u64,
+        bytes: Bytes,
+    },
+    SnapInstall {
+        lsn: u64,
+        len: u64,
+    },
     /// An operation that failed as it started: reported at its time.
     Failed,
 }
@@ -208,6 +262,13 @@ pub struct Pending {
 /// One replica's store, while the replica runs.
 pub struct BatchStore {
     log: Arc<dyn Dir>,
+    /// The directory of the replica's snapshots, if it keeps any.
+    snapshots: Option<Arc<dyn Dir>>,
+    /// The file of the snapshot last read for a peer, checked whole when
+    /// it was opened and kept open: a transfer then outlives the pruning
+    /// of its snapshot, since a file removed stays readable through a
+    /// handle opened before (DX0571).
+    sending: Option<(u64, Box<dyn File>)>,
     superblock: Superblock,
     stopped: bool,
     stats: StoreStats,
@@ -274,6 +335,18 @@ impl BatchStore {
             .filter_map(|name| batch_of(&name).map(|first| (first, name)))
             .collect();
         names.sort_unstable();
+        // Batches released before a crash cut the removal of their files
+        // short: the superblock that released them is durable.
+        let base = if trusted {
+            superblock.state().base.0
+        } else {
+            0
+        };
+        let kept = names.partition_point(|(first, _)| *first <= base);
+        for (_, name) in names.drain(..kept) {
+            log.remove(&name)?;
+            stats.leftovers += 1;
+        }
         let mut batches = Vec::with_capacity(names.len());
         let mut held = Vec::new();
         let last = names.len().checked_sub(1);
@@ -330,6 +403,8 @@ impl BatchStore {
         };
         let store = BatchStore {
             log,
+            snapshots: None,
+            sending: None,
             superblock,
             stopped: false,
             stats: StoreStats::default(),
@@ -337,6 +412,20 @@ impl BatchStore {
             tracked: false,
         };
         Ok((store, boot, stats))
+    }
+
+    /// Keeps the replica's snapshots in `dir`, where its standby saves
+    /// them, so that the store can read them for peers and install one
+    /// received from a peer. A snapshot left half received by a crash is
+    /// removed. Without it the store has no snapshot to read and refuses
+    /// one received.
+    pub fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
+        if dir.exists(RECEIVED_SNAPSHOT)? {
+            dir.remove(RECEIVED_SNAPSHOT)?;
+            dir.sync()?;
+        }
+        self.snapshots = Some(dir);
+        Ok(())
     }
 
     /// Starts an operation: its first writes reach the cache. A store that
@@ -445,6 +534,23 @@ impl BatchStore {
             }
             DiskOp::Read { first } => Job::Read { first },
             DiskOp::Superblock(state) => Job::Superblock(state),
+            DiskOp::Release { upto } => {
+                self.held.push(Held::Below { upto });
+                let mut names: Vec<(u64, String)> = self
+                    .log
+                    .list()?
+                    .into_iter()
+                    .filter_map(|name| batch_of(&name).map(|first| (first, name)))
+                    .filter(|(first, _)| *first <= upto)
+                    .collect();
+                names.sort_unstable();
+                Job::Release {
+                    names: names.into_iter().map(|(_, name)| name).collect(),
+                }
+            }
+            DiskOp::SnapRead { lsn, offset, len } => Job::SnapRead { lsn, offset, len },
+            DiskOp::SnapWrite { offset, bytes } => Job::SnapWrite { offset, bytes },
+            DiskOp::SnapInstall { lsn, len } => Job::SnapInstall { lsn, len },
         })
     }
 
@@ -501,6 +607,111 @@ impl BatchStore {
                 let state = *state;
                 self.superblock.write(&state).map_err(log_io)?;
                 self.stats.superblocks += 1;
+                Ok(Some(DiskDone::Done))
+            }
+            Job::Release { names } => {
+                if phase == 1 {
+                    // Lowest first. Removals a crash undoes are leftovers
+                    // the next start removes: the superblock says where
+                    // the log starts.
+                    for name in names.iter() {
+                        match self.log.remove(name) {
+                            Ok(()) => self.stats.released += 1,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok(None);
+                }
+                self.log.sync()?;
+                Ok(Some(DiskDone::Done))
+            }
+            Job::SnapRead { lsn, offset, len } => {
+                let none = DiskDone::Chunk {
+                    total: 0,
+                    bytes: Bytes::new(),
+                };
+                let Some(dir) = &self.snapshots else {
+                    return Ok(Some(none));
+                };
+                if self.sending.as_ref().is_none_or(|(at, _)| *at != *lsn) {
+                    self.sending = None;
+                    let file = match dir.open(&FileSnapshotStore::file_name(Lsn(*lsn))) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(none)),
+                        Err(e) => return Err(e),
+                    };
+                    // A damaged snapshot is not sent: the peer would find
+                    // it damaged and ask for it again, and again.
+                    let total = file.len()?;
+                    if !crate::snapshot::check_file(&*file, *lsn, total)? {
+                        return Ok(Some(none));
+                    }
+                    self.sending = Some((*lsn, file));
+                }
+                let Some((_, file)) = &self.sending else {
+                    return Ok(Some(none));
+                };
+                let total = file.len()?;
+                let n = total.saturating_sub(*offset).min(*len as u64) as usize;
+                let mut bytes = vec![0u8; n];
+                if !crate::util::read_full(&**file, *offset, &mut bytes)? {
+                    return Ok(Some(none));
+                }
+                self.stats.chunks_read += 1;
+                Ok(Some(DiskDone::Chunk {
+                    total,
+                    bytes: Bytes::from(bytes),
+                }))
+            }
+            Job::SnapWrite { offset, bytes } => {
+                let Some(dir) = &self.snapshots else {
+                    return Ok(Some(DiskDone::Refused));
+                };
+                let end = offset.checked_add(bytes.len() as u64);
+                if end.is_none_or(|end| end > DEFAULT_MAX_SNAPSHOT_BYTES + SNAPSHOT_HEADER as u64) {
+                    // Larger than a snapshot the store would read.
+                    self.stats.refused += 1;
+                    return Ok(Some(DiskDone::Refused));
+                }
+                let there = dir.exists(RECEIVED_SNAPSHOT)?;
+                if there && *offset == 0 {
+                    dir.remove(RECEIVED_SNAPSHOT)?;
+                }
+                let mut file = if there && *offset > 0 {
+                    dir.open(RECEIVED_SNAPSHOT)?
+                } else {
+                    dir.create(RECEIVED_SNAPSHOT)?
+                };
+                file.write_at(*offset, bytes)?;
+                self.stats.chunks_written += 1;
+                Ok(Some(DiskDone::Done))
+            }
+            Job::SnapInstall { lsn, len } => {
+                let Some(dir) = self.snapshots.clone() else {
+                    return Ok(Some(DiskDone::Refused));
+                };
+                if phase == 1 {
+                    let mut file = match dir.open(RECEIVED_SNAPSHOT) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.stats.refused += 1;
+                            return Ok(Some(DiskDone::Refused));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    file.sync()?;
+                    if file.len()? != *len || !crate::snapshot::check_file(&*file, *lsn, *len)? {
+                        drop(file);
+                        dir.remove(RECEIVED_SNAPSHOT)?;
+                        self.stats.refused += 1;
+                        return Ok(Some(DiskDone::Refused));
+                    }
+                    return Ok(None);
+                }
+                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(Lsn(*lsn)))?;
+                dir.sync()?;
+                self.stats.installed += 1;
                 Ok(Some(DiskDone::Done))
             }
         }
@@ -796,5 +1007,186 @@ mod tests {
         );
         // The fifty found at the start, then the one written.
         assert_eq!(store.take_held().len(), 51);
+    }
+
+    const SNAP: &str = "snap";
+
+    /// Saves a snapshot at `lsn` in the snapshot directory of `disk`, as a
+    /// standby does, and returns the bytes of its file.
+    fn saved(disk: &SimDisk, lsn: u64, payload: &[u8]) -> Vec<u8> {
+        use zr_core::SnapshotStore;
+        let mut snapshots = FileSnapshotStore::new(disk.dir(SNAP)).unwrap();
+        snapshots.save(Lsn(lsn), payload).unwrap();
+        disk.read_file(SNAP, &FileSnapshotStore::file_name(Lsn(lsn)))
+            .unwrap()
+    }
+
+    fn none() -> DiskDone {
+        DiskDone::Chunk {
+            total: 0,
+            bytes: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn a_release_cut_short_by_a_crash_leaves_files_the_next_start_removes() {
+        let mut leftovers = 0;
+        for seed in 0..32 {
+            let disk = formatted(200 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"released");
+            let hash = |k: usize| check_batch(&frames[k]).unwrap().hash();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: hash(5),
+                base: Lsn(3),
+                base_chain_hash: hash(2),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            // The files go, and the machine crashes before the directory
+            // is synced: some of them may come back.
+            let mut pending = store.begin(DiskOp::Release { upto: 3 });
+            assert_eq!(store.step(&mut pending), None);
+            assert_eq!(store.stats().released, 3);
+            drop(pending);
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(found.superblock.map(|s| s.base), Some(Lsn(3)));
+            let firsts: Vec<u64> = found.batches.iter().map(|b| b.first).collect();
+            assert_eq!(firsts, vec![4, 5, 6], "seed {seed}");
+            assert!(found.batches.iter().all(|b| b.intact));
+            leftovers += stats.leftovers;
+            // They are gone for good.
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(found.batches.len(), 3);
+            assert_eq!(stats.leftovers, 0, "seed {seed}");
+        }
+        assert!(leftovers > 0, "no crash brought a removed file back");
+    }
+
+    #[test]
+    fn a_snapshot_is_read_for_a_peer_from_a_file_kept_open_even_once_pruned() {
+        let disk = formatted(6);
+        let payload: Vec<u8> = (0..3000u32).map(|k| (k * 7) as u8).collect();
+        let file = saved(&disk, 10, &payload);
+        let (mut store, _, _) = boot(&disk);
+        let read = |store: &mut BatchStore, lsn: u64, offset: u64| {
+            store.run(DiskOp::SnapRead {
+                lsn,
+                offset,
+                len: 1000,
+            })
+        };
+        // Without the directory of its snapshots, it has none to give.
+        assert_eq!(read(&mut store, 10, 0), none());
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        let mut got = Vec::new();
+        let DiskDone::Chunk { total, bytes } = read(&mut store, 10, 0) else {
+            panic!("a chunk");
+        };
+        assert_eq!(total, file.len() as u64);
+        got.extend_from_slice(&bytes);
+        // Two newer snapshots, and the one being sent is pruned.
+        saved(&disk, 20, b"newer");
+        saved(&disk, 30, b"newest");
+        assert!(
+            disk.read_file(SNAP, &FileSnapshotStore::file_name(Lsn(10)))
+                .is_none()
+        );
+        while got.len() < file.len() {
+            let DiskDone::Chunk { total, bytes } = read(&mut store, 10, got.len() as u64) else {
+                panic!("a chunk");
+            };
+            assert_eq!(total, file.len() as u64);
+            assert!(!bytes.is_empty());
+            got.extend_from_slice(&bytes);
+        }
+        assert_eq!(got, file);
+        assert_eq!(store.stats().chunks_read, 4);
+        // Once it reads another, the pruned one is gone.
+        assert_eq!(read(&mut store, 99, 0), none());
+        assert_eq!(read(&mut store, 10, 0), none());
+        // A damaged snapshot is not sent at all.
+        let name = FileSnapshotStore::file_name(Lsn(30));
+        assert!(disk.corrupt(SNAP, &name, 34, 0x01));
+        assert_eq!(read(&mut store, 30, 0), none());
+        assert_eq!(store.stats().chunks_read, 4);
+    }
+
+    #[test]
+    fn a_snapshot_received_from_a_peer_is_installed_only_whole_and_as_named() {
+        let source = formatted(7);
+        let payload: Vec<u8> = (0..2000u32).map(|k| (k * 13) as u8).collect();
+        let file = saved(&source, 40, &payload);
+        let len = file.len() as u64;
+        let disk = formatted(8);
+        let (mut store, _, _) = boot(&disk);
+        let one = DiskOp::SnapWrite {
+            offset: 0,
+            bytes: Bytes::from_static(b"x"),
+        };
+        // Without the directory of its snapshots, it refuses what it is
+        // sent.
+        assert_eq!(store.run(one), DiskDone::Refused);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        let write = |store: &mut BatchStore, bytes: &[u8]| {
+            for (k, chunk) in bytes.chunks(300).enumerate() {
+                let op = DiskOp::SnapWrite {
+                    offset: k as u64 * 300,
+                    bytes: Bytes::copy_from_slice(chunk),
+                };
+                assert_eq!(store.run(op), DiskDone::Done);
+            }
+        };
+        let install = |store: &mut BatchStore, lsn: u64, len: u64| {
+            store.run(DiskOp::SnapInstall { lsn, len })
+        };
+        // Damaged on its way: the whole fails its check, and goes.
+        let mut damaged = file.clone();
+        damaged[1000] ^= 0x04;
+        write(&mut store, &damaged);
+        assert_eq!(install(&mut store, 40, len), DiskDone::Refused);
+        assert!(!disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
+        // Whole, but not the snapshot named, or not all of it.
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 41, len), DiskDone::Refused);
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 40, len - 1), DiskDone::Refused);
+        // Nothing was received at all.
+        assert_eq!(install(&mut store, 40, len), DiskDone::Refused);
+        // Larger than any snapshot the store would read.
+        let far = DiskOp::SnapWrite {
+            offset: DEFAULT_MAX_SNAPSHOT_BYTES + SNAPSHOT_HEADER as u64,
+            bytes: Bytes::from_static(b"x"),
+        };
+        assert_eq!(store.run(far), DiskDone::Refused);
+        assert_eq!(store.stats().refused, 5);
+        // Whole and as named: it takes its place among the snapshots, and
+        // outlives a crash.
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 40, len), DiskDone::Done);
+        assert_eq!(store.stats().installed, 1);
+        drop(store);
+        disk.crash();
+        {
+            use zr_core::SnapshotStore;
+            let mut snapshots = FileSnapshotStore::new(disk.dir(SNAP)).unwrap();
+            assert_eq!(snapshots.latest().unwrap(), Some((Lsn(40), payload)));
+        }
+        // What a transfer cut short leaves behind goes at the next start.
+        let (mut store, _, _) = boot(&disk);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        write(&mut store, &file[..600]);
+        drop(store);
+        assert!(disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
+        let (mut store, _, _) = boot(&disk);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        assert!(!disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
     }
 }

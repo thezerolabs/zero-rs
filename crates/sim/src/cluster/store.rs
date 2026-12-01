@@ -20,6 +20,11 @@ pub const CLUSTER_LOG_DIR: &str = "log";
 /// The directory of a replica's superblock on its disk.
 pub const CLUSTER_META_DIR: &str = "meta";
 
+/// The directory of a replica's snapshots on its disk: those its standby
+/// saves, which the store reads for a peer that needs one, and the one it
+/// receives from a peer.
+pub const CLUSTER_SNAP_DIR: &str = "snap";
+
 struct Work {
     pending: Pending,
     due: Nanos,
@@ -58,6 +63,7 @@ impl ReplicaStore {
     ) -> io::Result<(ReplicaStore, Boot, BootStats)> {
         let (mut store, boot, stats) =
             BatchStore::boot(disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR))?;
+        store.keep_snapshots(disk.dir(CLUSTER_SNAP_DIR))?;
         store.track_held();
         let store = ReplicaStore {
             store,

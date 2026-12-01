@@ -724,6 +724,29 @@ fn a_position_the_log_has_released_ends_the_subscription_at_once_with_lagged() {
 }
 
 #[test]
+fn a_resume_from_a_released_position_cut_short_by_a_stop_gets_its_refusal_and_nothing_else() {
+    let mut rig = Rig::new(EngineConfig::default());
+    rig.write(b"a", 100);
+    rig.log.reopen().release_before(Lsn(50)).unwrap();
+    // A command on its way to the log: what is decided after it waits for
+    // it to be durable.
+    rig.log.hold(true);
+    rig.e
+        .command(7, &Caller::key(b"a"), None, Command::Deposit(1));
+    rig.partition();
+    rig.e.subscribe_after(1, b"a", Lsn(10));
+    rig.e.halt("stopped by the test");
+    rig.partition();
+    // The subscription was never in place: its subscriber is refused, and
+    // told nothing else.
+    let got = rig.got(1);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(refused(&got[0], RefusalCode::Stopped), "{got:?}");
+    assert!(refused(&rig.got(7)[0], RefusalCode::Stopped));
+    assert_eq!(rig.e.stats().subscriptions, 0);
+}
+
+#[test]
 fn a_history_released_while_it_is_read_ends_with_lagged() {
     let mut rig = Rig::new(EngineConfig::default());
     rig.write(b"a", 1000);

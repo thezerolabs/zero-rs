@@ -33,17 +33,27 @@
 //! * Reads (DX0517). A read waits until the commit point reaches the
 //!   primary's head as it was when the read came, and f backups have
 //!   answered a heartbeat sent after that.
+//! * Releasing the log (DX0565). The replica's driver says how far a
+//!   durable snapshot of its standby lets the log go; the replica releases
+//!   committed batches up to there in bounded steps, writing where its log
+//!   now starts to its superblock before it removes their files.
+//! * Snapshot transfer (DX0566, DX0567). A replica that needs what a peer
+//!   has released, to follow its primary, to take the log a view change
+//!   chose, or to replace a damaged batch, asks that peer for its newest
+//!   snapshot, a window of chunks at a time, writes it as it comes, has the
+//!   store check it whole, and installs it: its log then starts where the
+//!   peer named, and the batches after come from the peer as usual.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_base::Rng;
+use zr_base::{Rng, crc32c};
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, encode_batch};
 
 use crate::config::Config;
-use crate::disk::{Boot, BootError, DiskDone, DiskOp};
+use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
 use crate::message::{Body, Message};
 
@@ -107,6 +117,14 @@ pub enum Output {
         /// The role.
         role: Role,
     },
+    /// A snapshot taken at `lsn` was received from a peer and installed in
+    /// the store, and the log now starts at or before the position after
+    /// it. Whatever applies this replica's log, its standby, must start
+    /// again from that snapshot: the log no longer holds what came before.
+    Installed {
+        /// The position the snapshot was taken at.
+        lsn: Lsn,
+    },
 }
 
 /// Counts of what a replica has done since it started.
@@ -129,6 +147,18 @@ pub struct Counters {
     /// Events the protocol rules out, such as a peer's log that differs at
     /// a committed position. Always 0 unless something is wrong.
     pub anomalies: u64,
+    /// Batches released from the front of its log.
+    pub released: u64,
+    /// Chunks of its snapshots sent to peers.
+    pub chunks_sent: u64,
+    /// Chunks received that failed their CRC-32C or did not fit the
+    /// window, and were dropped.
+    pub chunks_dropped: u64,
+    /// Snapshots received from peers and installed.
+    pub installed: u64,
+    /// Transfers started again, or given up, because the snapshot changed,
+    /// went missing, failed its checks, or its sender stopped answering.
+    pub transfers_restarted: u64,
 }
 
 /// One batch of a replica's log, as the replica sees it.
@@ -164,6 +194,55 @@ enum Pending {
         serve: Option<(u16, u64)>,
     },
     Superblock(SuperblockState),
+    /// The removal of released batches.
+    Release,
+    /// A chunk of a snapshot read for a peer.
+    SnapRead {
+        to: u16,
+        lsn: u64,
+        offset: u64,
+    },
+    /// A chunk of a snapshot received, written.
+    SnapWrite,
+    /// A snapshot received, checked and installed by the store.
+    SnapInstall(SnapId),
+}
+
+/// How many requests for a snapshot may go unanswered in a row before the
+/// transfer is given up.
+const TRANSFER_TRIES: u32 = 4;
+
+/// What a peer said a snapshot it sends is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct SnapId {
+    lsn: u64,
+    total: u64,
+    base: u64,
+    base_hash: u64,
+}
+
+/// A snapshot being received from a peer (DX0566).
+#[derive(Clone, Debug)]
+struct Transfer {
+    /// The peer it comes from.
+    source: u16,
+    /// How far the log must start for the snapshot to be of use: the
+    /// source's base, or the end of a damaged batch the source released.
+    need: u64,
+    /// The snapshot, once a chunk of it named it.
+    id: Option<SnapId>,
+    /// The bytes given to the store, from the start of the file.
+    written: u64,
+    /// Chunks that came ahead of `written`, at most a window of them.
+    ahead: BTreeMap<u64, Bytes>,
+    /// The last request: the offset it asked from, and when it was sent.
+    asked: Option<(u64, Nanos)>,
+    /// Requests that timed out with nothing written since.
+    idle: u32,
+    /// The store has been asked to install it.
+    installing: bool,
+    /// Not before then is the source asked again, after it had no snapshot.
+    wait_until: Nanos,
 }
 
 /// Bringing the log into line with a source's (DX0515).
@@ -233,6 +312,102 @@ struct ReadWait {
     round: u64,
 }
 
+/// Where the log starts beside a superblock it cannot trust: the number of
+/// the batches the store found that it leaves out, the position before the
+/// first it keeps, and the chain hash there, if it is known.
+///
+/// The files of released batches are removed after the superblock that
+/// releases them is durable, and a crash can keep any of those removals and
+/// forget others. A log whose release was cut short may then start past
+/// position 1, hold gaps, or start with batches that the log a snapshot
+/// from a peer started does not chain onto; but no file of a batch after
+/// the base is ever removed but by a truncation, which takes the end of the
+/// log. The log is what follows the last gap or break in the chain: every
+/// batch the replica acknowledged after its base is among those. A first
+/// batch there whose header was lost is kept, faulty, like any other: left
+/// out, the log would start past the snapshot its standby restores from.
+/// The chain hash before it is then learned from the primary, or from the
+/// batch once it is repaired (DX0568). A log that starts at position 1 with
+/// no gap is kept whole, and one in which no batch says what it follows
+/// goes whole.
+fn anchor(batches: &[Found]) -> (usize, u64, Option<u64>) {
+    let gap = |w: &[Found]| w[0].header.is_some_and(|h| w[1].first > h.last().0 + 1);
+    if batches.first().is_none_or(|b| b.first == 1) && !batches.windows(2).any(gap) {
+        return (0, 0, Some(0));
+    }
+    let mut start = 0;
+    for (i, w) in batches.windows(2).enumerate() {
+        let Some(h) = w[0].header else {
+            continue;
+        };
+        let chained = w[1].header.is_none_or(|next| next.parent == h.hash());
+        if w[1].first != h.last().0 + 1 || !chained {
+            start = i + 1;
+        }
+    }
+    let run = &batches[start..];
+    if !run.iter().any(|b| b.header.is_some()) {
+        return (batches.len(), 0, Some(0));
+    }
+    (start, run[0].first - 1, run[0].header.map(|h| h.parent))
+}
+
+/// The log the store found: its batches in order from the position after
+/// `base`, whose chain hash is `base_hash` if it is known. Also whether the
+/// end of the last batch is unknown: it is faulty and its header lost.
+fn load(batches: &[Found], base: u64, base_hash: Option<u64>) -> Result<(Log, bool), BootError> {
+    let mut log = match base_hash {
+        Some(hash) => Log::after(base, hash),
+        None => Log::after_unknown(base),
+    };
+    let mut open_end = false;
+    for (i, b) in batches.iter().enumerate() {
+        if b.first != log.head() + 1 || open_end {
+            return Err(BootError("the log's batches do not follow each other"));
+        }
+        let (last, hash) = match b.header {
+            Some(h) if h.first.0 != b.first => {
+                return Err(BootError("a batch's header names another position"));
+            }
+            Some(h) => (h.last().0, Some(h.hash())),
+            None if b.intact => return Err(BootError("an intact batch has no header")),
+            None => match batches.get(i + 1) {
+                Some(next) if next.first > b.first => (next.first - 1, None),
+                Some(_) => return Err(BootError("the log's batches do not follow each other")),
+                None => {
+                    open_end = true;
+                    (b.first, None)
+                }
+            },
+        };
+        log.push(Entry {
+            first: b.first,
+            last,
+            hash,
+            header: b.header,
+            intact: b.intact,
+            written: 0,
+        });
+    }
+    log.derive_hashes();
+    // The batches whose chain hashes are known must chain into each other,
+    // the first into the base.
+    for i in 0..log.len() {
+        let Some(h) = log.get(i).header else {
+            continue;
+        };
+        let parent = if i == 0 {
+            log.base_hash()
+        } else {
+            log.get(i - 1).hash
+        };
+        if parent.is_some_and(|p| p != h.parent) {
+            return Err(BootError("the log's chain hashes do not follow each other"));
+        }
+    }
+    Ok((log, open_end))
+}
+
 /// One replica of a replication group.
 #[derive(Debug)]
 pub struct Replica {
@@ -249,8 +424,9 @@ pub struct Replica {
     /// in a view change. Until it is a backup that has brought its log into
     /// line with its primary's and taken the view as its log view, it takes
     /// no part in view changes, recovers again when it loses its primary,
-    /// and writes no superblock, so that a restart finds it unanchored
-    /// still (DX0510).
+    /// and writes only superblocks marked as recovering, which say where its
+    /// log starts and nothing more, so that a restart finds it unanchored
+    /// still (DX0510, DX0568).
     anchored: bool,
     /// The superblock last given to the store, and the last it wrote.
     sb: SuperblockState,
@@ -304,6 +480,18 @@ pub struct Replica {
     scrub_after: u64,
     /// The batch read back because a reader of the store found it damaged.
     checking: Option<u64>,
+    // Releasing the log and snapshots.
+    /// The newest durable snapshot of the replica's standby that it knows
+    /// of: its position, 0 for none.
+    snapshot: u64,
+    /// A release given to the store and not yet reported.
+    releasing: bool,
+    /// The base named for the last snapshot sent to a peer, and when: the
+    /// log is not released past it for an election timeout, so that the
+    /// peer finds the batches after it here once it has the snapshot.
+    sending: Option<(u64, Nanos)>,
+    /// The snapshot being received.
+    transfer: Option<Transfer>,
     counters: Counters,
 }
 
@@ -313,8 +501,8 @@ impl Replica {
     ///
     /// With a superblock it trusts, the replica takes the view it last
     /// voted in and waits to hear from that view's primary; if it was that
-    /// primary, it starts a view change instead (DX0512). Without one, it
-    /// recovers first (DX0510).
+    /// primary, it starts a view change instead (DX0512). Without one, or
+    /// with one marked as recovering, it recovers first (DX0510).
     pub fn new(
         config: Config,
         boot: Boot,
@@ -323,37 +511,14 @@ impl Replica {
     ) -> Result<Replica, BootError> {
         config.check().map_err(BootError)?;
         let n = config.replicas as usize;
-        let mut log = Log::default();
-        let mut open_end = false;
-        for (i, b) in boot.batches.iter().enumerate() {
-            if b.first != log.head() + 1 || open_end {
-                return Err(BootError("the log's batches do not follow each other"));
-            }
-            let (last, hash) = match b.header {
-                Some(h) if h.first.0 != b.first => {
-                    return Err(BootError("a batch's header names another position"));
-                }
-                Some(h) => (h.last().0, Some(h.hash())),
-                None if b.intact => return Err(BootError("an intact batch has no header")),
-                None => match boot.batches.get(i + 1) {
-                    Some(next) if next.first > b.first => (next.first - 1, None),
-                    Some(_) => return Err(BootError("the log's batches do not follow each other")),
-                    None => {
-                        open_end = true;
-                        (b.first, None)
-                    }
-                },
-            };
-            log.push(Entry {
-                first: b.first,
-                last,
-                hash,
-                header: b.header,
-                intact: b.intact,
-                written: 0,
-            });
-        }
-        log.derive_hashes();
+        // Beside a superblock it cannot trust, a log whose release a crash
+        // cut short starts where what it kept of its files follows on; one
+        // marked as recovering still says where the log starts (DX0568).
+        let (skip, base, base_hash) = match boot.superblock {
+            Some(sb) => (0, sb.base.0, Some(sb.base_chain_hash)),
+            None => anchor(&boot.batches),
+        };
+        let (log, open_end) = load(&boot.batches[skip..], base, base_hash)?;
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
@@ -373,8 +538,8 @@ impl Replica {
             done_seq: 0,
             writes: 0,
             log,
-            commit: 0,
-            readable: 0,
+            commit: base,
+            readable: base,
             acks: vec![0; n],
             rounds: vec![0; n],
             round: 0,
@@ -406,21 +571,31 @@ impl Replica {
             next_scrub: now + config.scrub_interval,
             scrub_after: 0,
             checking: None,
+            snapshot: 0,
+            releasing: false,
+            sending: None,
+            transfer: None,
             counters: Counters::default(),
             cfg: config,
         };
-        r.check_chain()?;
+        if let Some(sb) = boot.superblock
+            && (sb.cluster_id != r.cfg.cluster_id || sb.partition != r.cfg.partition)
+        {
+            return Err(BootError(
+                "the superblock is for another cluster or partition",
+            ));
+        }
         match boot.superblock {
-            Some(sb) => {
-                if sb.cluster_id != r.cfg.cluster_id || sb.partition != r.cfg.partition {
-                    return Err(BootError(
-                        "the superblock is for another cluster or partition",
-                    ));
-                }
+            Some(sb) if !sb.recovering => {
                 if sb.view > sb.voted_view {
                     return Err(BootError("the superblock's log view is after its view"));
                 }
                 let c = sb.commit_lsn.0;
+                if c < base {
+                    return Err(BootError(
+                        "the superblock's commit point is before its log's start",
+                    ));
+                }
                 if open_end && c >= r.log.head() {
                     r.log.set_last_end(c);
                 }
@@ -432,7 +607,12 @@ impl Replica {
                 if !r.log.ends_at(c) {
                     return Err(BootError("no batch ends at the superblock's commit point"));
                 }
-                if c > 0 {
+                if c == base && Some(sb.commit_chain_hash) != base_hash {
+                    return Err(BootError(
+                        "the chain hash at the commit point is not the superblock's",
+                    ));
+                }
+                if c > base {
                     let i = r.log.index_holding(c).unwrap_or(0);
                     let known = r.log.get(i).hash;
                     match known {
@@ -460,34 +640,29 @@ impl Replica {
                     });
                 }
             }
-            None => {
+            recovering => {
                 // In a group of one there is no other log to rank its own
                 // against.
                 r.anchored = r.cfg.replicas == 1;
+                if let Some(sb) = recovering {
+                    r.sb = sb;
+                    r.sb_durable = sb;
+                }
+                if skip > 0 && skip == boot.batches.len() {
+                    // No batch says where the log starts: every one goes.
+                    r.issue(DiskOp::Truncate { after: 0 }, Pending::Truncate, out);
+                } else if (skip > 0 || base > 0) && r.write_superblock(out) && skip > 0 {
+                    // Where the log starts is recorded before the files of
+                    // the batches left out go, so that no start finds them
+                    // again, and every start knows where it starts.
+                    r.issue(DiskOp::Release { upto: base }, Pending::Release, out);
+                    r.releasing = true;
+                }
                 r.begin_recovery(now, out);
             }
         }
         r.progress(now, out);
         Ok(r)
-    }
-
-    /// Checks that the batches whose hashes are known chain into each
-    /// other.
-    fn check_chain(&self) -> Result<(), BootError> {
-        for i in 0..self.log.len() {
-            let Some(h) = self.log.get(i).header else {
-                continue;
-            };
-            let parent = if i == 0 {
-                Some(0)
-            } else {
-                self.log.get(i - 1).hash
-            };
-            if parent.is_some_and(|p| p != h.parent) {
-                return Err(BootError("the log's chain hashes do not follow each other"));
-            }
-        }
-        Ok(())
     }
 
     // ----- Calls -----
@@ -523,6 +698,9 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
+                    if self.snapshot_commit().is_some() {
+                        self.try_commit(out);
+                    }
                     if self.blocked(now) {
                         self.start_view_change(now, self.view + 1, out);
                     } else if now >= self.next_heartbeat {
@@ -571,7 +749,32 @@ impl Replica {
             Body::RepairRequest { first, hash } => {
                 self.on_repair_request(now, from, view, first, hash, out)
             }
-            Body::Repair { first, hash, frame } => self.on_repair(first, hash, frame, out),
+            Body::Repair {
+                first,
+                hash,
+                base,
+                frame,
+            } => self.on_repair(now, from, first, hash, base, frame, out),
+            Body::SnapRequest { snap_lsn, offset } => {
+                self.on_snap_request(now, from, view, snap_lsn, offset, out)
+            }
+            Body::InstallSnap {
+                snap_lsn,
+                total_len,
+                base,
+                base_hash,
+                offset,
+                crc,
+                chunk,
+            } => {
+                let id = SnapId {
+                    lsn: snap_lsn,
+                    total: total_len,
+                    base,
+                    base_hash,
+                };
+                self.on_install_snap(now, from, id, offset, crc, chunk)
+            }
             _ if self.status == Status::Recovering => {}
             Body::HeadersRequest { after } => self.on_headers_request(now, from, view, after, out),
             Body::Headers { .. } => self.on_headers(now, from, view, body, out),
@@ -626,8 +829,88 @@ impl Replica {
                 };
                 self.read_done(seq, first, serve, bytes, out);
             }
+            Pending::Release => self.releasing = false,
+            Pending::SnapRead { to, lsn, offset } => {
+                let (total, bytes) = match done {
+                    DiskDone::Chunk { total, bytes } => (total, bytes),
+                    _ => (0, Bytes::new()),
+                };
+                self.chunk_read(to, lsn, offset, total, bytes, out);
+            }
+            Pending::SnapWrite => {
+                if done == DiskDone::Refused
+                    && let Some(t) = &self.transfer
+                    && !t.installing
+                {
+                    // The store has no room for it.
+                    self.counters.transfers_restarted += 1;
+                    self.transfer = None;
+                }
+            }
+            Pending::SnapInstall(id) => {
+                if done == DiskDone::Done {
+                    self.installed(id, out);
+                } else {
+                    // The store found it damaged: it is asked for again.
+                    self.counters.transfers_restarted += 1;
+                    self.transfer = None;
+                }
+            }
         }
         self.progress(now, out);
+    }
+
+    /// Releases the front of the log up to `upto` at most: as far as a
+    /// durable snapshot of the replica's standby, and whatever else reads
+    /// the log, no longer need it. Only committed batches that the log can
+    /// be read up to go, at most `release_step` of them at a time, never
+    /// past a snapshot being sent to a peer, and never past a read waiting
+    /// for its barrier, whose answer names the position it sees. The
+    /// superblock that says where the log now starts is written before
+    /// their files are removed (DX0565).
+    pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
+        if self.status == Status::Stopped || self.releasing || !self.anchored || !self.room() {
+            return;
+        }
+        let mut limit = upto.0.min(self.commit).min(self.readable);
+        if let Some((base, at)) = self.sending {
+            if now < at + self.cfg.election_timeout {
+                limit = limit.min(base);
+            } else {
+                self.sending = None;
+            }
+        }
+        if let Some(r) = self.reads.front() {
+            limit = limit.min(r.lsn);
+        }
+        if limit <= self.log.base() || self.log.hash_at(self.commit).is_none() {
+            return;
+        }
+        let end = self.log.index_after(limit).min(self.cfg.release_step);
+        let Some(upto) = (0..end)
+            .rev()
+            .map(|i| self.log.get(i))
+            .find(|e| e.hash.is_some())
+            .map(|e| e.last)
+        else {
+            return;
+        };
+        let Some(gone) = self.log.release_to(upto) else {
+            return;
+        };
+        self.counters.released += gone as u64;
+        self.forget_released();
+        if self.write_superblock(out) {
+            self.issue(DiskOp::Release { upto }, Pending::Release, out);
+            self.releasing = true;
+        }
+    }
+
+    /// Tells the replica that its standby holds a durable snapshot taken at
+    /// `lsn`, the newest it has. A peer that needs what this replica
+    /// released is sent it.
+    pub fn snapshot_saved(&mut self, lsn: Lsn) {
+        self.snapshot = self.snapshot.max(lsn.0);
     }
 
     /// Appends `records` as one batch, if this replica is the primary.
@@ -756,6 +1039,17 @@ impl Replica {
     /// The last position of its log.
     pub fn head(&self) -> Lsn {
         Lsn(self.log.head())
+    }
+
+    /// The last position released: its log starts after it, and what came
+    /// before is held by snapshots. 0 if nothing was released.
+    pub fn base(&self) -> Lsn {
+        Lsn(self.log.base())
+    }
+
+    /// Whether a snapshot is being received from a peer.
+    pub fn receiving(&self) -> bool {
+        self.transfer.is_some()
     }
 
     /// The chain hash at `lsn` in its log, if a batch ends there and its
@@ -907,19 +1201,43 @@ impl Replica {
         seq
     }
 
-    fn write_superblock(&mut self, out: &mut Vec<Output>) {
+    /// Gives the store a superblock with the replica's state. Returns
+    /// whether it did, or had given the same state already.
+    fn write_superblock(&mut self, out: &mut Vec<Output>) -> bool {
         if !self.anchored {
             // Only the write that takes the view as the log view anchors
-            // the replica; until then its superblock stays one it does not
-            // trust (DX0510).
+            // the replica. Until then, its superblock is marked as
+            // recovering, and says only where its log starts (DX0510,
+            // DX0568).
             if self.log_view == 0 || self.log_view != self.view {
-                return;
+                let Some(hash) = self.log.base_hash() else {
+                    // Not known yet: a start finds where the log starts as
+                    // this one did.
+                    return false;
+                };
+                let base = self.log.base();
+                let state = SuperblockState {
+                    cluster_id: self.cfg.cluster_id,
+                    partition: self.cfg.partition,
+                    commit_lsn: Lsn(base),
+                    commit_chain_hash: hash,
+                    base: Lsn(base),
+                    base_chain_hash: hash,
+                    recovering: true,
+                    ..SuperblockState::default()
+                };
+                if state != self.sb {
+                    self.sb = state;
+                    self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
+                }
+                return true;
             }
             self.anchored = true;
         }
-        let Some(hash) = self.log.hash_at(self.commit) else {
+        let (Some(hash), Some(base_hash)) = (self.log.hash_at(self.commit), self.log.base_hash())
+        else {
             self.counters.anomalies += 1;
-            return;
+            return false;
         };
         let state = SuperblockState {
             cluster_id: self.cfg.cluster_id,
@@ -928,9 +1246,13 @@ impl Replica {
             voted_view: self.view,
             commit_lsn: Lsn(self.commit),
             commit_chain_hash: hash,
+            base: Lsn(self.log.base()),
+            base_chain_hash: base_hash,
+            recovering: false,
         };
         self.sb = state;
         self.issue(DiskOp::Superblock(state), Pending::Superblock(state), out);
+        true
     }
 
     fn append(&mut self, h: BatchHeader, frame: Bytes, out: &mut Vec<Output>) {
@@ -961,6 +1283,11 @@ impl Replica {
         self.log.rewritten(i, h, seq);
         if i > 0 && self.log.get(i - 1).hash.is_none() {
             self.log.learn(i - 1, h.parent, None);
+        } else if i == 0 {
+            // The batch the next one chains onto, by its chain hash: what it
+            // follows is the chain hash at the base, if that was not known
+            // (DX0568).
+            self.log.learn_base(h.parent);
         }
         self.counters.repaired += 1;
         self.remember(first, h.hash(), frame);
@@ -1114,6 +1441,7 @@ impl Replica {
             }
         }
         self.request_repairs(now, out);
+        self.transfer_progress(now, out);
         self.advance_readable();
     }
 
@@ -1159,11 +1487,27 @@ impl Replica {
             .map(|j| if j == me { own } else { self.acks[j] })
             .collect();
         points.sort_unstable_by(|a, b| b.cmp(a));
-        let c = points[self.f];
+        let c = points[self.f].max(self.snapshot_commit().unwrap_or(0));
         if c > self.commit {
             self.set_commit(c, out);
         }
         self.check_reads(out);
+    }
+
+    /// The end of the batch that holds the newest snapshot of this
+    /// primary's standby, if that is above the commit point. A standby reads
+    /// only what its replica committed, and a peer sends only a snapshot at
+    /// or below its commit point, so the snapshot's position was committed;
+    /// and a primary's log holds every committed batch it reaches. After a
+    /// restart the commit point the superblock gives can lag the standby's
+    /// snapshot, and a backup that needs what this replica released can be
+    /// sent nothing above the commit point (DX0577).
+    fn snapshot_commit(&self) -> Option<u64> {
+        if !self.is_primary() || self.snapshot <= self.commit {
+            return None;
+        }
+        let e = self.log.get(self.log.index_holding(self.snapshot)?);
+        e.hash.map(|_| e.last)
     }
 
     fn check_reads(&mut self, out: &mut Vec<Output>) {
@@ -1323,6 +1667,12 @@ impl Replica {
             return;
         };
         if !s.want.is_empty() || s.matched < s.goal || s.matched < self.commit {
+            return;
+        }
+        // The superblock that takes the view as the log view says where the
+        // log starts and the chain hash there, which a log found beside no
+        // superblock it trusts may not know yet (DX0568).
+        if self.log.base_hash().is_none() {
             return;
         }
         let m = s.matched;
@@ -1676,7 +2026,9 @@ impl Replica {
     }
 
     fn sync_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        if self.sync.is_none() {
+        if self.sync.is_none() || self.transfer.is_some() {
+            // A snapshot on its way decides where the log starts: the
+            // source is asked for more once it is installed.
             return;
         }
         self.append_arrived(now, out);
@@ -1888,6 +2240,8 @@ impl Replica {
             head_hash,
             after,
             after_hash,
+            base,
+            base_hash,
             headers,
         } = body
         else {
@@ -1918,11 +2272,37 @@ impl Replica {
         if s.asked.is_some_and(|(a, _)| a == after) {
             s.asked = None;
         }
-        if after != s.shown || after_hash != s.shown_hash {
+        if after != s.shown {
             return;
         }
         if !s.exact {
             s.goal = s.goal.max(head);
+        }
+        if base > after {
+            // The source released what follows `after`. A log that reaches
+            // its base with the same chain hash equals the source's up to
+            // there; any other needs the source's snapshot (DX0566).
+            if s.want.is_empty() && self.log.hash_at(base) == Some(base_hash) {
+                s.matched = s.matched.max(base);
+                s.shown = base;
+                s.shown_hash = base_hash;
+            } else {
+                self.want_snapshot(now, from, base);
+            }
+            return;
+        }
+        if after == self.log.base() {
+            // The base is committed, and the source's log holds the
+            // committed chain hash there: a log whose first batch lost its
+            // header learns what that batch follows, here or from the batch
+            // once it is repaired (DX0568).
+            self.log.learn_base(after_hash);
+            if let Some(hash) = self.log.base_hash() {
+                s.shown_hash = hash;
+            }
+        }
+        if after_hash != s.shown_hash {
+            return;
         }
         for h in headers {
             let Some((shown, shown_hash)) = self.sync.as_ref().map(|s| (s.shown, s.shown_hash))
@@ -1945,11 +2325,23 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         self.heard_from_new_primary(now, from, view);
-        let Some(after_hash) = self.log.hash_at(after) else {
+        let after_hash = if after < self.log.base() {
+            // Released: the asker learns the base, and needs a snapshot
+            // unless its own log reaches it.
+            self.log.base_hash().map(|_| 0)
+        } else {
+            self.log.hash_at(after)
+        };
+        let Some(after_hash) = after_hash else {
             return;
         };
         let mut headers = Vec::new();
-        for i in self.log.index_after(after)..self.log.len() {
+        let from_index = if after < self.log.base() {
+            self.log.len()
+        } else {
+            self.log.index_after(after)
+        };
+        for i in from_index..self.log.len() {
             if headers.len() >= self.cfg.headers_per_message {
                 break;
             }
@@ -1966,6 +2358,8 @@ impl Replica {
             head_hash: self.log.hash_at(head).unwrap_or(0),
             after,
             after_hash,
+            base: self.log.base(),
+            base_hash: self.log.base_hash().unwrap_or(0),
             headers,
         };
         self.send(from, body, out);
@@ -1983,11 +2377,18 @@ impl Replica {
         out: &mut Vec<Output>,
     ) {
         self.heard_from_new_primary(now, from, view);
+        let base = self.log.base();
         if let Some((h, frame)) = self.cache.get(&first)
             && *h == hash
         {
             let frame = Some(frame.clone());
-            self.send(from, Body::Repair { first, hash, frame }, out);
+            let body = Body::Repair {
+                first,
+                hash,
+                base,
+                frame,
+            };
+            self.send(from, body, out);
             return;
         }
         let have = self
@@ -2003,25 +2404,44 @@ impl Replica {
             };
             self.issue(DiskOp::Read { first }, pending, out);
         } else {
-            self.send(
-                from,
-                Body::Repair {
-                    first,
-                    hash,
-                    frame: None,
-                },
-                out,
-            );
+            let body = Body::Repair {
+                first,
+                hash,
+                base,
+                frame: None,
+            };
+            self.send(from, body, out);
         }
     }
 
-    fn on_repair(&mut self, first: u64, hash: u64, frame: Option<Bytes>, out: &mut Vec<Output>) {
+    #[allow(clippy::too_many_arguments)]
+    fn on_repair(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        first: u64,
+        hash: u64,
+        base: u64,
+        frame: Option<Bytes>,
+        out: &mut Vec<Output>,
+    ) {
         let Some(f) = self.fetch.get(&first) else {
             return;
         };
         // A peer without the batch: the request goes to the next peer when
-        // it times out.
+        // it times out. One that released it holds it in its snapshots, and
+        // a damaged batch here that a peer released is released, not lost:
+        // the peer's snapshot takes its place (DX0569).
         let Some(frame) = frame else {
+            if base >= first && f.hash == hash {
+                let need = match f.kind {
+                    Kind::Replace => self.log.starting(first).map(|e| e.last),
+                    Kind::Append => Some(base),
+                };
+                if let Some(need) = need {
+                    self.want_snapshot(now, from, need.min(base));
+                }
+            }
             return;
         };
         if f.hash != hash || frame.len() > self.cfg.max_batch_bytes {
@@ -2194,7 +2614,393 @@ impl Replica {
             let frame = found
                 .filter(|(h, _)| h.first.0 == first && h.hash() == hash)
                 .map(|(_, b)| b);
-            self.send(to, Body::Repair { first, hash, frame }, out);
+            let body = Body::Repair {
+                first,
+                hash,
+                base: self.log.base(),
+                frame,
+            };
+            self.send(to, body, out);
         }
+    }
+
+    // ----- Releasing the log and snapshot transfer -----
+
+    /// Forgets what it was fetching, holding or keeping for batches at or
+    /// below the base.
+    fn forget_released(&mut self) {
+        let base = self.log.base();
+        self.fetch.retain(|&first, _| first > base);
+        self.arrived.retain(|&first, _| first > base);
+        self.early.retain(|&first, _| first > base);
+        self.scrub_after = self.scrub_after.max(base);
+        if self.checking.is_some_and(|first| first <= base) {
+            self.checking = None;
+        }
+    }
+
+    /// The last position at or before `lsn` where a batch of this log ends,
+    /// and its chain hash, if it is committed and its chain hash known.
+    fn boundary_before(&self, lsn: u64) -> Option<(u64, u64)> {
+        let at = if lsn <= self.log.base() {
+            (lsn == self.log.base()).then_some(lsn)?
+        } else {
+            let e = self.log.get(self.log.index_holding(lsn)?);
+            if e.last == lsn { lsn } else { e.first - 1 }
+        };
+        if at > self.commit {
+            return None;
+        }
+        Some((at, self.log.hash_at(at)?))
+    }
+
+    /// Starts receiving a snapshot from `source`, whose log no longer holds
+    /// what this one needs, up to `need` at least (DX0566). A primary takes
+    /// none past its commit point: its log there is its view's, which a
+    /// peer's snapshot from a later view would change under writes it has
+    /// not yet answered (DX0576).
+    fn want_snapshot(&mut self, now: Nanos, source: u16, need: u64) {
+        if need <= self.log.base()
+            || self.cfg.replicas < 2
+            || source == self.cfg.replica
+            || (self.is_primary() && need > self.commit)
+        {
+            return;
+        }
+        if let Some(t) = self.transfer.as_mut() {
+            t.need = t.need.max(need);
+            return;
+        }
+        self.transfer = Some(Transfer {
+            source,
+            need,
+            id: None,
+            written: 0,
+            ahead: BTreeMap::new(),
+            asked: None,
+            idle: 0,
+            installing: false,
+            wait_until: now,
+        });
+    }
+
+    /// Moves the transfer on: writes the chunks that follow what was
+    /// written, installs the snapshot once it is whole, and asks for the
+    /// next window, or again when an answer is late.
+    fn transfer_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let base = self.log.base();
+        let chunk = self.cfg.snapshot_chunk as u64;
+        let window = self.cfg.snapshot_window as u64;
+        let timeout = self.cfg.request_timeout;
+        let room = self.room();
+        let limit = self.is_primary().then_some(self.commit);
+        let Some(t) = self.transfer.as_mut() else {
+            return;
+        };
+        if t.installing {
+            return;
+        }
+        if t.need <= base {
+            // Released or installed since: no longer needed.
+            self.transfer = None;
+            return;
+        }
+        if let (Some(limit), Some(id)) = (limit, t.id)
+            && id.lsn > limit
+        {
+            // Begun as a backup by a replica that leads now: a primary takes
+            // no snapshot past its commit point (DX0576).
+            self.counters.transfers_restarted += 1;
+            self.transfer = None;
+            return;
+        }
+        let mut writes = Vec::new();
+        if room {
+            while let Some(bytes) = t.ahead.remove(&t.written) {
+                let offset = t.written;
+                t.written += bytes.len() as u64;
+                t.idle = 0;
+                writes.push(DiskOp::SnapWrite { offset, bytes });
+            }
+        }
+        let install = t.id.filter(|id| t.written == id.total && id.total > 0);
+        if install.is_some() {
+            t.installing = true;
+        }
+        let mut ask = None;
+        if install.is_none() {
+            if let Some((_, at)) = t.asked
+                && now >= at + timeout
+            {
+                t.asked = None;
+                t.idle += 1;
+            }
+            let window_done = t
+                .asked
+                .is_some_and(|(from, _)| t.written >= from + window * chunk);
+            if (t.asked.is_none() || window_done) && now >= t.wait_until && t.idle < TRANSFER_TRIES
+            {
+                let snap_lsn = t.id.map_or(0, |id| id.lsn);
+                t.asked = Some((t.written, now));
+                ask = Some((t.source, snap_lsn, t.written));
+            }
+        }
+        let give_up = install.is_none() && ask.is_none() && t.idle >= TRANSFER_TRIES;
+        for op in writes {
+            self.issue(op, Pending::SnapWrite, out);
+        }
+        if let Some(id) = install {
+            let op = DiskOp::SnapInstall {
+                lsn: id.lsn,
+                len: id.total,
+            };
+            self.issue(op, Pending::SnapInstall(id), out);
+        }
+        if let Some((to, snap_lsn, offset)) = ask {
+            self.send(to, Body::SnapRequest { snap_lsn, offset }, out);
+        }
+        if give_up {
+            // Its sender stopped answering: whatever needs the snapshot
+            // asks again, of the peer it then follows.
+            self.counters.transfers_restarted += 1;
+            self.transfer = None;
+        }
+    }
+
+    /// Takes a chunk of the snapshot being received.
+    fn on_install_snap(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        id: SnapId,
+        offset: u64,
+        crc: u32,
+        chunk: Bytes,
+    ) {
+        let base = self.log.base();
+        let chunk_bytes = self.cfg.snapshot_chunk as u64;
+        let window = self.cfg.snapshot_window;
+        let limit = self.is_primary().then_some(self.commit);
+        let Some(t) = self.transfer.as_mut() else {
+            return;
+        };
+        if from != t.source || t.installing {
+            return;
+        }
+        if id.total == 0 {
+            // The source has no such snapshot, or no longer has it: its
+            // newest is asked for, after a while.
+            if t.id.is_none_or(|cur| id.lsn == 0 || cur.lsn == id.lsn) {
+                self.counters.transfers_restarted += 1;
+                t.id = None;
+                t.written = 0;
+                t.ahead.clear();
+                t.asked = None;
+                t.wait_until = now + self.cfg.request_timeout;
+            }
+            return;
+        }
+        match t.id {
+            None => {
+                if id.base < t.need || id.base <= base || limit.is_some_and(|c| id.lsn > c) {
+                    // It would not bring this log far enough, or a primary's
+                    // past its commit point (DX0576).
+                    self.counters.transfers_restarted += 1;
+                    self.transfer = None;
+                    return;
+                }
+                t.id = Some(id);
+                t.written = 0;
+                t.ahead.clear();
+            }
+            Some(cur) if cur != id => return,
+            Some(_) => {}
+        }
+        let end = t.written + window as u64 * chunk_bytes;
+        if crc32c(&chunk) != crc
+            || chunk.is_empty()
+            || chunk.len() as u64 > chunk_bytes
+            || offset < t.written
+            || offset >= end
+            || (t.ahead.len() >= window && !t.ahead.contains_key(&offset))
+        {
+            self.counters.chunks_dropped += 1;
+            return;
+        }
+        t.ahead.insert(offset, chunk);
+        if self.install.is_some() {
+            // A new primary taking the chosen log through a snapshot is at
+            // work on the view.
+            self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+        }
+    }
+
+    /// Answers a peer that asks for a snapshot: the chunks of a window,
+    /// read from the store.
+    fn on_snap_request(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        view: u64,
+        snap_lsn: u64,
+        offset: u64,
+        out: &mut Vec<Output>,
+    ) {
+        self.heard_from_new_primary(now, from, view);
+        let lsn = if snap_lsn == 0 {
+            self.snapshot
+        } else {
+            snap_lsn
+        };
+        let named = if lsn == 0 {
+            None
+        } else {
+            self.boundary_before(lsn)
+        };
+        let Some((base, _)) = named else {
+            self.send(from, Self::no_snapshot(snap_lsn), out);
+            return;
+        };
+        self.sending = Some((base, now));
+        let chunk = self.cfg.snapshot_chunk as u64;
+        let cap = self.cfg.fetch_window * self.cfg.replicas as usize;
+        for k in 0..self.cfg.snapshot_window as u64 {
+            if self.serving >= cap || !self.room() {
+                break;
+            }
+            self.serving += 1;
+            let at = offset + k * chunk;
+            let op = DiskOp::SnapRead {
+                lsn,
+                offset: at,
+                len: self.cfg.snapshot_chunk,
+            };
+            let pending = Pending::SnapRead {
+                to: from,
+                lsn,
+                offset: at,
+            };
+            self.issue(op, pending, out);
+        }
+    }
+
+    /// The answer to a request for snapshot `lsn`, 0 for the newest, that
+    /// this replica does not have.
+    fn no_snapshot(lsn: u64) -> Body {
+        Body::InstallSnap {
+            snap_lsn: lsn,
+            total_len: 0,
+            base: 0,
+            base_hash: 0,
+            offset: 0,
+            crc: 0,
+            chunk: Bytes::new(),
+        }
+    }
+
+    /// Sends a chunk of a snapshot the store read for a peer.
+    fn chunk_read(
+        &mut self,
+        to: u16,
+        lsn: u64,
+        offset: u64,
+        total: u64,
+        bytes: Bytes,
+        out: &mut Vec<Output>,
+    ) {
+        self.serving -= 1;
+        if total == 0 {
+            if lsn == self.snapshot {
+                // Gone from the store: replaced by a newer one, which the
+                // replica hears of next.
+                self.snapshot = 0;
+            }
+            self.send(to, Self::no_snapshot(lsn), out);
+            return;
+        }
+        if bytes.is_empty() {
+            // Past the end of the file.
+            return;
+        }
+        let Some((base, base_hash)) = self.boundary_before(lsn) else {
+            self.send(to, Self::no_snapshot(lsn), out);
+            return;
+        };
+        self.counters.chunks_sent += 1;
+        let body = Body::InstallSnap {
+            snap_lsn: lsn,
+            total_len: total,
+            base,
+            base_hash,
+            offset,
+            crc: crc32c(&bytes),
+            chunk: bytes,
+        };
+        self.send(to, body, out);
+    }
+
+    /// The store installed a snapshot received from a peer: the log now
+    /// starts after the base the peer named, keeping what follows it, if
+    /// anything does; everything up to there is committed (DX0567).
+    fn installed(&mut self, id: SnapId, out: &mut Vec<Output>) {
+        self.transfer = None;
+        self.snapshot = self.snapshot.max(id.lsn);
+        if id.base <= self.log.base() {
+            // Released this far since: the log needs nothing of it, and
+            // the standby is already past it.
+            return;
+        }
+        let head = self.log.head();
+        let follows = id.base <= head && self.log.hash_at(id.base) == Some(id.base_hash);
+        if !follows && head > id.base && self.commit > id.base {
+            // A committed batch after the base whose chain does not reach
+            // it: the logs differ at a committed position.
+            self.counters.anomalies += 1;
+            return;
+        }
+        let gone = self.log.rebase(id.base, id.base_hash);
+        self.counters.released += gone as u64;
+        self.counters.installed += 1;
+        self.forget_released();
+        if !follows {
+            // Nothing of the log is kept: what it held after the base, if
+            // anything, was not committed, and is not the peer's.
+            self.fetch.clear();
+            self.arrived.clear();
+            self.early.clear();
+            self.cache.clear();
+            self.cache_order.clear();
+        }
+        // What the log held after the base and does not keep goes first, so
+        // that whatever a crash leaves follows the superblock it finds: the
+        // old one, with the batches up to the base, or a new one, which says
+        // the log starts after it.
+        let upto = id.base;
+        if !follows && head > upto {
+            self.issue(DiskOp::Truncate { after: upto }, Pending::Truncate, out);
+        }
+        if self.commit < upto {
+            self.set_commit(upto, out);
+        }
+        self.readable = self.readable.max(upto);
+        if let Some(s) = self.sync.as_mut() {
+            if !follows || s.shown < id.base {
+                s.matched = id.base;
+                s.shown = id.base;
+                s.shown_hash = id.base_hash;
+                s.want.clear();
+                s.asked = None;
+            } else {
+                s.matched = s.matched.max(id.base);
+            }
+        }
+        // The superblock that says where the log now starts goes before the
+        // files of what it no longer holds; an unanchored replica's is
+        // marked as recovering (DX0565, DX0568).
+        if self.write_superblock(out) {
+            self.issue(DiskOp::Release { upto }, Pending::Release, out);
+            self.releasing = true;
+        }
+        out.push(Output::Installed { lsn: Lsn(id.lsn) });
     }
 }

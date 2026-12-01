@@ -1761,12 +1761,26 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // as it is.
         self.waiting = self.ready.len();
         self.pushes = 0;
+        // The token and gate of a `Subscribed` just turned into a refusal.
+        let mut unplaced: Option<(T, Lsn)> = None;
         for mut h in held {
+            let before = unplaced.take();
             if h.gate > self.durable {
                 h.outcome = match h.outcome {
                     // An item that rests on facts that may be lost is not
                     // sent. Its subscriber is told below that it is over.
                     Outcome::Push { .. } => continue,
+                    // A resume from a position the log no longer holds is
+                    // held as its `Subscribed` and, right after it, its
+                    // `Lagged` (D48). Refused, it was never in place, and
+                    // its subscriber is told nothing more.
+                    Outcome::Lagged { .. }
+                        if before
+                            .as_ref()
+                            .is_some_and(|(token, gate)| *token == h.token && *gate == h.gate) =>
+                    {
+                        continue;
+                    }
                     // A notice stays a notice: its subscriber has no request
                     // waiting, and must not be sent an answer.
                     Outcome::Lagged { key, .. } | Outcome::Ended { key, .. } => Outcome::Ended {
@@ -1774,6 +1788,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         refusal: stopped(),
                     },
                     refused @ Outcome::Refused(_) => refused,
+                    Outcome::Subscribed { .. } => {
+                        unplaced = Some((h.token.clone(), h.gate));
+                        Outcome::Refused(stopped())
+                    }
                     // Every request still gets its one answer.
                     _ => Outcome::Refused(stopped()),
                 };

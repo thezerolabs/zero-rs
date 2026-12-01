@@ -377,6 +377,15 @@ impl Alone {
                 self.superblock = Some(state);
                 DiskDone::Done
             }
+            DiskOp::Release { upto } => {
+                *batches = batches.split_off(&(upto + 1));
+                DiskDone::Done
+            }
+            DiskOp::SnapRead { .. } => DiskDone::Chunk {
+                total: 0,
+                bytes: Bytes::new(),
+            },
+            DiskOp::SnapWrite { .. } | DiskOp::SnapInstall { .. } => DiskDone::Refused,
         }
     }
 

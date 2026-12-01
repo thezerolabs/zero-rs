@@ -83,7 +83,7 @@ pub const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 1 << 34;
 
 const MAGIC: [u8; 4] = *b"ZRSS";
 const VERSION: u32 = 1;
-const HEADER: usize = 32;
+pub(crate) const HEADER: usize = 32;
 
 /// What a file name in the directory is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -122,6 +122,38 @@ fn header(lsn: u64, payload: &[u8]) -> [u8; HEADER] {
     let crc = crc32c(&header[..28]);
     header[28..32].copy_from_slice(&crc.to_le_bytes());
     header
+}
+
+/// Whether the first `len` bytes of `file` are a whole snapshot file taken
+/// at `lsn`, as [`FileSnapshotStore`] writes one: its header and payload
+/// pass their checksums. It reads the payload a piece at a time, so a
+/// snapshot of any size is checked in bounded memory. A replica checks a
+/// snapshot it received from a peer this way before it keeps it.
+pub(crate) fn check_file(file: &dyn zr_io::File, lsn: u64, len: u64) -> io::Result<bool> {
+    let mut header = [0u8; HEADER];
+    if len < HEADER as u64 || file.len()? < len || !read_full(file, 0, &mut header)? {
+        return Ok(false);
+    }
+    if header[0..4] != MAGIC
+        || le_u32(&header, 28) != crc32c(&header[..28])
+        || le_u32(&header, 4) != VERSION
+        || le_u64(&header, 8) != lsn
+        || le_u64(&header, 16) != len - HEADER as u64
+    {
+        return Ok(false);
+    }
+    let mut crc = 0u32;
+    let mut at = HEADER as u64;
+    let mut buf = vec![0u8; (len - at).min(1 << 20) as usize];
+    while at < len {
+        let n = (len - at).min(buf.len() as u64) as usize;
+        if !read_full(file, at, &mut buf[..n])? {
+            return Ok(false);
+        }
+        crc = zr_base::crc::crc32c_append(crc, &buf[..n]);
+        at += n as u64;
+    }
+    Ok(crc == le_u32(&header, 24))
 }
 
 /// Reads the snapshot at `lsn` in `dir`. `None` means the file is damaged or

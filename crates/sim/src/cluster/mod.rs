@@ -15,30 +15,45 @@
 //! [`ClusterWorld::served`] makes a group that serves an application, and
 //! [`run_served`] drives one: the engine runs on every replica, and the
 //! engine's rules are held across failovers as well (DX0544).
+//!
+//! Every replica releases its log behind durable snapshots: those of its
+//! standby in a group that serves an application, and those of a keeper
+//! that folds the committed log into a digest in one that serves none. A
+//! replica whose peers released what it lacks is sent a snapshot in chunks
+//! and installs it. The plan adds faults for it: a disk lost whole, a
+//! replica kept away while its peers release, and chunks damaged on their
+//! way. Since logs no longer start at position 1, the audit rebuilds what
+//! the replicas released from the batches their stores were given, by
+//! chain hash, and holds every replica's log to the whole log from where
+//! its own starts (DX0573).
 
 mod history;
+mod keeper;
 mod served;
 mod store;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
-use zr_cluster::{Config, Counters, Message, Output, Replica, Role};
+use zr_cluster::{Body, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role};
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
-use zr_wal::batch::check_batch;
+use zr_store::batches::BatchReader;
+use zr_wal::batch::{batch_records, check_batch};
 
 use crate::net::{NetFaults, NetStats, SimNet};
+use crate::snapshots::SnapshotFiles;
 use history::{Batch, History, Read, Write, payload};
 pub use history::{ClusterRule, ClusterViolation};
+use keeper::Keeper;
 use served::Served;
-pub use served::{CLUSTER_SNAP_DIR, ServedCounts};
+pub use served::ServedCounts;
 pub use store::{
-    BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, ReplicaStore, StoreStats, batch_file,
-    batch_of,
+    BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ReplicaStore,
+    StoreStats, batch_file, batch_of,
 };
 
 /// The cluster id of every simulated group.
@@ -67,6 +82,15 @@ pub struct ClusterConfig {
     pub max_drift_ppm: u64,
     /// Each replica's clock starts up to this far from the others.
     pub max_offset: Nanos,
+    /// Each replica's keeper, in a group that serves no application, or
+    /// its standby, in one that serves one, saves a snapshot once it has
+    /// applied this many records since its last one, and the replica
+    /// releases its log behind them. `u64::MAX` saves none, and every log
+    /// is kept whole.
+    pub snapshot_every: u64,
+    /// The bytes of padding in each snapshot of a keeper, so that it
+    /// travels to a peer in several chunks.
+    pub snapshot_pad: usize,
     /// Changes each replica's configuration after the simulator's timings
     /// are set.
     pub tune: fn(&mut Config),
@@ -83,8 +107,11 @@ fn not_raw() -> Refusal {
 }
 
 impl ClusterConfig {
-    /// A group of `replicas` on the default network, disk and clocks.
+    /// A group of `replicas` on the default network, disk and clocks, that
+    /// saves snapshots every 16 to 100 records, as the seed draws, and
+    /// releases its logs behind them.
     pub fn new(seed: u64, replicas: u16) -> ClusterConfig {
+        let mut rng = Rng::new(seed ^ 0x5a17_c0de_0f5e_ed00);
         ClusterConfig {
             seed,
             replicas,
@@ -93,12 +120,18 @@ impl ClusterConfig {
             disk_latency: (10_000, 200_000),
             max_drift_ppm: 200_000,
             max_offset: 10_000 * MS,
+            snapshot_every: rng.range(16, 100),
+            snapshot_pad: rng.below(1500) as usize,
             tune: as_is,
         }
     }
 
     /// The configuration of replica `i`: the core's, with timings that
-    /// suit simulated time.
+    /// suit simulated time. How the log is released and snapshots travel
+    /// is drawn from the seed, the same for every replica: chunks of 64
+    /// bytes to 1 MiB, windows of one to four chunks, release steps of one
+    /// batch to 4,096, and in a quarter of the seeds a log of a few hundred
+    /// batches at most, which a group outgrows only by releasing.
     pub fn replica(&self, i: u16) -> Config {
         let mut c = Config::new(
             SIM_CLUSTER,
@@ -114,6 +147,16 @@ impl ClusterConfig {
         c.request_timeout = 20 * MS;
         c.scrub_interval = 2 * MS;
         c.max_batches = 1 << 14;
+        let mut rng = Rng::new(self.seed ^ 0x0c4c_4e75_ba5e_1e55);
+        c.snapshot_chunk = [64, 128, 256, 512, 1 << 20][rng.below(5) as usize];
+        c.snapshot_window = rng.range(1, 4) as usize;
+        c.release_step = [1, 2, 4, 4096][rng.below(4) as usize];
+        if rng.chance(1, 4) && self.snapshot_every < 1 << 20 {
+            // Room for the log between two snapshots, one record a batch,
+            // and for what the primary has in flight.
+            let every = self.snapshot_every as usize;
+            c.max_batches = 3 * every + c.pipeline + 32;
+        }
         (self.tune)(&mut c);
         c
     }
@@ -158,6 +201,18 @@ pub struct ClusterPlan {
     pub fail_write: (u64, u64),
     /// The chance that the next sync on a damaged replica's disk fails.
     pub fail_sync: (u64, u64),
+    /// The chance that a damaged replica's machine crashes and its disk is
+    /// lost whole: it starts again, after `down_for`, on an empty disk.
+    pub lose_disk: (u64, u64),
+    /// The chance that a replica's machine crashes and stays down for
+    /// `away_for`, long enough for its peers to release what it lacks.
+    pub away: (u64, u64),
+    /// How long a replica kept away stays down.
+    pub away_for: (Nanos, Nanos),
+    /// The chance that a chunk of a snapshot is damaged on its way to a
+    /// peer: in half the cases its CRC-32C is made to match, so that only
+    /// the check of the whole snapshot finds it.
+    pub corrupt_chunk: (u64, u64),
     /// How long the group may take to settle once the faults stop.
     pub settle_within: Nanos,
 }
@@ -182,6 +237,10 @@ impl ClusterPlan {
             damage_superblock: (0, 1),
             fail_write: (0, 1),
             fail_sync: (0, 1),
+            lose_disk: (0, 1),
+            away: (0, 1),
+            away_for: (300 * MS, 1_500 * MS),
+            corrupt_chunk: (0, 1),
             settle_within: 30_000 * MS,
         }
     }
@@ -202,6 +261,9 @@ impl Default for ClusterPlan {
             damage_superblock: (1, 2000),
             fail_write: (1, 1500),
             fail_sync: (1, 1500),
+            lose_disk: (1, 3000),
+            away: (1, 3000),
+            corrupt_chunk: (1, 20),
             ..ClusterPlan::calm(3000)
         }
     }
@@ -262,6 +324,28 @@ pub struct ClusterReport {
     pub dropped_at_start: u64,
     /// Superblocks not trusted at a start.
     pub untrusted: u64,
+    /// Batches released from the front of a log, behind a snapshot or by
+    /// installing one.
+    pub released: u64,
+    /// Files of released batches a crash left behind, removed at a start.
+    pub leftovers: u64,
+    /// Snapshots received from a peer and installed.
+    pub installed: u64,
+    /// Snapshots received whole and refused at their install: they failed
+    /// the check of the whole file.
+    pub installs_refused: u64,
+    /// Chunks of snapshots sent.
+    pub chunks_sent: u64,
+    /// Chunks dropped by their receiver: damaged, or outside its window.
+    pub chunks_dropped: u64,
+    /// Chunks damaged on their way.
+    pub chunks_damaged: u64,
+    /// Transfers started again or given up.
+    pub transfers_restarted: u64,
+    /// Disks lost whole.
+    pub disks_lost: u64,
+    /// Replicas kept away while their peers went on.
+    pub away: u64,
     /// What the network did.
     pub net: NetStats,
     /// What the engines of a group that serves an application did, and
@@ -329,6 +413,10 @@ struct Node {
     /// What earlier starts counted.
     counted: Counters,
     starts: u64,
+    /// The snapshots on its disk.
+    files: SnapshotFiles,
+    /// Its keeper, while it runs, in a group that serves no application.
+    keeper: Option<Keeper>,
 }
 
 fn add(sum: &mut Counters, c: &Counters) {
@@ -340,6 +428,11 @@ fn add(sum: &mut Counters, c: &Counters) {
     sum.found_faulty += c.found_faulty;
     sum.scrub_passes += c.scrub_passes;
     sum.anomalies += c.anomalies;
+    sum.released += c.released;
+    sum.chunks_sent += c.chunks_sent;
+    sum.chunks_dropped += c.chunks_dropped;
+    sum.installed += c.installed;
+    sum.transfers_restarted += c.transfers_restarted;
 }
 
 /// A replicated group in simulation.
@@ -360,6 +453,12 @@ pub struct ClusterWorld {
     transcript: VecDeque<String>,
     /// The engine side, in a group that serves an application.
     served: Option<Box<Served>>,
+    /// Every batch any store was given, by chain hash: what the audit
+    /// rebuilds a released log from.
+    archive: BTreeMap<u64, Bytes>,
+    /// The chance that a chunk of a snapshot is damaged on its way, while
+    /// a plan runs.
+    damage_chunks: (u64, u64),
 }
 
 impl ClusterWorld {
@@ -388,7 +487,6 @@ impl ClusterWorld {
                     .expect("a disk with no faults armed formats");
                 let drift = cfg.max_drift_ppm.min(900_000) as i64;
                 Node {
-                    disk,
                     replica: None,
                     store: None,
                     restart_at: None,
@@ -400,13 +498,16 @@ impl ClusterWorld {
                     damaged: false,
                     counted: Counters::default(),
                     starts: 0,
+                    files: SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string()),
+                    keeper: None,
+                    disk,
                 }
             })
             .collect();
         let net = SimNet::new(rng.next_u64(), n, cfg.net.clone());
         let served = serve.then(|| {
             let disks = nodes.iter().map(|node| node.disk.clone()).collect();
-            Box::new(Served::new(rng.next_u64(), disks))
+            Box::new(Served::new(rng.next_u64(), disks, cfg.snapshot_every))
         });
         let mut world = ClusterWorld {
             n,
@@ -427,6 +528,8 @@ impl ClusterWorld {
             digest: 0xcbf2_9ce4_8422_2325,
             transcript: VecDeque::new(),
             served,
+            archive: BTreeMap::new(),
+            damage_chunks: (0, 1),
             cfg,
         };
         for i in 0..n {
@@ -516,6 +619,11 @@ impl ClusterWorld {
         r.repaired = c.repaired;
         r.truncated = c.truncated;
         r.found_faulty = c.found_faulty;
+        r.released = c.released;
+        r.installed = c.installed;
+        r.chunks_sent = c.chunks_sent;
+        r.chunks_dropped = c.chunks_dropped;
+        r.transfers_restarted = c.transfers_restarted;
         r.io_failures = self
             .nodes
             .iter()
@@ -692,6 +800,10 @@ impl ClusterWorld {
             return;
         };
         self.mix(0xd15c ^ ((i as u64) << 8));
+        if done == DiskDone::Refused {
+            self.report.installs_refused += 1;
+            self.note(|| format!("replica {i}: a snapshot received was refused at its install"));
+        }
         let now = self.local(i, t);
         if let Some(r) = self.nodes[i].replica.as_mut() {
             r.disk_done(now, done, &mut self.out);
@@ -699,13 +811,70 @@ impl ClusterWorld {
         }
     }
 
-    /// Carries out what replica `i` asked for at time `t`.
+    /// Carries out what replica `i` asked for at time `t`: the engine side
+    /// looks first, then everything the replica asked for is carried out,
+    /// and only then does its keeper or standby have its log released, so
+    /// that every commit the replica reported is checked against its log
+    /// before the log moves on (DX0573).
     fn handle(&mut self, i: usize, t: Nanos) {
         self.serve(i, t);
+        self.carry_out(i, t);
+        self.keep(i, t);
+        if !self.out.is_empty() {
+            self.carry_out(i, t);
+        }
+    }
+
+    /// Has replica `i`'s log released as far as its keeper, or its
+    /// standby, allows, at time `t`.
+    fn keep(&mut self, i: usize, t: Nanos) {
+        let now = self.local(i, t);
+        let ClusterWorld {
+            nodes,
+            out,
+            served,
+            history,
+            ..
+        } = self;
+        let node = &mut nodes[i];
+        let Some(r) = node.replica.as_mut() else {
+            return;
+        };
+        if let Some(s) = served.as_mut() {
+            s.keep(i, now, r, out);
+            return;
+        }
+        let Some(keeper) = node.keeper.as_mut() else {
+            return;
+        };
+        if let Err(e) = keeper.turn(now, r, out) {
+            node.keeper = None;
+            history.broke(
+                ClusterRule::Recovery,
+                format!("the keeper of replica {i} cannot go on: {e}"),
+            );
+        }
+    }
+
+    /// Carries out what replica `i` asked for, in order.
+    fn carry_out(&mut self, i: usize, t: Nanos) {
         let mut out = std::mem::take(&mut self.out);
         for o in out.drain(..) {
             match o {
-                Output::Send { to, message } => {
+                Output::Send { to, mut message } => {
+                    if let Body::InstallSnap { chunk, crc, .. } = &mut message.body
+                        && !chunk.is_empty()
+                        && self.rng.chance(self.damage_chunks.0, self.damage_chunks.1)
+                    {
+                        let mut bytes = chunk.to_vec();
+                        let k = self.rng.below(bytes.len() as u64) as usize;
+                        bytes[k] ^= 1 << self.rng.below(8);
+                        if self.rng.chance(1, 2) {
+                            *crc = crc32c(&bytes);
+                        }
+                        *chunk = Bytes::from(bytes);
+                        self.report.chunks_damaged += 1;
+                    }
                     self.encoded.clear();
                     message.encode(&mut self.encoded);
                     let bytes = Bytes::copy_from_slice(&self.encoded);
@@ -713,6 +882,11 @@ impl ClusterWorld {
                 }
                 Output::Disk(op) => {
                     self.mix(0xd0 ^ ((i as u64) << 8));
+                    if let DiskOp::Append { frame, .. } | DiskOp::Replace { frame, .. } = &op
+                        && let Ok(header) = check_batch(frame)
+                    {
+                        self.archive.insert(header.hash(), frame.clone());
+                    }
                     if let Some(s) = self.nodes[i].store.as_mut() {
                         s.give(op, t);
                     }
@@ -753,6 +927,13 @@ impl ClusterWorld {
                         node.crash_first = true;
                         node.restart_at = Some(t + after);
                     }
+                }
+                Output::Installed { lsn } => {
+                    self.mix(0x1257 ^ (lsn.0 << 8) ^ i as u64);
+                    let base = self.nodes[i].replica.as_ref().map_or(0, |r| r.base().0);
+                    self.note(|| {
+                        format!("replica {i}: installed a snapshot at {lsn}, its log starts after {base}")
+                    });
                 }
             }
         }
@@ -850,6 +1031,7 @@ impl ClusterWorld {
                 self.report.faulty_at_start += stats.faulty;
                 self.report.dropped_at_start += stats.dropped;
                 self.report.untrusted += stats.untrusted;
+                self.report.leftovers += stats.leftovers;
                 let cfg = self.cfg.replica(i as u16);
                 let now = self.local(i, self.now);
                 let found = boot.batches.len();
@@ -860,6 +1042,22 @@ impl ClusterWorld {
                         self.held(i);
                         if let Some(s) = self.served.as_mut() {
                             s.started(i, &mut self.history);
+                        } else {
+                            let node = &mut self.nodes[i];
+                            let open = BatchReader::opener(node.disk.dir(CLUSTER_LOG_DIR));
+                            let keeper = Keeper::start(
+                                open,
+                                node.files.clone(),
+                                self.cfg.snapshot_every,
+                                self.cfg.snapshot_pad,
+                            );
+                            match keeper {
+                                Ok(keeper) => node.keeper = Some(keeper),
+                                Err(e) => self.history.broke(
+                                    ClusterRule::Recovery,
+                                    format!("replica {i} could not start its keeper: {e}"),
+                                ),
+                            }
                         }
                         self.note(|| {
                             format!(
@@ -891,6 +1089,7 @@ impl ClusterWorld {
             add(&mut node.counted, r.counters());
         }
         node.store = None;
+        node.keeper = None;
         node.stalled_until = None;
         node.inbox.clear();
         self.history.left(i);
@@ -911,6 +1110,30 @@ impl ClusterWorld {
         self.note(|| format!("replica {i}: machine crashed"));
     }
 
+    /// Crashes replica `i`'s machine and loses its disk whole: the replica
+    /// starts again on an empty disk, as a machine whose disk was replaced
+    /// does, and recovers from its peers (DX0510). It stays down until
+    /// [`ClusterWorld::restart`].
+    pub fn lose_disk(&mut self, i: usize) {
+        self.crash(i);
+        let disk = &self.nodes[i].disk;
+        for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
+            disk.fail_next_writes_in(dir, 0);
+            disk.fail_next_syncs_in(dir, 0);
+            let dir = disk.dir(dir);
+            for name in dir.list().unwrap_or_default() {
+                let _ = dir.remove(&name);
+            }
+            let _ = dir.sync();
+        }
+        if let Some(s) = self.served.as_mut() {
+            s.lost_disk(i);
+        }
+        self.report.disks_lost += 1;
+        self.mix(0x1057 ^ i as u64);
+        self.note(|| format!("replica {i}: its disk was lost"));
+    }
+
     /// Kills replica `i`'s process. Its machine stays up, with whatever its
     /// cache holds. It stays down until [`ClusterWorld::restart`].
     pub fn kill(&mut self, i: usize) {
@@ -929,6 +1152,14 @@ impl ClusterWorld {
     /// Starts replica `i` again once `after` has passed.
     pub fn restart_after(&mut self, i: usize, after: Nanos) {
         self.nodes[i].restart_at = Some(self.now + after);
+    }
+
+    /// Damages chunks of snapshots on their way to a peer with chance
+    /// `chance`, `(0, 1)` for none: a bit flips, and in half the cases the
+    /// chunk's CRC-32C is made to match, so that only the check of the
+    /// whole snapshot finds it.
+    pub fn damage_chunks(&mut self, chance: (u64, u64)) {
+        self.damage_chunks = chance;
     }
 
     /// Whether replica `i` is down.
@@ -1176,6 +1407,7 @@ impl ClusterWorld {
     /// failures, lets the network lose nothing, and starts every replica
     /// that is down.
     pub fn calm_down(&mut self) {
+        self.damage_chunks = (0, 1);
         self.net.heal();
         let mut quiet = self.cfg.net.clone();
         quiet.drop = (0, 1);
@@ -1294,15 +1526,28 @@ impl ClusterWorld {
         Err(violation)
     }
 
-    /// Reads every replica's log from its disk: every batch must be whole,
-    /// follow the one before it, and be the same on every replica.
+    /// Reads every replica's log from its disk and returns the whole log.
+    /// Every batch a replica keeps must be whole and follow the one before
+    /// it, the first from the chain hash where its log starts, and its disk
+    /// must end where its log does. What a replica released is found among
+    /// the batches the stores were given, by chain hash, back to the start.
+    /// Every replica's log must then be the whole log from where its own
+    /// starts, byte for byte.
     fn audit(&self) -> Result<Vec<Batch>, String> {
-        let mut reference: Option<Vec<Batch>> = None;
+        let mut kept = Vec::with_capacity(self.n);
         for i in 0..self.n {
+            let (base, base_hash, head) = match self.nodes[i].replica.as_ref() {
+                Some(r) => (r.base().0, r.hash_at(r.base()).unwrap_or(0), r.head().0),
+                None => (0, 0, 0),
+            };
             let mut log = Vec::new();
-            let mut parent = 0;
-            let mut next = 1;
+            let mut parent = base_hash;
+            let mut next = base + 1;
             for first in self.batch_files(i) {
+                if first <= base {
+                    // Released: its file is on its way out.
+                    continue;
+                }
                 let bytes = self.nodes[i]
                     .disk
                     .read_file(CLUSTER_LOG_DIR, &batch_file(first))
@@ -1322,22 +1567,114 @@ impl ClusterWorld {
                     bytes: frame,
                 });
             }
-            let head = self.nodes[i].replica.as_ref().map_or(0, |r| r.head().0);
             if next - 1 != head {
                 return Err(format!(
                     "replica {i}: its disk ends at {}, its log at {head}",
                     next - 1
                 ));
             }
-            match &reference {
-                None => reference = Some(log),
-                Some(r) if *r != log => {
-                    return Err(format!("replica {i}'s log differs from replica 0's"));
-                }
-                Some(_) => {}
+            kept.push((base, base_hash, log));
+        }
+        let Some((base, base_hash, log)) = kept.iter().min_by_key(|(base, _, _)| *base) else {
+            return Ok(Vec::new());
+        };
+        let mut whole = self.released(*base, *base_hash)?;
+        whole.extend(log.iter().cloned());
+        for (i, (base, base_hash, log)) in kept.iter().enumerate() {
+            let start = if *base == 0 {
+                0
+            } else {
+                let k = whole
+                    .iter()
+                    .position(|b| b.header.last().0 == *base && b.header.hash() == *base_hash)
+                    .ok_or_else(|| {
+                        format!(
+                            "replica {i}: its log starts after {base} from chain hash {base_hash:#x}, where no batch of the whole log ends"
+                        )
+                    })?;
+                k + 1
+            };
+            if whole[start..] != log[..] {
+                return Err(format!(
+                    "replica {i}'s log differs from the whole log after {base}"
+                ));
             }
         }
-        Ok(reference.unwrap_or_default())
+        Ok(whole)
+    }
+
+    /// The batches of the log up to `base`, whose chain hash there is
+    /// `hash`: what a replica released, found among the batches the stores
+    /// were given.
+    fn released(&self, base: u64, hash: u64) -> Result<Vec<Batch>, String> {
+        let mut batches = Vec::new();
+        let (mut end, mut hash) = (base, hash);
+        while end > 0 {
+            let frame = self.archive.get(&hash).ok_or_else(|| {
+                format!(
+                    "no store was given the batch with chain hash {hash:#x}, which ends at {end}"
+                )
+            })?;
+            let header = check_batch(frame)
+                .map_err(|e| format!("the batch with chain hash {hash:#x} is damaged: {e}"))?;
+            if header.hash() != hash || header.last().0 != end {
+                return Err(format!(
+                    "the batch with chain hash {hash:#x} does not end at {end}"
+                ));
+            }
+            batches.push(Batch {
+                header,
+                bytes: frame.to_vec(),
+            });
+            hash = header.parent;
+            end = header.first.0 - 1;
+        }
+        if hash != 0 {
+            return Err(format!(
+                "the released log does not reach back to position 1: chain hash {hash:#x} before it"
+            ));
+        }
+        batches.reverse();
+        Ok(batches)
+    }
+
+    /// Holds every keeper, and every snapshot on every disk, to the digest
+    /// of `log`, the whole log the group settled on, at its position.
+    fn check_keepers(&mut self, log: &[Batch]) {
+        let mut digests = vec![keeper::EMPTY];
+        for b in log {
+            for (j, record) in batch_records(&b.bytes).enumerate() {
+                let lsn = Lsn(b.header.first.0 + j as u64);
+                let last = digests[digests.len() - 1];
+                digests.push(keeper::fold(last, lsn, record));
+            }
+        }
+        let want = |at: Lsn| {
+            usize::try_from(at.0)
+                .ok()
+                .and_then(|k| digests.get(k).copied())
+        };
+        let mut wrong = Vec::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            if let Some(keeper) = node.keeper.as_ref() {
+                let (at, digest) = keeper.state();
+                if want(at) != Some(digest) {
+                    wrong.push(format!("the keeper of replica {i} at {at}"));
+                }
+            }
+            for (at, bytes) in node.files.intact().unwrap_or_default() {
+                let digest = keeper::digest_of(at, &bytes, self.cfg.snapshot_pad);
+                if digest.is_none() || want(at) != digest {
+                    wrong.push(format!("the snapshot at {at} on replica {i}"));
+                }
+            }
+        }
+        for what in wrong {
+            self.history.broke(
+                ClusterRule::Agreement,
+                format!("{what} does not hold what the settled log gives there"),
+            );
+        }
     }
 
     /// Crashes every machine at once, then starts every replica.
@@ -1371,6 +1708,8 @@ impl ClusterWorld {
                 if let Some(s) = self.served.as_mut() {
                     s.last_copies();
                     s.check(&log, &mut self.history);
+                } else {
+                    self.check_keepers(&log);
                 }
             }
             Err(e) => self.history.broke(ClusterRule::Agreement, e),
@@ -1480,6 +1819,19 @@ impl ClusterWorld {
             self.kill(i);
             let after = self.rng.range(plan.down_for.0, plan.down_for.1);
             self.restart_after(i, after);
+        } else if self.rng.chance(plan.away.0, plan.away.1)
+            && let Some(i) = self.pick(&running)
+        {
+            self.crash(i);
+            let after = self.rng.range(plan.away_for.0, plan.away_for.1);
+            self.restart_after(i, after);
+            self.report.away += 1;
+            self.note(|| {
+                format!(
+                    "replica {i}: kept away for {:.1} ms",
+                    after as f64 / MS as f64
+                )
+            });
         }
 
         if partition_until.is_some_and(|t| self.now >= t) {
@@ -1559,6 +1911,13 @@ impl ClusterWorld {
             self.nodes[i].disk.fail_next_syncs_in(dir, 1);
             self.note(|| format!("replica {i}: the next sync in {dir} will fail"));
         }
+        if self.rng.chance(plan.lose_disk.0, plan.lose_disk.1)
+            && let Some(i) = self.pick(&damaged)
+        {
+            self.lose_disk(i);
+            let after = self.rng.range(plan.down_for.0, plan.down_for.1);
+            self.restart_after(i, after);
+        }
     }
 
     /// Each client of a group that serves an application asks what it
@@ -1608,9 +1967,11 @@ impl ClusterWorld {
     /// healed.
     pub fn drive(&mut self, plan: &ClusterPlan) {
         let mut partition_until = None;
+        self.damage_chunks = plan.corrupt_chunk;
         for _ in 0..plan.steps {
             self.chaos_step(plan, &mut partition_until);
         }
+        self.damage_chunks = (0, 1);
         if partition_until.is_some() {
             self.heal_links();
         }
@@ -1726,6 +2087,7 @@ fn run_group(
     };
     world.mark_damaged(damaged);
     let mut partition_until = None;
+    world.damage_chunks = plan.corrupt_chunk;
     for _ in 0..plan.steps {
         world.chaos_step(plan, &mut partition_until);
     }

@@ -17,7 +17,8 @@ fn open(disk: &SimDisk) -> Result<Superblock, LogError> {
     Superblock::open(disk.dir(DIR))
 }
 
-/// A state that differs in every field from that of any other `n`.
+/// A state that differs from that of any other `n` in every field but
+/// whether the replica is recovering, which one state in three says.
 fn state(n: u64) -> SuperblockState {
     SuperblockState {
         cluster_id: 0x00c1_0057 ^ n,
@@ -26,6 +27,9 @@ fn state(n: u64) -> SuperblockState {
         voted_view: n + 1,
         commit_lsn: Lsn(n * 10),
         commit_chain_hash: n.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        base: Lsn(n * 5),
+        base_chain_hash: n.wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
+        recovering: n % 3 == 1,
     }
 }
 

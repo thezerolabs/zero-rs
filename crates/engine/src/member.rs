@@ -159,6 +159,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         written: &mut dyn FnMut(Lsn, &Records),
     ) {
         self.refusal = refusal_of(replica);
+        self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         if let Some(lsn) = self.point.take_suspect() {
             replica.suspect(lsn, out);
@@ -208,6 +209,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         let Some(head) = self.wants_core(replica) else {
             return Ok(false);
         };
+        self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         let (log, feed) = replicated(
             head,

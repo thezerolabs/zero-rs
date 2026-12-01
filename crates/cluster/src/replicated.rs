@@ -14,7 +14,9 @@
 //! A batch below the point that reads back damaged is being repaired, or is
 //! about to be: the reader reads nothing from it until it is whole again,
 //! and tells the replica's driver, which has the replica read it back
-//! ([`Replica::suspect`]).
+//! ([`Replica::suspect`]). A position before where the log now starts,
+//! released behind a snapshot, is [`LogError::OutOfRange`], as it is in a
+//! log of one's own: whatever needs it starts again from a snapshot.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -71,7 +73,10 @@ impl ReadPoint {
         Lsn(self.0.first.load(Ordering::Acquire))
     }
 
-    /// Records that the store now starts at `lsn`.
+    /// Records that the store now starts at `lsn`, the position after the
+    /// replica's [`Replica::base`]. It never moves back. Set it before the
+    /// read point, which can pass positions released at once when a
+    /// snapshot from a peer is installed.
     pub fn set_first(&self, lsn: Lsn) {
         self.0.first.fetch_max(lsn.0, Ordering::Release);
     }
@@ -129,6 +134,11 @@ impl LogReader for Bounded {
         visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         let upto = self.last();
+        if from < self.point.first() {
+            // Released, or about to be: the store's file for it may hold
+            // what a snapshot installed from a peer replaced.
+            return Err(LogError::OutOfRange(from));
+        }
         if from > upto || max == 0 {
             return Ok(from);
         }

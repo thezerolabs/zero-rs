@@ -599,7 +599,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 Output::Committed { .. }
                 | Output::ReadReady { .. }
                 | Output::ReadFailed { .. }
-                | Output::Role { .. } => {}
+                | Output::Role { .. }
+                | Output::Installed { .. } => {}
             }
         }
         if self.member.engine().is_none() {

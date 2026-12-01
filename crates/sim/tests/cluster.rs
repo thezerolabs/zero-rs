@@ -76,7 +76,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 22] = [
+const COUNTS: [&str; 32] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -99,9 +99,19 @@ const COUNTS: [&str; 22] = [
     "appends dropped at a start",
     "batches repaired",
     "batches truncated",
+    "batches released",
+    "released files left by a crash",
+    "snapshots installed",
+    "snapshots refused at their install",
+    "chunks sent",
+    "chunks dropped",
+    "chunks damaged on their way",
+    "transfers restarted",
+    "disks lost",
+    "replicas kept away",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 22] {
+fn counts(r: &ClusterReport) -> [u64; 32] {
     [
         r.writes[0],
         r.writes[1],
@@ -125,6 +135,16 @@ fn counts(r: &ClusterReport) -> [u64; 22] {
         r.dropped_at_start,
         r.repaired,
         r.truncated,
+        r.released,
+        r.leftovers,
+        r.installed,
+        r.installs_refused,
+        r.chunks_sent,
+        r.chunks_dropped,
+        r.chunks_damaged,
+        r.transfers_restarted,
+        r.disks_lost,
+        r.away,
     ]
 }
 
@@ -158,7 +178,10 @@ fn chaos(replicas: u16, base: u64, seeds: u64) {
         let rare = name.contains("superblock")
             || name.contains("recoveries")
             || name.contains("dropped")
-            || name.contains("truncated");
+            || name.contains("truncated")
+            || name.contains("left by a crash")
+            || name.contains("refused at their install")
+            || name.contains("restarted");
         assert!(rare || n > 0, "the chaos met no {name}");
     }
 }
@@ -204,10 +227,13 @@ fn a_cluster_run_repeats_exactly_from_its_seed() {
     }
 }
 
-/// A group on a network that loses nothing, settled.
+/// A group on a network that loses nothing, settled. It keeps every log
+/// whole: the scenarios that look at a log's files expect it, and those of
+/// released logs set up their own groups.
 fn calm(seed: u64, replicas: u16) -> ClusterWorld {
     let mut cfg = ClusterConfig::new(seed, replicas);
     cfg.net = NetFaults::none();
+    cfg.snapshot_every = u64::MAX;
     let mut world = ClusterWorld::new(cfg);
     if let Err(v) = world.settle(SETTLE) {
         panic!(
@@ -324,6 +350,161 @@ fn a_committed_batch_damaged_on_f_replicas_of_a_cluster_is_repaired_and_never_tr
         if let Err(failure) = world.check() {
             panic!("{failure}");
         }
+    }
+}
+
+/// A group on a network that loses nothing, settled, whose keepers save a
+/// snapshot every 16 records, of `pad` bytes and more, and whose replicas
+/// release their logs behind them a few batches at a time and send
+/// snapshots in chunks of 64 bytes, two at a time.
+fn releasing(seed: u64, replicas: u16, pad: usize) -> ClusterWorld {
+    let mut cfg = ClusterConfig::new(seed, replicas);
+    cfg.net = NetFaults::none();
+    cfg.snapshot_every = 16;
+    cfg.snapshot_pad = pad;
+    cfg.tune = |c| {
+        c.snapshot_chunk = 64;
+        c.snapshot_window = 2;
+        c.release_step = 4;
+        c.max_batches = 1 << 14;
+    };
+    let mut world = ClusterWorld::new(cfg);
+    if let Err(v) = world.settle(SETTLE) {
+        panic!(
+            "seed {seed}: a new group did not settle: {v}\n{}",
+            world.tail(60)
+        );
+    }
+    world
+}
+
+/// Waits until every replica up other than `but` has released its log
+/// past `lsn`.
+#[track_caller]
+fn released_past(world: &mut ClusterWorld, but: usize, lsn: Lsn) {
+    let n = world.config().replicas as usize;
+    until(world, 2_000 * MS, |w| {
+        (0..n)
+            .filter(|&i| i != but && !w.is_down(i))
+            .all(|i| w.replica(i).is_some_and(|r| r.base() > lsn))
+    });
+}
+
+#[track_caller]
+fn rules_kept(world: &mut ClusterWorld) {
+    if let Err(failure) = world.check() {
+        panic!("{failure}");
+    }
+}
+
+#[test]
+fn a_cluster_replica_that_lost_its_disk_after_its_peers_released_rejoins_through_a_snapshot() {
+    for replicas in [3u16, 5] {
+        let mut world = releasing(100 + u64::from(replicas), replicas, 300);
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 80);
+        let lost = (p + 1) % replicas as usize;
+        released_past(&mut world, usize::MAX, Lsn(16));
+        world.lose_disk(lost);
+        assert!(world.batch_files(lost).is_empty());
+        world.restart_after(lost, 20 * MS);
+        let q = world.primary().unwrap_or(p);
+        commit_writes(&mut world, q, 20);
+        settle(&mut world);
+        assert!(
+            world.counters(lost).installed >= 1,
+            "{:?}",
+            world.counters(lost)
+        );
+        assert!(world.replica(lost).is_some_and(|r| r.base() > Lsn(16)));
+        let r = world.report();
+        assert_eq!(r.disks_lost, 1);
+        assert!(r.released > 0);
+        rules_kept(&mut world);
+    }
+}
+
+#[test]
+fn a_cluster_replica_kept_away_while_its_peers_released_comes_back_through_a_snapshot() {
+    for replicas in [3u16, 5] {
+        let mut world = releasing(110 + u64::from(replicas), replicas, 300);
+        let p = world.primary().expect("a settled group has a primary");
+        let away = (p + 1) % replicas as usize;
+        commit_writes(&mut world, p, 10);
+        world.crash(away);
+        commit_writes(&mut world, p, 80);
+        released_past(&mut world, away, Lsn(32));
+        world.restart(away);
+        let before = settle(&mut world);
+        assert!(
+            world.counters(away).installed >= 1,
+            "{:?}",
+            world.counters(away)
+        );
+        assert!(world.replica(away).is_some_and(|r| r.base() > Lsn(32)));
+        // It takes part: the group goes on without the primary.
+        world.crash(p);
+        let q = new_primary(&mut world, p);
+        commit_writes(&mut world, q, 5);
+        world.restart(p);
+        let after = settle(&mut world);
+        assert!(after.len() > before.len());
+        rules_kept(&mut world);
+    }
+}
+
+#[test]
+fn a_cluster_snapshot_transfer_cut_by_damage_crashes_and_partitions_completes_in_the_end() {
+    for replicas in [3u16, 5] {
+        // A snapshot of more than 300 chunks.
+        let mut world = releasing(120 + u64::from(replicas), replicas, 20_000);
+        let p = world.primary().expect("a settled group has a primary");
+        let away = (p + 1) % replicas as usize;
+        world.crash(away);
+        commit_writes(&mut world, p, 70);
+        released_past(&mut world, away, Lsn(16));
+        // Chunks damaged on their way: while that goes on, the snapshot
+        // cannot arrive whole.
+        world.damage_chunks((1, 8));
+        world.restart(away);
+        until(&mut world, 2_000 * MS, |w| w.report().chunks_damaged >= 4);
+        assert_eq!(
+            world.counters(away).installed,
+            0,
+            "the transfer was not cut"
+        );
+        // The receiver's machine crashes in the middle of it.
+        world.crash(away);
+        world.advance(30 * MS);
+        world.damage_chunks((0, 1));
+        let sent = world.report().chunks_sent;
+        world.restart(away);
+        until(&mut world, 2_000 * MS, |w| {
+            w.report().chunks_sent > sent + 4
+        });
+        assert_eq!(
+            world.counters(away).installed,
+            0,
+            "the transfer was not cut"
+        );
+        // Then it hears from no one for longer than it waits for a chunk.
+        world.isolate(away, true);
+        for _ in 0..300 {
+            world.advance(MS);
+        }
+        world.isolate(away, false);
+        settle(&mut world);
+        let r = world.report();
+        assert!(
+            world.counters(away).installed >= 1,
+            "{:?}",
+            world.counters(away)
+        );
+        assert!(world.replica(away).is_some_and(|r| r.base() > Lsn(16)));
+        assert!(r.chunks_damaged >= 4, "{r:?}");
+        assert!(r.chunks_dropped + r.installs_refused > 0, "{r:?}");
+        assert!(r.transfers_restarted > 0, "{r:?}");
+        rules_kept(&mut world);
     }
 }
 

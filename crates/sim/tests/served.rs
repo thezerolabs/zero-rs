@@ -20,7 +20,7 @@ use zero_rs_sim::{
     ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
     NetFaults, Rule, ServedCounts, run_served,
 };
-use zr_core::Nanos;
+use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
 
 const MS: Nanos = 1_000_000;
@@ -79,7 +79,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 20] = [
+const COUNTS: [&str; 24] = [
     "commands sent",
     "commands accepted",
     "commands rejected",
@@ -100,9 +100,13 @@ const COUNTS: [&str; 20] = [
     "crashes",
     "partitions",
     "view changes",
+    "batches released",
+    "snapshots installed",
+    "standbys started again from an installed snapshot",
+    "disks lost",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 20] {
+fn counts(r: &ClusterReport) -> [u64; 24] {
     let s: &ServedCounts = &r.served;
     [
         s.commands,
@@ -125,6 +129,10 @@ fn counts(r: &ClusterReport) -> [u64; 20] {
         r.crashes,
         r.partitions,
         r.view_changes,
+        r.released,
+        r.installed,
+        s.restored,
+        r.disks_lost,
     ]
 }
 
@@ -282,6 +290,44 @@ fn a_served_cluster_whose_engines_release_before_the_group_commits_breaks_early(
             failure.breaks(ClusterRule::Engine(Rule::Early)),
             "{failure}"
         ),
+    }
+}
+
+#[test]
+fn a_served_cluster_replica_that_lost_its_disk_rejoins_with_its_standby_started_from_a_snapshot() {
+    for replicas in [3u16, 5] {
+        let seed = 30 + u64::from(replicas);
+        let mut cfg = ClusterConfig::new(seed, replicas);
+        cfg.net = NetFaults::none();
+        cfg.snapshot_every = 16;
+        let mut world = ClusterWorld::served(cfg);
+        world.drive(&ClusterPlan::calm(600));
+        let p = world
+            .primary()
+            .unwrap_or_else(|| panic!("seed {seed}: no primary\n{}", world.tail(60)));
+        let lost = (p + 1) % replicas as usize;
+        // Every replica has released some of its log.
+        let end = world.now() + 2_000 * MS;
+        while (0..replicas as usize).any(|i| world.replica(i).is_none_or(|r| r.base() == Lsn(0))) {
+            assert!(
+                world.now() < end,
+                "seed {seed}: no release\n{}",
+                world.tail(60)
+            );
+            world.drive(&ClusterPlan::calm(20));
+        }
+        world.lose_disk(lost);
+        world.restart_after(lost, 20 * MS);
+        world.drive(&ClusterPlan::calm(600));
+        let r = finish(&mut world);
+        assert!(
+            world.counters(lost).installed >= 1,
+            "{:?}",
+            world.counters(lost)
+        );
+        assert!(world.replica(lost).is_some_and(|r| r.base() > Lsn(0)));
+        assert_eq!(r.disks_lost, 1);
+        assert!(r.served.restored >= 1, "{:?}", r.served);
     }
 }
 

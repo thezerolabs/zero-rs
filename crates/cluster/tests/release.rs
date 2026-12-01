@@ -1,0 +1,658 @@
+//! Releasing the log behind snapshots, and the snapshots sent to replicas
+//! that need what their peers released: one that was away, one that lost
+//! its disk, one with a damaged batch its peers released, and transfers cut
+//! short by damaged chunks and by a store that refuses what it was sent.
+//! Also where the log of a replica that cannot trust its superblock, or
+//! that is still recovering, starts; that a primary takes no snapshot past
+//! its commit point, and commits up to its standby's own.
+
+mod support;
+
+use bytes::Bytes;
+use support::{CLUSTER, Group, Store};
+use zero_rs_cluster::{Body, Config, DiskOp, Role};
+use zr_core::{Lsn, Records};
+use zr_wal::SuperblockState;
+use zr_wal::batch::encode_batch;
+
+/// Small chunks, windows and release steps, so that a snapshot takes many
+/// chunks and windows, and a release several steps.
+fn small(c: &mut Config) {
+    c.snapshot_chunk = 64;
+    c.snapshot_window = 2;
+    c.release_step = 3;
+}
+
+/// The snapshot a standby would save at `lsn`: long enough to take several
+/// chunks, and different at every position.
+fn state_at(lsn: u64) -> Vec<u8> {
+    (0..1000u64)
+        .map(|k| (k ^ lsn.wrapping_mul(31)) as u8)
+        .collect()
+}
+
+/// Has every replica that is up save a snapshot at `lsn`, tell its replica,
+/// and release its log behind it, stepping the group until each has
+/// released as far as it can.
+fn release_behind(g: &mut Group, lsn: u64) {
+    let all: Vec<usize> = (0..g.nodes.len()).collect();
+    release_on(g, &all, lsn);
+}
+
+/// The same, for the replicas in `set` only.
+fn release_on(g: &mut Group, set: &[usize], lsn: u64) {
+    for &i in set {
+        if g.nodes[i].replica.is_some() {
+            g.nodes[i].store.save_snapshot(lsn, &state_at(lsn));
+            g.call(i, |r, _, _| r.snapshot_saved(Lsn(lsn)));
+        }
+    }
+    for _ in 0..100 {
+        for &i in set {
+            g.call(i, |r, now, out| r.release(now, Lsn(lsn), out));
+        }
+        g.step();
+        let done = |i: &usize| {
+            g.nodes[*i]
+                .replica
+                .as_ref()
+                .is_none_or(|r| r.base() == Lsn(lsn.min(r.commit().0)))
+        };
+        if set.iter().all(done) {
+            return;
+        }
+    }
+    panic!("the replicas did not release up to {lsn}");
+}
+
+/// The replica that sent the chunks of snapshots, while recording.
+fn snapshot_sources(g: &Group) -> Vec<u16> {
+    let mut from: Vec<u16> = g
+        .sent
+        .iter()
+        .filter(
+            |(_, _, m, _)| matches!(&m.body, Body::InstallSnap { chunk, .. } if !chunk.is_empty()),
+        )
+        .map(|(from, _, _, _)| *from)
+        .collect();
+    from.sort_unstable();
+    from.dedup();
+    from
+}
+
+#[test]
+fn a_replica_releases_behind_its_snapshot_in_bounded_steps_writing_its_superblock_first() {
+    let mut g = Group::tuned(3, 41, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(10);
+    let p = g.primary().unwrap();
+    g.nodes[p].store.save_snapshot(8, &state_at(8));
+    g.call(p, |r, _, _| r.snapshot_saved(Lsn(8)));
+    let before = g.nodes[p].store.pending.len();
+    g.call(p, |r, now, out| r.release(now, Lsn(8), out));
+    // One step of three batches, and the superblock that says the log now
+    // starts after them is written before their files go.
+    assert_eq!(g.replica(p).base(), Lsn(3));
+    let pending: Vec<&DiskOp> = g.nodes[p].store.pending.iter().skip(before).collect();
+    let superblock = pending
+        .iter()
+        .position(|op| matches!(op, DiskOp::Superblock(s) if s.base == Lsn(3)))
+        .expect("a superblock with the new start");
+    let release = pending
+        .iter()
+        .position(|op| matches!(op, DiskOp::Release { upto: 3 }))
+        .expect("the release of the files");
+    assert!(superblock < release);
+    // One release at a time.
+    g.call(p, |r, now, out| r.release(now, Lsn(8), out));
+    assert_eq!(g.replica(p).base(), Lsn(3));
+    g.step();
+    assert_eq!(g.nodes[p].store.released, vec![3]);
+    assert_eq!(g.nodes[p].store.batches.keys().next(), Some(&4));
+    for _ in 0..20 {
+        g.call(p, |r, now, out| r.release(now, Lsn(8), out));
+        g.step();
+    }
+    assert_eq!(g.nodes[p].store.released, vec![3, 6, 8]);
+    assert_eq!(g.replica(p).base(), Lsn(8));
+    assert_eq!(g.nodes[p].store.superblock.unwrap().base, Lsn(8));
+    assert_eq!(
+        g.nodes[p].store.superblock.unwrap().base_chain_hash,
+        committed[7].1
+    );
+    // Never past the commit point, whatever the driver says.
+    let last = g.submit(p, &[b"not yet committed"]).unwrap();
+    for _ in 0..10 {
+        g.call(p, |r, now, out| r.release(now, Lsn(1_000), out));
+    }
+    assert!(g.replica(p).base() <= g.replica(p).commit());
+    assert!(g.run_until(1_000, |g| g.settled() && g.replica(p).commit() == last));
+    // The group goes on, and agrees on what each log still holds.
+    let more = g.commit_batches(3);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(8).chain(&more) {
+        for (_, r) in g.up().filter(|(_, r)| lsn >= r.base()) {
+            assert_eq!(r.hash_at(lsn), Some(hash));
+        }
+    }
+}
+
+#[test]
+fn a_backup_away_while_its_peers_released_rejoins_through_a_snapshot() {
+    let mut g = Group::tuned(3, 42, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.commit_batches(2);
+    g.crash(b);
+    let committed = g.commit_batches(10);
+    release_behind(&mut g, 10);
+    assert!(g.up().all(|(_, r)| r.base() == Lsn(10)));
+    g.recording = true;
+    g.start(b);
+    assert!(g.run_until(5_000, |g| {
+        g.replica(b).receiving() && !snapshot_sources(g).is_empty()
+    }));
+    // The peer that sends it keeps its log while it does.
+    let source = snapshot_sources(&g)[0] as usize;
+    g.nodes[source].store.save_snapshot(12, &state_at(12));
+    g.call(source, |r, _, _| r.snapshot_saved(Lsn(12)));
+    g.call(source, |r, now, out| r.release(now, Lsn(12), out));
+    assert_eq!(g.replica(source).base(), Lsn(10));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.nodes[b].installed, vec![Lsn(10)]);
+    assert_eq!(g.replica(b).base(), Lsn(10));
+    assert_eq!(g.replica(b).counters().installed, 1);
+    assert_eq!(
+        g.nodes[b].store.snapshots.get(&10),
+        Some(&Bytes::from(state_at(10)))
+    );
+    assert_eq!(g.nodes[b].store.superblock.unwrap().base, Lsn(10));
+    for &(lsn, hash) in committed.iter().filter(|(lsn, _)| lsn.0 >= 10) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    // 1000 bytes, 64 at a time.
+    let sent: u64 = g.up().map(|(_, r)| r.counters().chunks_sent).sum();
+    assert!(sent >= 16, "{sent} chunks sent");
+    // Once the transfer is long over, the sender releases again.
+    g.run(1_000);
+    for _ in 0..10 {
+        g.call(source, |r, now, out| r.release(now, Lsn(12), out));
+        g.step();
+    }
+    assert_eq!(g.replica(source).base(), Lsn(12));
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_replica_that_lost_its_disk_rejoins_through_a_snapshot() {
+    let mut g = Group::tuned(3, 43, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    g.commit_batches(6);
+    release_behind(&mut g, 5);
+    let committed = g.commit_batches(3);
+    let p = g.primary().unwrap();
+    let b = (p + 2) % 3;
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(
+        g.nodes[b].store.snapshots.get(&5),
+        Some(&Bytes::from(state_at(5)))
+    );
+    for &(lsn, hash) in &committed {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    // Once it follows the primary, its superblock says where its log
+    // starts.
+    g.run(5);
+    assert_eq!(g.nodes[b].store.superblock.unwrap().base, Lsn(5));
+    // It takes part again: the group survives the loss of another replica.
+    let other = (b + 1) % 3;
+    g.crash(other);
+    let rest: Vec<usize> = (0..3).filter(|&i| i != other).collect();
+    assert!(g.run_until(20_000, |g| g.settled_among(&rest)));
+    let more = g.commit_batches(2);
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_damaged_batch_its_peers_released_is_replaced_by_their_snapshot_not_lost() {
+    let mut g = Group::tuned(3, 44, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    release_behind(&mut g, 6);
+    // The batches its peers keep for a while after they prepare them go
+    // with a restart: what they released, only their snapshots hold. Their
+    // standbys tell them of those snapshots once they start.
+    for i in (0..3).filter(|&i| i != b) {
+        g.crash(i);
+        g.start(i);
+        g.call(i, |r, _, _| r.snapshot_saved(Lsn(6)));
+    }
+    g.nodes[b].store.damage_body(4);
+    g.start(b);
+    assert_eq!(g.replica(b).faulty(), 1);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.replica(b).faulty(), 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert!(g.replica(b).base() >= Lsn(6));
+    for &(lsn, hash) in committed.iter().filter(|(lsn, _)| lsn.0 >= 6) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    g.run(5);
+    assert!(!g.nodes[b].store.batches.contains_key(&4));
+}
+
+#[test]
+fn a_transfer_drops_damaged_chunks_and_asks_for_them_again() {
+    let mut g = Group::tuned(3, 45, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 2) % 3;
+    g.crash(b);
+    let committed = g.commit_batches(9);
+    release_behind(&mut g, 8);
+    g.damage_chunks = 3;
+    g.start(b);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.damage_chunks, 0);
+    assert!(g.replica(b).counters().chunks_dropped >= 3);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(8)]);
+    assert_eq!(
+        g.nodes[b].store.snapshots.get(&8),
+        Some(&Bytes::from(state_at(8)))
+    );
+    for &(lsn, hash) in committed.iter().filter(|(lsn, _)| lsn.0 >= 8) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_snapshot_the_store_refuses_at_its_install_is_asked_for_again() {
+    let mut g = Group::tuned(3, 46, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    let committed = g.commit_batches(7);
+    release_behind(&mut g, 7);
+    g.nodes[b].store.refuse_install = true;
+    g.start(b);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(!g.nodes[b].store.refuse_install, "an install was refused");
+    assert!(g.replica(b).counters().transfers_restarted >= 1);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(7)]);
+    assert_eq!(
+        g.nodes[b].store.snapshots.get(&7),
+        Some(&Bytes::from(state_at(7)))
+    );
+    for &(lsn, hash) in &committed {
+        if lsn.0 >= 7 {
+            assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+        }
+    }
+}
+
+#[test]
+fn a_replica_that_cannot_trust_its_superblock_keeps_its_log_from_where_its_files_follow_on() {
+    let mut g = Group::tuned(3, 47, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    let stray = g.nodes[b].store.batches[&2].clone();
+    release_behind(&mut g, 5);
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.crash(b);
+    // Its log starts at 6, and a crash cut its release short: the file of
+    // batch 2 came back. Nothing but the superblock said where it starts.
+    assert_eq!(g.nodes[b].store.batches.keys().next(), Some(&6));
+    g.nodes[b].store.batches.insert(2, stray);
+    g.nodes[b].store.superblock = None;
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    // It keeps every batch after the gap, each of which it acknowledged,
+    // and the stray file goes once a superblock marked as recovering says
+    // where the log starts.
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(g.replica(b).head(), more[1].0);
+    let given: Vec<&DiskOp> = g.nodes[b].store.pending.iter().collect();
+    assert!(matches!(
+        given[..],
+        [DiskOp::Superblock(sb), DiskOp::Release { upto: 5 }, ..]
+            if sb.recovering && sb.base == Lsn(5) && sb.base_chain_hash == committed[4].1
+    ));
+    g.step();
+    assert!(!g.nodes[b].store.batches.contains_key(&2));
+    assert!(g.nodes[b].store.truncated.is_empty());
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].installed.is_empty(), "it needed no snapshot");
+    assert!(!g.nodes[b].store.superblock.unwrap().recovering);
+    for &(lsn, hash) in committed.iter().skip(5).chain(&more) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_replica_that_cannot_trust_its_superblock_leaves_out_files_its_log_does_not_chain_onto() {
+    let mut g = Group::tuned(3, 49, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    release_behind(&mut g, 5);
+    let p = g.primary().unwrap();
+    let b = (p + 2) % 3;
+    g.crash(b);
+    // A batch at 5 that the log after it does not chain onto, as one left
+    // by a crash from a log that a snapshot from a peer replaced would be.
+    let mut records = Records::new();
+    records.push(b"of another log");
+    let mut frame = Vec::new();
+    encode_batch(&mut frame, Lsn(5), 1, 99, &records);
+    g.nodes[b].store.batches.insert(5, Bytes::from(frame));
+    g.nodes[b].store.superblock = None;
+    g.start(b);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(g.replica(b).hash_at(Lsn(5)), Some(committed[4].1));
+    g.step();
+    assert!(!g.nodes[b].store.batches.contains_key(&5));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_replica_that_took_a_snapshot_before_it_followed_a_primary_starts_again_where_it_left_off() {
+    let mut g = Group::tuned(3, 51, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    g.commit_batches(6);
+    release_behind(&mut g, 5);
+    let committed = g.commit_batches(3);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    assert!(g.run_until(20_000, |g| !g.nodes[b].installed.is_empty()));
+    g.step();
+    // It does not follow the primary yet: its superblock says where its
+    // log starts, and nothing it could take for views it vouches for.
+    let sb = g.nodes[b].store.superblock.expect("a superblock");
+    assert!(sb.recovering);
+    assert_eq!((sb.base, sb.view, sb.voted_view), (Lsn(5), 0, 0));
+    g.crash(b);
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.nodes[b].installed, vec![Lsn(5)], "it needed no other");
+    for &(lsn, hash) in &committed {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    assert!(!g.nodes[b].store.superblock.unwrap().recovering);
+}
+
+#[test]
+fn a_recovering_replica_whose_first_batch_lost_its_header_starts_where_its_superblock_says() {
+    let mut g = Group::tuned(3, 53, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    release_behind(&mut g, 5);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    // What a replica that took the snapshot at 5 from a peer and appended
+    // after it, before it followed a primary, would find: the batch after
+    // the base lost its header, which no other batch says the start of.
+    let hash = committed[4].1;
+    g.nodes[b].store.superblock = Some(SuperblockState {
+        cluster_id: CLUSTER,
+        commit_lsn: Lsn(5),
+        commit_chain_hash: hash,
+        base: Lsn(5),
+        base_chain_hash: hash,
+        recovering: true,
+        ..SuperblockState::default()
+    });
+    g.nodes[b].store.damage_header(6);
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    // Its standby's snapshot at 5 is where the log follows on from.
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].installed.is_empty(), "it needed no snapshot");
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    assert!(g.batches(b).iter().all(|s| s.intact));
+}
+
+#[test]
+fn a_replica_that_cannot_trust_its_superblock_keeps_a_first_batch_that_lost_its_header() {
+    let mut g = Group::tuned(3, 57, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    release_behind(&mut g, 5);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    // Its standby restores from the snapshot at 5, and the batch after it
+    // lost its header: nothing on its disk says what that batch follows.
+    g.nodes[b].store.superblock = None;
+    g.nodes[b].store.damage_header(6);
+    g.start(b);
+    assert_eq!(g.replica(b).role(), Role::Recovering);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(g.replica(b).hash_at(Lsn(5)), None);
+    let first = g.batches(b)[0];
+    assert_eq!((first.first, first.intact), (Lsn(6), false));
+    assert_eq!(first.hash, Some(committed[5].1));
+    // It writes no superblock while it does not know what to write in it.
+    assert!(
+        !g.nodes[b]
+            .store
+            .pending
+            .iter()
+            .any(|op| matches!(op, DiskOp::Superblock(_) | DiskOp::Release { .. }))
+    );
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert!(g.nodes[b].installed.is_empty(), "it needed no snapshot");
+    assert_eq!(g.replica(b).hash_at(Lsn(5)), Some(committed[4].1));
+    assert!(g.batches(b).iter().all(|s| s.intact));
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    let sb = g.nodes[b].store.superblock.expect("a superblock");
+    assert_eq!(
+        (sb.base, sb.base_chain_hash, sb.recovering),
+        (Lsn(5), committed[4].1, false)
+    );
+}
+
+#[test]
+fn a_first_batch_that_lost_its_header_and_that_the_peers_released_is_replaced_by_their_snapshot() {
+    let mut g = Group::tuned(3, 59, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(9);
+    release_behind(&mut g, 5);
+    let p = g.primary().unwrap();
+    let b = (p + 1) % 3;
+    g.crash(b);
+    release_behind(&mut g, 8);
+    // The peers restart, so that only their snapshots hold what they
+    // released.
+    for i in (0..3).filter(|&i| i != b) {
+        g.crash(i);
+        g.start(i);
+        g.call(i, |r, _, _| r.snapshot_saved(Lsn(8)));
+    }
+    g.nodes[b].store.superblock = None;
+    g.nodes[b].store.damage_header(6);
+    g.start(b);
+    assert_eq!(g.replica(b).base(), Lsn(5));
+    assert_eq!(g.replica(b).hash_at(Lsn(5)), None);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    assert_eq!(g.nodes[b].installed, vec![Lsn(8)]);
+    assert_eq!(g.replica(b).base(), Lsn(8));
+    for &(lsn, hash) in committed.iter().skip(7) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    let sb = g.nodes[b].store.superblock.expect("a superblock");
+    assert_eq!(
+        (sb.base, sb.base_chain_hash, sb.recovering),
+        (Lsn(8), committed[7].1, false)
+    );
+}
+
+#[test]
+fn a_primary_cut_off_from_a_later_view_takes_no_snapshot_past_its_commit_point() {
+    let mut g = Group::tuned(3, 61, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    g.commit_batches(4);
+    let old = g.primary().unwrap();
+    let before = g.replica(old).commit();
+    g.isolate(old, true);
+    // A write the old primary takes alone, which it can never commit.
+    let alone = g.submit(old, &[b"never committed"]).unwrap();
+    let alone_hash = g.replica(old).hash_at(alone).unwrap();
+    let rest: Vec<usize> = (0..3).filter(|&i| i != old).collect();
+    assert!(g.run_until(20_000, |g| g.settled_among(&rest)));
+    let new = g.primary().unwrap();
+    assert_ne!(new, old);
+    let committed = g.commit_batches(6);
+    release_on(&mut g, &rest, 8);
+    // The old primary finds its write damaged, and hears from the backup of
+    // the later view only, which released past it.
+    g.nodes[old].store.damage_body(alone.0);
+    g.call(old, |r, _, out| r.suspect(alone, out));
+    let other = rest.iter().copied().find(|&i| i != new).unwrap();
+    g.recording = true;
+    g.cut(old, other, false);
+    let mut led = 0;
+    for _ in 0..3_000 {
+        g.step();
+        if g.replica(old).role() != Role::Primary {
+            break;
+        }
+        led += 1;
+        assert!(
+            g.nodes[old].installed.is_empty(),
+            "a primary took a snapshot"
+        );
+        assert_eq!(g.replica(old).commit(), before);
+        assert_eq!(g.replica(old).hash_at(alone), Some(alone_hash));
+    }
+    assert!(led > 0);
+    let released = g.sent.iter().any(|(from, to, m, _)| {
+        (*from as usize, *to as usize) == (other, old)
+            && matches!(
+                m.body,
+                Body::Repair {
+                    frame: None,
+                    base: 8,
+                    ..
+                }
+            )
+    });
+    assert!(released, "the backup said it released the batch");
+    // Once it hears from the later view, it takes the snapshot as any
+    // other replica would, and its write is gone.
+    g.isolate(old, false);
+    assert!(g.run_until(30_000, |g| g.settled()));
+    assert_eq!(g.nodes[old].installed, vec![Lsn(8)]);
+    for &(lsn, hash) in committed.iter().filter(|(lsn, _)| lsn.0 >= 8) {
+        assert_eq!(g.replica(old).hash_at(lsn), Some(hash));
+    }
+    assert!(g.replica(old).hash_at(alone).is_none());
+}
+
+#[test]
+fn a_primary_whose_superblock_lags_its_standbys_snapshot_commits_up_to_it_and_sends_it() {
+    let mut g = Group::tuned(3, 63, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    g.commit_batches(2);
+    let a = g.primary().unwrap();
+    let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+    g.crash(c);
+    g.commit_batches(8);
+    release_on(&mut g, &[a, b], 8);
+    let committed = g.commit_batches(4);
+    // The standby saves a snapshot at 14, and the superblock still says
+    // the commit point is 10: it is written every so many batches.
+    g.nodes[a].store.save_snapshot(14, &state_at(14));
+    g.call(a, |r, _, _| r.snapshot_saved(Lsn(14)));
+    let sb = g.nodes[a].store.superblock.unwrap();
+    assert_eq!((sb.base, sb.commit_lsn), (Lsn(8), Lsn(10)));
+    // Only `a` holds what was committed after 2, and it holds no snapshot
+    // at or below the commit point it starts again with.
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.crash(a);
+    g.start(a);
+    assert_eq!(
+        (g.replica(a).base(), g.replica(a).commit()),
+        (Lsn(8), Lsn(10))
+    );
+    g.call(a, |r, _, _| r.snapshot_saved(Lsn(14)));
+    g.start(b);
+    g.start(c);
+    g.recording = true;
+    assert!(g.run_until(30_000, |g| g.settled()));
+    assert_eq!(g.nodes[c].installed, vec![Lsn(14)]);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(14)]);
+    assert_eq!(snapshot_sources(&g), vec![a as u16]);
+    assert!(g.replica(a).commit() >= Lsn(14));
+    for i in [b, c] {
+        assert_eq!(g.replica(i).hash_at(Lsn(14)), Some(committed[3].1));
+    }
+    let more = g.commit_batches(2);
+    for (_, r) in g.up() {
+        for &(lsn, hash) in &more {
+            assert_eq!(r.hash_at(lsn), Some(hash));
+        }
+    }
+}
+
+#[test]
+fn a_new_primary_whose_peers_released_what_it_lacks_takes_a_snapshot_to_lead() {
+    let mut g = Group::tuned(3, 48, small);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let old = g.primary().unwrap();
+    let away = (old + 1) % 3;
+    let third = (old + 2) % 3;
+    g.commit_batches(2);
+    g.crash(away);
+    let committed = g.commit_batches(8);
+    release_behind(&mut g, 9);
+    // The old primary fails, and the replica that was away comes back: the
+    // view change must take the third replica's log, which starts after
+    // what the one that was away holds.
+    g.crash(old);
+    g.start(away);
+    let rest = [away, third];
+    assert!(g.run_until(30_000, |g| g.settled_among(&rest)));
+    assert_eq!(g.nodes[away].installed, vec![Lsn(9)]);
+    for &(lsn, hash) in committed.iter().filter(|(lsn, _)| lsn.0 >= 9) {
+        assert_eq!(g.replica(away).hash_at(lsn), Some(hash));
+        assert_eq!(g.replica(third).hash_at(lsn), Some(hash));
+    }
+    let more = g.commit_batches(2);
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(away).hash_at(lsn), Some(hash));
+    }
+}

@@ -446,6 +446,9 @@ fn superblock(commit: u64, hash: u64) -> SuperblockState {
         voted_view: 1,
         commit_lsn: Lsn(commit),
         commit_chain_hash: hash,
+        base: Lsn::ZERO,
+        base_chain_hash: 0,
+        recovering: false,
     }
 }
 
