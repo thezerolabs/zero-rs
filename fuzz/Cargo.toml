@@ -24,7 +24,7 @@ serde_json = "1"
 zr-base = { package = "zero-rs-base", path = "../crates/base" }
 zr-core = { package = "zero-rs-core", path = "../crates/core" }
 zr-io = { package = "zero-rs-io", path = "../crates/io" }
-zr-wal = { package = "zero-rs-wal", path = "../crates/wal" }
+zr-wal = { package = "zero-rs-wal", path = "../crates/wal", features = ["fuzzing"] }
 zr-store = { package = "zero-rs-store", path = "../crates/store" }
 zr-blob = { package = "zero-rs-blob", path = "../crates/blob" }
 zr-engine = { package = "zero-rs-engine", path = "../crates/engine" }
@@ -114,6 +114,13 @@ bench = false
 [[bin]]
 name = "fuzz_jmap"
 path = "fuzz_targets/fuzz_jmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_record_wal"
+path = "fuzz_targets/fuzz_record_wal.rs"
 test = false
 doc = false
 bench = false

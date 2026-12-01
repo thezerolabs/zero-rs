@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Opens the decoders of the segment format to the fuzz targets in fuzz/.
+# Nothing else turns it on (DX0860).
+fuzzing = []
+
 [dependencies]
 zr-core.workspace = true
 zr-base.workspace = true

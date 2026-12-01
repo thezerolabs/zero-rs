@@ -85,4 +85,9 @@ pub const TARGETS: &[Target] = &[
         run: targets::jmap::run,
         seeds: targets::jmap::seeds,
     },
+    Target {
+        name: "fuzz_record_wal",
+        run: targets::record_wal::run,
+        seeds: targets::record_wal::seeds,
+    },
 ];

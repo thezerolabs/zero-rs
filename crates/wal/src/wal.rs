@@ -17,7 +17,7 @@ use crate::reader::WalReader;
 /// The smallest segment size accepted.
 const MIN_SEGMENT: u64 = 4096;
 /// The largest segment size accepted.
-const MAX_SEGMENT: u64 = 1 << 40;
+pub(crate) const MAX_SEGMENT: u64 = 1 << 40;
 
 /// Settings for a [`Wal`].
 #[derive(Clone, Debug)]

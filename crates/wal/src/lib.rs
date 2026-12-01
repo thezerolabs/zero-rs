@@ -161,6 +161,9 @@
 
 pub mod batch;
 mod format;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod reader;
 mod superblock;
 mod wal;

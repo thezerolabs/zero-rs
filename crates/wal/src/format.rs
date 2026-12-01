@@ -446,7 +446,7 @@ fn zero(b: &[u8]) -> bool {
 
 /// Classifies bytes at `offset` that are not a batch header of `format` and
 /// not zero.
-fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
+pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
     let len = format.frame_header();
     let body_len = format.body_len();
     // The header lies across a sector boundary and one of the two sectors

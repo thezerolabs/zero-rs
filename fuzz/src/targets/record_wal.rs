@@ -1,0 +1,1573 @@
+//! `fuzz_record_wal`: the payload of a log record, [`zr_core::record`],
+//! and the files of the log, [`zr_wal`].
+//!
+//! Records: arbitrary bytes are parsed, and whatever parses must write
+//! back to bytes that parse to the same record and write the same bytes
+//! again, while one byte short or one byte over must not parse. A record
+//! built from the input must read back as it was, and one cut short must
+//! not.
+//!
+//! The segment format, through the decoders that the log's `fuzzing`
+//! feature opens to this crate (DX0860): segment and batch headers must
+//! read as the format documents them, a segment header damaged in up to
+//! four bytes in a row must be refused, as its CRC-32C always shows such
+//! damage, and a batch the log writes must read back. A batch header that a
+//! crash tore, at a sector boundary or inside the header, must be taken for
+//! a torn write and never for damage, under the conditions the format
+//! gives for it.
+//!
+//! Whole logs on a simulated disk: logs written through the log and then
+//! damaged, and logs whose files are built from the input, with sound
+//! checksums around whatever fields it chooses. A log that opens must read
+//! back as consecutive positions from its first to its last, through
+//! replay and through its readers, take an append at the next position,
+//! and open again with the append in it. When nothing done to the files
+//! could have forged a checksum, every record that reads back is the one
+//! written at its position, and a log nothing was done to must open and
+//! read back whole. Superblocks are built, opened, written and opened again
+//! the same way.
+
+use zr_base::{batch_chain_hash, crc32c};
+use zr_core::record::{RecordView, RecordWriter};
+use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
+use zr_io::{Dir, SimClock, SimDisk};
+use zr_wal::fuzzing::{self, FramePeek, SegmentHeader};
+use zr_wal::{Superblock, SuperblockState, Wal, WalConfig};
+
+use crate::input::{Input, Script};
+use crate::work::{Linear, counted};
+
+/// What opening a log, reading it, appending to it and opening it again
+/// may allocate, for each byte of input and of the log's files.
+const LOG_ALLOCATIONS: Linear = Linear {
+    base: 20_000,
+    per_unit: 16,
+};
+
+/// The size of the segments of the logs here: the smallest the log takes,
+/// so that a few batches fill one.
+const SEGMENT: u64 = 4096;
+
+/// The sizes a segment built here may say it has besides [`SEGMENT`]: too
+/// small, bigger, and much bigger than any file here.
+const SIZES: [u64; 4] = [4095, 4608, 8192, 1 << 40];
+
+/// The longest file built here.
+const MAX_FILE: u64 = 16 << 10;
+
+/// The unit in which the disk tears a write.
+const SECTOR: u64 = 512;
+
+const SEGMENT_MAGIC: [[u8; 8]; 2] = [*b"ZRWAL\0\0\x01", *b"ZRWAL\0\0\x02"];
+const FRAME_MAGIC: [[u8; 4]; 2] = [*b"ZRB1", *b"ZRB2"];
+const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
+const SUPERBLOCK_MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
+
+/// Runs one input.
+pub fn run(data: &[u8]) {
+    let mut input = Input::new(data);
+    match input.byte() % 9 {
+        0 => record_bytes(input.rest()),
+        1 => record_value(&mut input),
+        2 => segment_header(&mut input),
+        3 => batch_header(&mut input),
+        4 => batch(&mut input),
+        5 => body(&mut input),
+        6 => superblock(&mut input),
+        7 => damaged_log(&mut input, data.len()),
+        _ => built_log(&mut input, data.len()),
+    }
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("four bytes"))
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("eight bytes"))
+}
+
+/// Writes the CRC-32C of all but the last four bytes of `b` into them.
+fn seal(b: &mut [u8]) {
+    let at = b.len() - 4;
+    let crc = crc32c(&b[..at]);
+    b[at..].copy_from_slice(&crc.to_le_bytes());
+}
+
+// Records.
+
+fn record_bytes(bytes: &[u8]) {
+    let Ok(view) = RecordView::parse(bytes) else {
+        return;
+    };
+    assert!(
+        RecordView::parse(&bytes[..bytes.len() - 1]).is_err(),
+        "a record one byte short parses"
+    );
+    let mut longer = bytes.to_vec();
+    longer.push(0);
+    assert!(
+        RecordView::parse(&longer).is_err(),
+        "a record one byte over parses"
+    );
+    let once = write_record(&view);
+    let again = RecordView::parse(&once).expect("a written record reads back");
+    same_record(&view, &again);
+    assert_eq!(write_record(&again), once, "one record, two encodings");
+}
+
+fn write_record(view: &RecordView<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut writer = RecordWriter::begin(
+        &mut out, view.at, view.idem, view.timer, view.key, view.reply,
+    );
+    for fact in view.facts() {
+        writer.fact(|out| out.extend_from_slice(fact));
+    }
+    assert_eq!(writer.finish(), view.fact_count());
+    out
+}
+
+fn same_record(a: &RecordView<'_>, b: &RecordView<'_>) {
+    assert_eq!(
+        (a.at, a.idem, a.timer, a.key, a.reply),
+        (b.at, b.idem, b.timer, b.key, b.reply)
+    );
+    assert_eq!(a.fact_count(), b.fact_count());
+    assert!(a.facts().eq(b.facts()), "the facts differ");
+}
+
+fn record_value(input: &mut Input<'_>) {
+    let at = Timestamp(input.u64());
+    let how = input.byte();
+    let idem =
+        (how & 1 != 0).then(|| IdemKey(u128::from(input.u64()) | u128::from(input.u64()) << 64));
+    let timer = (how & 2 != 0).then(|| input.u64());
+    let key = input.piece();
+    let reply = input.piece();
+    let facts: Vec<&[u8]> = (0..input.byte() % 8).map(|_| input.piece()).collect();
+    let mut out = Vec::new();
+    let mut writer = RecordWriter::begin(&mut out, at, idem, timer, key, reply);
+    for fact in &facts {
+        writer.fact(|out| out.extend_from_slice(fact));
+    }
+    writer.finish();
+    let view = RecordView::parse(&out).expect("a record built here reads back");
+    assert_eq!(
+        (view.at, view.idem, view.timer, view.key, view.reply),
+        (at, idem, timer, key, reply)
+    );
+    assert!(view.facts().eq(facts.iter().copied()), "the facts differ");
+    record_bytes(&out);
+    let mut damaged = out.clone();
+    match (how >> 2) % 4 {
+        0 => return,
+        1 => {
+            damaged.truncate(input.below(out.len()));
+            assert!(
+                RecordView::parse(&damaged).is_err(),
+                "a record cut short parses"
+            );
+        }
+        2 => {
+            let at = input.below(out.len());
+            damaged[at] ^= input.byte() | 1;
+        }
+        _ => {
+            let at = input.below(out.len() + 1);
+            damaged.splice(at..at, input.piece().iter().copied());
+        }
+    }
+    record_bytes(&damaged);
+}
+
+// Segment headers.
+
+fn encode_segment_header(h: &SegmentHeader) -> Vec<u8> {
+    let mut b = vec![0u8; fuzzing::SEGMENT_HEADER];
+    b[..8].copy_from_slice(&SEGMENT_MAGIC[usize::from(h.v2)]);
+    b[8..16].copy_from_slice(&h.seq.to_le_bytes());
+    b[16..24].copy_from_slice(&h.first.to_le_bytes());
+    b[24..32].copy_from_slice(&h.size.to_le_bytes());
+    b[32..40].copy_from_slice(&h.cluster_id.to_le_bytes());
+    b[40..48].copy_from_slice(&h.prev_chain_hash.to_le_bytes());
+    seal(&mut b);
+    b
+}
+
+fn segment_header(input: &mut Input<'_>) {
+    if input.bool() {
+        segment_header_bytes(input.rest());
+        return;
+    }
+    let v2 = input.bool();
+    let header = SegmentHeader {
+        v2,
+        seq: input.u64(),
+        first: input.u64(),
+        size: input.u64(),
+        cluster_id: if v2 { input.u64() } else { 0 },
+        prev_chain_hash: if v2 { input.u64() } else { 0 },
+    };
+    let mut b = encode_segment_header(&header);
+    if !v2 {
+        // Format 1 pads its header, and reads nothing there.
+        let pad = input.take(28);
+        b[32..32 + pad.len()].copy_from_slice(pad);
+        seal(&mut b);
+    }
+    let (read, _) = fuzzing::segment_header(&b).expect("a segment header built here reads back");
+    assert_eq!(read, header);
+    segment_header_bytes(&b);
+    // Damage to up to four bytes in a row is never missed by a CRC-32C.
+    let at = input.below(fuzzing::SEGMENT_HEADER - 3);
+    let mask = input.u32().to_le_bytes();
+    for (i, m) in mask.iter().enumerate() {
+        b[at + i] ^= m;
+    }
+    if mask != [0; 4] {
+        assert!(
+            fuzzing::segment_header(&b).is_none(),
+            "a segment header damaged at {at} by {mask:?} reads"
+        );
+    }
+}
+
+fn segment_header_bytes(b: &[u8]) {
+    let Some((header, encoded)) = fuzzing::segment_header(b) else {
+        return;
+    };
+    assert_eq!(encoded.len(), fuzzing::SEGMENT_HEADER);
+    if header.v2 {
+        assert_eq!(
+            encoded,
+            b[..fuzzing::SEGMENT_HEADER],
+            "one header, two encodings"
+        );
+    } else {
+        assert_eq!(encoded[..32], b[..32], "one header, two encodings");
+        assert_eq!((header.cluster_id, header.prev_chain_hash), (0, 0));
+    }
+    assert_eq!(
+        fuzzing::segment_header(&encoded),
+        Some((header, encoded.clone()))
+    );
+}
+
+// Batch headers and bodies.
+
+fn batch_header(input: &mut Input<'_>) {
+    let v2 = input.bool();
+    let offset = input.u64() % fuzzing::MAX_SEGMENT;
+    let len = fuzzing::frame_header_len(v2);
+    let mut h = input.take(len).to_vec();
+    h.resize(len, 0);
+    if let FramePeek::Bad(_) = peek(&h, v2) {
+        check_torn(&h, offset, v2);
+    }
+}
+
+/// What the log makes of `h` as a batch header, checked against the layout
+/// the format documents.
+fn peek(h: &[u8], v2: bool) -> FramePeek {
+    let len = h.len();
+    let sound =
+        h[..4] == FRAME_MAGIC[usize::from(v2)] && crc32c(&h[..len - 4]) == u32_at(h, len - 4);
+    let flags = if v2 { u32_at(h, 40) } else { 0 };
+    let peeked = fuzzing::peek_frame(h, v2);
+    match &peeked {
+        FramePeek::End => assert!(
+            h.iter().all(|b| *b == 0),
+            "a batch header with data read as the end"
+        ),
+        FramePeek::Bad(why) => assert!(
+            !sound && h.iter().any(|b| *b != 0),
+            "a sound batch header refused: {why}"
+        ),
+        FramePeek::Wrong(why) => assert!(
+            sound && (u32_at(h, 4) == 0 || flags != 0),
+            "a batch header that keeps the rules refused: {why}"
+        ),
+        FramePeek::Header {
+            first,
+            count,
+            view,
+            parent,
+            body_len,
+            body_crc,
+        } => {
+            assert!(
+                sound && *count != 0 && flags == 0,
+                "a batch header taken that breaks the rules"
+            );
+            let fields = if v2 {
+                (
+                    u64_at(h, 8),
+                    u32_at(h, 4),
+                    u64_at(h, 16),
+                    u64_at(h, 24),
+                    u32_at(h, 32),
+                    u32_at(h, 36),
+                )
+            } else {
+                (
+                    u64_at(h, 8),
+                    u32_at(h, 4),
+                    0,
+                    0,
+                    u32_at(h, 16),
+                    u32_at(h, 20),
+                )
+            };
+            assert_eq!(
+                (*first, *count, *view, *parent, *body_len, *body_crc),
+                fields
+            );
+        }
+    }
+    peeked
+}
+
+/// What the log makes of `h`, found at `offset` where a batch header should
+/// be, as a header a crash may have torn, checked against the conditions
+/// the format gives.
+fn check_torn(h: &[u8], offset: u64, v2: bool) -> Option<(Option<u64>, Option<u64>)> {
+    let torn = fuzzing::torn_header(h, offset, v2);
+    if let Some((zeros_from, batch_from)) = torn {
+        let body_at = offset + h.len() as u64;
+        assert!(
+            zeros_from.is_some() || batch_from.is_some(),
+            "a torn header without a condition"
+        );
+        assert!(batch_from.is_none_or(|at| at == body_at), "{torn:?}");
+        assert!(zeros_from.is_none_or(|at| at >= body_at), "{torn:?}");
+    }
+    torn
+}
+
+/// A batch of format 1, which the log reads and no longer writes.
+fn frame_v1(first: u64, records: &[&[u8]]) -> Vec<u8> {
+    let mut out = vec![0u8; 32];
+    for r in records {
+        out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        out.extend_from_slice(r);
+    }
+    let body_len = (out.len() - 32) as u32;
+    let body_crc = crc32c(&out[32..]);
+    out[..4].copy_from_slice(&FRAME_MAGIC[0]);
+    out[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    out[8..16].copy_from_slice(&first.to_le_bytes());
+    out[16..20].copy_from_slice(&body_len.to_le_bytes());
+    out[20..24].copy_from_slice(&body_crc.to_le_bytes());
+    seal(&mut out[..32]);
+    out
+}
+
+fn batch(input: &mut Input<'_>) {
+    let v2 = input.bool();
+    // Positions stay as far below the largest as the log's do.
+    let first = input.u64() >> 1;
+    let view = if v2 { input.u64() } else { 0 };
+    let parent = if v2 { input.u64() } else { 0 };
+    let records: Vec<&[u8]> = (0..1 + input.byte() % 4).map(|_| input.piece()).collect();
+    let (frame, hash) = if v2 {
+        fuzzing::encode_frame(first, view, parent, &records)
+    } else {
+        (frame_v1(first, &records), 0)
+    };
+    let (header, body) = frame.split_at(fuzzing::frame_header_len(v2));
+    let FramePeek::Header {
+        first: at,
+        count,
+        view: v,
+        parent: p,
+        body_len,
+        body_crc,
+    } = peek(header, v2)
+    else {
+        panic!("a batch header written as the format says does not read");
+    };
+    assert_eq!(
+        (at, count, v, p),
+        (first, records.len() as u32, view, parent)
+    );
+    assert_eq!((body_len as usize, body_crc), (body.len(), crc32c(body)));
+    if v2 {
+        assert_eq!(hash, batch_chain_hash(parent, view, first, count, body_crc));
+    }
+    assert!(
+        fuzzing::check_body(body, count),
+        "a body as written is refused"
+    );
+    assert!(
+        !fuzzing::check_body(body, count - 1) && !fuzzing::check_body(body, count + 1),
+        "a body read as another number of records"
+    );
+    let read = fuzzing::records(body, first);
+    assert_eq!(read.len(), records.len());
+    for (i, ((lsn, record), written)) in read.iter().zip(&records).enumerate() {
+        assert_eq!((*lsn, record.as_slice()), (first + i as u64, *written));
+    }
+    tear(input, header, body_len, v2);
+}
+
+/// Tears `header`, of a batch whose body is `body_len` bytes long, as a
+/// crash can, and checks that the log takes what is left for a torn write.
+fn tear(input: &mut Input<'_>, header: &[u8], body_len: u32, v2: bool) {
+    let len = header.len();
+    let offset = input.u64() % fuzzing::MAX_SEGMENT;
+    // How far into the header the next sector starts.
+    let split = (SECTOR - offset % SECTOR) as usize;
+    let length_at = if v2 { 32 } else { 16 };
+    let body_at = offset + len as u64;
+    let whole = body_at + u64::from(body_len);
+    let mut torn = header.to_vec();
+    let zeros_from = match input.byte() % 3 {
+        // The write stopped inside the header.
+        0 => {
+            torn[1 + input.below(len - 1)..].fill(0);
+            None
+        }
+        // The first sector was not written, and the second was.
+        1 if split < len => {
+            torn[..split].fill(0);
+            Some((split <= length_at).then_some(whole))
+        }
+        // The first sector was written, and the second was not.
+        2 if split < len => {
+            torn[split..].fill(0);
+            Some((split >= length_at + 4).then_some(whole))
+        }
+        _ => return,
+    };
+    // Zeros where there were zeros already change nothing.
+    if !matches!(fuzzing::peek_frame(&torn, v2), FramePeek::Bad(_)) {
+        return;
+    }
+    let Some(found) = check_torn(&torn, offset, v2) else {
+        panic!("a batch header torn by a crash at {offset} is taken for damage");
+    };
+    if let Some(zeros_from) = zeros_from {
+        assert_eq!(found, (zeros_from, Some(body_at)), "torn at {offset}");
+    }
+}
+
+fn body(input: &mut Input<'_>) {
+    let count = u32::from(input.byte());
+    let first = input.u64() >> 1;
+    let body = input.rest();
+    let framed = fuzzing::check_body(body, count);
+    assert_eq!(
+        framed,
+        records_in(body) == Some(count),
+        "a body of {} bytes read as {count} records",
+        body.len()
+    );
+    if !framed {
+        return;
+    }
+    let read = fuzzing::records(body, first);
+    let mut again = Vec::with_capacity(body.len());
+    for (i, (lsn, record)) in read.iter().enumerate() {
+        assert_eq!(*lsn, first + i as u64);
+        again.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        again.extend_from_slice(record);
+    }
+    assert_eq!((read.len(), again.as_slice()), (count as usize, body));
+}
+
+/// How many framed records `body` is, if it is nothing else.
+fn records_in(body: &[u8]) -> Option<u32> {
+    let mut rest = body;
+    let mut n = 0u32;
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return None;
+        }
+        let len = u32_at(rest, 0) as usize;
+        if rest.len() - 4 < len {
+            return None;
+        }
+        rest = &rest[4 + len..];
+        n += 1;
+    }
+    Some(n)
+}
+
+// Superblocks.
+
+fn superblock_state(input: &mut Input<'_>) -> SuperblockState {
+    SuperblockState {
+        cluster_id: input.u64(),
+        partition: input.u32(),
+        view: input.u64(),
+        voted_view: input.u64(),
+        commit_lsn: Lsn(input.u64()),
+        commit_chain_hash: input.u64(),
+    }
+}
+
+/// Writes a copy of the superblock at `generation` into `copy`.
+fn superblock_copy(copy: &mut [u8], generation: u64, state: &SuperblockState) {
+    copy.fill(0);
+    copy[..8].copy_from_slice(&SUPERBLOCK_MAGIC);
+    copy[8..16].copy_from_slice(&generation.to_le_bytes());
+    copy[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
+    copy[24..28].copy_from_slice(&state.partition.to_le_bytes());
+    copy[32..40].copy_from_slice(&state.view.to_le_bytes());
+    copy[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
+    copy[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
+    copy[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
+    seal(copy);
+}
+
+fn superblock(input: &mut Input<'_>) {
+    const COPY: usize = 512;
+    let disk = SimDisk::new(0, SimClock::new(0));
+    let dir = disk.dir("replica");
+    let how = input.byte();
+    // What the superblock must open with, when that is known: with no file,
+    // a new one; with copies all built here, the sound one of the highest
+    // generation, or none.
+    let mut expected = Some(Some((0, SuperblockState::default())));
+    if how & 1 != 0 {
+        let mut bytes = vec![0u8; 2 * COPY];
+        let mut sound = Vec::new();
+        for slot in 0..2u64 {
+            let copy = &mut bytes[slot as usize * COPY..][..COPY];
+            match input.byte() % 4 {
+                // Never written.
+                0 => {}
+                1 => {
+                    let raw = input.take(COPY);
+                    copy[..raw.len()].copy_from_slice(raw);
+                    expected = None;
+                }
+                _ => {
+                    let generation = input.u64();
+                    let state = superblock_state(input);
+                    superblock_copy(copy, generation, &state);
+                    let lie = input.byte();
+                    if lie & 1 != 0 {
+                        // A byte that must be zero is not.
+                        let at = if lie & 2 != 0 {
+                            28 + usize::from(lie >> 2) % 4
+                        } else {
+                            64 + usize::from(lie >> 2)
+                        };
+                        copy[at] = 1;
+                        seal(copy);
+                    } else if generation % 2 == slot {
+                        sound.push((generation, state));
+                    }
+                }
+            }
+        }
+        let len = match (how >> 1) % 4 {
+            1 => 2 * COPY - 1,
+            2 => 2 * COPY + 1,
+            _ => 2 * COPY,
+        };
+        bytes.resize(len, 0);
+        put(&*dir, "superblock", &bytes);
+        if len != 2 * COPY {
+            expected = Some(None);
+        } else if expected.is_some() {
+            expected = Some(sound.into_iter().max_by_key(|(generation, _)| *generation));
+        }
+    }
+    let opened = Superblock::open(dir.clone());
+    if let Some(expected) = expected {
+        match (&opened, expected) {
+            (Ok(sb), Some(copy)) => assert_eq!((sb.generation(), *sb.state()), copy),
+            (Err(_), None) => {}
+            (Ok(sb), None) => panic!(
+                "a superblock with no sound copy opens at {}",
+                sb.generation()
+            ),
+            (Err(e), Some(copy)) => {
+                panic!("a superblock with a sound copy at {} fails: {e}", copy.0)
+            }
+        }
+    }
+    let Ok(mut sb) = opened else {
+        return;
+    };
+    let generation = sb.generation();
+    let state = superblock_state(input);
+    let written = sb
+        .write(&state)
+        .expect("a superblock on a sound disk takes a write");
+    assert_eq!(Some(written), generation.checked_add(1));
+    drop(sb);
+    let sb = Superblock::open(dir).expect("a superblock just written opens");
+    assert_eq!((sb.generation(), *sb.state()), (written, state));
+}
+
+// Whole logs.
+
+fn open(disk: &SimDisk) -> Result<Wal, LogError> {
+    Wal::open(
+        disk.dir("wal"),
+        WalConfig {
+            segment_size: SEGMENT,
+        },
+    )
+}
+
+fn segment_name(seq: u64) -> String {
+    format!("{seq:010}.seg")
+}
+
+/// Writes `bytes` as the whole of the file `name`, durably.
+fn put(dir: &dyn Dir, name: &str, bytes: &[u8]) {
+    let mut file = match dir.open(name) {
+        Ok(file) => file,
+        Err(_) => dir.create(name).expect("a file can be made"),
+    };
+    file.set_len(0).expect("a file can be emptied");
+    file.write_at(0, bytes).expect("a file can be written");
+    file.sync().expect("a file can be synced");
+    dir.sync().expect("a directory can be synced");
+}
+
+/// The bytes in the files of the log's directory.
+fn stored(disk: &SimDisk) -> usize {
+    let names = disk.dir("wal").list().unwrap_or_default();
+    names
+        .iter()
+        .filter_map(|name| disk.read_file("wal", name))
+        .map(|content| content.len())
+        .sum()
+}
+
+/// One batch's records from the input: one to three, of up to `most`
+/// bytes each.
+fn records(input: &mut Input<'_>, most: usize) -> Vec<Vec<u8>> {
+    (0..1 + input.byte() % 3)
+        .map(|_| {
+            let piece = input.piece();
+            piece[..piece.len().min(most)].to_vec()
+        })
+        .collect()
+}
+
+/// Appends `records` and waits for the outcome, letting simulated time
+/// pass.
+fn append(wal: &mut Wal, clock: &SimClock, records: &[Vec<u8>]) -> Result<Lsn, LogError> {
+    let mut batch = Records::new();
+    for record in records {
+        batch.push(record);
+    }
+    wal.begin_append(&batch)?;
+    for _ in 0..10_000 {
+        if let Some(result) = wal.poll_append() {
+            return result;
+        }
+        clock.advance(25_000);
+    }
+    panic!("an append never completes");
+}
+
+/// A log written through the log, then damaged. The model is exact unless
+/// the damage could have forged a checksum.
+fn damaged_log(input: &mut Input<'_>, given: usize) {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(u64::from(input.byte()), clock.clone());
+    let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut wal = open(&disk).expect("a new log opens");
+    for _ in 0..input.byte() % 16 {
+        if input.byte() % 8 == 7 {
+            let before = Lsn(input.below(model.len() + 2) as u64);
+            wal.release_before(before)
+                .expect("a sound log lets records go");
+            continue;
+        }
+        let batch = records(input, 1000);
+        let last = append(&mut wal, &clock, &batch).expect("a sound log takes an append");
+        model.extend(batch);
+        assert_eq!(last, Lsn(model.len() as u64));
+    }
+    if input.byte().is_multiple_of(3) {
+        wal.close().expect("a sound log closes");
+    }
+    drop(wal);
+    if input.bool() {
+        disk.crash();
+    }
+    let damages = input.byte() % 8;
+    let mut forged = false;
+    for _ in 0..damages {
+        forged |= damage(&disk, input);
+    }
+    let expect = if damages == 0 {
+        Expect::Sound(&model)
+    } else if forged {
+        Expect::Anything
+    } else {
+        Expect::Model(&model)
+    };
+    let units = (given + stored(&disk)) as u64;
+    let ((), allocations) = counted(|| check_log(&disk, &clock, input, expect));
+    LOG_ALLOCATIONS.check("log allocations", allocations, units);
+}
+
+/// Damages one file of the log as the input says. Returns whether the
+/// damage could have forged a checksum: whether it wrote bytes of the
+/// input's choosing, or bytes the log wrote, somewhere else.
+fn damage(disk: &SimDisk, input: &mut Input<'_>) -> bool {
+    let dir = disk.dir("wal");
+    let mut names = dir.list().expect("the directory lists");
+    if names.is_empty() {
+        return false;
+    }
+    names.sort();
+    let name = names.swap_remove(input.below(names.len()));
+    let content = disk.read_file("wal", &name).unwrap_or_default();
+    let len = content.len();
+    let mut file = dir.open(&name).expect("a listed file opens");
+    match input.byte() % 6 {
+        // One byte flipped.
+        0 => {
+            if len > 0 {
+                disk.corrupt("wal", &name, input.below(len) as u64, input.byte() | 1);
+            }
+            false
+        }
+        // A run of bytes lost to zeros, as a sector that was never written.
+        1 => {
+            let at = input.below(len + 1);
+            let end = (at + 1 + input.below(2048)).min(len);
+            for (i, b) in content.iter().enumerate().take(end).skip(at) {
+                if *b != 0 {
+                    disk.corrupt("wal", &name, i as u64, *b);
+                }
+            }
+            false
+        }
+        // The file cut short.
+        2 => {
+            file.set_len(input.below(len + 1) as u64)
+                .expect("a file can be cut");
+            file.sync().expect("a file can be synced");
+            false
+        }
+        // The file gone.
+        3 => {
+            drop(file);
+            dir.remove(&name).expect("a listed file can be removed");
+            dir.sync().expect("a directory can be synced");
+            false
+        }
+        // Bytes of the input's choosing.
+        4 => {
+            let at = input.below(len + 1);
+            file.write_at(at as u64, input.piece())
+                .expect("a file can be written");
+            file.sync().expect("a file can be synced");
+            true
+        }
+        // Bytes the log wrote, copied from elsewhere in the file.
+        _ => {
+            let from = input.below(len + 1);
+            let end = (from + input.below(1024)).min(len);
+            let to = input.below(len + 1);
+            file.write_at(to as u64, &content[from..end])
+                .expect("a file can be written");
+            file.sync().expect("a file can be synced");
+            true
+        }
+    }
+}
+
+/// A log whose files are built from the input: segments of either format
+/// with their batches, sound or not as the input says, what follows the
+/// batches, a segment prepared after the last, and the file a close in
+/// order leaves.
+fn built_log(input: &mut Input<'_>, given: usize) {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(0, clock.clone());
+    let dir = disk.dir("wal");
+    let mut seq = 1 + u64::from(input.byte() % 4);
+    let mut next = 1u64;
+    let mut chain = 0u64;
+    let mut cluster = 0u64;
+    // Where the last segment ends, for a close that says so.
+    let mut end = None;
+    for _ in 0..input.byte() % 5 {
+        let how = input.byte();
+        let v2 = how & 1 == 0;
+        let header = SegmentHeader {
+            v2,
+            seq: if how & 2 != 0 {
+                u64::from(input.u16())
+            } else {
+                seq
+            },
+            first: if how & 4 != 0 { input.u64() } else { next },
+            size: if how & 8 != 0 {
+                SIZES[input.below(SIZES.len())]
+            } else {
+                SEGMENT
+            },
+            cluster_id: match (v2, how & 16 != 0) {
+                (false, _) => 0,
+                (true, true) => input.u64(),
+                (true, false) => cluster,
+            },
+            prev_chain_hash: match (v2, how & 32 != 0) {
+                (false, _) => 0,
+                (true, true) => input.u64(),
+                (true, false) => chain,
+            },
+        };
+        if v2 {
+            cluster = header.cluster_id;
+        }
+        next = header.first;
+        chain = header.prev_chain_hash;
+        let room = header.size.min(MAX_FILE) as usize;
+        let mut bytes = encode_segment_header(&header);
+        for _ in 0..input.byte() % 6 {
+            let (frame, hash, count) = built_frame(input, v2, next, chain);
+            if bytes.len() + frame.len() > room {
+                break;
+            }
+            bytes.extend_from_slice(&frame);
+            next = next.wrapping_add(u64::from(count));
+            chain = hash;
+        }
+        end = Some((seq, bytes.len() as u64, next));
+        if how & 64 != 0 {
+            // What a write cut short, or damage, left after the batches.
+            bytes.extend_from_slice(input.piece());
+        }
+        let len = if how & 128 != 0 {
+            input.below(room + 1)
+        } else {
+            room
+        };
+        bytes.resize(len, 0);
+        put(&*dir, &segment_name(seq), &bytes);
+        seq += 1;
+    }
+    let after = input.byte();
+    if after & 1 != 0 {
+        // The segment prepared after the last: zeros, unless damaged.
+        let mut bytes = vec![0u8; SEGMENT as usize];
+        if after & 2 != 0 {
+            let at = input.below(bytes.len());
+            let junk = input.piece();
+            let n = junk.len().min(bytes.len() - at);
+            bytes[at..at + n].copy_from_slice(&junk[..n]);
+        }
+        put(&*dir, &segment_name(seq), &bytes);
+    }
+    match (after >> 2) % 4 {
+        0 => {}
+        1 => {
+            let (seq, tail, next) = end.unwrap_or((1, fuzzing::SEGMENT_HEADER as u64, 1));
+            let spare = if after & 1 != 0 { SEGMENT } else { 0 };
+            put(
+                &*dir,
+                "closed",
+                &closed(seq, tail, next.wrapping_sub(1), spare),
+            );
+        }
+        2 => {
+            let fields = closed(input.u64(), input.u64(), input.u64(), input.u64());
+            put(&*dir, "closed", &fields);
+        }
+        _ => put(&*dir, "closed", input.piece()),
+    }
+    let units = (given + stored(&disk)) as u64;
+    let ((), allocations) = counted(|| check_log(&disk, &clock, input, Expect::Anything));
+    LOG_ALLOCATIONS.check("log allocations", allocations, units);
+}
+
+/// The file a close in order leaves.
+fn closed(seq: u64, tail: u64, last: u64, spare: u64) -> Vec<u8> {
+    let mut b = Vec::with_capacity(44);
+    b.extend_from_slice(&CLOSED_MAGIC);
+    for v in [seq, tail, last, spare] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&[0; 4]);
+    seal(&mut b);
+    b
+}
+
+/// A batch built from the input, which goes at `first` after the batch
+/// whose chain hash is `parent` unless the input says otherwise, and whose
+/// fields are sound unless it says otherwise. Gives its bytes, its chain
+/// hash and the number of records its header claims.
+fn built_frame(input: &mut Input<'_>, v2: bool, first: u64, parent: u64) -> (Vec<u8>, u64, u32) {
+    let how = input.byte();
+    let first = if how & 1 != 0 { input.u64() } else { first };
+    let parent = if how & 2 != 0 { input.u64() } else { parent };
+    let view = if v2 && how & 4 != 0 { input.u64() } else { 0 };
+    let mut body = Vec::new();
+    let records = records(input, 300);
+    for record in &records {
+        body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        body.extend_from_slice(record);
+    }
+    let count = if how & 8 != 0 {
+        u32::from(input.byte())
+    } else {
+        records.len() as u32
+    };
+    let body_len = if how & 16 != 0 {
+        u32::from(input.u16())
+    } else {
+        body.len() as u32
+    };
+    // A body that fails its checksum.
+    let body_crc = crc32c(&body) ^ u32::from(how & 32 != 0);
+    let flags = if v2 && how & 64 != 0 {
+        u32::from(input.byte())
+    } else {
+        0
+    };
+    let len = fuzzing::frame_header_len(v2);
+    let mut out = vec![0u8; len];
+    out[..4].copy_from_slice(&FRAME_MAGIC[usize::from(v2)]);
+    out[4..8].copy_from_slice(&count.to_le_bytes());
+    out[8..16].copy_from_slice(&first.to_le_bytes());
+    if v2 {
+        out[16..24].copy_from_slice(&view.to_le_bytes());
+        out[24..32].copy_from_slice(&parent.to_le_bytes());
+        out[32..36].copy_from_slice(&body_len.to_le_bytes());
+        out[36..40].copy_from_slice(&body_crc.to_le_bytes());
+        out[40..44].copy_from_slice(&flags.to_le_bytes());
+    } else {
+        out[16..20].copy_from_slice(&body_len.to_le_bytes());
+        out[20..24].copy_from_slice(&body_crc.to_le_bytes());
+    }
+    seal(&mut out);
+    out.extend_from_slice(&body);
+    let hash = if v2 {
+        batch_chain_hash(parent, view, first, count, body_crc)
+    } else {
+        0
+    };
+    (out, hash, count)
+}
+
+/// What a log that opens must hold.
+#[derive(Copy, Clone)]
+enum Expect<'a> {
+    /// Nothing was done to its files: all that was written, read back whole.
+    Sound(&'a [Vec<u8>]),
+    /// Its files were damaged in ways that cannot forge a checksum: some of
+    /// what was written, each record at its own position.
+    Model(&'a [Vec<u8>]),
+    /// Anything, as long as it holds together.
+    Anything,
+}
+
+/// Opens the log on `disk` and checks what it holds, through replay and a
+/// reader; appends to it; and opens it again.
+fn check_log(disk: &SimDisk, clock: &SimClock, input: &mut Input<'_>, expect: Expect<'_>) {
+    let (model, sound) = match expect {
+        Expect::Sound(model) => (Some(model), true),
+        Expect::Model(model) => (Some(model), false),
+        Expect::Anything => (None, false),
+    };
+    let mut wal = match open(disk) {
+        Ok(wal) => wal,
+        Err(e) => {
+            assert!(!sound, "a sound log does not open: {e}");
+            return;
+        }
+    };
+    let (first, last) = (wal.first(), wal.last());
+    assert!(
+        first.0 >= 1 && u128::from(first.0) <= u128::from(last.0) + 1,
+        "a log that holds from {first} to {last}"
+    );
+    if let Some(model) = model {
+        assert!(
+            last.0 <= model.len() as u64,
+            "a log of {} records holds up to {last}",
+            model.len()
+        );
+        if sound {
+            assert_eq!(last.0, model.len() as u64, "a sound log lost records");
+        }
+    }
+    let written = |lsn: Lsn, payload: &[u8]| {
+        if let Some(model) = model {
+            let record = usize::try_from(lsn.0 - 1)
+                .ok()
+                .and_then(|i| model.get(i))
+                .unwrap_or_else(|| panic!("record {lsn} was never written"));
+            assert_eq!(payload, record.as_slice(), "record {lsn}");
+        }
+    };
+    replayed(&mut wal, first, last, &written, sound);
+    read_through(&wal, input, &written, sound);
+
+    let appended = records(input, 200);
+    let at = match append(&mut wal, clock, &appended) {
+        Ok(at) => at,
+        Err(e) => {
+            assert!(!sound, "a sound log refuses an append: {e}");
+            return;
+        }
+    };
+    assert_eq!(
+        u128::from(at.0),
+        u128::from(last.0) + appended.len() as u128,
+        "an append after {last} ends at {at}"
+    );
+    if input.bool() {
+        wal.close().expect("a log closes after an append");
+    }
+    drop(wal);
+    if input.bool() {
+        disk.crash();
+    }
+    let mut wal = match open(disk) {
+        Ok(wal) => wal,
+        Err(e) => {
+            assert!(!sound, "a sound log does not open after an append: {e}");
+            return;
+        }
+    };
+    let (first, now) = (wal.first(), wal.last());
+    if model.is_some() {
+        assert_eq!(now, at, "a log appended to up to {at} opens up to {now}");
+    } else {
+        assert!(
+            now >= at,
+            "an append acknowledged up to {at} is gone: the log ends at {now}"
+        );
+    }
+    let again = |lsn: Lsn, payload: &[u8]| {
+        if lsn > last && lsn <= at {
+            let record = &appended[(lsn.0 - last.0 - 1) as usize];
+            assert_eq!(payload, record.as_slice(), "appended record {lsn}");
+        } else if lsn <= last {
+            written(lsn, payload);
+        }
+    };
+    replayed(&mut wal, first, now, &again, sound);
+    read_through(&wal, input, &again, sound);
+}
+
+/// Replays the log from `first`, checking that the positions run on to
+/// `last` with none missing and none repeated, and each record with
+/// `check`. A sound log must replay.
+fn replayed(wal: &mut Wal, first: Lsn, last: Lsn, check: &dyn Fn(Lsn, &[u8]), sound: bool) {
+    let mut next = u128::from(first.0);
+    let done = wal.replay(first, &mut |lsn, payload| {
+        assert_eq!(u128::from(lsn.0), next, "replay went on to {lsn}");
+        next += 1;
+        check(lsn, payload);
+        Ok(())
+    });
+    match done {
+        Ok(()) => assert_eq!(
+            next,
+            u128::from(last.0) + 1,
+            "replay stopped before the last record, {last}"
+        ),
+        Err(e) => assert!(!sound, "a sound log fails its replay: {e}"),
+    }
+}
+
+/// Reads the log through one of its readers, a few records at a time,
+/// checking the positions as [`replayed`] does and, for a reader that tells
+/// the batches, that each batch continues the chain of the one before.
+fn read_through(wal: &Wal, input: &mut Input<'_>, check: &dyn Fn(Lsn, &[u8]), sound: bool) {
+    let max = 1 + input.below(8);
+    let batches = input.bool();
+    let mut log_reader = if batches {
+        None
+    } else {
+        match wal.reader() {
+            Ok(reader) => Some(reader),
+            Err(e) => {
+                assert!(!sound, "a sound log gives no reader: {e}");
+                return;
+            }
+        }
+    };
+    let mut wal_reader = wal.wal_reader();
+    let (first, last) = (wal.first(), wal.last());
+    let mut chain: Option<u64> = None;
+    let mut at = first;
+    while at <= last {
+        let mut next = u128::from(at.0);
+        let read = match &mut log_reader {
+            Some(reader) => reader.read(at, max, &mut |lsn, payload| {
+                assert_eq!(u128::from(lsn.0), next, "a reader went on to {lsn}");
+                next += 1;
+                check(lsn, payload);
+                Ok(())
+            }),
+            None => wal_reader.read_batches(at, max, &mut |info, lsn, payload| {
+                assert_eq!(u128::from(lsn.0), next, "a reader went on to {lsn}");
+                next += 1;
+                assert!(
+                    info.first <= lsn
+                        && u128::from(lsn.0) < u128::from(info.first.0) + u128::from(info.count),
+                    "record {lsn} read as part of {info:?}"
+                );
+                if lsn == info.first
+                    && let (Some(before), Some(parent)) = (chain, info.parent_hash)
+                {
+                    assert_eq!(
+                        parent, before,
+                        "a batch read that does not continue the chain"
+                    );
+                }
+                chain = info.chain_hash;
+                check(lsn, payload);
+                Ok(())
+            }),
+        };
+        let after = match read {
+            Ok(after) => after,
+            Err(e) => {
+                assert!(!sound, "a sound log fails a read: {e}");
+                return;
+            }
+        };
+        assert!(
+            after > at && u128::from(after.0) == next,
+            "a read from {at} ended at {after}"
+        );
+        assert!(
+            next - u128::from(at.0) <= max as u128,
+            "a read of up to {max} records read more"
+        );
+        at = after;
+    }
+}
+
+/// The seed inputs: the records of the record codec's tests; segment and
+/// batch headers as the log's tests write and damage them; the superblock
+/// of its tests; and the logs of the log's tests, damaged as they damage
+/// them.
+pub fn seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    record_seeds(&mut seeds);
+    format_seeds(&mut seeds);
+    superblock_seeds(&mut seeds);
+    log_seeds(&mut seeds);
+    seeds
+}
+
+/// The records the record codec's own tests write.
+fn test_records() -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut out = Vec::new();
+    let mut writer = RecordWriter::begin(
+        &mut out,
+        Timestamp(77),
+        Some(IdemKey(TEST_IDEM)),
+        Some(9),
+        b"acct-1",
+        b"ok",
+    );
+    writer.fact(|b| b.extend_from_slice(b"deposited:5"));
+    writer.fact(|_| {});
+    writer.fact(|b| b.extend_from_slice(&[7u8; 300]));
+    writer.finish();
+    all.push(out);
+    let mut out = Vec::new();
+    RecordWriter::begin(&mut out, Timestamp(1), None, None, b"", b"").finish();
+    all.push(out);
+    let mut out = Vec::new();
+    let mut writer =
+        RecordWriter::begin(&mut out, Timestamp(5), Some(IdemKey(1)), None, b"k", b"r");
+    writer.fact(|b| b.extend_from_slice(b"fact-one"));
+    writer.fact(|b| b.extend_from_slice(b"fact-two"));
+    writer.finish();
+    all.push(out);
+    all
+}
+
+const TEST_IDEM: u128 = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
+
+fn record_seeds(seeds: &mut Vec<Vec<u8>>) {
+    for record in test_records() {
+        seeds.push(Script::new().byte(0).raw(&record).build());
+    }
+    // The first of them built here, with its key and its timer.
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .u64(77)
+            .byte(3)
+            .u64(TEST_IDEM as u64)
+            .u64((TEST_IDEM >> 64) as u64)
+            .u64(9)
+            .piece(b"acct-1")
+            .piece(b"ok")
+            .byte(3)
+            .piece(b"deposited:5")
+            .piece(b"")
+            .piece(&[7u8; 300])
+            .build(),
+    );
+    // The last, cut short in the middle of its first fact.
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .u64(5)
+            .byte(1 | 1 << 2)
+            .u64(1)
+            .u64(0)
+            .piece(b"k")
+            .piece(b"r")
+            .byte(2)
+            .piece(b"fact-one")
+            .piece(b"fact-two")
+            .byte(36)
+            .build(),
+    );
+    // The second, with its flags damaged to claim a key it does not hold.
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .u64(1)
+            .byte(2 << 2)
+            .piece(b"")
+            .piece(b"")
+            .byte(0)
+            .byte(1)
+            .byte(2)
+            .build(),
+    );
+    // A record with bytes put after its end.
+    seeds.push(
+        Script::new()
+            .byte(1)
+            .u64(2)
+            .byte(3 << 2)
+            .piece(b"acct-1")
+            .piece(b"ok")
+            .byte(1)
+            .piece(b"x")
+            .byte(29)
+            .piece(b"junk")
+            .build(),
+    );
+}
+
+fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
+    let first = SegmentHeader {
+        v2: true,
+        seq: 1,
+        first: 1,
+        size: SEGMENT,
+        cluster_id: 0,
+        prev_chain_hash: 0,
+    };
+    // The header of a log's first segment, as read from its file.
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(1)
+            .raw(&encode_segment_header(&first))
+            .build(),
+    );
+    // The same built here, and damaged in its sequence number.
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(0)
+            .byte(1)
+            .u64(1)
+            .u64(1)
+            .u64(SEGMENT)
+            .u64(0)
+            .u64(0)
+            .byte(8)
+            .u32(1)
+            .build(),
+    );
+    // A segment of a cluster's log, damaged across its checksum.
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(0)
+            .byte(1)
+            .u64(7)
+            .u64(1001)
+            .u64(1 << 20)
+            .u64(0x0c1a_57e4)
+            .u64(0xfeed_f00d_dead_beef)
+            .byte(58)
+            .u32(0x0101_0101)
+            .build(),
+    );
+    // Format 1, with its padding.
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(0)
+            .byte(0)
+            .u64(3)
+            .u64(77)
+            .u64(SEGMENT)
+            .raw(&[0; 28])
+            .byte(0)
+            .u32(0)
+            .build(),
+    );
+    // Batch headers as read: whole, torn at a sector boundary three bytes
+    // in, and of format 1.
+    let (frame, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"]);
+    let header = &frame[..fuzzing::frame_header_len(true)];
+    seeds.push(Script::new().byte(3).byte(1).u64(64).raw(header).build());
+    let mut torn = header.to_vec();
+    torn[..3].fill(0);
+    seeds.push(Script::new().byte(3).byte(1).u64(509).raw(&torn).build());
+    let v1 = frame_v1(1, &[b"one"]);
+    seeds.push(Script::new().byte(3).byte(0).u64(64).raw(&v1[..32]).build());
+    // Batches, torn as the log's tests tear them: at the sector boundary a
+    // header starts one byte before, either sector unwritten; and inside
+    // headers of both formats.
+    for (offset, how) in [(509u64, 1u8), (511, 1), (511, 2)] {
+        seeds.push(
+            Script::new()
+                .byte(4)
+                .byte(1)
+                .u64(2)
+                .u64(0)
+                .u64(0)
+                .byte(1)
+                .piece(b"one")
+                .piece(b"two")
+                .u64(offset)
+                .byte(how)
+                .build(),
+        );
+    }
+    seeds.push(
+        Script::new()
+            .byte(4)
+            .byte(1)
+            .u64(4)
+            .u64(3)
+            .u64(0xfeed_f00d_dead_beef)
+            .byte(0)
+            .piece(&[8u8; 584])
+            .u64(512)
+            .byte(0)
+            .byte(40)
+            .build(),
+    );
+    seeds.push(
+        Script::new()
+            .byte(4)
+            .byte(0)
+            .u64(2)
+            .byte(2)
+            .piece(b"a")
+            .piece(b"bb")
+            .piece(b"ccc")
+            .u64(1000)
+            .byte(0)
+            .byte(20)
+            .build(),
+    );
+    // Bodies: two records, the same read as three, and none.
+    let mut body = Vec::new();
+    for record in [&b"one"[..], b"two"] {
+        body.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        body.extend_from_slice(record);
+    }
+    seeds.push(Script::new().byte(5).byte(2).u64(2).raw(&body).build());
+    seeds.push(Script::new().byte(5).byte(3).u64(2).raw(&body).build());
+    seeds.push(Script::new().byte(5).byte(0).u64(2).build());
+}
+
+/// The state of the superblock's own tests.
+fn test_state(script: &mut Script) -> &mut Script {
+    script
+        .u64(0x0c1a_57e4)
+        .u32(7)
+        .u64(12)
+        .u64(13)
+        .u64(1001)
+        .u64(0xfeed_f00d_dead_beef)
+}
+
+fn superblock_seeds(seeds: &mut Vec<Vec<u8>>) {
+    // A new superblock, written once.
+    seeds.push(test_state(Script::new().byte(6).byte(0)).build());
+    // Two sound copies, at generations 4 and 5.
+    let mut both = Script::new();
+    both.byte(6).byte(1).byte(2).u64(4);
+    test_state(&mut both).byte(0).byte(2).u64(5);
+    test_state(&mut both).byte(0);
+    seeds.push(test_state(&mut both).build());
+    // The newer copy with a byte set that must be zero.
+    let mut lie = Script::new();
+    lie.byte(6).byte(1).byte(2).u64(4);
+    test_state(&mut lie).byte(0).byte(2).u64(5);
+    test_state(&mut lie).byte(3);
+    seeds.push(test_state(&mut lie).build());
+    // Never written, and a byte too short.
+    seeds.push(Script::new().byte(6).byte(1).byte(0).byte(0).build());
+    let mut short = Script::new();
+    short.byte(6).byte(3).byte(2).u64(4);
+    seeds.push(test_state(&mut short).byte(0).byte(0).build());
+}
+
+fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
+    // The log's tests: three batches, the second of which has its header
+    // start on the last byte of the first sector, which is then lost.
+    let mut s = Script::new();
+    s.byte(7).byte(7).byte(3);
+    s.byte(0).byte(0).piece(&[7u8; 395]);
+    s.byte(0).byte(0).piece(b"second");
+    s.byte(0).byte(0).piece(b"third");
+    s.byte(1).byte(0).byte(1).byte(0).byte(1).u16(511).u16(0);
+    s.byte(0)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // Three batches, the third of which is lost whole.
+    let mut s = Script::new();
+    s.byte(7).byte(7).byte(3);
+    s.byte(0).byte(0).piece(&[7u8; 396]);
+    s.byte(0).byte(0).piece(&[8u8; 584]);
+    s.byte(0).byte(0).piece(b"third");
+    s.byte(1).byte(0).byte(1).byte(0).byte(1).u16(1148).u16(387);
+    s.byte(2)
+        .byte(1)
+        .byte(0)
+        .piece(b"again")
+        .byte(1)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // Records over several segments, some let go, closed in order and
+    // then a crash: nothing damaged.
+    let mut s = Script::new();
+    s.byte(7).byte(1).byte(7);
+    for i in 0..6u8 {
+        s.byte(0).byte(1).piece(&[i; 700]).piece(&[i; 64]);
+    }
+    s.byte(7).byte(13);
+    s.byte(0).byte(1).byte(0);
+    s.byte(4)
+        .byte(0)
+        .byte(1)
+        .piece(b"x")
+        .piece(b"y")
+        .byte(0)
+        .byte(1)
+        .byte(7)
+        .byte(1);
+    seeds.push(s.build());
+    // Part of a batch header written after the last batch, and a flipped
+    // byte in the file a close leaves.
+    let mut s = Script::new();
+    s.byte(7).byte(2).byte(2);
+    s.byte(0).byte(1).piece(b"first").piece(b"second");
+    s.byte(0).byte(0).piece(b"third");
+    s.byte(0).byte(0).byte(2);
+    s.byte(0).byte(4).u16(188).piece(b"ZRB2\x01\0\0\0");
+    s.byte(2).byte(0).byte(20).byte(1);
+    s.byte(1)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+
+    // Logs built here: one segment, closed in order.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(1);
+    s.byte(0).byte(3);
+    s.byte(0).byte(0).piece(b"one");
+    s.byte(0).byte(1).piece(b"two").piece(b"three");
+    s.byte(0).byte(0).piece(&[7u8; 300]);
+    s.byte(4)
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // A segment of format 1, then one of format 2, then one prepared.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(2);
+    s.byte(1).byte(2);
+    s.byte(0).byte(0).piece(b"old-1");
+    s.byte(0).byte(0).piece(b"old-2");
+    s.byte(0).byte(1);
+    s.byte(0).byte(0).piece(b"new-1");
+    s.byte(1)
+        .byte(2)
+        .byte(1)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(2)
+        .byte(1);
+    seeds.push(s.build());
+    // Two segments of a cluster's log, with batches written in views 3
+    // and 4, and part of a header after the last batch, as a crash leaves
+    // it.
+    let mut s = Script::new();
+    s.byte(8).byte(1).byte(2);
+    s.byte(16).u64(0x0c1a_57e4).byte(2);
+    s.byte(4).u64(3).byte(0).piece(b"one");
+    s.byte(4).u64(3).byte(0).piece(&[1u8; 900]);
+    s.byte(64).byte(1);
+    s.byte(4).u64(4).byte(0).piece(b"two");
+    s.piece(b"ZRB2\x01\0\0\0\x05\0\0\0");
+    s.byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // A close that says the log ends where it does not.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(1);
+    s.byte(0).byte(1).byte(0).byte(0).piece(b"one");
+    s.byte(8).u64(1).u64(200).u64(7).u64(0);
+    s.byte(0)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // A batch whose header claims more records than its body holds.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(1);
+    s.byte(0).byte(2);
+    s.byte(0).byte(0).piece(b"one");
+    s.byte(8).byte(0).piece(b"two").byte(2);
+    s.byte(0);
+    seeds.push(s.build());
+}
