@@ -615,21 +615,21 @@ mod tests {
                 while !held.is_empty() {
                     let at = rng.below(held.len() as u64) as usize;
                     let (id, tx) = held.swap_remove(at);
-                    if id % 7 != 0 {
+                    if !id.is_multiple_of(7) {
                         tx.fill(id);
                     }
                 }
             }
         });
         let check = |id: u64, value: u64| {
-            let expected = if id % 7 == 0 { u64::MAX } else { id };
+            let expected = if id.is_multiple_of(7) { u64::MAX } else { id };
             assert_eq!(value, expected, "call {id}");
         };
         let mut waiting = VecDeque::new();
         for id in 0..20_000u64 {
             let (tx, call) = pair::<u64>();
             send.send((id, tx)).unwrap();
-            if id % 5 == 0 {
+            if id.is_multiple_of(5) {
                 // This caller goes away before its value arrives.
                 drop(call);
                 continue;

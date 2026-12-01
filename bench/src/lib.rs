@@ -244,10 +244,10 @@ impl Caller {
     }
 
     /// Readies the runtime and this thread for the load: sends a command to
-    /// every key, so that each account is open, and goes on for
-    /// [`WARM_AFTER_KEYS`], so that the follower has opened them too and
-    /// every buffer has grown to what the load needs. With many keys on a
-    /// slow disk, this takes a while.
+    /// every key, so that each account is open, and goes on for half a
+    /// second more, so that the follower has opened them too and every
+    /// buffer has grown to what the load needs. With many keys on a slow
+    /// disk, this takes a while.
     pub fn warm_up(&mut self) {
         self.send(self.keys, None);
         self.send(u64::MAX, Some(Instant::now() + WARM_AFTER_KEYS));

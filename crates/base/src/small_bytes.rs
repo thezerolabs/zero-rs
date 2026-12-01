@@ -250,7 +250,7 @@ mod tests {
         map.insert(SmallBytes::from(long.as_str()), 2);
         assert_eq!(map.get(&b"alice"[..]), Some(&1));
         assert_eq!(map.get(long.as_bytes()), Some(&2));
-        let mut sorted = vec![
+        let mut sorted = [
             SmallBytes::from(long.as_str()),
             SmallBytes::from("b"),
             SmallBytes::new(),
