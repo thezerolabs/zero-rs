@@ -213,6 +213,16 @@ pub struct ClusterPlan {
     /// peer: in half the cases its CRC-32C is made to match, so that only
     /// the check of the whole snapshot finds it.
     pub corrupt_chunk: (u64, u64),
+    /// The chance that a bit flips in the newest snapshot file on a damaged
+    /// replica's disk that reads back whole. It is none unless a plan asks
+    /// for it, and nothing is drawn for it then.
+    ///
+    /// It models a snapshot that decays where it lies, after it was saved
+    /// and synced. It is there to find a replica that restores from a
+    /// snapshot it cannot check, one that sends such a snapshot to a peer,
+    /// and one that released its log behind a snapshot it can no longer
+    /// read and does not ask a peer for what it lacks (DX16021).
+    pub damage_snapshot: (u64, u64),
     /// How long the group may take to settle once the faults stop.
     pub settle_within: Nanos,
 }
@@ -241,6 +251,7 @@ impl ClusterPlan {
             away: (0, 1),
             away_for: (300 * MS, 1_500 * MS),
             corrupt_chunk: (0, 1),
+            damage_snapshot: (0, 1),
             settle_within: 30_000 * MS,
         }
     }
@@ -343,6 +354,8 @@ pub struct ClusterReport {
     pub chunks_dropped: u64,
     /// Chunks damaged on their way.
     pub chunks_damaged: u64,
+    /// Snapshot files damaged where they lay on a disk.
+    pub snapshots_damaged: u64,
     /// Transfers started again or given up.
     pub transfers_restarted: u64,
     /// Disks lost whole.
@@ -1251,6 +1264,18 @@ impl ClusterWorld {
         hit
     }
 
+    /// Flips one bit in the middle of the newest snapshot file on replica
+    /// `i`'s disk that reads back whole, so that it no longer does. Returns
+    /// the position that snapshot was taken at, or `None` if the disk holds
+    /// no snapshot that is whole.
+    pub fn corrupt_snapshot(&mut self, i: usize) -> Option<Lsn> {
+        let at = self.nodes[i].files.damage_newest()?;
+        self.report.snapshots_damaged += 1;
+        self.mix(0x5a9 ^ (at.0 << 12) ^ i as u64);
+        self.note(|| format!("replica {i}: a bit of the snapshot at {at} flipped"));
+        Some(at)
+    }
+
     /// The first positions of the batches on replica `i`'s disk, in order.
     pub fn batch_files(&self, i: usize) -> Vec<u64> {
         let dir = self.nodes[i].disk.dir(CLUSTER_LOG_DIR);
@@ -1922,6 +1947,16 @@ impl ClusterWorld {
             self.lose_disk(i);
             let after = self.rng.range(plan.down_for.0, plan.down_for.1);
             self.restart_after(i, after);
+        }
+        // Drawn only when the plan asks for it, so that the seeds of a plan
+        // without it run as they did.
+        if plan.damage_snapshot.0 > 0
+            && self
+                .rng
+                .chance(plan.damage_snapshot.0, plan.damage_snapshot.1)
+            && let Some(i) = self.pick(&damaged)
+        {
+            self.corrupt_snapshot(i);
         }
     }
 
