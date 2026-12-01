@@ -210,6 +210,81 @@ pub fn closed_loop(
     report
 }
 
+/// How long [`Caller::warm_up`] goes on once it has sent a command to every
+/// key. A follower applies what its partition decided a little later, and
+/// once it has caught up it idles for a millisecond at most.
+const WARM_AFTER_KEYS: Duration = Duration::from_millis(500);
+
+/// One caller that keeps `depth` commands on their way from the thread that
+/// drives it, for counting allocations (DX0107).
+///
+/// Once made, it allocates nothing of its own: its queue is made at once,
+/// its keys are written on the stack, and it keeps no latencies. So once
+/// [`Caller::warm_up`] has run on the thread that counts, a count taken
+/// around [`Caller::run`] is the runtime's alone.
+pub struct Caller {
+    handle: Handle<Ledger>,
+    depth: usize,
+    keys: u64,
+    next: u64,
+    waiting: VecDeque<Call<Outcome<Ledger>>>,
+}
+
+impl Caller {
+    /// A caller of deposits spread over `keys` keys.
+    pub fn new(handle: &Handle<Ledger>, depth: usize, keys: u64) -> Caller {
+        let depth = depth.max(1);
+        Caller {
+            handle: handle.clone(),
+            depth,
+            keys,
+            next: 0,
+            waiting: VecDeque::with_capacity(depth),
+        }
+    }
+
+    /// Readies the runtime and this thread for the load: sends a command to
+    /// every key, so that each account is open, and goes on for
+    /// [`WARM_AFTER_KEYS`], so that the follower has opened them too and
+    /// every buffer has grown to what the load needs. With many keys on a
+    /// slow disk, this takes a while.
+    pub fn warm_up(&mut self) {
+        self.send(self.keys, None);
+        self.send(u64::MAX, Some(Instant::now() + WARM_AFTER_KEYS));
+    }
+
+    /// Keeps the commands going for `duration`, and waits for the last of
+    /// them. Returns how many were answered, and how many of those were not
+    /// accepted.
+    pub fn run(&mut self, duration: Duration) -> (u64, u64) {
+        self.send(u64::MAX, Some(Instant::now() + duration))
+    }
+
+    /// Sends to key after key until `count` commands have been sent or
+    /// `until` has passed, and waits for the last of them.
+    fn send(&mut self, count: u64, until: Option<Instant>) -> (u64, u64) {
+        let (mut sent, mut failed) = (0, 0);
+        loop {
+            while sent < count
+                && self.waiting.len() < self.depth
+                && until.is_none_or(|until| Instant::now() < until)
+            {
+                self.next += 1;
+                let key = KeyBuf::new(self.next, self.keys);
+                let call = self.handle.command(key.as_bytes(), Command::Deposit(1));
+                self.waiting.push_back(call);
+                sent += 1;
+            }
+            let Some(call) = self.waiting.pop_front() else {
+                return (sent, failed);
+            };
+            if !accepted(&call.wait()) {
+                failed += 1;
+            }
+        }
+    }
+}
+
 /// Sends `rate` commands a second for `duration`, measuring each from when
 /// it was due.
 ///
@@ -518,6 +593,8 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zr_runtime::Runtime;
+    use zr_testkit::ledger::{Answer, Query};
 
     #[test]
     fn a_key_is_k_and_its_number_below_the_count_of_keys() {
@@ -534,5 +611,39 @@ mod tests {
             assert_eq!(key.as_str(), format!("k{}", i % keys.max(1)));
             assert_eq!(key.as_bytes(), key.as_str().as_bytes());
         }
+    }
+
+    fn balance(handle: &Handle<Ledger>, key: &str) -> u64 {
+        match handle.query(key, Query::Balance).wait() {
+            Outcome::Answer {
+                answer: Answer(n), ..
+            } => n,
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_caller_sends_to_every_key_before_it_sends_to_one_again() {
+        let runtime = Runtime::builder(Ledger)
+            .partitions(2)
+            .memory()
+            .start()
+            .expect("the runtime starts");
+        let handle = runtime.handle();
+        let mut caller = Caller::new(&handle, 8, 50);
+        assert_eq!(caller.send(50, None), (50, 0));
+        for k in 0..50 {
+            assert_eq!(balance(&handle, &format!("k{k}")), 1, "k{k}");
+        }
+        assert_eq!(caller.send(20, None), (20, 0));
+        assert_eq!(balance(&handle, "k20"), 2);
+        assert_eq!(balance(&handle, "k21"), 1);
+        let (answered, failed) = caller.run(Duration::from_millis(50));
+        assert!(answered > 0);
+        assert_eq!(failed, 0);
+        assert!(caller.waiting.is_empty(), "a run waits for the last answer");
+        drop(caller);
+        drop(handle);
+        runtime.shutdown();
     }
 }

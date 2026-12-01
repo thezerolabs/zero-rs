@@ -16,14 +16,16 @@
 //! `h3` is run only when it is asked for: `all` leaves it out.
 //!
 //! `allocs` counts the heap allocations made per command, on every thread,
-//! while one caller keeps 64 commands on their way. The count includes the
-//! caller's own; it writes each key on the stack, so it adds none.
+//! while one caller keeps 64 commands on their way. It counts once the
+//! runtime is warm for that load, on the same thread and at the same depth:
+//! the caller has sent a command to every key and gone on for half a second
+//! more. The count includes the caller's own, and it makes none (DX0107).
 
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-use zero_rs_bench::{Args, closed_loop, h3, network, open_loop};
+use zero_rs_bench::{Args, Caller, closed_loop, h3, network, open_loop};
 use zr_base::alloc::Counting;
 use zr_io::{StdOptions, SyncMode};
 use zr_runtime::Runtime;
@@ -88,16 +90,21 @@ fn main() {
         println!("{}", open_loop(&handle, rate, keys, duration, senders));
     }
     if what == "allocs" || what == "all" {
+        let mut caller = Caller::new(&handle, 64, keys);
+        caller.warm_up();
         ALLOCATOR.start();
-        let report = closed_loop(&handle, 1, 64, keys, duration.min(Duration::from_secs(2)));
+        let (commands, failed) = caller.run(duration.min(Duration::from_secs(2)));
         let allocations = ALLOCATOR.stop();
         println!("allocations: one caller x 64 on their way, {keys} keys");
         println!(
             "  {} allocations for {} commands: {:.2} per command",
             allocations,
-            report.ops,
-            allocations as f64 / report.ops.max(1) as f64
+            commands,
+            allocations as f64 / commands.max(1) as f64
         );
+        if failed > 0 {
+            println!("  {failed} of the commands were not accepted");
+        }
     }
     if what == "network" || what == "all" {
         let clients = args.num("clients", 16);
