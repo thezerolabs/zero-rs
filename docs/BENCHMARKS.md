@@ -2,6 +2,9 @@
 
 Measured on 30 November 2026 with a release build of commit `a95fd7d`, on
 two machines: natively on a Mac, not in a container, and on a Linux server.
+The section [Since 0.2.0](#since-020) gives the figures of the work since
+that release, measured on 1 December 2026; the rest of this document
+gives 0.2.0's, which were not measured again.
 
 | | Mac | Linux server |
 |---|---|---|
@@ -39,16 +42,334 @@ times: see [below](#a-durable-log-synced-with-fdatasync).
   send 1,000,000 a second.
 - **network**: clients of the native protocol over loopback TCP, each with
   one command on its way, against a server with one edge thread, or four.
+  Since 0.2.0, `--depth N` keeps N commands on each client's way, and
+  `--batch N` sends them N to a frame (D267).
 - **HTTP/3**: HTTP/3 clients over loopback UDP, each with one request on its
   way, against a server with one edge thread, or four.
 - **allocations**: heap allocations per command, on every thread, while one
-  caller keeps 64 commands on their way. The count includes the caller's
-  own: the key it formats for each command.
+  caller keeps 64 commands on their way. In 0.2.0 the count included the
+  caller's own: the key it formatted for each command. Since then the
+  caller writes its keys on the stack and allocates nothing while it is
+  counted, which starts once the runtime is warm (D252, D253).
+- **cluster** (since 0.2.0): a group of three replicas in one process,
+  talking over loopback TCP, with 4 partitions. `--threads` callers keep
+  `--depth` commands each on their way; with `--dir`, each replica keeps
+  its log on disk.
 
 Latency runs from the moment a command is submitted, or for the open loop
 from the moment it was due, to the moment its answer arrives.
 "Commands/s" counts every command answered; "refused" counts those
 answered with a refusal, such as "overloaded" when a bounded queue is full.
+
+## Since 0.2.0
+
+Measured on 1 December 2026 (UTC) on the same two machines, with release
+builds of the work since 0.2.0 at commit `46f3cf3`, and at `eab2d4b` where
+named, against 0.2.0 (`975ab37`). `eab2d4b` changes only the helper thread
+that writes the log where io_uring is not used (D489). One run at a time:
+the cases that compare two builds ran in rounds, the order turning from one
+round to the next, and each durable run had a new, empty directory. On the
+Linux server the rest of the machine kept 0.16 to 0.78 cores busy on
+average during a run, 1.60 at most in any second, and each run waited for
+a one-minute load of 4 or less. On the Mac other processes kept 0.92 to
+2.89 cores busy on average during a run, 4.93 at most.
+The tables come from each run's own output, which is not reproduced here.
+D490 to D496 set the figures against the roadmap's criteria.
+
+### Allocations per command
+
+`zr-bench allocs`, after a warm-up over 10,000 keys.
+
+| machine | commit | log | run 1 | run 2 |
+|---|---|---|--:|--:|
+| Linux server | 46f3cf3 | memory | 2,123 for 3,898,167: 0.00 | 2,538 for 4,671,888: 0.00 |
+| Linux server | 46f3cf3 | `--sync full` | 105 for 481,452: 0.00 | 110 for 406,112: 0.00 |
+| Linux server | 46f3cf3 | `--sync os` | 106 for 411,457: 0.00 | 107 for 428,291: 0.00 |
+| Mac | 46f3cf3 | memory | 859 for 1,547,884: 0.00 | 867 for 1,491,075: 0.00 |
+| Mac | 46f3cf3 | `--sync full` | 48 for 6,280: 0.01 | 52 for 6,538: 0.01 |
+| Mac | 46f3cf3 | `--sync os` | 6,357 for 663,618: 0.01 | 7,442 for 777,913: 0.01 |
+| Mac | eab2d4b | memory | 615 for 1,038,802: 0.00 | 961 for 1,646,280: 0.00 |
+| Mac | eab2d4b | `--sync full` | 0 for 6,822: 0.00 | 0 for 6,082: 0.00 |
+| Mac | eab2d4b | `--sync os` | 156 for 729,465: 0.00 | 112 for 343,933: 0.00 |
+
+### The log in memory
+
+The closed loop, four rounds. Latency in µs.
+
+On the Linux server:
+
+| round | 0.2.0, 4 × 64 | p50 | p99 | now, 4 × 64 | p50 | p99 | 0.2.0, 1 × 1 | p50 | p99 | now, 1 × 1 | p50 | p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 (0.2.0 first) | 1,750,562 | 124.9 | 409.6 | 3,274,480 | 60.4 | 254.0 | 278,253 | 1.2 | 20.0 | 496,265 | 1.5 | 3.9 |
+| 2 (now first) | 1,930,618 | 116.7 | 303.1 | 3,019,521 | 67.6 | 278.5 | 220,092 | 1.6 | 20.0 | 460,765 | 1.7 | 3.6 |
+| 3 (0.2.0 first) | 2,000,445 | 110.6 | 294.9 | 3,070,343 | 67.6 | 278.5 | 197,170 | 1.8 | 22.0 | 415,430 | 1.8 | 4.6 |
+| 4 (now first) | 1,902,209 | 114.7 | 335.9 | 2,976,722 | 67.6 | 286.7 | 231,898 | 1.6 | 20.0 | 432,661 | 1.8 | 4.2 |
+
+On the Mac:
+
+| round | 0.2.0, 4 × 64 | p50 | p99 | now, 4 × 64 | p50 | p99 | 0.2.0, 1 × 1 | p50 | p99 | now, 1 × 1 | p50 | p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 (0.2.0 first) | 1,756,453 | 127.0 | 491.5 | 2,241,895 | 106.5 | 294.9 | 143,303 | 2.0 | 81.9 | 324,255 | 1.6 | 29.7 |
+| 2 (now first) | 1,505,191 | 131.1 | 917.5 | 2,060,948 | 110.6 | 426.0 | 223,994 | 2.0 | 41.0 | 344,425 | 1.6 | 25.6 |
+| 3 (0.2.0 first) | 1,772,110 | 127.0 | 434.2 | 1,946,548 | 108.5 | 589.8 | 207,912 | 2.0 | 48.1 | 253,242 | 1.6 | 44.0 |
+| 4 (now first) | 1,798,300 | 122.9 | 442.4 | 2,194,045 | 108.5 | 311.3 | 244,779 | 2.0 | 32.3 | 311,662 | 1.6 | 30.2 |
+
+### The native protocol, one command on each client's way
+
+Sixteen clients and one client, against four edge threads, four rounds.
+Latency in µs.
+
+On the Linux server:
+
+| round | 0.2.0, 16 clients | p50 | p99 | now, 16 clients | p50 | p99 | 0.2.0, 1 client | p99 | now, 1 client | p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 (0.2.0 first) | 183,719 | 73.7 | 286.7 | 202,558 | 69.6 | 221.2 | 15,988 | 249.9 | 18,027 | 155.6 |
+| 2 (now first) | 193,725 | 71.7 | 241.7 | 191,263 | 69.6 | 303.1 | 18,865 | 143.4 | 19,847 | 147.5 |
+| 3 (0.2.0 first) | 186,572 | 73.7 | 245.8 | 197,356 | 69.6 | 278.5 | 20,001 | 135.2 | 18,252 | 167.9 |
+| 4 (now first) | 184,106 | 73.7 | 278.5 | 185,373 | 73.7 | 262.1 | 18,447 | 135.2 | 18,675 | 155.6 |
+| mean, and median p99 | 187,030 | | 262.1 | 194,138 | | 270.3 | 18,325 | 139.3 | 18,700 | 155.6 |
+
+On the Mac:
+
+| round | 0.2.0, 16 clients | p50 | p99 | now, 16 clients | p50 | p99 | 0.2.0, 1 client | p99 | now, 1 client | p99 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 (0.2.0 first) | 103,758 | 116.7 | 852.0 | 111,243 | 122.9 | 557.1 | 23,060 | 139.3 | 17,839 | 225.3 |
+| 2 (now first) | 107,471 | 114.7 | 802.8 | 136,642 | 98.3 | 458.8 | 23,706 | 124.9 | 27,832 | 86.0 |
+| 3 (0.2.0 first) | 75,418 | 135.2 | 1,441.8 | 70,402 | 135.2 | 1,507.3 | 23,945 | 120.8 | 20,798 | 184.3 |
+| 4 (now first) | 123,385 | 108.5 | 589.8 | 115,836 | 110.6 | 573.4 | 19,641 | 147.5 | 26,994 | 92.2 |
+| mean, and median p99 | 102,508 | | 827.4 | 108,531 | | 565.2 | 22,588 | 132.1 | 23,366 | 138.2 |
+
+### The native protocol, many commands on each client's way
+
+Sixteen clients against four edge threads, each with `--depth` commands on
+its way, sent in batches of `--batch` or one at a time. Latency in µs.
+
+On the Linux server, depths 8 to 32 ran after the rest, the same night:
+
+| run | depth | batch | commands/s | failed | p50 | p90 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 8 | 8 | 547,576 | 0 | 139.3 | 286.7 | 770.0 | 4,849.7 | 7,283.0 |
+| 2 | 8 | 8 | 509,688 | 0 | 120.8 | 311.3 | 933.9 | 4,849.7 | 7,996.5 |
+| 1 | 16 | 16 | 723,113 | 0 | 159.7 | 442.4 | 1,146.9 | 5,636.1 | 8,541.5 |
+| 2 | 16 | 16 | 869,317 | 0 | 131.1 | 352.3 | 901.1 | 5,374.0 | 7,727.7 |
+| 1 | 32 | 32 | 1,132,992 | 0 | 208.9 | 524.3 | 1,278.0 | 5,898.2 | 25,666.3 |
+| 2 | 32 | 32 | 1,329,975 | 0 | 213.0 | 434.2 | 1,015.8 | 5,505.0 | 7,458.8 |
+| 1 | 64 | none | 2,476,197 | 0 | 303.1 | 655.4 | 4,456.4 | 6,291.5 | 8,231.8 |
+| 2 | 64 | none | 2,303,240 | 0 | 344.1 | 688.1 | 4,587.5 | 6,422.5 | 10,155.5 |
+| 3 | 64 | none | 2,138,049 | 0 | 294.9 | 950.3 | 4,456.4 | 6,422.5 | 11,589.4 |
+| 4 | 64 | none | 2,178,086 | 0 | 360.4 | 770.0 | 4,587.5 | 6,291.5 | 9,425.7 |
+| 1 | 64 | 64 | 2,385,708 | 0 | 249.9 | 491.5 | 1,474.6 | 5,636.1 | 11,033.7 |
+| 2 | 64 | 64 | 2,024,966 | 0 | 286.7 | 573.4 | 1,835.0 | 6,029.3 | 11,942.6 |
+| 3 | 64 | 64 | 1,885,464 | 0 | 335.9 | 622.6 | 1,900.5 | 6,422.5 | 9,223.0 |
+| 4 | 64 | 64 | 2,074,810 | 0 | 270.3 | 540.7 | 1,572.9 | 6,422.5 | 9,700.7 |
+
+On the Mac, depths 8 to 32 at `eab2d4b`:
+
+| run | depth | batch | commands/s | failed | p50 | p90 | p99 | p99.9 | max |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 8 | 8 | 431,349 | 0 | 188.4 | 360.4 | 950.3 | 2,555.9 | 49,788.7 |
+| 2 | 8 | 8 | 348,128 | 0 | 192.5 | 385.0 | 1,343.5 | 8,388.6 | 216,606.2 |
+| 1 | 16 | 16 | 620,654 | 0 | 241.7 | 499.7 | 1,835.0 | 5,111.8 | 37,376.7 |
+| 2 | 16 | 16 | 689,189 | 0 | 254.0 | 573.4 | 1,081.3 | 2,293.8 | 41,313.8 |
+| 1 | 32 | 32 | 1,046,157 | 0 | 311.3 | 671.7 | 1,736.7 | 5,374.0 | 62,096.4 |
+| 2 | 32 | 32 | 1,034,916 | 0 | 311.3 | 704.5 | 1,703.9 | 5,111.8 | 14,093.9 |
+| 1 | 64 | none | 1,665,182 | 0 | 507.9 | 1,114.1 | 2,490.4 | 4,718.6 | 8,393.2 |
+| 2 | 64 | none | 1,315,518 | 0 | 557.1 | 1,441.8 | 4,980.7 | 9,961.5 | 72,268.7 |
+| 3 | 64 | none | 1,316,817 | 0 | 483.3 | 1,540.1 | 4,980.7 | 15,204.4 | 92,128.9 |
+| 4 | 64 | none | 1,158,451 | 0 | 655.4 | 1,605.6 | 5,111.8 | 10,747.9 | 30,182.2 |
+| 1 | 64 | 64 | 1,524,876 | 0 | 442.4 | 1,015.8 | 2,555.9 | 8,912.9 | 43,803.2 |
+| 2 | 64 | 64 | 1,724,411 | 0 | 393.2 | 884.7 | 1,867.8 | 4,456.4 | 10,988.5 |
+| 3 | 64 | 64 | 1,212,346 | 0 | 483.3 | 1,146.9 | 4,325.4 | 15,466.5 | 51,159.0 |
+| 4 | 64 | 64 | 1,735,973 | 0 | 393.2 | 786.4 | 2,031.6 | 5,242.9 | 22,225.7 |
+
+### A durable log on the Linux server
+
+`closed --dir DIR --sync full`, 16 rounds of five runs: 0.2.0, and the
+work since with rings set up as in 0.2.0 and no bell
+(`--direct-io off --ring plain --bell off`), by default, with
+`--direct-io on`, and with `--bell off`. Round 1 ran them in the order of
+the columns below, and each round after started one column further on:
+round 2 with plain rings, round 3 by default, and so on. The disk was
+synced and the directories removed after each round.
+
+4 × 64, commands/s:
+
+| round | 0.2.0 | plain rings, no bell | default | `--direct-io on` | `--bell off` |
+|---|--:|--:|--:|--:|--:|
+| 1 | 640,942 | 843,700 | 607,886 | 533,461 | 206,497 |
+| 2 | 179,572 | 557,722 | 187,745 | 194,677 | 176,652 |
+| 3 | 177,702 | 188,402 | 543,730 | 209,245 | 174,408 |
+| 4 | 184,450 | 182,169 | 185,171 | 490,398 | 182,754 |
+| 5 | 180,272 | 350,756 | 207,186 | 205,865 | 562,165 |
+| 6 | 460,648 | 299,041 | 506,269 | 423,095 | 203,637 |
+| 7 | 211,714 | 551,352 | 521,788 | 455,637 | 455,568 |
+| 8 | 368,327 | 378,886 | 552,719 | 218,439 | 232,385 |
+| 9 | 377,582 | 369,090 | 210,981 | 497,516 | 218,680 |
+| 10 | 224,619 | 225,740 | 384,709 | 343,393 | 545,788 |
+| 11 | 500,810 | 217,461 | 212,916 | 191,803 | 222,662 |
+| 12 | 221,042 | 474,267 | 296,011 | 243,385 | 545,391 |
+| 13 | 200,022 | 213,414 | 468,107 | 277,282 | 208,309 |
+| 14 | 192,589 | 217,201 | 368,851 | 509,009 | 214,082 |
+| 15 | 222,192 | 195,360 | 210,612 | 218,851 | 549,806 |
+| 16 | 562,490 | 218,390 | 206,581 | 209,924 | 226,453 |
+| mean | 306,561 | 342,684 | 354,454 | 326,374 | 307,827 |
+| lowest | 177,702 | 182,169 | 185,171 | 191,803 | 174,408 |
+| highest | 640,942 | 843,700 | 607,886 | 533,461 | 562,165 |
+| highest ÷ lowest | 3.61 | 4.63 | 3.28 | 2.78 | 3.22 |
+
+1 × 1, p99 in µs:
+
+| round | 0.2.0 | plain rings, no bell | default | `--direct-io on` | `--bell off` |
+|---|--:|--:|--:|--:|--:|
+| 1 | 376.8 | 401.4 | 434.2 | 466.9 | 475.1 |
+| 2 | 393.2 | 426.0 | 483.3 | 368.6 | 385.0 |
+| 3 | 426.0 | 360.4 | 589.8 | 401.4 | 368.6 |
+| 4 | 368.6 | 368.6 | 557.1 | 442.4 | 376.8 |
+| 5 | 393.2 | 622.6 | 589.8 | 589.8 | 401.4 |
+| 6 | 639.0 | 802.8 | 852.0 | 589.8 | 434.2 |
+| 7 | 540.7 | 516.1 | 835.6 | 639.0 | 442.4 |
+| 8 | 491.5 | 516.1 | 589.8 | 704.5 | 557.1 |
+| 9 | 557.1 | 442.4 | 458.8 | 507.9 | 639.0 |
+| 10 | 688.1 | 589.8 | 434.2 | 409.6 | 573.4 |
+| 11 | 507.9 | 639.0 | 442.4 | 589.8 | 589.8 |
+| 12 | 466.9 | 606.2 | 884.7 | 655.4 | 622.6 |
+| 13 | 606.2 | 450.6 | 507.9 | 524.3 | 393.2 |
+| 14 | 720.9 | 507.9 | 671.7 | 606.2 | 557.1 |
+| 15 | 426.0 | 499.7 | 589.8 | 557.1 | 491.5 |
+| 16 | 540.7 | 458.8 | 639.0 | 655.4 | 466.9 |
+| median | 499.7 | 503.8 | 589.8 | 573.5 | 471.0 |
+| mean | 508.9 | 513.0 | 597.5 | 544.3 | 485.9 |
+| lowest | 368.6 | 360.4 | 434.2 | 368.6 | 368.6 |
+| highest | 720.9 | 802.8 | 884.7 | 704.5 | 639.0 |
+
+1 × 1, p50 in µs:
+
+| round | 0.2.0 | plain rings, no bell | default | `--direct-io on` | `--bell off` |
+|---|--:|--:|--:|--:|--:|
+| 1 | 172.0 | 172.0 | 192.5 | 188.4 | 196.6 |
+| 2 | 184.3 | 176.1 | 196.6 | 159.7 | 167.9 |
+| 3 | 180.2 | 159.7 | 213.0 | 147.5 | 167.9 |
+| 4 | 163.8 | 167.9 | 204.8 | 176.1 | 172.0 |
+| 5 | 159.7 | 200.7 | 200.7 | 200.7 | 176.1 |
+| 6 | 229.4 | 249.9 | 258.0 | 184.3 | 180.2 |
+| 7 | 200.7 | 196.6 | 254.0 | 229.4 | 208.9 |
+| 8 | 196.6 | 200.7 | 217.1 | 233.5 | 217.1 |
+| 9 | 217.1 | 188.4 | 188.4 | 204.8 | 217.1 |
+| 10 | 225.3 | 221.2 | 184.3 | 163.8 | 217.1 |
+| 11 | 208.9 | 196.6 | 192.5 | 213.0 | 208.9 |
+| 12 | 188.4 | 217.1 | 278.5 | 213.0 | 221.2 |
+| 13 | 213.0 | 188.4 | 204.8 | 188.4 | 180.2 |
+| 14 | 208.9 | 213.0 | 233.5 | 200.7 | 192.5 |
+| 15 | 180.2 | 200.7 | 221.2 | 192.5 | 204.8 |
+| 16 | 221.2 | 192.5 | 208.9 | 213.0 | 192.5 |
+| median | 198.6 | 196.6 | 206.9 | 196.6 | 194.6 |
+| mean | 196.9 | 196.3 | 215.6 | 194.3 | 195.1 |
+| lowest | 159.7 | 159.7 | 184.3 | 147.5 | 167.9 |
+| highest | 229.4 | 249.9 | 278.5 | 233.5 | 221.2 |
+
+By its place in the round, a run made 529,217 commands/s with 4 × 64 on
+average in the first place (median 544,759), and 236,587 to 303,307 in the
+other four (medians 212,564 to 219,328), whichever build or variant ran
+there.
+
+A second session the same night, 8 rounds of four runs in an order that
+turns, no 0.2.0. Latency in µs:
+
+| variant | 1 × 1, commands/s, mean | p50, median | p99, median | p99, lowest | p99, highest | 4 × 64, commands/s, median |
+|---|--:|--:|--:|--:|--:|--:|
+| default | 3,732 | 251.9 | 802.8 | 516.1 | 966.7 | 471,076 |
+| `--bell off` | 3,676 | 249.9 | 761.9 | 557.1 | 1,441.8 | 440,826 |
+| `--direct-io on` | 4,135 | 221.2 | 737.2 | 442.4 | 1,310.7 | 419,094 |
+| `--direct-io on --bell off` | 3,257 | 266.2 | 819.2 | 655.4 | 1,867.8 | 260,212 |
+
+### Shared full flushes on the Mac
+
+`closed --partitions 4 --dir DIR --sync full`, with `--shared-flush on`,
+with `--shared-flush off`, and 0.2.0, 4 × 64, commands/s. Eight rounds at
+`46f3cf3`:
+
+| round | 0.2.0 | not shared | shared |
+|---|--:|--:|--:|
+| 1 | 11,697 | 12,070 | 32,877 |
+| 2 | 12,217 | 11,480 | 29,672 |
+| 3 | 12,190 | 11,576 | 32,244 |
+| 4 | 11,909 | 12,604 | 34,117 |
+| 5 | 10,833 | 12,225 | 32,201 |
+| 6 | 11,894 | 11,889 | 31,956 |
+| 7 | 11,287 | 12,342 | 32,324 |
+| 8 | 11,887 | 12,131 | 32,127 |
+| mean | 11,739 | 12,040 | 32,190 |
+| lowest | 10,833 | 11,480 | 29,672 |
+| highest | 12,217 | 12,604 | 34,117 |
+| highest ÷ lowest | 1.13 | 1.10 | 1.15 |
+
+Two rounds at `eab2d4b`:
+
+| round | 0.2.0 | not shared | shared |
+|---|--:|--:|--:|
+| 1 | 10,422 | 10,927 | 32,490 |
+| 2 | 11,916 | 12,127 | 31,470 |
+| mean | 11,169 | 11,527 | 31,980 |
+| lowest | 10,422 | 10,927 | 31,470 |
+| highest | 11,916 | 12,127 | 32,490 |
+| highest ÷ lowest | 1.14 | 1.11 | 1.03 |
+
+### A group of three replicas
+
+`cluster --partitions 4 --threads T --depth D`, in memory and with
+`--dir DIR --sync full`, on the Linux server, two runs each. The three
+replicas run in one process and talk over loopback TCP. Each row gives T
+callers with D commands on their way each, then one caller with one
+command at a time. Latency in µs.
+
+| callers | storage | run | commands/s | failed | p50 | p99 | p99.9 | one caller: commands/s | p50 | p99 |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 4 × 64 | memory | 1 | 211,105 | 0 | 1,114.1 | 3,538.9 | 9,699.3 | 3,237 | 208.9 | 1,114.1 |
+| 4 × 64 | memory | 2 | 173,172 | 0 | 1,310.7 | 4,718.6 | 14,155.8 | 2,877 | 229.4 | 1,376.3 |
+| 4 × 64 | `--sync full` | 1 | 48,537 | 0 | 5,111.8 | 8,912.9 | 34,603.0 | 671 | 1,441.8 | 2,818.0 |
+| 4 × 64 | `--sync full` | 2 | 33,835 | 0 | 7,209.0 | 14,417.9 | 37,748.7 | 542 | 1,671.2 | 4,718.6 |
+| 4 × 256 | memory | 1 | 672,480 | 0 | 1,376.3 | 4,063.2 | 7,340.0 | 3,174 | 213.0 | 1,179.6 |
+| 4 × 256 | memory | 2 | 563,449 | 0 | 1,671.2 | 4,587.5 | 9,699.3 | 3,113 | 208.9 | 1,245.2 |
+| 4 × 256 | `--sync full` | 1 | 149,574 | 0 | 6,553.6 | 18,350.1 | 42,991.6 | 618 | 1,572.9 | 3,145.7 |
+| 4 × 256 | `--sync full` | 2 | 151,274 | 0 | 6,553.6 | 12,320.8 | 42,991.6 | 591 | 1,605.6 | 3,735.6 |
+| 8 × 512 | memory | 1 | 1,503,391 | 0 | 2,555.9 | 5,767.2 | 9,699.3 | 2,933 | 237.6 | 1,278.0 |
+| 8 × 512 | memory | 2 | 1,417,528 | 0 | 2,752.5 | 6,291.5 | 9,699.3 | 2,623 | 245.8 | 1,638.4 |
+| 8 × 512 | `--sync full` | 1 | 565,371 | 0 | 6,553.6 | 25,690.1 | 33,030.1 | 671 | 1,409.0 | 3,080.2 |
+| 8 × 512 | `--sync full` | 2 | 512,505 | 0 | 7,209.0 | 28,835.8 | 51,380.2 | 593 | 1,605.6 | 3,670.0 |
+| 16 × 1024 | memory | 1 | 2,686,394 | 0 | 5,898.2 | 10,747.9 | 15,466.5 | 3,056 | 225.3 | 1,245.2 |
+| 16 × 1024 | memory | 2 | 2,472,069 | 0 | 6,422.5 | 12,320.8 | 15,990.8 | 3,307 | 196.6 | 1,245.2 |
+| 16 × 1024 | `--sync full` | 1 | 1,168,415 | 0 | 13,107.2 | 35,651.6 | 54,526.0 | 423 | 2,031.6 | 6,815.7 |
+| 16 × 1024 | `--sync full` | 2 | 1,386,874 | 0 | 11,010.0 | 25,165.8 | 38,797.3 | 582 | 1,605.6 | 3,932.2 |
+
+### Reading these numbers
+
+- With the log in memory the engine does more with the same machine. On
+  average over four rounds, the Linux server answered 3,085,266 commands/s
+  with 256 on their way, against 1,895,958 for 0.2.0, and 451,280 one at a
+  time, against 231,853; the median p99 of a single command was 4.05 µs
+  against 20.0. The Mac answered 2,110,859 against 1,708,014, and 308,396
+  against 204,997 one at a time.
+- Allocations per command are 0.00 on both machines, in memory and on
+  disk, at `eab2d4b` on the Mac (0.01 on disk before D489) and at
+  `46f3cf3` on the Linux server: at most one allocation in about 1,700
+  commands (D490). 0.2.0 made 7.00 to 10.42 per command, 2 of them the
+  benchmark's own keys (D253).
+- With one command on each client's way the native protocol makes as many
+  commands a second as 0.2.0, or a few percent more (D491). With many on
+  their way it passes 1,000,000 commands/s from a depth of 32 on both
+  machines, and makes 1,885,464 to 2,385,708 on the Linux server at a
+  depth of 64 in batches of 64. But then each command waits for the others
+  ahead of it: 1,024 on their way at 2,092,737/s is 489 µs on average
+  (D492).
+- On the Linux server a durable log's figures are set by its virtual disk.
+  The first run after the disk is synced is about 2.5 times as fast as
+  the ones after it (medians), for 0.2.0 as much as for the work since
+  (D494). The bell made single commands slower in the first session and
+  not in the second (D495).
+- On the Mac four partitions that share their full flushes make 2.7 to
+  2.9 times what 0.2.0 makes, about four writes for each flush (D496).
+- A group of three replicas on one machine passes 500,000 durable commands
+  a second with 4,096 commands on their way, at a p50 of about 7 ms (D493).
 
 ## The Mac
 
@@ -283,7 +604,8 @@ Allocations: 7.00 per command.
   the Mac either keeps the rate, and one thread gives the lower median,
   17 to 19 µs against 30 to 36 µs, when other work does not disturb it.
 - Allocations per command with the log in memory, 10.42 on the
-  Mac and 8.35 on the Linux server, are the clearest target
+  Mac and 8.35 on the Linux server (0.00 since, see
+  [Since 0.2.0](#since-020)), are the clearest target
   for the allocator work that Rust 1.100 makes possible (D124). There are
   fewer with a durable log (9.06 and 7.00),
   where the batches are larger, which suggests that some are made once per
@@ -301,6 +623,18 @@ target/release/zr-bench open --rate 300000 --dir DIR --sync full
 target/release/zr-bench open --rate 1000000 --senders 1
 target/release/zr-bench network --edges 4 --clients 16
 target/release/zr-bench h3 --edges 4 --clients 16
+```
+
+Since 0.2.0:
+
+```text
+target/release/zr-bench allocs --dir DIR --sync full
+target/release/zr-bench network --edges 4 --clients 16 --depth 64 --batch 64
+target/release/zr-bench closed --dir DIR --sync full --bell off
+target/release/zr-bench closed --dir DIR --sync full --direct-io on
+target/release/zr-bench closed --dir DIR --sync full --direct-io off --ring plain --bell off
+target/release/zr-bench closed --partitions 4 --dir DIR --sync full --shared-flush on
+target/release/zr-bench cluster --partitions 4 --threads 8 --depth 512 --dir DIR --sync full
 ```
 
 Give each run a new, empty directory on the disk being measured.

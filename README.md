@@ -30,6 +30,21 @@ stable. It needs Rust 1.100 or later.
 - **Built and tested:** the engine, the log, the stores, the runtime, the
   gateway, the HTTP/1.1, HTTP/2, HTTP/3 (QUIC), WebSocket, MQTT, SMTP and
   native protocols, the JMAP core envelope, and server mode.
+- **Built and tested since 0.2.0, not yet released:**
+  - each partition's log replicated over a group of three or five nodes,
+    by Viewstamped Replication with protocol-aware recovery
+    (`zero-rs-cluster`);
+  - subscriptions that resume from a position, catching up from the log
+    before they go live;
+  - log format 2, whose batches are chained by hash;
+  - options to write the log past the page cache on Linux, and to share
+    full flushes between partitions on macOS;
+  - blobs scoped to a tenant, and uploads that no fact names in time
+    swept away;
+  - commands batched in one frame of the native protocol;
+  - commands that allocate nothing once the runtime is warm;
+  - counters at `GET /metrics`, and the `zr-ctl` tool;
+  - twelve fuzz targets, and Miri over the code that uses `unsafe`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it is built,
 [docs/GUARANTEES.md](docs/GUARANTEES.md) for what it promises,
