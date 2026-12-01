@@ -580,3 +580,34 @@ fn a_reader_that_starts_at_a_later_segment_takes_its_anchor() {
     }
     assert_eq!(read_all(&wal).unwrap(), records);
 }
+
+#[test]
+fn every_segment_names_the_same_cluster_and_a_new_one_names_it_too() {
+    let (disk, clock) = sim(14);
+    build(&disk, &clock, 1);
+    let files = segments(&disk);
+    for file in &files {
+        let bytes = disk.read_file("wal", file).unwrap();
+        assert_eq!(u64_at(&bytes, 32), 0, "{file}: a log on its own");
+    }
+    // One segment that names another cluster than the rest.
+    for file in &files {
+        let (other, clock) = sim(14);
+        build(&other, &clock, 1);
+        rewrite_segment(&other, file, |b| xor_u64(b, 32, 7));
+        assert!(open_reports(&other), "{file}");
+    }
+    // All of them naming the same one: the log goes on in it.
+    for file in &files {
+        rewrite_segment(&disk, file, |b| xor_u64(b, 32, 7));
+    }
+    let mut wal = open(&disk).unwrap();
+    for _ in 0..3 {
+        append(&mut wal, &clock, &records_of(3, 2)).unwrap();
+    }
+    let newest = segments(&disk).pop().unwrap();
+    assert!(!files.contains(&newest), "the appends started a segment");
+    assert_eq!(u64_at(&disk.read_file("wal", &newest).unwrap(), 32), 7);
+    drop(wal);
+    assert_eq!(read_all(&open(&disk).unwrap()).unwrap().len(), 30);
+}
