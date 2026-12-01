@@ -20,7 +20,7 @@
 
 mod h3;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
-use zr_client::{Client, Reply};
+use zr_client::{Client, Message, Reply, RequestId};
 use zr_runtime::{Call, Handle, Outcome};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Command;
@@ -435,47 +435,64 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
     }
 }
 
-/// Runs `clients` native-protocol connections against `addr`, each with one
-/// command on its way, for `duration`.
-pub fn network(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Report {
+/// Runs `clients` native-protocol connections against `addr` for
+/// `duration`, each keeping `depth` commands on their way, and never less
+/// than one.
+///
+/// With `batch` 0, each command goes in a frame of its own. Otherwise the
+/// commands go `batch` to a frame, as one batch, and a client sends a batch
+/// only once all of it fits under `depth`; a batch is never larger than
+/// `depth`.
+///
+/// One command at a time without batches is the loop this run has always
+/// been: each command waits for its reply before the next is sent, and a
+/// command that fails ends the client's run.
+///
+/// Otherwise a command is timed from when it is handed to the client to
+/// when its reply is taken, and the commands still on their way when the
+/// time is up are waited for. A command that gets no reply, because the
+/// connection failed, counts as failed, under `unanswered`, and not as
+/// answered.
+pub fn network(
+    addr: SocketAddr,
+    clients: usize,
+    keys: u64,
+    duration: Duration,
+    depth: usize,
+    batch: usize,
+) -> Report {
+    let depth = depth.max(1);
+    let batch = batch.min(depth);
     let started = Instant::now();
     let deadline = started + duration;
     let stop = Arc::new(AtomicBool::new(false));
     let workers: Vec<_> = (0..clients.max(1))
         .map(|c| {
             let stop = stop.clone();
+            let first = c as u64 * 1_000_003;
             std::thread::spawn(move || {
-                let mut latency = Histogram::new();
-                let (mut ops, mut failed) = (0u64, 0u64);
-                let mut client = Client::connect(addr).expect("could not connect");
-                client
-                    .set_read_timeout(Some(Duration::from_secs(30)))
-                    .expect("timeout");
-                let mut next = c as u64 * 1_000_003;
-                while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-                    next += 1;
-                    let sent = Instant::now();
-                    let key = KeyBuf::new(next, keys).as_str().to_owned();
-                    let reply = client.command("deposit", key, "1");
-                    latency.record(sent.elapsed().as_nanos() as u64);
-                    ops += 1;
-                    match reply {
-                        Ok(Reply::Accepted { .. }) => {}
-                        Ok(_) => failed += 1,
-                        Err(_) => {
-                            failed += 1;
-                            break;
-                        }
-                    }
+                if depth == 1 && batch == 0 {
+                    one_at_a_time(addr, first, keys, deadline, &stop)
+                } else {
+                    pipelined(addr, first, keys, deadline, &stop, depth, batch)
                 }
-                (ops, failed, latency)
             })
         })
         .collect();
+    let name = if depth == 1 && batch == 0 {
+        format!("network: {clients} native clients, one command each on its way, {keys} keys")
+    } else if batch == 0 {
+        format!(
+            "network: {clients} native clients, {depth} commands each on their way, {keys} keys"
+        )
+    } else {
+        format!(
+            "network: {clients} native clients, {depth} commands each on their way \
+             in batches of {batch}, {keys} keys"
+        )
+    };
     let mut report = Report {
-        name: format!(
-            "network: {clients} native clients, one command each on its way, {keys} keys"
-        ),
+        name,
         ops: 0,
         failed: 0,
         refused: BTreeMap::new(),
@@ -483,14 +500,140 @@ pub fn network(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) 
         latency: Histogram::new(),
     };
     for worker in workers {
-        let (ops, failed, latency) = worker.join().expect("a client thread panicked");
+        let (ops, failed, latency, refused) = worker.join().expect("a client thread panicked");
         report.ops += ops;
         report.failed += failed;
         report.latency.merge(&latency);
+        for (why, n) in refused {
+            *report.refused.entry(why).or_default() += n;
+        }
     }
     stop.store(true, Ordering::Relaxed);
     report.elapsed = started.elapsed();
     report
+}
+
+/// What one client of [`network`] measured: commands answered, commands
+/// that failed, latencies, and why commands failed where that is known.
+type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
+
+/// One client of [`network`] with one command at a time on its way.
+fn one_at_a_time(
+    addr: SocketAddr,
+    mut next: u64,
+    keys: u64,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> ClientShare {
+    let mut latency = Histogram::new();
+    let (mut ops, mut failed) = (0u64, 0u64);
+    let mut client = Client::connect(addr).expect("could not connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        next += 1;
+        let sent = Instant::now();
+        let key = KeyBuf::new(next, keys).as_str().to_owned();
+        let reply = client.command("deposit", key, "1");
+        latency.record(sent.elapsed().as_nanos() as u64);
+        ops += 1;
+        match reply {
+            Ok(Reply::Accepted { .. }) => {}
+            Ok(_) => failed += 1,
+            Err(_) => {
+                failed += 1;
+                break;
+            }
+        }
+    }
+    (ops, failed, latency, BTreeMap::new())
+}
+
+/// One client of [`network`] that keeps `depth` commands on its way, in
+/// batches of `batch` unless that is 0.
+fn pipelined(
+    addr: SocketAddr,
+    mut next: u64,
+    keys: u64,
+    deadline: Instant,
+    stop: &AtomicBool,
+    depth: usize,
+    batch: usize,
+) -> ClientShare {
+    let mut latency = Histogram::new();
+    let (mut ops, mut failed) = (0u64, 0u64);
+    let mut refused = BTreeMap::new();
+    let mut client = Client::connect(addr).expect("could not connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    // What is queued goes out in one write when the client next waits for
+    // a reply.
+    client.set_autoflush(false);
+    let mut pipeline = client.pipeline(depth);
+    let command = |n: u64| {
+        let key = KeyBuf::new(n, keys).as_str().to_owned();
+        Message::command(0, "deposit", key, "1")
+    };
+    // When each command on its way was handed to the client.
+    let mut sent: HashMap<RequestId, Instant> = HashMap::with_capacity(depth);
+    let mut messages = Vec::with_capacity(batch);
+    let mut sending = true;
+    'run: loop {
+        sending = sending && Instant::now() < deadline && !stop.load(Ordering::Relaxed);
+        if sending && batch == 0 {
+            while pipeline.in_flight() < depth {
+                next += 1;
+                let at = Instant::now();
+                match pipeline.send(command(next)) {
+                    Ok(request) => {
+                        sent.insert(request, at);
+                    }
+                    Err(_) => break 'run,
+                }
+            }
+        } else if sending {
+            while pipeline.in_flight() + batch <= depth {
+                messages.clear();
+                for _ in 0..batch {
+                    next += 1;
+                    messages.push(command(next));
+                }
+                let at = Instant::now();
+                if pipeline.send_batch(&mut messages).is_err() {
+                    break 'run;
+                }
+                for message in &messages {
+                    sent.insert(message.request, at);
+                }
+            }
+        }
+        if sent.is_empty() {
+            break;
+        }
+        let Ok(outbound) = pipeline.recv() else {
+            break;
+        };
+        let Some(at) = sent.remove(&outbound.request) else {
+            continue;
+        };
+        latency.record(at.elapsed().as_nanos() as u64);
+        ops += 1;
+        let why = match outbound.reply {
+            Reply::Accepted { .. } => continue,
+            Reply::Rejected { .. } => "Rejected".to_string(),
+            Reply::Refused(refusal) => format!("{:?}", refusal.code),
+            _ => "Other".to_string(),
+        };
+        failed += 1;
+        *refused.entry(why).or_default() += 1;
+    }
+    if !sent.is_empty() {
+        failed += sent.len() as u64;
+        *refused.entry("unanswered".to_string()).or_default() += sent.len() as u64;
+    }
+    (ops, failed, latency, refused)
 }
 
 /// Runs `clients` HTTP/3 connections against `addr`, each with one request

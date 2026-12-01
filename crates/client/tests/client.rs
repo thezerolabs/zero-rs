@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_client::{
-    BlobRef, Client, ClientConfig, ClientError, FrameLimits, IdemKey, Kind, Lsn, Message, Outbound,
-    Position, Refusal, RefusalCode, Reply, RequestId,
+    BatchCmd, BlobRef, Client, ClientConfig, ClientError, FrameLimits, IdemKey, Kind, Lsn, Message,
+    Outbound, Position, Refusal, RefusalCode, Reply, RequestId,
 };
 use zr_wire::PREFACE;
 use zr_wire::frame::{self, ClientFrame, Direction, FrameDecoder};
@@ -101,6 +101,18 @@ impl Peer {
         match self.frame() {
             ClientFrame::Message(message) => message,
             other => panic!("expected a message, got {other:?}"),
+        }
+    }
+
+    /// The next frame from the client, which has to be a batch: its shared
+    /// credential and its messages.
+    fn batch(&mut self) -> (Bytes, Vec<Message>) {
+        match self.frame() {
+            ClientFrame::MessageBatch {
+                credential,
+                messages,
+            } => (credential, messages),
+            other => panic!("expected a batch, got {other:?}"),
         }
     }
 
@@ -218,6 +230,19 @@ fn outbound_bytes(request: RequestId, reply: Reply) -> Vec<u8> {
     let max = FrameLimits::default().max_outbound();
     frame::put_outbound(&mut out, &Outbound { request, reply }, max).unwrap();
     out
+}
+
+/// Replies and pushes framed together, as a server sends them to a client
+/// that has sent a batch.
+fn outbound_batch_bytes(outbounds: &[Outbound]) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::put_outbound_batch(&mut out, outbounds, &FrameLimits::default()).unwrap();
+    out
+}
+
+/// The request ids of `messages`, in order.
+fn ids(messages: &[Message]) -> Vec<RequestId> {
+    messages.iter().map(|message| message.request).collect()
 }
 
 /// The protocol's own error inside an `io::Error`, if it carries one.
@@ -560,6 +585,295 @@ fn requests_gathered_into_one_flush_are_answered_in_any_order() {
         );
     }
     server.done(client);
+}
+
+#[test]
+fn a_batch_goes_out_in_one_frame_and_its_replies_may_come_back_in_one() {
+    let answer = |request: u64| Reply::Answer {
+        position: at(request),
+        body: format!("answer {request}").into(),
+    };
+    let (mut client, server) = connect(move |mut peer| {
+        let (credential, messages) = peer.batch();
+        // The credential goes once, for the messages that bring none.
+        assert_eq!(credential, "token");
+        assert_eq!(ids(&messages), [1, 2, 3]);
+        assert_eq!(messages[0].credential, "");
+        assert_eq!(messages[1].credential, "its own");
+        assert_eq!(messages[2].credential, "");
+        assert_eq!(messages[2], Message::query(3, "get", "c", "third"));
+        // Two answers in one frame, then one on its own.
+        peer.raw(&outbound_batch_bytes(&[
+            Outbound {
+                request: 3,
+                reply: answer(3),
+            },
+            Outbound {
+                request: 1,
+                reply: answer(1),
+            },
+        ]));
+        peer.reply(2, answer(2));
+        peer.expect_end();
+    });
+    client.set_credential("token");
+    let mut batch = [
+        Message::query(0, "get", "a", "first"),
+        Message::query(0, "get", "b", "second").with_credential("its own"),
+        Message::query(0, "get", "c", "third"),
+    ];
+    client.send_batch(&mut batch).unwrap();
+    assert_eq!(ids(&batch), [1, 2, 3]);
+    assert_eq!(client.last_request(), 3);
+    assert_eq!(client.unsent(), 0);
+    // The batch of answers is handed out one at a time.
+    for request in [3, 1, 2] {
+        assert_eq!(
+            client.recv().unwrap(),
+            Outbound {
+                request,
+                reply: answer(request),
+            }
+        );
+    }
+    server.done(client);
+}
+
+#[test]
+fn a_command_batch_returns_the_replies_in_the_order_of_the_commands() {
+    let (mut client, server) = connect(|mut peer| {
+        // What was gathered before the batch goes first.
+        assert_eq!(peer.message().request, 1);
+        let (credential, commands) = peer.batch();
+        assert_eq!(credential, "");
+        assert_eq!(
+            commands,
+            [
+                Message::command(2, "deposit", "a", "1"),
+                Message::command(3, "deposit", "b", "2").with_idem(IdemKey(7)),
+                Message::command(4, "withdraw", "c", "3"),
+            ]
+        );
+        peer.raw(&outbound_batch_bytes(&[
+            Outbound {
+                request: 4,
+                reply: Reply::Rejected { body: "no".into() },
+            },
+            Outbound {
+                request: 1,
+                reply: Reply::Signalled,
+            },
+        ]));
+        peer.reply(
+            3,
+            Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "who?")),
+        );
+        peer.reply(
+            2,
+            Reply::Accepted {
+                position: at(8),
+                body: "ok".into(),
+            },
+        );
+        peer.expect_end();
+    });
+    client.set_autoflush(false);
+    client.send(note()).unwrap();
+    let replies = client
+        .command_batch(&[
+            BatchCmd::new("deposit", "a", "1"),
+            BatchCmd::new("deposit", "b", "2").with_idem(IdemKey(7)),
+            BatchCmd::new("withdraw", "c", "3"),
+        ])
+        .unwrap();
+    assert_eq!(
+        replies,
+        [
+            Reply::Accepted {
+                position: at(8),
+                body: "ok".into(),
+            },
+            Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "who?")),
+            Reply::Rejected { body: "no".into() },
+        ]
+    );
+    assert_eq!(client.last_request(), 4);
+    // The reply that came for another request was kept.
+    assert_eq!(client.waiting(), 1);
+    assert_eq!(
+        client.recv().unwrap(),
+        Outbound {
+            request: 1,
+            reply: Reply::Signalled,
+        }
+    );
+    server.done(client);
+}
+
+#[test]
+fn a_batch_the_limits_do_not_allow_is_not_sent_and_uses_up_no_ids() {
+    let (mut client, server) = connect(|mut peer| {
+        let (_, messages) = peer.batch();
+        assert_eq!(messages.len(), 4096);
+        assert_eq!(messages[0].request, 1);
+        assert_eq!(messages[4095].request, 4096);
+        peer.expect_end();
+    });
+    let refused = |error: io::Error| {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert!(matches!(wire(&error), Some(ClientError::Request(_))));
+    };
+    refused(client.send_batch(&mut []).unwrap_err());
+    let mut too_many: Vec<Message> = (0..4097).map(|_| note()).collect();
+    refused(client.send_batch(&mut too_many).unwrap_err());
+    let too_large = FrameLimits::default().max_frame;
+    let mut with_a_large_one = [
+        note(),
+        Message::signal(0, "note", "k", vec![0u8; too_large]),
+    ];
+    refused(client.send_batch(&mut with_a_large_one).unwrap_err());
+    let error = client.command_batch(&[]).unwrap_err();
+    refused(error);
+    assert_eq!(client.unsent(), 0);
+    assert_eq!(client.last_request(), 0);
+    // The connection goes on, and the ids that were not used are the next
+    // ones.
+    let mut most: Vec<Message> = (0..4096).map(|_| note()).collect();
+    client.send_batch(&mut most).unwrap();
+    assert_eq!(client.last_request(), 4096);
+    server.done(client);
+}
+
+#[test]
+fn a_pipeline_waits_for_an_answer_before_it_goes_past_its_limit() {
+    let (mut client, server) = connect(|mut peer| {
+        assert_eq!(peer.message().request, 1);
+        assert_eq!(peer.message().request, 2);
+        // The client is at its limit: the third request comes only once
+        // there is an answer.
+        peer.reply(1, Reply::Signalled);
+        assert_eq!(peer.message().request, 3);
+        // A batch of two comes only once both fit.
+        peer.reply(2, Reply::Signalled);
+        peer.reply(3, Reply::Signalled);
+        let (_, messages) = peer.batch();
+        assert_eq!(ids(&messages), [4, 5]);
+        peer.reply(5, Reply::Signalled);
+        peer.reply(4, Reply::Signalled);
+        peer.expect_end();
+    });
+    let mut pipeline = client.pipeline(2);
+    assert_eq!(pipeline.max_in_flight(), 2);
+    assert_eq!(pipeline.send(note()).unwrap(), 1);
+    assert_eq!(pipeline.send(note()).unwrap(), 2);
+    assert_eq!((pipeline.in_flight(), pipeline.waiting()), (2, 0));
+    // The answer it waited for is kept for `recv`.
+    assert_eq!(pipeline.send(note()).unwrap(), 3);
+    assert_eq!((pipeline.in_flight(), pipeline.waiting()), (2, 1));
+    let mut batch = [note(), note()];
+    pipeline.send_batch(&mut batch).unwrap();
+    assert_eq!((pipeline.in_flight(), pipeline.waiting()), (2, 3));
+    let answered: Vec<RequestId> = (0..5).map(|_| pipeline.recv().unwrap().request).collect();
+    assert_eq!(answered, [1, 2, 3, 5, 4]);
+    assert_eq!((pipeline.in_flight(), pipeline.waiting()), (0, 0));
+    server.done(client);
+}
+
+#[test]
+fn in_a_pipeline_a_subscribe_is_answered_by_its_first_reply_and_pushes_do_not_count() {
+    let (mut client, server) = connect(|mut peer| {
+        assert_eq!(peer.message(), Message::subscribe(1, "room"));
+        peer.reply(1, Reply::Subscribed { position: at(1) });
+        peer.reply(1, push("room", 2, "hi"));
+        assert_eq!(peer.message().request, 2);
+        peer.reply(1, push("room", 3, "again"));
+        peer.reply(2, Reply::Signalled);
+        // The unsubscribe carries the id of the subscription it ends.
+        assert_eq!(peer.message(), Message::unsubscribe(1, "room"));
+        peer.reply(1, Reply::Unsubscribed);
+        peer.expect_end();
+    });
+    let mut pipeline = client.pipeline(1);
+    assert_eq!(pipeline.send(Message::subscribe(0, "room")).unwrap(), 1);
+    assert_eq!(pipeline.send(note()).unwrap(), 2);
+    assert_eq!(pipeline.send(Message::unsubscribe(1, "room")).unwrap(), 1);
+    assert_eq!((pipeline.in_flight(), pipeline.waiting()), (1, 4));
+    let mut got = Vec::new();
+    while pipeline.in_flight() + pipeline.waiting() > 0 {
+        got.push(pipeline.recv().unwrap());
+    }
+    assert_eq!(
+        got,
+        [
+            Outbound {
+                request: 1,
+                reply: Reply::Subscribed { position: at(1) },
+            },
+            Outbound {
+                request: 1,
+                reply: push("room", 2, "hi"),
+            },
+            Outbound {
+                request: 1,
+                reply: push("room", 3, "again"),
+            },
+            Outbound {
+                request: 2,
+                reply: Reply::Signalled,
+            },
+            Outbound {
+                request: 1,
+                reply: Reply::Unsubscribed,
+            },
+        ]
+    );
+    server.done(client);
+}
+
+#[test]
+fn a_batch_of_replies_cut_anywhere_gives_none_of_them_and_then_an_error() {
+    let replies = [
+        Outbound {
+            request: 1,
+            reply: Reply::Answer {
+                position: at(5),
+                body: "first".into(),
+            },
+        },
+        Outbound {
+            request: 2,
+            reply: Reply::Signalled,
+        },
+    ];
+    let stream = outbound_batch_bytes(&replies);
+    let end = stream.len();
+    for cut in 0..=end {
+        let part = stream[..cut].to_vec();
+        let (mut client, server) = connect(move |mut peer| {
+            peer.raw(&part);
+            peer.close();
+        });
+        let mut got = Vec::new();
+        let error = loop {
+            match client.recv() {
+                Ok(outbound) => got.push(outbound),
+                Err(error) => break error,
+            }
+        };
+        let whole = if cut == end {
+            replies.to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(got, whole, "cut at {cut}");
+        let expected = if cut == 0 || cut == end {
+            io::ErrorKind::ConnectionAborted
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        assert_eq!(error.kind(), expected, "cut at {cut}: {error}");
+        server.done(client);
+    }
 }
 
 #[test]

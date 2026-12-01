@@ -3,9 +3,14 @@
 //! ```text
 //! zr-bench [closed|open|network|h3|allocs|all] [--partitions 4] [--seconds 5]
 //!          [--threads 4] [--depth 64] [--rate 100000] [--senders 2]
-//!          [--clients 16] [--edges 1] [--keys 10000] [--dir PATH]
-//!          [--sync full|os]
+//!          [--clients 16] [--edges 1] [--batch N] [--keys 10000]
+//!          [--dir PATH] [--sync full|os]
 //! ```
+//!
+//! `--depth` is how many commands each caller keeps on their way: 64 unless
+//! given in the closed loop, and 1 unless given for each client of
+//! `network`. With `--batch`, the clients of `network` send their commands
+//! that many to a frame, as one batch; without it, one to a frame.
 //!
 //! The open loop deals its commands to `--senders` threads, so that its own
 //! sending does not set the rate it reaches.
@@ -108,15 +113,17 @@ fn main() {
     }
     if what == "network" || what == "all" {
         let clients = args.num("clients", 16);
+        let depth = args.num("depth", 1);
+        let batch = args.num("batch", 0);
         let server = Server::builder(&runtime)
             .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
             .configure(|c| c.edges = args.num("edges", 1))
             .start()
             .expect("the server did not start");
         let addr = server.addr(Protocol::Native).expect("a native listener");
-        let _ = network(addr, 1, keys, Duration::from_millis(300));
-        println!("{}", network(addr, 1, keys, duration));
-        println!("{}", network(addr, clients, keys, duration));
+        let _ = network(addr, 1, keys, Duration::from_millis(300), depth, batch);
+        println!("{}", network(addr, 1, keys, duration, depth, batch));
+        println!("{}", network(addr, clients, keys, duration, depth, batch));
         server.shutdown();
     }
     if what == "h3" {

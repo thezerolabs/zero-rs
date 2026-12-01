@@ -44,6 +44,19 @@
 //! [`io::ErrorKind::WouldBlock`], and go on once some replies have been
 //! received.
 //!
+//! # Batches and pipelines
+//!
+//! [`Client::send_batch`] queues many messages to go to the server together,
+//! in one frame, and [`Client::command_batch`] sends many commands that way
+//! and waits for the reply to each. The server answers every message on its
+//! own, as if it had come alone, and once it has had a batch it may gather
+//! its answers into batches too, which the client takes apart. Fewer frames
+//! each way is less work for both sides. A server from before batches does
+//! not know them, and closes a connection that sends one.
+//!
+//! [`Client::pipeline`] keeps many requests in flight at once, up to a
+//! limit: it waits for an answer only when the limit is reached.
+//!
 //! # Subscriptions
 //!
 //! [`Client::subscribe`] returns the request id of the subscription. Pushes
@@ -107,6 +120,7 @@
 pub mod ctl;
 mod inbox;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
@@ -384,6 +398,42 @@ impl Client {
         self.queued(request)
     }
 
+    /// Queues messages to go to the server together, in one frame, and
+    /// gives each, in place, the request id it was given. With autoflush on,
+    /// they are sent at once.
+    ///
+    /// The ids are chosen as [`send`](Client::send) chooses them, in order.
+    /// The server answers each message on its own, as if it had come alone,
+    /// and a message it refuses does not hold up the others. The credential
+    /// from [`set_credential`](Client::set_credential) goes once with the
+    /// batch, for the messages that bring none of their own.
+    ///
+    /// A batch holds 1 to 4096 messages unless the frame limits say
+    /// otherwise, and goes whole or not at all: if it is empty or too large,
+    /// nothing is queued and the error, of the kind
+    /// [`io::ErrorKind::InvalidInput`], says why. Otherwise the errors are
+    /// those of [`send`](Client::send).
+    pub fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
+        self.make_room()?;
+        if let Err(error) = self.codec.request_batch(messages) {
+            return Err(self.wire_failure(error));
+        }
+        let last = messages.last().map_or(self.last_request, |m| m.request);
+        self.queued(last).map(|_| ())
+    }
+
+    /// Sends requests from now on without waiting for each answer, with at
+    /// most `max_in_flight` of them unanswered at a time, and never less
+    /// than one. See [`Pipeline`].
+    pub fn pipeline(&mut self, max_in_flight: usize) -> Pipeline<'_> {
+        Pipeline {
+            client: self,
+            max: max_in_flight.max(1),
+            open: HashMap::new(),
+            in_flight: 0,
+        }
+    }
+
     /// Sends everything that is queued.
     ///
     /// When the server has stopped reading because its replies are not being
@@ -457,6 +507,56 @@ impl Client {
         idem: IdemKey,
     ) -> io::Result<Reply> {
         self.call(Message::command(0, name, key, payload).with_idem(idem))
+    }
+
+    /// Sends commands together, in one frame, and waits for the reply to
+    /// each: `Accepted`, `Rejected` or a refusal. The replies are returned in
+    /// the order of the commands, whatever order they came in.
+    ///
+    /// Replies to other requests and pushes that arrive in the meantime are
+    /// kept for [`recv`](Client::recv). If the call fails while it waits, the
+    /// replies it has already had are kept there too, and the rest come
+    /// through `recv` when they arrive. The commands are sent as
+    /// [`send_batch`](Client::send_batch) sends them.
+    pub fn command_batch(&mut self, commands: &[BatchCmd<'_>]) -> io::Result<Vec<Reply>> {
+        self.room_to_wait()?;
+        let mut messages: Vec<Message> = commands.iter().map(BatchCmd::message).collect();
+        self.send_batch(&mut messages)?;
+        // Commands are given ids one after another.
+        let first = messages.first().map_or(0, |m| m.request);
+        let mut replies: Vec<Option<Reply>> = vec![None; messages.len()];
+        let mut left = replies.len();
+        while left > 0 {
+            let slot = |request: RequestId| {
+                let at = request.wrapping_sub(first) as usize;
+                (at < replies.len() && replies[at].is_none()).then_some(at)
+            };
+            let waited = self.wait(|event| match event {
+                ClientEvent::Outbound(outbound)
+                    if outbound.reply.is_final() && slot(outbound.request).is_some() =>
+                {
+                    ControlFlow::Break(outbound)
+                }
+                other => ControlFlow::Continue(other),
+            });
+            match waited {
+                Ok(outbound) => {
+                    let at = outbound.request.wrapping_sub(first) as usize;
+                    replies[at] = Some(outbound.reply);
+                    left -= 1;
+                }
+                Err(error) => {
+                    for (at, reply) in replies.into_iter().enumerate() {
+                        if let Some(reply) = reply {
+                            let request = first.wrapping_add(at as RequestId);
+                            self.inbox.push(Outbound { request, reply });
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(replies.into_iter().flatten().collect())
     }
 
     /// Sends a query and waits for its reply: `Answer` or a refusal.
@@ -703,8 +803,10 @@ impl Client {
     }
 
     /// Decodes the next event from the bytes already read, if they hold one.
+    /// A batch of replies is handed out one at a time, so the rest of one
+    /// may be waiting in the codec when the bytes have all been used.
     fn next_event(&mut self) -> io::Result<Option<ClientEvent>> {
-        while self.rpos < self.rlen {
+        while self.rpos < self.rlen || self.codec.pending() > 0 {
             let mut input = &self.rbuf[self.rpos..self.rlen];
             let result = self.codec.receive(&mut input);
             self.rpos = self.rlen - input.len();
@@ -980,6 +1082,205 @@ impl Client {
         }
         wire_error(error)
     }
+}
+
+/// A command for [`Client::command_batch`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BatchCmd<'a> {
+    /// The command's name.
+    pub name: &'a [u8],
+    /// The key the command is for, which decides where it runs.
+    pub key: &'a [u8],
+    /// What the command carries.
+    pub payload: &'a [u8],
+    /// The key that makes the command safe to repeat, if it has one: see
+    /// [`Client::command_idem`].
+    pub idem: Option<IdemKey>,
+}
+
+impl<'a> BatchCmd<'a> {
+    /// A command with a name, a key and a payload.
+    pub fn new<N, K, P>(name: &'a N, key: &'a K, payload: &'a P) -> BatchCmd<'a>
+    where
+        N: AsRef<[u8]> + ?Sized,
+        K: AsRef<[u8]> + ?Sized,
+        P: AsRef<[u8]> + ?Sized,
+    {
+        BatchCmd {
+            name: name.as_ref(),
+            key: key.as_ref(),
+            payload: payload.as_ref(),
+            idem: None,
+        }
+    }
+
+    /// The same command, made safe to repeat with `idem`.
+    pub fn with_idem(self, idem: IdemKey) -> BatchCmd<'a> {
+        BatchCmd {
+            idem: Some(idem),
+            ..self
+        }
+    }
+
+    /// The message that carries the command.
+    fn message(&self) -> Message {
+        let message = Message::command(
+            0,
+            Bytes::copy_from_slice(self.name),
+            Bytes::copy_from_slice(self.key),
+            Bytes::copy_from_slice(self.payload),
+        );
+        match self.idem {
+            Some(idem) => message.with_idem(idem),
+            None => message,
+        }
+    }
+}
+
+/// Requests in flight on a [`Client`], at most a set number at a time,
+/// made by [`Client::pipeline`].
+///
+/// A request counts as in flight from when it is queued until its answer
+/// arrives: its final reply, or for a subscribe the first. When as many
+/// as allowed are in flight, [`send`](Pipeline::send) and
+/// [`send_batch`](Pipeline::send_batch) first wait for answers. What
+/// arrives while they wait is kept, in order, for
+/// [`recv`](Pipeline::recv), up to the client's limit on what may wait to
+/// be received: past that they fail with [`io::ErrorKind::WouldBlock`], as
+/// a call does, and go on once some replies have been received.
+///
+/// ```no_run
+/// use zero_rs_client::{Client, Message};
+///
+/// fn main() -> std::io::Result<()> {
+///     let mut client = Client::connect("127.0.0.1:7000")?;
+///     let mut pipeline = client.pipeline(64);
+///     for n in 0..1000 {
+///         let mut batch: Vec<Message> = (0..16)
+///             .map(|i| Message::command(0, "deposit", format!("account-{}", n * 16 + i), "1"))
+///             .collect();
+///         pipeline.send_batch(&mut batch)?;
+///     }
+///     // What is unanswered, and what has come and not been taken.
+///     while pipeline.in_flight() + pipeline.waiting() > 0 {
+///         let reply = pipeline.recv()?;
+///         println!("{}: {:?}", reply.request, reply.reply);
+///     }
+///     Ok(())
+/// }
+/// ```
+#[derive(Debug)]
+pub struct Pipeline<'a> {
+    client: &'a mut Client,
+    max: usize,
+    /// The ids of the requests sent through the pipeline that have not been
+    /// answered, each with how many such requests carry it: a subscribe and
+    /// the unsubscribe that ends it share one.
+    open: HashMap<RequestId, usize>,
+    /// How many requests sent through the pipeline have not been answered.
+    in_flight: usize,
+}
+
+impl Pipeline<'_> {
+    /// The most requests that may be in flight at once.
+    pub fn max_in_flight(&self) -> usize {
+        self.max
+    }
+
+    /// How many requests sent through the pipeline have not been answered.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// How many replies and pushes have arrived and wait for
+    /// [`recv`](Pipeline::recv), as [`Client::waiting`] says.
+    pub fn waiting(&self) -> usize {
+        self.client.waiting()
+    }
+
+    /// Queues a message, as [`Client::send`] does, once there is room for it
+    /// under the limit, and returns its request id.
+    pub fn send(&mut self, message: Message) -> io::Result<RequestId> {
+        self.make_room(1)?;
+        let request = self.client.send(message)?;
+        self.opened(request);
+        Ok(request)
+    }
+
+    /// Queues messages to go together in one frame, as
+    /// [`Client::send_batch`] does, once there is room for all of them under
+    /// the limit. A batch larger than the limit waits until nothing is in
+    /// flight.
+    pub fn send_batch(&mut self, messages: &mut [Message]) -> io::Result<()> {
+        self.make_room(messages.len())?;
+        self.client.send_batch(messages)?;
+        for message in messages.iter() {
+            self.opened(message.request);
+        }
+        Ok(())
+    }
+
+    /// Returns the next reply or push, waiting for it if none has arrived,
+    /// as [`Client::recv`] does.
+    pub fn recv(&mut self) -> io::Result<Outbound> {
+        // An answer is counted when it arrives, and what waits in the queue
+        // has arrived already.
+        if let Some(outbound) = self.client.inbox.pop() {
+            return Ok(outbound);
+        }
+        let outbound = self.client.recv()?;
+        if answers(&outbound.reply) {
+            self.answered(outbound.request);
+        }
+        Ok(outbound)
+    }
+
+    /// Waits until `n` more requests fit under the limit, keeping what
+    /// arrives for `recv`.
+    fn make_room(&mut self, n: usize) -> io::Result<()> {
+        let most = self.max.saturating_sub(n);
+        while self.in_flight > most {
+            let open = &self.open;
+            let outbound = self.client.wait(|event| match event {
+                ClientEvent::Outbound(outbound)
+                    if answers(&outbound.reply) && open.contains_key(&outbound.request) =>
+                {
+                    ControlFlow::Break(outbound)
+                }
+                other => ControlFlow::Continue(other),
+            })?;
+            // The answer is counted now, and goes to the queue for `recv`
+            // with what came before it. There is room: a wait stops before
+            // the queue is full.
+            self.answered(outbound.request);
+            self.client.inbox.push(outbound);
+        }
+        Ok(())
+    }
+
+    /// Counts a request that has been sent.
+    fn opened(&mut self, request: RequestId) {
+        *self.open.entry(request).or_insert(0) += 1;
+        self.in_flight += 1;
+    }
+
+    /// Counts the answer to a request, if one sent through the pipeline is
+    /// waiting for it.
+    fn answered(&mut self, request: RequestId) {
+        if let Some(count) = self.open.get_mut(&request) {
+            *count -= 1;
+            if *count == 0 {
+                self.open.remove(&request);
+            }
+            self.in_flight -= 1;
+        }
+    }
+}
+
+/// Whether a reply answers the request it carries the id of, which is then
+/// no longer in flight: a final reply, or the first reply to a subscribe.
+fn answers(reply: &Reply) -> bool {
+    reply.is_final() || matches!(reply, Reply::Subscribed { .. })
 }
 
 /// The `io::Error` for a protocol error, which it carries inside.
