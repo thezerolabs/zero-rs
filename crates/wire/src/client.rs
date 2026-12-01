@@ -13,7 +13,7 @@ use zr_core::{BlobRef, RefusalCode};
 use zr_gateway::{Kind, Message, Outbound, RequestId, codec};
 
 use crate::PREFACE;
-use crate::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
+use crate::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch};
 
 /// How much room the output buffer keeps once it has been emptied.
 const KEEP_OUTPUT: usize = 64 * 1024;
@@ -61,8 +61,16 @@ pub enum ClientEvent {
 
 impl ClientEvent {
     /// Decodes a frame that travelled from a server to a client.
+    ///
+    /// An `OUTBOUND_BATCH` holds many events, and is an error here:
+    /// [`OutboundBatch`] reads one, and [`ClientCodec::receive`] returns its
+    /// events one at a time.
     pub fn parse(frame: Frame) -> Result<ClientEvent, FrameError> {
         match frame.kind {
+            frame::OUTBOUND_BATCH => Err(FrameError::bad_body(
+                "OUTBOUND_BATCH",
+                "a batch carries many events: read it with OutboundBatch",
+            )),
             frame::OUTBOUND => codec::decode_outbound(&frame.body)
                 .map(ClientEvent::Outbound)
                 .map_err(|e| FrameError::bad_body("OUTBOUND", e.0)),
@@ -197,6 +205,8 @@ pub struct ClientCodec {
     sent: usize,
     next_request: RequestId,
     credential: Bytes,
+    /// What is left of the last `OUTBOUND_BATCH` the server sent.
+    pending: Option<OutboundBatch>,
     /// Why the connection is over, once it is.
     over: Option<ClientError>,
 }
@@ -213,6 +223,7 @@ impl ClientCodec {
             sent: 0,
             next_request: 1,
             credential: Bytes::new(),
+            pending: None,
             over: None,
         }
     }
@@ -244,6 +255,38 @@ impl ClientCodec {
             self.next_request = self.next_request.wrapping_add(1);
         }
         Ok(message.request)
+    }
+
+    /// Queues messages to go together in one `MESSAGE_BATCH` frame, and
+    /// gives each, in place, the request id it is sent with.
+    ///
+    /// The ids are chosen as [`request`](Self::request) chooses them, in
+    /// order, and an unsubscribe keeps its own. The credential set with
+    /// [`set_credential`](Self::set_credential) goes once with the batch,
+    /// for every message that brings none of its own.
+    ///
+    /// The server answers each message on its own, as it would have
+    /// answered it alone. Once it has had a batch it may gather its answers
+    /// into `OUTBOUND_BATCH` frames, which [`receive`](Self::receive) takes
+    /// apart.
+    ///
+    /// The batch is taken whole or not at all. If it holds no messages, more
+    /// than the limits allow, a message too large for a `MESSAGE` frame, or
+    /// more than a batch frame holds, nothing is queued and no request id is
+    /// used up, though the messages may have been given ids.
+    pub fn request_batch(&mut self, messages: &mut [Message]) -> Result<(), ClientError> {
+        self.ready()?;
+        let mut next = self.next_request;
+        for message in messages.iter_mut() {
+            if message.kind != Kind::Unsubscribe {
+                message.request = next;
+                next = next.wrapping_add(1);
+            }
+        }
+        frame::put_message_batch(&mut self.out, &self.credential, messages, &self.limits)
+            .map_err(ClientError::Request)?;
+        self.next_request = next;
+        Ok(())
     }
 
     /// Queues a blob to be stored and returns the request id. The outcome
@@ -315,23 +358,47 @@ impl ClientCodec {
     /// call again to get the events behind it. When `None` is returned, all
     /// of `input` has been taken and more bytes are needed.
     ///
+    /// An `OUTBOUND_BATCH` is returned one reply or push at a time, in
+    /// order. While some of one are left ([`pending`](Self::pending)), a
+    /// call returns the next of them and takes nothing from `input`, even
+    /// after the stream has ended.
+    ///
     /// A `GoAway` event ends the connection. It is returned once; after it
     /// nothing more is decoded, and later calls take their input, drop it
     /// and return `None`. After any other end, every call returns the error
     /// that ended the connection.
     pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>, ClientError> {
-        match &self.over {
-            Some(ClientError::GoneAway { .. }) => {
-                *input = &[];
-                return Ok(None);
+        let event = match self.next_pending() {
+            Some(event) => event,
+            None => {
+                match &self.over {
+                    Some(ClientError::GoneAway { .. }) => {
+                        *input = &[];
+                        return Ok(None);
+                    }
+                    Some(error) => return Err(error.clone()),
+                    None => {}
+                }
+                match self.decoder.decode(input) {
+                    Ok(Some(frame)) if frame.kind == frame::OUTBOUND_BATCH => {
+                        match OutboundBatch::parse(frame, &self.limits) {
+                            Ok(batch) => {
+                                self.pending = Some(batch);
+                                self.next_pending().unwrap_or_else(|| {
+                                    Err(FrameError::bad_body(
+                                        "OUTBOUND_BATCH",
+                                        "it carries nothing",
+                                    ))
+                                })
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Some(frame)) => ClientEvent::parse(frame),
+                    Ok(None) => return Ok(None),
+                    Err(error) => Err(error),
+                }
             }
-            Some(error) => return Err(error.clone()),
-            None => {}
-        }
-        let event = match self.decoder.decode(input) {
-            Ok(Some(frame)) => ClientEvent::parse(frame),
-            Ok(None) => return Ok(None),
-            Err(error) => Err(error),
         };
         match event {
             Ok(event) => {
@@ -345,10 +412,27 @@ impl ClientCodec {
             }
             Err(error) => {
                 let error = ClientError::Protocol(error);
+                self.pending = None;
                 self.over = Some(error.clone());
                 Err(error)
             }
         }
+    }
+
+    /// How many replies and pushes of an `OUTBOUND_BATCH` have been read and
+    /// are still to be returned by [`receive`](Self::receive).
+    pub fn pending(&self) -> usize {
+        self.pending.as_ref().map_or(0, OutboundBatch::len)
+    }
+
+    /// The next event of the batch being taken apart, if there is one.
+    fn next_pending(&mut self) -> Option<Result<ClientEvent, FrameError>> {
+        let batch = self.pending.as_mut()?;
+        let next = batch.next();
+        if batch.is_empty() {
+            self.pending = None;
+        }
+        next.map(|outbound| outbound.map(ClientEvent::Outbound))
     }
 
     /// Tells the codec that the server's stream has ended, and returns what
@@ -398,6 +482,8 @@ mod tests {
             limits: FrameLimits {
                 max_frame: 256,
                 max_blob_frame: 4096,
+                max_batch_frame: 2048,
+                max_batch: 8,
             },
             max_output: 512,
         }
@@ -953,5 +1039,225 @@ mod tests {
             ClientError::Closed.to_string(),
             "the server closed the connection"
         );
+    }
+
+    #[test]
+    fn a_batch_takes_ids_in_order_and_carries_the_credential_once() {
+        let mut codec = ClientCodec::new(small());
+        let sub = codec.request(Message::subscribe(0, "topic")).unwrap();
+        codec.set_credential("token");
+        let mut batch = vec![
+            Message::query(0, "q", "k", ""),
+            Message::unsubscribe(sub, "topic"),
+            Message::command(0, "c", "k", "x").with_credential("own"),
+        ];
+        codec.request_batch(&mut batch).unwrap();
+        let ids: Vec<RequestId> = batch.iter().map(|m| m.request).collect();
+        assert_eq!(ids, vec![2, 1, 3]);
+        assert_eq!(codec.request(Message::query(0, "q", "k", "")).unwrap(), 4);
+        let frames = server_view(&drain(&mut codec));
+        assert_eq!(frames.len(), 3);
+        // The messages go as they are: the shared credential goes once, for
+        // those that bring none.
+        assert_eq!(
+            frames[1],
+            ClientFrame::MessageBatch {
+                credential: Bytes::from_static(b"token"),
+                messages: batch,
+            }
+        );
+    }
+
+    #[test]
+    fn a_batch_that_cannot_be_sent_queues_nothing_and_uses_no_id() {
+        let mut codec = ClientCodec::new(small());
+        drain(&mut codec);
+        let query = Message::query(0, "q", "k", "");
+        let refused = |codec: &mut ClientCodec, mut batch: Vec<Message>| {
+            let error = codec.request_batch(&mut batch).unwrap_err();
+            assert!(!error.is_fatal());
+            error
+        };
+        assert!(matches!(
+            refused(&mut codec, vec![]),
+            ClientError::Request(FrameError::BadBody { .. })
+        ));
+        assert!(matches!(
+            refused(&mut codec, vec![query.clone(); 9]),
+            ClientError::Request(FrameError::BadBody { .. })
+        ));
+        let big = Message::command(0, "c", "k", vec![0u8; 300]);
+        assert!(matches!(
+            refused(&mut codec, vec![query.clone(), big]),
+            ClientError::Request(FrameError::TooLarge {
+                kind: frame::MESSAGE,
+                max: 256,
+                ..
+            })
+        ));
+        let full = Message::command(0, "c", "k", vec![0u8; 245]);
+        assert!(matches!(
+            refused(&mut codec, vec![full; 8]),
+            ClientError::Request(FrameError::TooLarge {
+                kind: frame::MESSAGE_BATCH,
+                max: 2048,
+                ..
+            })
+        ));
+        assert!(codec.output().is_empty());
+        assert!(codec.error().is_none());
+        let mut batch = vec![query.clone(), query];
+        codec.request_batch(&mut batch).unwrap();
+        assert_eq!((batch[0].request, batch[1].request), (1, 2));
+        // A full output buffer refuses a batch as it refuses one request.
+        while codec
+            .request(Message::command(0, "c", "k", vec![1u8; 100]))
+            .is_ok()
+        {}
+        assert!(matches!(
+            codec.request_batch(&mut batch),
+            Err(ClientError::OutputFull { .. })
+        ));
+    }
+
+    /// Replies in one batch frame, then a pong.
+    fn batch_stream() -> (Vec<u8>, Vec<ClientEvent>) {
+        let replies = vec![
+            outbound(1, accepted(b"a")),
+            outbound(
+                2,
+                Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "no")),
+            ),
+            outbound(3, accepted(b"c")),
+        ];
+        let mut bytes = Vec::new();
+        frame::put_outbound_batch(&mut bytes, &replies, &small().limits).unwrap();
+        frame::put_pong(&mut bytes, b"p").unwrap();
+        let mut events: Vec<ClientEvent> = replies.into_iter().map(ClientEvent::Outbound).collect();
+        events.push(ClientEvent::Pong(Bytes::from_static(b"p")));
+        (bytes, events)
+    }
+
+    #[test]
+    fn a_batch_of_replies_is_received_one_at_a_time() {
+        let (bytes, expected) = batch_stream();
+        for cut in 0..=bytes.len() {
+            let (events, error, codec) = receive_pieces(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(events, expected, "split at {cut}");
+            assert_eq!((error, codec.pending()), (None, 0));
+        }
+        let pieces: Vec<&[u8]> = bytes.chunks(1).collect();
+        assert_eq!(receive_pieces(&pieces).0, expected);
+        // What is left of a batch is returned without more input, even after
+        // the stream has ended.
+        let mut codec = ClientCodec::new(small());
+        let mut input = &bytes[..bytes.len() - HEADER_LEN - 1];
+        assert_eq!(codec.receive(&mut input), Ok(Some(expected[0].clone())));
+        assert!(input.is_empty());
+        assert_eq!(codec.pending(), 2);
+        assert_eq!(codec.end_of_stream(), ClientError::Closed);
+        assert_eq!(codec.receive(&mut &[][..]), Ok(Some(expected[1].clone())));
+        assert_eq!(codec.receive(&mut &[][..]), Ok(Some(expected[2].clone())));
+        assert_eq!(codec.pending(), 0);
+        assert_eq!(codec.receive(&mut &[][..]), Err(ClientError::Closed));
+    }
+
+    #[test]
+    fn a_batch_of_replies_that_does_not_decode_ends_the_connection() {
+        // Two entries: a good reply, then one that does not decode.
+        let mut good = Vec::new();
+        codec::encode_outbound(&outbound(1, accepted(b"a")), &mut good);
+        let mut body = vec![2, 0, good.len() as u8];
+        body.extend_from_slice(&good);
+        body.extend_from_slice(&[2, 0x63, 1]);
+        let mut bytes = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+        bytes.push(frame::OUTBOUND_BATCH);
+        bytes.extend_from_slice(&body);
+        let (events, error, mut codec) = receive_pieces(&[&bytes]);
+        assert_eq!(
+            events,
+            vec![ClientEvent::Outbound(outbound(1, accepted(b"a")))]
+        );
+        let error = error.expect("an error");
+        assert!(matches!(
+            &error,
+            ClientError::Protocol(FrameError::BadBody {
+                frame: "OUTBOUND_BATCH",
+                ..
+            })
+        ));
+        assert_eq!(codec.pending(), 0);
+        assert_eq!(codec.receive(&mut &[][..]), Err(error.clone()));
+        assert_eq!(codec.end_of_stream(), error);
+        // A batch with nothing in it.
+        let (events, error, _) = receive_pieces(&[&[3, 0, 0, 0, frame::OUTBOUND_BATCH, 0, 0]]);
+        assert!(events.is_empty());
+        assert!(matches!(
+            error,
+            Some(ClientError::Protocol(FrameError::BadBody {
+                frame: "OUTBOUND_BATCH",
+                ..
+            }))
+        ));
+        // A batch is not one event.
+        let frame = Frame {
+            kind: frame::OUTBOUND_BATCH,
+            body: Bytes::from(body),
+        };
+        assert_eq!(
+            ClientEvent::parse(frame),
+            Err(FrameError::bad_body(
+                "OUTBOUND_BATCH",
+                "a batch carries many events: read it with OutboundBatch"
+            ))
+        );
+    }
+
+    #[test]
+    fn garbage_in_a_batch_of_replies_never_panics_and_ends_in_one_error() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (good, _) = batch_stream();
+        for round in 0..3000 {
+            let mut bytes = if round % 2 == 0 {
+                good.clone()
+            } else {
+                let len = (next() % 200) as usize;
+                let mut body: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                if len >= 2 {
+                    body[0] = (next() % 6) as u8;
+                    body[1] = 0;
+                }
+                let mut bytes = ((len + 1) as u32).to_le_bytes().to_vec();
+                bytes.push(frame::OUTBOUND_BATCH);
+                bytes.extend_from_slice(&body);
+                bytes
+            };
+            let body = bytes.len() - HEADER_LEN;
+            for _ in 0..(1 + next() % 3).min(body as u64) {
+                let i = HEADER_LEN + (next() as usize % body);
+                bytes[i] = next() as u8;
+            }
+            let mut codec = ClientCodec::new(small());
+            let mut input = &bytes[..];
+            let failure = loop {
+                match codec.receive(&mut input) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break None,
+                    Err(error) => break Some(error),
+                }
+            };
+            if let Some(error) = failure {
+                assert!(error.is_fatal());
+                assert_eq!(codec.pending(), 0);
+                assert_eq!(codec.receive(&mut &b"more"[..]), Err(error.clone()));
+                assert_eq!(codec.end_of_stream(), error);
+            }
+        }
     }
 }

@@ -36,38 +36,50 @@
 //! connection without sending anything.
 //!
 //! A frame's length counts its type byte, so it is at least 1. It is at most
-//! the limit for the frame's type. The two limits that can be set are the
-//! frame limit, 1 MiB plus 64 bytes unless set otherwise, and the blob frame
+//! the limit for the frame's type. The three limits that can be set are the
+//! frame limit, 1 MiB plus 64 bytes unless set otherwise, the blob frame
 //! limit, 16 MiB plus 65,599 bytes unless set otherwise: room for 16 MiB of
-//! content with the longest credential a blob frame can carry.
+//! content with the longest credential a blob frame can carry, and the batch
+//! frame limit, 4 MiB plus 64 bytes unless set otherwise.
 //!
 //! Frames a client sends:
 //!
 //! ```text
-//! type  name        body                                    largest length
-//! 1     MESSAGE     a gateway message, as                   the frame limit
-//!                   zr_gateway::codec::encode_message
-//!                   writes it
-//! 2     STORE_BLOB  u64 request id, u16 length of the       the blob frame limit
-//!                   credential, the credential, then the
-//!                   blob's bytes
-//! 3     LOAD_BLOB   u64 request id, 32 bytes of hash,       51 and the length of
-//!                   u64 length of the blob, u16 length of   the credential, so
-//!                   the credential, the credential          at most 65586
-//! 4     PING        0 to 16 bytes of the client's choosing  17
+//! type  name            body                                    largest length
+//! 1     MESSAGE         a gateway message, as                   the frame limit
+//!                       zr_gateway::codec::encode_message
+//!                       writes it
+//! 2     STORE_BLOB      u64 request id, u16 length of the       the blob frame limit
+//!                       credential, the credential, then the
+//!                       blob's bytes
+//! 3     LOAD_BLOB       u64 request id, 32 bytes of hash,       51 and the length of
+//!                       u64 length of the blob, u16 length of   the credential, so
+//!                       the credential, the credential          at most 65586
+//! 4     PING            0 to 16 bytes of the client's choosing  17
+//! 6     MESSAGE_BATCH   u16 count of messages, u16 length of    the batch frame limit
+//!                       the shared credential, the shared
+//!                       credential, then for each message its
+//!                       length as a var and the message as
+//!                       MESSAGE carries it
 //! ```
 //!
 //! Frames a server sends:
 //!
 //! ```text
-//! type  name        body                                    largest length
-//! 1     OUTBOUND    a reply or a push, as                   the larger of the
-//!                   zr_gateway::codec::encode_outbound      two limits
-//!                   writes it
-//! 4     PONG        the body of the ping it answers         17
-//! 5     GOAWAY      u8 refusal code, then 0 to 1024 bytes   1026
-//!                   of UTF-8 text for a person
+//! type  name            body                                    largest length
+//! 1     OUTBOUND        a reply or a push, as                   the larger of the
+//!                       zr_gateway::codec::encode_outbound      frame limit and the
+//!                       writes it                               blob frame limit
+//! 4     PONG            the body of the ping it answers         17
+//! 5     GOAWAY          u8 refusal code, then 0 to 1024 bytes   1026
+//!                       of UTF-8 text for a person
+//! 7     OUTBOUND_BATCH  u16 count of replies and pushes, then   the batch frame limit
+//!                       for each its length as a var and the
+//!                       reply or push as OUTBOUND carries it
 //! ```
+//!
+//! A `var` is an unsigned LEB128 integer: seven bits to a byte, the lowest
+//! first, with the top bit set on every byte but the last.
 //!
 //! ## Requests and replies
 //!
@@ -95,12 +107,37 @@
 //! checks see it as a command named `zr.blob.store` or a query named
 //! `zr.blob.load`.
 //!
+//! ## Batches
+//!
+//! A client may send many messages in one `MESSAGE_BATCH`. The server takes
+//! them in order, each as if it had come in a `MESSAGE` frame of its own, and
+//! answers each on its own: a message the gateway will not take, for
+//! whatever reason, is answered with its own `Refused`, and the rest of the
+//! batch goes on. A message that carries no credential is sent with the
+//! batch's shared credential, which the server may check once for all of
+//! them.
+//!
+//! A batch carries 1 to 4096 messages unless set otherwise, and none may be
+//! longer than the body of a `MESSAGE` frame. A batch that breaks these
+//! rules, or whose layout or messages cannot be decoded, is a protocol error,
+//! and none of its messages is taken.
+//!
+//! Once a client has sent a `MESSAGE_BATCH`, the server may gather what it
+//! has for the client into `OUTBOUND_BATCH` frames, up to 64 KiB or 4096
+//! replies and pushes in one, in the order it would have sent them one by
+//! one. Before that it sends none: a client that never sends a batch sees
+//! the protocol as it was before batches were added. A server from before
+//! then answers a `MESSAGE_BATCH` with a `GOAWAY` that says its type is
+//! unknown.
+//!
 //! ## Limits and what happens at them
 //!
 //! * When as many requests as the server allows are unanswered (1024 unless
 //!   set otherwise), the server stops reading the connection until it has
 //!   answered one. A client that keeps sending is held back by the
-//!   transport's flow control.
+//!   transport's flow control. The server looks between frames, so a batch
+//!   can take the count past this; the gateway still refuses each message
+//!   past its own limit.
 //! * A subscribe beyond the number of subscriptions the server allows on
 //!   one connection (1024 unless set otherwise) is answered with `Refused`
 //!   and the code `RateLimited`.
@@ -148,7 +185,9 @@ pub mod frame;
 pub use carrier::{ABANDONED, REFUSED_STREAM, WireCarrier};
 pub use client::{ClientCodec, ClientConfig, ClientError, ClientEvent};
 pub use config::WireConfig;
-pub use frame::{ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
+pub use frame::{
+    ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
+};
 
 /// The identifier of the protocol in a TLS or QUIC handshake (ALPN).
 pub const ALPN: &[u8] = b"zr1";
@@ -157,4 +196,7 @@ pub const ALPN: &[u8] = b"zr1";
 pub const PREFACE: [u8; 4] = *b"ZRW1";
 
 /// The version of the protocol this crate speaks.
+///
+/// No frame carries it. The batch frames were added to version 1 without
+/// changing it, since a client that sends none sees no change.
 pub const VERSION: u8 = 1;

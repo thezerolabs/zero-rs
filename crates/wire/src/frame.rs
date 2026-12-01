@@ -7,11 +7,17 @@
 //! This module holds the incremental [`FrameDecoder`], the `put_*` encoders
 //! for both directions, and [`ClientFrame`], the decoded form of what a
 //! client sends. The decoded form of what a server sends is
-//! [`ClientEvent`](crate::ClientEvent).
+//! [`ClientEvent`](crate::ClientEvent), and [`OutboundBatch`] for a frame
+//! that carries many.
+//!
+//! A batch frame carries entries: each is its length, as an unsigned LEB128
+//! integer, then that many bytes. Its count and the length of every entry
+//! are checked before anything is set aside for them.
 
 use std::fmt;
 
 use bytes::Bytes;
+use zr_core::record::get_var;
 use zr_core::{BlobRef, RefusalCode};
 use zr_gateway::{Message, Outbound, RequestId, codec};
 
@@ -40,6 +46,14 @@ pub const MAX_BLOB_CREDENTIAL: usize = u16::MAX as usize;
 /// bytes.
 pub const PING: u8 = 4;
 
+/// Client to server: many gateway messages in one frame. The body is the
+/// number of messages as two little-endian bytes, the length of the shared
+/// credential as two little-endian bytes, the shared credential, then one
+/// entry for each message: its length as an unsigned LEB128 integer, then
+/// the message as [`zr_gateway::codec::encode_message`] writes it. A message
+/// that carries no credential of its own is sent with the shared one.
+pub const MESSAGE_BATCH: u8 = 6;
+
 /// Server to client: a reply or a push. The body is
 /// [`zr_gateway::codec::encode_outbound`].
 pub const OUTBOUND: u8 = 1;
@@ -50,6 +64,26 @@ pub const PONG: u8 = 4;
 /// Server to client: the server is closing the connection. The body is one
 /// refusal code byte, then UTF-8 text of at most [`MAX_GOAWAY_DETAIL`] bytes.
 pub const GOAWAY: u8 = 5;
+
+/// Server to client: many replies and pushes in one frame. The body is the
+/// number of them as two little-endian bytes, then one entry for each: its
+/// length as an unsigned LEB128 integer, then the reply or push as
+/// [`zr_gateway::codec::encode_outbound`] writes it. A server sends it only
+/// on a connection whose client has sent a [`MESSAGE_BATCH`].
+pub const OUTBOUND_BATCH: u8 = 7;
+
+/// The most entries a batch frame can carry, since its count is two bytes.
+pub const MAX_BATCH: usize = u16::MAX as usize;
+
+/// The longest shared credential a `MESSAGE_BATCH` can carry.
+pub const MAX_BATCH_CREDENTIAL: usize = u16::MAX as usize;
+
+/// The default limit on how many entries a batch frame carries.
+pub const DEFAULT_MAX_BATCH: usize = 4096;
+
+/// The default limit on the length of a batch frame: 4 MiB of entries and
+/// 64 bytes for what surrounds them.
+pub const DEFAULT_MAX_BATCH_FRAME: usize = (4 << 20) + 64;
 
 /// The largest body of a `PING` and of a `PONG`.
 pub const MAX_PING: usize = 16;
@@ -79,15 +113,25 @@ const MIN_BODY_RESERVE: usize = 1024;
 
 /// The largest frames one side accepts.
 ///
-/// Both limits are on a frame's length field, which counts the type byte and
-/// the body.
+/// The limits on frames are on a frame's length field, which counts the type
+/// byte and the body.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FrameLimits {
-    /// The limit for an ordinary frame: a `MESSAGE`.
+    /// The limit for an ordinary frame: a `MESSAGE`. A message in a
+    /// `MESSAGE_BATCH` may be no longer than the body of such a frame.
     pub max_frame: usize,
     /// The limit for a frame that may carry a blob: a `STORE_BLOB`, and an
-    /// `OUTBOUND`, which carries a loaded blob like any other reply.
+    /// `OUTBOUND`, which carries a loaded blob like any other reply. An entry
+    /// of an `OUTBOUND_BATCH` may be no longer than the body of an
+    /// `OUTBOUND`.
     pub max_blob_frame: usize,
+    /// The limit for a batch frame: a `MESSAGE_BATCH` or an
+    /// `OUTBOUND_BATCH`.
+    pub max_batch_frame: usize,
+    /// The most entries a batch frame may carry. A batch with none, or with
+    /// more, is a protocol error. Never taken to be more than
+    /// [`MAX_BATCH`].
+    pub max_batch: usize,
 }
 
 impl Default for FrameLimits {
@@ -95,6 +139,8 @@ impl Default for FrameLimits {
         FrameLimits {
             max_frame: DEFAULT_MAX_FRAME,
             max_blob_frame: DEFAULT_MAX_BLOB_FRAME,
+            max_batch_frame: DEFAULT_MAX_BATCH_FRAME,
+            max_batch: DEFAULT_MAX_BATCH,
         }
     }
 }
@@ -103,6 +149,12 @@ impl FrameLimits {
     /// The limit for an `OUTBOUND` frame: the larger of the two limits.
     pub fn max_outbound(&self) -> usize {
         self.max_blob_frame.max(self.max_frame)
+    }
+
+    /// The most entries a batch frame may carry, within what its count can
+    /// say.
+    fn batch_entries(&self) -> usize {
+        self.max_batch.min(MAX_BATCH)
     }
 }
 
@@ -124,9 +176,11 @@ fn limit_for(direction: Direction, limits: &FrameLimits, kind: u8) -> Option<usi
         (Direction::ToServer, STORE_BLOB) => limits.max_blob_frame,
         (Direction::ToServer, LOAD_BLOB) => LOAD_BLOB_MIN + MAX_BLOB_CREDENTIAL,
         (Direction::ToServer, PING) => 1 + MAX_PING,
+        (Direction::ToServer, MESSAGE_BATCH) => limits.max_batch_frame,
         (Direction::ToClient, OUTBOUND) => limits.max_outbound(),
         (Direction::ToClient, PONG) => 1 + MAX_PING,
         (Direction::ToClient, GOAWAY) => 2 + MAX_GOAWAY_DETAIL,
+        (Direction::ToClient, OUTBOUND_BATCH) => limits.max_batch_frame,
         _ => return None,
     })
 }
@@ -346,11 +400,33 @@ pub enum ClientFrame {
     },
     /// A ping. The server echoes the body in a `PONG`.
     Ping(Bytes),
+    /// Many gateway messages, in the order they were sent. Their `early`,
+    /// `principal` and `tenant` fields are never read from the wire, and a
+    /// message without a credential of its own is to be sent with
+    /// `credential`.
+    MessageBatch {
+        /// The credential the batch's messages share.
+        credential: Bytes,
+        /// The messages, at least one.
+        messages: Vec<Message>,
+    },
 }
 
 impl ClientFrame {
-    /// Decodes a frame that travelled from a client to a server.
+    /// Decodes a frame that travelled from a client to a server, with the
+    /// default limits for a batch: see [`ClientFrame::parse_with`].
     pub fn parse(frame: Frame) -> Result<ClientFrame, FrameError> {
+        ClientFrame::parse_with(frame, &FrameLimits::default())
+    }
+
+    /// Decodes a frame that travelled from a client to a server. A batch is
+    /// held to `limits`: it carries between 1 and `max_batch` messages, and
+    /// each is no longer than the body of a `MESSAGE` frame.
+    ///
+    /// A batch is decoded whole or not at all. Its layout is checked first,
+    /// its count and the length of every entry, before anything is set
+    /// aside for its messages.
+    pub fn parse_with(frame: Frame, limits: &FrameLimits) -> Result<ClientFrame, FrameError> {
         let body = frame.body;
         match frame.kind {
             MESSAGE => codec::decode_message(&body)
@@ -409,12 +485,193 @@ impl ClientFrame {
                 }
                 Ok(ClientFrame::Ping(body))
             }
+            MESSAGE_BATCH => {
+                const NAME: &str = "MESSAGE_BATCH";
+                if body.len() < 4 {
+                    return Err(FrameError::bad_body(
+                        NAME,
+                        "shorter than a count and a credential length",
+                    ));
+                }
+                let count = batch_count(NAME, u16_at(&body, 0), limits)?;
+                let from = 4 + u16_at(&body, 2);
+                if body.len() < from {
+                    return Err(FrameError::bad_body(NAME, "shorter than its credential"));
+                }
+                let max = limits.max_frame.saturating_sub(1);
+                let entries = Entries::check(NAME, body.clone(), from, count, max)?;
+                let mut messages = Vec::with_capacity(count);
+                for (i, entry) in entries.enumerate() {
+                    let message = codec::decode_message(&entry)
+                        .map_err(|e| FrameError::bad_body(NAME, format!("message {i}: {}", e.0)))?;
+                    messages.push(message);
+                }
+                Ok(ClientFrame::MessageBatch {
+                    credential: body.slice(4..from),
+                    messages,
+                })
+            }
             kind => Err(FrameError::UnknownType(kind)),
         }
     }
 }
 
-/// Reads eight little-endian bytes at `at`. The caller has checked that they
+/// Checks the count of a batch frame named `name` against `limits`.
+fn batch_count(
+    name: &'static str,
+    count: usize,
+    limits: &FrameLimits,
+) -> Result<usize, FrameError> {
+    let max = limits.batch_entries();
+    if count == 0 {
+        return Err(FrameError::bad_body(name, "it carries nothing"));
+    }
+    if count > max {
+        return Err(FrameError::bad_body(
+            name,
+            format!("it carries {count} entries, more than the {max} allowed"),
+        ));
+    }
+    Ok(count)
+}
+
+/// The entries of a batch frame whose layout has been checked, taken one at
+/// a time from the front.
+#[derive(Clone, Debug)]
+struct Entries {
+    body: Bytes,
+    at: usize,
+    left: usize,
+}
+
+impl Entries {
+    /// Checks that `body` holds, from `from` on, exactly `count` entries of
+    /// 1 to `max` bytes each, and nothing after the last.
+    fn check(
+        name: &'static str,
+        body: Bytes,
+        from: usize,
+        count: usize,
+        max: usize,
+    ) -> Result<Entries, FrameError> {
+        let mut at = from;
+        for i in 0..count {
+            let Some((len, used)) = get_var(&body[at..]) else {
+                return Err(FrameError::bad_body(
+                    name,
+                    format!("entry {i} of {count} is missing its length"),
+                ));
+            };
+            at += used;
+            if len == 0 || len > max as u64 {
+                return Err(FrameError::bad_body(
+                    name,
+                    format!("entry {i} is {len} bytes; an entry is 1 to {max} bytes"),
+                ));
+            }
+            // The length is at most `max`, so it fits.
+            let len = len as usize;
+            if body.len() - at < len {
+                return Err(FrameError::bad_body(
+                    name,
+                    format!("entry {i} of {count} is cut short"),
+                ));
+            }
+            at += len;
+        }
+        if at != body.len() {
+            return Err(FrameError::bad_body(
+                name,
+                format!("trailing bytes after the last entry: {}", body.len() - at),
+            ));
+        }
+        Ok(Entries {
+            body,
+            at: from,
+            left: count,
+        })
+    }
+}
+
+impl Iterator for Entries {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Bytes> {
+        if self.left == 0 {
+            return None;
+        }
+        // The layout was checked when the entries were made.
+        let (len, used) = get_var(&self.body[self.at..])?;
+        let start = self.at + used;
+        self.at = start + len as usize;
+        self.left -= 1;
+        Some(self.body.slice(start..self.at))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+/// An `OUTBOUND_BATCH` frame as a client receives it: the replies and pushes
+/// it carries, in the order the server sent them.
+///
+/// [`OutboundBatch::parse`] checks the frame's layout, its count and the
+/// length of every entry, and each entry is decoded as it is taken. An entry
+/// that does not decode is a protocol error, as an `OUTBOUND` that does not
+/// is.
+#[derive(Clone, Debug)]
+pub struct OutboundBatch {
+    entries: Entries,
+}
+
+impl OutboundBatch {
+    /// Checks a frame that travelled from a server to a client and holds a
+    /// batch. The batch is held to `limits`: it carries between 1 and
+    /// `max_batch` entries, and each is no longer than the body of an
+    /// `OUTBOUND` frame.
+    pub fn parse(frame: Frame, limits: &FrameLimits) -> Result<OutboundBatch, FrameError> {
+        const NAME: &str = "OUTBOUND_BATCH";
+        if frame.kind != OUTBOUND_BATCH {
+            return Err(FrameError::UnknownType(frame.kind));
+        }
+        let body = frame.body;
+        if body.len() < 2 {
+            return Err(FrameError::bad_body(NAME, "shorter than a count"));
+        }
+        let count = batch_count(NAME, u16_at(&body, 0), limits)?;
+        let max = limits.max_outbound().saturating_sub(1);
+        let entries = Entries::check(NAME, body, 2, count, max)?;
+        Ok(OutboundBatch { entries })
+    }
+
+    /// How many entries have not been taken yet.
+    pub fn len(&self) -> usize {
+        self.entries.left
+    }
+
+    /// Whether every entry has been taken.
+    pub fn is_empty(&self) -> bool {
+        self.entries.left == 0
+    }
+}
+
+impl Iterator for OutboundBatch {
+    type Item = Result<Outbound, FrameError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.entries.next()?;
+        Some(
+            codec::decode_outbound(&entry).map_err(|e| FrameError::bad_body("OUTBOUND_BATCH", e.0)),
+        )
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+/// Reads two little-endian bytes at `at`. The caller has checked that they
 /// are there.
 fn u16_at(body: &[u8], at: usize) -> usize {
     usize::from(u16::from_le_bytes([body[at], body[at + 1]]))
@@ -460,6 +717,45 @@ pub fn put_message(out: &mut Vec<u8>, message: &Message, max: usize) -> Result<(
     let start = begin(out, MESSAGE);
     codec::encode_message(message, out);
     end(out, start, max)
+}
+
+/// Appends a `MESSAGE_BATCH` frame to `out`: `messages` in order, with
+/// `credential` as the credential they share. A message that carries a
+/// credential of its own is sent with it.
+///
+/// The frame is held to the receiver's `limits`: between 1 and `max_batch`
+/// messages, each no longer than a `MESSAGE` frame's body may be, and the
+/// whole no longer than `max_batch_frame`. If it does not fit, `out` is left
+/// as it was.
+pub fn put_message_batch(
+    out: &mut Vec<u8>,
+    credential: &[u8],
+    messages: &[Message],
+    limits: &FrameLimits,
+) -> Result<(), FrameError> {
+    const NAME: &str = "MESSAGE_BATCH";
+    batch_count(NAME, messages.len(), limits)?;
+    if credential.len() > MAX_BATCH_CREDENTIAL {
+        return Err(FrameError::bad_body(
+            NAME,
+            format!(
+                "the shared credential is {} bytes, more than the {MAX_BATCH_CREDENTIAL} a frame can carry",
+                credential.len()
+            ),
+        ));
+    }
+    let start = begin(out, MESSAGE_BATCH);
+    out.extend_from_slice(&(messages.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(credential.len() as u16).to_le_bytes());
+    out.extend_from_slice(credential);
+    for message in messages {
+        let len = put_entry(out, |out| codec::encode_message(message, out));
+        if let Err(error) = check_len(MESSAGE, len + 1, limits.max_frame) {
+            out.truncate(start);
+            return Err(error);
+        }
+    }
+    end(out, start, limits.max_batch_frame)
 }
 
 /// Appends a `STORE_BLOB` frame to `out`.
@@ -538,6 +834,122 @@ pub fn put_outbound(out: &mut Vec<u8>, outbound: &Outbound, max: usize) -> Resul
     end(out, start, max)
 }
 
+/// Appends an `OUTBOUND_BATCH` frame to `out`: `outbounds` in order.
+///
+/// The frame is held to the receiver's `limits`: between 1 and `max_batch`
+/// entries, each no longer than an `OUTBOUND` frame's body may be, and the
+/// whole no longer than `max_batch_frame`. If it does not fit, `out` is left
+/// as it was.
+pub fn put_outbound_batch(
+    out: &mut Vec<u8>,
+    outbounds: &[Outbound],
+    limits: &FrameLimits,
+) -> Result<(), FrameError> {
+    batch_count("OUTBOUND_BATCH", outbounds.len(), limits)?;
+    let start = begin(out, OUTBOUND_BATCH);
+    out.extend_from_slice(&(outbounds.len() as u16).to_le_bytes());
+    for outbound in outbounds {
+        let len = put_entry(out, |out| codec::encode_outbound(outbound, out));
+        if let Err(error) = check_len(OUTBOUND, len + 1, limits.max_outbound()) {
+            out.truncate(start);
+            return Err(error);
+        }
+    }
+    end(out, start, limits.max_batch_frame)
+}
+
+/// Moves the `OUTBOUND` frame at `at`, the last frame in `out`, into the
+/// frame at `start`, which it follows directly. That frame is an `OUTBOUND`,
+/// which becomes an `OUTBOUND_BATCH` of two, or an `OUTBOUND_BATCH`, which
+/// gains an entry at its end.
+///
+/// Returns false, and leaves `out` as it was, if the batch would be longer
+/// than `max_len` or carry more than `max_entries`.
+pub(crate) fn join_outbound(
+    out: &mut Vec<u8>,
+    start: usize,
+    at: usize,
+    max_len: usize,
+    max_entries: usize,
+) -> bool {
+    let length = |out: &[u8], i: usize| {
+        u32::from_le_bytes([out[i], out[i + 1], out[i + 2], out[i + 3]]) as usize
+    };
+    let first = length(out, start);
+    debug_assert_eq!(start + 4 + first, at, "the frames are not side by side");
+    debug_assert_eq!(at + 4 + length(out, at), out.len(), "the frame is not last");
+    debug_assert_eq!(out[at + 4], OUTBOUND);
+    let entry = length(out, at) - 1;
+    let (count, head) = match out[start + 4] {
+        // A count, and the length of what becomes the first entry.
+        OUTBOUND => (1, 2 + var_len(first - 1)),
+        OUTBOUND_BATCH => (u16_at(out, start + 5), 0),
+        _ => return false,
+    };
+    let len = first + head + var_len(entry) + entry;
+    if count >= max_entries.min(MAX_BATCH) || len > max_len.min(u32::MAX as usize) {
+        return false;
+    }
+    // The later frame first, so that `at` still points at it: its header
+    // gives way to the length of its entry.
+    let mut var = [0u8; 10];
+    let n = var_bytes(entry, &mut var);
+    out.splice(at..at + HEADER_LEN, var[..n].iter().copied());
+    if head > 0 {
+        let mut bytes = [0u8; 12];
+        bytes[..2].copy_from_slice(&2u16.to_le_bytes());
+        let n = var_bytes(first - 1, &mut var);
+        bytes[2..2 + n].copy_from_slice(&var[..n]);
+        let body = start + HEADER_LEN;
+        out.splice(body..body, bytes[..2 + n].iter().copied());
+        out[start + 4] = OUTBOUND_BATCH;
+    } else {
+        out[start + 5..start + 7].copy_from_slice(&((count + 1) as u16).to_le_bytes());
+    }
+    out[start..start + 4].copy_from_slice(&(len as u32).to_le_bytes());
+    true
+}
+
+/// Appends an entry of a batch to `out`: the length of what `encode`
+/// writes, as an unsigned LEB128 integer, and then what it writes. Returns
+/// that length.
+fn put_entry(out: &mut Vec<u8>, encode: impl FnOnce(&mut Vec<u8>)) -> usize {
+    let at = out.len();
+    // Most entries are shorter than 128 bytes, so their length takes one
+    // byte. That byte is kept for it, and an entry is moved over only when
+    // its length needs more.
+    out.push(0);
+    encode(out);
+    let len = out.len() - at - 1;
+    let mut var = [0u8; 10];
+    let n = var_bytes(len, &mut var);
+    out[at] = var[0];
+    if n > 1 {
+        out.splice(at + 1..at + 1, var[1..n].iter().copied());
+    }
+    len
+}
+
+/// Writes `v` as an unsigned LEB128 integer at the front of `buf` and
+/// returns how many bytes it took.
+fn var_bytes(v: usize, buf: &mut [u8; 10]) -> usize {
+    let mut v = v as u64;
+    let mut n = 0;
+    while v >= 0x80 {
+        buf[n] = (v as u8) | 0x80;
+        v >>= 7;
+        n += 1;
+    }
+    buf[n] = v as u8;
+    n + 1
+}
+
+/// How many bytes `v` takes as an unsigned LEB128 integer.
+fn var_len(v: usize) -> usize {
+    let bits = usize::BITS - v.leading_zeros();
+    (bits as usize).div_ceil(7).max(1)
+}
+
 /// Appends a `PONG` frame to `out`. The body may be at most [`MAX_PING`]
 /// bytes; if it is longer, `out` is left as it was.
 pub fn put_pong(out: &mut Vec<u8>, body: &[u8]) -> Result<(), FrameError> {
@@ -576,6 +988,8 @@ mod tests {
         FrameLimits {
             max_frame: 256,
             max_blob_frame: 4096,
+            max_batch_frame: 2048,
+            max_batch: 8,
         }
     }
 
@@ -818,6 +1232,7 @@ mod tests {
         let odd = FrameLimits {
             max_frame: 500,
             max_blob_frame: 100,
+            ..FrameLimits::default()
         };
         let bytes = header(500, OUTBOUND);
         let mut decoder = FrameDecoder::new(ToClient, odd);
@@ -1046,5 +1461,534 @@ mod tests {
         );
         let refusal = Refusal::new(RefusalCode::BadMessage, "x");
         assert_eq!(refusal.code as u8, 6);
+    }
+
+    /// Messages for a batch: one carries a credential of its own, and one is
+    /// long enough that its length takes two bytes.
+    fn batch_messages() -> Vec<Message> {
+        vec![
+            Message::command(1, "deposit", "acct-1", "5").with_idem(IdemKey(7)),
+            Message::query(2, "balance", "acct-1", "").with_credential("own token"),
+            Message::command(3, "note", "acct-2", vec![b'n'; 150]),
+        ]
+    }
+
+    /// Replies for a batch, one long enough that its length takes two bytes.
+    fn batch_outbounds() -> Vec<Outbound> {
+        vec![
+            Outbound {
+                request: 1,
+                reply: Reply::Accepted {
+                    position: Position {
+                        partition: 2,
+                        lsn: Lsn(5),
+                    },
+                    body: Bytes::from_static(b"5"),
+                },
+            },
+            Outbound {
+                request: 2,
+                reply: Reply::Refused(Refusal::new(RefusalCode::Unauthorized, "no")),
+            },
+            Outbound {
+                request: 3,
+                reply: Reply::Rejected {
+                    body: Bytes::from(vec![b'r'; 150]),
+                },
+            },
+        ]
+    }
+
+    /// The body of the one frame that `put` writes.
+    fn body_of(put: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut out = Vec::new();
+        put(&mut out);
+        out[HEADER_LEN..].to_vec()
+    }
+
+    fn parse_batch(body: &[u8], limits: &FrameLimits) -> Result<ClientFrame, FrameError> {
+        let frame = Frame {
+            kind: MESSAGE_BATCH,
+            body: Bytes::copy_from_slice(body),
+        };
+        ClientFrame::parse_with(frame, limits)
+    }
+
+    fn parse_outbounds(body: &[u8], limits: &FrameLimits) -> Result<Vec<Outbound>, FrameError> {
+        let frame = Frame {
+            kind: OUTBOUND_BATCH,
+            body: Bytes::copy_from_slice(body),
+        };
+        OutboundBatch::parse(frame, limits)?.collect()
+    }
+
+    /// The detail of a body that could not be decoded.
+    fn detail<T: fmt::Debug>(result: Result<T, FrameError>) -> String {
+        match result {
+            Err(FrameError::BadBody { detail, .. }) => detail,
+            other => panic!("expected a bad body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn batch_frames_round_trip() {
+        let limits = small();
+        let messages = batch_messages();
+        let mut bytes = Vec::new();
+        put_message_batch(&mut bytes, b"shared", &messages, &limits).unwrap();
+        put_message(&mut bytes, &messages[0], limits.max_frame).unwrap();
+        let (frames, decoder) = decode_pieces(Direction::ToServer, limits, &[&bytes]).unwrap();
+        assert_eq!(decoder.buffered(), 0);
+        let parsed: Vec<ClientFrame> = frames
+            .into_iter()
+            .map(|f| ClientFrame::parse_with(f, &limits).unwrap())
+            .collect();
+        let batch = ClientFrame::MessageBatch {
+            credential: Bytes::from_static(b"shared"),
+            messages: messages.clone(),
+        };
+        assert_eq!(
+            parsed,
+            vec![batch, ClientFrame::Message(messages[0].clone())]
+        );
+        // Without limits of its own, a batch is held to the defaults.
+        let body = body_of(|out| put_message_batch(out, b"", &messages, &limits).unwrap());
+        let frame = Frame {
+            kind: MESSAGE_BATCH,
+            body: Bytes::from(body),
+        };
+        assert!(matches!(
+            ClientFrame::parse(frame),
+            Ok(ClientFrame::MessageBatch { messages: m, .. }) if m == messages
+        ));
+
+        let outbounds = batch_outbounds();
+        let mut bytes = Vec::new();
+        put_outbound_batch(&mut bytes, &outbounds, &limits).unwrap();
+        let (frames, _) = decode_pieces(Direction::ToClient, limits, &[&bytes]).unwrap();
+        assert_eq!(frames.len(), 1);
+        let mut batch = OutboundBatch::parse(frames[0].clone(), &limits).unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch.next(), Some(Ok(outbounds[0].clone())));
+        assert_eq!(batch.len(), 2);
+        let rest: Vec<Outbound> = batch.by_ref().map(Result::unwrap).collect();
+        assert_eq!(rest, outbounds[1..]);
+        assert!(batch.is_empty());
+        assert_eq!(batch.next(), None);
+    }
+
+    #[test]
+    fn every_truncation_of_a_batch_is_an_error() {
+        let limits = small();
+        let body =
+            body_of(|out| put_message_batch(out, b"shared", &batch_messages(), &limits).unwrap());
+        assert!(parse_batch(&body, &limits).is_ok());
+        for cut in 0..body.len() {
+            assert!(
+                matches!(
+                    parse_batch(&body[..cut], &limits),
+                    Err(FrameError::BadBody {
+                        frame: "MESSAGE_BATCH",
+                        ..
+                    })
+                ),
+                "cut at {cut}"
+            );
+        }
+        let body = body_of(|out| put_outbound_batch(out, &batch_outbounds(), &limits).unwrap());
+        assert!(parse_outbounds(&body, &limits).is_ok());
+        for cut in 0..body.len() {
+            assert!(
+                matches!(
+                    parse_outbounds(&body[..cut], &limits),
+                    Err(FrameError::BadBody {
+                        frame: "OUTBOUND_BATCH",
+                        ..
+                    })
+                ),
+                "cut at {cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_that_carries_nothing_or_too_much_is_an_error() {
+        let limits = small();
+        let query = Message::query(1, "q", "k", "");
+        let wide = FrameLimits::default();
+        // A count of zero, alone and with an entry after it.
+        assert_eq!(
+            detail(parse_batch(&[0, 0, 0, 0], &limits)),
+            "it carries nothing"
+        );
+        let mut body = body_of(|out| {
+            put_message_batch(out, b"", std::slice::from_ref(&query), &limits).unwrap()
+        });
+        body[0] = 0;
+        assert_eq!(detail(parse_batch(&body, &limits)), "it carries nothing");
+        assert_eq!(
+            detail(parse_outbounds(&[0, 0], &limits)),
+            "it carries nothing"
+        );
+        // One more than the limit, and the limit itself.
+        let nine = vec![query.clone(); 9];
+        let body = body_of(|out| put_message_batch(out, b"", &nine, &wide).unwrap());
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "it carries 9 entries, more than the 8 allowed"
+        );
+        let body = body_of(|out| put_message_batch(out, b"", &nine[..8], &limits).unwrap());
+        assert!(parse_batch(&body, &limits).is_ok());
+        let nine = vec![batch_outbounds()[0].clone(); 9];
+        let body = body_of(|out| put_outbound_batch(out, &nine, &wide).unwrap());
+        assert_eq!(
+            detail(parse_outbounds(&body, &limits)),
+            "it carries 9 entries, more than the 8 allowed"
+        );
+        let body = body_of(|out| put_outbound_batch(out, &nine[..8], &limits).unwrap());
+        assert_eq!(parse_outbounds(&body, &limits).unwrap().len(), 8);
+        // A count that says more than the frame holds.
+        let mut body =
+            body_of(|out| put_message_batch(out, b"", &[query.clone(), query], &limits).unwrap());
+        body[0] = 3;
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "entry 2 of 3 is missing its length"
+        );
+        // A huge count with nothing behind it is found out before anything
+        // is set aside for it.
+        assert_eq!(
+            detail(parse_batch(&[0xff, 0x0f, 0, 0], &wide)),
+            "entry 0 of 4095 is missing its length"
+        );
+        // However large the limit, a count says at most 65,535.
+        let unbounded = FrameLimits {
+            max_batch: usize::MAX,
+            ..wide
+        };
+        assert_eq!(batch_count("X", MAX_BATCH, &unbounded), Ok(MAX_BATCH));
+        assert!(batch_count("X", MAX_BATCH + 1, &unbounded).is_err());
+    }
+
+    #[test]
+    fn a_byte_after_the_last_entry_is_an_error() {
+        let limits = small();
+        let mut body =
+            body_of(|out| put_message_batch(out, b"shared", &batch_messages(), &limits).unwrap());
+        body.push(0);
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "trailing bytes after the last entry: 1"
+        );
+        let mut body = body_of(|out| put_outbound_batch(out, &batch_outbounds(), &limits).unwrap());
+        body.extend_from_slice(&[1, 2]);
+        assert_eq!(
+            detail(parse_outbounds(&body, &limits)),
+            "trailing bytes after the last entry: 2"
+        );
+    }
+
+    #[test]
+    fn an_entry_longer_than_the_body_of_its_single_frame_is_an_error() {
+        // A MESSAGE frame of at most 64 bytes carries a message of at most
+        // 63, and so does an entry of a batch.
+        let limits = FrameLimits {
+            max_frame: 64,
+            ..small()
+        };
+        let message = |n: usize| Message::command(1, "n", "k", vec![b'p'; n]);
+        let mut encoded = Vec::new();
+        codec::encode_message(&message(54), &mut encoded);
+        assert_eq!(encoded.len(), 63);
+        let body = body_of(|out| put_message_batch(out, b"", &[message(54)], &limits).unwrap());
+        assert!(parse_batch(&body, &limits).is_ok());
+        let wide = FrameLimits::default();
+        let body = body_of(|out| put_message_batch(out, b"", &[message(55)], &wide).unwrap());
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "entry 0 is 64 bytes; an entry is 1 to 63 bytes"
+        );
+        // The encoder refuses it as it would refuse a MESSAGE frame.
+        let mut out = b"keep".to_vec();
+        assert_eq!(
+            put_message_batch(&mut out, b"", &[message(55)], &limits),
+            Err(FrameError::TooLarge {
+                kind: MESSAGE,
+                len: 65,
+                max: 64
+            })
+        );
+        assert_eq!(out, b"keep");
+        // No message is empty, and a length must end.
+        assert_eq!(
+            detail(parse_batch(&[1, 0, 0, 0, 0], &limits)),
+            "entry 0 is 0 bytes; an entry is 1 to 63 bytes"
+        );
+        let mut body = vec![1, 0, 0, 0];
+        body.extend_from_slice(&[0xff; 11]);
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "entry 0 of 1 is missing its length"
+        );
+        // An entry of an outbound batch is held to the body of an OUTBOUND.
+        let limits = FrameLimits {
+            max_frame: 64,
+            max_blob_frame: 64,
+            ..small()
+        };
+        let reply = |n: usize| Outbound {
+            request: 1,
+            reply: Reply::Rejected {
+                body: Bytes::from(vec![b'r'; n]),
+            },
+        };
+        let body = body_of(|out| put_outbound_batch(out, &[reply(60)], &limits).unwrap());
+        assert_eq!(parse_outbounds(&body, &limits), Ok(vec![reply(60)]));
+        let body = body_of(|out| put_outbound_batch(out, &[reply(61)], &wide).unwrap());
+        assert_eq!(
+            detail(parse_outbounds(&body, &limits)),
+            "entry 0 is 64 bytes; an entry is 1 to 63 bytes"
+        );
+    }
+
+    #[test]
+    fn a_batch_is_decoded_whole_or_not_at_all() {
+        let limits = small();
+        // The layout is right, but the second message does not decode.
+        let mut first = Vec::new();
+        codec::encode_message(&Message::query(1, "q", "k", ""), &mut first);
+        let mut body = vec![2, 0, 0, 0, first.len() as u8];
+        body.extend_from_slice(&first);
+        body.extend_from_slice(&[3, 9, 0, 1]);
+        assert_eq!(
+            detail(parse_batch(&body, &limits)),
+            "message 1: unknown message kind"
+        );
+        // The entries of an outbound batch are decoded as they are taken.
+        let good = batch_outbounds()[0].clone();
+        let mut first = Vec::new();
+        codec::encode_outbound(&good, &mut first);
+        let mut body = vec![2, 0, first.len() as u8];
+        body.extend_from_slice(&first);
+        body.extend_from_slice(&[2, 99, 1]);
+        let frame = Frame {
+            kind: OUTBOUND_BATCH,
+            body: Bytes::from(body),
+        };
+        let mut batch = OutboundBatch::parse(frame, &limits).unwrap();
+        assert_eq!(batch.next(), Some(Ok(good)));
+        assert!(matches!(
+            batch.next(),
+            Some(Err(FrameError::BadBody {
+                frame: "OUTBOUND_BATCH",
+                ..
+            }))
+        ));
+        // Only a batch is read as one.
+        let frame = Frame {
+            kind: OUTBOUND,
+            body: Bytes::new(),
+        };
+        assert_eq!(
+            OutboundBatch::parse(frame, &limits).err(),
+            Some(FrameError::UnknownType(OUTBOUND))
+        );
+    }
+
+    #[test]
+    fn batch_frames_have_their_own_limit_and_travel_one_way() {
+        let limits = small();
+        let accepts = |direction, len: u32, kind: u8| {
+            let mut bytes = len.to_le_bytes().to_vec();
+            bytes.push(kind);
+            let mut decoder = FrameDecoder::new(direction, limits);
+            decoder.decode(&mut &bytes[..]).is_ok()
+        };
+        use Direction::{ToClient, ToServer};
+        assert!(accepts(ToServer, 2048, MESSAGE_BATCH));
+        assert!(!accepts(ToServer, 2049, MESSAGE_BATCH));
+        assert!(accepts(ToClient, 2048, OUTBOUND_BATCH));
+        assert!(!accepts(ToClient, 2049, OUTBOUND_BATCH));
+        assert!(!accepts(ToClient, 10, MESSAGE_BATCH));
+        assert!(!accepts(ToServer, 10, OUTBOUND_BATCH));
+        let mut decoder = FrameDecoder::new(ToServer, limits);
+        assert_eq!(
+            decoder.decode(&mut &[10, 0, 0, 0, OUTBOUND_BATCH][..]),
+            Err(FrameError::UnknownType(OUTBOUND_BATCH))
+        );
+    }
+
+    #[test]
+    fn batch_encoders_refuse_what_does_not_fit_and_leave_the_buffer_alone() {
+        let limits = small();
+        let mut out = b"keep".to_vec();
+        let query = Message::query(1, "q", "k", "");
+        assert!(put_message_batch(&mut out, b"", &[], &limits).is_err());
+        assert!(put_message_batch(&mut out, b"", &vec![query.clone(); 9], &limits).is_err());
+        let long = vec![b'c'; MAX_BATCH_CREDENTIAL + 1];
+        let wide = FrameLimits::default();
+        assert!(put_message_batch(&mut out, &long, std::slice::from_ref(&query), &wide).is_err());
+        let big = Message::command(1, "n", "k", vec![0u8; 300]);
+        assert!(matches!(
+            put_message_batch(&mut out, b"", &[query.clone(), big], &limits),
+            Err(FrameError::TooLarge {
+                kind: MESSAGE,
+                max: 256,
+                ..
+            })
+        ));
+        // Eight messages of 255 bytes each fit a MESSAGE frame, but not
+        // together a batch frame of 2048.
+        let full = Message::command(1, "n", "k", vec![0u8; 245]);
+        let mut encoded = Vec::new();
+        codec::encode_message(&full, &mut encoded);
+        assert_eq!(encoded.len(), 255);
+        assert_eq!(
+            put_message_batch(&mut out, b"", &vec![full; 8], &limits),
+            Err(FrameError::TooLarge {
+                kind: MESSAGE_BATCH,
+                len: 1 + 4 + 8 * 257,
+                max: 2048
+            })
+        );
+        assert_eq!(out, b"keep");
+        let outbound = batch_outbounds()[0].clone();
+        assert!(put_outbound_batch(&mut out, &[], &limits).is_err());
+        assert!(put_outbound_batch(&mut out, &vec![outbound.clone(); 9], &limits).is_err());
+        let huge = Outbound {
+            request: 1,
+            reply: Reply::Rejected {
+                body: Bytes::from(vec![0u8; 4096]),
+            },
+        };
+        assert!(matches!(
+            put_outbound_batch(&mut out, &[outbound, huge], &limits),
+            Err(FrameError::TooLarge {
+                kind: OUTBOUND,
+                max: 4096,
+                ..
+            })
+        ));
+        assert_eq!(out, b"keep");
+    }
+
+    #[test]
+    fn joining_outbounds_writes_what_the_batch_encoder_writes() {
+        let limits = FrameLimits::default();
+        let outbounds = batch_outbounds();
+        let mut out = b"before".to_vec();
+        let start = out.len();
+        put_outbound(&mut out, &outbounds[0], usize::MAX).unwrap();
+        for count in 2..=outbounds.len() {
+            let at = out.len();
+            put_outbound(&mut out, &outbounds[count - 1], usize::MAX).unwrap();
+            assert!(join_outbound(&mut out, start, at, usize::MAX, usize::MAX));
+            let mut expected = b"before".to_vec();
+            put_outbound_batch(&mut expected, &outbounds[..count], &limits).unwrap();
+            assert_eq!(out, expected, "{count} entries");
+        }
+        // A first entry whose length takes two bytes.
+        let mut out = Vec::new();
+        put_outbound(&mut out, &outbounds[2], usize::MAX).unwrap();
+        let at = out.len();
+        put_outbound(&mut out, &outbounds[0], usize::MAX).unwrap();
+        assert!(join_outbound(&mut out, 0, at, usize::MAX, usize::MAX));
+        let mut expected = Vec::new();
+        let pair = [outbounds[2].clone(), outbounds[0].clone()];
+        put_outbound_batch(&mut expected, &pair, &limits).unwrap();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn a_join_over_either_cap_leaves_the_frames_as_they_were() {
+        let outbounds = batch_outbounds();
+        let mut out = Vec::new();
+        put_outbound(&mut out, &outbounds[0], usize::MAX).unwrap();
+        let at = out.len();
+        put_outbound(&mut out, &outbounds[1], usize::MAX).unwrap();
+        let before = out.clone();
+        assert!(!join_outbound(&mut out, 0, at, usize::MAX, 1));
+        assert_eq!(out, before);
+        let mut joined = out.clone();
+        assert!(join_outbound(&mut joined, 0, at, usize::MAX, 2));
+        let len = joined.len() - 4;
+        assert!(!join_outbound(&mut out, 0, at, len - 1, 2));
+        assert_eq!(out, before);
+        assert!(join_outbound(&mut out, 0, at, len, 2));
+        assert_eq!(out, joined);
+        // A third entry would be one more than two.
+        let at = out.len();
+        put_outbound(&mut out, &outbounds[2], usize::MAX).unwrap();
+        let before = out.clone();
+        assert!(!join_outbound(&mut out, 0, at, usize::MAX, 2));
+        assert_eq!(out, before);
+        // Only replies and pushes are joined.
+        let mut out = Vec::new();
+        put_pong(&mut out, b"p").unwrap();
+        let at = out.len();
+        put_outbound(&mut out, &outbounds[0], usize::MAX).unwrap();
+        let before = out.clone();
+        assert!(!join_outbound(&mut out, 0, at, usize::MAX, usize::MAX));
+        assert_eq!(out, before);
+    }
+
+    #[test]
+    fn garbage_batches_never_panic_and_are_never_held_past_the_limit() {
+        let limits = small();
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let messages =
+            body_of(|out| put_message_batch(out, b"shared", &batch_messages(), &limits).unwrap());
+        let outbounds =
+            body_of(|out| put_outbound_batch(out, &batch_outbounds(), &limits).unwrap());
+        for round in 0..4000 {
+            let body: Vec<u8> = if round % 2 == 0 {
+                // Random bytes behind a small count.
+                let len = rng.below(300);
+                let mut body: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+                if len >= 2 {
+                    body[0] = rng.below(10) as u8;
+                    body[1] = 0;
+                }
+                body
+            } else {
+                // A good batch with a few bytes changed.
+                let mut body = if round % 4 == 1 {
+                    messages.clone()
+                } else {
+                    outbounds.clone()
+                };
+                for _ in 0..1 + rng.below(3) {
+                    let i = rng.below(body.len());
+                    body[i] = rng.next() as u8;
+                }
+                body
+            };
+            let _ = parse_batch(&body, &limits);
+            let _ = parse_outbounds(&body, &limits);
+        }
+        // Frames that promise a batch are held to the batch limit as they
+        // arrive in pieces.
+        for round in 0..400 {
+            let (direction, kind) = if round % 2 == 0 {
+                (Direction::ToServer, MESSAGE_BATCH)
+            } else {
+                (Direction::ToClient, OUTBOUND_BATCH)
+            };
+            let mut bytes = (rng.below(2 * limits.max_batch_frame) as u32 + 1)
+                .to_le_bytes()
+                .to_vec();
+            bytes.push(kind);
+            bytes.extend((0..rng.below(3000)).map(|_| rng.next() as u8));
+            let mut decoder = FrameDecoder::new(direction, limits);
+            for piece in bytes.chunks(1 + rng.below(500)) {
+                let mut input = piece;
+                match decoder.decode(&mut input) {
+                    Ok(Some(frame)) => assert!(frame.body.len() < limits.max_batch_frame),
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+                assert!(decoder.buffered() <= HEADER_LEN + limits.max_batch_frame);
+            }
+        }
     }
 }

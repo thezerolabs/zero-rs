@@ -953,6 +953,7 @@ fn a_request_too_large_for_the_server_is_not_sent() {
         limits: FrameLimits {
             max_frame: 1024,
             max_blob_frame: 2048,
+            ..FrameLimits::default()
         },
         ..ClientConfig::default()
     };

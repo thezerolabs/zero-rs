@@ -2,16 +2,17 @@
 //! with a gateway that records what it is handed.
 
 use bytes::Bytes;
-use zero_rs_wire::frame::{self, Direction, FrameDecoder, HEADER_LEN};
+use zero_rs_wire::frame::{self, Direction, Frame, FrameDecoder, HEADER_LEN};
 use zero_rs_wire::{
-    ABANDONED, ClientCodec, ClientConfig, ClientError, ClientEvent, PREFACE, REFUSED_STREAM,
-    WireCarrier, WireConfig,
+    ABANDONED, ClientCodec, ClientConfig, ClientError, ClientEvent, FrameLimits, OutboundBatch,
+    PREFACE, REFUSED_STREAM, WireCarrier, WireConfig,
 };
-use zr_core::{BlobRef, IdemKey, Lsn, Nanos, Position, Refusal, RefusalCode};
+use zr_core::{BlobRef, IdemKey, Lsn, Nanos, PartitionId, Position, Refusal, RefusalCode};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    BLOB_LOAD, BLOB_STORE, Budget, Carrier, CloseReason, ConnEvent, Connection, Kind, Message,
-    Outbound, Read, Reply, RequestId, StreamError, StreamId, StreamKind,
+    BLOB_LOAD, BLOB_STORE, Backend, Budget, Carrier, Checks, CloseReason, ConnEvent, ConnInfo,
+    ConnState, Connection, Gateway, Kind, Limits, Message, Outbound, Read, Reply, RequestId,
+    StreamError, StreamId, StreamKind,
 };
 
 const SECOND: Nanos = 1_000_000_000;
@@ -27,6 +28,12 @@ struct Rig {
     now: Nanos,
     /// Decodes what the server sends.
     decoder: FrameDecoder,
+    /// The limits a batch from the server is held to.
+    limits: FrameLimits,
+    /// The type of every frame the server has sent, in order.
+    kinds: Vec<u8>,
+    /// The largest length field of a frame the server has sent.
+    largest: usize,
     /// The server ended its side of the stream.
     ended: bool,
     /// How the server closed the connection, if it did.
@@ -37,7 +44,8 @@ impl Rig {
     /// A connection on which nothing has been sent yet.
     fn new(config: WireConfig) -> Rig {
         let (client, server) = MemConn::pair_single();
-        let decoder = FrameDecoder::new(Direction::ToClient, config.limits());
+        let limits = config.limits();
+        let decoder = FrameDecoder::new(Direction::ToClient, limits);
         Rig {
             client,
             server,
@@ -45,6 +53,9 @@ impl Rig {
             gateway: Recorder::new(),
             now: 1_000 * SECOND,
             decoder,
+            limits,
+            kinds: Vec::new(),
+            largest: 0,
             ended: false,
             closed: None,
         }
@@ -81,8 +92,10 @@ impl Rig {
         self.ended |= end;
         let mut input = &bytes[..];
         let mut events = Vec::new();
-        while let Some(frame) = self.decoder.decode(&mut input).expect("a bad frame") {
-            events.push(ClientEvent::parse(frame).expect("a bad body"));
+        while let Some(got) = self.decoder.decode(&mut input).expect("a bad frame") {
+            self.kinds.push(got.kind);
+            self.largest = self.largest.max(1 + got.body.len());
+            events_of(got, &self.limits, &mut events);
         }
         (events, bytes.len())
     }
@@ -145,6 +158,19 @@ impl Rig {
             let refusal = Refusal::new(RefusalCode::ShuttingDown, "");
             self.deliver(request, Reply::Refused(refusal));
         }
+    }
+}
+
+/// Adds what a frame from the server says to `events`: the replies and
+/// pushes of a batch one by one, as a client takes them.
+fn events_of(got: Frame, limits: &FrameLimits, events: &mut Vec<ClientEvent>) {
+    if got.kind == frame::OUTBOUND_BATCH {
+        let batch = OutboundBatch::parse(got, limits).expect("a bad batch");
+        for outbound in batch {
+            events.push(ClientEvent::Outbound(outbound.expect("a bad entry")));
+        }
+    } else {
+        events.push(ClientEvent::parse(got).expect("a bad body"));
     }
 }
 
@@ -2224,4 +2250,737 @@ fn output_past_the_memory_budget_closes_connections_until_others_end() {
     let rigs: Vec<Rig> = (0..4).map(|_| start(&budget)).collect();
     assert!(rigs.iter().all(|rig| !rig.carrier.is_done()));
     assert_eq!(budget.used(), held);
+}
+
+/// A `MESSAGE_BATCH` frame that carries `messages` with the shared
+/// `credential`.
+fn batch_frame(credential: &[u8], messages: &[Message]) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::put_message_batch(&mut out, credential, messages, &FrameLimits::default()).unwrap();
+    out
+}
+
+/// A `MESSAGE_BATCH` frame around `body`, whatever it holds.
+fn raw_batch(body: &[u8]) -> Vec<u8> {
+    let mut bytes = header(body.len() as u32 + 1, frame::MESSAGE_BATCH);
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+#[test]
+fn a_client_that_sends_no_batch_is_sent_none() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Unauthorized, "who?"));
+    let mut bytes = Vec::new();
+    for request in 1..=3 {
+        bytes.extend_from_slice(&message_frame(&query(request)));
+    }
+    bytes.extend_from_slice(&message_frame(&Message::subscribe(4, "topic")));
+    rig.send(&bytes);
+    // Replies and a push in one turn, as a server delivers them.
+    rig.deliver(
+        4,
+        Reply::Subscribed {
+            position: position(1),
+        },
+    );
+    for request in 2..=3 {
+        rig.deliver(request, answer(10));
+        // Each goes out as it comes, and leaves nothing for a drive to send.
+        assert_ne!(rig.carrier.next_timeout(), Some(0));
+    }
+    rig.deliver(4, push(10));
+    let events = rig.read_all();
+    assert_eq!(events.len(), 5, "{events:?}");
+    assert_eq!(
+        events[0],
+        reply_event(1, refused(RefusalCode::Unauthorized, "who?"))
+    );
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND; 5]);
+}
+
+#[test]
+fn after_a_batch_the_replies_of_one_turn_go_out_together() {
+    let mut rig = Rig::open(WireConfig::default());
+    let messages: Vec<Message> = (1..=3).map(query).collect();
+    rig.send(&batch_frame(b"token", &messages));
+    assert_eq!(rig.gateway.messages.len(), 3);
+    assert_eq!(rig.counts(), (3, 0));
+
+    // What is delivered waits for the drive the carrier asks for at once,
+    // and goes out with whatever else is delivered before it.
+    rig.deliver(2, answer(5));
+    assert_eq!(rig.carrier.next_timeout(), Some(0));
+    assert!(rig.read().is_empty());
+    rig.deliver(1, answer(6));
+    rig.deliver(3, refused(RefusalCode::NotFound, "no such key"));
+    assert_eq!(rig.counts(), (0, 0));
+    assert_eq!(rig.carrier.next_timeout(), Some(0));
+    rig.drive();
+    assert_ne!(rig.carrier.next_timeout(), Some(0));
+    assert_eq!(
+        rig.read(),
+        vec![
+            reply_event(2, answer(5)),
+            reply_event(1, answer(6)),
+            reply_event(3, refused(RefusalCode::NotFound, "no such key")),
+        ]
+    );
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND_BATCH]);
+
+    // A reply that has its turn to itself goes out on its own, as it did
+    // before batches.
+    rig.send(&message_frame(&query(4)));
+    rig.deliver(4, answer(7));
+    rig.drive();
+    assert_eq!(rig.read(), vec![reply_event(4, answer(7))]);
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND_BATCH, frame::OUTBOUND]);
+}
+
+#[test]
+fn the_messages_of_a_batch_reach_the_gateway_in_order_with_the_shared_credential() {
+    let mut rig = Rig::open(WireConfig::default());
+    let own = command(2).with_credential("own");
+    let messages = vec![
+        command(1),
+        own.clone(),
+        query(3),
+        Message::subscribe(4, "topic"),
+    ];
+    rig.send(&batch_frame(b"shared", &messages));
+    assert_eq!(
+        rig.gateway.messages,
+        vec![
+            command(1).with_credential("shared"),
+            own,
+            query(3).with_credential("shared"),
+            Message::subscribe(4, "topic").with_credential("shared"),
+        ]
+    );
+    assert_eq!(rig.counts(), (4, 1));
+    assert!(rig.read().is_empty());
+}
+
+#[test]
+fn a_message_of_a_batch_that_is_refused_is_answered_on_its_own_and_the_rest_go_on() {
+    let config = WireConfig {
+        max_subscriptions: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    // The gateway refuses the first message it is handed, and the carrier
+    // refuses the second subscription.
+    rig.gateway
+        .refuse
+        .push_back(Refusal::new(RefusalCode::Unauthorized, "who?"));
+    let messages = vec![
+        command(1),
+        Message::subscribe(2, "a"),
+        Message::subscribe(3, "b"),
+        query(4),
+    ];
+    rig.send(&batch_frame(b"token", &messages));
+    let taken: Vec<RequestId> = rig.gateway.messages.iter().map(|m| m.request).collect();
+    assert_eq!(taken, vec![2, 4]);
+    assert_eq!(rig.counts(), (2, 1));
+    let events = rig.read();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(
+        events[0],
+        reply_event(1, refused(RefusalCode::Unauthorized, "who?"))
+    );
+    let ClientEvent::Outbound(Outbound {
+        request: 3,
+        reply: Reply::Refused(refusal),
+    }) = &events[1]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::RateLimited);
+    // The two refusals went out together.
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND_BATCH]);
+}
+
+/// A backend that takes every message it is handed.
+#[derive(Default)]
+struct Takes(Vec<Message>);
+
+impl Backend for Takes {
+    fn partition_of(&self, _: &[u8]) -> PartitionId {
+        0
+    }
+
+    fn route(&mut self, _: u64, message: Message) -> Result<(), Refusal> {
+        self.0.push(message);
+        Ok(())
+    }
+
+    fn drop_subscription(&mut self, _: u64, _: RequestId, _: Bytes) {}
+
+    fn store_blob(&mut self, _: u64, _: RequestId, _: Bytes) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn load_blob(&mut self, _: u64, _: RequestId, _: BlobRef) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+#[test]
+fn in_a_batch_sent_as_early_data_what_is_not_safe_to_repeat_is_refused_on_its_own() {
+    let (mut client, mut server) = MemConn::pair_single();
+    let mut carrier = WireCarrier::new(WireConfig::default());
+    let mut gateway = Gateway::new(Takes::default(), Checks::new(), Limits::default());
+    let mut state = ConnState::new(ConnInfo::memory(1));
+    client.set_early(true);
+    let messages = vec![
+        Message::command(1, "deposit", "acct-1", "5"),
+        Message::command(2, "deposit", "acct-1", "5").with_idem(IdemKey(9)),
+        Message::query(3, "balance", "acct-1", ""),
+        Message::signal(4, "typing", "room-1", ""),
+        Message::subscribe(5, "room-1"),
+    ];
+    let mut bytes = PREFACE.to_vec();
+    bytes.extend_from_slice(&batch_frame(b"token", &messages));
+    client.write_all(S, &bytes);
+    carrier.drive(&mut server, &mut gateway.conn(&mut state), SECOND);
+
+    // What is safe to repeat went on, marked as early data.
+    let taken: Vec<(RequestId, bool)> = gateway
+        .backend()
+        .0
+        .iter()
+        .map(|m| (m.request, m.early))
+        .collect();
+    assert_eq!(taken, vec![(2, true), (3, true), (5, true)]);
+    assert_eq!(carrier.in_flight(), 3);
+    // The rest was refused, each on its own.
+    let (bytes, _) = client.read_available(S).unwrap();
+    let mut decoder = FrameDecoder::new(Direction::ToClient, FrameLimits::default());
+    let mut input = &bytes[..];
+    let mut events = Vec::new();
+    while let Some(got) = decoder.decode(&mut input).unwrap() {
+        events_of(got, &FrameLimits::default(), &mut events);
+    }
+    let refused: Vec<(RequestId, RefusalCode)> = events
+        .iter()
+        .map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+            }) => (*request, refusal.code),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        vec![(1, RefusalCode::TooEarly), (4, RefusalCode::TooEarly)]
+    );
+}
+
+#[test]
+fn a_batch_on_its_way_and_the_replies_gathered_for_it_are_charged_to_the_budget() {
+    let budget = Budget::new(1 << 20);
+    let mut rig = Rig::open(WireConfig::default());
+    rig.gateway.budget = budget.clone();
+    let messages: Vec<Message> = (1..=50)
+        .map(|request| Message::command(request, "set", format!("key-{request}"), vec![b'v'; 100]))
+        .collect();
+    let bytes = batch_frame(b"token", &messages);
+    // Part of a batch is held, and charged, until the rest arrives.
+    rig.send(&bytes[..1000]);
+    assert!(rig.gateway.messages.is_empty());
+    assert_eq!(budget.used(), 1000);
+    rig.send(&bytes[1000..]);
+    assert_eq!(rig.gateway.messages.len(), 50);
+    assert_eq!(budget.used(), 0);
+
+    // Replies gathered for the client are held, and charged, until the
+    // drive sends them.
+    for request in 1..=50 {
+        rig.deliver(request, answer(100));
+        assert_eq!(budget.used(), rig.carrier.pending_output());
+    }
+    assert!(rig.carrier.pending_output() > 50 * 100);
+    rig.drive();
+    assert_eq!(budget.used(), 0);
+    assert_eq!(rig.read().len(), 50);
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND_BATCH]);
+}
+
+#[test]
+fn a_batch_is_taken_whole_and_the_in_flight_limit_holds_back_what_follows() {
+    let config = WireConfig {
+        max_in_flight: 2,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let first: Vec<Message> = (1..=4).map(query).collect();
+    let mut bytes = batch_frame(b"", &first);
+    bytes.extend_from_slice(&message_frame(&query(5)));
+    rig.send(&bytes);
+    // The limit is looked at between frames: all of the batch is with the
+    // gateway, and the frame behind it waits.
+    assert_eq!(rig.gateway.messages.len(), 4);
+    assert_eq!(rig.counts(), (4, 0));
+    for request in 1..=3 {
+        rig.deliver(request, answer(1));
+    }
+    assert_eq!(rig.counts(), (1, 0));
+    rig.drive();
+    assert_eq!(rig.gateway.messages.len(), 5);
+    assert_eq!(rig.counts(), (2, 0));
+    let replies: Vec<ClientEvent> = (1..=3)
+        .map(|request| reply_event(request, answer(1)))
+        .collect();
+    assert_eq!(rig.read(), replies);
+}
+
+#[test]
+fn a_pong_keeps_its_place_among_the_replies_gathered_after_a_batch() {
+    let mut rig = Rig::open(WireConfig::default());
+    for _ in 0..4 {
+        rig.gateway
+            .refuse
+            .push_back(Refusal::new(RefusalCode::Forbidden, "no"));
+    }
+    let mut bytes = batch_frame(b"", &[command(1), command(2)]);
+    bytes.extend_from_slice(&ping_frame(b"hi"));
+    bytes.extend_from_slice(&batch_frame(b"", &[command(3), command(4)]));
+    rig.send(&bytes);
+    let no = |request| reply_event(request, refused(RefusalCode::Forbidden, "no"));
+    assert_eq!(rig.read(), vec![no(1), no(2), pong(b"hi"), no(3), no(4)]);
+    assert_eq!(
+        rig.kinds,
+        vec![frame::OUTBOUND_BATCH, frame::PONG, frame::OUTBOUND_BATCH]
+    );
+}
+
+#[test]
+fn a_batch_of_replies_is_kept_to_64_kib_and_to_the_batch_limit() {
+    let mut rig = Rig::open(WireConfig::default());
+    let messages: Vec<Message> = (1..=100).map(query).collect();
+    rig.send(&batch_frame(b"", &messages));
+    for request in 1..=100 {
+        rig.deliver(request, answer(1000));
+    }
+    rig.drive();
+    assert_eq!(rig.read_all().len(), 100);
+    assert_eq!(
+        rig.kinds,
+        vec![frame::OUTBOUND_BATCH, frame::OUTBOUND_BATCH]
+    );
+    assert!(rig.largest <= 64 * 1024, "{}", rig.largest);
+    assert!(rig.largest > 60 * 1024, "{}", rig.largest);
+
+    let config = WireConfig {
+        max_batch_messages: 3,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = batch_frame(b"", &[query(1), query(2), query(3)]);
+    bytes.extend_from_slice(&batch_frame(b"", &[query(4), query(5), query(6)]));
+    bytes.extend_from_slice(&message_frame(&query(7)));
+    rig.send(&bytes);
+    for request in 1..=7 {
+        rig.deliver(request, answer(1));
+    }
+    rig.drive();
+    let replies: Vec<ClientEvent> = (1..=7)
+        .map(|request| reply_event(request, answer(1)))
+        .collect();
+    assert_eq!(rig.read(), replies);
+    assert_eq!(
+        rig.kinds,
+        vec![
+            frame::OUTBOUND_BATCH,
+            frame::OUTBOUND_BATCH,
+            frame::OUTBOUND
+        ]
+    );
+}
+
+#[test]
+fn pushes_are_gathered_too_and_a_client_too_slow_for_them_is_still_closed() {
+    let config = WireConfig {
+        max_pending_output: 2000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&batch_frame(b"", &[Message::subscribe(1, "topic")]));
+    let subscribed = Reply::Subscribed {
+        position: position(1),
+    };
+    rig.deliver(1, subscribed.clone());
+    rig.deliver(1, push(10));
+    rig.deliver(1, push(10));
+    rig.drive();
+    assert_eq!(
+        rig.read(),
+        vec![
+            reply_event(1, subscribed),
+            reply_event(1, push(10)),
+            reply_event(1, push(10)),
+        ]
+    );
+    assert_eq!(rig.kinds, vec![frame::OUTBOUND_BATCH]);
+
+    // The client reads nothing more. Pushes pile up, a turn at a time,
+    // until they leave more waiting than is allowed.
+    rig.client.set_window(100);
+    let mut pushes = 0;
+    while !rig.carrier.is_done() {
+        assert!(pushes < 100, "still open after {pushes} pushes");
+        rig.deliver(1, push(100));
+        pushes += 1;
+        if pushes % 4 == 0 {
+            rig.drive();
+        }
+    }
+    assert!(pushes > 10, "closed after {pushes} pushes");
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert_eq!(rig.carrier.next_timeout(), None);
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn a_batch_that_breaks_the_rules_gets_a_goaway_and_none_of_it_is_taken() {
+    let config = WireConfig {
+        max_frame: 2000,
+        max_batch_frame: 5000,
+        max_batch_messages: 4,
+        ..WireConfig::default()
+    };
+    let good = batch_frame(b"token", &[command(10), command(11)]);
+    let body = &good[HEADER_LEN..];
+    let mut missing = body.to_vec();
+    missing[0] = 3;
+    let mut short = body.to_vec();
+    short.pop();
+    let mut trailing = body.to_vec();
+    trailing.push(0);
+    let five: Vec<Message> = (10..15).map(command).collect();
+    let mut big = command(10);
+    big.payload = Bytes::from(vec![b'x'; 2000]);
+    let cases = [
+        (
+            raw_batch(b""),
+            "shorter than a count and a credential length",
+        ),
+        (
+            raw_batch(&[1, 0, 0]),
+            "shorter than a count and a credential length",
+        ),
+        (raw_batch(&[0, 0, 0, 0]), "it carries nothing"),
+        (
+            batch_frame(b"", &five),
+            "it carries 5 entries, more than the 4 allowed",
+        ),
+        (
+            raw_batch(&[1, 0, 100, 0, b'x']),
+            "shorter than its credential",
+        ),
+        (raw_batch(&missing), "entry 2 of 3 is missing its length"),
+        (raw_batch(&short), "entry 1 of 2 is cut short"),
+        (
+            raw_batch(&trailing),
+            "trailing bytes after the last entry: 1",
+        ),
+        (
+            raw_batch(&[1, 0, 0, 0, 0]),
+            "entry 0 is 0 bytes; an entry is 1 to 1999 bytes",
+        ),
+        (
+            batch_frame(b"", &[big]),
+            " bytes; an entry is 1 to 1999 bytes",
+        ),
+        (raw_batch(&[1, 0, 0, 0, 3, 0xff, 0xff, 0xff]), "message 0: "),
+    ];
+    for (bytes, expected) in cases {
+        let mut rig = Rig::open(config.clone());
+        // A good request and a ping go first, then the bad batch, then a
+        // request that must not be looked at.
+        let mut stream = message_frame(&command(1));
+        stream.extend_from_slice(&ping_frame(b"hi"));
+        stream.extend_from_slice(&bytes);
+        stream.extend_from_slice(&message_frame(&command(2)));
+        rig.send(&stream);
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert_eq!(before, vec![pong(b"hi")], "{expected}");
+        assert!(detail.starts_with("bad MESSAGE_BATCH frame: "), "{detail}");
+        assert!(detail.contains(expected), "{detail}");
+        assert_eq!(rig.gateway.messages, vec![command(1)], "{expected}");
+    }
+
+    // A batch over the frame limit is refused from its header alone, and a
+    // client does not send batches of replies.
+    let cases = [
+        (
+            header(5001, frame::MESSAGE_BATCH),
+            "frame of type 6 has length 5001, over the limit of 5000",
+        ),
+        (header(1, frame::OUTBOUND_BATCH), "unknown frame type 7"),
+    ];
+    for (bytes, expected) in cases {
+        let mut rig = Rig::open(config.clone());
+        rig.send(&bytes);
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(before.is_empty(), "{expected}");
+        assert_eq!(detail, expected);
+        assert!(rig.gateway.messages.is_empty(), "{expected}");
+    }
+}
+
+#[test]
+fn every_truncation_of_a_batch_gets_a_goaway_and_none_of_it_is_taken() {
+    let mut first = command(1).with_idem(IdemKey(3)).with_credential("own");
+    first.after = Some(position(8));
+    let messages = vec![first, query(2), Message::subscribe(3, "topic")];
+    let whole = batch_frame(b"shared", &messages);
+    let body = &whole[HEADER_LEN..];
+    // A frame whose length leaves out the end of the batch.
+    for cut in 0..body.len() {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&raw_batch(&body[..cut]));
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(before.is_empty(), "cut {cut}");
+        assert!(
+            detail.starts_with("bad MESSAGE_BATCH frame"),
+            "cut {cut}: {detail}"
+        );
+        assert!(rig.gateway.messages.is_empty(), "cut {cut}");
+    }
+    // A stream that ends inside the frame.
+    for cut in 1..whole.len() {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&whole[..cut]);
+        assert!(rig.gateway.messages.is_empty(), "cut {cut}");
+        rig.client.finish(S).unwrap();
+        rig.drive();
+        let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+        assert!(before.is_empty(), "cut {cut}");
+        assert_eq!(detail, "the stream ended inside a frame", "cut {cut}");
+        assert!(rig.gateway.messages.is_empty(), "cut {cut}");
+    }
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&whole);
+    assert_eq!(rig.gateway.messages.len(), 3);
+}
+
+#[test]
+fn a_client_codec_that_sends_batches_and_the_server_side_understand_each_other() {
+    let mut rig = Rig::new(WireConfig::default());
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    codec.set_credential("token");
+    let mut first = vec![
+        Message::command(0, "deposit", "acct-1", "100").with_idem(IdemKey(7)),
+        Message::query(0, "balance", "acct-1", ""),
+        Message::subscribe(0, "room-9"),
+    ];
+    codec.request_batch(&mut first).unwrap();
+    let mut second = vec![Message::signal(0, "typing", "room-9", "x").with_credential("other")];
+    codec.request_batch(&mut second).unwrap();
+    let ids: Vec<RequestId> = first.iter().chain(&second).map(|m| m.request).collect();
+    while !codec.output().is_empty() {
+        let n = codec.output().len().min(7);
+        let piece = codec.output()[..n].to_vec();
+        codec.advance(n);
+        rig.send(&piece);
+    }
+    let taken: Vec<(Kind, RequestId, &[u8])> = rig
+        .gateway
+        .messages
+        .iter()
+        .map(|message| (message.kind, message.request, &message.credential[..]))
+        .collect();
+    assert_eq!(
+        taken,
+        vec![
+            (Kind::Command, ids[0], &b"token"[..]),
+            (Kind::Query, ids[1], &b"token"[..]),
+            (Kind::Subscribe, ids[2], &b"token"[..]),
+            (Kind::Signal, ids[3], &b"other"[..]),
+        ]
+    );
+    assert_eq!(rig.gateway.messages[0].idem, Some(IdemKey(7)));
+    assert_eq!(rig.counts(), (4, 1));
+
+    // The answers in another order, with a push among them, all in one
+    // turn.
+    let replies = vec![
+        (
+            ids[2],
+            Reply::Subscribed {
+                position: position(10),
+            },
+        ),
+        (ids[3], Reply::Signalled),
+        (
+            ids[2],
+            Reply::Push {
+                topic: "room-9".into(),
+                position: position(11),
+                body: "hi".into(),
+            },
+        ),
+        (
+            ids[1],
+            Reply::Answer {
+                position: position(10),
+                body: "100".into(),
+            },
+        ),
+        (
+            ids[0],
+            Reply::Accepted {
+                position: position(12),
+                body: "ok".into(),
+            },
+        ),
+    ];
+    for (request, reply) in &replies {
+        rig.deliver(*request, reply.clone());
+    }
+    // The owner drives the carrier once the turn's replies are delivered,
+    // as `next_timeout` asks.
+    assert_eq!(rig.carrier.next_timeout(), Some(0));
+    rig.drive();
+    let events = receive_all(&mut rig, &mut codec);
+    let expected: Vec<ClientEvent> = replies
+        .into_iter()
+        .map(|(request, reply)| reply_event(request, reply))
+        .collect();
+    assert_eq!(events, expected);
+    assert_eq!(codec.pending(), 0);
+    assert_eq!(rig.counts(), (0, 1));
+}
+
+/// A stream with batches among other frames.
+fn batch_stream() -> Vec<u8> {
+    let mut bytes = PREFACE.to_vec();
+    let first = [
+        command(1),
+        query(2).with_credential("own"),
+        Message::subscribe(3, "topic"),
+    ];
+    bytes.extend_from_slice(&batch_frame(b"token", &first));
+    frame::put_ping(&mut bytes, b"a").unwrap();
+    bytes.extend_from_slice(&message_frame(&command(4)));
+    bytes.extend_from_slice(&batch_frame(b"", &[query(5)]));
+    let second = [
+        Message::unsubscribe(3, "topic"),
+        Message::subscribe(6, "other"),
+        Message::signal(7, "typing", "room", "x"),
+    ];
+    bytes.extend_from_slice(&batch_frame(b"t", &second));
+    bytes
+}
+
+/// A message to put in a batch, and the bytes of its entry.
+fn some_message(rng: &mut Rng) -> Vec<u8> {
+    let request = rng.below(12) as RequestId;
+    let message = match rng.below(5) {
+        0 => command(request),
+        1 => query(request),
+        2 => Message::subscribe(request, format!("topic-{}", rng.below(6))),
+        3 => Message::unsubscribe(request, "topic-1"),
+        _ => Message::signal(request, "typing", "room", ""),
+    };
+    message_frame(&message)[HEADER_LEN..].to_vec()
+}
+
+#[test]
+fn garbage_in_and_around_batches_never_panics_and_always_ends() {
+    let config = WireConfig {
+        max_frame: 1024,
+        max_blob_frame: 2048,
+        max_batch_frame: 2048,
+        max_batch_messages: 8,
+        max_in_flight: 8,
+        max_subscriptions: 4,
+        max_pending_output: 4096,
+        ..WireConfig::default()
+    };
+    let sample = batch_stream();
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..1500 {
+        let mut bytes = match round % 3 {
+            // A valid stream with some bytes changed.
+            0 => {
+                let mut bytes = sample[PREFACE.len()..].to_vec();
+                for _ in 0..1 + rng.below(4) {
+                    let at = rng.below(bytes.len());
+                    bytes[at] = rng.next() as u8;
+                }
+                bytes
+            }
+            // Batches with a count and a credential, and noise for the
+            // rest.
+            1 => {
+                let mut bytes = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let mut body = vec![rng.below(10) as u8, 0, rng.below(4) as u8, 0];
+                    body.extend((0..rng.below(120)).map(|_| rng.next() as u8));
+                    bytes.extend_from_slice(&raw_batch(&body));
+                }
+                bytes
+            }
+            // Batches laid out as they should be, mostly of messages and
+            // now and then of noise.
+            _ => {
+                let mut bytes = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    let count = 1 + rng.below(10);
+                    let mut body = vec![count as u8, 0, 0, 0];
+                    for _ in 0..count {
+                        let entry = if rng.below(8) == 0 {
+                            (0..rng.below(40)).map(|_| rng.next() as u8).collect()
+                        } else {
+                            some_message(&mut rng)
+                        };
+                        body.push(entry.len() as u8);
+                        body.extend_from_slice(&entry);
+                    }
+                    bytes.extend_from_slice(&raw_batch(&body));
+                }
+                bytes
+            }
+        };
+        if round % 7 == 0 {
+            bytes.truncate(rng.below(bytes.len() + 1));
+        }
+
+        let mut rig = Rig::new(config.clone());
+        rig.send(&PREFACE);
+        let mut rest = &bytes[..];
+        while !rest.is_empty() && !rig.carrier.is_done() {
+            let (piece, more) = rest.split_at(1 + rng.below(rest.len()));
+            rest = more;
+            rig.send(piece);
+            // A batch can take the requests in flight past the limit by all
+            // but one of its messages.
+            assert!(rig.carrier.in_flight() <= 8 + 7, "round {round}");
+            assert!(rig.carrier.subscriptions() <= 4, "round {round}");
+            assert!(rig.carrier.pending_output() <= 4096 + 2048, "round {round}");
+            if rng.below(3) == 0 {
+                rig.refuse_everything();
+            }
+        }
+        // Whatever came, once the client ends its side and the gateway has
+        // answered, the carrier finishes.
+        if !rig.carrier.is_done() {
+            rig.client.finish(S).unwrap();
+            rig.drive();
+        }
+        for _ in 0..4 {
+            rig.refuse_everything();
+            rig.read_all();
+        }
+        assert!(rig.carrier.is_done(), "round {round}: {bytes:?}");
+        assert_eq!(rig.carrier.in_flight(), 0);
+        assert_eq!(rig.carrier.pending_output(), 0);
+        assert_eq!(rig.carrier.next_timeout(), None);
+    }
 }

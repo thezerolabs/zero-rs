@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply,
-    RequestId, StreamError, StreamId, StreamKind,
+    RequestId, SharedCredential, StreamError, StreamId, StreamKind,
 };
 
 use crate::PREFACE;
@@ -31,6 +31,14 @@ const READ_CHUNK: usize = 16 * 1024;
 /// How much room the output buffer keeps once it has been emptied.
 const KEEP_OUTPUT: usize = 64 * 1024;
 
+/// The most an `OUTBOUND_BATCH` the carrier gathers may be, as the value of
+/// its length field, unless the batch frame limit is lower.
+const BATCH_BYTES: usize = 64 * 1024;
+
+/// The most replies and pushes the carrier gathers in one `OUTBOUND_BATCH`,
+/// unless the limit on a batch's messages is lower.
+const BATCH_ENTRIES: usize = 4096;
+
 /// Why a connection is closed when the server's budget for what
 /// connections hold has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
@@ -47,6 +55,15 @@ enum Phase {
     Closing,
     /// Finished.
     Done,
+}
+
+/// The last frame queued, while what follows it may still be gathered into
+/// it: from `start` up to `end` in the output buffer, and not offered to the
+/// connection yet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Joinable {
+    start: usize,
+    end: usize,
 }
 
 /// A subscription the carrier keeps count of.
@@ -76,11 +93,31 @@ enum Sub {
 ///
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
+///
+/// # Batches
+///
+/// The messages of a `MESSAGE_BATCH` are handed to the gateway one by one,
+/// with the batch's shared credential (see [`Dispatch::submit_shared`]), and
+/// each is answered on its own. Once a client has sent a batch, the carrier
+/// gathers what it has for the client into `OUTBOUND_BATCH` frames, of up to
+/// 64 KiB and 4096 replies and pushes. To give replies delivered one after
+/// another the chance to go together, a delivery to such a client does not
+/// send at once: [`Carrier::next_timeout`] asks to be driven straight away,
+/// and the drive sends. A client that has sent no batch is sent `OUTBOUND`
+/// frames as they come, as before batches existed.
 pub struct WireCarrier {
     config: WireConfig,
     limits: FrameLimits,
     max_in_flight: usize,
     max_pending: usize,
+    /// The most an `OUTBOUND_BATCH` may be, as its length field, and how many
+    /// replies and pushes it may hold.
+    batch_bytes: usize,
+    batch_entries: usize,
+    /// The client has sent a `MESSAGE_BATCH`, so it reads `OUTBOUND_BATCH`.
+    batching: bool,
+    /// The frame that what is queued next may be gathered into.
+    joinable: Option<Joinable>,
     phase: Phase,
     /// Whether the carrier has been called yet, which is when it first
     /// learns the time.
@@ -123,6 +160,10 @@ impl WireCarrier {
             limits,
             max_in_flight: config.max_in_flight.max(1),
             max_pending: config.max_pending_output.max(1),
+            batch_bytes: BATCH_BYTES.min(limits.max_batch_frame),
+            batch_entries: BATCH_ENTRIES.min(limits.max_batch),
+            batching: false,
+            joinable: None,
             config,
             phase: Phase::Preface,
             started: false,
@@ -263,6 +304,9 @@ impl WireCarrier {
     /// Offers queued output to the connection. An error means the stream can
     /// no longer be written to.
     fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> Result<(), StreamError> {
+        // What is offered may be taken in part, and what is left moves, so
+        // nothing queued from here on is gathered into it.
+        self.joinable = None;
         let mut progress = false;
         if !self.write_blocked && self.sent < self.out.len() {
             let offered = self.out.len() - self.sent;
@@ -398,7 +442,9 @@ impl WireCarrier {
     fn on_frame(&mut self, frame: Frame, early: bool, gateway: &mut dyn Dispatch, now: Nanos) {
         // A frame starts the idle clock afresh: see `settle`.
         self.idle_at = None;
-        let frame = match ClientFrame::parse(frame) {
+        // A batch is decoded whole before any of it is taken, so a batch
+        // that breaks the protocol is not taken in part.
+        let frame = match ClientFrame::parse_with(frame, &self.limits) {
             Ok(frame) => frame,
             Err(error) => {
                 self.fail(&error, now);
@@ -406,29 +452,16 @@ impl WireCarrier {
             }
         };
         match frame {
-            ClientFrame::Message(mut message) => {
-                message.early = early;
-                let request = message.request;
-                let subscribe = message.kind == Kind::Subscribe;
-                if subscribe
-                    && self.subs.len() >= self.config.max_subscriptions
-                    && !self.subs.contains_key(&request)
-                {
-                    let detail = format!(
-                        "the connection already has {} subscriptions, the most allowed",
-                        self.subs.len()
-                    );
-                    self.refuse(request, Refusal::new(RefusalCode::RateLimited, detail));
-                    return;
-                }
-                match gateway.submit(message) {
-                    Ok(()) => {
-                        self.in_flight += 1;
-                        if subscribe {
-                            self.subs.entry(request).or_insert(Sub::Pending);
-                        }
-                    }
-                    Err(refusal) => self.refuse(request, refusal),
+            ClientFrame::Message(message) => self.take_message(message, early, None, gateway),
+            ClientFrame::MessageBatch {
+                credential,
+                messages,
+            } => {
+                // The client reads batches from now on.
+                self.batching = true;
+                let mut shared = SharedCredential::new(credential);
+                for message in messages {
+                    self.take_message(message, early, Some(&mut shared), gateway);
                 }
             }
             ClientFrame::StoreBlob {
@@ -462,6 +495,45 @@ impl WireCarrier {
         }
     }
 
+    /// Hands one message to the gateway, with the shared credential of the
+    /// batch it came in if it came in one, and answers it if it is refused.
+    /// `early` says whether it may have arrived as early data.
+    fn take_message(
+        &mut self,
+        mut message: Message,
+        early: bool,
+        shared: Option<&mut SharedCredential>,
+        gateway: &mut dyn Dispatch,
+    ) {
+        message.early = early;
+        let request = message.request;
+        let subscribe = message.kind == Kind::Subscribe;
+        if subscribe
+            && self.subs.len() >= self.config.max_subscriptions
+            && !self.subs.contains_key(&request)
+        {
+            let detail = format!(
+                "the connection already has {} subscriptions, the most allowed",
+                self.subs.len()
+            );
+            self.refuse(request, Refusal::new(RefusalCode::RateLimited, detail));
+            return;
+        }
+        let taken = match shared {
+            Some(shared) => gateway.submit_shared(message, shared),
+            None => gateway.submit(message),
+        };
+        match taken {
+            Ok(()) => {
+                self.in_flight += 1;
+                if subscribe {
+                    self.subs.entry(request).or_insert(Sub::Pending);
+                }
+            }
+            Err(refusal) => self.refuse(request, refusal),
+        }
+    }
+
     /// Queues the answer to a request the gateway would not take.
     fn refuse(&mut self, request: RequestId, refusal: Refusal) {
         self.queue(&Outbound {
@@ -474,6 +546,7 @@ impl WireCarrier {
     /// a refusal that says so, since the client is waiting for an answer.
     fn queue(&mut self, outbound: &Outbound) {
         let max = self.limits.max_outbound();
+        let at = self.out.len();
         if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {
             let detail = format!("the reply does not fit a frame: {error}");
             let refused = Outbound {
@@ -484,6 +557,37 @@ impl WireCarrier {
             // of this size needs.
             let _ = frame::put_outbound(&mut self.out, &refused, max);
         }
+        self.join(at);
+    }
+
+    /// For a client that reads batches: gathers the `OUTBOUND` frame just
+    /// queued at `at` into the frame queued before it, if that is right
+    /// before it, not offered to the connection yet, and has room. Otherwise
+    /// the new frame is the one the next may be gathered into.
+    fn join(&mut self, at: usize) {
+        if !self.batching || at >= self.out.len() {
+            return;
+        }
+        if let Some(Joinable { start, end }) = self.joinable
+            && end == at
+            && frame::join_outbound(
+                &mut self.out,
+                start,
+                at,
+                self.batch_bytes,
+                self.batch_entries,
+            )
+        {
+            self.joinable = Some(Joinable {
+                start,
+                end: self.out.len(),
+            });
+            return;
+        }
+        self.joinable = Some(Joinable {
+            start: at,
+            end: self.out.len(),
+        });
     }
 
     /// Keeps count of requests and subscriptions as a reply goes out.
@@ -636,6 +740,7 @@ impl WireCarrier {
         self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
         self.subs = BTreeMap::new();
         self.in_flight = 0;
+        self.joinable = None;
         self.preface_at = None;
         self.idle_at = None;
         self.stall_at = None;
@@ -696,15 +801,29 @@ impl Carrier for WireCarrier {
         let push = matches!(out.reply, Reply::Push { .. });
         if push {
             let max = self.limits.max_outbound();
-            if let Err(error) = frame::put_outbound(&mut self.out, &out, max) {
-                // A push that cannot be sent leaves a gap in a subscription
-                // that the client could not see. The connection ends rather
-                // than hide it.
-                let detail = format!("a push does not fit a frame: {error}");
-                self.begin_closing(RefusalCode::TooLarge, &detail, now);
+            let at = self.out.len();
+            match frame::put_outbound(&mut self.out, &out, max) {
+                Ok(()) => self.join(at),
+                Err(error) => {
+                    // A push that cannot be sent leaves a gap in a
+                    // subscription that the client could not see. The
+                    // connection ends rather than hide it.
+                    let detail = format!("a push does not fit a frame: {error}");
+                    self.begin_closing(RefusalCode::TooLarge, &detail, now);
+                }
             }
         } else {
             self.queue(&out);
+        }
+        if self.joinable.is_some()
+            && self.phase == Phase::Open
+            && self.pending_output() <= self.max_pending
+        {
+            // More may be delivered before the owner drives the carrier,
+            // which `next_timeout` asks for at once, and it goes out with
+            // this. What is queued is held, so it is charged.
+            self.charge_held(conn, gateway, now);
+            return;
         }
         self.pump(conn, gateway, now);
         if push && self.phase == Phase::Open && self.pending_output() > self.max_pending {
@@ -716,8 +835,9 @@ impl Carrier for WireCarrier {
         if self.phase == Phase::Done {
             return None;
         }
-        if !self.started {
-            // Ask to be driven at once, to learn the time.
+        if !self.started || self.joinable.is_some() {
+            // Ask to be driven at once: to learn the time, or to send what
+            // has been gathered for the client.
             return Some(0);
         }
         [

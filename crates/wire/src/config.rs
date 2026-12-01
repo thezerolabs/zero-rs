@@ -2,7 +2,10 @@
 
 use zr_core::Nanos;
 
-use crate::frame::{DEFAULT_MAX_BLOB_FRAME, DEFAULT_MAX_FRAME, FrameLimits};
+use crate::frame::{
+    DEFAULT_MAX_BATCH, DEFAULT_MAX_BATCH_FRAME, DEFAULT_MAX_BLOB_FRAME, DEFAULT_MAX_FRAME,
+    FrameLimits, MAX_BATCH,
+};
 
 const SECOND: Nanos = 1_000_000_000;
 
@@ -26,10 +29,29 @@ pub struct WireConfig {
     /// frame the carrier sends. A reply that would need a larger one is
     /// replaced by a refusal with the code `TooLarge`.
     pub max_blob_frame: usize,
+    /// The largest `MESSAGE_BATCH` frame accepted, as the value of its
+    /// length field. A larger frame ends the connection with a `GOAWAY`.
+    /// Never taken to be less than 1024.
+    ///
+    /// It is also the most an `OUTBOUND_BATCH` from the carrier may be,
+    /// though the carrier gathers no more than 64 KiB in one.
+    pub max_batch_frame: usize,
+    /// The most messages a `MESSAGE_BATCH` may carry. A batch with more, or
+    /// with none, ends the connection with a `GOAWAY`. Never taken to be
+    /// less than 1, or more than 65,535, the most a batch's count can say.
+    ///
+    /// It is also the most replies and pushes the carrier gathers in one
+    /// `OUTBOUND_BATCH`, up to 4096.
+    pub max_batch_messages: usize,
     /// The most requests that may be with the gateway at once. When that
     /// many are waiting for their replies, the carrier stops reading the
     /// connection until one is answered, which holds the client back. Never
     /// taken to be less than 1.
+    ///
+    /// The carrier looks between frames, and hands the gateway every message
+    /// of a batch, so a batch can take the count past this by up to
+    /// [`max_batch_messages`](Self::max_batch_messages) less one. The
+    /// gateway's own limit still holds for each message.
     pub max_in_flight: usize,
     /// The most subscriptions the connection may have open or be asking for.
     /// A subscribe beyond that is refused with the code `RateLimited` and
@@ -59,7 +81,8 @@ pub struct WireConfig {
 
 impl Default for WireConfig {
     /// Frames of 1 MiB plus 64 bytes, blob frames of 16 MiB plus 65,599
-    /// bytes (room for the longest credential),
+    /// bytes (room for the longest credential), batch frames of 4 MiB plus
+    /// 64 bytes with at most 4096 messages,
     /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
     /// 60 seconds idle, 5 seconds for the preface and 30 seconds for stalled
     /// output.
@@ -67,6 +90,8 @@ impl Default for WireConfig {
         WireConfig {
             max_frame: DEFAULT_MAX_FRAME,
             max_blob_frame: DEFAULT_MAX_BLOB_FRAME,
+            max_batch_frame: DEFAULT_MAX_BATCH_FRAME,
+            max_batch_messages: DEFAULT_MAX_BATCH,
             max_in_flight: 1024,
             max_subscriptions: 1024,
             max_pending_output: 4 * 1024 * 1024,
@@ -83,6 +108,8 @@ impl WireConfig {
         FrameLimits {
             max_frame: self.max_frame.max(MIN_FRAME_LIMIT),
             max_blob_frame: self.max_blob_frame.max(MIN_FRAME_LIMIT),
+            max_batch_frame: self.max_batch_frame.max(MIN_FRAME_LIMIT),
+            max_batch: self.max_batch_messages.clamp(1, MAX_BATCH),
         }
     }
 }
@@ -96,6 +123,8 @@ mod tests {
         let config = WireConfig::default();
         assert_eq!(config.max_frame, 1024 * 1024 + 64);
         assert_eq!(config.max_blob_frame, 16 * 1024 * 1024 + 65_599);
+        assert_eq!(config.max_batch_frame, 4 * 1024 * 1024 + 64);
+        assert_eq!(config.max_batch_messages, 4096);
         assert_eq!(config.max_in_flight, 1024);
         assert_eq!(config.max_subscriptions, 1024);
         assert_eq!(config.max_pending_output, 4 * 1024 * 1024);
@@ -116,8 +145,26 @@ mod tests {
             config.limits(),
             FrameLimits {
                 max_frame: 1024,
-                max_blob_frame: 1024
+                max_blob_frame: 1024,
+                max_batch_frame: DEFAULT_MAX_BATCH_FRAME,
+                max_batch: DEFAULT_MAX_BATCH,
             }
         );
+    }
+
+    #[test]
+    fn batch_limits_have_a_floor_and_a_ceiling() {
+        let config = WireConfig {
+            max_batch_frame: 3,
+            max_batch_messages: 0,
+            ..WireConfig::default()
+        };
+        let limits = config.limits();
+        assert_eq!((limits.max_batch_frame, limits.max_batch), (1024, 1));
+        let config = WireConfig {
+            max_batch_messages: 100_000,
+            ..WireConfig::default()
+        };
+        assert_eq!(config.limits().max_batch, 65_535);
     }
 }
