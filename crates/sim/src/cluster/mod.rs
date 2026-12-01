@@ -1286,6 +1286,29 @@ impl ClusterWorld {
         chosen
     }
 
+    /// The replica a client asks: most often the primary of the highest
+    /// view, often any replica that takes itself for a primary, which may
+    /// be one the group has left behind without its knowing, and now and
+    /// then any replica at all.
+    fn client_target(&mut self) -> Option<usize> {
+        let up: Vec<usize> = (0..self.n).filter(|&i| self.reachable(i)).collect();
+        let leaders: Vec<usize> = up
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.nodes[i]
+                    .replica
+                    .as_ref()
+                    .is_some_and(|r| r.role() == Role::Primary)
+            })
+            .collect();
+        match self.rng.below(10) {
+            0..=4 => self.primary().or_else(|| self.pick(&up)),
+            5..=7 if !leaders.is_empty() => self.pick(&leaders),
+            _ => self.pick(&up),
+        }
+    }
+
     fn pick(&mut self, among: &[usize]) -> Option<usize> {
         if among.is_empty() {
             return None;
@@ -1301,24 +1324,15 @@ impl ClusterWorld {
             .range(plan.advance.0, plan.advance.1.max(plan.advance.0));
         self.advance(dt);
 
-        let up: Vec<usize> = (0..self.n).filter(|&i| self.reachable(i)).collect();
-        if self.rng.chance(plan.write.0, plan.write.1) {
-            let target = match self.primary() {
-                Some(p) if self.rng.chance(4, 5) => Some(p),
-                _ => self.pick(&up),
-            };
-            if let Some(i) = target {
-                let _ = self.write(i);
-            }
+        if self.rng.chance(plan.write.0, plan.write.1)
+            && let Some(i) = self.client_target()
+        {
+            let _ = self.write(i);
         }
-        if self.rng.chance(plan.read.0, plan.read.1) {
-            let target = match self.primary() {
-                Some(p) if self.rng.chance(4, 5) => Some(p),
-                _ => self.pick(&up),
-            };
-            if let Some(i) = target {
-                let _ = self.read(i);
-            }
+        if self.rng.chance(plan.read.0, plan.read.1)
+            && let Some(i) = self.client_target()
+        {
+            let _ = self.read(i);
         }
 
         let running: Vec<usize> = (0..self.n)
@@ -1349,6 +1363,7 @@ impl ClusterWorld {
         }
 
         if self.rng.chance(plan.stall.0, plan.stall.1) {
+            let up: Vec<usize> = (0..self.n).filter(|&i| self.reachable(i)).collect();
             let target = match self.primary() {
                 Some(p) if self.rng.chance(1, 2) => Some(p),
                 _ => self.pick(&up),
