@@ -9,8 +9,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use zr_base::SmallBytes;
-use zr_core::{App, PartitionId, Refusal, RefusalCode};
-use zr_engine::Outcome;
+use zr_core::{App, Lsn, PartitionId, Refusal, RefusalCode};
+use zr_engine::{Delivery, Outcome};
 
 use crate::request::{Request, Token};
 use crate::shared::Shared;
@@ -88,6 +88,28 @@ impl<A: App> Stream<A> {
         Offer::Taken
     }
 
+    /// Offers an item a subscription catches up on. It is taken only while
+    /// the stream is less than half full, so that the items published while
+    /// the subscriber catches up find room when they follow.
+    pub(crate) fn offer_early(&self, outcome: Outcome<A>) -> Delivery {
+        if self.gone.load(Ordering::Relaxed) {
+            return Delivery::Gone;
+        }
+        let waker = {
+            let mut state = self.lock();
+            if state.ended {
+                return Delivery::Gone;
+            }
+            if state.items.len() >= (self.cap / 2).max(1) {
+                return Delivery::Full;
+            }
+            state.items.push_back(outcome);
+            state.waker.take()
+        };
+        self.wake(waker);
+        Delivery::Taken
+    }
+
     /// Ends the stream with one last item, whatever room there is.
     pub(crate) fn end(&self, outcome: Outcome<A>) {
         let waker = {
@@ -123,12 +145,15 @@ impl<A: App> Drop for StreamTx<A> {
 ///
 /// The first item is [`Outcome::Subscribed`], or [`Outcome::Refused`] if the
 /// subscription could not be made. Then come [`Outcome::Push`] items in the
-/// order they were published. The subscription ends with
-/// [`Outcome::Lagged`] if the subscriber read too slowly and items had to be
-/// dropped, or [`Outcome::Ended`] if the partition stopped; after that
-/// nothing more arrives.
+/// order they were published: for a subscription made with
+/// [`Handle::subscribe_after`](crate::Handle::subscribe_after), first those
+/// published after the position it asked for, read from the log. The
+/// subscription ends with [`Outcome::Lagged`] if the subscriber read too
+/// slowly and items had to be dropped, or the log no longer held what it
+/// was to catch up from, or [`Outcome::Ended`] if the partition stopped;
+/// after that nothing more arrives.
 ///
-/// Dropping the subscription ends it.
+/// Dropping the subscription ends it, and stops its catching up.
 pub struct Subscription<A: App> {
     stream: Arc<Stream<A>>,
     token: Option<Arc<StreamTx<A>>>,
@@ -138,7 +163,11 @@ pub struct Subscription<A: App> {
 }
 
 impl<A: App> Subscription<A> {
-    pub(crate) fn open(shared: &Arc<Shared<A>>, key: SmallBytes) -> Subscription<A> {
+    pub(crate) fn open(
+        shared: &Arc<Shared<A>>,
+        key: SmallBytes,
+        after: Option<Lsn>,
+    ) -> Subscription<A> {
         let stream = Arc::new(Stream::new(shared.cfg.subscription_buffer));
         let token = Arc::new(StreamTx {
             stream: stream.clone(),
@@ -147,6 +176,7 @@ impl<A: App> Subscription<A> {
         let request = Request::Subscribe {
             to: Token::Stream(token.clone()),
             key: key.clone(),
+            after,
         };
         let token = match shared.send(partition, request) {
             Ok(()) => Some(token),
@@ -161,6 +191,23 @@ impl<A: App> Subscription<A> {
             token,
             shared: shared.clone(),
             partition,
+            key,
+        }
+    }
+
+    /// A subscription that was refused before it was asked for.
+    pub(crate) fn refused(
+        shared: &Arc<Shared<A>>,
+        key: SmallBytes,
+        refusal: Refusal,
+    ) -> Subscription<A> {
+        let stream = Arc::new(Stream::new(1));
+        stream.end(Outcome::Refused(refusal));
+        Subscription {
+            stream,
+            token: None,
+            shared: shared.clone(),
+            partition: shared.partition_of(&key),
             key,
         }
     }

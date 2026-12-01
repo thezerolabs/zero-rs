@@ -89,6 +89,8 @@ pub(crate) enum Request<A: App> {
     Subscribe {
         to: Token<A>,
         key: SmallBytes,
+        /// Catch up from the log on everything after this position first.
+        after: Option<Lsn>,
     },
     Unsubscribe {
         to: Token<A>,

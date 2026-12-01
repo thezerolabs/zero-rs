@@ -1,13 +1,15 @@
-//! Follower threads: snapshots, views and sinks, all reading the log behind
-//! the partition cores.
+//! Follower threads: snapshots, views, sinks and subscriptions catching up,
+//! all reading the log behind the partition cores.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use zr_core::{App, Lsn, PartitionId};
-use zr_engine::{EngineError, Follower, Replica};
+use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
+use crate::catchup::deliver;
+use crate::request::Token;
 use crate::shared::Shared;
 
 /// How long a follower that failed waits before it tries again.
@@ -22,21 +24,68 @@ pub(crate) struct PartFollowers<A: App> {
     /// How far the log has been released.
     pub(crate) released: Lsn,
     pub(crate) retry_at: Option<Instant>,
+    /// Subscriptions catching up. They do not hold the log back: one whose
+    /// history is released before it is read lags (DX0306).
+    catch_up: CatchUpFollower<Token<A>>,
+    /// Edges given an item of a catch-up, to wake.
+    touched: Vec<u32>,
 }
 
 impl<A: App> PartFollowers<A> {
-    pub(crate) fn new(partition: PartitionId) -> PartFollowers<A> {
+    pub(crate) fn new(
+        partition: PartitionId,
+        catch_up: CatchUpFollower<Token<A>>,
+    ) -> PartFollowers<A> {
         PartFollowers {
             partition,
             replica: None,
             others: Vec::new(),
             released: Lsn::ZERO,
             retry_at: None,
+            catch_up,
+            touched: Vec::new(),
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.replica.is_none() && self.others.is_empty()
+    /// Whether it has followers that look at the log on their own, as
+    /// opposed to only catching subscriptions up when asked to.
+    fn has_followers(&self) -> bool {
+        self.replica.is_some() || !self.others.is_empty()
+    }
+
+    /// One bounded round of catching subscriptions up: takes the parts the
+    /// partition has handed over, hands their items to the subscribers, and
+    /// reports the parts that are over. Returns whether anything happened.
+    fn catch_up(&mut self, shared: &Shared<A>) -> bool {
+        let link = &shared.parts[self.partition as usize].catch_up;
+        let mut progress = false;
+        for part in link.take_parts() {
+            self.catch_up.add(part);
+            progress = true;
+        }
+        if self.catch_up.is_empty() {
+            return progress;
+        }
+        let touched = &mut self.touched;
+        progress |= self
+            .catch_up
+            .step(&*shared.app, &mut |token, key, position, body| {
+                deliver(shared, token, key, position, body, touched)
+            });
+        for edge in self.touched.drain(..) {
+            if let Some(port) = shared.edge(edge) {
+                port.wake();
+            }
+        }
+        let mut reported = false;
+        while let Some(report) = self.catch_up.take_done() {
+            link.report(report);
+            reported = true;
+        }
+        if reported {
+            shared.parts[self.partition as usize].wake();
+        }
+        progress
     }
 
     fn note(&self, shared: &Shared<A>, name: &str, result: &Result<bool, EngineError>) {
@@ -122,12 +171,21 @@ impl<A: App> PartFollowers<A> {
 
 /// The body of a follower thread.
 pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A>>) {
+    for part in &parts {
+        let _ = shared.parts[part.partition as usize]
+            .catch_up
+            .follower
+            .set(std::thread::current());
+    }
     let mut deadline = None;
     loop {
         let stopping = shared.workers_stop.load(Ordering::SeqCst);
         let now = Instant::now();
         let mut progress = false;
         for part in &mut parts {
+            // A follower that failed and waits to try again holds up no
+            // subscriber.
+            progress |= part.catch_up(&shared);
             if !stopping && part.retry_at.is_some_and(|at| now < at) {
                 continue;
             }
@@ -143,7 +201,16 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             continue;
         }
         if !progress {
-            std::thread::park_timeout(shared.cfg.follower_idle);
+            let looking = parts
+                .iter()
+                .any(|part| part.has_followers() || !part.catch_up.is_empty());
+            if looking {
+                std::thread::park_timeout(shared.cfg.follower_idle);
+            } else {
+                // Nothing reads the log until a partition hands over a part
+                // of a catch-up, and it wakes this thread when it does.
+                std::thread::park();
+            }
         }
     }
     for part in &mut parts {

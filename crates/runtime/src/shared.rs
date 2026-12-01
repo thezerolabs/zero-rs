@@ -10,6 +10,7 @@ use zr_engine::{BlobPins, SharedView};
 use zr_io::{Clock, Doorbell};
 
 use crate::blob::{BlobJob, BlobShared};
+use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs};
 use crate::request::Request;
@@ -41,6 +42,9 @@ pub(crate) struct PartShared<A: App> {
     /// Requests refused because the queue was full. Senders write it, so it
     /// has a line of its own too.
     pub(crate) queue_refused: CachePadded<AtomicU64>,
+    /// Subscriptions catching up from the log, on their way to the follower
+    /// thread and back.
+    pub(crate) catch_up: CatchUpLink<A>,
 }
 
 impl<A: App> PartShared<A> {
@@ -55,6 +59,7 @@ impl<A: App> PartShared<A> {
             sleeps: SleepCounts::default(),
             stats: CachePadded::default(),
             queue_refused: CachePadded::default(),
+            catch_up: CatchUpLink::new(),
         }
     }
 
@@ -166,6 +171,8 @@ pub(crate) struct Shared<A: App> {
     pub(crate) workers_stop: AtomicBool,
     /// The last error of each follower that has one.
     pub(crate) follower_errors: Mutex<Vec<(PartitionId, String, String)>>,
+    /// How many follower threads there are.
+    pub(crate) follower_threads: usize,
 }
 
 impl<A: App> Shared<A> {

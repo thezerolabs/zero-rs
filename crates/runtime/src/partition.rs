@@ -147,7 +147,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // Pairs with the fence in `PartShared::wake`: either this thread
             // sees the request, or the sender sees that it sleeps, and how.
             fence(Ordering::SeqCst);
-            let waiting = can_take && !self.rx.is_empty();
+            let waiting = (can_take && !self.rx.is_empty()) || me.catch_up.has_reports();
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 if in_ring {
                     me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
@@ -182,6 +182,15 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     fn turn(&mut self, intake: bool) -> bool {
         let mut worked = false;
         self.engine.set_time(self.shared.clock.wall());
+        let link = &self.shared.parts[self.id as usize].catch_up;
+        if link.has_reports() {
+            // What a follower handed a subscriber is in its queue already,
+            // so whatever is released for it from here on comes after.
+            for (id, through, how) in link.take_reports() {
+                self.engine.caught_up(id, through, how);
+            }
+            worked = true;
+        }
         if let Some(pins) = &self.shared.pins {
             // Every record decided from here on gets this position or a
             // later one, and is stamped at this time or later.
@@ -210,6 +219,17 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         if self.release() {
             // Handing out can end subscriptions.
             self.publish();
+            worked = true;
+        }
+        // Only now, with everything released before them delivered.
+        if let Some(first) = self.engine.take_catch_up() {
+            let mut parts = vec![first];
+            while let Some(more) = self.engine.take_catch_up() {
+                parts.push(more);
+            }
+            self.shared.parts[self.id as usize]
+                .catch_up
+                .hand_over(parts);
             worked = true;
         }
         worked
@@ -269,7 +289,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 self.mark(&to);
                 self.engine.signal(to, &key, payload);
             }
-            Request::Subscribe { to, key } => self.engine.subscribe(to, &key),
+            Request::Subscribe { to, key, after } => match after {
+                Some(after) => self.engine.subscribe_after(to, &key, after),
+                None => self.engine.subscribe(to, &key),
+            },
             Request::Unsubscribe { to, key } => self.engine.unsubscribe(to, &key),
             Request::Drop { to, key } => {
                 self.engine.drop_subscription(&to, &key);

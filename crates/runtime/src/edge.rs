@@ -159,6 +159,19 @@ impl<A: App> EdgeShared<A> {
         self.tx.push(event)
     }
 
+    /// Queues an item a subscription catches up on, or hands it back to be
+    /// offered again later. It takes no more than half the room items have,
+    /// so that live items still find room, and it waits while anything is
+    /// on the side list: what is there was queued before it and has to come
+    /// out first.
+    pub(crate) fn early_item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
+        if self.has_spilled.load(Ordering::SeqCst) || self.tx.len() >= (self.item_limit / 2).max(1)
+        {
+            return Err(event);
+        }
+        self.tx.push(event)
+    }
+
     pub(crate) fn spill(&self, event: EdgeEvent<A>) {
         let mut spilled = self
             .spilled
@@ -243,11 +256,11 @@ impl<A: App> EdgePort<A> {
         let (tx, rx) = mpsc::channel(shared.cfg.edge_queue);
         let capacity = tx.capacity();
         let limit = capacity / 2;
-        // Several partitions may look at the length at once and each add an
-        // item, so leave them room to overshoot without touching the half
-        // that is kept for answers.
+        // Several partitions and follower threads may look at the length at
+        // once and each add an item, so leave them room to overshoot without
+        // touching the half that is kept for answers.
         let parts = shared.parts.len();
-        let slack = parts + 1;
+        let slack = parts + shared.follower_threads + 1;
         let me = Arc::new(EdgeShared {
             tx,
             spilled: Mutex::new(VecDeque::new()),
@@ -455,7 +468,40 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        self.send(partition, Request::Subscribe { to, key })
+        self.send(
+            partition,
+            Request::Subscribe {
+                to,
+                key,
+                after: None,
+            },
+        )
+    }
+
+    /// Subscribes the request to `key` from after `after`, a position of
+    /// the key's partition: the items published for the key since come
+    /// first, read from the log, then the live ones, under the same
+    /// connection and request. See
+    /// [`Handle::subscribe_after`](crate::Handle::subscribe_after).
+    pub fn subscribe_after(
+        &mut self,
+        conn: u64,
+        request: u64,
+        key: impl Into<SmallBytes>,
+        after: Lsn,
+    ) -> Result<(), Refusal> {
+        self.room()?;
+        let to = self.token(conn, request);
+        let key = key.into();
+        let partition = self.shared.partition_of(&key);
+        self.send(
+            partition,
+            Request::Subscribe {
+                to,
+                key,
+                after: Some(after),
+            },
+        )
     }
 
     /// Ends the subscription that was made with this connection, request and

@@ -12,9 +12,9 @@ use zr_core::{
     RefusalCode, Sink, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
-    BlobPinFollower, BlobPins, Core, Engine, EngineConfig, EngineStats, MissingBlob, Outcome,
-    Replica, SharedBlobStore, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get,
-    view_scan,
+    BlobPinFollower, BlobPins, CatchUpFollower, Core, Engine, EngineConfig, EngineStats,
+    MissingBlob, Outcome, Replica, SharedBlobStore, SharedView, SinkFollower, ViewFollower,
+    view_checkpoint, view_get, view_scan,
 };
 use zr_io::{Clock, StdOptions, SystemClock};
 
@@ -34,6 +34,9 @@ use crate::stream::Subscription;
 type MakeView<A> =
     Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
 type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
+
+/// Readers of each partition's log kept for subscriptions that catch up.
+const CATCH_UP_READERS: usize = 2;
 
 /// The most follower threads `follower_threads: 0` gives: one for each
 /// partition up to this many. A thread that has caught up wakes every
@@ -259,7 +262,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             }
             let reader = || engine.reader().map_err(|e| failed(e.into()));
 
-            let mut part = PartFollowers::new(partition);
+            // Subscriptions that catch up share a few readers of their own,
+            // so that they never wait on a snapshot or a view (DX0304).
+            let catch_up = (0..CATCH_UP_READERS)
+                .map(|_| reader())
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut part = PartFollowers::new(partition, CatchUpFollower::new(catch_up));
             if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
                 // The copy that snapshots are taken from starts from what is
                 // on disk, never from the live partition: a copy of the live
@@ -369,6 +377,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
             follower_errors: Mutex::new(Vec::new()),
+            follower_threads: threads.min(cfg.partitions as usize),
             cfg,
         });
 
@@ -387,11 +396,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     .map_err(thread)?;
             runtime.partitions.push(handle);
         }
+        // Every partition has a follower thread, if only to catch
+        // subscriptions up. One with nothing else to do sleeps until it is
+        // handed something.
         let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
         for (at, part) in followers.into_iter().enumerate() {
-            if !part.is_empty() {
-                groups[at % threads].push(part);
-            }
+            groups[at % threads].push(part);
         }
         for (at, group) in groups.into_iter().enumerate() {
             if group.is_empty() {
@@ -770,7 +780,34 @@ impl<A: App> Handle<A> {
 
     /// Subscribes to what is published for `key`.
     pub fn subscribe(&self, key: impl Into<SmallBytes>) -> Subscription<A> {
-        Subscription::open(&self.shared, key.into())
+        Subscription::open(&self.shared, key.into(), None)
+    }
+
+    /// Subscribes to what is published for `key` after `after`, a position
+    /// an earlier outcome or item gave: everything published for the key
+    /// since, in order and once each, then everything published from now
+    /// on. What came before now is read from the log on a follower thread,
+    /// never on the partition's, and only once it is durable.
+    ///
+    /// Refused if `after` is from another partition than the key's, or the
+    /// partition has not reached it. If the log no longer holds the records
+    /// after it, as after a snapshot let them go, the subscription ends at
+    /// once with [`Outcome::Lagged`]: read the state again, and subscribe
+    /// from its position.
+    ///
+    /// A record that publishes several items gives them all its position, so
+    /// a subscriber that resumes after a position gets none of that record's
+    /// items again. Signals are not in the log and are not caught up on.
+    pub fn subscribe_after(&self, key: impl Into<SmallBytes>, after: Position) -> Subscription<A> {
+        let key = key.into();
+        if after.partition != self.shared.partition_of(&key) {
+            let refusal = Refusal::new(
+                RefusalCode::BadMessage,
+                "the position is from another partition than the key's",
+            );
+            return Subscription::refused(&self.shared, key, refusal);
+        }
+        Subscription::open(&self.shared, key, Some(after.lsn))
     }
 
     /// Stores `data` as a blob and resolves to its name, for no tenant in
