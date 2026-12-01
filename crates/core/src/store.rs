@@ -120,18 +120,22 @@ pub trait ViewReader: Send + Sync + 'static {
 ///
 /// A projection is given the facts of each record in order, and its changes
 /// are committed to the view a batch of records at a time, together with
-/// the position they reach. It may be given the same facts again: after a
-/// read of the log that failed, after a commit that failed, after a panic
-/// in `project`, and after a restart, it starts once more from the last
-/// position that was committed, and every fact after that position comes
-/// a second time. Changes that were not committed are dropped, so the view
-/// itself never counts a fact twice.
+/// the position they reach ([`ViewStore::commit`]). It may be given the
+/// same facts again: after a read of the log that failed, after a commit
+/// that failed, after a panic in `project`, and after a restart, it starts
+/// once more from the last position that was committed, and every fact
+/// after that position comes a second time. Changes that were not
+/// committed are dropped, so the view holds a fact's changes once however
+/// often the fact was projected, as long as `project` asks for the same
+/// changes each time.
 ///
 /// `project` must therefore depend only on its arguments and on what the
-/// projection has committed to its view. A projection that keeps a running
-/// value in `self`, such as a total it adds to, counts the repeated facts
-/// twice. Keep such a value in the view, where it is committed with the
-/// position, or derive it from the fact alone.
+/// projection has committed to its view. A value it keeps in `self` from
+/// one call to the next and adds to, such as a running total, counts the
+/// repeated facts twice, and nothing tells a projection that a batch was
+/// committed or dropped. A put or a removal that follows from the fact's
+/// own content is always safe: it gives the same view however often it is
+/// asked for.
 pub trait Projection<A: App>: Send + 'static {
     /// A stable name, used for the projection's files.
     fn name(&self) -> &str;
