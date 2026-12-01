@@ -44,6 +44,19 @@
 //! syncs and snapshot saves fail, and snapshots are lost or damaged, all at
 //! moments chosen from the seed.
 //!
+//! # A replicated group
+//!
+//! A [`ClusterWorld`] runs a group of replicas of the replicated cluster's
+//! core ([`zr_cluster::Replica`]), each with its log and superblock on a
+//! [`SimDisk`](zr_io::SimDisk) of its own and a clock that runs fast or slow,
+//! talking over a [`SimNet`] that delays, loses, repeats and reorders
+//! messages and can be cut one way or both. [`run_cluster`] drives a group
+//! through a [`ClusterPlan`] of crashes, partitions, stalls, damaged batches
+//! and superblocks, and failed writes and syncs, then checks the rules of
+//! [`ClusterRule`]: committed batches agree everywhere, an acknowledged write
+//! survives while a majority does, damage to at most f replicas heals, and
+//! appends and reads are linearizable ([`linear`]).
+//!
 //! # Example
 //!
 //! ```
@@ -65,8 +78,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod cluster;
 mod follow;
 mod history;
+pub mod linear;
+mod net;
 mod run;
 mod snapshots;
 mod tap;
@@ -78,8 +94,14 @@ use zr_core::{LogError, Nanos, StoreError};
 use zr_engine::{EngineConfig, EngineError};
 use zr_io::Faults;
 
+pub use cluster::{
+    BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, ClusterConfig, ClusterFailure,
+    ClusterPlan, ClusterReport, ClusterRule, ClusterViolation, ClusterWorld, ReplicaStore,
+    SIM_CLUSTER, StoreStats, batch_file, batch_of, run_cluster,
+};
 pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};
+pub use net::{NetFaults, NetStats, SimNet};
 pub use run::{Failure, Plan, Report, Workload, drive, run};
 pub use snapshots::SnapshotFiles;
 pub use world::{LOG_DIR, Recovery, SNAP_DIR, World, WorldStats};

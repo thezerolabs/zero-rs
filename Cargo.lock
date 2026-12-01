@@ -1055,8 +1055,10 @@ dependencies = [
 name = "zero-rs-sim"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "zero-rs-base",
  "zero-rs-blob",
+ "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-engine",
  "zero-rs-io",
