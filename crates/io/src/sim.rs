@@ -1365,11 +1365,8 @@ impl Disk {
         // writes past the cache, goes to the device block by block: the
         // part of it that is taken is a whole number of blocks (DX16013).
         let align = self.direct_align;
-        let block = if align > 1 && offset as usize % align == 0 && data.len() % align == 0 {
-            align
-        } else {
-            1
-        };
+        let whole = (offset as usize).is_multiple_of(align) && data.len().is_multiple_of(align);
+        let block = if align > 1 && whole { align } else { 1 };
         let mut take = if fail {
             // Some first part made it before the failure. Like a short
             // write, it can stop at any byte, not only at a sector.
