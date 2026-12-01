@@ -1,0 +1,101 @@
+#!/bin/sh
+# The gate: what every commit has to pass. Runs each step below whatever the ones before it did,
+# prints one line for each, and exits 1 if any of them failed.
+#
+#   lock    Cargo.lock and fuzz/Cargo.lock are what the manifests ask for
+#   fmt     the workspace and the fuzz workspace are formatted
+#   clippy  no lint, in any target, with every feature
+#   test    the tests of the whole workspace, with every feature
+#   doc     the documentation builds with no warning
+#   fuzz    scripts/fuzz.sh check: the fuzz workspace's lints and tests, and every seed run once
+#
+#   scripts/gate.sh [<step>...]
+#       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
+#       order above.
+#
+# The output of each step goes to target/gate/<step>.log (GATE_LOGS). A step that fails prints
+# the lines of its log that say what failed, and then the end of the log.
+#
+# Needs the stable toolchain with rustfmt and clippy, and nothing else. The script says nothing
+# about the machine it runs on: what a runner has to declare, such as ZR_EXPECT_URING=1 where
+# io_uring must be there, is set where the runner is defined, under scripts/ci/.
+#
+# Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
+#   deny    cargo deny check, once there is a deny.toml
+#   msrv    a build and a test run with the rust-version of Cargo.toml
+#   api     the public API compared with the last release's
+set -u
+root="$(cd "$(dirname "$0")/.." && pwd)"
+logs="${GATE_LOGS:-$root/target/gate}"
+steps="lock fmt clippy test doc fuzz"
+
+step_lock() {
+  cargo metadata --locked --format-version 1 > /dev/null &&
+    cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+}
+
+step_fmt() {
+  cargo fmt --all -- --check &&
+    cargo fmt --all --manifest-path fuzz/Cargo.toml -- --check
+}
+
+step_clippy() {
+  cargo clippy --workspace --all-targets --all-features -- -D warnings
+}
+
+step_test() {
+  cargo test --workspace --all-features --no-fail-fast
+}
+
+step_doc() {
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+}
+
+step_fuzz() {
+  scripts/fuzz.sh check
+}
+
+# counts <log>: the tests a log reports, summed over its test binaries, if it reports any.
+counts() {
+  awk '/^test result:/ { p += $4; f += $6; i += $8; n += 1 }
+    END { if (n) printf ", %d passed, %d failed, %d ignored in %d binaries", p, f, i, n }' "$1"
+}
+
+# run <step>: one step, and its line.
+run() {
+  log="$logs/$1.log"
+  start="$(date +%s)"
+  (cd "$root" && "step_$1") > "$log" 2>&1
+  code=$?
+  took=$(($(date +%s) - start))
+  if [ "$code" -eq 0 ]; then
+    echo "gate: $1: ok, ${took}s$(counts "$log")"
+    return
+  fi
+  echo "gate: $1: FAILED with exit $code, ${took}s$(counts "$log")"
+  grep -E '^(error|warning)|^test .* FAILED$|panicked at|^Diff in ' "$log" | head -n 40
+  echo "gate: $1: the end of $log:"
+  tail -n 25 "$log"
+  failed="$failed $1"
+}
+
+[ "$#" -gt 0 ] || set -- ${GATE_STEPS:-$steps}
+for step in "$@"; do
+  case " $steps " in
+    *" $step "*) ;;
+    *)
+      echo "gate: no step named $step; the steps are: $steps" >&2
+      exit 2
+      ;;
+  esac
+done
+mkdir -p "$logs"
+failed=""
+for step in "$@"; do
+  run "$step"
+done
+if [ -n "$failed" ]; then
+  echo "gate: FAILED:$failed"
+  exit 1
+fi
+echo "gate: passed"

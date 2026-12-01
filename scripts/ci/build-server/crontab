@@ -1,0 +1,15 @@
+# The build server as the runner: cron starts the gate for every new tip of a watched branch, and
+# the long checks once a night. Nothing here runs until this file is installed (see ../README.md).
+#
+# The clone that the runs work in, kept for them alone, and the branches they watch.
+ZR_CI_REPO=/srv/ci/zero-rs
+ZR_CI_BRANCHES=main
+# This machine allows io_uring, so a run in which the log fell back from it must fail.
+ZR_EXPECT_URING=1
+# Where a failed run's line and the end of its output are mailed. Leave empty for no mail.
+MAILTO=""
+
+# Every five minutes: the gate, for each watched branch whose tip it has not checked yet.
+*/5 * * * *  . "$HOME/.cargo/env" && "$ZR_CI_REPO/scripts/ci/build-server/run.sh" gate
+# At half past one every night: the long checks, on the tip of the first watched branch.
+30 1 * * *   . "$HOME/.cargo/env" && "$ZR_CI_REPO/scripts/ci/build-server/run.sh" nightly

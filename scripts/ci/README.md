@@ -1,0 +1,55 @@
+# Running the checks without anyone running them
+
+Two scripts hold everything that is checked:
+
+- `scripts/gate.sh`: what every commit has to pass. The lock files, the format, the lints, the
+  tests, the documentation build and the check of the fuzz workspace.
+- `scripts/nightly.sh`: the long checks. Miri, every fuzz target for a fixed time on the corpus
+  kept from earlier runs, the soak of one node, and the chaos runs of a replicated group.
+
+Each prints one line for every step and exits 1 if any step failed. The head of each script
+lists its steps and the variables that size them.
+
+This directory holds a definition for each of two runners. Each only calls those two scripts.
+**Neither is turned on**: nothing in the repository runs by itself until one of the two is
+installed as described below. Which one is to run is not decided here.
+
+## The build server (`build-server/`)
+
+`run.sh` keeps a clone of the repository up to date, runs the gate on every new tip of the
+branches it watches and the long checks once a night, and writes a line for each run. `crontab`
+starts it. Its head describes its variables and where the results go.
+
+To turn it on, on the server, as the user that builds:
+
+1. Install the toolchains the scripts need: the stable toolchain with rustfmt and clippy, and
+   for the long checks the pinned nightly with Miri and rust-src and cargo-fuzz (the heads of
+   `scripts/miri.sh` and `scripts/fuzz.sh` give the commands).
+2. Clone the repository into a directory that nothing else uses, for example `/srv/ci/zero-rs`.
+   The clone's `origin` must be reachable without a password.
+3. Copy `build-server/crontab`, set `ZR_CI_REPO` and `ZR_CI_BRANCHES` in the copy, and set
+   `MAILTO`, or `ZR_CI_NOTIFY` to a command that sends a failed run's line where it will be
+   seen. Without either, a failure is only a line in the results file.
+4. Install the copy with `crontab <the copy>`. This replaces the user's crontab: add the lines
+   to it by hand with `crontab -e` if it has others.
+
+To turn it off, remove the lines from the user's crontab.
+
+## A hosted runner (`hosted/`)
+
+`gate.yml` and `nightly.yml` are GitHub Actions workflows. The first runs the gate for every
+push and pull request. The second runs the long checks once a night and when asked to, and keeps
+the fuzz corpus from one night to the next in the runner's cache.
+
+To turn it on, copy both files to `.github/workflows/` and push. To turn it off, delete them
+there.
+
+A hosted runner gives no promise that the kernel allows io_uring. Where it does, add
+`ZR_EXPECT_URING: "1"` to the `env` of `gate.yml`, so that a run in which the log fell back to
+plain writes fails instead of passing on the slower path.
+
+## Adding a check
+
+A check that every commit must pass is a step of `scripts/gate.sh`. A long one is a line in the
+list at the top of `scripts/nightly.sh`. Both scripts name, in a comment, the steps that wait
+for what they would run. The runner definitions stay as they are.

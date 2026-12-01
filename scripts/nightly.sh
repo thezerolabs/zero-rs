@@ -1,0 +1,95 @@
+#!/bin/sh
+# The long checks, for a run every night: what takes too long for the gate of every commit
+# (scripts/gate.sh). Runs each step below whatever the ones before it did, prints one line for
+# each with what it counted, and exits 1 if any of them failed.
+#
+#   scripts/nightly.sh [<step>...]
+#       Runs the steps named. With none named, runs those of NIGHTLY_STEPS, or all of them in the
+#       order of the list.
+#
+# A step is one line of `steps`: its name, then its command, which runs from the root of the
+# repository. A new step is a new line.
+#
+# How much each step does is set by these, so that a short run can show that the script works:
+#   NIGHTLY_FUZZ_SECONDS    how long each fuzz target runs, on the corpus kept from earlier runs
+#                           (default 300)
+#   NIGHTLY_SOAK_SEEDS      the seeds of the soak of one node (default 20000)
+#   NIGHTLY_SOAK_STEPS      the steps each of them takes (default 600)
+#   NIGHTLY_CLUSTER_SEEDS   the seeds of each chaos scenario of a replicated group, on its own and
+#                           serving an application (default 240)
+#
+# The output of each step goes to target/nightly/<step>.log (NIGHTLY_LOGS). A fuzz target that
+# fails prints its input there in base64 (scripts/fuzz.sh); the input goes into the repository as
+# a regression test together with the fix.
+#
+# Needs what scripts/miri.sh and scripts/fuzz.sh need: the pinned nightly toolchain with Miri and
+# rust-src, and cargo-fuzz.
+set -u
+root="$(cd "$(dirname "$0")/.." && pwd)"
+logs="${NIGHTLY_LOGS:-$root/target/nightly}"
+fuzz_seconds="${NIGHTLY_FUZZ_SECONDS:-300}"
+soak_seeds="${NIGHTLY_SOAK_SEEDS:-20000}"
+soak_steps="${NIGHTLY_SOAK_STEPS:-600}"
+cluster_seeds="${NIGHTLY_CLUSTER_SEEDS:-240}"
+
+steps() {
+  cat << 'EOF'
+miri     scripts/miri.sh
+fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
+soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
+cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
+served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
+EOF
+}
+# Steps that wait for what they would run. Each becomes a line above once it is in the repository:
+#   a test of 100,000 connections held at once
+#   the protocol conformance scripts, one for each protocol (scripts/conformance/)
+#   the upgrade tests, and the tests of nodes of two versions in one group
+#   a dependency audit (cargo deny check)
+#   the public API compared with the last release's
+
+# command_of <step>: the command of a step, or nothing if there is no such step.
+command_of() {
+  steps | awk -v name="$1" '$1 == name { sub(/^[^ ]+ +/, ""); print; exit }'
+}
+
+# run <step>: one step, its line, and what its log counted.
+run() {
+  log="$logs/$1.log"
+  command="$(command_of "$1")"
+  start="$(date +%s)"
+  (cd "$root" && eval "$command") > "$log" 2>&1
+  code=$?
+  took=$(($(date +%s) - start))
+  if [ "$code" -eq 0 ]; then
+    echo "nightly: $1: ok, ${took}s"
+  else
+    echo "nightly: $1: FAILED with exit $code, ${took}s"
+    failed="$failed $1"
+  fi
+  grep -E '^fuzz: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
+    head -n 60
+  if [ "$code" -ne 0 ]; then
+    echo "nightly: $1: the end of $log:"
+    tail -n 40 "$log"
+  fi
+}
+
+names="$(steps | awk '{ print $1 }' | tr '\n' ' ')"
+[ "$#" -gt 0 ] || set -- ${NIGHTLY_STEPS:-$names}
+for step in "$@"; do
+  if [ -z "$(command_of "$step")" ]; then
+    echo "nightly: no step named $step; the steps are: $names" >&2
+    exit 2
+  fi
+done
+mkdir -p "$logs"
+failed=""
+for step in "$@"; do
+  run "$step"
+done
+if [ -n "$failed" ]; then
+  echo "nightly: FAILED:$failed"
+  exit 1
+fi
+echo "nightly: passed"

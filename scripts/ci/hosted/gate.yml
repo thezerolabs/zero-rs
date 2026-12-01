@@ -1,0 +1,32 @@
+# The gate on a hosted runner: GitHub Actions runs scripts/gate.sh for every push and every pull
+# request. Nothing here runs until this file is copied to .github/workflows/ (see ../README.md).
+name: gate
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # The stable toolchain the gate is known to pass with. A newer one can bring lints of its own.
+  ZR_TOOLCHAIN: "1.100"
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install "$ZR_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$ZR_TOOLCHAIN"
+      - name: Run the gate
+        run: scripts/gate.sh
+      - name: Keep the logs of a gate that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs
+          path: target/gate

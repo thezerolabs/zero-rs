@@ -1,0 +1,50 @@
+# The long checks on a hosted runner: GitHub Actions runs scripts/nightly.sh once a night on the
+# default branch, and when someone asks for a run. Nothing here runs until this file is copied to
+# .github/workflows/ (see ../README.md).
+name: nightly
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nightly
+env:
+  # The stable toolchain the gate is known to pass with, and the nightly that scripts/miri.sh and
+  # scripts/fuzz.sh are pinned to.
+  ZR_TOOLCHAIN: "1.100"
+  ZR_NIGHTLY: nightly-2026-11-29
+  ZR_CARGO_FUZZ: "0.13.2"
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the toolchains and cargo-fuzz
+        run: |
+          rustup toolchain install "$ZR_TOOLCHAIN" --profile minimal
+          rustup default "$ZR_TOOLCHAIN"
+          rustup toolchain install "$ZR_NIGHTLY" --profile minimal --component miri,rust-src
+          rustup target add --toolchain "$ZR_NIGHTLY" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+          cargo install cargo-fuzz --version "$ZR_CARGO_FUZZ" --locked
+      # The corpus each fuzz target has grown, kept from one night to the next. A cache is never
+      # written twice under one key, so each night saves under a key of its own and starts from
+      # the newest one before it.
+      - name: Bring back the corpus kept from earlier nights
+        uses: actions/cache@v4
+        with:
+          path: target/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Run the long checks
+        run: scripts/nightly.sh
+      - name: Keep the logs, and what the fuzz targets found
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-logs
+          path: |
+            target/nightly
+            target/fuzz/found
