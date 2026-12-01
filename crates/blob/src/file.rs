@@ -308,7 +308,8 @@ fn staged_name(expires: Timestamp, blob: &BlobRef) -> String {
 }
 
 /// The expiry and the blob of a staged file, from its name. Only names
-/// [`staged_name`] gives are taken.
+/// [`staged_name`] gives are taken, and only for blobs no longer than
+/// [`MAX_BLOB_BYTES`], as every blob the store writes is (DX0877).
 fn parse_staged(name: &str) -> Option<(Timestamp, BlobRef)> {
     let rest = name.strip_prefix("staged-")?.strip_suffix(".blob")?;
     let (expires, rest) = rest.split_at_checked(20)?;
@@ -319,6 +320,9 @@ fn parse_staged(name: &str) -> Option<(Timestamp, BlobRef)> {
     }
     let expires = Timestamp(expires.parse().ok()?);
     let blob = BlobRef::from_hex(hex, len.parse().ok()?)?;
+    if blob.len > MAX_BLOB_BYTES {
+        return None;
+    }
     (staged_name(expires, &blob) == name).then_some((expires, blob))
 }
 
@@ -556,7 +560,8 @@ struct Shared {
     open_writes: AtomicUsize,
     handles: AtomicUsize,
     failed: AtomicBool,
-    /// How many blob files a new copy has replaced or a sweep has removed.
+    /// How many blob files a new copy has replaced or a sweep has removed,
+    /// and how many staged blobs a new copy has been kept for good beside.
     /// A handle that keeps a file open opens it again when this has moved.
     replaced: AtomicU64,
     /// The staged blobs. Every file name of a staged blob is changed by a
@@ -712,11 +717,17 @@ impl FileBlobStore {
                 }
                 remove_if_present(&*dir, name)?;
             } else if let Entry::Vacant(entry) = staged.blobs.entry(blob) {
+                // Each is at most MAX_BLOB_BYTES long, so only more than
+                // 2^24 of them can add up past what a count holds (DX0877).
+                staged.bytes = staged.bytes.checked_add(blob.len).ok_or_else(|| {
+                    StoreError::Corrupt(
+                        "the staged blobs add up to more bytes than can be counted".to_string(),
+                    )
+                })?;
                 entry.insert(StagedBlob {
                     expires,
                     busy: false,
                 });
-                staged.bytes += blob.len;
             } else {
                 remove_if_present(&*dir, name)?;
             }
@@ -950,7 +961,13 @@ impl FileBlobStore {
             return Ok(());
         }
         self.complete(content, written, written_crc)?;
-        self.place(name, content, &write_name(id), found, given)
+        self.place(name, content, &write_name(id), found, given)?;
+        if self.shared.staged().blobs.contains_key(name) {
+            // A handle may hold the staged copy open, and it may be damaged:
+            // the new copy is the one to read from now on (DX0874).
+            self.shared.replaced.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// Completes the file `written` as [`FileBlobStore::publish`] does, and
@@ -2679,6 +2696,66 @@ mod tests {
             content,
             "the new copy, under the new expiry"
         );
+    }
+
+    #[test]
+    fn staged_names_of_blobs_longer_than_any_are_not_the_stores() {
+        // Found by fuzzing: staged names of blobs never written, of 2^64 - 1
+        // bytes and more than 2^63, left in the store's directory while it
+        // was closed. The store added up their lengths as it opened, past
+        // what a count holds.
+        let disk = disk();
+        let dir = disk.dir("b");
+        let mut store = FileBlobStore::new(dir.clone()).unwrap();
+        let blob = stage(&mut store, b"", b"first", 1_000).unwrap();
+        drop(store);
+        let mut names = Vec::new();
+        for (fill, len) in [
+            (0xab, u64::MAX),
+            (0xcd, (1 << 63) + 5),
+            (0xef, MAX_BLOB_BYTES + 1),
+        ] {
+            let name = staged_name(
+                Timestamp(7),
+                &BlobRef {
+                    hash: [fill; 32],
+                    len,
+                },
+            );
+            dir.create(&name).unwrap().sync().unwrap();
+            names.push(name);
+        }
+        dir.sync().unwrap();
+        let store = FileBlobStore::new(dir.clone()).unwrap();
+        assert_eq!(store.staged(), (1, 5), "only the blob staged is staged");
+        assert_eq!(get(&store, &blob), b"first");
+        for name in &names {
+            assert!(dir.exists(name).unwrap(), "the store leaves {name} alone");
+        }
+    }
+
+    #[test]
+    fn a_handle_that_read_a_damaged_staged_copy_reads_the_copy_kept_for_good() {
+        // Found by fuzzing: a staged blob of five bytes, damaged while the
+        // store was closed and read once after it opened again, which kept
+        // its staged copy open. Written again and kept for good, it still
+        // read from that copy.
+        let disk = disk();
+        let dir = disk.dir("b");
+        let mut store = FileBlobStore::new(dir.clone()).unwrap();
+        let blob = stage(&mut store, b"", b"first", 1_000).unwrap();
+        drop(store);
+        let staged = staged_name(Timestamp(1_000), &blob);
+        assert!(disk.corrupt("b", &staged, HEADER as u64 + 2, 0x04));
+        let mut store = FileBlobStore::new(dir.clone()).unwrap();
+        assert!(matches!(
+            store.read(&blob, 0, &mut [0u8; 100]),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(put(&mut store, b"first"), blob);
+        assert_eq!(get(&store, &blob), b"first");
+        assert_eq!(store.staged(), (1, 5), "it stays staged as well");
+        assert!(store.contains(&blob).unwrap());
     }
 
     #[test]
