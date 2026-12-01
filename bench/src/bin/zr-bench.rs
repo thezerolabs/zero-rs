@@ -17,6 +17,14 @@
 //! The open loop deals its commands to `--senders` threads, so that its own
 //! sending does not set the rate it reaches.
 //!
+//! Each run prints its commands and its rate, a line of latencies with
+//! their mean and how many there were, and the mean latency times the
+//! rate: how many commands were on their way at a time, as the clock saw
+//! them. A run that keeps a number of commands on their way cannot show
+//! more than that number, and one caller with one command at a time shows
+//! a little under 1 now that the clock covers the whole of each call
+//! (DX10001, DX10002).
+//!
 //! Without `--dir` the log is kept in memory, which measures the engine
 //! alone. With it, every acknowledgement waits for the disk, and the
 //! options after it say how the log is written. By default: with io_uring

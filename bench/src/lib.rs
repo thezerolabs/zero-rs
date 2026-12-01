@@ -16,6 +16,14 @@
 //!   nodes on this machine, whose replicas talk over TCP on the loopback
 //!   interface ([`LocalGroup`], [`group_loop`]).
 //!
+//! A latency runs from just before the caller hands its command over to
+//! just after it has taken the answer; in the open loop it runs from when
+//! the command was due. Whatever the caller does in between to hand the
+//! command over is in that command's latency (DX10001). Each run prints the
+//! mean and the number of its latencies beside the percentiles, and the
+//! mean latency times the rate ([`Report::on_their_way`]), which shows
+//! whether the clock covers the whole of each call (DX10002).
+//!
 //! Every command is a deposit of 1 into the sample ledger, spread over
 //! `keys` keys.
 
@@ -54,12 +62,31 @@ pub struct Report {
     pub elapsed: Duration,
     /// Latencies, in nanoseconds.
     pub latency: Histogram,
+    /// The most commands the run has on their way at a time: its callers
+    /// times what each keeps on its way. `None` for the open loop, which
+    /// sends at its rate however many are on their way.
+    pub at_most: Option<u64>,
 }
 
 impl Report {
     /// Commands answered per second.
     pub fn rate(&self) -> f64 {
         self.ops as f64 / self.elapsed.as_secs_f64().max(1e-9)
+    }
+
+    /// The mean latency, in seconds, times the commands answered per
+    /// second: how many commands were on their way at a time, on average
+    /// over the run, as the clock saw them.
+    ///
+    /// A run that keeps a number of commands on their way cannot show more
+    /// than that number ([`Report::at_most`]), since each of its clocks
+    /// runs only while its command is on its way. It shows less by what the
+    /// callers spend outside their clocks. One caller with one command at a
+    /// time has nothing else to do, so it shows a little under 1; a figure
+    /// far under 1 there says the clock leaves out part of each call
+    /// (DX10002).
+    pub fn on_their_way(&self) -> f64 {
+        self.latency.mean() / 1e9 * self.rate()
     }
 }
 
@@ -88,16 +115,28 @@ impl fmt::Display for Report {
             write!(f, " ({})", why.join(", "))?;
         }
         writeln!(f)?;
-        write!(
+        writeln!(
             f,
-            "  latency µs: min {:.1}  p50 {:.1}  p90 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}",
+            "  latency µs: min {:.1}  p50 {:.1}  p90 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}  \
+             mean {:.1}  samples {}",
             micros(h.min()),
             micros(h.quantile(0.5)),
             micros(h.quantile(0.9)),
             micros(h.quantile(0.99)),
             micros(h.quantile(0.999)),
             micros(h.max()),
-        )
+            h.mean() / 1000.0,
+            h.count(),
+        )?;
+        write!(
+            f,
+            "  mean latency x rate: {:.3} commands on their way at a time",
+            self.on_their_way()
+        )?;
+        if let Some(at_most) = self.at_most {
+            write!(f, ", of at most {at_most}")?;
+        }
+        Ok(())
     }
 }
 
@@ -159,7 +198,9 @@ type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
 /// them.
 ///
 /// `submit` sends the next command, and returns the call with whatever
-/// `answered` is to be told of the command when its outcome is taken.
+/// `answered` is to be told of the command when its outcome is taken. A
+/// command is timed from just before `submit` is called to just after its
+/// outcome is taken.
 fn keep_on_their_way<S>(
     depth: usize,
     deadline: Instant,
@@ -174,8 +215,12 @@ fn keep_on_their_way<S>(
         let now = Instant::now();
         if now < deadline {
             while waiting.len() < depth.max(1) {
+                // The clock starts before the command is handed over: what
+                // the handing over takes is part of what the caller waits
+                // for (DX10001).
+                let sent = Instant::now();
                 let (about, call) = submit();
-                waiting.push_back((Instant::now(), about, call));
+                waiting.push_back((sent, about, call));
             }
         }
         let Some((sent, about, call)) = waiting.pop_front() else {
@@ -191,6 +236,12 @@ fn keep_on_their_way<S>(
         answered(about, &outcome);
     }
     (ops, failed, latency, refused)
+}
+
+/// The most commands that `callers` callers have on their way when each
+/// keeps `depth`, and neither is less than one.
+fn on_their_way_at_most(callers: usize, depth: usize) -> u64 {
+    callers.max(1) as u64 * depth.max(1) as u64
 }
 
 /// Keeps `depth` commands on their way from each of `threads` threads for
@@ -229,6 +280,7 @@ pub fn closed_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        at_most: Some(on_their_way_at_most(threads, depth)),
     };
     for worker in workers {
         let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
@@ -365,6 +417,7 @@ pub fn open_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        at_most: None,
     };
     for share in shares {
         report.ops += share.ops;
@@ -531,6 +584,7 @@ pub fn network(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        at_most: Some(on_their_way_at_most(clients, depth)),
     };
     for worker in workers {
         let (ops, failed, latency, refused) = worker.join().expect("a client thread panicked");
@@ -707,6 +761,7 @@ pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Re
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        at_most: Some(on_their_way_at_most(clients, 1)),
     };
     for worker in workers {
         let (ops, failed, latency) = worker.join().expect("a client thread panicked");
@@ -829,6 +884,48 @@ mod tests {
     #[should_panic(expected = "--bell yes: on or off")]
     fn a_switch_that_is_neither_on_nor_off_is_refused() {
         args(&["--bell", "yes"]).switch("bell", true);
+    }
+
+    #[test]
+    fn a_report_prints_the_mean_and_the_number_of_latencies_beside_the_percentiles() {
+        // Each value is the largest of its bucket, so that every percentile
+        // is exact.
+        let mut latency = Histogram::new();
+        for (count, nanos) in [
+            (60_000, 1_023),
+            (35_000, 2_047),
+            (4_500, 4_095),
+            (450, 8_191),
+            (45, 16_383),
+            (5, 32_767),
+        ] {
+            for _ in 0..count {
+                latency.record(nanos);
+            }
+        }
+        let mut report = Report {
+            name: "a run".to_string(),
+            ops: 100_000,
+            failed: 0,
+            refused: BTreeMap::new(),
+            elapsed: Duration::from_secs(1),
+            latency,
+            at_most: Some(1),
+        };
+        assert_eq!(
+            report.to_string(),
+            "a run\n  100000 commands in 1.00 s: 100000/s, 0 failed\n  latency µs: min 1.0  p50 \
+             1.0  p90 2.0  p99 4.1  p99.9 8.2  max 32.8  mean 1.6  samples 100000\n  mean \
+             latency x rate: 0.156 commands on their way at a time, of at most 1"
+        );
+        // 100,000 commands a second that took 1,560.3952 ns each.
+        assert!((report.on_their_way() - 0.156_039_52).abs() < 1e-9);
+        report.at_most = None;
+        assert!(
+            report
+                .to_string()
+                .ends_with("mean latency x rate: 0.156 commands on their way at a time")
+        );
     }
 
     fn balance(handle: &Handle<Ledger>, key: &str) -> u64 {

@@ -17,7 +17,7 @@ use zr_runtime::{
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Command, Query};
 
-use crate::{KeyBuf, Report, keep_on_their_way};
+use crate::{KeyBuf, Report, keep_on_their_way, on_their_way_at_most};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -235,6 +235,7 @@ pub fn group_loop(
         refused: BTreeMap::new(),
         elapsed: Duration::ZERO,
         latency: Histogram::new(),
+        at_most: Some(on_their_way_at_most(threads, depth)),
     };
     for worker in workers {
         let (ops, failed, latency, refused) = worker.join().expect("a benchmark thread panicked");
