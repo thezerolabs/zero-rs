@@ -3670,3 +3670,94 @@ fn with_no_minimum_rate_any_byte_of_output_taken_starts_the_time_again() {
     assert!(rig.carrier.is_done());
     assert_eq!(rig.closed(), abandoned("client is not reading"));
 }
+
+/// A `STORE_BLOB` frame that carries `len` bytes under `request`.
+fn blob_frame(request: RequestId, len: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    frame::put_store_blob(&mut bytes, request, b"", &vec![b'b'; len], usize::MAX).unwrap();
+    bytes
+}
+
+#[test]
+fn a_blob_of_16_mib_sent_at_the_minimum_rate_arrives_whole() {
+    let config = WireConfig::default();
+    let rate = config.min_rate as usize;
+    let mut rig = Rig::open(config);
+    rig.gateway.budget = Budget::new(64 << 20);
+    let before = rig.gateway.budget.used();
+    let bytes = blob_frame(1, 16 << 20);
+    let start = rig.now;
+    for piece in bytes.chunks(rate) {
+        rig.now += SECOND;
+        rig.send(piece);
+        assert!(
+            !rig.carrier.is_done(),
+            "closed {} seconds into the blob: {:?}",
+            (rig.now - start) / SECOND,
+            rig.closed()
+        );
+    }
+    // Four and a half hours.
+    assert!(rig.now - start > 16_000 * SECOND);
+    assert_eq!(rig.gateway.stored.len(), 1);
+    assert_eq!(rig.gateway.stored[0].1.len(), 16 << 20);
+    assert_eq!(rig.gateway.budget.used(), before);
+}
+
+#[test]
+fn a_client_that_sends_a_byte_of_a_frame_just_inside_the_timeout_is_closed_all_the_same() {
+    let config = WireConfig::default();
+    let grace = config.idle_timeout;
+    // Just inside the time a connection may be idle, and just inside the
+    // time output may stand still.
+    for every in [config.idle_timeout - 1, config.write_timeout - 1] {
+        let mut rig = Rig::open(config.clone());
+        rig.gateway.budget = Budget::new(1 << 20);
+        let before = rig.gateway.budget.used();
+        let bytes = blob_frame(1, 100_000);
+        rig.send(&bytes[..1000]);
+        assert!(rig.gateway.budget.used() >= before + 990);
+        let start = rig.now;
+        let mut sent = 1000;
+        drip(&mut rig, every, start + 2 * grace, |rig| {
+            rig.client.write_all(S, &bytes[sent..sent + 1]);
+            sent += 1;
+        });
+        assert!(
+            rig.now <= start + 2 * grace,
+            "every {every}: still open {} seconds after the frame began to arrive",
+            (rig.now - start) / SECOND
+        );
+        assert!(rig.carrier.is_done(), "every {every}");
+        assert_eq!(rig.gateway.budget.used(), before, "every {every}");
+        assert!(rig.gateway.stored.is_empty(), "every {every}");
+    }
+}
+
+#[test]
+fn a_frame_that_arrives_a_byte_at_a_time_while_a_request_is_unanswered_is_closed_all_the_same() {
+    let config = WireConfig::default();
+    let grace = config.idle_timeout;
+    let mut rig = Rig::open(config);
+    rig.gateway.budget = Budget::new(1 << 20);
+    let before = rig.gateway.budget.used();
+    // The client waits for an answer, so its connection is not idle.
+    rig.send(&message_frame(&query(1)));
+    let bytes = blob_frame(2, 100_000);
+    rig.send(&bytes[..1000]);
+    assert!(rig.gateway.budget.used() >= before + 990);
+    let start = rig.now;
+    let mut sent = 1000;
+    drip(&mut rig, grace - 1, start + 2 * grace, |rig| {
+        rig.client.write_all(S, &bytes[sent..sent + 1]);
+        sent += 1;
+    });
+    assert!(
+        rig.now <= start + 2 * grace,
+        "still open {} seconds after the frame began to arrive",
+        (rig.now - start) / SECOND
+    );
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.gateway.budget.used(), before);
+    assert!(rig.gateway.stored.is_empty());
+}
