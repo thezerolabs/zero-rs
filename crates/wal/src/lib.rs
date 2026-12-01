@@ -136,13 +136,23 @@
 //! nothing was appended to since. A dropped log that was not closed is
 //! opened as after a crash. The file is the same whatever the format of the
 //! segments (DX0405).
+//!
+//! # The superblock
+//!
+//! [`Superblock`] keeps, in a file of its own, what a replica of the
+//! replicated cluster has to remember besides its log: its view, the view
+//! it last voted in, and how far it knows the log to be committed. A log on
+//! its own does not write it, so its appends write nothing more than the
+//! batches (DX0409).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod format;
 mod reader;
+mod superblock;
 mod wal;
 
 pub use reader::{BatchInfo, WalReader};
+pub use superblock::{SUPERBLOCK_NAME, Superblock, SuperblockState};
 pub use wal::{Wal, WalConfig};
