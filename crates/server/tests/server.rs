@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use zero_rs_server::{EdgeFailure, Protocol, Refused, Server, ServerHealth, TlsSettings};
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
-use zr_core::BlobStore;
+use zr_core::{BlobStore, Refusal, RefusalCode};
 use zr_gateway::{BLOB_STORE, Check, CheckCtx, Checks, Slot, Verdict};
 use zr_io::SimClock;
 use zr_runtime::{Outcome, Runtime};
@@ -879,13 +879,16 @@ fn smtps_speaks_smtp_over_tls_and_its_mail_carries_the_auth_password() {
 
     server.shutdown();
     runtime.shutdown();
-    // The checks saw the content being stored and the command for the
-    // message, each with the password.
+    // The checks saw the password where it was given and the recipient
+    // where it was named, and then the content being stored and the command
+    // for the message, each with the password.
     let password = || String::from("token-1");
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen,
         [
+            (String::from("smtp.auth"), password()),
+            (String::from("smtp.envelope"), password()),
             (BLOB_STORE.to_string(), password()),
             (String::from("smtp.message"), password()),
         ]
@@ -976,15 +979,102 @@ fn starttls_turns_an_smtp_connection_into_tls_and_its_mail_carries_the_auth_toke
 
     server.shutdown();
     runtime.shutdown();
-    // The checks saw the content being stored and the command for the
-    // message, each with the token.
+    // The checks saw the token where it was given and the recipient where
+    // it was named, and then the content being stored and the command for
+    // the message, each with the token.
     let token = || String::from("token-2");
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen,
         [
+            (String::from("smtp.auth"), token()),
+            (String::from("smtp.envelope"), token()),
             (BLOB_STORE.to_string(), token()),
             (String::from("smtp.message"), token()),
+        ]
+    );
+}
+
+/// A check that knows one password and one mailbox: it refuses any other
+/// password given with AUTH, and any other recipient. It keeps the name of
+/// each message it sees.
+struct Door(Arc<Mutex<Vec<String>>>);
+
+impl Check for Door {
+    fn name(&self) -> &'static str {
+        "door"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        let name = String::from_utf8_lossy(&message.name).into_owned();
+        self.0.lock().unwrap().push(name);
+        if message.name == b"smtp.auth"[..] && message.credential != b"token-1"[..] {
+            let refusal = Refusal::new(RefusalCode::Unauthorized, "wrong password");
+            return Verdict::Refuse(refusal);
+        }
+        if message.name == b"smtp.envelope"[..] && message.key != b"b@server.test"[..] {
+            let refusal = Refusal::new(RefusalCode::NotFound, "nobody of that name");
+            return Verdict::Refuse(refusal);
+        }
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn smtp_turns_down_a_wrong_password_and_an_unknown_recipient_before_any_content() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let shared = seen.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtps, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(Door(shared.clone()))))
+        .start()
+        .unwrap();
+    let mut tls = BufReader::new(tls_client(server.addr(Protocol::Smtps).unwrap(), b"smtp"));
+    assert_eq!(smtp_reply(&mut tls).0, 220);
+    for (line, code) in [
+        ("EHLO client.test\r\n", 250),
+        // The password `wrong`, and then the one the check knows.
+        ("AUTH PLAIN AHNtaXRoQGNsaWVudC50ZXN0AHdyb25n\r\n", 535),
+        (AUTH_PLAIN, 235),
+        ("MAIL FROM:<smith@client.test>\r\n", 250),
+        ("RCPT TO:<nobody@server.test>\r\n", 550),
+        ("RCPT TO:<B@server.test>\r\n", 250),
+        ("RSET\r\n", 250),
+        ("MAIL FROM:<smith@client.test>\r\n", 250),
+        ("RCPT TO:<nobody@server.test>\r\n", 550),
+        // A message with no recipient is not asked for its content.
+        ("DATA\r\n", 503),
+        ("QUIT\r\n", 221),
+    ] {
+        tls.get_mut().write_all(line.as_bytes()).unwrap();
+        let (got, text) = smtp_reply(&mut tls);
+        assert_eq!(got, code, "{line:?} got {text:?}");
+        // The client is told what the check said of a recipient, and
+        // nothing of what it said of a password.
+        if code == 550 {
+            assert_eq!(text, "550 5.1.1 No such recipient: nobody of that name\r\n");
+        }
+        assert!(!text.contains("wrong password"), "{text}");
+    }
+    server.shutdown();
+    runtime.shutdown();
+    // The checks were asked about each password and each recipient, and
+    // about nothing else: no content was stored and no command made.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [
+            "smtp.auth",
+            "smtp.auth",
+            "smtp.envelope",
+            "smtp.envelope",
+            "smtp.envelope"
         ]
     );
 }
