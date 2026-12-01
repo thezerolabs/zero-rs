@@ -12,12 +12,15 @@ pub mod alloc;
 pub mod chain;
 pub mod crc;
 pub mod hist;
+#[cfg(all(test, loom))]
+mod model;
 pub mod mpsc;
 pub mod pad;
 pub mod rng;
 pub mod slab;
 pub mod small_bytes;
 pub mod spsc;
+mod sync;
 
 pub use chain::batch_chain_hash;
 pub use crc::crc32c;

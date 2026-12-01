@@ -17,13 +17,17 @@
 #   NIGHTLY_SOAK_STEPS      the steps each of them takes (default 600)
 #   NIGHTLY_CLUSTER_SEEDS   the seeds of each chaos scenario of a replicated group, on its own and
 #                           serving an application (default 240)
+#   NIGHTLY_LOOM_BOUND      how often a schedule of a model of the queues may take a thread off
+#                           the processor while it could still run (default 3)
 #
 # The output of each step goes to target/nightly/<step>.log (NIGHTLY_LOGS). A fuzz target that
 # fails prints its input there in base64 (scripts/fuzz.sh); the input goes into the repository as
 # a regression test together with the fix.
 #
 # Needs what scripts/miri.sh and scripts/fuzz.sh need: the pinned nightly toolchain with Miri and
-# rust-src, and cargo-fuzz.
+# rust-src, and cargo-fuzz. The models of the queues need nothing but the stable toolchain: the
+# flag in the step's line is what builds them. It changes how every crate is built, so they are
+# built into a directory of their own (target/loom), apart from every other build.
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${NIGHTLY_LOGS:-$root/target/nightly}"
@@ -31,10 +35,12 @@ fuzz_seconds="${NIGHTLY_FUZZ_SECONDS:-300}"
 soak_seeds="${NIGHTLY_SOAK_SEEDS:-20000}"
 soak_steps="${NIGHTLY_SOAK_STEPS:-600}"
 cluster_seeds="${NIGHTLY_CLUSTER_SEEDS:-240}"
+loom_bound="${NIGHTLY_LOOM_BOUND:-3}"
 
 steps() {
   cat << 'EOF'
 miri     scripts/miri.sh
+loom     RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS="$loom_bound" cargo test -p zero-rs-base --lib --release --target-dir target/loom -- model::
 fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture

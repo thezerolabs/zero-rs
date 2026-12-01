@@ -5,12 +5,10 @@
 //! sequence number that says whose turn it is, so producers only contend on
 //! one counter.
 
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::pad::CachePadded;
+use crate::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, owned, spin_loop};
 
 /// Set in `tail` once the receiver has closed the queue. Positions never get
 /// near this bit.
@@ -42,15 +40,16 @@ unsafe impl<T: Send> Sync for Queue<T> {}
 
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
-        let mut head = *self.head.get_mut();
+        let mut head = owned(&mut self.head);
         loop {
             let slot = &mut self.slots[head & self.mask];
-            if *slot.seq.get_mut() != head.wrapping_add(1) {
+            if owned(&mut slot.seq) != head.wrapping_add(1) {
                 break;
             }
             // SAFETY: the sequence number says the slot holds a value that
             // was never read, and `&mut self` means no endpoint is left.
-            unsafe { slot.value.get_mut().assume_init_drop() };
+            slot.value
+                .with_mut(|held| unsafe { (*held).assume_init_drop() });
             head = head.wrapping_add(1);
         }
     }
@@ -121,7 +120,9 @@ impl<T> Sender<T> {
                     Ok(_) => {
                         // SAFETY: winning the exchange makes this thread the
                         // only writer of the slot until `seq` is published.
-                        unsafe { (*slot.value.get()).write(value) };
+                        slot.value.with_mut(|free| unsafe {
+                            (*free).write(value);
+                        });
                         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
                         return Ok(());
                     }
@@ -172,7 +173,9 @@ impl<T> Receiver<T> {
         }
         // SAFETY: the sequence number says the producer finished writing the
         // slot, and only this consumer reads it.
-        let value = unsafe { (*slot.value.get()).assume_init_read() };
+        let value = slot
+            .value
+            .with(|held| unsafe { (*held).assume_init_read() });
         slot.seq
             .store(self.head.wrapping_add(q.mask + 1), Ordering::Release);
         self.head = self.head.wrapping_add(1);
@@ -202,7 +205,7 @@ impl<T> Receiver<T> {
                 Some(value) => each(value),
                 // A producer that won its slot before the close is still
                 // writing it.
-                None => std::hint::spin_loop(),
+                None => spin_loop(),
             }
         }
     }
@@ -218,7 +221,9 @@ impl<T> Receiver<T> {
     }
 }
 
-#[cfg(test)]
+// These run on threads of the operating system, where a queue built for a
+// model cannot be used. The models are in `crate::model`.
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 

@@ -3,12 +3,10 @@
 //! Neither side ever waits: `push` hands the value back when the queue is
 //! full and `pop` returns `None` when it is empty.
 
-use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::pad::CachePadded;
+use crate::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, owned};
 
 struct Ring<T> {
     slots: Box<[UnsafeCell<MaybeUninit<T>>]>,
@@ -30,12 +28,12 @@ unsafe impl<T: Send> Sync for Ring<T> {}
 
 impl<T> Drop for Ring<T> {
     fn drop(&mut self) {
-        let mut head = *self.head.get_mut();
-        let tail = *self.tail.get_mut();
+        let mut head = owned(&mut self.head);
+        let tail = owned(&mut self.tail);
         while head != tail {
             // SAFETY: slots in `head..tail` hold values that were written and
             // never read, and `&mut self` means no endpoint is left.
-            unsafe { (*self.slots[head & self.mask].get()).assume_init_drop() };
+            self.slots[head & self.mask].with_mut(|held| unsafe { (*held).assume_init_drop() });
             head = head.wrapping_add(1);
         }
     }
@@ -96,7 +94,9 @@ impl<T> Producer<T> {
         }
         // SAFETY: the slot at `tail` is free: the consumer has read
         // everything before `head`, and `tail - head < cap`.
-        unsafe { (*self.ring.slots[self.tail & self.ring.mask].get()).write(value) };
+        self.ring.slots[self.tail & self.ring.mask].with_mut(|free| unsafe {
+            (*free).write(value);
+        });
         self.tail = self.tail.wrapping_add(1);
         self.ring.tail.store(self.tail, Ordering::Release);
         Ok(())
@@ -135,8 +135,8 @@ impl<T> Consumer<T> {
         }
         // SAFETY: the slot at `head` was written before the producer stored a
         // `tail` beyond it, and it has not been read yet.
-        let value =
-            unsafe { (*self.ring.slots[self.head & self.ring.mask].get()).assume_init_read() };
+        let value = self.ring.slots[self.head & self.ring.mask]
+            .with(|held| unsafe { (*held).assume_init_read() });
         self.head = self.head.wrapping_add(1);
         self.ring.head.store(self.head, Ordering::Release);
         Some(value)
@@ -153,7 +153,9 @@ impl<T> Consumer<T> {
     }
 }
 
-#[cfg(test)]
+// These run on threads of the operating system, where a queue built for a
+// model cannot be used. The models are in `crate::model`.
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
