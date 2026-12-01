@@ -1095,10 +1095,13 @@ dependencies = [
 name = "zero-rs-store"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "zero-rs-base",
+ "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
  "zero-rs-testkit",
+ "zero-rs-wal",
 ]
 
 [[package]]

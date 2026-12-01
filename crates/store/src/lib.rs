@@ -8,6 +8,9 @@
 //!   See [`view`] for the file formats.
 //! * [`MemSnapshotStore`] and [`MemViewStore`] are the same interfaces with
 //!   nothing behind them but memory.
+//! * [`BatchStore`](batches::BatchStore) keeps one replica's log of the
+//!   replicated cluster, a file per batch, and its superblock. See
+//!   [`batches`].
 //!
 //! The file-backed stores reach storage only through [`zr_io::Dir`] and
 //! [`zr_io::File`], so they run unchanged on a real disk and on the
@@ -25,6 +28,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod batches;
 pub mod mem;
 pub mod snapshot;
 mod util;

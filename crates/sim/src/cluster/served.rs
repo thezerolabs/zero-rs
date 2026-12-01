@@ -28,20 +28,19 @@ use zr_base::Rng;
 use zr_base::crc::crc32c_append;
 use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
 use zr_core::record::RecordView;
-use zr_core::{
-    App, IdemKey, LogError, LogReader, Lsn, Nanos, QueryCtx, Refusal, RefusalCode, Timestamp,
-};
+use zr_core::{App, IdemKey, LogReader, Lsn, Nanos, QueryCtx, Refusal, RefusalCode, Timestamp};
 use zr_engine::{
     Caller, CatchUpFollower, Core, Delivery, Durability, EngineConfig, Follower, Member, Outcome,
     Replica as Standby,
 };
 use zr_io::SimDisk;
+use zr_store::batches::BatchReader;
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Answer, Command, Query};
-use zr_wal::batch::{batch_records, check_batch};
+use zr_wal::batch::batch_records;
 
 use super::history::{Batch, ClusterRule, History};
-use super::store::{BATCH_AT, CLUSTER_LOG_DIR, Held, batch_file, batch_of};
+use super::store::{CLUSTER_LOG_DIR, Held};
 use super::{ClusterPlan, MS};
 use crate::history::{Rule, name};
 use crate::snapshots::SnapshotFiles;
@@ -103,87 +102,6 @@ pub struct ServedCounts {
     /// Copies of the partition compared with a replay of the settled log:
     /// engines as built, standbys and engines at the end, and snapshots.
     pub states: u64,
-}
-
-/// A reader of a replica's log as its store keeps it, a file per batch,
-/// read as it is on the disk now. It is only used behind the replica's read
-/// point ([`Bounded`]), which keeps it to batches that are committed, whole
-/// and written, and so no longer change.
-struct DiskReader {
-    disk: SimDisk,
-    /// The first and last positions of the batch read last.
-    seen: Option<(u64, u64)>,
-}
-
-impl DiskReader {
-    /// The batch that holds `lsn`: its first position and its frame.
-    fn batch(&mut self, lsn: u64) -> Option<(u64, Vec<u8>)> {
-        let first = match self.seen {
-            Some((first, last)) if first <= lsn && lsn <= last => first,
-            Some((_, last)) if lsn == last + 1 => lsn,
-            _ => self
-                .disk
-                .dir(CLUSTER_LOG_DIR)
-                .list()
-                .ok()?
-                .iter()
-                .filter_map(|name| batch_of(name))
-                .filter(|&first| first <= lsn)
-                .max()?,
-        };
-        let bytes = self.disk.read_file(CLUSTER_LOG_DIR, &batch_file(first))?;
-        Some((
-            first,
-            bytes.get(BATCH_AT as usize..).unwrap_or(&[]).to_vec(),
-        ))
-    }
-}
-
-impl LogReader for DiskReader {
-    /// No end of its own: the read point is the end.
-    fn last(&self) -> Lsn {
-        Lsn(u64::MAX - 1)
-    }
-
-    fn read(
-        &mut self,
-        from: Lsn,
-        max: usize,
-        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
-    ) -> Result<Lsn, LogError> {
-        let mut at = from;
-        let mut left = max;
-        while left > 0 {
-            let Some((first, frame)) = self.batch(at.0) else {
-                break;
-            };
-            let header = check_batch(&frame).map_err(|e| LogError::Corrupt {
-                lsn: Lsn(first),
-                detail: e.to_string(),
-            })?;
-            if header.first.0 != first || header.last() < at {
-                break;
-            }
-            self.seen = Some((first, header.last().0));
-            for (j, record) in batch_records(&frame).enumerate() {
-                let lsn = Lsn(first + j as u64);
-                if lsn < at {
-                    continue;
-                }
-                if left == 0 {
-                    break;
-                }
-                visit(lsn, record)?;
-                at = lsn.next();
-                left -= 1;
-            }
-        }
-        Ok(at)
-    }
-
-    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
-        Ok(())
-    }
 }
 
 /// What runs beside one replica while it is up.
@@ -469,13 +387,7 @@ impl Served {
     /// newest snapshot on its disk.
     pub(crate) fn started(&mut self, i: usize, protocol: &mut History) {
         let point = ReadPoint::new();
-        let disk = self.disks[i].clone();
-        let open: OpenReader = Arc::new(move || {
-            Ok(Box::new(DiskReader {
-                disk: disk.clone(),
-                seen: None,
-            }) as Box<dyn LogReader>)
-        });
+        let open: OpenReader = BatchReader::opener(self.disks[i].dir(CLUSTER_LOG_DIR));
         let built = (|| -> Result<Standby<Ledger>, String> {
             let mut store = self.files[i].open().map_err(|e| e.to_string())?;
             let core = match store.latest().map_err(|e| e.to_string())? {
