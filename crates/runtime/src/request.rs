@@ -13,8 +13,9 @@ use crate::stream::StreamTx;
 /// Where the outcome of a request goes. This is the token the engine carries
 /// for the runtime.
 pub(crate) enum Token<A: App> {
-    /// A call from the embedding program.
-    Slot(Arc<SlotTx<Outcome<A>>>),
+    /// A call from the embedding program. The sender is held here itself,
+    /// so that sending a call allocates nothing (DX0106).
+    Slot(SlotTx<Outcome<A>>),
     /// A subscription held by the embedding program.
     Stream(Arc<StreamTx<A>>),
     /// A request that came through an edge port.
@@ -42,7 +43,7 @@ impl<A: App> Clone for Token<A> {
 impl<A: App> PartialEq for Token<A> {
     fn eq(&self, other: &Token<A>) -> bool {
         match (self, other) {
-            (Token::Slot(a), Token::Slot(b)) => Arc::ptr_eq(a, b),
+            (Token::Slot(a), Token::Slot(b)) => a == b,
             (Token::Stream(a), Token::Stream(b)) => Arc::ptr_eq(a, b),
             (
                 Token::Edge {

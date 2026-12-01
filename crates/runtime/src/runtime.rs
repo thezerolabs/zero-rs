@@ -576,8 +576,20 @@ impl<A: App> Handle<A> {
         make: impl FnOnce(Token<A>) -> Request<A>,
     ) -> Call<Outcome<A>> {
         let (tx, call) = slot::pair();
-        let tx = Arc::new(tx);
-        if let Err((_, refusal)) = self.shared.send(partition, make(Token::Slot(tx.clone()))) {
+        if let Err((request, refusal)) = self.shared.send(partition, make(Token::Slot(tx)))
+            && let Request::Command {
+                to: Token::Slot(tx),
+                ..
+            }
+            | Request::Query {
+                to: Token::Slot(tx),
+                ..
+            }
+            | Request::Signal {
+                to: Token::Slot(tx),
+                ..
+            } = request
+        {
             tx.fill(Outcome::Refused(refusal));
         }
         call
