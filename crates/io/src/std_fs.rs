@@ -5,6 +5,8 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
@@ -74,6 +76,14 @@ pub struct StdOptions {
     /// How each file's io_uring is set up: as this asks, or with the most
     /// below it that the kernel takes. Ignored without io_uring.
     pub ring: RingSetup,
+    /// Write past the page cache where the file system says how (Linux,
+    /// with io_uring; ignored otherwise). Each asynchronous write whose
+    /// offset and length are on the alignment the file system reports goes
+    /// to the device directly and is its own sync, and a log pads its
+    /// batches to that alignment. Where the file system reports none, as
+    /// tmpfs does, files write through the page cache as they do without
+    /// this (DX0604). Off by default.
+    pub direct_io: bool,
 }
 
 impl Default for StdOptions {
@@ -82,6 +92,48 @@ impl Default for StdOptions {
             sync: SyncMode::Full,
             uring: true,
             ring: RingSetup::default(),
+            direct_io: false,
+        }
+    }
+}
+
+/// What the files of a directory, and of the directories made from it, have
+/// done so far ([`StdDir::stats`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct StdStats {
+    /// Asynchronous writes that went past the page cache, each its own sync.
+    pub direct_writes: u64,
+    /// Asynchronous writes through io_uring as a write with a sync after it.
+    pub paired_writes: u64,
+    /// Asynchronous writes made by a helper thread.
+    pub thread_writes: u64,
+    /// The io_uring instances made, by what they got, indexed by
+    /// [`RingSetup`] as a number: `rings[RingSetup::Deferred as usize]`.
+    pub rings: [u64; 4],
+    /// Files asked to write past the page cache whose file system says
+    /// nothing of how, and that write through it instead.
+    pub direct_refused: u64,
+}
+
+/// The counts behind [`StdStats`], shared by a directory, the directories
+/// made from it and their files.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    pub(crate) direct_writes: AtomicU64,
+    pub(crate) paired_writes: AtomicU64,
+    pub(crate) thread_writes: AtomicU64,
+    pub(crate) rings: [AtomicU64; 4],
+    pub(crate) direct_refused: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn snapshot(&self) -> StdStats {
+        StdStats {
+            direct_writes: self.direct_writes.load(Relaxed),
+            paired_writes: self.paired_writes.load(Relaxed),
+            thread_writes: self.thread_writes.load(Relaxed),
+            rings: std::array::from_fn(|i| self.rings[i].load(Relaxed)),
+            direct_refused: self.direct_refused.load(Relaxed),
         }
     }
 }
@@ -92,6 +144,7 @@ pub struct StdDir {
     path: PathBuf,
     opts: StdOptions,
     uring: bool,
+    counters: Arc<Counters>,
     /// The thread that prepares files, started by the first prepare and
     /// ended when the directory is dropped (D202).
     preparer: Mutex<Option<Preparer>>,
@@ -117,14 +170,15 @@ impl StdDir {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
         let uring = opts.uring && uring_available();
-        Ok(Arc::new(StdDir::new(path, opts, uring)))
+        Ok(Arc::new(StdDir::new(path, opts, uring, Arc::default())))
     }
 
-    fn new(path: PathBuf, opts: StdOptions, uring: bool) -> StdDir {
+    fn new(path: PathBuf, opts: StdOptions, uring: bool, counters: Arc<Counters>) -> StdDir {
         StdDir {
             path,
             opts,
             uring,
+            counters,
             preparer: Mutex::new(None),
         }
     }
@@ -172,12 +226,30 @@ impl StdDir {
         self.uring
     }
 
-    fn wrap(&self, file: fs::File) -> io::Result<Box<dyn File>> {
+    /// What the files of this directory, and of every directory made from
+    /// it with [`Dir::subdir`], have done so far.
+    pub fn stats(&self) -> StdStats {
+        self.counters.snapshot()
+    }
+
+    /// The file `file`, open at `path`, as this directory's options have it.
+    fn wrap(&self, file: fs::File, path: PathBuf) -> io::Result<Box<dyn File>> {
         #[cfg(target_os = "linux")]
         if self.uring {
-            return Ok(Box::new(crate::uring::UringFile::new(file, self.opts.ring)));
+            let direct = self.opts.direct_io.then_some(path);
+            return Ok(Box::new(crate::uring::UringFile::new(
+                file,
+                self.opts.ring,
+                direct,
+                self.counters.clone(),
+            )));
         }
-        Ok(Box::new(StdFile::new(file, self.opts.sync)))
+        let _ = path;
+        Ok(Box::new(StdFile::new(
+            file,
+            self.opts.sync,
+            self.counters.clone(),
+        )))
     }
 }
 
@@ -255,21 +327,20 @@ impl Dir for StdDir {
 
     fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
         check_name(name)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(self.path.join(name))?;
-        self.wrap(file)
+        let path = self.path.join(name);
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        self.wrap(file, path)
     }
 
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
         check_name(name)?;
+        let path = self.path.join(name);
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(self.path.join(name))?;
-        self.wrap(file)
+            .open(&path)?;
+        self.wrap(file, path)
     }
 
     fn remove(&self, name: &str) -> io::Result<()> {
@@ -298,7 +369,12 @@ impl Dir for StdDir {
         check_name(name)?;
         let path = self.path.join(name);
         fs::create_dir_all(&path)?;
-        Ok(Arc::new(StdDir::new(path, self.opts, self.uring)))
+        Ok(Arc::new(StdDir::new(
+            path,
+            self.opts,
+            self.uring,
+            self.counters.clone(),
+        )))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
@@ -429,15 +505,17 @@ pub(crate) struct StdFile {
     mode: SyncMode,
     worker: Option<Worker>,
     in_flight: bool,
+    counters: Arc<Counters>,
 }
 
 impl StdFile {
-    pub(crate) fn new(file: fs::File, mode: SyncMode) -> StdFile {
+    pub(crate) fn new(file: fs::File, mode: SyncMode, counters: Arc<Counters>) -> StdFile {
         StdFile {
             file: Arc::new(file),
             mode,
             worker: None,
             in_flight: false,
+            counters,
         }
     }
 
@@ -514,6 +592,7 @@ impl File for StdFile {
             .send(job)
             .map_err(|_| io::Error::other("the sync thread died"))?;
         self.in_flight = true;
+        self.counters.thread_writes.fetch_add(1, Relaxed);
         Ok(())
     }
 

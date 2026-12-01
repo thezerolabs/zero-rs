@@ -18,6 +18,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(target_os = "linux")]
+mod aligned;
 mod clock;
 mod fs;
 mod sim;
@@ -29,4 +31,4 @@ mod uring;
 pub use clock::{Clock, SimClock, SystemClock};
 pub use fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 pub use sim::{Faults, SimDisk, SimStats};
-pub use std_fs::{RingSetup, StdDir, StdOptions, SyncMode};
+pub use std_fs::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};

@@ -6,6 +6,13 @@
 //! from memory shared with the kernel. If the kernel does not take both,
 //! the write fails rather than go out without its sync.
 //!
+//! A file asked to write past the page cache, on a file system that says
+//! how ([`probe_direct`]), writes so instead where it can: one write that
+//! is its own sync (`O_DIRECT` with `RWF_DSYNC`), made from memory aligned
+//! as the device asks and registered with the ring, to the file registered
+//! with it too. A write whose offset or length is off the alignment goes the
+//! first way (DX0604).
+//!
 //! A file's ring belongs to the thread that made it, which alone begins,
 //! collects and waits for the file's writes, as the log's one thread does.
 //! The ring is set up for that ([`RingSetup`]): the kernel is told that one
@@ -14,17 +21,23 @@
 //! another thread gets a ring of its own. A write collected on another
 //! thread fails: its completion may never come there.
 
+use std::cell::OnceCell;
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::mem::MaybeUninit;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::thread::ThreadId;
 use std::time::Duration;
 
 use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 
+use crate::aligned::AlignedBuf;
 use crate::fs::{File, IoBuf};
-use crate::std_fs::RingSetup;
+use crate::std_fs::{Counters, RingSetup};
 
 const WRITE: u64 = 1;
 const SYNC: u64 = 2;
@@ -32,6 +45,20 @@ const SYNC: u64 = 2;
 /// The size of a ring's submission queue: a write and its sync, with room
 /// to spare.
 const ENTRIES: u32 = 8;
+
+/// The least memory kept for direct writes, so that it is seldom made again.
+const STAGING: usize = 256 << 10;
+
+/// The largest alignment written to. Padding to it must fit in a batch's
+/// header (DX0601).
+const MAX_ALIGN: usize = 1 << 16;
+
+/// The longest direct write.
+const MAX_DIRECT: usize = 1 << 30;
+
+/// A write that is its own sync: it ends once the data, and what is needed
+/// to read it back, are durable.
+const DSYNC: i32 = libc::RWF_DSYNC;
 
 /// Whether this process may create an io_uring. Containers often forbid it.
 pub(crate) fn available() -> bool {
@@ -73,6 +100,77 @@ fn build_ring(
     }
 }
 
+/// A file opened for writes past the page cache.
+struct Direct {
+    /// The same file as the one it is made for, opened with `O_DIRECT`.
+    file: fs::File,
+    /// What the offset and length of each write are multiples of.
+    align: usize,
+    /// What the address of the memory written from is a multiple of.
+    mem_align: usize,
+}
+
+/// Opens the file at `path`, which `file` is open on, for writes past the
+/// page cache, if its file system says what they must be aligned to
+/// (`STATX_DIOALIGN`, Linux 6.1). `None` if it does not, or says they
+/// cannot be made, or `path` no longer names the same file (DX0604).
+///
+/// The alignment is at least 512, a sector: what the padding of the log
+/// protects is the sector, whatever less the file system would take.
+fn probe_direct(file: &fs::File, path: &Path) -> Option<Direct> {
+    let mut stx = MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: `statx` fills the struct it is given, which lives across the
+    // call; the path is an empty string, so the descriptor, open for as long
+    // as `file` is borrowed, is the file asked about.
+    let rc = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_DIOALIGN,
+            stx.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: all zeros is a valid `statx`, and the call filled it.
+    let stx = unsafe { stx.assume_init() };
+    if stx.stx_mask & libc::STATX_DIOALIGN == 0 {
+        return None;
+    }
+    let (offset_align, mem_align) = (
+        stx.stx_dio_offset_align as usize,
+        stx.stx_dio_mem_align as usize,
+    );
+    // Zeros say that this file cannot be written so.
+    if offset_align == 0 || mem_align == 0 {
+        return None;
+    }
+    let align = offset_align.max(512);
+    if !align.is_power_of_two()
+        || !mem_align.is_power_of_two()
+        || align > MAX_ALIGN
+        || mem_align > MAX_ALIGN
+    {
+        return None;
+    }
+    let direct = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .ok()?;
+    let (was, is) = (file.metadata().ok()?, direct.metadata().ok()?);
+    if (was.dev(), was.ino()) != (is.dev(), is.ino()) {
+        return None;
+    }
+    Some(Direct {
+        file: direct,
+        align,
+        mem_align,
+    })
+}
+
 struct InFlight {
     buf: IoBuf,
     offset: u64,
@@ -85,6 +183,9 @@ struct InFlight {
     error: Option<io::Error>,
     /// The number of bytes the last write reported.
     last_write: usize,
+    /// A write past the page cache: one entry, its own sync, made from the
+    /// staging memory.
+    direct: bool,
 }
 
 /// A file whose asynchronous write-and-sync goes through its own io_uring.
@@ -95,12 +196,28 @@ pub(crate) struct UringFile {
     file: fs::File,
     /// The most the ring is set up to do.
     setup: RingSetup,
+    /// The ring. Declared before what is registered with it, so that it is
+    /// dropped first.
     ring: Option<IoUring>,
     /// What the ring got: `setup`, or less where the kernel refused it.
     got: Option<RingSetup>,
     /// The thread that made the ring, the only one that may use it. `None`
     /// for a ring a test put in place, which any thread may use.
     owner: Option<ThreadId>,
+    /// Whether the file opened for direct writes is registered with the
+    /// ring, at index 0.
+    fixed_file: bool,
+    /// Whether the staging memory is registered with the ring, at index 0.
+    fixed_buf: bool,
+    /// The memory a direct write is made from: the buffer is copied into it.
+    staging: Option<AlignedBuf>,
+    /// Where the file is, to open it for direct writes; `None` if they were
+    /// not asked for.
+    direct_path: Option<PathBuf>,
+    /// The file opened for direct writes, once looked into: `None` inside
+    /// if it cannot be.
+    direct: OnceCell<Option<Direct>>,
+    counters: Arc<Counters>,
     in_flight: Option<InFlight>,
     /// The submission queue may hold entries the kernel never took. They
     /// must never run, so the ring takes nothing more.
@@ -110,21 +227,140 @@ pub(crate) struct UringFile {
     /// memory; `Some(1)` hands over the write alone.
     #[cfg(test)]
     take_at_most: Option<u32>,
+    /// Tests only: the entries handed to the submission queue so far.
+    #[cfg(test)]
+    pushed: u32,
+    /// Tests only: a write goes past the page cache even off the alignment,
+    /// for the kernel to refuse it.
+    #[cfg(test)]
+    misalign: bool,
 }
 
 impl UringFile {
-    pub(crate) fn new(file: fs::File, setup: RingSetup) -> UringFile {
+    /// A file whose ring is set up as `setup` asks, and that writes past the
+    /// page cache where it can if `direct_path`, where it is, is given.
+    pub(crate) fn new(
+        file: fs::File,
+        setup: RingSetup,
+        direct_path: Option<PathBuf>,
+        counters: Arc<Counters>,
+    ) -> UringFile {
         UringFile {
             file,
             setup,
             ring: None,
             got: None,
             owner: None,
+            fixed_file: false,
+            fixed_buf: false,
+            staging: None,
+            direct_path,
+            direct: OnceCell::new(),
+            counters,
             in_flight: None,
             spoiled: false,
             #[cfg(test)]
             take_at_most: None,
+            #[cfg(test)]
+            pushed: 0,
+            #[cfg(test)]
+            misalign: false,
         }
+    }
+
+    /// The file opened for direct writes, looked into the first time it is
+    /// asked for.
+    fn direct(&self) -> Option<&Direct> {
+        let path = self.direct_path.as_deref()?;
+        self.direct
+            .get_or_init(|| {
+                let direct = probe_direct(&self.file, path);
+                if direct.is_none() {
+                    self.counters.direct_refused.fetch_add(1, Relaxed);
+                }
+                direct
+            })
+            .as_ref()
+    }
+
+    /// Whether a write of `len` bytes at `offset` goes past the page cache:
+    /// the file can be written so, and both are on its alignment.
+    fn goes_direct(&self, offset: u64, len: usize) -> bool {
+        let Some(direct) = self.direct() else {
+            return false;
+        };
+        #[cfg(test)]
+        if self.misalign {
+            return true;
+        }
+        len > 0
+            && len <= MAX_DIRECT
+            && offset.is_multiple_of(direct.align as u64)
+            && len.is_multiple_of(direct.align)
+    }
+
+    /// Makes sure that the calling thread has a ring of its own, with the
+    /// file opened for direct writes, and the staging memory, registered
+    /// with it where the kernel takes them.
+    fn own_ring(&mut self) -> io::Result<()> {
+        let me = std::thread::current().id();
+        if self.owner.is_some_and(|owner| owner != me) {
+            // The ring belongs to the thread that made it. Nothing is in
+            // flight, so it can go, and this thread gets one of its own.
+            self.ring = None;
+            self.got = None;
+            self.owner = None;
+            self.fixed_file = false;
+            self.fixed_buf = false;
+        }
+        if self.ring.is_some() {
+            return Ok(());
+        }
+        let (ring, got) = build_ring(self.setup, &|_| false)?;
+        self.counters.rings[got as usize].fetch_add(1, Relaxed);
+        self.ring = Some(ring);
+        self.got = Some(got);
+        self.owner = Some(me);
+        if let Some(fd) = self.direct().map(|d| d.file.as_raw_fd()) {
+            // A registered file saves the kernel looking it up for each
+            // write. Without it, each write names the descriptor.
+            self.fixed_file = self.ring().submitter().register_files(&[fd]).is_ok();
+        }
+        self.fixed_buf = self.register_staging();
+        Ok(())
+    }
+
+    /// Registers the staging memory with the ring, if there is any. Returns
+    /// whether the kernel took it: it may not, short of memory it may lock,
+    /// and then each write names its memory.
+    fn register_staging(&self) -> bool {
+        let (Some(staging), Some(ring)) = (self.staging.as_ref(), self.ring.as_ref()) else {
+            return false;
+        };
+        let iov = libc::iovec {
+            iov_base: staging.as_ptr().cast_mut().cast(),
+            iov_len: staging.len(),
+        };
+        // SAFETY: the memory stays where it is until it is unregistered or
+        // the ring is gone: `stage` unregisters it before letting it go, and
+        // `ring` is dropped before `staging`, being declared first.
+        unsafe { ring.submitter().register_buffers(&[iov]) }.is_ok()
+    }
+
+    /// Makes sure the staging memory holds `len` bytes, aligned as the file
+    /// asks. Called with nothing in flight.
+    fn stage(&mut self, len: usize, align: usize) {
+        if self.staging.as_ref().is_some_and(|s| s.len() >= len) {
+            return;
+        }
+        if std::mem::take(&mut self.fixed_buf)
+            && self.ring().submitter().unregister_buffers().is_err()
+        {
+            // The kernel still has it, so it is not let go of.
+            std::mem::forget(self.staging.take());
+        }
+        self.staging = Some(AlignedBuf::new(len.max(STAGING).next_power_of_two(), align));
+        self.fixed_buf = self.register_staging();
     }
 
     /// The ring. It exists from the first asynchronous write on, and nothing
@@ -184,6 +420,10 @@ impl UringFile {
             self.spoiled = true;
             return Err(io::Error::other("io_uring submission queue full"));
         }
+        #[cfg(test)]
+        {
+            self.pushed += 2;
+        }
         let taken = loop {
             match self.submit() {
                 Ok(taken) => break taken,
@@ -219,6 +459,95 @@ impl UringFile {
                 Ok(())
             }
         }
+    }
+
+    /// Copies the buffer into the staging memory and hands the kernel one
+    /// write of it, past the page cache, that is its own sync (`RWF_DSYNC`).
+    ///
+    /// On an error nothing is in flight. What the kernel did not take stays
+    /// in the queue and must never run, so the ring takes nothing more.
+    fn submit_direct(&mut self) -> io::Result<()> {
+        let (fd, align) = {
+            let direct = self.direct().expect("a direct write has a direct file");
+            (direct.file.as_raw_fd(), direct.mem_align.max(4096))
+        };
+        let op = self
+            .in_flight
+            .as_mut()
+            .expect("called with an operation in flight");
+        // Until the kernel takes it, no completion is to be waited for, and
+        // the write is its own sync.
+        op.write_done = true;
+        op.sync_done = true;
+        let (offset, len) = (op.offset, op.buf.len());
+        if self.spoiled {
+            return Err(io::Error::other(
+                "io_uring takes nothing more after a failed submission",
+            ));
+        }
+        self.stage(len, align);
+        let (Some(staging), Some(op)) = (self.staging.as_mut(), self.in_flight.as_ref()) else {
+            unreachable!("staged, with an operation in flight");
+        };
+        staging.as_mut_slice()[..len].copy_from_slice(&op.buf);
+        let ptr = staging.as_ptr();
+        let len32 = len as u32;
+        let entry = match (self.fixed_buf, self.fixed_file) {
+            (true, true) => opcode::WriteFixed::new(types::Fixed(0), ptr, len32, 0)
+                .offset(offset)
+                .rw_flags(DSYNC)
+                .build(),
+            (true, false) => opcode::WriteFixed::new(types::Fd(fd), ptr, len32, 0)
+                .offset(offset)
+                .rw_flags(DSYNC)
+                .build(),
+            (false, true) => opcode::Write::new(types::Fixed(0), ptr, len32)
+                .offset(offset)
+                .rw_flags(DSYNC)
+                .build(),
+            (false, false) => opcode::Write::new(types::Fd(fd), ptr, len32)
+                .offset(offset)
+                .rw_flags(DSYNC)
+                .build(),
+        }
+        .user_data(WRITE);
+        // SAFETY: the write reads the staging memory, which is neither
+        // changed nor let go of until its completion is collected (`stage`
+        // runs only with nothing in flight, and `abandon` leaks the memory
+        // if the kernel cannot be shown to be done with it), and the file it
+        // writes to, registered or not, stays open for as long as the ring.
+        let queued = unsafe {
+            let mut sq = self.ring().submission();
+            sq.is_empty() && sq.push(&entry).is_ok()
+        };
+        if !queued {
+            self.spoiled = true;
+            return Err(io::Error::other("io_uring submission queue full"));
+        }
+        #[cfg(test)]
+        {
+            self.pushed += 1;
+        }
+        let taken = loop {
+            match self.submit() {
+                Ok(taken) => break taken,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.spoiled = true;
+                    return Err(e);
+                }
+            }
+        };
+        if taken == 0 {
+            self.spoiled = true;
+            return Err(io::Error::other("io_uring did not take the write"));
+        }
+        let op = self
+            .in_flight
+            .as_mut()
+            .expect("called with an operation in flight");
+        op.write_done = false;
+        Ok(())
     }
 
     /// Hands the queued entries to the kernel. Returns how many it took.
@@ -329,20 +658,8 @@ impl File for UringFile {
         if self.in_flight.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let me = std::thread::current().id();
-        if self.owner.is_some_and(|owner| owner != me) {
-            // The ring belongs to the thread that made it. Nothing is in
-            // flight, so it can go, and this thread gets one of its own.
-            self.ring = None;
-            self.got = None;
-            self.owner = None;
-        }
-        if self.ring.is_none() {
-            let (ring, got) = build_ring(self.setup, &|_| false)?;
-            self.ring = Some(ring);
-            self.got = Some(got);
-            self.owner = Some(me);
-        }
+        self.own_ring()?;
+        let direct = self.goes_direct(offset, buf.len());
         self.in_flight = Some(InFlight {
             buf,
             offset,
@@ -351,11 +668,23 @@ impl File for UringFile {
             sync_done: false,
             error: None,
             last_write: 0,
+            direct,
         });
-        if let Err(e) = self.submit_pair() {
+        let submitted = if direct {
+            self.submit_direct()
+        } else {
+            self.submit_pair()
+        };
+        if let Err(e) = submitted {
             self.abandon();
             return Err(e);
         }
+        let way = if direct {
+            &self.counters.direct_writes
+        } else {
+            &self.counters.paired_writes
+        };
+        way.fetch_add(1, Relaxed);
         Ok(())
     }
 
@@ -380,6 +709,20 @@ impl File for UringFile {
         let op = self.in_flight.as_mut()?;
         if !(op.write_done && op.sync_done) {
             return None;
+        }
+        if op.direct {
+            let op = self.in_flight.take()?;
+            let result = match op.error {
+                Some(e) => Err(e),
+                None if op.last_write == op.buf.len() => Ok(()),
+                // A direct write is made whole or not at all: one cut short
+                // is not finished, and the log stops (DX0604).
+                None => Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "a direct write was cut short",
+                )),
+            };
+            return Some((op.buf, result));
         }
         if op.error.is_none() {
             op.written += op.last_write;
@@ -407,6 +750,10 @@ impl File for UringFile {
 
     fn wait_write_sync(&mut self, timeout: Duration) {
         self.wait_in_ring(timeout);
+    }
+
+    fn direct_align(&self) -> usize {
+        self.direct().map_or(1, |direct| direct.align)
     }
 }
 
@@ -489,6 +836,12 @@ impl UringFile {
             Some(op) if drained => op.buf,
             Some(op) => {
                 std::mem::forget(op.buf);
+                if op.direct {
+                    // The kernel may still read the staging memory too.
+                    std::mem::forget(self.staging.take());
+                    self.fixed_buf = false;
+                }
+                self.spoiled = true;
                 IoBuf::new()
             }
             None => IoBuf::new(),
@@ -507,11 +860,18 @@ impl Drop for UringFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::std_fs::StdStats;
     use std::time::{Duration, Instant};
 
     /// A file of its own in a directory of its own, or `None` where this
     /// process may not use io_uring and nobody said it would.
-    fn file(tag: &str) -> Option<(std::path::PathBuf, UringFile)> {
+    fn file(tag: &str) -> Option<(PathBuf, UringFile)> {
+        file_under(&std::env::temp_dir(), tag, false)
+    }
+
+    /// As [`file`], in a directory under `base`, and writing past the page
+    /// cache where it can if `direct`.
+    fn file_under(base: &Path, tag: &str, direct: bool) -> Option<(PathBuf, UringFile)> {
         if !available() {
             assert!(
                 std::env::var_os("ZR_EXPECT_URING").is_none(),
@@ -519,8 +879,7 @@ mod tests {
             );
             return None;
         }
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("zr-uring-{tag}-{}", std::process::id()));
+        let dir = base.join(format!("zr-uring-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("log");
@@ -530,7 +889,47 @@ mod tests {
             .create_new(true)
             .open(&path)
             .unwrap();
-        Some((dir, UringFile::new(f, RingSetup::default())))
+        let direct = direct.then_some(path);
+        Some((
+            dir,
+            UringFile::new(f, RingSetup::default(), direct, Arc::default()),
+        ))
+    }
+
+    /// What the file system holding `path` is known to say of direct
+    /// writes: `Some(true)` for one that reports their alignment (ext4 and
+    /// XFS, from Linux 6.1), `Some(false)` for tmpfs, which does not, and
+    /// `None` for any other.
+    fn reports_direct(path: &Path) -> Option<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        const EXT4: i64 = 0xef53;
+        const XFS: i64 = 0x5846_5342;
+        const TMPFS: i64 = 0x0102_1994;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: `statfs` reads the name, which ends in a NUL and lives
+        // across the call, and fills the struct it is given.
+        if unsafe { libc::statfs(name.as_ptr(), st.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: all zeros is a valid `statfs`, and the call filled it.
+        let st = unsafe { st.assume_init() };
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "the field is of another type on other targets"
+        )]
+        match st.f_type as i64 {
+            EXT4 | XFS => Some(kernel_at_least(6, 1)),
+            TMPFS => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Checks that the file holds `want` from its start.
+    fn assert_reads(f: &UringFile, want: &[u8]) {
+        let mut back = vec![0u8; want.len()];
+        assert_eq!(f.read_at(0, &mut back).unwrap(), want.len());
+        assert!(back == want, "the file does not hold what was written");
     }
 
     /// Waits for the write and sync in flight, for at most five seconds.
@@ -687,6 +1086,202 @@ mod tests {
             f.begin_write_sync(4096, vec![2; 4096]).is_err(),
             "after a write whose fate is unknown the file takes no more"
         );
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_system_says_what_direct_writes_must_be_aligned_to_or_says_nothing() {
+        for base in [std::env::temp_dir(), PathBuf::from("/dev/shm")] {
+            if !base.is_dir() {
+                continue;
+            }
+            let Some((dir, f)) = file_under(&base, "probe", true) else {
+                return;
+            };
+            let probed = f.direct().map(|d| (d.align, d.mem_align));
+            let known = reports_direct(&base);
+            println!("{}: {probed:?}, expected {known:?}", base.display());
+            match known {
+                Some(true) => {
+                    let (align, mem_align) = probed.expect("this file system says");
+                    assert!(align >= 512 && align.is_power_of_two());
+                    assert!(mem_align.is_power_of_two());
+                }
+                Some(false) => assert!(probed.is_none()),
+                None => {}
+            }
+            assert_eq!(f.direct_align(), probed.map_or(1, |(align, _)| align));
+            let refused = u64::from(probed.is_none());
+            assert_eq!(f.counters.snapshot().direct_refused, refused);
+            drop(f);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_not_asked_to_write_past_the_page_cache_does_not_look_into_it() {
+        let Some((dir, f)) = file("not-asked") else {
+            return;
+        };
+        assert_eq!(f.direct_align(), 1);
+        assert!(f.direct.get().is_none(), "nothing was looked into");
+        assert_eq!(f.counters.snapshot(), StdStats::default());
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_names_another_file_is_not_opened_for_direct_writes() {
+        let Some((dir, f)) = file("other") else {
+            return;
+        };
+        let other = dir.join("other");
+        fs::write(&other, b"").unwrap();
+        assert!(probe_direct(&f.file, &other).is_none());
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_system_that_says_nothing_of_direct_writes_is_written_through_the_page_cache() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() || reports_direct(shm) != Some(false) {
+            return;
+        }
+        let Some((dir, mut f)) = file_under(shm, "cache", true) else {
+            return;
+        };
+        assert_eq!(f.direct_align(), 1);
+        let mut want = Vec::new();
+        for round in 0..4u8 {
+            f.begin_write_sync(want.len() as u64, vec![round; 4096])
+                .unwrap();
+            wait_done(&mut f).unwrap();
+            want.extend([round; 4096]);
+        }
+        assert_reads(&f, &want);
+        let stats = f.counters.snapshot();
+        assert_eq!(stats.direct_refused, 1, "looked into once");
+        assert_eq!((stats.direct_writes, stats.paired_writes), (0, 4));
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn writes_on_the_alignment_go_past_the_page_cache_and_others_through_it() {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "direct", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            return;
+        };
+        // What the page cache holds of the file's start is written again
+        // past it, and a read sees the new bytes.
+        f.write_at(0, &[9; 512]).unwrap();
+        f.sync().unwrap();
+        let mut want = Vec::new();
+        f.begin_write_sync(0, vec![1; align]).unwrap();
+        wait_done(&mut f).unwrap();
+        want.extend(vec![1; align]);
+        // More than the staging memory first made holds.
+        let big = (STAGING + align).next_multiple_of(align);
+        f.begin_write_sync(want.len() as u64, vec![2; big]).unwrap();
+        wait_done(&mut f).unwrap();
+        want.extend(vec![2; big]);
+        assert!(f.staging.as_ref().unwrap().len() >= big);
+        // Off the alignment, in length and then in offset.
+        f.begin_write_sync(want.len() as u64, vec![3; 100]).unwrap();
+        wait_done(&mut f).unwrap();
+        want.extend([3; 100]);
+        f.begin_write_sync(want.len() as u64, vec![4; align])
+            .unwrap();
+        wait_done(&mut f).unwrap();
+        want.extend(vec![4; align]);
+        assert_reads(&f, &want);
+        let stats = f.counters.snapshot();
+        assert_eq!((stats.direct_writes, stats.paired_writes), (2, 2));
+        assert_eq!(stats.direct_refused, 0);
+        println!(
+            "alignment {align}, file registered {}, memory registered {}",
+            f.fixed_file, f.fixed_buf
+        );
+        drop(f);
+        // What went past the cache is in the file for whoever opens it.
+        let mut back = vec![0u8; want.len()];
+        fs::File::open(dir.join("log"))
+            .unwrap()
+            .read_exact_at(&mut back, 0)
+            .unwrap();
+        assert!(back == want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_direct_write_works_with_or_without_the_file_and_the_memory_registered() {
+        let Some((dir, mut f)) = file_under(&std::env::temp_dir(), "unregistered", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            return;
+        };
+        f.begin_write_sync(0, vec![1; align]).unwrap();
+        wait_done(&mut f).unwrap();
+        let (file_taken, buf_taken) = (f.fixed_file, f.fixed_buf);
+        let mut want = vec![1; align];
+        for (round, (fixed_file, fixed_buf)) in
+            [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .enumerate()
+        {
+            if (fixed_file && !file_taken) || (fixed_buf && !buf_taken) {
+                continue;
+            }
+            // Leaving what the kernel holds registered, and naming the file
+            // and the memory plainly instead.
+            f.fixed_file = fixed_file;
+            f.fixed_buf = fixed_buf;
+            let byte = round as u8 + 2;
+            f.begin_write_sync(want.len() as u64, vec![byte; align])
+                .unwrap();
+            wait_done(&mut f).unwrap();
+            want.extend(vec![byte; align]);
+        }
+        assert_reads(&f, &want);
+        let stats = f.counters.snapshot();
+        assert_eq!(stats.paired_writes, 0);
+        assert_eq!(stats.direct_writes as usize, want.len() / align);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_direct_write_is_reported_once_and_never_made_again() {
+        let Some((dir, mut f)) = file_under(&std::env::temp_dir(), "fails", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            return;
+        };
+        f.begin_write_sync(0, vec![1; align]).unwrap();
+        wait_done(&mut f).unwrap();
+        let pushed = f.pushed;
+        // Off the alignment, yet sent past the page cache: the kernel
+        // refuses it.
+        f.misalign = true;
+        f.begin_write_sync(1, vec![2; 100]).unwrap();
+        let failed = wait_done(&mut f).unwrap_err();
+        assert_eq!(failed.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(f.pushed, pushed + 1, "one entry, and none after it");
+        assert!(
+            f.poll_write_sync().is_none(),
+            "the failure is reported once"
+        );
+        f.wait_write_sync(Duration::from_millis(1));
+        assert_eq!(f.pushed, pushed + 1);
+        assert_reads(&f, &vec![1; align]);
         drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
