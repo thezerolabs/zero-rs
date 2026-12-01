@@ -26,6 +26,12 @@ pub(crate) const AUTH_GO_AHEAD: &[u8] = b"334 \r\n";
 /// challenge holding `{"status":"invalid_request"}` in base64, the status
 /// alone being all RFC 7628 section 3.2.2 asks for.
 pub(crate) const AUTH_BEARER_ERROR: &[u8] = b"334 eyJzdGF0dXMiOiJpbnZhbGlkX3JlcXVlc3QifQ==\r\n";
+/// The error for an OAUTHBEARER or XOAUTH2 token the gateway's checks
+/// refused: a challenge holding `{"status":"invalid_token"}` in base64.
+pub(crate) const AUTH_BEARER_REFUSED: &[u8] = b"334 eyJzdGF0dXMiOiJpbnZhbGlkX3Rva2VuIn0=\r\n";
+/// The reply to AUTH when the credential could not be judged for now (RFC
+/// 4954 section 6).
+pub(crate) const AUTH_TEMPORARY: &[u8] = b"454 4.7.0 Temporary authentication failure\r\n";
 pub(crate) const START_INPUT: &[u8] = b"354 Start mail input; end with <CRLF>.<CRLF>\r\n";
 pub(crate) const LOCAL_ERROR: &[u8] =
     b"451 4.3.0 Requested action aborted: local error in processing\r\n";
@@ -79,6 +85,46 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::NotLeader => ("451 4.3.2 ", "Not the primary, try again later"),
         RefusalCode::Unknown => ("451 4.3.2 ", "Refused, try again later"),
     };
+    labelled(head, label, refusal)
+}
+
+/// The reply to RCPT for a recipient the gateway's checks refused. What may
+/// pass gets the 4yz a refused message gets. What will not gets a 550, the
+/// code RCPT has for it (RFC 5321 section 4.3.2), or a 530 where nobody is
+/// allowed without a credential and the client gave none (RFC 4954 section
+/// 6). `credential` says whether the session has one.
+pub(crate) fn recipient_refused(refusal: &Refusal, credential: bool) -> String {
+    let (head, label) = match refusal.code {
+        RefusalCode::NotFound => ("550 5.1.1 ", "No such recipient"),
+        RefusalCode::Unauthorized if !credential => ("530 5.7.0 ", "Authentication required"),
+        RefusalCode::Unauthorized => ("550 5.7.1 ", "Not authorized"),
+        RefusalCode::Forbidden => ("550 5.7.1 ", "Not permitted"),
+        RefusalCode::BadMessage => ("550 5.7.1 ", "Recipient not acceptable"),
+        RefusalCode::Unsupported => ("550 5.7.1 ", "Not supported"),
+        _ => return refused(refusal),
+    };
+    labelled(head, label, refusal)
+}
+
+/// Whether what was refused may pass if the client comes again: the codes
+/// [`refused`] answers with a 4yz.
+pub(crate) fn may_pass(code: RefusalCode) -> bool {
+    matches!(
+        code,
+        RefusalCode::Overloaded
+            | RefusalCode::RateLimited
+            | RefusalCode::Stopped
+            | RefusalCode::ShuttingDown
+            | RefusalCode::Internal
+            | RefusalCode::TooEarly
+            | RefusalCode::NotLeader
+            | RefusalCode::Unknown
+    )
+}
+
+/// A reply that starts with `head` and `label` and goes on with the text
+/// the refusal came with, if it has one.
+fn labelled(head: &str, label: &str, refusal: &Refusal) -> String {
     if refusal.detail.is_empty() {
         return format!("{head}{label}\r\n");
     }
@@ -166,6 +212,8 @@ mod tests {
             AUTH_TAKEN,
             AUTH_GO_AHEAD,
             AUTH_BEARER_ERROR,
+            AUTH_BEARER_REFUSED,
+            AUTH_TEMPORARY,
             AUTH_LINE_TOO_LONG,
             AUTH_NOT_BASE64,
             AUTH_CANCELLED,
@@ -248,6 +296,39 @@ mod tests {
             assert!(reply.starts_with(head), "{reply:?}");
             assert!(well_formed(&reply), "{reply:?}");
         }
+    }
+
+    #[test]
+    fn a_refused_recipient_gets_a_code_rcpt_has_and_a_4yz_exactly_where_it_may_pass() {
+        for (code, head) in [
+            (RefusalCode::NotFound, "550 5.1.1 "),
+            (RefusalCode::Unauthorized, "550 5.7.1 "),
+            (RefusalCode::Forbidden, "550 5.7.1 "),
+            (RefusalCode::BadMessage, "550 5.7.1 "),
+            (RefusalCode::Unsupported, "550 5.7.1 "),
+            (RefusalCode::TooLarge, "552 5.3.4 "),
+            (RefusalCode::Overloaded, "452 4.3.1 "),
+            (RefusalCode::RateLimited, "451 4.3.2 "),
+            (RefusalCode::Stopped, "451 4.3.2 "),
+            (RefusalCode::ShuttingDown, "451 4.3.2 "),
+            (RefusalCode::Internal, "451 4.3.2 "),
+            (RefusalCode::TooEarly, "451 4.3.2 "),
+            (RefusalCode::NotLeader, "451 4.3.2 "),
+            (RefusalCode::Unknown, "451 4.3.2 "),
+        ] {
+            let reply = recipient_refused(&Refusal::new(code, "why"), true);
+            assert!(reply.starts_with(head), "{reply:?}");
+            assert!(reply.ends_with(": why\r\n"), "{reply:?}");
+            assert!(well_formed(&reply), "{reply:?}");
+            assert_eq!(may_pass(code), reply.starts_with('4'), "{code:?}");
+            // The same holds of a refused message.
+            let message = refused(&Refusal::new(code, ""));
+            assert_eq!(may_pass(code), message.starts_with('4'), "{code:?}");
+        }
+        // With no credential, a client that is not authorized is asked for
+        // one.
+        let reply = recipient_refused(&Refusal::new(RefusalCode::Unauthorized, ""), false);
+        assert_eq!(reply, "530 5.7.0 Authentication required\r\n");
     }
 
     #[test]

@@ -38,6 +38,29 @@
 //!
 //! The same goes for a refusal to store the content.
 //!
+//! # What the checks see before any content
+//!
+//! The gateway's checks are asked about each recipient where it is named,
+//! with the sender, so that a deployment can turn down an unknown recipient,
+//! or a client that has not said who it is, before any content is taken.
+//! For each RCPT that is in order the carrier has the gateway judge one
+//! message, which is not sent on to any application:
+//!
+//! * it is a query whose name is [`ENVELOPE_NAME`], `smtp.envelope`;
+//! * its key is the recipient's mailbox in lower case;
+//! * its payload is `{"from":"..","to":[".."],"helo":".."}`, the object of
+//!   the command without the blob, with this recipient alone in `to`;
+//! * it carries the session's credential, or none.
+//!
+//! If no check refuses it, the recipient is taken with `250 2.1.5`. If one
+//! does, the recipient is not taken, the ones before it stay, and the reply
+//! is `550 5.1.1` for `NotFound`, `530 5.7.0` for `Unauthorized` when the
+//! session has no credential, `550 5.7.1` for the other refusals that will
+//! not pass, and otherwise what a refused message gets (`452 4.3.1`,
+//! `451 4.3.2`, `552 5.3.4`), each followed by the refusal's text. A
+//! refused recipient counts as an error. The command for the message is
+//! judged again at the end, as every message is.
+//!
 //! # AUTH
 //!
 //! AUTH (RFC 4954) is offered on a connection that is encrypted, as
@@ -50,9 +73,18 @@
 //! checks judge it as they judge any credential. The names in the response
 //! are not used: who the client is, the checks find from the credential.
 //!
-//! * The credential is taken as it is, and AUTH is answered with 235. It is
+//! * AUTH is answered with 235 only once the gateway's checks have let the
+//!   credential through. The carrier has the gateway judge a query named
+//!   [`AUTH_NAME`], `smtp.auth`, that carries the credential and nothing
+//!   else, and that is not sent on to any application. If a check refuses
+//!   it, the credential is not kept and the client may try again: the reply
+//!   is `454 4.7.0` for a refusal that may pass and `535 5.7.8` for any
+//!   other, with nothing of what the check said, and a refused bearer token
+//!   gets `{"status":"invalid_token"}` in a 334 first, as one of the wrong
+//!   form gets its error. Each counts as one mistake. With no check in
+//!   the gateway, every credential is let through. The credential is still
 //!   judged with each message, and a message the checks turn down is
-//!   answered as any refusal is. Nothing judges it before a message.
+//!   answered as any refusal is.
 //! * AUTH comes after HELO or EHLO, outside a mail transaction, and once a
 //!   session: otherwise it is answered with 503. The credential lasts to the
 //!   end of the session, through RSET and another EHLO.
@@ -190,7 +222,8 @@
 //!   about as soon as one that sends nothing. The timeout does not run
 //!   while the gateway has a message.
 //! * A recipient over the limit and a MAIL that declares too large a size
-//!   do not count as errors. A message that is not accepted at the end of
+//!   do not count as errors. A recipient the checks refuse does, and so
+//!   does a credential they refuse. A message that is not accepted at the end of
 //!   its data does, whatever the reason: too large, refused by a check or
 //!   for want of room, or rejected by the application. The client is told
 //!   what became of the message, and if that was one error too many, a 421
@@ -223,4 +256,4 @@ mod reply;
 
 pub use carrier::SmtpCarrier;
 pub use config::SmtpConfig;
-pub use envelope::{COMMAND_NAME, idem_key};
+pub use envelope::{AUTH_NAME, COMMAND_NAME, ENVELOPE_NAME, idem_key};

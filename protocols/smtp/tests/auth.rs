@@ -6,9 +6,16 @@ mod support;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use support::*;
-use zero_rs_smtp::SmtpConfig;
+use zero_rs_smtp::{AUTH_NAME, ENVELOPE_NAME, SmtpConfig};
 use zr_core::RefusalCode;
 use zr_gateway::Carrier;
+
+/// The reply to AUTH for a credential that could not be judged for now.
+const AUTH_TEMPORARY: &str = "454 4.7.0 Temporary authentication failure\r\n";
+
+/// The error for a bearer token the gateway's checks refused:
+/// `{"status":"invalid_token"}` in a challenge.
+const AUTH_BEARER_REFUSED: &str = "334 eyJzdGF0dXMiOiJpbnZhbGlkX3Rva2VuIn0=\r\n";
 
 /// AUTH PLAIN with `passwd` as the initial response.
 fn auth(passwd: &str) -> String {
@@ -192,6 +199,109 @@ fn a_password_the_checks_refuse_is_answered_535_and_is_not_kept() {
     // checks let through is the one that goes with the mail.
     assert_eq!(h.say(&auth("token-1")), AUTH_TAKEN);
     assert_eq!(send(&mut h), ("token-1".into(), "token-1".into()));
+}
+
+#[test]
+fn the_checks_are_asked_about_the_credential_alone_and_then_about_each_recipient_with_it() {
+    let mut h = Harness::secure_greeted(config());
+    assert_eq!(h.say(&auth("token-1")), AUTH_TAKEN);
+    assert_eq!(h.gateway.judged.len(), 1);
+    let asked = h.gateway.judged.remove(0);
+    assert_eq!(AUTH_NAME, "smtp.auth");
+    assert_eq!(&asked.name[..], AUTH_NAME.as_bytes());
+    assert_eq!(&asked.credential[..], b"token-1");
+    assert_eq!(asked.request, 0);
+    assert!(asked.key.is_empty());
+    assert!(asked.payload.is_empty());
+    // Nothing is sent on for it.
+    assert!(h.gateway.messages.is_empty());
+
+    assert_eq!(h.say("MAIL FROM:<smith@bar.example>"), SENDER_OK);
+    assert_eq!(h.say("RCPT TO:<jones@foo.example>"), RECIPIENT_OK);
+    let asked = h.gateway.judged.remove(0);
+    assert_eq!(&asked.name[..], ENVELOPE_NAME.as_bytes());
+    assert_eq!(&asked.credential[..], b"token-1");
+    // A client that is not authorized has given a credential, so it is not
+    // asked for one.
+    h.gateway
+        .refuse
+        .push_back(refusal(RefusalCode::Unauthorized));
+    assert_eq!(
+        h.say("RCPT TO:<green@foo.example>"),
+        "550 5.7.1 Not authorized: said the gateway\r\n"
+    );
+}
+
+#[test]
+fn a_credential_that_cannot_be_judged_for_now_is_answered_454() {
+    for code in [
+        RefusalCode::Overloaded,
+        RefusalCode::RateLimited,
+        RefusalCode::Internal,
+        RefusalCode::ShuttingDown,
+    ] {
+        let mut h = Harness::secure_greeted(patient());
+        h.gateway.refuse.push_back(refusal(code));
+        assert_eq!(h.say(&auth("token-1")), AUTH_TEMPORARY, "{code:?}");
+        // The same holds for a bearer token: no error challenge for what
+        // is not the token's fault.
+        h.gateway.refuse.push_back(refusal(code));
+        let line = format!(
+            "AUTH OAUTHBEARER {}",
+            oauthbearer("smith@bar.example", "ya29.token-1")
+        );
+        assert_eq!(h.say(&line), AUTH_TEMPORARY, "{code:?}");
+        assert_eq!(h.say(&auth("token-1")), AUTH_TAKEN, "{code:?}");
+    }
+}
+
+#[test]
+fn a_bearer_token_the_checks_refuse_gets_an_error_and_then_535() {
+    let error = AUTH_BEARER_REFUSED.trim_start_matches("334 ").trim_end();
+    let json = STANDARD.decode(error).unwrap();
+    assert_eq!(json, br#"{"status":"invalid_token"}"#);
+    for line in [
+        format!(
+            "AUTH OAUTHBEARER {}",
+            oauthbearer("smith@bar.example", "ya29.stale")
+        ),
+        format!(
+            "AUTH XOAUTH2 {}",
+            xoauth2("smith@bar.example", "ya29.stale")
+        ),
+    ] {
+        let mut h = Harness::secure_greeted(patient());
+        h.gateway.refuse.push_back(refusal(RefusalCode::Forbidden));
+        assert_eq!(h.say(&line), AUTH_BEARER_REFUSED, "{line}");
+        // The client's next line ends the exchange.
+        assert_eq!(h.say("AQ=="), AUTH_INVALID, "{line}");
+        // The token was not kept: mail goes with no credential.
+        assert_eq!(send(&mut h), (String::new(), String::new()), "{line}");
+    }
+}
+
+#[test]
+fn a_refused_credential_counts_as_a_mistake() {
+    let mut h = Harness::secure_greeted(SmtpConfig {
+        max_errors: 2,
+        ..config()
+    });
+    // A password, then a bearer token whose exchange is one mistake.
+    h.gateway
+        .refuse
+        .push_back(refusal(RefusalCode::Unauthorized));
+    assert_eq!(h.say(&auth("guess-1")), AUTH_INVALID);
+    h.gateway
+        .refuse
+        .push_back(refusal(RefusalCode::Unauthorized));
+    let line = format!("AUTH XOAUTH2 {}", xoauth2("smith@bar.example", "guess-2"));
+    assert_eq!(h.say(&line), AUTH_BEARER_REFUSED);
+    assert_eq!(h.say(""), AUTH_INVALID);
+    h.gateway
+        .refuse
+        .push_back(refusal(RefusalCode::Unauthorized));
+    assert_eq!(h.say(&auth("guess-3")), TOO_MANY_ERRORS);
+    h.assert_ended();
 }
 
 #[test]

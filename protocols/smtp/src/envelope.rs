@@ -6,6 +6,17 @@ use zr_core::{BlobRef, IdemKey, hash64};
 /// The name of the command submitted for every message received.
 pub const COMMAND_NAME: &str = "smtp.message";
 
+/// The name of the message the gateway's checks are asked to judge for
+/// each recipient, where it is named and before any content is taken. It is
+/// a query that is judged and never sent on: no application sees it.
+pub const ENVELOPE_NAME: &str = "smtp.envelope";
+
+/// The name of the message the gateway's checks are asked to judge for a
+/// credential given with AUTH, before the client is told it is taken. It
+/// is a query that is judged and never sent on, with nothing in it but the
+/// credential.
+pub const AUTH_NAME: &str = "smtp.auth";
+
 /// The idempotency key of the command for a message.
 ///
 /// It depends on the content of the message, through its blob, and on the
@@ -58,6 +69,26 @@ pub(crate) fn routing_key(to: &[Bytes]) -> Bytes {
 /// envelope, the name the client gave itself, and the blob holding the
 /// content.
 pub(crate) fn payload(from: &[u8], to: &[Bytes], helo: &[u8], blob: &BlobRef) -> Bytes {
+    let mut json = envelope(from, to, helo);
+    json.extend_from_slice(b",\"blob\":");
+    string(&mut json, blob.hex().as_bytes());
+    json.extend_from_slice(b",\"len\":");
+    json.extend_from_slice(blob.len.to_string().as_bytes());
+    json.push(b'}');
+    Bytes::from(json)
+}
+
+/// The payload of the message judged for one recipient: the JSON object of
+/// [`payload`] with no blob in it, and `to` alone among the recipients.
+pub(crate) fn judged(from: &[u8], to: &Bytes, helo: &[u8]) -> Bytes {
+    let mut json = envelope(from, std::slice::from_ref(to), helo);
+    json.push(b'}');
+    Bytes::from(json)
+}
+
+/// The start of a JSON object with the envelope and the name the client
+/// gave itself, left open for what follows.
+fn envelope(from: &[u8], to: &[Bytes], helo: &[u8]) -> Vec<u8> {
     let addresses = to
         .iter()
         .map(|recipient| recipient.len() + 3)
@@ -74,12 +105,7 @@ pub(crate) fn payload(from: &[u8], to: &[Bytes], helo: &[u8], blob: &BlobRef) ->
     }
     json.extend_from_slice(b"],\"helo\":");
     string(&mut json, helo);
-    json.extend_from_slice(b",\"blob\":");
-    string(&mut json, blob.hex().as_bytes());
-    json.extend_from_slice(b",\"len\":");
-    json.extend_from_slice(blob.len.to_string().as_bytes());
-    json.push(b'}');
-    Bytes::from(json)
+    json
 }
 
 /// Writes `text` as a JSON string.

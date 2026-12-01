@@ -1,7 +1,7 @@
 //! The connection state machine.
 
 use bytes::Bytes;
-use zr_core::{BlobRef, Nanos};
+use zr_core::{BlobRef, Nanos, Refusal};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
     RequestId, StreamId, StreamKind,
@@ -175,7 +175,9 @@ impl Outbox {
 ///
 /// STARTTLS is offered on a plain connection that can turn into TLS, and
 /// AUTH on one that is encrypted: the password of PLAIN, or the bearer token
-/// of OAUTHBEARER or XOAUTH2, is the credential of every message after it.
+/// of OAUTHBEARER or XOAUTH2, is the credential of every message after it,
+/// once the gateway's checks have let it through. Each recipient is judged
+/// by the checks where it is named, before any content is taken.
 pub struct SmtpCarrier {
     config: SmtpConfig,
     /// The name the server gives itself: the configured one, if it can
@@ -198,9 +200,9 @@ pub struct SmtpCarrier {
     /// The AUTH exchange under way, if the next line belongs to one rather
     /// than being a command.
     exchange: Option<Exchange>,
-    /// The password or the token the client gave with AUTH, or nothing. It
-    /// is the credential of every message after it, to the end of the
-    /// session.
+    /// The password or the token the client gave with AUTH and the
+    /// gateway's checks let through, or nothing. It is the credential of
+    /// every message after it, to the end of the session.
     credential: Bytes,
     /// Bytes read and not yet handled, kept while reading is held back.
     carry: Vec<u8>,
@@ -472,7 +474,7 @@ impl SmtpCarrier {
                     if line.len() + 2 > self.longest(&line) {
                         self.too_long(conn, now);
                     } else {
-                        self.on_line(&line, conn, now);
+                        self.on_line(&line, conn, gateway, now);
                     }
                     self.lines.give_back(line);
                 }
@@ -522,10 +524,16 @@ impl SmtpCarrier {
     }
 
     /// Handles one command line.
-    fn on_line(&mut self, line: &[u8], conn: &mut dyn Connection, now: Nanos) {
+    fn on_line(
+        &mut self,
+        line: &[u8],
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         match self.exchange.take() {
             Some(Exchange::Response(mechanism)) => {
-                return self.on_auth_response(mechanism, line, false, conn, now);
+                return self.on_auth_response(mechanism, line, false, conn, gateway, now);
             }
             Some(Exchange::Failing) => return self.on_auth_failing(line, conn, now),
             None => {}
@@ -603,8 +611,22 @@ impl SmtpCarrier {
                     // sends the rest in another message.
                     self.say(conn, reply::TOO_MANY_RECIPIENTS, now);
                 } else {
-                    self.to.push(Bytes::copy_from_slice(to));
-                    self.say(conn, reply::RECIPIENT_OK, now);
+                    // Copied, so that it outlives the line it came in.
+                    let to = Bytes::copy_from_slice(to);
+                    match self.judge_recipient(&to, gateway) {
+                        Ok(()) => {
+                            self.to.push(to);
+                            self.say(conn, reply::RECIPIENT_OK, now);
+                        }
+                        // The recipients before this one stay. A refused
+                        // one counts as an error, so that a client cannot
+                        // try names without end (DX11659).
+                        Err(refusal) => {
+                            let authenticated = !self.credential.is_empty();
+                            let reply = reply::recipient_refused(&refusal, authenticated);
+                            self.fail(conn, reply.as_bytes(), now);
+                        }
+                    }
                 }
             }
             Command::Data => {
@@ -632,7 +654,7 @@ impl SmtpCarrier {
                 self.fail(conn, reply::BAD_SEQUENCE, now);
             }
             Command::Auth(mechanism, Some(response)) => {
-                self.on_auth_response(mechanism, response, true, conn, now);
+                self.on_auth_response(mechanism, response, true, conn, gateway, now);
             }
             Command::Auth(mechanism, None) => {
                 self.exchange = Some(Exchange::Response(mechanism));
@@ -658,21 +680,60 @@ impl SmtpCarrier {
         }
     }
 
+    /// Asks the gateway's checks whether `to` may be a recipient of the
+    /// message being put together: a query that is judged and not sent on,
+    /// with the sender, this recipient and the client's name, and with the
+    /// session's credential (DX11659).
+    fn judge_recipient(&self, to: &Bytes, gateway: &mut dyn Dispatch) -> Result<(), Refusal> {
+        let from = self.from.as_deref().unwrap_or_default();
+        let helo = self.helo.as_deref().unwrap_or_default();
+        let mut ask = Message::query(
+            0,
+            envelope::ENVELOPE_NAME,
+            envelope::routing_key(std::slice::from_ref(to)),
+            envelope::judged(from, to, helo),
+        );
+        ask.credential = self.credential.clone();
+        ask.early = self.early;
+        gateway.judge(ask)
+    }
+
     /// Handles the client's response to AUTH. `initial` says whether it
-    /// came on the AUTH line. The credential in it is taken as it is: the
-    /// gateway's checks judge it with each message.
+    /// came on the AUTH line. The credential in it is kept, and the client
+    /// told so, only once the gateway's checks have let it through; they
+    /// judge it again with each message (DX11660).
     fn on_auth_response(
         &mut self,
         mechanism: Mechanism,
         response: &[u8],
         initial: bool,
         conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
         now: Nanos,
     ) {
         match auth::credential(mechanism, response, initial) {
             Ok(credential) => {
-                self.credential = credential;
-                self.say(conn, reply::AUTH_TAKEN, now);
+                let mut ask = Message::query(0, envelope::AUTH_NAME, Bytes::new(), Bytes::new());
+                ask.credential = credential.clone();
+                ask.early = self.early;
+                match gateway.judge(ask) {
+                    Ok(()) => {
+                        self.credential = credential;
+                        self.say(conn, reply::AUTH_TAKEN, now);
+                    }
+                    // Nothing is said of why: what a check says of a
+                    // credential is not for whoever is guessing one.
+                    Err(refusal) if reply::may_pass(refusal.code) => {
+                        self.fail(conn, reply::AUTH_TEMPORARY, now);
+                    }
+                    // A bearer token's error goes in a challenge, as one of
+                    // the wrong form does below.
+                    Err(_) if mechanism.reports_errors() => {
+                        self.exchange = Some(Exchange::Failing);
+                        self.say(conn, reply::AUTH_BEARER_REFUSED, now);
+                    }
+                    Err(_) => self.fail(conn, reply::AUTH_INVALID, now),
+                }
             }
             // The error goes in a challenge, and the exchange fails once
             // the client has answered it (RFC 7628 section 3.2.3).
