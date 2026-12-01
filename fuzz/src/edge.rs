@@ -810,8 +810,9 @@ impl Edge {
     }
 
     /// Ends the run: the client closes the connection if it is still open,
-    /// and everything the carrier held must go back.
-    pub fn finish(mut self) {
+    /// and everything the carrier held must go back. Returns what the server
+    /// sent on the connection's one stream, if that was kept.
+    pub fn finish(mut self) -> Vec<u8> {
         if !self.is_over() {
             self.client.close(0, b"");
             self.over = true;
@@ -845,6 +846,10 @@ impl Edge {
         let idle = self.drives.saturating_sub(self.sent + self.taken_in);
         note("idle drives", idle, self.units);
         note("bytes sent", self.sent, self.units);
+        self.streams
+            .remove(&StreamId::SINGLE.0)
+            .map(|s| s.received)
+            .unwrap_or_default()
     }
 }
 

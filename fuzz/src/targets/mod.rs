@@ -2,6 +2,11 @@
 
 pub mod gateway_codec;
 pub mod h1;
+pub mod h2;
+pub mod h3;
 pub mod hcodec;
+pub mod jmap;
+pub mod mqtt;
+pub mod smtp;
 pub mod wire;
 pub mod ws;

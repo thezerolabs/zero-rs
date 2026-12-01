@@ -235,3 +235,53 @@ pub fn ws_frames(input: &mut Input<'_>, mask: Option<[u8; 4]>) -> Vec<u8> {
     }
     out
 }
+
+/// The request that opens a WebSocket over HTTP/2 (RFC 8441) or HTTP/3
+/// (RFC 9220).
+pub const CONNECT: [(&str, &str); 8] = [
+    (":method", "CONNECT"),
+    (":protocol", "websocket"),
+    (":scheme", "https"),
+    (":authority", "example.org"),
+    (":path", "/ws"),
+    ("sec-websocket-version", "13"),
+    ("sec-websocket-protocol", "zr.v1"),
+    ("authorization", "Bearer t0ken"),
+];
+
+/// The fields as bytes.
+pub fn owned(fields: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fields
+        .iter()
+        .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect()
+}
+
+/// The fields of a header block of HTTP/2 or a field section of HTTP/3,
+/// as `what` picks: a request, perhaps without some of its
+/// pseudo-header fields, a WebSocket's extended CONNECT, or trailers; then
+/// up to seven more fields.
+pub fn section_fields(input: &mut Input<'_>, what: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut fields = match what {
+        0 => {
+            let flags = input.byte();
+            let mut fields = vec![(b":method".to_vec(), method(input))];
+            if flags & 1 == 0 {
+                fields.extend(owned(&[(":scheme", "https")]));
+            }
+            if flags & 2 == 0 {
+                fields.extend(owned(&[(":authority", "example.org")]));
+            }
+            if flags & 4 == 0 {
+                fields.push((b":path".to_vec(), target(input)));
+            }
+            fields
+        }
+        1 => owned(&CONNECT),
+        _ => Vec::new(),
+    };
+    for _ in 0..input.byte() % 8 {
+        fields.push(field(input));
+    }
+    fields
+}

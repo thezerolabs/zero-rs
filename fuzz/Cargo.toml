@@ -82,3 +82,38 @@ path = "fuzz_targets/fuzz_ws.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_h2"
+path = "fuzz_targets/fuzz_h2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h3"
+path = "fuzz_targets/fuzz_h3.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mqtt"
+path = "fuzz_targets/fuzz_mqtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_smtp"
+path = "fuzz_targets/fuzz_smtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jmap"
+path = "fuzz_targets/fuzz_jmap.rs"
+test = false
+doc = false
+bench = false

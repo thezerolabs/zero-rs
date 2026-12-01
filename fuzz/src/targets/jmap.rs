@@ -1,0 +1,1115 @@
+//! `fuzz_jmap`: JMAP requests and the application's answers.
+//!
+//! A request goes to a `JmapBinding` with the server's settings, or for
+//! some inputs limits small enough to be reached, and the exchange runs to
+//! its end with the application's answers read from the input: objects
+//! built from the input, answers from the binding's own tests, values
+//! nested without end, or any reply at all. The request is most often a
+//! POST to the API endpoint whose body is a Request object written from the
+//! input: method calls whose arguments refer to the results of earlier
+//! calls along paths with stars, escapes and indexes, references that are
+//! broken, values nested deeper than allowed, `createdIds`, members twice.
+//! Or the body is JSON-like text made of tokens, the request of the
+//! binding's tests with damage done to it, or any bytes; and sometimes the
+//! request is for another method or path.
+//!
+//! What comes back must be what JMAP allows. For the API endpoint that is
+//! a Response object with one method response for each call, in order and
+//! with its id, an echo answered with its own arguments, and the
+//! `createdIds` sent; or one of JMAP's request-level problems, with no call
+//! made. The gateway must be handed only commands and queries that the
+//! request asked for, in order, each for the account its arguments name.
+//! The response can be no larger than what the request and the answers
+//! hold and what the request's budget lets its references copy (DX0862),
+//! and the allocations stay within a bound that grows with all of these.
+
+use std::io::Write as _;
+
+use bytes::Bytes;
+use serde_json::Value;
+use zr_core::{Lsn, Position};
+use zr_gateway::{ConnInfo, Kind, Message, Reply};
+use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
+use zr_jmap::{API_PATH, JmapBinding, JmapConfig, SESSION_PATH, WELL_KNOWN_PATH};
+
+use crate::input::{Input, Script};
+use crate::values;
+use crate::web;
+use crate::work::{Linear, counted};
+
+/// The allocations one exchange may make, for each byte the binding was
+/// given or may copy.
+const ALLOCATIONS: Linear = Linear {
+    base: 20_000,
+    per_unit: 4,
+};
+
+/// The request of the binding's own tests, with a bit of everything:
+/// queries and a command, result references with and without a star, a
+/// call the binding answers itself, text beyond ASCII, escapes, and
+/// `createdIds`.
+const SAMPLE: &str = r##"{
+  "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+  "methodCalls": [
+    ["Email/query", {"accountId": "A1", "filter": {"inMailbox": "inbox"}, "limit": 10}, "t0"],
+    ["Email/get", {
+      "accountId": "A1",
+      "#ids": {"resultOf": "t0", "name": "Email/query", "path": "/ids"},
+      "properties": ["threadId"]
+    }, "t1"],
+    ["Thread/get", {
+      "accountId": "A1",
+      "#ids": {"resultOf": "t1", "name": "Email/get", "path": "/list/*/threadId"}
+    }, "t2"],
+    ["Core/echo", {"text": "café \"quoted\" \\ \n", "numbers": [0, -1.5e3, 12345678901234567890]}, "t3"],
+    ["Email/set", {"accountId": "A1", "update": {"msg1": {"keywords/$seen": true}}}, "t4"]
+  ],
+  "createdIds": {"k1": "id1"}
+}"##;
+
+/// The application's answers to the calls of [`SAMPLE`], in order.
+const SAMPLE_ANSWERS: [&str; 4] = [
+    r#"{"accountId":"A1","ids":["msg1","msg2"]}"#,
+    r#"{"accountId":"A1","list":[{"id":"msg1","threadId":"trd1"},{"id":"msg2","threadId":"trd2"}],"notFound":[]}"#,
+    r#"{"accountId":"A1","list":[{"id":"trd1","emailIds":["msg1"]},{"id":"trd2","emailIds":["msg2"]}]}"#,
+    r#"{"accountId":"A1","updated":{"msg1":null}}"#,
+];
+
+/// Pieces of JSON-like text, from the binding's own tests.
+const PIECES: [&str; 40] = [
+    "{",
+    "}",
+    "[",
+    "]",
+    "[[",
+    "]]",
+    ",",
+    ":",
+    " ",
+    "\n",
+    "\"using\"",
+    "\"methodCalls\"",
+    "\"createdIds\"",
+    "\"urn:ietf:params:jmap:core\"",
+    "\"urn:ietf:params:jmap:mail\"",
+    "\"Core/echo\"",
+    "\"Foo/get\"",
+    "\"Foo/set\"",
+    "\"accountId\"",
+    "\"A1\"",
+    "\"#ids\"",
+    "\"ids\"",
+    "\"resultOf\"",
+    "\"name\"",
+    "\"path\"",
+    "\"c1\"",
+    "\"/ids/*\"",
+    "\"/list/0\"",
+    "\"\"",
+    "null",
+    "true",
+    "0",
+    "-1.5e3",
+    "1e999",
+    "\"\\n\"",
+    "\"\\ud800\"",
+    "\"\\u0041\"",
+    "{}",
+    "[]",
+    "\"",
+];
+
+/// What damage puts into a request, from the binding's own tests.
+const SPLINTERS: [&[u8]; 16] = [
+    b"{",
+    b"}",
+    b"[",
+    b"]",
+    b"\"",
+    b",",
+    b":",
+    b"#",
+    b"\\",
+    b"*",
+    b"/",
+    b"~",
+    b"null",
+    b"\"accountId\"",
+    b"\xff",
+    b"\x00",
+];
+
+/// What an application might answer, from the binding's own tests.
+const BODIES: [&str; 14] = [
+    "{}",
+    r#"{"accountId":"A1","ids":["a","b","c"],"list":[{"id":"a","threadId":"t"},{"id":"b"}]}"#,
+    r#"{"list":[[1,[2]],[],{"ids":[3]}],"ids":[[["deep"]]],"total":2}"#,
+    r#" { "type" : "stateMismatch" } "#,
+    r#"{"type":5}"#,
+    "[]",
+    "null",
+    "\"text\"",
+    "12",
+    "",
+    "{\"cut\":",
+    "plain words",
+    "{\"a\":1}{\"b\":2}",
+    "{\"\":{\"\":[{\"\":0}]},\"a/b\":{\"m~n\":[\"*\"]},\"*\":[1,2]}",
+];
+
+/// Method names: the one the binding answers itself, queries and commands
+/// of an application, and names that are neither.
+const NAMES: [&str; 15] = [
+    "Core/echo",
+    "Core/echo",
+    "Foo/get",
+    "Foo/set",
+    "Bar/query",
+    "Email/query",
+    "Email/get",
+    "Thread/get",
+    "Email/set",
+    "Mailbox/changes",
+    "Email/queryChanges",
+    "error",
+    "Core/echo/x",
+    "",
+    "*",
+];
+
+/// Member names of arguments: plain ones, and ones that need care in a
+/// JSON Pointer.
+const MEMBERS: [&str; 10] = [
+    "accountId",
+    "ids",
+    "list",
+    "a",
+    "b",
+    "0",
+    "",
+    "*",
+    "a/b",
+    "m~n",
+];
+
+/// The tokens of a path: the member names as a JSON Pointer writes them,
+/// and tokens for arrays.
+const TOKENS: [&str; 16] = [
+    "accountId",
+    "ids",
+    "list",
+    "a",
+    "b",
+    "0",
+    "",
+    "*",
+    "a~1b",
+    "m~0n",
+    "*",
+    "*",
+    "1",
+    "2",
+    "-",
+    "01",
+];
+
+/// Paths that are not JSON Pointers, or barely.
+const ODD_PATHS: [&str; 6] = ["ids", "a/b", "/~", "/a~2", " /ids", "#/ids"];
+
+/// Numbers, and things that are almost numbers.
+const NUMBERS: [&str; 16] = [
+    "0",
+    "-1.5e3",
+    "12345678901234567890",
+    "1e999",
+    "-0",
+    "0.5",
+    "1E+2",
+    "9007199254740993",
+    "-9223372036854775809",
+    "10",
+    "-",
+    "01",
+    "1.",
+    "2e",
+    "NaN",
+    "0x10",
+];
+
+/// Strings.
+const STRINGS: [&str; 8] = ["A1", "A2", "x", "", "a/b", "*", "café", "c0"];
+
+/// The position the application's replies carry.
+const POSITION: Position = Position {
+    partition: 2,
+    lsn: Lsn(41),
+};
+
+/// Runs one input.
+pub fn run(data: &[u8]) {
+    let mut input = Input::new(data);
+    let config = config(&mut input);
+    let budget = config.max_size_request;
+    let max_calls = config.max_calls_in_request;
+    let binding = JmapBinding::new(config);
+    let request = http_request(&mut input);
+    let sent = request.clone();
+    let (outcome, allocations) = counted(|| exchange(&binding, request, &mut input, max_calls));
+    let given = sent.body.len() + outcome.replied;
+    ALLOCATIONS.check(
+        "jmap allocations",
+        allocations,
+        (data.len() + given + budget) as u64,
+    );
+    check(&sent, &outcome, max_calls);
+    // The response is what the request and the answers hold, what the
+    // references may copy, a comma for each item they copy, and a little
+    // for each response; anything more is copying that nothing pays for.
+    let most = 4096 + 2 * budget + 8 * given + 1024 * (max_calls + 1);
+    assert!(
+        outcome.response.body.len() <= most,
+        "a response of {} bytes, over {most}, for {given} given",
+        outcome.response.body.len()
+    );
+}
+
+/// The binding's settings: the server's, or for some inputs small limits.
+fn config(input: &mut Input<'_>) -> JmapConfig {
+    let mut config = web::jmap_config(false);
+    if input.byte() & 1 != 0 {
+        config.max_size_request = 64 + usize::from(input.u16() % 4096);
+        config.max_calls_in_request = 1 + usize::from(input.byte() % 8);
+        config.max_depth = usize::from(input.byte() % 16);
+    }
+    config
+}
+
+/// A request: mostly a POST of JSON to the API endpoint, sometimes another
+/// method or path, with or without a content type and a credential.
+fn http_request(input: &mut Input<'_>) -> HttpRequest {
+    let how = input.byte();
+    let mut request = HttpRequest::new(Version::H2, "POST", API_PATH);
+    match how % 16 {
+        0..=11 => {}
+        12 => request.method = Bytes::from(web::method(input)),
+        13 => {
+            let method: &'static [u8] = if how & 0x10 == 0 { b"GET" } else { b"HEAD" };
+            request.method = Bytes::from_static(method);
+            request.path = Bytes::from_static(SESSION_PATH.as_bytes());
+        }
+        14 => {
+            request.method = Bytes::from(web::method(input));
+            request.path = Bytes::from_static(WELL_KNOWN_PATH.as_bytes());
+        }
+        _ => {
+            request.method = Bytes::from(web::method(input));
+            let target = web::target(input);
+            let (path, query) = match target.iter().position(|&b| b == b'?') {
+                Some(at) => (&target[..at], &target[at + 1..]),
+                None => (&target[..], &[][..]),
+            };
+            request.path = Bytes::copy_from_slice(path);
+            request.query = Bytes::copy_from_slice(query);
+        }
+    }
+    match (how >> 4) % 4 {
+        0 | 1 => request.headers.push("content-type", "application/json"),
+        2 => {}
+        _ => {
+            let (name, value) = web::field(input);
+            request
+                .headers
+                .push(name.to_ascii_lowercase(), Bytes::from(value));
+        }
+    }
+    if how & 0x40 != 0 {
+        let mut value = b"Bearer ".to_vec();
+        value.extend_from_slice(input.piece());
+        request.headers.push("authorization", value);
+    }
+    request.early = how & 0x80 != 0;
+    request.body = Bytes::from(body(input));
+    request
+}
+
+/// The body of a request: any bytes, JSON-like tokens, the request of the
+/// binding's tests with damage done to it, or a Request object written from
+/// the input.
+fn body(input: &mut Input<'_>) -> Vec<u8> {
+    let mode = input.byte();
+    match mode % 8 {
+        0 => input.piece().to_vec(),
+        1 => {
+            let mut out = Vec::new();
+            // Often the start of something that could be a request.
+            if mode & 0x08 != 0 {
+                out.extend_from_slice(br#"{"using":[],"methodCalls":[["#);
+            }
+            for _ in 0..input.byte() % 64 {
+                match input.byte() {
+                    b @ 0..=239 => out.extend_from_slice(PIECES[usize::from(b) % 40].as_bytes()),
+                    _ => out.push(input.byte()),
+                }
+            }
+            out
+        }
+        2 => damaged(input, mode & 0x08 != 0),
+        _ => request_object(input),
+    }
+}
+
+/// [`SAMPLE`], on one line if `compact`, with one to four things done to
+/// it.
+fn damaged(input: &mut Input<'_>, compact: bool) -> Vec<u8> {
+    let mut body = if compact {
+        squeezed(SAMPLE)
+    } else {
+        SAMPLE.as_bytes().to_vec()
+    };
+    for _ in 0..1 + input.byte() % 4 {
+        if body.is_empty() {
+            break;
+        }
+        let at = input.below(body.len());
+        let len = usize::from(input.byte() % 12).min(body.len() - at);
+        match input.byte() % 6 {
+            // A byte becomes another.
+            0 => body[at] = input.byte(),
+            // A piece goes missing.
+            1 => {
+                body.drain(at..at + len);
+            }
+            // A piece appears twice.
+            2 => {
+                let piece = body[at..at + len].to_vec();
+                body.splice(at..at, piece);
+            }
+            // Something that matters to JSON lands in the middle.
+            3 | 4 => {
+                let splinter = SPLINTERS[usize::from(input.byte() % 16)];
+                body.splice(at..at, splinter.iter().copied());
+            }
+            // The end is lost.
+            _ => body.truncate(at),
+        }
+    }
+    body
+}
+
+/// JSON text without the space between its tokens.
+fn squeezed(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for &b in text.as_bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                quoted = false;
+            }
+        } else if b == b'"' {
+            quoted = true;
+        } else if b.is_ascii_whitespace() {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Writes `text` as a JSON string.
+fn quote(out: &mut Vec<u8>, text: &[u8]) {
+    out.push(b'"');
+    for c in String::from_utf8_lossy(text).chars() {
+        match c {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            c if u32::from(c) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    out.push(b'"');
+}
+
+/// One of `list`, or for some inputs any text.
+fn one_of(input: &mut Input<'_>, list: &[&str]) -> Vec<u8> {
+    let b = usize::from(input.byte());
+    match list.get(b % (list.len() + 1)) {
+        Some(s) => s.as_bytes().to_vec(),
+        None => input.piece().to_vec(),
+    }
+}
+
+/// Writes a JSON value: a literal, a number or almost one, a string, an
+/// array or an object if `depth` allows, arrays or objects nested as deep
+/// as the input says, a piece of JSON-like text, or any bytes.
+fn value(input: &mut Input<'_>, out: &mut Vec<u8>, depth: u8) {
+    let b = input.byte();
+    match b % 16 {
+        0 => out.extend_from_slice(b"null"),
+        1 => out.extend_from_slice(b"true"),
+        2 => out.extend_from_slice(b"false"),
+        3 => out.extend_from_slice(NUMBERS[usize::from(b >> 4)].as_bytes()),
+        4 | 5 => quote(out, &one_of(input, &STRINGS)),
+        6 | 7 if depth > 0 => {
+            out.push(b'[');
+            for i in 0..input.byte() % 5 {
+                if i > 0 {
+                    out.push(b',');
+                }
+                value(input, out, depth - 1);
+            }
+            out.push(b']');
+        }
+        8 | 9 if depth > 0 => object(input, out, depth - 1),
+        10 => nested(input, out, b),
+        11 => out.extend_from_slice(PIECES[usize::from(input.byte()) % 40].as_bytes()),
+        12 => out.extend_from_slice(input.piece()),
+        _ => quote(out, input.piece()),
+    }
+}
+
+/// Writes an object of up to five members.
+fn object(input: &mut Input<'_>, out: &mut Vec<u8>, depth: u8) {
+    out.push(b'{');
+    for i in 0..input.byte() % 6 {
+        if i > 0 {
+            out.push(b',');
+        }
+        quote(out, &one_of(input, &MEMBERS));
+        out.push(b':');
+        value(input, out, depth);
+    }
+    out.push(b'}');
+}
+
+/// Writes arrays, or objects, nested as deep as the input says, closed or
+/// left open.
+fn nested(input: &mut Input<'_>, out: &mut Vec<u8>, how: u8) {
+    let depth = if how & 0x10 == 0 {
+        usize::from(input.byte())
+    } else {
+        usize::from(input.u16())
+    };
+    let (open, close): (&[u8], &[u8]) = if how & 0x20 == 0 {
+        (b"[", b"]")
+    } else {
+        (b"{\"a\":", b"}")
+    };
+    for _ in 0..depth {
+        out.extend_from_slice(open);
+    }
+    out.extend_from_slice(b"1");
+    if how & 0x40 == 0 {
+        for _ in 0..depth {
+            out.extend_from_slice(close);
+        }
+    }
+}
+
+/// Writes a Request object: `using`, `methodCalls` and perhaps
+/// `createdIds`, a member that is not one of these, or a member twice.
+fn request_object(input: &mut Input<'_>) -> Vec<u8> {
+    let f = input.byte();
+    let mut out = b"{".to_vec();
+    let mut first = true;
+    let mut member = |out: &mut Vec<u8>, name: &[u8]| {
+        if !std::mem::take(&mut first) {
+            out.push(b',');
+        }
+        quote(out, name);
+        out.push(b':');
+    };
+    if f & 0x80 == 0 {
+        member(&mut out, b"using");
+        out.push(b'[');
+        for i in 0..(f >> 1) % 4 {
+            if i > 0 {
+                out.push(b',');
+            }
+            match input.byte() % 8 {
+                0 | 2 => quote(&mut out, b"urn:ietf:params:jmap:core"),
+                1 | 3 => quote(&mut out, b"urn:ietf:params:jmap:mail"),
+                4 => quote(&mut out, b"urn:ietf:params:jmap:contacts"),
+                5 => quote(&mut out, b""),
+                6 => value(input, &mut out, 0),
+                _ => quote(&mut out, input.piece()),
+            }
+        }
+        out.push(b']');
+    }
+    if f & 0x01 == 0 {
+        member(&mut out, b"methodCalls");
+        out.push(b'[');
+        let mut earlier = Vec::new();
+        for index in 0..input.byte() % 20 {
+            if index > 0 {
+                out.push(b',');
+            }
+            invocation(input, &mut out, &mut earlier, index);
+        }
+        out.push(b']');
+    }
+    if f & 0x08 != 0 {
+        member(&mut out, b"createdIds");
+        if f & 0x10 == 0 {
+            out.extend_from_slice(br#"{"k1":"id1"}"#);
+        } else {
+            value(input, &mut out, 2);
+        }
+    }
+    if f & 0x20 != 0 {
+        member(&mut out, b"unknown");
+        value(input, &mut out, 2);
+    }
+    if f & 0x40 != 0 {
+        member(&mut out, b"using");
+        out.extend_from_slice(b"[]");
+    }
+    out.push(b'}');
+    out
+}
+
+/// Writes a method call, `[name, arguments, id]`, or now and then something
+/// that is not one.
+fn invocation(
+    input: &mut Input<'_>,
+    out: &mut Vec<u8>,
+    earlier: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    index: u8,
+) {
+    let g = input.byte();
+    if g % 16 == 15 {
+        value(input, out, 2);
+        return;
+    }
+    let name = if g >> 4 == 15 {
+        input.piece().to_vec()
+    } else {
+        NAMES[usize::from(g % 16)].as_bytes().to_vec()
+    };
+    let id = match (input.byte() % 16, earlier.last()) {
+        // The id of the call before.
+        (14, Some((_, id))) => id.clone(),
+        (15, _) => input.piece().to_vec(),
+        _ => format!("c{index}").into_bytes(),
+    };
+    out.push(b'[');
+    quote(out, &name);
+    out.push(b',');
+    arguments(input, out, earlier, name == b"Core/echo");
+    out.push(b',');
+    quote(out, &id);
+    out.push(b']');
+    earlier.push((name, id));
+}
+
+/// Writes the arguments of a call: mostly an object with an account and
+/// members that are references to the calls before, sometimes broken ones,
+/// or plain values.
+fn arguments(input: &mut Input<'_>, out: &mut Vec<u8>, earlier: &[(Vec<u8>, Vec<u8>)], echo: bool) {
+    let f = input.byte();
+    if f % 16 == 15 {
+        value(input, out, 2);
+        return;
+    }
+    out.push(b'{');
+    let mut first = true;
+    let mut member = |out: &mut Vec<u8>, name: &[u8]| {
+        if !std::mem::take(&mut first) {
+            out.push(b',');
+        }
+        quote(out, name);
+        out.push(b':');
+    };
+    if !echo && f & 0x10 == 0 {
+        member(out, b"accountId");
+        match input.byte() % 8 {
+            0..=4 => out.extend_from_slice(b"\"A1\""),
+            5 => out.extend_from_slice(b"\"A2\""),
+            _ => value(input, out, 0),
+        }
+    }
+    for _ in 0..f % 8 {
+        let kind = input.byte();
+        let name = one_of(input, &MEMBERS);
+        let mut hashed = b"#".to_vec();
+        hashed.extend_from_slice(&name);
+        match kind % 8 {
+            // A reference, mostly a sound one, and now and then the same
+            // argument given plainly too.
+            0..=3 => {
+                member(out, &hashed);
+                reference(input, out, earlier);
+                if kind & 0x80 != 0 {
+                    member(out, &name);
+                    value(input, out, 1);
+                }
+            }
+            // Something under a reference's name that is no reference.
+            4 => {
+                member(out, &hashed);
+                value(input, out, 1);
+            }
+            _ => {
+                member(out, &name);
+                value(input, out, 3);
+            }
+        }
+    }
+    out.push(b'}');
+}
+
+/// Writes a result reference to one of the calls before, or to none, with
+/// a path; or, now and then, one that lacks a member.
+fn reference(input: &mut Input<'_>, out: &mut Vec<u8>, earlier: &[(Vec<u8>, Vec<u8>)]) {
+    let r = input.byte();
+    let (name, id) = match earlier.len() {
+        0 => (&b"Foo/get"[..], &b"c9"[..]),
+        n => {
+            let (name, id) = &earlier[usize::from(input.byte()) % n];
+            (name.as_slice(), id.as_slice())
+        }
+    };
+    let name = match r % 16 {
+        0 => &b"error"[..],
+        1 => &b"Foo/get"[..],
+        _ => name,
+    };
+    let id = if r & 0x10 == 0 { id } else { &b"c9"[..] };
+    out.extend_from_slice(b"{\"resultOf\":");
+    quote(out, id);
+    if r & 0x20 == 0 {
+        out.extend_from_slice(b",\"name\":");
+        quote(out, name);
+    }
+    if r & 0x40 == 0 {
+        out.extend_from_slice(b",\"path\":");
+        quote(out, &path(input));
+    }
+    out.push(b'}');
+}
+
+/// A path: a JSON Pointer of up to six tokens, mostly, or one that is not.
+fn path(input: &mut Input<'_>) -> Vec<u8> {
+    let b = input.byte();
+    match b % 16 {
+        15 => input.piece().to_vec(),
+        14 => ODD_PATHS[usize::from(b >> 4) % ODD_PATHS.len()]
+            .as_bytes()
+            .to_vec(),
+        n => {
+            let mut path = Vec::new();
+            for _ in 0..n % 7 {
+                path.push(b'/');
+                path.extend_from_slice(TOKENS[usize::from(input.byte() % 16)].as_bytes());
+            }
+            path
+        }
+    }
+}
+
+/// How an exchange ended: the response, the messages the gateway was
+/// handed, in order, and the bytes of the answers it gave.
+struct Outcome {
+    response: HttpResponse,
+    messages: Vec<Message>,
+    replied: usize,
+}
+
+/// Runs an exchange to its end, with the application's answers read from
+/// `input`.
+fn exchange(
+    binding: &JmapBinding,
+    request: HttpRequest,
+    input: &mut Input<'_>,
+    max_calls: usize,
+) -> Outcome {
+    let mut messages = Vec::new();
+    let mut replied = 0;
+    let mut step = binding.start(request, &ConnInfo::memory(1));
+    loop {
+        match step {
+            Step::Respond(response) => {
+                return Outcome {
+                    response,
+                    messages,
+                    replied,
+                };
+            }
+            Step::Submit { message, state } => {
+                assert!(
+                    messages.len() < max_calls,
+                    "more calls made than a request may hold"
+                );
+                let reply = reply(input, &message);
+                replied += reply_len(&reply);
+                messages.push(message);
+                step = binding.resume(state, reply);
+            }
+            _ => panic!("a JMAP exchange only responds and submits"),
+        }
+    }
+}
+
+/// What the application says to `message`: an answer of the kind the call
+/// expects or of the other kind, a rejection, a refusal, or any reply.
+fn reply(input: &mut Input<'_>, message: &Message) -> Reply {
+    let how = input.byte();
+    match how % 8 {
+        0..=4 => {
+            let body = answer(input);
+            let query = match how % 8 {
+                3 => true,
+                4 => false,
+                _ => message.kind == Kind::Query,
+            };
+            if query {
+                Reply::Answer {
+                    position: POSITION,
+                    body,
+                }
+            } else {
+                Reply::Accepted {
+                    position: POSITION,
+                    body,
+                }
+            }
+        }
+        5 => Reply::Rejected {
+            body: answer(input),
+        },
+        6 => Reply::Refused(values::refusal(input)),
+        _ => values::reply(input),
+    }
+}
+
+/// The body of an answer: an object built from the input, one of the
+/// binding's tests, a value nested as deep as the input says, or any bytes.
+fn answer(input: &mut Input<'_>) -> Bytes {
+    let how = input.byte();
+    let mut out = Vec::new();
+    match how % 8 {
+        0..=3 => object(input, &mut out, 3),
+        4 => out.extend_from_slice(BODIES[usize::from(how >> 3) % BODIES.len()].as_bytes()),
+        5 => {
+            out.extend_from_slice(b"{\"deep\":");
+            nested(input, &mut out, how);
+            out.push(b'}');
+        }
+        _ => out.extend_from_slice(input.piece()),
+    }
+    Bytes::from(out)
+}
+
+/// The bytes of a reply that the binding might put into its response.
+fn reply_len(reply: &Reply) -> usize {
+    match reply {
+        Reply::Accepted { body, .. } | Reply::Answer { body, .. } | Reply::Rejected { body } => {
+            body.len()
+        }
+        Reply::Refused(refusal) => refusal.detail.len(),
+        Reply::Push { topic, body, .. } => topic.len() + body.len(),
+        Reply::Lagged { topic, .. } => topic.len(),
+        Reply::Blob { body, .. } => body.len(),
+        _ => 0,
+    }
+}
+
+/// The body of a response, which must be JSON.
+fn json(response: &HttpResponse) -> Value {
+    match serde_json::from_slice(&response.body) {
+        Ok(value) => value,
+        Err(error) => panic!(
+            "the body is not JSON ({error}): {}",
+            String::from_utf8_lossy(&response.body)
+        ),
+    }
+}
+
+/// The body of a problem details response, after a look at what every such
+/// response must have.
+fn problem(response: &HttpResponse) -> Value {
+    assert_eq!(
+        response.headers.get_str("content-type"),
+        Some("application/problem+json")
+    );
+    let body = json(response);
+    assert_eq!(body["status"], response.status, "{body}");
+    assert!(body["type"].is_string(), "{body}");
+    assert!(body["detail"].is_string(), "{body}");
+    body
+}
+
+/// Checks the outcome of an exchange against the request.
+fn check(request: &HttpRequest, outcome: &Outcome, max_calls: usize) {
+    let response = &outcome.response;
+    let method = request.method_str();
+    let nothing_made = || {
+        assert!(
+            outcome.messages.is_empty(),
+            "a call was made for a request that makes none"
+        );
+    };
+    match request.path_str() {
+        API_PATH if method == "POST" => check_api(request, outcome, max_calls),
+        API_PATH => {
+            nothing_made();
+            assert_eq!(response.status, 405);
+            problem(response);
+        }
+        SESSION_PATH | WELL_KNOWN_PATH => {
+            nothing_made();
+            if method == "GET" || method == "HEAD" {
+                assert_eq!(response.status, 200);
+                assert!(json(response)["apiUrl"].is_string());
+            } else {
+                assert_eq!(response.status, 405);
+                problem(response);
+            }
+        }
+        _ => {
+            nothing_made();
+            assert_eq!(response.status, 404);
+            problem(response);
+        }
+    }
+}
+
+/// Checks the outcome of a request to the API endpoint: a Response object
+/// that answers each call in order, or a problem with no call made.
+fn check_api(request: &HttpRequest, outcome: &Outcome, max_calls: usize) {
+    let response = &outcome.response;
+    match response.status {
+        200 => {
+            assert_eq!(
+                response.headers.get_str("content-type"),
+                Some("application/json")
+            );
+            let body = json(response);
+            assert!(body["sessionState"].is_string(), "{body}");
+            let responses = body["methodResponses"]
+                .as_array()
+                .expect("methodResponses is an array");
+            for response in responses {
+                let parts = response.as_array().expect("a method response is an array");
+                assert_eq!(parts.len(), 3, "{response}");
+                assert!(parts[0].is_string(), "{response}");
+                assert!(parts[1].is_object(), "{response}");
+                assert!(parts[2].is_string(), "{response}");
+            }
+            // The binding took the request, so the JSON parser underneath
+            // reads it too, and it is a Request object.
+            let sent: Value =
+                serde_json::from_slice(&request.body).expect("a request taken is JSON");
+            let calls = sent["methodCalls"]
+                .as_array()
+                .expect("a request taken has calls");
+            assert!(
+                calls.len() <= max_calls,
+                "more calls than a request may hold"
+            );
+            assert_eq!(responses.len(), calls.len(), "a response for each call");
+            let mut asked = calls.iter().filter(|call| call[0] != "Core/echo");
+            for (call, response) in calls.iter().zip(responses) {
+                assert_eq!(response[2], call[2], "each response has its call's id");
+                let plain = call[1]
+                    .as_object()
+                    .is_some_and(|arguments| !arguments.keys().any(|k| k.starts_with('#')));
+                if call[0] == "Core/echo" && plain {
+                    assert_eq!(response[0], "Core/echo", "{response}");
+                    assert_eq!(response[1], call[1], "an echo is its arguments");
+                }
+            }
+            for message in &outcome.messages {
+                assert!(matches!(message.kind, Kind::Command | Kind::Query));
+                let payload: Value =
+                    serde_json::from_slice(&message.payload).expect("a payload is JSON");
+                let account = payload["accountId"].as_str().expect("an account");
+                assert_eq!(&message.key[..], account.as_bytes());
+                assert!(
+                    asked.any(|call| call[0] == message.name_str()),
+                    "a call made that the request did not ask for, or out of order"
+                );
+            }
+            if let Some(ids @ Value::Object(_)) = sent.get("createdIds") {
+                assert_eq!(body.get("createdIds"), Some(ids));
+            }
+        }
+        400 => {
+            let body = problem(response);
+            let kind = body["type"].as_str().expect("a type");
+            let kind = kind
+                .strip_prefix("urn:ietf:params:jmap:error:")
+                .unwrap_or_else(|| panic!("not a JMAP problem: {kind}"));
+            assert!(
+                matches!(
+                    kind,
+                    "notJSON" | "notRequest" | "unknownCapability" | "limit"
+                ),
+                "{kind}"
+            );
+            assert!(
+                outcome.messages.is_empty(),
+                "a call of a bad request was made"
+            );
+        }
+        status => panic!("status {status}: {response:?}"),
+    }
+}
+
+/// Writes the answers to the calls of [`SAMPLE`].
+fn answer_sample(script: &mut Script) {
+    for body in SAMPLE_ANSWERS {
+        script.byte(0).byte(6).piece(body.as_bytes());
+    }
+}
+
+/// The inputs the corpus starts from: the request of the binding's tests
+/// with its answers, on one line and spread out, with the server's limits
+/// and small ones; requests that copy much, follow long paths and nest
+/// deep; requests for the session and for paths and methods that are not
+/// the API's; and requests written from the input, as JSON-like tokens and
+/// with damage done.
+pub fn seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    let compact = squeezed(SAMPLE);
+    for (body, small) in [(SAMPLE.as_bytes(), false), (&compact[..], true)] {
+        let mut script = Script::new();
+        if small {
+            script.byte(1).u16(1000).byte(4).byte(8);
+        } else {
+            script.byte(0);
+        }
+        script.byte(0x40).piece(b"t0ken").byte(0).piece(body);
+        answer_sample(&mut script);
+        seeds.push(script.build());
+    }
+
+    // Calls that each refer to the response before them many times over,
+    // against answers that are large, with a small budget.
+    let mut calls = vec![r#"["Foo/get",{"accountId":"A1"},"c0"]"#.to_string()];
+    for n in 1..8 {
+        let mut arguments = String::new();
+        for (member, path) in [
+            ("a", ""),
+            ("b", "/list"),
+            ("c", "/list/*/tags"),
+            ("d", "/list/*"),
+            ("e", "/a/list/*/id"),
+        ] {
+            arguments.push_str(&format!(
+                r##""#{member}":{{"resultOf":"c{}","name":"{}","path":"{path}"}},"##,
+                n - 1,
+                if n == 1 { "Foo/get" } else { "Core/echo" },
+            ));
+        }
+        calls.push(format!(r#"["Core/echo",{{{arguments}"n":{n}}},"c{n}"]"#));
+    }
+    let copying = format!(
+        r#"{{"using":["urn:ietf:params:jmap:core"],"methodCalls":[{}]}}"#,
+        calls.join(",")
+    );
+    let large = format!(
+        r#"{{"list":[{}]}}"#,
+        vec![r#"{"id":"0123456789","tags":["a","b","c","d"]}"#; 20].join(",")
+    );
+    let mut script = Script::new();
+    script.byte(1).u16(3000).byte(7).byte(15);
+    script.byte(0).byte(0).piece(copying.as_bytes());
+    script.byte(0).byte(6).piece(large.as_bytes());
+    seeds.push(script.build());
+
+    // A path without end, and an answer nested deeper than allowed.
+    let request = format!(
+        r##"{{"using":[],"methodCalls":[["Foo/get",{{"accountId":"A1"}},"a"],["Core/echo",{{"#v":{{"resultOf":"a","name":"Foo/get","path":"{}"}}}},"b"]]}}"##,
+        "/*".repeat(40)
+    );
+    for deep in [false, true] {
+        let mut script = Script::new();
+        script.byte(0).byte(0).byte(0).piece(request.as_bytes());
+        if deep {
+            // `{"deep":` and 300 arrays inside it.
+            script.byte(0).byte(0x15).u16(300);
+        } else {
+            script
+                .byte(0)
+                .byte(6)
+                .piece(br#"{"v":{"v":[[{"v":[[0]]}],[[]]]}}"#);
+        }
+        seeds.push(script.build());
+    }
+
+    // Nesting in a request, deeper than the server takes.
+    let deep = format!(
+        r#"{{"using":[],"methodCalls":[["Core/echo",{{"v":{}1{}}},"c"]]}}"#,
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    let mut script = Script::new();
+    script.byte(0).byte(0).byte(0).piece(deep.as_bytes());
+    seeds.push(script.build());
+
+    // GET and HEAD of the session, GET of the well-known path, PUT to the
+    // API, and GET of a path that is not JMAP's.
+    for how in [13u8, 0x1d, 14, 12, 15] {
+        let mut script = Script::new();
+        script.byte(0).byte(how);
+        match how {
+            14 => {
+                script.byte(0);
+            }
+            12 => {
+                script.byte(3);
+            }
+            15 => {
+                script.byte(0).byte(8);
+            }
+            _ => {}
+        }
+        script.byte(0).piece(b"");
+        seeds.push(script.build());
+    }
+
+    // Tokens after the start of a request that make an echo of it, and
+    // the request on one line with a star put into it.
+    let mut script = Script::new();
+    script.byte(0).byte(0).byte(0x09).byte(7);
+    for token in [15u8, 6, 37, 6, 25, 5, 1] {
+        script.byte(token);
+    }
+    seeds.push(script.build());
+    let mut script = Script::new();
+    script.byte(0).byte(0).byte(0x0a).byte(0);
+    script.u16(120).byte(3).byte(3).byte(9);
+    seeds.push(script.build());
+
+    // A request written from the input: an echo, a query and an echo that
+    // refers to it, answered with an object.
+    let mut script = Script::new();
+    script.byte(0).byte(0).byte(3);
+    // `using` with the core capability, then three calls.
+    script.byte(0x02).byte(0).byte(3);
+    // Core/echo with a plain member.
+    script
+        .byte(0)
+        .byte(0)
+        .byte(0x01)
+        .byte(5)
+        .byte(1)
+        .byte(4)
+        .byte(0);
+    // Foo/get with an account.
+    script.byte(2).byte(0).byte(0x00).byte(0);
+    // Core/echo with a reference to the call before, along `/ids/*`.
+    script.byte(0).byte(0).byte(0x01).byte(0).byte(1);
+    script.byte(2).byte(1).byte(2).byte(1).byte(7);
+    // The answer to Foo/get: an object with ids.
+    script.byte(0).byte(4 | 1 << 3);
+    seeds.push(script.build());
+    seeds
+}

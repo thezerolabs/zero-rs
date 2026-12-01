@@ -60,4 +60,29 @@ pub const TARGETS: &[Target] = &[
         run: targets::ws::run,
         seeds: targets::ws::seeds,
     },
+    Target {
+        name: "fuzz_h2",
+        run: targets::h2::run,
+        seeds: targets::h2::seeds,
+    },
+    Target {
+        name: "fuzz_h3",
+        run: targets::h3::run,
+        seeds: targets::h3::seeds,
+    },
+    Target {
+        name: "fuzz_mqtt",
+        run: targets::mqtt::run,
+        seeds: targets::mqtt::seeds,
+    },
+    Target {
+        name: "fuzz_smtp",
+        run: targets::smtp::run,
+        seeds: targets::smtp::seeds,
+    },
+    Target {
+        name: "fuzz_jmap",
+        run: targets::jmap::run,
+        seeds: targets::jmap::seeds,
+    },
 ];
