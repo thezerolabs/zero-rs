@@ -105,6 +105,9 @@ struct Tally {
     in_doubt_survived: u64,
     in_doubt_lost: u64,
     crashed_while_opening: u64,
+    /// Crashes that fell on `latest` while it wrote again a snapshot whose
+    /// mark a crash had left beside it.
+    crashed_while_writing_again: u64,
     kinds: BTreeSet<String>,
 }
 
@@ -143,8 +146,23 @@ fn crash_run(
                     tally.crashed_while_opening += 1;
                 }
             }
-            Ok(mut store) => {
-                let found = latest(&mut store, &what);
+            Ok(mut store) => 'round: {
+                let found = match store.latest() {
+                    Ok(found) => found.map(|(lsn, bytes)| Saved { lsn: lsn.0, bytes }),
+                    // The crash fell on a step of writing again a snapshot
+                    // whose name was in doubt. What was in doubt before
+                    // the round is in doubt after it.
+                    Err(e) => {
+                        assert!(
+                            steps.crashed(),
+                            "{what}: latest failed without a crash: {e}"
+                        );
+                        if let Some(tally) = tally.as_deref_mut() {
+                            tally.crashed_while_writing_again += 1;
+                        }
+                        break 'round;
+                    }
+                };
                 let had_doubt = in_doubt.is_some();
                 let (found, was_in_doubt) = settle(found, acked, in_doubt.take(), &what);
                 acked = found;
@@ -225,6 +243,7 @@ fn a_crash_at_any_step_leaves_the_last_acknowledged_snapshot_or_a_newer_one() {
         tally.in_doubt_lost
     );
     assert!(tally.crashed_while_opening > 0);
+    assert!(tally.crashed_while_writing_again > 0);
     for kind in ["Create", "Write", "FileSync", "Rename", "DirSync", "Remove"] {
         assert!(
             tally.kinds.contains(kind),

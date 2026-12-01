@@ -5,8 +5,9 @@
 //! A snapshot taken at position `P` is the file `snap-<P>.snap`, where `<P>`
 //! is the position as twenty decimal digits, padded with zeros, so that the
 //! names sort in the order of the positions. While a snapshot is being
-//! written it is called `snap-<P>.tmp`. The store touches no other file in
-//! its directory.
+//! written it is called `snap-<P>.tmp`. While its name is in doubt, the
+//! empty file `snap-<P>.unsynced` stands beside it as a mark (see "A name
+//! in doubt" below). The store touches no other file in its directory.
 //!
 //! # Format
 //!
@@ -27,12 +28,42 @@
 //!
 //! # Saving
 //!
-//! `save` writes the temporary file, syncs it, renames it to its final name
-//! and syncs the directory. Only then does it remove the snapshots beyond
-//! the number to keep, oldest first. A crash at any moment therefore leaves
-//! the previous newest snapshot or the new one, never neither. Removing old
-//! snapshots is best effort: one that could not be removed is tried again
-//! after the next save.
+//! `save` writes the temporary file, syncs it, makes the mark, renames the
+//! temporary file to its final name and syncs the directory. Then it
+//! removes the mark and syncs the directory once more. Only then does it
+//! remove the snapshots beyond the number to keep, oldest first. A crash at
+//! any moment therefore leaves the previous newest snapshot or the new one,
+//! never neither. Removing old snapshots is best effort: one that could not
+//! be removed is tried again after the next save.
+//!
+//! # A name in doubt
+//!
+//! A directory sync that fails leaves the changes it covered in doubt: each
+//! may have reached the disk or not, and a later sync that succeeds says
+//! nothing about them. The store that saw the failure stops. The machine's
+//! cache goes on showing the new file all the same, so a process that
+//! starts afterwards finds it in the listing whether or not the disk has
+//! its name, and a log released behind such a snapshot would be lost with
+//! it at the next crash of the machine. A sync of the directory when the
+//! store is opened does not settle it (DX11700).
+//!
+//! So the store does not go by the listing alone. The mark is made before
+//! the snapshot gets its name, and it is removed only after a directory
+//! sync has succeeded with the name in place. A snapshot listed with its
+//! mark is in doubt: it is not held, and it does not count among the
+//! snapshots kept. When it is the newest that reads back intact, `latest`
+//! writes it again under the same name, syncing the file and the directory
+//! as `save` does, before it returns it: a name made anew, which a sync
+//! that succeeds does cover. A snapshot listed without a mark has a name
+//! that a sync covered, or is listed after a crash of the machine, when
+//! only what the disk has is listed.
+//!
+//! A mark can outlive the doubt, when the machine crashes or the process
+//! dies between the two directory syncs of a save. That costs one writing
+//! of the snapshot again and no more. A snapshot in doubt that is not the
+//! newest stays, to fall back on, until as many snapshots as the store
+//! keeps are held above it. A mark whose snapshot is gone is removed when
+//! the store is opened.
 //!
 //! # Reading
 //!
@@ -60,9 +91,11 @@
 //!
 //! When any storage operation of a `save` fails, the store stops: that call
 //! and every later `save` and `latest` return an error, and the store does
-//! not touch the disk again. Opening the store again starts from what the
-//! directory really holds. Opening removes temporary files left behind and
-//! syncs the directory, so every snapshot `latest` can return is durable.
+//! not touch the disk again. `latest` stops the store in the same way when
+//! it cannot write a snapshot in doubt again. Opening the store again
+//! starts from what the directory shows and its marks say. Opening removes
+//! temporary files left behind and syncs the directory, so every snapshot
+//! `latest` can return is durable.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -90,6 +123,8 @@ pub(crate) const HEADER: usize = 32;
 enum Kind {
     Snapshot,
     Temp,
+    /// The mark of a snapshot whose name is in doubt.
+    Mark,
 }
 
 fn snapshot_name(lsn: u64) -> String {
@@ -100,12 +135,18 @@ fn temp_name(lsn: u64) -> String {
     format!("snap-{lsn:020}.tmp")
 }
 
+fn mark_name(lsn: u64) -> String {
+    format!("snap-{lsn:020}.unsynced")
+}
+
 /// The position and kind of a file name the store owns, or `None` for any
 /// other name.
 fn parse_name(name: &str) -> Option<(u64, Kind)> {
     let rest = name.strip_prefix("snap-")?;
     let (digits, kind) = if let Some(digits) = rest.strip_suffix(".snap") {
         (digits, Kind::Snapshot)
+    } else if let Some(digits) = rest.strip_suffix(".unsynced") {
+        (digits, Kind::Mark)
     } else {
         (rest.strip_suffix(".tmp")?, Kind::Temp)
     };
@@ -214,8 +255,12 @@ pub struct FileSnapshotStore {
     dir: Arc<dyn Dir>,
     keep: usize,
     max_bytes: u64,
-    /// The positions of the snapshot files in the directory.
+    /// The positions of the snapshot files in the directory whose names are
+    /// not in doubt.
     held: BTreeSet<u64>,
+    /// The positions of the snapshot files listed with their mark: nothing
+    /// says whether the disk has their names.
+    in_doubt: BTreeSet<u64>,
     failed: bool,
 }
 
@@ -230,8 +275,10 @@ impl FileSnapshotStore {
     ///
     /// `keep` must be at least 1; zero is [`StoreError::Invalid`]. Keeping
     /// more than one lets `latest` fall back to an older snapshot when the
-    /// newest is damaged. Temporary files left by a crash are removed and the
-    /// directory is synced. Snapshots are not read here, and none is removed.
+    /// newest is damaged. Temporary files left by a crash are removed, as
+    /// are marks whose snapshot is gone, and the directory is synced.
+    /// Snapshots are not read here, and none is removed. One listed with
+    /// its mark is not held: see [`FileSnapshotStore::in_doubt`].
     pub fn open(dir: Arc<dyn Dir>, keep: usize) -> Result<FileSnapshotStore, StoreError> {
         if keep == 0 {
             return Err(StoreError::Invalid(
@@ -239,21 +286,36 @@ impl FileSnapshotStore {
             ));
         }
         let mut held = BTreeSet::new();
+        let mut marks = Vec::new();
         for name in dir.list()? {
             match parse_name(&name) {
                 Some((lsn, Kind::Snapshot)) => {
                     held.insert(lsn);
                 }
+                Some((lsn, Kind::Mark)) => marks.push(lsn),
                 Some((_, Kind::Temp)) => remove_if_present(&*dir, &name)?,
                 None => {}
             }
         }
+        let mut in_doubt = BTreeSet::new();
+        for lsn in marks {
+            if held.remove(&lsn) {
+                in_doubt.insert(lsn);
+            } else {
+                remove_if_present(&*dir, &mark_name(lsn))?;
+            }
+        }
+        // This sync covers what is still waiting for one, such as the name
+        // of a snapshot whose save was cut short before its own sync. It
+        // says nothing about a name that a failed sync left in doubt, which
+        // is what the marks are for.
         dir.sync()?;
         Ok(FileSnapshotStore {
             dir,
             keep,
             max_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             held,
+            in_doubt,
             failed: false,
         })
     }
@@ -275,10 +337,20 @@ impl FileSnapshotStore {
     }
 
     /// The positions of the snapshots held, oldest first: the snapshot files
-    /// in the directory, less those `latest` found damaged. A file that has
-    /// not been read counts whether or not it is intact.
+    /// in the directory whose names are not in doubt, less those `latest`
+    /// found damaged. A file that has not been read counts whether or not
+    /// it is intact.
     pub fn held(&self) -> Vec<Lsn> {
         self.held.iter().map(|&lsn| Lsn(lsn)).collect()
+    }
+
+    /// The positions of the snapshot files whose names are in doubt, oldest
+    /// first: those listed with their mark when the store was opened, less
+    /// those written again or found damaged since. Nothing says whether the
+    /// disk has their names, so none of them is held, and no log may be
+    /// released behind one.
+    pub fn in_doubt(&self) -> Vec<Lsn> {
+        self.in_doubt.iter().map(|&lsn| Lsn(lsn)).collect()
     }
 
     /// The name of the file that holds the snapshot taken at `lsn`.
@@ -322,7 +394,9 @@ impl FileSnapshotStore {
     }
 
     /// Writes the snapshot under its temporary name, makes it durable and
-    /// gives it its final name.
+    /// gives it its final name, with its mark beside it from before it has
+    /// the name until a directory sync has succeeded with the name in
+    /// place.
     fn write(&self, lsn: u64, bytes: &[u8]) -> io::Result<()> {
         let temp = temp_name(lsn);
         let mut file = self.dir.create(&temp)?;
@@ -332,12 +406,23 @@ impl FileSnapshotStore {
         }
         file.sync()?;
         drop(file);
+        // The mark is there already when a snapshot in doubt is written
+        // again.
+        let mark = mark_name(lsn);
+        if !self.dir.exists(&mark)? {
+            drop(self.dir.create(&mark)?);
+        }
         self.dir.rename(&temp, &snapshot_name(lsn))?;
+        self.dir.sync()?;
+        // The name is durable. The mark goes, and the second sync keeps a
+        // crash of the machine from bringing it back.
+        self.dir.remove(&mark)?;
         self.dir.sync()
     }
 
-    /// Removes the oldest snapshots beyond the number to keep. A failure
-    /// leaves the rest for the next save.
+    /// Removes the oldest snapshots beyond the number to keep, and the
+    /// files in doubt that as many held snapshots as are kept have made
+    /// useless. A failure leaves the rest for the next save.
     fn prune(&mut self) {
         while self.held.len() > self.keep {
             let Some(&oldest) = self.held.first() else {
@@ -348,7 +433,28 @@ impl FileSnapshotStore {
             }
             self.held.remove(&oldest);
         }
+        if self.held.len() < self.keep {
+            return;
+        }
+        let Some(&oldest) = self.held.first() else {
+            return;
+        };
+        while let Some(&lsn) = self.in_doubt.first()
+            && lsn < oldest
+        {
+            if remove_in_doubt(&*self.dir, lsn).is_err() {
+                return;
+            }
+            self.in_doubt.remove(&lsn);
+        }
     }
+}
+
+/// Removes the snapshot file at `lsn` and then its mark. In that order: a
+/// file left without its mark would be taken for one whose name is durable.
+fn remove_in_doubt(dir: &dyn Dir, lsn: u64) -> io::Result<()> {
+    remove_if_present(dir, &snapshot_name(lsn))?;
+    remove_if_present(dir, &mark_name(lsn))
 }
 
 impl SnapshotStore for FileSnapshotStore {
@@ -379,6 +485,7 @@ impl SnapshotStore for FileSnapshotStore {
             self.failed = true;
             return Err(e.into());
         }
+        self.in_doubt.remove(&lsn.0);
         self.held.insert(lsn.0);
         self.prune();
         Ok(())
@@ -389,29 +496,53 @@ impl SnapshotStore for FileSnapshotStore {
     ///
     /// The damaged files passed on the way are no longer held, and when an
     /// intact snapshot is found they are removed.
+    ///
+    /// A snapshot whose name is in doubt is written again before it is
+    /// returned, and is held from then on: whoever starts from what this
+    /// returns may let the log go behind it. If that writing fails, the
+    /// store stops as after a failed save.
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         if self.failed {
             return Err(stopped("snapshot"));
         }
         let mut damaged = Vec::new();
         let mut found = None;
-        for &lsn in self.held.iter().rev() {
+        let listed: Vec<u64> = self.held.union(&self.in_doubt).copied().collect();
+        for &lsn in listed.iter().rev() {
             if let Some(bytes) = read(&*self.dir, lsn, self.max_bytes)? {
                 found = Some((Lsn(lsn), bytes));
                 break;
             }
             damaged.push(lsn);
         }
-        for lsn in &damaged {
-            self.held.remove(lsn);
+        // Each damaged file, with whether it had its mark.
+        let mut gone = Vec::new();
+        for &lsn in &damaged {
+            self.held.remove(&lsn);
+            gone.push((lsn, self.in_doubt.remove(&lsn)));
+        }
+        if let Some((lsn, bytes)) = &found
+            && self.in_doubt.contains(&lsn.0)
+        {
+            if let Err(e) = self.write(lsn.0, bytes) {
+                self.failed = true;
+                return Err(e.into());
+            }
+            self.in_doubt.remove(&lsn.0);
+            self.held.insert(lsn.0);
         }
         if found.is_some() {
             // Best effort, as pruning is. A file that is not removed, or
             // that a crash brings back, is found damaged again the next
             // time, and the next save syncs the directory anyway.
             let mut removed = false;
-            for &lsn in &damaged {
-                removed |= remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok();
+            for (lsn, marked) in gone {
+                let done = if marked {
+                    remove_in_doubt(&*self.dir, lsn)
+                } else {
+                    remove_if_present(&*self.dir, &snapshot_name(lsn))
+                };
+                removed |= done.is_ok();
             }
             if removed {
                 let _ = self.dir.sync();
@@ -442,9 +573,11 @@ mod tests {
         assert_eq!(temp_name(42), "snap-00000000000000000042.tmp");
         assert!(snapshot_name(9) < snapshot_name(10));
         assert!(snapshot_name(u64::MAX - 1) < snapshot_name(u64::MAX));
+        assert_eq!(mark_name(42), "snap-00000000000000000042.unsynced");
         for lsn in [0, 1, 42, u64::MAX] {
             assert_eq!(parse_name(&snapshot_name(lsn)), Some((lsn, Kind::Snapshot)));
             assert_eq!(parse_name(&temp_name(lsn)), Some((lsn, Kind::Temp)));
+            assert_eq!(parse_name(&mark_name(lsn)), Some((lsn, Kind::Mark)));
         }
         for other in [
             "",
@@ -740,6 +873,15 @@ mod tests {
     /// that stayed up: the cache still shows the file at 20, and nothing
     /// says whether the disk has its name.
     fn opened_again_after_a_failed_directory_sync(seed: u64) -> (SimDisk, FileSnapshotStore) {
+        let disk = after_a_failed_directory_sync(seed);
+        disk.crash_process();
+        let store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        (disk, store)
+    }
+
+    /// Saves at 10, then at 20 with the directory sync of that save
+    /// failing, which stops the store.
+    fn after_a_failed_directory_sync(seed: u64) -> SimDisk {
         let disk = SimDisk::new(seed, SimClock::new(0));
         let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
         store.save(Lsn(10), b"ten").unwrap();
@@ -750,10 +892,7 @@ mod tests {
         ));
         assert!(store.is_failed());
         assert_eq!(disk.stats().failed_dir_syncs, 1);
-        drop(store);
-        disk.crash_process();
-        let store = FileSnapshotStore::new(disk.dir("s")).unwrap();
-        (disk, store)
+        disk
     }
 
     #[test]
@@ -778,5 +917,163 @@ mod tests {
             let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
             assert_eq!(store.latest().unwrap(), found, "seed {seed}");
         }
+    }
+
+    #[test]
+    fn a_save_leaves_no_mark_and_syncs_the_directory_twice() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        let before = disk.stats().dir_syncs;
+        store.save(Lsn(7), b"seven").unwrap();
+        assert_eq!(disk.stats().dir_syncs, before + 2);
+        assert_eq!(names(&dir), vec![snapshot_name(7)]);
+        assert_eq!(disk.durable_names("s"), vec![snapshot_name(7)]);
+        assert_eq!(store.held(), vec![Lsn(7)]);
+        assert_eq!(store.in_doubt(), vec![]);
+    }
+
+    #[test]
+    fn a_snapshot_in_doubt_is_listed_with_its_mark_and_written_again_by_latest() {
+        for seed in 0..50 {
+            let (disk, mut store) = opened_again_after_a_failed_directory_sync(seed);
+            let dir = disk.dir("s");
+            assert_eq!(store.in_doubt(), vec![Lsn(20)], "seed {seed}");
+            assert_eq!(
+                names(&dir),
+                vec![snapshot_name(10), snapshot_name(20), mark_name(20)],
+                "seed {seed}"
+            );
+            assert_eq!(
+                store.latest().unwrap(),
+                Some((Lsn(20), b"twenty".to_vec())),
+                "seed {seed}"
+            );
+            assert_eq!(store.in_doubt(), vec![], "seed {seed}");
+            assert_eq!(names(&dir), vec![snapshot_name(10), snapshot_name(20)]);
+            // Whatever the failed sync left on the disk, it has the name
+            // now and neither the mark nor a temporary file.
+            assert_eq!(
+                disk.durable_names("s"),
+                vec![snapshot_name(10), snapshot_name(20)],
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn after_a_failed_directory_sync_and_a_crash_what_latest_returns_stays() {
+        let (mut kept, mut lost) = (0, 0);
+        for seed in 0..100 {
+            let disk = after_a_failed_directory_sync(seed);
+            disk.crash();
+            let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+            let found = store.latest().unwrap();
+            match found.as_ref().map(|(lsn, _)| lsn.0) {
+                Some(20) => kept += 1,
+                Some(10) => lost += 1,
+                other => panic!("seed {seed}: the store holds {other:?}"),
+            }
+            assert_eq!(store.in_doubt(), vec![], "seed {seed}");
+            drop(store);
+            disk.crash();
+            let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+            assert_eq!(store.latest().unwrap(), found, "seed {seed}");
+            assert_eq!(temp_or_mark(&disk), Vec::<String>::new(), "seed {seed}");
+        }
+        assert!(
+            kept > 5 && lost > 5,
+            "the snapshot in doubt was kept {kept} times and lost {lost} times"
+        );
+    }
+
+    /// The names in the directory that are not those of snapshots.
+    fn temp_or_mark(disk: &SimDisk) -> Vec<String> {
+        let mut names = names(&disk.dir("s"));
+        names.retain(|name| !name.ends_with(".snap"));
+        names
+    }
+
+    #[test]
+    fn a_snapshot_in_doubt_that_cannot_be_written_again_stops_the_store() {
+        let (disk, mut store) = opened_again_after_a_failed_directory_sync(3);
+        disk.fail_next_syncs(1);
+        assert!(matches!(store.latest(), Err(StoreError::Io(_))));
+        assert!(store.is_failed());
+        let before = disk.stats();
+        assert!(matches!(store.latest(), Err(StoreError::Io(_))));
+        assert_eq!(disk.stats(), before);
+        drop(store);
+        // Opened again it is in doubt as it was, and the next time it is
+        // written.
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        assert_eq!(store.held(), vec![Lsn(10)]);
+        assert_eq!(store.in_doubt(), vec![Lsn(20)]);
+        assert_eq!(store.latest().unwrap(), Some((Lsn(20), b"twenty".to_vec())));
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(20)]);
+    }
+
+    #[test]
+    fn a_damaged_snapshot_in_doubt_is_passed_over_and_goes_with_its_mark() {
+        let (disk, mut store) = opened_again_after_a_failed_directory_sync(5);
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+        assert_eq!(store.held(), vec![Lsn(10)]);
+        assert_eq!(store.in_doubt(), vec![]);
+        assert_eq!(names(&disk.dir("s")), vec![snapshot_name(10)]);
+    }
+
+    #[test]
+    fn a_snapshot_in_doubt_is_not_counted_and_goes_once_enough_are_held_above_it() {
+        let (disk, mut store) = opened_again_after_a_failed_directory_sync(7);
+        let dir = disk.dir("s");
+        // It does not stand in the way of a save below it, as a damaged
+        // file does not.
+        store.save(Lsn(15), b"fifteen").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(15)]);
+        assert_eq!(store.in_doubt(), vec![Lsn(20)]);
+        // It is not one of the two kept, and it stays while one of them is
+        // below it.
+        store.save(Lsn(30), b"thirty").unwrap();
+        assert_eq!(store.held(), vec![Lsn(15), Lsn(30)]);
+        assert_eq!(store.in_doubt(), vec![Lsn(20)]);
+        store.save(Lsn(40), b"forty").unwrap();
+        assert_eq!(store.held(), vec![Lsn(30), Lsn(40)]);
+        assert_eq!(store.in_doubt(), vec![]);
+        assert_eq!(names(&dir), vec![snapshot_name(30), snapshot_name(40)]);
+    }
+
+    #[test]
+    fn saving_at_the_position_of_a_snapshot_in_doubt_replaces_it_and_it_is_held() {
+        let (disk, mut store) = opened_again_after_a_failed_directory_sync(9);
+        store.save(Lsn(20), b"twenty again").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(20)]);
+        assert_eq!(store.in_doubt(), vec![]);
+        assert_eq!(
+            names(&disk.dir("s")),
+            vec![snapshot_name(10), snapshot_name(20)]
+        );
+        drop(store);
+        disk.crash();
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        assert_eq!(
+            store.latest().unwrap(),
+            Some((Lsn(20), b"twenty again".to_vec()))
+        );
+    }
+
+    #[test]
+    fn a_mark_whose_snapshot_is_gone_is_removed_when_the_store_is_opened() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(3), b"three").unwrap();
+        drop(store);
+        drop(dir.create(&mark_name(9)).unwrap());
+        let store = FileSnapshotStore::new(dir.clone()).unwrap();
+        assert_eq!(store.held(), vec![Lsn(3)]);
+        assert_eq!(store.in_doubt(), vec![]);
+        assert_eq!(names(&dir), vec![snapshot_name(3)]);
+        assert_eq!(disk.durable_names("s"), vec![snapshot_name(3)]);
     }
 }
