@@ -1,9 +1,64 @@
-//! `GET /healthz`: whether every partition is serving.
+//! `GET /healthz`: whether every partition is serving, and what the server's
+//! own threads say of themselves.
+
+use std::sync::{Mutex, PoisonError};
 
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::Health;
 use zr_web::error::json_string;
+
+/// What one edge thread says of itself. The edge writes it when it changes,
+/// and whoever asks for the server's health reads it.
+#[derive(Debug, Default)]
+pub(crate) struct EdgeHealth {
+    /// The UDP sockets whose reads keep failing: the place of each one's
+    /// listener in the configuration, and the last error.
+    pub(crate) udp: Vec<(usize, String)>,
+}
+
+/// How a server's own threads are doing: what [`Server::health`] gives.
+///
+/// The runtime's health, [`zr_runtime::Health`], tells of the partitions.
+/// This tells of the edge threads that serve the connections.
+///
+/// [`Server::health`]: crate::Server::health
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerHealth {
+    /// The number of edge threads the server was started with.
+    pub edges: usize,
+    /// The UDP sockets whose reads have failed for a second or more with
+    /// none that worked between: the edge, the place of the socket's
+    /// listener in [`ServerConfig::listeners`], and the last error. The
+    /// socket is tried again, so an entry goes when a read works.
+    ///
+    /// [`ServerConfig::listeners`]: crate::ServerConfig::listeners
+    pub udp: Vec<(usize, usize, String)>,
+}
+
+impl ServerHealth {
+    /// Whether no UDP socket's reads keep failing.
+    pub fn is_ok(&self) -> bool {
+        self.udp.is_empty()
+    }
+
+    /// Reads what every edge last wrote of itself.
+    pub(crate) fn read(edges: &[Mutex<EdgeHealth>]) -> ServerHealth {
+        let mut health = ServerHealth {
+            edges: edges.len(),
+            ..ServerHealth::default()
+        };
+        for (edge, slot) in edges.iter().enumerate() {
+            // An edge holds the lock only to put a value in, so a poisoned
+            // one still holds what was last written whole.
+            let said = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            for (listener, error) in &said.udp {
+                health.udp.push((edge, *listener, error.clone()));
+            }
+        }
+        health
+    }
+}
 
 /// Answers `GET /healthz` from the runtime's health: 200 while every
 /// partition is serving, 503 once one has stopped. The body lists what has

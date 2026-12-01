@@ -1,8 +1,8 @@
 //! Starting and stopping a server.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use mio::{Interest, Poll, Waker};
@@ -21,7 +21,7 @@ use zr_web::{PlainBinding, Router};
 use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
 use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
-use crate::health::HealthBinding;
+use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
 use crate::metrics::MetricsBinding;
 use crate::stats::{EdgeBlock, EdgeStats};
@@ -55,6 +55,24 @@ pub(crate) struct Shared {
     /// The most of the budget one connection may hold:
     /// [`ServerConfig::share`], worked out once.
     pub(crate) share: usize,
+    /// What each edge says of itself, by edge.
+    pub(crate) health: Arc<[Mutex<EdgeHealth>]>,
+    /// What a test of this crate has switched on.
+    #[cfg(test)]
+    pub(crate) faults: Faults,
+}
+
+/// Faults a test of this crate can switch on in a running server, and what
+/// the edges count for such a test.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Faults {
+    /// While set, every read of a UDP socket fails.
+    pub(crate) udp_reads_fail: AtomicBool,
+    /// How many reads of UDP sockets failed because of it.
+    pub(crate) udp_reads_failed: std::sync::atomic::AtomicU64,
+    /// How many turns the edges' loops have made.
+    pub(crate) turns: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -286,6 +304,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h2,
             budget,
             share: config.share(),
+            health: (0..config.edges).map(|_| Mutex::default()).collect(),
+            #[cfg(test)]
+            faults: Faults::default(),
             config,
             tls_tcp,
             tls_smtp,
@@ -460,6 +481,18 @@ impl Server {
     /// them (`replies`).
     pub fn memory_refused(&self) -> Refused {
         self.shared.budget.refused()
+    }
+
+    /// How the server's own threads are doing. The runtime's health,
+    /// [`zr_runtime::Handle::health`], tells of the partitions.
+    pub fn health(&self) -> ServerHealth {
+        ServerHealth::read(&self.shared.health)
+    }
+
+    /// The faults a test can switch on.
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> &Faults {
+        &self.shared.faults
     }
 
     /// What each edge thread has counted, as it last published it: by edge,

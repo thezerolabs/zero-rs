@@ -69,6 +69,8 @@ mod config;
 mod conn;
 mod edge;
 mod error;
+#[cfg(test)]
+mod faulty;
 mod health;
 mod listen;
 mod metrics;
@@ -80,6 +82,7 @@ mod steer;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;
+pub use health::ServerHealth;
 pub use peer::{PeerTls, TlsLinks};
 pub use server::{Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};

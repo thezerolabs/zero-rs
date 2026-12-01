@@ -363,6 +363,8 @@ impl<A: App> Edge<A> {
             {
                 break;
             }
+            #[cfg(test)]
+            self.shared.faults.turns.fetch_add(1, Ordering::Relaxed);
             let now = self.now();
             self.gateway.set_time(now, self.shared.clock.wall());
             for event in events.iter() {
@@ -994,6 +996,14 @@ impl<A: App> Edge<A> {
                         std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap_or_default()));
                     side.udp
                         .recv(UdpSockRef::from(&side.socket), &mut bufs, &mut self.metas)
+                };
+                #[cfg(test)]
+                let read = if self.shared.faults.udp_reads_fail.load(Ordering::Relaxed) {
+                    let failed = &self.shared.faults.udp_reads_failed;
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    Err(io::Error::other("a fault the test set"))
+                } else {
+                    read
                 };
                 let n = match read {
                     Ok(n) => n,

@@ -1061,6 +1061,156 @@ fn connections_queued_when_shutdown_begins_are_told_it_is_shutting_down() {
     runtime.shutdown();
 }
 
+/// A check that parks its edge on every message named `hold`, until the
+/// test lets that one go. The first number counts the messages that have
+/// parked it, the second those that may go on.
+struct Park(Arc<(Mutex<(usize, usize)>, Condvar)>);
+
+impl Park {
+    /// Waits until `count` messages have parked the edge.
+    fn parked(gate: &(Mutex<(usize, usize)>, Condvar), count: usize) {
+        let (lock, wake) = gate;
+        let mut state = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while state.0 < count {
+            assert!(
+                Instant::now() < deadline,
+                "request {count} never reached its check"
+            );
+            state = wake
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+
+    /// Lets `count` more messages go on.
+    fn let_go(gate: &(Mutex<(usize, usize)>, Condvar), count: usize) {
+        let (lock, wake) = gate;
+        lock.lock().unwrap().1 += count;
+        wake.notify_all();
+    }
+}
+
+impl Check for Park {
+    fn name(&self) -> &'static str {
+        "park"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.name == b"hold"[..] {
+            let (lock, wake) = &*self.0;
+            let mut state = lock.lock().unwrap();
+            state.0 += 1;
+            wake.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while state.1 == 0 && Instant::now() < deadline {
+                state = wake
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+            state.1 = state.1.saturating_sub(1);
+        }
+        Verdict::Pass
+    }
+}
+
+/// How many of `queued` the server has closed. Those it has are taken out.
+fn closed_by_the_server(queued: &mut Vec<TcpStream>) -> usize {
+    let before = queued.len();
+    queued.retain_mut(|stream| {
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            Ok(0) | Err(_) => false,
+            Ok(_) => panic!("a connection that was never taken in was answered"),
+        }
+    });
+    before - queued.len()
+}
+
+#[test]
+fn a_request_is_served_after_one_burst_of_new_connections_however_many_wait() {
+    // The most connections an edge takes from one listener in one turn of
+    // its loop.
+    const BURST: usize = 64;
+    // How many wait on the listener each time: more than a burst, and fewer
+    // than the system queues for a listener.
+    const WAITING: usize = 94;
+    const ROUNDS: usize = 4;
+
+    let runtime = runtime(1);
+    let gate = Arc::new((Mutex::new((0, 0)), Condvar::new()));
+    let shared = gate.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        // The edge's table is full once the test's own connections are
+        // made, so every connection it takes from the listener after that
+        // is closed at once: taking one costs the edge next to nothing, and
+        // the test sees which ones were taken.
+        .configure(|cfg| cfg.max_connections = ROUNDS + 1)
+        .checks(move |_| Checks::new().with(Slot::Authenticate, Box::new(Park(shared.clone()))))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let mut established: Vec<TcpStream> = (0..=ROUNDS)
+        .map(|_| {
+            let mut stream = connect(addr);
+            stream
+                .write_all(request("GET", "/healthz", "").as_bytes())
+                .unwrap();
+            let response = read_response(&mut BufReader::new(stream.try_clone().unwrap()));
+            assert_eq!(response.status, 200);
+            stream
+        })
+        .collect();
+    let hold = request("POST", "/c/hold?key=a", "1");
+
+    // The first request parks the edge.
+    established[0].write_all(hold.as_bytes()).unwrap();
+    Park::parked(&gate, 1);
+    let mut queued: Vec<TcpStream> = Vec::new();
+    for round in 1..=ROUNDS {
+        // While the edge is parked, the listener's queue is filled again,
+        // and a request is sent on a connection the edge already holds.
+        while queued.len() < WAITING {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            queued.push(stream);
+        }
+        established[round].write_all(hold.as_bytes()).unwrap();
+        // Let go, the edge finds both: connections to take, and the request.
+        // The request parks it again when it is served.
+        Park::let_go(&gate, 1);
+        Park::parked(&gate, round + 1);
+        // What the edge took from the listener before it served the request
+        // is closed by now, or will be seen closed in a moment.
+        let mut taken = closed_by_the_server(&mut queued);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let more = closed_by_the_server(&mut queued);
+            if more == 0 {
+                break;
+            }
+            taken += more;
+        }
+        assert!(
+            taken <= BURST,
+            "round {round}: the edge took {taken} of the {WAITING} connections that waited before \
+             it served a request that was already there; with a queue that fills as fast as it is \
+             emptied, the request would wait for ever"
+        );
+        assert!(taken > 0, "round {round}: no new connection was taken");
+    }
+    // Let the last request go, and any other that may come.
+    Park::let_go(&gate, 1000);
+    drop(queued);
+    drop(established);
+    server.shutdown();
+    runtime.shutdown();
+}
+
 #[test]
 fn a_configuration_that_cannot_work_is_refused() {
     let runtime = runtime(1);
