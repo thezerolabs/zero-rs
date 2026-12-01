@@ -4,7 +4,9 @@
 //! zr-bench [closed|open|network|h3|allocs|all] [--partitions 4] [--seconds 5]
 //!          [--threads 4] [--depth 64] [--rate 100000] [--senders 2]
 //!          [--clients 16] [--edges 1] [--batch N] [--keys 10000]
-//!          [--dir PATH] [--sync full|os]
+//!          [--dir PATH] [--sync full|os] [--uring on|off]
+//!          [--ring deferred|single|coop|plain] [--direct-io on|off]
+//!          [--shared-flush on|off] [--bell on|off]
 //! ```
 //!
 //! `--depth` is how many commands each caller keeps on their way: 64 unless
@@ -16,7 +18,20 @@
 //! sending does not set the rate it reaches.
 //!
 //! Without `--dir` the log is kept in memory, which measures the engine
-//! alone. With it, every acknowledgement waits for the disk.
+//! alone. With it, every acknowledgement waits for the disk, and the
+//! options after it say how the log is written. By default: with io_uring
+//! on Linux (`--uring off`: a helper thread per file), on rings set up for
+//! one thread with deferred task running (`--ring plain`: set up as they
+//! were before there was a choice, DX0605), through the page cache
+//! (`--direct-io on`: past it, DX0604), and with a full flush of its own
+//! for each write (`--shared-flush on`: flushes shared between the
+//! partitions, on macOS, DX0607). By default a partition whose write is on
+//! its way sleeps in its log until the write ends or a sender rings its
+//! bell; `--bell off` has it nap, as before there were bells (DX0606).
+//!
+//! Each run ends with what the storage did and how the partitions slept,
+//! counted from the start, so that a comparison can see that its options
+//! took effect.
 //!
 //! `h3` is run only when it is asked for: `all` leaves it out.
 //!
@@ -32,8 +47,8 @@ use std::time::Duration;
 
 use zero_rs_bench::{Args, Caller, closed_loop, h3, network, open_loop};
 use zr_base::alloc::Counting;
-use zr_io::{StdOptions, SyncMode};
-use zr_runtime::Runtime;
+use zr_io::{RingSetup, StdDir, StdOptions, SyncMode};
+use zr_runtime::{DirStorage, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
@@ -55,29 +70,51 @@ fn main() {
     let duration = Duration::from_secs_f64(seconds);
     let keys: u64 = args.num("keys", 10_000);
 
-    let builder = Runtime::builder(Ledger).partitions(partitions);
-    let (builder, storage) = match args.get("dir") {
-        Some(dir) => {
-            let sync = match args.get("sync").unwrap_or("full") {
-                "os" => SyncMode::Os,
-                _ => SyncMode::Full,
-            };
+    let bell = args.switch("bell", true);
+    let builder = Runtime::builder(Ledger)
+        .partitions(partitions)
+        .configure(|cfg| cfg.bell = bell);
+    let (builder, storage, dir) = match args.get("dir") {
+        Some(path) => {
             let options = StdOptions {
-                sync,
-                ..StdOptions::default()
+                sync: match args.get("sync").unwrap_or("full") {
+                    "os" => SyncMode::Os,
+                    _ => SyncMode::Full,
+                },
+                uring: args.switch("uring", true),
+                ring: match args.get("ring").unwrap_or("deferred") {
+                    "deferred" => RingSetup::Deferred,
+                    "single" => RingSetup::SingleIssuer,
+                    "coop" => RingSetup::Cooperative,
+                    "plain" => RingSetup::Plain,
+                    other => panic!("--ring {other}: deferred, single, coop or plain"),
+                },
+                direct_io: args.switch("direct-io", false),
+                shared_full_flush: args.switch("shared-flush", false),
             };
+            let dir = StdDir::open(path, options).expect("the directory did not open");
+            let storage = format!(
+                "{path}, sync {:?}, io_uring {}, ring {:?}, direct I/O {}, shared full flushes {}",
+                options.sync,
+                on(options.uring),
+                options.ring,
+                on(options.direct_io),
+                on(options.shared_full_flush),
+            );
             (
-                builder.dir_with(dir, options),
-                format!("{dir}, sync {sync:?}"),
+                builder.storage(DirStorage::new(dir.clone())),
+                storage,
+                Some(dir),
             )
         }
-        None => (builder.memory(), "memory".to_string()),
+        None => (builder.memory(), "memory".to_string(), None),
     };
     let runtime = builder.start().expect("the runtime did not start");
     let handle = runtime.handle();
     println!(
-        "zero-rs {}: {partitions} partitions, storage {storage}",
-        env!("CARGO_PKG_VERSION")
+        "zero-rs {}: {partitions} partitions, bells {}, storage {storage}",
+        env!("CARGO_PKG_VERSION"),
+        on(bell)
     );
 
     // Warm up: threads, caches and the first allocations.
@@ -140,6 +177,39 @@ fn main() {
         println!("{}", h3(addr, clients, keys, duration));
         server.shutdown();
     }
+    if let Some(dir) = &dir {
+        let s = dir.stats();
+        println!(
+            "storage: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs",
+            s.direct_writes,
+            s.paired_writes,
+            s.thread_writes,
+            s.direct_refused,
+            s.rings[RingSetup::Plain as usize],
+            s.rings[RingSetup::Cooperative as usize],
+            s.rings[RingSetup::SingleIssuer as usize],
+            s.rings[RingSetup::Deferred as usize],
+            s.shared_flushes,
+            s.shared_flush_waits,
+        );
+    }
+    let mut sleeps = Sleeps::default();
+    for p in 0..partitions {
+        let s = handle.sleeps(p);
+        sleeps.parked += s.parked;
+        sleeps.naps += s.naps;
+        sleeps.in_ring += s.in_ring;
+        sleeps.rung += s.rung;
+    }
+    println!(
+        "sleeps: {} parked, {} naps while a write was on its way, {} in the log, {} bells rung",
+        sleeps.parked, sleeps.naps, sleeps.in_ring, sleeps.rung
+    );
     drop(handle);
     runtime.shutdown();
+}
+
+/// How a switch is written on the command line.
+fn on(switch: bool) -> &'static str {
+    if switch { "on" } else { "off" }
 }

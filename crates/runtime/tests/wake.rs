@@ -305,9 +305,9 @@ fn uring_here() -> bool {
 /// Deposits from many threads into a runtime on a real directory whose
 /// partitions sleep as long as `SLEEP`: every deposit is counted once, and
 /// no window of them waits for a sleep to end on its own.
-fn deposits_on_a_real_disk(direct_io: bool) {
+fn deposits_on_a_real_disk(direct_io: bool, bell: bool) {
     let root = std::env::temp_dir().join(format!(
-        "zr-wake-deposits-{direct_io}-{}",
+        "zr-wake-deposits-{direct_io}-{bell}-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -317,7 +317,10 @@ fn deposits_on_a_real_disk(direct_io: bool) {
     };
     let runtime = Runtime::builder(Ledger)
         .partitions(4)
-        .configure(|cfg| cfg.max_sleep = SLEEP)
+        .configure(|cfg| {
+            cfg.max_sleep = SLEEP;
+            cfg.bell = bell;
+        })
         .dir_with(&root, options)
         .start()
         .unwrap();
@@ -364,13 +367,21 @@ fn deposits_on_a_real_disk(direct_io: bool) {
         assert_eq!(balance, 1_000);
     }
     let mut in_ring = 0;
+    let mut rung = 0;
     for p in 0..4 {
         let stats = handle.stats(p).wait().unwrap();
         assert!(!stats.stopped);
         assert_eq!(stats.durable, stats.assigned);
         in_ring += handle.sleeps(p).in_ring;
+        rung += handle.sleeps(p).rung;
     }
-    if cfg!(target_os = "linux") && uring_here() {
+    if !bell {
+        assert_eq!(
+            (in_ring, rung),
+            (0, 0),
+            "a partition without a bell slept in its log"
+        );
+    } else if cfg!(target_os = "linux") && uring_here() {
         assert!(in_ring > 0, "no partition slept in its log");
     }
     assert!(runtime.health().is_ok());
@@ -380,10 +391,15 @@ fn deposits_on_a_real_disk(direct_io: bool) {
 
 #[test]
 fn every_deposit_on_a_real_disk_is_counted_once_and_none_waits_for_a_sleep_to_end() {
-    deposits_on_a_real_disk(false);
+    deposits_on_a_real_disk(false, true);
 }
 
 #[test]
 fn every_deposit_written_past_the_page_cache_is_counted_once_and_none_waits_for_a_sleep_to_end() {
-    deposits_on_a_real_disk(true);
+    deposits_on_a_real_disk(true, true);
+}
+
+#[test]
+fn partitions_without_bells_count_every_deposit_once_and_never_sleep_in_their_logs() {
+    deposits_on_a_real_disk(false, false);
 }

@@ -90,8 +90,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
         // Before the log makes its ring on this thread, so that the ring
-        // watches the bell.
-        if let Some(bell) = zr_io::Doorbell::install() {
+        // watches the bell. A thread without one never sleeps in its log.
+        if shared.cfg.bell
+            && let Some(bell) = zr_io::Doorbell::install()
+        {
             let _ = me.bell.set(bell);
         }
         // What the engine recovered shows before the first request.

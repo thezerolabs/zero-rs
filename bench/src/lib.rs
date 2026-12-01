@@ -699,9 +699,14 @@ pub struct Args {
 impl Args {
     /// Reads the program's arguments.
     pub fn parse() -> Args {
+        Args::from_words(std::env::args().skip(1))
+    }
+
+    /// Reads arguments given as words, as a shell splits them.
+    pub fn from_words(args: impl IntoIterator<Item = String>) -> Args {
         let mut pairs = Vec::new();
         let mut words = Vec::new();
-        let mut args = std::env::args().skip(1);
+        let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             if let Some(name) = arg.strip_prefix("--") {
                 let value = args.next().unwrap_or_default();
@@ -731,6 +736,18 @@ impl Args {
             None => default,
         }
     }
+
+    /// Whether `--name` is `on`, or `default` when it is not given. Panics
+    /// on any other value, so that a mistyped option does not run another
+    /// benchmark than the one asked for.
+    pub fn switch(&self, name: &str, default: bool) -> bool {
+        match self.get(name) {
+            None => default,
+            Some("on") => true,
+            Some("off") => false,
+            Some(other) => panic!("--{name} {other}: on or off"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -754,6 +771,35 @@ mod tests {
             assert_eq!(key.as_str(), format!("k{}", i % keys.max(1)));
             assert_eq!(key.as_bytes(), key.as_str().as_bytes());
         }
+    }
+
+    fn args(words: &[&str]) -> Args {
+        Args::from_words(words.iter().map(|w| w.to_string()))
+    }
+
+    #[test]
+    fn a_switch_is_on_or_off_as_given_and_its_default_when_not_given() {
+        let args = args(&[
+            "closed",
+            "--direct-io",
+            "on",
+            "--bell",
+            "off",
+            "--depth",
+            "8",
+        ]);
+        assert_eq!(args.words, ["closed"]);
+        assert!(args.switch("direct-io", false));
+        assert!(!args.switch("bell", true));
+        assert!(args.switch("uring", true));
+        assert!(!args.switch("shared-flush", false));
+        assert_eq!(args.num("depth", 64), 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "--bell yes: on or off")]
+    fn a_switch_that_is_neither_on_nor_off_is_refused() {
+        args(&["--bell", "yes"]).switch("bell", true);
     }
 
     fn balance(handle: &Handle<Ledger>, key: &str) -> u64 {

@@ -35,6 +35,13 @@ pub struct RuntimeConfig {
     pub spin: u32,
     /// The longest a sleeping partition stays asleep without being woken.
     pub max_sleep: Duration,
+    /// Give each partition thread a bell (an eventfd, on Linux), so that a
+    /// partition whose log is writing sleeps in the log until the write
+    /// ends or a sender rings it. Off, the partition naps while the write
+    /// is on its way and sees a sender, or the write's end, after the nap,
+    /// as it did before there were bells. On by default; there are bells on
+    /// Linux only, and a log writes so only with io_uring (DX0606).
+    pub bell: bool,
     /// Pin partition threads to processor cores, partition `i` to core
     /// `first + i`. Works on Linux only.
     pub pin_from: Option<usize>,
@@ -93,6 +100,7 @@ impl Default for RuntimeConfig {
             intake_burst: 1024,
             spin: 2_000,
             max_sleep: Duration::from_millis(50),
+            bell: true,
             pin_from: None,
             snapshot_every: 100_000,
             snapshot_on_shutdown: true,
