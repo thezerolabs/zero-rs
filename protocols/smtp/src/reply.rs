@@ -76,6 +76,8 @@ pub(crate) fn refused(refusal: &Refusal) -> String {
         RefusalCode::BadMessage => ("554 5.7.1 ", "Message not acceptable"),
         RefusalCode::NotFound => ("554 5.7.1 ", "No such destination"),
         RefusalCode::Unsupported => ("554 5.7.1 ", "Not supported"),
+        RefusalCode::NotLeader => ("451 4.3.2 ", "Not the primary, try again later"),
+        RefusalCode::Unknown => ("451 4.3.2 ", "Refused, try again later"),
     };
     if refusal.detail.is_empty() {
         return format!("{head}{label}\r\n");
@@ -244,6 +246,15 @@ mod tests {
         ] {
             let reply = refused(&Refusal::new(code, ""));
             assert!(reply.starts_with(head), "{reply:?}");
+            assert!(well_formed(&reply), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn a_replica_that_is_not_the_primary_and_a_code_from_a_newer_server_get_a_4yz() {
+        for code in [RefusalCode::NotLeader, RefusalCode::Unknown] {
+            let reply = refused(&Refusal::new(code, ""));
+            assert!(reply.starts_with("451 4.3.2 "), "{reply:?}");
             assert!(well_formed(&reply), "{reply:?}");
         }
     }

@@ -34,6 +34,17 @@ pub enum RefusalCode {
     ShuttingDown = 11,
     /// A bug or an unexpected condition inside the server.
     Internal = 12,
+    /// The replica that got the message is not the primary of its
+    /// partition's replication group. [`Refusal::leader`] names the replica
+    /// that is, when it is known. As with `Stopped`, a command that was
+    /// waiting may or may not take effect; sending it again to the primary
+    /// with the same idempotency key says which.
+    NotLeader = 13,
+    /// A code this version does not know, as a decoder sees one from a newer
+    /// peer: decoders take any code they do not know as this one rather than
+    /// fail (DX0502). Nothing in this version refuses with it. Treat it as a
+    /// refusal that may pass later.
+    Unknown = 255,
 }
 
 impl RefusalCode {
@@ -53,8 +64,20 @@ impl RefusalCode {
             10 => Unsupported,
             11 => ShuttingDown,
             12 => Internal,
+            13 => NotLeader,
+            255 => Unknown,
             _ => return None,
         })
+    }
+
+    /// The code for a byte read from the wire: the code itself if this
+    /// version knows it, [`RefusalCode::Unknown`] if not, and `None` for 0,
+    /// which is never a code (DX0502).
+    pub fn from_wire(b: u8) -> Option<RefusalCode> {
+        match b {
+            0 => None,
+            b => Some(RefusalCode::from_u8(b).unwrap_or(RefusalCode::Unknown)),
+        }
     }
 }
 
@@ -68,6 +91,9 @@ pub struct Refusal {
     pub retry_after_ms: u32,
     /// Text for a person. Never parsed.
     pub detail: String,
+    /// For [`RefusalCode::NotLeader`], the replica number of the primary,
+    /// when it is known. `None` for every other code.
+    pub leader: Option<u16>,
 }
 
 impl Refusal {
@@ -77,6 +103,7 @@ impl Refusal {
             code,
             retry_after_ms: 0,
             detail: detail.into(),
+            leader: None,
         }
     }
 
@@ -86,6 +113,18 @@ impl Refusal {
             code: RefusalCode::Overloaded,
             retry_after_ms,
             detail: String::new(),
+            leader: None,
+        }
+    }
+
+    /// A refusal from a replica that is not the primary, naming the replica
+    /// that is, if it is known.
+    pub fn not_leader(leader: Option<u16>, detail: impl Into<String>) -> Refusal {
+        Refusal {
+            code: RefusalCode::NotLeader,
+            retry_after_ms: 0,
+            detail: detail.into(),
+            leader,
         }
     }
 }
@@ -93,6 +132,9 @@ impl Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.code)?;
+        if let Some(leader) = self.leader {
+            write!(f, " (the primary is replica {leader})")?;
+        }
         if !self.detail.is_empty() {
             write!(f, ": {}", self.detail)?;
         }
@@ -145,6 +187,15 @@ pub enum LogError {
     Busy,
     /// The requested position has been released or was never written.
     OutOfRange(Lsn),
+    /// The log's replica stopped being the primary of its replication group
+    /// in `view`. Appends not yet committed have an unknown outcome, as
+    /// after `Stopped`: the next primary may or may not keep them.
+    SteppedDown {
+        /// The view the replica learned of, in which it is not the primary.
+        view: u64,
+        /// The replica number of the primary of that view, if it is known.
+        leader: Option<u16>,
+    },
 }
 
 use crate::ids::Lsn;
@@ -157,6 +208,13 @@ impl fmt::Display for LogError {
             LogError::Stopped => f.write_str("log stopped after an earlier error"),
             LogError::Busy => f.write_str("an append is already in flight"),
             LogError::OutOfRange(lsn) => write!(f, "position {lsn} is not in the log"),
+            LogError::SteppedDown { view, leader } => {
+                write!(f, "no longer the primary, in view {view}")?;
+                match leader {
+                    Some(leader) => write!(f, ", whose primary is replica {leader}"),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -216,3 +274,61 @@ impl fmt::Display for SinkError {
 }
 
 impl std::error::Error for SinkError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_code_is_read_back_from_its_own_byte() {
+        for b in 0..=u8::MAX {
+            if let Some(code) = RefusalCode::from_u8(b) {
+                assert_eq!(code as u8, b);
+                assert_eq!(RefusalCode::from_wire(b), Some(code));
+            }
+        }
+        assert_eq!(RefusalCode::from_u8(13), Some(RefusalCode::NotLeader));
+        assert_eq!(RefusalCode::from_u8(255), Some(RefusalCode::Unknown));
+        assert_eq!(RefusalCode::from_u8(14), None);
+        assert_eq!(RefusalCode::from_u8(0), None);
+    }
+
+    #[test]
+    fn a_code_this_version_does_not_know_is_read_from_the_wire_as_unknown() {
+        for b in 14..255 {
+            assert_eq!(RefusalCode::from_wire(b), Some(RefusalCode::Unknown));
+        }
+        assert_eq!(RefusalCode::from_wire(0), None);
+    }
+
+    #[test]
+    fn only_a_not_leader_refusal_names_a_leader() {
+        let r = Refusal::not_leader(Some(2), "in a view change");
+        assert_eq!(r.code, RefusalCode::NotLeader);
+        assert_eq!(r.leader, Some(2));
+        assert_eq!(
+            r.to_string(),
+            "NotLeader (the primary is replica 2): in a view change"
+        );
+        assert_eq!(Refusal::not_leader(None, "").to_string(), "NotLeader");
+        assert_eq!(Refusal::new(RefusalCode::Stopped, "x").leader, None);
+        assert_eq!(Refusal::overloaded(5).leader, None);
+    }
+
+    #[test]
+    fn a_stepped_down_log_says_which_view_and_primary() {
+        let e = LogError::SteppedDown {
+            view: 7,
+            leader: Some(1),
+        };
+        assert_eq!(
+            e.to_string(),
+            "no longer the primary, in view 7, whose primary is replica 1"
+        );
+        let e = LogError::SteppedDown {
+            view: 8,
+            leader: None,
+        };
+        assert_eq!(e.to_string(), "no longer the primary, in view 8");
+    }
+}

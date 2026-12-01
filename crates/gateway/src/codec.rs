@@ -25,7 +25,10 @@
 //!   6 unsubscribed
 //!   7 push         var+bytes topic, u32 partition, u64 position, var+bytes body
 //!   8 lagged       var+bytes topic, u32 partition, u64 position
-//!   9 refused      u8 code, u32 retry-after ms, var+bytes detail
+//!   9 refused      u8 code, u32 retry-after ms, var+bytes detail, then
+//!                  for code 13 (not leader) a var leader hint: 0 for none,
+//!                  n + 1 for replica n; after a code this version does not
+//!                  know, whatever that code defines, which is skipped
 //!   10 blob stored 32 bytes hash, u64 length
 //!   11 blob        32 bytes hash, u64 length, var+bytes body
 //! ```
@@ -119,6 +122,11 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
             out.push(r.code as u8);
             out.extend_from_slice(&r.retry_after_ms.to_le_bytes());
             put_bytes(out, r.detail.as_bytes());
+            // Only the code that came after zero-rs 0.2 has a field more, so
+            // the other codes keep the bytes they had (DX0501).
+            if r.code == RefusalCode::NotLeader {
+                put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1));
+            }
         }
         Reply::BlobStored { blob } => {
             out.extend_from_slice(&blob.hash);
@@ -292,14 +300,31 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
             }
         }
         9 => {
-            let code = RefusalCode::from_u8(r.u8()?)
-                .ok_or_else(|| CodecError::new("unknown refusal code"))?;
+            let code =
+                RefusalCode::from_wire(r.u8()?).ok_or_else(|| CodecError::new("refusal code 0"))?;
             let retry_after_ms = r.u32()?;
             let detail = String::from_utf8_lossy(&r.bytes()?).into_owned();
+            let leader = match code {
+                RefusalCode::NotLeader => match r.var()? {
+                    0 => None,
+                    n => Some(
+                        u16::try_from(n - 1)
+                            .map_err(|_| CodecError::new("leader hint out of range"))?,
+                    ),
+                },
+                RefusalCode::Unknown => {
+                    // A code from a newer peer may carry fields this version
+                    // cannot read. The refusal is still a refusal (DX0502).
+                    r.at = r.src.len();
+                    None
+                }
+                _ => None,
+            };
             Reply::Refused(Refusal {
                 code,
                 retry_after_ms,
                 detail,
+                leader,
             })
         }
         10 => Reply::BlobStored { blob: r.blob()? },
@@ -378,6 +403,7 @@ mod tests {
                 code: RefusalCode::Overloaded,
                 retry_after_ms: 25,
                 detail: "full".into(),
+                leader: None,
             }),
             Reply::BlobStored { blob },
             Reply::Blob {
@@ -470,5 +496,77 @@ mod tests {
             let _ = decode_message(&b);
             let _ = decode_outbound(&b);
         }
+    }
+
+    fn refused(refusal: Refusal) -> Outbound {
+        Outbound {
+            request: 3,
+            reply: Reply::Refused(refusal),
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_a_code_zero_rs_0_2_knows_keeps_its_bytes() {
+        let mut buf = Vec::new();
+        encode_outbound(
+            &refused(Refusal {
+                code: RefusalCode::Stopped,
+                retry_after_ms: 0x0102_0304,
+                detail: "ab".into(),
+                leader: None,
+            }),
+            &mut buf,
+        );
+        assert_eq!(buf, [9, 3, 2, 4, 3, 2, 1, 2, b'a', b'b']);
+        // A hint on any other code does not reach the wire.
+        let mut other = Vec::new();
+        encode_outbound(
+            &refused(Refusal {
+                code: RefusalCode::Stopped,
+                retry_after_ms: 0x0102_0304,
+                detail: "ab".into(),
+                leader: Some(1),
+            }),
+            &mut other,
+        );
+        assert_eq!(other, buf);
+    }
+
+    #[test]
+    fn a_not_leader_refusal_carries_its_hint() {
+        for leader in [None, Some(0), Some(2), Some(u16::MAX)] {
+            let o = refused(Refusal::not_leader(leader, "view change"));
+            let mut buf = Vec::new();
+            encode_outbound(&o, &mut buf);
+            assert_eq!(buf[2], 13);
+            assert_eq!(decode_outbound(&Bytes::from(buf.clone())).unwrap(), o);
+            for cut in 0..buf.len() {
+                assert!(decode_outbound(&Bytes::copy_from_slice(&buf[..cut])).is_err());
+            }
+            buf.push(0);
+            assert!(decode_outbound(&Bytes::from(buf)).is_err());
+        }
+        let mut buf = vec![9, 3, 13, 0, 0, 0, 0, 0];
+        put_var(&mut buf, u64::from(u16::MAX) + 2);
+        assert!(decode_outbound(&Bytes::from(buf)).is_err());
+    }
+
+    #[test]
+    fn a_refusal_code_this_version_does_not_know_is_decoded_as_unknown() {
+        // As a newer server might send it, with a field this version does
+        // not know after the detail.
+        let buf = vec![9, 3, 99, 7, 0, 0, 0, 2, b'h', b'i', 1, 2, 3];
+        assert_eq!(
+            decode_outbound(&Bytes::from(buf)).unwrap(),
+            refused(Refusal {
+                code: RefusalCode::Unknown,
+                retry_after_ms: 7,
+                detail: "hi".into(),
+                leader: None,
+            })
+        );
+        // Code 0 is never a code.
+        let buf = vec![9, 3, 0, 7, 0, 0, 0, 0];
+        assert!(decode_outbound(&Bytes::from(buf)).is_err());
     }
 }

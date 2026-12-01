@@ -338,13 +338,15 @@ pub fn refusal(code: RefusalCode) -> Refusal {
 }
 
 /// The refusals that may not be given the next time.
-pub const PASSING: [RefusalCode; 6] = [
+pub const PASSING: [RefusalCode; 8] = [
     RefusalCode::Overloaded,
     RefusalCode::Stopped,
     RefusalCode::TooEarly,
     RefusalCode::RateLimited,
     RefusalCode::ShuttingDown,
     RefusalCode::Internal,
+    RefusalCode::NotLeader,
+    RefusalCode::Unknown,
 ];
 
 /// The refusals that would be given every time.

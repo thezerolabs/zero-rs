@@ -91,7 +91,9 @@ impl ClientEvent {
                 let Some((&code, detail)) = frame.body.split_first() else {
                     return Err(FrameError::bad_body("GOAWAY", "no refusal code"));
                 };
-                let Some(code) = RefusalCode::from_u8(code) else {
+                // A code this version does not know is taken as `Unknown`
+                // (DX0502); only 0 is not a code.
+                let Some(code) = RefusalCode::from_wire(code) else {
                     return Err(FrameError::bad_body(
                         "GOAWAY",
                         format!("unknown refusal code {code}"),
@@ -910,10 +912,17 @@ mod tests {
             bad(raw(frame::GOAWAY, b"\x00")),
             ("GOAWAY", "unknown refusal code 0".to_string())
         );
+        // A code this version does not know is a refusal all the same: a
+        // newer server may send one (DX0502).
+        let (events, error, _) = receive_pieces(&[&raw(frame::GOAWAY, b"\x63why")]);
         assert_eq!(
-            bad(raw(frame::GOAWAY, b"\x63why")),
-            ("GOAWAY", "unknown refusal code 99".to_string())
+            events,
+            vec![ClientEvent::GoAway {
+                code: RefusalCode::Unknown,
+                detail: "why".to_string(),
+            }]
         );
+        assert_eq!(error, None);
         assert_eq!(
             bad(raw(frame::GOAWAY, b"\x06\xff\xfe")),
             ("GOAWAY", "detail is not UTF-8".to_string())

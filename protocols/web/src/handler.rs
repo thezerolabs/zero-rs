@@ -327,6 +327,7 @@ fn too_many() -> Refusal {
         code: RefusalCode::Overloaded,
         retry_after_ms: 1000,
         detail: "too many requests are open on this connection".to_string(),
+        leader: None,
     }
 }
 

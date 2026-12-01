@@ -312,6 +312,7 @@ fn a_refusal() {
         code: RefusalCode::Overloaded,
         retry_after_ms: 2500,
         detail: "busy".into(),
+        leader: None,
     };
     s.reply(1, Reply::Refused(refusal));
     let body = "{\"error\":\"overloaded\",\"detail\":\"busy\"}";

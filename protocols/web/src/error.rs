@@ -30,6 +30,8 @@ pub fn refusal_status(code: RefusalCode) -> u16 {
         RefusalCode::Unsupported => 501,
         RefusalCode::ShuttingDown => 503,
         RefusalCode::Internal => 500,
+        RefusalCode::NotLeader => 503,
+        RefusalCode::Unknown => 503,
     }
 }
 
@@ -49,6 +51,8 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
         RefusalCode::Unsupported => "unsupported",
         RefusalCode::ShuttingDown => "shuttingdown",
         RefusalCode::Internal => "internal",
+        RefusalCode::NotLeader => "notleader",
+        RefusalCode::Unknown => "unknown",
     }
 }
 
@@ -68,10 +72,14 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
 /// | `Unsupported` | 501 | |
 /// | `ShuttingDown` | 503 | |
 /// | `Internal` | 500 | |
+/// | `NotLeader` | 503 | `zr-leader` |
+/// | `Unknown` | 503 | |
 ///
 /// `retry-after` is the refusal's retry hint in whole seconds, rounded up
 /// and at least one. `zr-retry-after-ms` is the hint itself. Any other
-/// refusal that carries a hint gets both fields too.
+/// refusal that carries a hint gets both fields too. `zr-leader` is the
+/// replica number of the primary, when a `NotLeader` refusal knows it
+/// (DX0504).
 pub fn refusal_response(refusal: &Refusal) -> HttpResponse {
     let mut response = error_response(
         refusal_status(refusal.code),
@@ -101,6 +109,9 @@ pub fn refusal_response(refusal: &Refusal) -> HttpResponse {
                 .header("zr-retry-after-ms", hint.to_string());
         }
         _ => {}
+    }
+    if let (RefusalCode::NotLeader, Some(leader)) = (refusal.code, refusal.leader) {
+        response = response.header("zr-leader", leader.to_string());
     }
     response
 }
@@ -144,7 +155,7 @@ pub fn json_string(out: &mut String, text: &str) {
 mod tests {
     use super::*;
 
-    const CODES: [(RefusalCode, u16, &str); 12] = [
+    const CODES: [(RefusalCode, u16, &str); 14] = [
         (RefusalCode::Overloaded, 503, "overloaded"),
         (RefusalCode::Stopped, 503, "stopped"),
         (RefusalCode::Unauthorized, 401, "unauthorized"),
@@ -157,6 +168,8 @@ mod tests {
         (RefusalCode::Unsupported, 501, "unsupported"),
         (RefusalCode::ShuttingDown, 503, "shuttingdown"),
         (RefusalCode::Internal, 500, "internal"),
+        (RefusalCode::NotLeader, 503, "notleader"),
+        (RefusalCode::Unknown, 503, "unknown"),
     ];
 
     #[test]
@@ -178,12 +191,36 @@ mod tests {
             );
         }
         // Every code there is has been covered.
-        assert!((1..=12).all(|b| {
+        assert!((1..=13).chain([255]).all(|b| {
             CODES
                 .iter()
                 .any(|(code, ..)| RefusalCode::from_u8(b) == Some(*code))
         }));
-        assert_eq!(RefusalCode::from_u8(13), None);
+        assert_eq!(RefusalCode::from_u8(14), None);
+    }
+
+    #[test]
+    fn a_not_leader_refusal_names_the_primary_when_it_knows_it() {
+        let response = refusal_response(&Refusal::not_leader(Some(2), "view change"));
+        assert_eq!(response.status, 503);
+        assert_eq!(response.headers.get_str("zr-leader"), Some("2"));
+        assert_eq!(response.headers.get_str("retry-after"), None);
+        let response = refusal_response(&Refusal::not_leader(None, "view change"));
+        assert_eq!(response.status, 503);
+        assert_eq!(response.headers.get_str("zr-leader"), None);
+        // A hint on another code is not shown.
+        let mut stopped = Refusal::new(RefusalCode::Stopped, "x");
+        stopped.leader = Some(1);
+        assert_eq!(
+            refusal_response(&stopped).headers.get_str("zr-leader"),
+            None
+        );
+        // A retry hint is shown as for any refusal.
+        let mut hinted = Refusal::not_leader(Some(0), "");
+        hinted.retry_after_ms = 1500;
+        let response = refusal_response(&hinted);
+        assert_eq!(response.headers.get_str("retry-after"), Some("2"));
+        assert_eq!(response.headers.get_str("zr-leader"), Some("0"));
     }
 
     #[test]

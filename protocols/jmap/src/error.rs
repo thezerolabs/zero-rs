@@ -78,7 +78,9 @@ impl MethodError {
             | RefusalCode::Stopped
             | RefusalCode::ShuttingDown
             | RefusalCode::RateLimited
-            | RefusalCode::TooEarly => "serverUnavailable",
+            | RefusalCode::TooEarly
+            | RefusalCode::NotLeader
+            | RefusalCode::Unknown => "serverUnavailable",
             RefusalCode::Unauthorized | RefusalCode::Forbidden => "forbidden",
             RefusalCode::TooLarge => "requestTooLarge",
             RefusalCode::NotFound | RefusalCode::Unsupported => "unknownMethod",
@@ -167,6 +169,14 @@ mod tests {
             arguments,
             json!({"type": "serverFail", "description": "it said \"no\"\n"})
         );
+    }
+
+    #[test]
+    fn a_replica_that_is_not_the_primary_is_unavailable() {
+        for code in [RefusalCode::NotLeader, RefusalCode::Unknown] {
+            let error = MethodError::refused(code, "why");
+            assert_eq!(error, MethodError::new("serverUnavailable", "why"));
+        }
     }
 
     #[test]
