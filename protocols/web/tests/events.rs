@@ -94,6 +94,48 @@ fn a_subscription_is_streamed_as_events() {
 }
 
 #[test]
+fn a_client_that_reconnects_resumes_after_the_last_event_it_got() {
+    let mut f = Fixture::plain();
+    let request = with(subscribe_to("room"), &[("last-event-id", "0:7")]);
+    assert!(f.request(1, request).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "room").with_after(at(0, 7))]
+    );
+    let response = head(f.reply(1, Reply::Subscribed { position: at(0, 7) }), 1);
+    assert_eq!(response.status, 200);
+    // What it missed comes first, then what is published from now on, each
+    // with its own id for the next time it reconnects.
+    assert_eq!(
+        events(f.reply(1, push(8, b"missed")), 1),
+        ("id: 0:8\nevent: push\ndata: missed\n\n".to_string(), false)
+    );
+    assert_eq!(
+        events(f.reply(1, push(12, b"live")), 1),
+        ("id: 0:12\nevent: push\ndata: live\n\n".to_string(), false)
+    );
+
+    // An id the log no longer holds ends the stream at once.
+    let mut f = Fixture::plain();
+    let request = with(subscribe_to("room"), &[("last-event-id", "0:1")]);
+    assert!(f.request(2, request).is_empty());
+    assert_eq!(
+        f.gateway.take(),
+        vec![Message::subscribe(1, "room").with_after(at(0, 1))]
+    );
+    head(f.reply(1, Reply::Subscribed { position: at(0, 1) }), 2);
+    let lagged = Reply::Lagged {
+        topic: Bytes::from_static(b"room"),
+        position: at(0, 40),
+    };
+    assert_eq!(
+        events(f.reply(1, lagged), 2),
+        ("event: lagged\ndata: 0:40\n\n".to_string(), true)
+    );
+    assert!(f.is_idle());
+}
+
+#[test]
 fn a_body_that_is_not_text_is_sent_in_base64() {
     let mut f = Fixture::plain();
     streaming(&mut f, 1, 1);

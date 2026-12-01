@@ -55,9 +55,13 @@
 //!   by the end of the tunnel at once, without waiting for the client's
 //!   Close in return.
 //! * An event stream ends after a `lagged` event, or after a `refused`
-//!   event if the gateway ends the subscription with a refusal. There is no
-//!   resuming from `Last-Event-ID`: a client subscribes again and reads the
-//!   state it missed.
+//!   event if the gateway ends the subscription with a refusal.
+//! * A subscription resumes from `Last-Event-ID`, which a browser sends on
+//!   its own when it reconnects: what was published after that event comes
+//!   first, read from the log, then the live items. A subscription whose
+//!   events the log no longer holds ends at once with `lagged`; the client
+//!   then reads the state again and subscribes after its position, with
+//!   `after`, from a new event source so that the old id is not sent again.
 //! * Until the handler has been told the time once, `next_timeout` answers
 //!   zero, which asks the framing layer to call `tick` as soon as it can.
 //! * Tables are ordered maps, so that what the handler sends does not depend

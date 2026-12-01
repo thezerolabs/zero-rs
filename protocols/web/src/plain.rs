@@ -25,7 +25,12 @@
 //! * for a command, an idempotency key in `idempotency-key` (see
 //!   [`idem_key`]);
 //! * for a query, `after=<partition>:<lsn>`, to be answered only once that
-//!   position has been applied.
+//!   position has been applied;
+//! * for a subscription, `after=<partition>:<lsn>`, or a `last-event-id`
+//!   header field with the id of the last event received, to get first
+//!   every item published for the key after that position, read from the
+//!   log. When both are there, `last-event-id` is the one used: a client
+//!   that reconnects sends it with the newest id it has.
 //!
 //! Replies become responses like this:
 //!
@@ -344,7 +349,33 @@ fn subscribe(request: &HttpRequest) -> Result<Message, HttpResponse> {
     let Some(key) = routing_key(request) else {
         return Err(bad_request("a subscription needs a key"));
     };
-    Ok(Message::subscribe(0, key).with_credential(bearer_token(&request.headers)))
+    let mut message = Message::subscribe(0, key).with_credential(bearer_token(&request.headers));
+    message.after = resume_after(request)?;
+    Ok(message)
+}
+
+/// The position a subscription catches up from, if it asks for one: the id
+/// in `last-event-id`, or else the `after` query parameter.
+///
+/// A client that reconnects sends the id of the last event it got in
+/// `last-event-id`, along with the address it first opened, `after` and
+/// all. The id is the newer of the two, so it wins.
+fn resume_after(request: &HttpRequest) -> Result<Option<Position>, HttpResponse> {
+    if let Some(id) = request.headers.get("last-event-id") {
+        return match parse_position(id.trim_ascii()) {
+            Some(position) => Ok(Some(position)),
+            None => Err(bad_request(
+                "last-event-id must be the id of an event: <partition>:<lsn>",
+            )),
+        };
+    }
+    match request.query_param("after") {
+        Some(after) => match parse_position(&after) {
+            Some(position) => Ok(Some(position)),
+            None => Err(bad_request("after must be <partition>:<lsn>")),
+        },
+        None => Ok(None),
+    }
 }
 
 /// The routing key of a request: the `key` query parameter, or else the
@@ -839,6 +870,58 @@ mod tests {
         let response = responded(wrong);
         assert_eq!(response.status, 406);
         assert!(body_text(&response).starts_with("{\"error\":\"notacceptable\""));
+    }
+
+    #[test]
+    fn a_subscription_resumes_after_the_last_event_id_or_else_after_the_parameter() {
+        let events = |request: HttpRequest| match start(request) {
+            Step::Events { message } => message,
+            other => panic!("expected an event stream, got {}", describe(&other)),
+        };
+        let at = |partition, lsn| Position {
+            partition,
+            lsn: Lsn(lsn),
+        };
+
+        let message = events(request("GET", "/sub?key=room-9&after=3:42"));
+        assert_eq!(
+            message,
+            Message::subscribe(0, "room-9").with_after(at(3, 42))
+        );
+
+        // A browser that reconnects sends the address it opened, and the id of
+        // the last event it got, which is newer.
+        let reconnect = with(
+            request("GET", "/sub?key=room-9&after=3:42"),
+            &[("last-event-id", "3:57")],
+        );
+        assert_eq!(events(reconnect).after, Some(at(3, 57)));
+        let reconnect = with(
+            request("GET", "/sub?key=room-9"),
+            &[("last-event-id", " 0:7 ")],
+        );
+        assert_eq!(events(reconnect).after, Some(at(0, 7)));
+        assert_eq!(events(request("GET", "/sub?key=room-9")).after, None);
+
+        for id in ["", "7", "x:1", "1:2:3", "1:-2"] {
+            let response = responded(with(
+                request("GET", "/sub?key=room-9&after=3:42"),
+                &[("last-event-id", id)],
+            ));
+            assert_eq!(response.status, 400, "{id:?}");
+            assert_eq!(
+                body_text(&response),
+                "{\"error\":\"badmessage\",\"detail\":\"last-event-id must be the id of an event: <partition>:<lsn>\"}"
+            );
+        }
+        for after in ["", "7", "x:1"] {
+            let response = responded(request("GET", &format!("/sub?key=room-9&after={after}")));
+            assert_eq!(response.status, 400, "{after:?}");
+            assert_eq!(
+                body_text(&response),
+                "{\"error\":\"badmessage\",\"detail\":\"after must be <partition>:<lsn>\"}"
+            );
+        }
     }
 
     #[test]
