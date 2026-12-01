@@ -960,6 +960,7 @@ mod tests {
                 "byte {i}"
             );
         }
+        assert!(matches!(peek_frame(&[0u8; 32], Format::V1), Peek::End));
     }
 
     #[test]
