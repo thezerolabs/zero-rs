@@ -2234,6 +2234,33 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_that_panics_during_a_store_leaves_no_temporary_file() {
+        let disk = disk();
+        let dir = disk.dir("b");
+        let mut store = FileBlobStore::new(dir.clone()).unwrap();
+        let mut worker = store.handle().unwrap();
+        let died = std::thread::spawn(move || {
+            let id = worker.begin().unwrap();
+            worker.write(id, &pattern(100_000, 41)).unwrap();
+            if worker.open_writes() == 1 {
+                // The worker dies here, with the blob half stored.
+                std::panic::resume_unwind(Box::new("the worker failed"));
+            }
+        })
+        .join();
+        assert!(died.is_err());
+        assert_eq!(store.open_writes(), 0);
+        store.sweep(Timestamp(0), 16).unwrap();
+        assert_eq!(
+            dir.list().unwrap(),
+            Vec::<String>::new(),
+            "what the worker was writing is gone after one sweep"
+        );
+        let blob = put(&mut store, b"the store carries on");
+        assert_eq!(get(&store, &blob), b"the store carries on");
+    }
+
+    #[test]
     fn a_failed_finish_stops_the_store() {
         let disk = disk();
         let dir = disk.dir("b");

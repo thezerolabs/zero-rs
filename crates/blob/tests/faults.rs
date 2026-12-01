@@ -1429,6 +1429,35 @@ fn chunks_in_the_wrong_place_are_reported() {
     expect_whole(&disk, &blob, &content, "the true file again");
 }
 
+/// The file of `blob` with the first byte of chunk `index` of its content
+/// changed and the checksum of that chunk worked out again, as someone
+/// would write it on purpose. Returns the file and the content it holds.
+fn forged(blob: &BlobRef, content: &[u8], index: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut other = content.to_vec();
+    other[index * CHUNK] ^= 0x55;
+    (file_of(blob, &other), other)
+}
+
+#[test]
+fn a_chunk_altered_with_its_checksum_worked_out_again_is_not_read_as_the_blob() {
+    let disk = disk(21);
+    for content in samples() {
+        let blob = ref_of(&content);
+        for index in 0..content.len().div_ceil(CHUNK) {
+            let what = format!("blob of {} bytes, chunk {index} forged", content.len());
+            let (file, _) = forged(&blob, &content, index);
+            plant(&*disk.dir(&shard_of(&blob)), &name_of(&blob), &file);
+            let store = open_on(&disk);
+            let read = read_all(&store, &blob);
+            assert!(
+                matches!(read, Err(StoreError::Corrupt(_))),
+                "{what}: reading it returned {:?}",
+                read.map(|bytes| bytes.len())
+            );
+        }
+    }
+}
+
 /// A way of damaging the file of a blob, and what to call it.
 type Damage<'a> = (&'a str, &'a dyn Fn(&SimDisk));
 
