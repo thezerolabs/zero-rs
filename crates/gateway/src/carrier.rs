@@ -102,6 +102,22 @@ pub trait Dispatch {
         self.submit(message)
     }
 
+    /// Judges a message as [`Dispatch::submit`] would, and routes nothing.
+    ///
+    /// For a protocol whose client says who it is before it sends
+    /// anything, as MQTT does with CONNECT and SMTP with AUTH. The carrier
+    /// makes a message that carries the credential, under a name it
+    /// reserves for the purpose, and learns here whether the gateway's size
+    /// limits and check slots let it through. Every check runs, as for any
+    /// message, so one that counts or that decides by name sees it too.
+    ///
+    /// Nothing is queued, nothing is counted as waiting for an answer and
+    /// no reply comes: a refusal is returned here, and `Ok` says only that
+    /// no limit and no check said no. The connection's bookkeeping and the
+    /// early-data rule are not applied, since nothing is sent on. The
+    /// messages that follow are judged one by one all the same (DX11604).
+    fn judge(&mut self, message: Message) -> Result<(), Refusal>;
+
     /// Stores `data` as a blob. `ask` says who asks: a message made with
     /// [`Message::store_blob`] that carries the request's id, credential and
     /// early-data mark. The gateway's limits, bookkeeping and check slots

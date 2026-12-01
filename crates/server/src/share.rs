@@ -42,6 +42,10 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
         self.gate.submit_shared(message, shared)
     }
 
+    fn judge(&mut self, message: Message) -> Result<(), Refusal> {
+        self.gate.judge(message)
+    }
+
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
         self.gate.store_blob(ask, data)
     }
@@ -92,6 +96,11 @@ mod tests {
             Err(Refusal::new(RefusalCode::Overloaded, "from the gateway"))
         }
 
+        fn judge(&mut self, _message: Message) -> Result<(), Refusal> {
+            self.calls.push("judge");
+            Err(Refusal::new(RefusalCode::Unauthorized, "judged"))
+        }
+
         fn store_blob(&mut self, _ask: Message, _data: Bytes) -> Result<(), Refusal> {
             self.calls.push("store_blob");
             Ok(())
@@ -130,6 +139,7 @@ mod tests {
         // called `submit`.
         let refused = gate.submit_shared(message(), &mut SharedCredential::new(Bytes::new()));
         assert_eq!(refused.unwrap_err().detail, "from the gateway");
+        assert_eq!(gate.judge(message()).unwrap_err().detail, "judged");
         assert!(gate.store_blob(message(), Bytes::new()).is_ok());
         let blob = BlobRef {
             hash: [0; 32],
@@ -149,6 +159,7 @@ mod tests {
             [
                 "submit",
                 "submit_shared",
+                "judge",
                 "store_blob",
                 "load_blob",
                 "drop_subscription"

@@ -707,6 +707,41 @@ impl<B: Backend> Gateway<B> {
         }
         Ok((ask.request, ask.tenant))
     }
+
+    /// Runs the size limits and the checks for a message that is judged
+    /// and not sent on: no bookkeeping, nothing queued (DX11604).
+    fn judged(&mut self, state: &ConnState, mut message: Message) -> Result<(), Refusal> {
+        if state.closed {
+            return Err(Refusal::new(
+                RefusalCode::BadMessage,
+                "the connection is closed",
+            ));
+        }
+        let limits = &self.limits;
+        let (max_name, max_key, max_payload, max_credential) = (
+            limits.max_name,
+            limits.max_key,
+            limits.max_payload,
+            limits.max_credential,
+        );
+        self.refuse_size("name", message.name.len(), max_name)?;
+        self.refuse_size("key", message.key.len(), max_key)?;
+        self.refuse_size("payload", message.payload.len(), max_payload)?;
+        self.refuse_size("credential", message.credential.len(), max_credential)?;
+        // Only a check may say who sent the message.
+        message.principal = Bytes::new();
+        message.tenant = Bytes::new();
+        let ctx = CheckCtx {
+            conn: &state.info,
+            now: self.now,
+            wall: self.wall,
+        };
+        if let Verdict::Refuse(refusal) = self.checks.run(&mut message, &ctx) {
+            self.stats.checks += 1;
+            return Err(refusal);
+        }
+        Ok(())
+    }
 }
 
 /// One connection's view of the gateway: what its carrier is given as
@@ -801,5 +836,9 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
 
     fn budget(&self) -> &Budget {
         &self.gateway.budget
+    }
+
+    fn judge(&mut self, message: Message) -> Result<(), Refusal> {
+        self.gateway.judged(self.state, message)
     }
 }

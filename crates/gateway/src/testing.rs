@@ -456,6 +456,9 @@ impl Connection for MemConn {
 pub struct Recorder {
     /// Messages submitted and not refused, in order.
     pub messages: Vec<Message>,
+    /// Messages handed over to be judged and not refused, in order. They
+    /// are not among `messages`: nothing is routed for them.
+    pub judged: Vec<Message>,
     /// Blobs handed over to be stored.
     pub stored: Vec<(RequestId, Bytes)>,
     /// Blobs asked for.
@@ -490,6 +493,14 @@ impl Dispatch for Recorder {
             return Err(r);
         }
         self.messages.push(message);
+        Ok(())
+    }
+
+    fn judge(&mut self, message: Message) -> Result<(), Refusal> {
+        if let Some(r) = self.refuse.pop_front() {
+            return Err(r);
+        }
+        self.judged.push(message);
         Ok(())
     }
 
