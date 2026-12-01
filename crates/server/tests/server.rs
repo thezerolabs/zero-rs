@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Protocol, Refused, Server, TlsSettings};
+use zero_rs_server::{Protocol, Refused, Server, ServerHealth, TlsSettings};
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
 use zr_core::BlobStore;
@@ -1797,6 +1797,87 @@ fn the_content_of_a_refused_mail_is_swept_after_its_expiry_and_an_accepted_mails
         other => panic!("{other:?}"),
     }
     assert_eq!(runtime.health().missing_blobs, 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// A check that panics on a message named `boom`, after it has written down
+/// which edge it runs on, counted from one.
+struct Boom(Arc<AtomicUsize>, usize);
+
+impl Check for Boom {
+    fn name(&self) -> &'static str {
+        "boom"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        if message.name == b"boom"[..] {
+            self.0.store(self.1 + 1, Ordering::SeqCst);
+            panic!("the check cannot bear a message named boom");
+        }
+        Verdict::Pass
+    }
+}
+
+/// Sends the request whose check panics, and sees that it gets no answer:
+/// the edge's thread unwinds, and its connections close with it.
+fn send_boom(addr: SocketAddr) {
+    let mut stream = connect(addr);
+    stream
+        .write_all(request("POST", "/c/boom?key=a", "1").as_bytes())
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+}
+
+/// The server's health once it names an edge that has died, or as it is
+/// after a few seconds when it names none.
+fn health_once_an_edge_is_dead(server: &Server) -> ServerHealth {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.health().dead.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.health()
+}
+
+#[test]
+fn an_edge_that_panics_is_named_in_the_servers_health() {
+    let runtime = runtime(1);
+    let died = Arc::new(AtomicUsize::new(0));
+    let shared = died.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .checks(move |edge| {
+            Checks::new().with(Slot::Authenticate, Box::new(Boom(shared.clone(), edge)))
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    assert_eq!(http(addr, "POST", "/c/deposit?key=a", "1").status, 200);
+    assert!(server.health().is_ok(), "{:?}", server.health());
+
+    send_boom(addr);
+    assert_eq!(died.load(Ordering::SeqCst), 1);
+    // It was the only edge, and its listener went with it: the port takes
+    // no connection any more, while the process runs on.
+    wait_for("the port to stop answering", || {
+        TcpStream::connect(addr).is_err()
+    });
+
+    // The server knows that the edge died, and why.
+    let health = health_once_an_edge_is_dead(&server);
+    assert!(
+        !health.is_ok() && health.dead.len() == 1,
+        "the only edge has died and the port takes no connection, and the server's health says \
+         nothing of it: {health:?}"
+    );
+    let (edge, reason) = &health.dead[0];
+    assert_eq!(*edge, 0);
+    assert!(
+        reason.contains("the check cannot bear a message named boom"),
+        "{reason}"
+    );
     server.shutdown();
     runtime.shutdown();
 }

@@ -15,6 +15,9 @@ pub(crate) struct EdgeHealth {
     /// The UDP sockets whose reads keep failing: the place of each one's
     /// listener in the configuration, and the last error.
     pub(crate) udp: Vec<(usize, String)>,
+    /// Why its thread ended, if it ended in any other way than by the
+    /// server stopping. It is written for the edge once its thread is over.
+    pub(crate) dead: Option<String>,
 }
 
 /// How a server's own threads are doing: what [`Server::health`] gives.
@@ -34,12 +37,18 @@ pub struct ServerHealth {
     ///
     /// [`ServerConfig::listeners`]: crate::ServerConfig::listeners
     pub udp: Vec<(usize, usize, String)>,
+    /// The edge threads that have died, each with why: a panic's message,
+    /// or the error of a poll that failed. A dead edge is not started
+    /// again. The connections it held are closed and its listeners with
+    /// them.
+    pub dead: Vec<(usize, String)>,
 }
 
 impl ServerHealth {
-    /// Whether no UDP socket's reads keep failing.
+    /// Whether every edge thread is alive and no UDP socket's reads keep
+    /// failing.
     pub fn is_ok(&self) -> bool {
-        self.udp.is_empty()
+        self.udp.is_empty() && self.dead.is_empty()
     }
 
     /// Reads what every edge last wrote of itself.
@@ -54,6 +63,9 @@ impl ServerHealth {
             let said = slot.lock().unwrap_or_else(PoisonError::into_inner);
             for (listener, error) in &said.udp {
                 health.udp.push((edge, *listener, error.clone()));
+            }
+            if let Some(reason) = &said.dead {
+                health.dead.push((edge, reason.clone()));
             }
         }
         health
@@ -200,7 +212,7 @@ mod tests {
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
             edges: 3,
-            udp: Vec::new(),
+            ..ServerHealth::default()
         };
         assert_eq!(
             health_json(&serving(), &server),
@@ -217,6 +229,7 @@ mod tests {
                 (0, 1, "no \"buffer\" space".to_string()),
                 (1, 1, "gone".to_string()),
             ],
+            dead: Vec::new(),
         };
         assert!(!server.is_ok());
         let body = health_json(&serving(), &server);
@@ -242,7 +255,7 @@ mod tests {
             ServerHealth::read(&edges),
             ServerHealth {
                 edges: 3,
-                udp: Vec::new()
+                ..ServerHealth::default()
             }
         );
         edges[2].lock().unwrap().udp.push((4, "late".to_string()));

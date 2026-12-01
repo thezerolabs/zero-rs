@@ -393,6 +393,12 @@ impl<A: App> Edge<A> {
             if slept {
                 self.gateway.backend().port.awake();
             }
+            #[cfg(test)]
+            let polled = if self.shared.faults.poll_fails.swap(false, Ordering::Relaxed) {
+                Err(io::Error::other("a fault the test set"))
+            } else {
+                polled
+            };
             if let Err(e) = polled
                 && e.kind() != io::ErrorKind::Interrupted
             {

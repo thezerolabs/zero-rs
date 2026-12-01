@@ -131,3 +131,45 @@ fn a_udp_socket_whose_every_read_fails_costs_a_few_reads_a_turn_and_shows_in_the
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn an_edge_whose_poll_fails_is_named_in_the_servers_health() {
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    assert!(healthz(addr).starts_with("HTTP/1.1 200 "));
+    assert!(server.health().is_ok(), "{:?}", server.health());
+
+    // The edge's next poll fails. An edge with nothing to do comes back
+    // from its poll within a tenth of a second.
+    let faults = server.faults();
+    faults.poll_fails.store(true, Ordering::Relaxed);
+    wait_for("the edge's poll to fail", || {
+        !faults.poll_fails.load(Ordering::Relaxed)
+    });
+    // It was the only edge, and its listener went with it: the port takes
+    // no connection any more, while the process runs on.
+    wait_for("the port to stop answering", || {
+        TcpStream::connect(addr).is_err()
+    });
+
+    // The server knows that the edge ended, and why.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.health().dead.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let health = server.health();
+    assert!(
+        !health.is_ok() && health.dead.len() == 1,
+        "the only edge has ended and the port takes no connection, and the server's health says \
+         nothing of it: {health:?}"
+    );
+    let (edge, reason) = &health.dead[0];
+    assert_eq!(*edge, 0);
+    assert!(reason.contains("a fault the test set"), "{reason}");
+    server.shutdown();
+    runtime.shutdown();
+}

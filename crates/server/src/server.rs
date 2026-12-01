@@ -73,6 +73,8 @@ pub(crate) struct Faults {
     pub(crate) udp_reads_failed: std::sync::atomic::AtomicU64,
     /// How many turns the edges' loops have made.
     pub(crate) turns: std::sync::atomic::AtomicU64,
+    /// When set, the next poll of an edge fails, and that edge clears it.
+    pub(crate) poll_fails: AtomicBool,
 }
 
 impl Shared {
