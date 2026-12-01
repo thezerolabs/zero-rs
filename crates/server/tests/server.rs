@@ -2013,3 +2013,107 @@ fn a_server_set_to_stop_when_an_edge_dies_stops_every_edge() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// A request for the server's health of about a thousand bytes, so that a
+/// few thousand of them fill every buffer between a client and the server.
+fn padded_ask() -> Vec<u8> {
+    let fill = "a".repeat(960);
+    format!("GET /healthz HTTP/1.1\r\nhost: test\r\nx-fill: {fill}\r\n\r\n").into_bytes()
+}
+
+/// Sends request after request for `/healthz` on one connection and reads
+/// no answer, until `full` says so or the socket has taken no byte for a
+/// second, which is how it looks once every buffer between the two ends is
+/// full. Returns the connection and how many bytes the socket took.
+fn ask_and_read_nothing(addr: SocketAddr, mut full: impl FnMut() -> bool) -> (TcpStream, usize) {
+    let ask = padded_ask();
+    let batch = ask.repeat(16);
+    let mut stream = connect(addr);
+    stream.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut written = 0;
+    let mut moved = Instant::now();
+    while !full() && moved.elapsed() < Duration::from_secs(1) {
+        assert!(Instant::now() < deadline, "the connection never filled");
+        // Always the next bytes of the same run of requests.
+        match stream.write(&batch[written % ask.len()..]) {
+            Ok(n) => {
+                written += n;
+                moved = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("the connection failed: {e}"),
+        }
+    }
+    stream.set_nonblocking(false).unwrap();
+    (stream, written)
+}
+
+/// Sends what is left of the request the socket took a part of, asks once
+/// more and for the connection to be closed, and reads every answer.
+/// Returns how many requests went out in all and how many answers of 200
+/// came back.
+fn read_every_answer(mut stream: TcpStream, written: usize) -> (usize, usize) {
+    let ask = padded_ask();
+    let mut rest = ask[written % ask.len()..].to_vec();
+    if rest.len() == ask.len() {
+        rest.clear();
+    }
+    rest.extend_from_slice(b"GET /healthz HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n");
+    let sent = written.div_ceil(ask.len()) + 1;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let answers = std::thread::scope(|scope| {
+        // The answers are read while the rest is written: the server takes
+        // no more requests until the client takes answers.
+        let reading = scope.spawn(move || {
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap();
+            all
+        });
+        stream.write_all(&rest).unwrap();
+        reading.join().unwrap()
+    });
+    let ok = b"HTTP/1.1 200 ";
+    let answered = answers
+        .windows(ok.len())
+        .filter(|at| *at == &ok[..])
+        .count();
+    (sent, answered)
+}
+
+#[test]
+fn what_a_link_holds_for_a_client_that_does_not_read_is_counted_against_the_budget() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let send = server.config().link.send;
+    assert_eq!(server.memory_held(), 0);
+
+    // A client asks and asks and reads no answer. The answers fill its
+    // socket and then the send queue of its connection's link, and that
+    // queue is memory of the server's like any other.
+    let (stream, written) = ask_and_read_nothing(addr, || server.memory_held() >= send);
+    let held = server.memory_held();
+    assert!(
+        held >= send,
+        "the client took no answer until the send queue of its connection, {send} bytes, was \
+         full, and the budget counts {held} bytes held"
+    );
+
+    // Once the client reads, every request it sent is answered, and the
+    // bytes come back as the queues empty.
+    let (sent, answered) = read_every_answer(stream, written);
+    assert_eq!(answered, sent);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
