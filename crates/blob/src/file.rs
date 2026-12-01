@@ -154,17 +154,22 @@
 //! another thread to use at the same time. The handles share the store's
 //! limits, the numbering of writes and the stop described under Failures. A
 //! write belongs to the handle that began it, and each handle keeps its own
-//! file open for reading. A finish gives a name in a subdirectory and syncs
-//! the subdirectory while no other handle looks a blob up there, so no
-//! handle reports a blob before its name is durable. When two handles
-//! finish the same content at once, both return its name and it is stored
-//! once.
+//! file open for reading. A finish gives a name in a subdirectory and then
+//! syncs the subdirectory, and until that sync has ended no handle looks a
+//! blob up by that name, so no handle reports a blob before its name is
+//! durable. The other names in the subdirectory are looked up meanwhile.
+//! The syncs of one subdirectory come one after another, and a finish
+//! whose name a sync begun after it was given has covered does not sync
+//! again. When two handles finish the same content at once, both return
+//! its name and it is stored once.
 //!
 //! A handle that is dropped removes the files of its writes in progress,
 //! as `abort` does, unless the store has stopped. A finish that a panic cut
 //! short leaves its file until the store is opened again, because its first
 //! name is what tells the next opening that a finish may have been cut
-//! short.
+//! short. If the panic came after the finish gave the blob its name and
+//! before the sync of the subdirectory ended, the store stops, because
+//! nothing can vouch for that name any more.
 //!
 //! # Failures
 //!
@@ -177,7 +182,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -606,17 +611,88 @@ impl Staged {
     }
 }
 
+/// The names given in one subdirectory.
+#[derive(Default)]
+struct Names {
+    /// How many names have been given in it.
+    given: u64,
+    /// The names given there whose sync has not ended. A blob is not looked
+    /// up by one of these: see [`Shared::names_for`].
+    unsynced: HashSet<BlobRef>,
+}
+
+/// The names one handle has given in a subdirectory and that still wait
+/// for the subdirectory's sync. When it is dropped they stop waiting,
+/// whatever became of the sync; and unless the sync succeeded the store is
+/// stopped by then, here if nowhere else, as when the handle panics in
+/// between: the names may never have been synced.
+struct Unsynced<'a> {
+    shared: &'a Shared,
+    index: usize,
+    names: Vec<BlobRef>,
+    /// Whether a sync that covers the names has succeeded.
+    durable: bool,
+}
+
+impl<'a> Unsynced<'a> {
+    fn none(shared: &'a Shared, index: usize) -> Unsynced<'a> {
+        Unsynced {
+            shared,
+            index,
+            names: Vec::new(),
+            durable: false,
+        }
+    }
+
+    /// Syncs the subdirectory for the names entered, the last of which
+    /// made the count of names given there `upto`. Called with the names
+    /// of the subdirectory not held.
+    fn sync(&mut self, upto: u64) -> Result<(), PublishError> {
+        self.shared.sync_names(self.index, upto)?;
+        self.durable = true;
+        Ok(())
+    }
+}
+
+impl Drop for Unsynced<'_> {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        if !self.durable {
+            // Before the names can be looked up.
+            self.shared.stop();
+        }
+        let mut names = self.shared.names_write(self.index);
+        for name in &self.names {
+            names.unsynced.remove(name);
+        }
+        drop(names);
+        // With the mutex held, so that a handle about to wait is not missed.
+        let _waiting = self.shared.naming();
+        self.shared.named.notify_all();
+    }
+}
+
 /// What the handles onto one store share.
 struct Shared {
     root: Arc<dyn Dir>,
     /// The subdirectories `00` to `ff`, by first byte of the hash.
     shards: Vec<Arc<dyn Dir>>,
-    /// For each subdirectory, how many names have been given in it. A finish
-    /// holds it for writing from before it gives a name until the
-    /// subdirectory is synced, and a blob is looked up by name while it is
-    /// held for reading, so that no handle finds a name before it is
-    /// durable.
-    names: Vec<RwLock<u64>>,
+    /// For each subdirectory, the names given in it. A finish holds it for
+    /// writing while it gives a name, and enters the name as waiting for
+    /// the subdirectory's sync; a blob is looked up by name while it is
+    /// held for reading and the name is not waiting, so that no handle
+    /// finds a name before it is durable (DX20004).
+    names: Vec<RwLock<Names>>,
+    /// For each subdirectory, how many of the names given in it the last
+    /// sync that succeeded covers. Held across every sync of the
+    /// subdirectory, so that they come one after another.
+    synced: Vec<Mutex<u64>>,
+    /// Held to wait for a name's sync to end, and to signal `named`.
+    naming: Mutex<()>,
+    /// Signalled whenever names stop waiting for their sync.
+    named: Condvar,
     config: BlobConfig,
     next_id: AtomicU64,
     /// The writes in progress, on every handle.
@@ -653,12 +729,68 @@ impl Shared {
         self.failed.store(true, Ordering::SeqCst);
     }
 
-    fn names_read(&self, index: usize) -> RwLockReadGuard<'_, u64> {
+    fn names_read(&self, index: usize) -> RwLockReadGuard<'_, Names> {
         self.names[index].read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn names_write(&self, index: usize) -> RwLockWriteGuard<'_, u64> {
+    fn names_write(&self, index: usize) -> RwLockWriteGuard<'_, Names> {
         self.names[index].write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn naming(&self) -> MutexGuard<'_, ()> {
+        self.naming.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds the names of subdirectory `index` for reading, once `name` is
+    /// not waiting for the subdirectory's sync there: it was never given,
+    /// or the sync that followed has ended. Every lookup of a blob by name
+    /// goes through this, so a name it finds is durable unless the store
+    /// has stopped, which the caller checks with the names held.
+    fn names_for(&self, index: usize, name: &BlobRef) -> RwLockReadGuard<'_, Names> {
+        loop {
+            let names = self.names_read(index);
+            if !names.unsynced.contains(name) {
+                return names;
+            }
+            drop(names);
+            let waiting = self.naming();
+            // Looked at again with the mutex held: the handle that ends
+            // the wait takes the name off first and the mutex after, so
+            // its signal is not missed.
+            let still = self.names_read(index).unsynced.contains(name);
+            if still {
+                drop(self.named.wait(waiting).unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    }
+
+    /// Syncs subdirectory `index`, unless a sync that succeeded covers its
+    /// first `upto` names already. The syncs of one subdirectory come one
+    /// after another, and none is trusted once the store has stopped: a
+    /// file system reports a directory it could not write once, to one
+    /// sync, and a later sync that succeeds says nothing about a name
+    /// given before the failure.
+    fn sync_names(&self, index: usize, upto: u64) -> Result<(), PublishError> {
+        let mut synced = self.synced[index].lock().unwrap_or_else(|e| e.into_inner());
+        if self.failed() {
+            return Err(PublishError::Stopped);
+        }
+        if *synced >= upto {
+            return Ok(());
+        }
+        // Every name given before the sync begins is covered by it.
+        let given = self.names_read(index).given;
+        match self.shards[index].sync() {
+            Ok(()) => {
+                *synced = given;
+                Ok(())
+            }
+            Err(e) => {
+                // Before the next sync of the subdirectory can begin.
+                self.stop();
+                Err(e.into())
+            }
+        }
     }
 
     fn staged(&self) -> MutexGuard<'_, Staged> {
@@ -718,15 +850,15 @@ impl Shared {
     }
 
     /// Gives the file `from`, in the store's directory, the name of `blob`
-    /// in its subdirectory, over what `found` says is there, and syncs the
-    /// subdirectory. `names` is the count of that subdirectory, held for
-    /// writing.
+    /// in its subdirectory, over what `found` says is there. The name is
+    /// not durable until the subdirectory is synced. `names` is the names
+    /// of that subdirectory, held for writing.
     fn give_name(
         &self,
         blob: &BlobRef,
         from: &str,
         found: &Found,
-        names: &mut u64,
+        names: &mut Names,
     ) -> io::Result<()> {
         let shard = &*self.shards[blob.hash[0] as usize];
         let name = blob_name(blob);
@@ -740,14 +872,14 @@ impl Shared {
             shard.rename(INCOMING, &name)?;
             self.replaced.fetch_add(1, Ordering::SeqCst);
         }
-        *names += 1;
-        shard.sync()
+        names.given += 1;
+        Ok(())
     }
 
     /// Whether `blob` is kept for good: whether its final name is there.
     fn in_place(&self, blob: &BlobRef) -> io::Result<bool> {
         let index = blob.hash[0] as usize;
-        let _names = self.names_read(index);
+        let _names = self.names_for(index, blob);
         self.shards[index].exists(&blob_name(blob))
     }
 }
@@ -862,7 +994,10 @@ impl FileBlobStore {
         Ok(FileBlobStore::with(Arc::new(Shared {
             root: dir,
             shards,
-            names: (0..SHARDS).map(|_| RwLock::new(0)).collect(),
+            names: (0..SHARDS).map(|_| RwLock::new(Names::default())).collect(),
+            synced: (0..SHARDS).map(|_| Mutex::new(0)).collect(),
+            naming: Mutex::new(()),
+            named: Condvar::new(),
             config,
             next_id: AtomicU64::new(1),
             open_writes: AtomicUsize::new(0),
@@ -973,14 +1108,14 @@ impl FileBlobStore {
         let index = name.hash[0] as usize;
         let file_name = blob_name(name);
         let (file, given) = {
-            let names = shared.names_read(index);
+            let names = shared.names_for(index, name);
             if shared.failed() {
                 return Err(PublishError::Stopped);
             }
             if !shared.shards[index].exists(&file_name)? {
-                return Ok((Found::Nothing, *names));
+                return Ok((Found::Nothing, names.given));
             }
-            (shared.shards[index].open(&file_name), *names)
+            (shared.shards[index].open(&file_name), names.given)
         };
         // The file is open, so it is read through without holding up the
         // lookups in its subdirectory. A name given there meanwhile shows in
@@ -1044,19 +1179,31 @@ impl FileBlobStore {
         let shared = self.shared.clone();
         let index = name.hash[0] as usize;
         loop {
+            // Declared before the names are held, so that it is dropped
+            // after them.
+            let mut unsynced = Unsynced::none(&shared, index);
             let mut names = shared.names_write(index);
             if shared.failed() {
                 return Err(PublishError::Stopped);
             }
-            if *names == given {
+            if names.given == given {
                 // No name has been given in the subdirectory since the look,
-                // so what it found is still there.
+                // so what it found is still there. The name is entered as
+                // waiting for its sync before it is given, so that a handle
+                // that dies in between leaves no name that passes for
+                // durable.
+                names.unsynced.insert(*name);
+                unsynced.names.push(*name);
                 if let Err(e) = shared.give_name(name, from, &found, &mut names) {
                     // Before another finish can give a name there.
                     shared.stop();
                     return Err(e.into());
                 }
-                return Ok(());
+                let upto = names.given;
+                drop(names);
+                // The subdirectory is synced with its names free for
+                // others to look up and to give (DX20004).
+                return unsynced.sync(upto);
             }
             drop(names);
             // Another finish has given a name there, perhaps this one.
@@ -1289,9 +1436,9 @@ impl FileBlobStore {
         let index = name.hash[0] as usize;
         let file_name = blob_name(name);
         let in_place = || {
-            // No finish is giving a name in the subdirectory meanwhile, so a
-            // name found is durable.
-            let _names = shared.names_read(index);
+            // The name is not waiting for the sync of its subdirectory, so
+            // if it is found it is durable.
+            let _names = shared.names_for(index, name);
             if vouch && shared.failed() {
                 return Err(stopped());
             }
@@ -1439,33 +1586,60 @@ impl FileBlobStore {
         for group in claimed.chunk_by(|a, b| blobs[a.0].hash[0] == blobs[b.0].hash[0]) {
             let index = blobs[group[0].0].hash[0] as usize;
             let shard = &*shared.shards[index];
-            let mut names = shared.names_write(index);
+            // Declared before the names are held, so that it is dropped
+            // after them.
+            let mut unsynced = Unsynced::none(shared, index);
+            let mut names = loop {
+                let names = shared.names_write(index);
+                // A name of the group that another handle gave and that
+                // still waits for its sync is waited for: found in place
+                // now, it would pass for durable.
+                let waiting = group
+                    .iter()
+                    .map(|&(at, _)| &blobs[at])
+                    .find(|blob| names.unsynced.contains(blob));
+                match waiting {
+                    None => break names,
+                    Some(blob) => {
+                        drop(names);
+                        drop(shared.names_for(index, blob));
+                    }
+                }
+            };
             if shared.failed() {
                 return Err(stopped());
             }
             let linked = (|| {
-                let mut linked = false;
                 for &(at, expires) in group {
                     let blob = &blobs[at];
                     let file_name = blob_name(blob);
-                    // A copy kept for good already stays as it is. Another
-                    // handle that gave it its name synced it before it let
-                    // go of the count.
+                    // A copy kept for good already stays as it is: the
+                    // sync that followed its name has ended.
                     if !shard.exists(&file_name)? {
+                        names.unsynced.insert(*blob);
+                        unsynced.names.push(*blob);
                         shared.root.link_into(
                             &staged_name(expires, blob),
                             &shard_name(blob),
                             &file_name,
                         )?;
-                        *names += 1;
-                        linked = true;
+                        names.given += 1;
                     }
                 }
-                if linked { shard.sync() } else { Ok(()) }
+                Ok::<(), io::Error>(())
             })();
             if let Err(e) = linked {
                 shared.stop();
                 return Err(e.into());
+            }
+            let upto = names.given;
+            drop(names);
+            if !unsynced.names.is_empty() {
+                match unsynced.sync(upto) {
+                    Ok(()) => {}
+                    Err(PublishError::Io(e)) => return Err(e.into()),
+                    Err(_) => return Err(stopped()),
+                }
             }
         }
         for &(at, expires) in claimed.iter() {
@@ -1945,6 +2119,8 @@ impl BlobStore for FileBlobStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
     use zr_base::Rng;
     use zr_io::{SimClock, SimDisk};
 
@@ -2455,14 +2631,20 @@ mod tests {
     }
 
     /// A directory whose `remove` fails while `stuck` is set, and that
-    /// counts how often it is listed and how often the files opened in it
-    /// and in its subdirectories are read from.
+    /// counts how often it is listed, how often the files opened in it and
+    /// in its subdirectories are read from, and how often its
+    /// subdirectories are synced. With a gate, every sync of a subdirectory
+    /// waits there to be told how it ends.
     #[derive(Clone)]
     struct Watched {
         inner: Arc<dyn Dir>,
         stuck: Arc<AtomicBool>,
         lists: Arc<AtomicU64>,
         reads: Arc<AtomicU64>,
+        /// Whether this is one of the subdirectories.
+        below: bool,
+        syncs_below: Arc<AtomicU64>,
+        gate: Option<Arc<Gate>>,
     }
 
     impl Watched {
@@ -2472,7 +2654,75 @@ mod tests {
                 stuck: Arc::new(AtomicBool::new(false)),
                 lists: Arc::new(AtomicU64::new(0)),
                 reads: Arc::new(AtomicU64::new(0)),
+                below: false,
+                syncs_below: Arc::new(AtomicU64::new(0)),
+                gate: None,
             }
+        }
+
+        /// Over `inner`, with a gate, and the test's end of the gate.
+        fn gated(inner: Arc<dyn Dir>) -> (Watched, Gatekeeper) {
+            let (arrive, arrived) = mpsc::channel();
+            let (verdicts, verdict) = mpsc::channel();
+            let mut watched = Watched::over(inner);
+            watched.gate = Some(Arc::new(Gate {
+                arrive: Mutex::new(arrive),
+                verdict: Mutex::new(verdict),
+            }));
+            let keeper = Gatekeeper {
+                arrived,
+                verdicts,
+                syncs: watched.syncs_below.clone(),
+            };
+            (watched, keeper)
+        }
+    }
+
+    /// How a sync that waits at a [`Gate`] ends.
+    enum Verdict {
+        /// The directory is synced.
+        Pass,
+        /// The sync fails, and the directory is not synced.
+        Fail,
+        /// The thread that asked for the sync panics.
+        Panic,
+    }
+
+    /// Where the syncs of the subdirectories wait to be told how they end.
+    struct Gate {
+        arrive: Mutex<mpsc::Sender<()>>,
+        verdict: Mutex<mpsc::Receiver<Verdict>>,
+    }
+
+    /// The test's end of a [`Gate`].
+    struct Gatekeeper {
+        arrived: mpsc::Receiver<()>,
+        verdicts: mpsc::Sender<Verdict>,
+        syncs: Arc<AtomicU64>,
+    }
+
+    impl Gatekeeper {
+        /// Waits for a sync to arrive at the gate.
+        fn arrival(&self) {
+            self.arrived
+                .recv_timeout(WAIT)
+                .expect("a sync of a subdirectory arrives");
+        }
+
+        /// Whether a sync arrives at the gate soon.
+        fn arrives_soon(&self) -> bool {
+            self.arrived.recv_timeout(SOON).is_ok()
+        }
+
+        /// Tells the sync that waits at the gate, or the next to arrive,
+        /// how it ends.
+        fn end(&self, verdict: Verdict) {
+            self.verdicts.send(verdict).expect("the gate is there");
+        }
+
+        /// How many syncs of a subdirectory have been asked for.
+        fn syncs(&self) -> u64 {
+            self.syncs.load(Ordering::SeqCst)
         }
     }
 
@@ -2549,12 +2799,39 @@ mod tests {
         }
 
         fn sync(&self) -> io::Result<()> {
+            if self.below {
+                self.syncs_below.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.gate {
+                    gate.arrive
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .send(())
+                        .expect("the test is there");
+                    let told = gate
+                        .verdict
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv()
+                        .expect("the test says how the sync ends");
+                    match told {
+                        Verdict::Pass => {}
+                        Verdict::Fail => {
+                            return Err(io::Error::other("the directory could not be synced"));
+                        }
+                        // Without the message a panic prints.
+                        Verdict::Panic => std::panic::resume_unwind(Box::new(
+                            "the thread died in the sync of the directory",
+                        )),
+                    }
+                }
+            }
             self.inner.sync()
         }
 
         fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
             Ok(Arc::new(Watched {
                 inner: self.inner.subdir(name)?,
+                below: true,
                 ..self.clone()
             }))
         }
@@ -2922,6 +3199,379 @@ mod tests {
     fn sorted(mut names: Vec<String>) -> Vec<String> {
         names.sort();
         names
+    }
+
+    /// How long a test waits for what must happen.
+    const WAIT: Duration = Duration::from_secs(30);
+    /// How long a test waits to see that something has not happened yet.
+    const SOON: Duration = Duration::from_millis(200);
+
+    /// Runs `f` on another thread, and gives where its result arrives.
+    fn on_a_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(f());
+        });
+        result
+    }
+
+    /// Stores `content` through a new handle onto `store`, on another
+    /// thread.
+    fn store_on_a_thread(
+        store: &FileBlobStore,
+        content: &[u8],
+    ) -> mpsc::Receiver<Result<BlobRef, StoreError>> {
+        let mut handle = store.handle().expect("a handle");
+        let content = content.to_vec();
+        on_a_thread(move || {
+            let id = handle.begin()?;
+            handle.write(id, &content)?;
+            handle.finish(id)
+        })
+    }
+
+    /// Asks a new handle onto `store`, on another thread, whether the store
+    /// holds `blob`.
+    fn ask_on_a_thread(
+        store: &FileBlobStore,
+        blob: &BlobRef,
+    ) -> mpsc::Receiver<Result<bool, StoreError>> {
+        let handle = store.handle().expect("a handle");
+        let blob = *blob;
+        on_a_thread(move || handle.contains(&blob))
+    }
+
+    /// Whether nothing has arrived yet where the result of a thread will.
+    fn still_waiting<T>(result: &mpsc::Receiver<T>) -> bool {
+        matches!(
+            result.recv_timeout(SOON),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    /// Waits until `f` holds.
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !f() {
+            assert!(start.elapsed() < WAIT, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `count` contents whose blobs fall in one subdirectory, each with the
+    /// name of its blob.
+    fn in_one_subdirectory(count: usize) -> Vec<(Vec<u8>, BlobRef)> {
+        let mut found: Vec<(Vec<u8>, BlobRef)> = Vec::new();
+        for i in 0u32.. {
+            let content = format!("content number {i}").into_bytes();
+            let blob = content_ref(&content);
+            if found
+                .first()
+                .is_none_or(|(_, first)| first.hash[0] == blob.hash[0])
+            {
+                found.push((content, blob));
+                if found.len() == count {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// A store on a new disk whose subdirectories are synced through a
+    /// gate.
+    fn gated() -> (SimDisk, FileBlobStore, Gatekeeper) {
+        let disk = disk();
+        let (watched, gate) = Watched::gated(disk.dir("b"));
+        let store = FileBlobStore::new(Arc::new(watched)).unwrap();
+        (disk, store, gate)
+    }
+
+    #[test]
+    fn blobs_are_looked_up_and_stored_while_another_name_in_their_subdirectory_is_synced() {
+        let (disk, mut store, gate) = gated();
+        let blobs = in_one_subdirectory(3);
+        let (first, second, third) = (&blobs[0], &blobs[1], &blobs[2]);
+        let shard = disk.dir(&shard_path(&first.1));
+
+        gate.end(Verdict::Pass);
+        assert_eq!(put(&mut store, &first.0), first.1);
+        gate.arrival();
+
+        // The second blob has its name, and the sync of the subdirectory
+        // is held up.
+        let storing = store_on_a_thread(&store, &second.0);
+        gate.arrival();
+        assert!(shard.exists(&blob_name(&second.1)).unwrap());
+
+        // Meanwhile the first blob is found and read.
+        let reader = store.handle().unwrap();
+        let blob = first.1;
+        let read = on_a_thread(move || (reader.contains(&blob).unwrap(), get(&reader, &blob)));
+        assert_eq!(
+            read.recv_timeout(WAIT)
+                .expect("a blob is looked up while another name is synced"),
+            (true, first.0.clone())
+        );
+
+        // A third blob is given its name, and waits for a sync of its own.
+        let also_storing = store_on_a_thread(&store, &third.0);
+        eventually("a name is given while another name is synced", || {
+            shard.exists(&blob_name(&third.1)).unwrap()
+        });
+
+        // The second blob is not found before its sync has ended, by a
+        // handle that asks for it or by one that stores it again.
+        let asking = ask_on_a_thread(&store, &second.1);
+        let again = store_on_a_thread(&store, &second.0);
+        assert!(
+            still_waiting(&asking),
+            "a name is not found before its sync has ended"
+        );
+        assert!(still_waiting(&again));
+        assert!(still_waiting(&storing));
+        assert!(still_waiting(&also_storing));
+        assert_eq!(disk.durable_names(&shard_path(&first.1)).len(), 1);
+
+        gate.end(Verdict::Pass);
+        assert_eq!(storing.recv_timeout(WAIT).unwrap().unwrap(), second.1);
+        assert!(asking.recv_timeout(WAIT).unwrap().unwrap());
+        assert_eq!(again.recv_timeout(WAIT).unwrap().unwrap(), second.1);
+
+        // The third name was given after that sync began, so it is synced
+        // again before the blob is reported.
+        gate.arrival();
+        assert!(still_waiting(&also_storing));
+        gate.end(Verdict::Pass);
+        assert_eq!(also_storing.recv_timeout(WAIT).unwrap().unwrap(), third.1);
+        assert_eq!(gate.syncs(), 3);
+        assert!(!gate.arrives_soon());
+        for (content, blob) in &blobs {
+            assert_eq!(get(&store, blob), *content);
+        }
+        let mut left = disk.dir("b").list().unwrap();
+        left.retain(|name| is_write_name(name));
+        assert_eq!(left, Vec::<String>::new());
+    }
+
+    #[test]
+    fn finishes_that_wait_for_a_sync_of_their_subdirectory_share_the_next_one() {
+        let (disk, store, gate) = gated();
+        let blobs = in_one_subdirectory(3);
+        let path = shard_path(&blobs[0].1);
+        let shard = disk.dir(&path);
+
+        let first = store_on_a_thread(&store, &blobs[0].0);
+        gate.arrival();
+        let second = store_on_a_thread(&store, &blobs[1].0);
+        let third = store_on_a_thread(&store, &blobs[2].0);
+        eventually("two names are given while another is synced", || {
+            shard.exists(&blob_name(&blobs[1].1)).unwrap()
+                && shard.exists(&blob_name(&blobs[2].1)).unwrap()
+        });
+        assert_eq!(disk.durable_names(&path), Vec::<String>::new());
+
+        gate.end(Verdict::Pass);
+        assert_eq!(first.recv_timeout(WAIT).unwrap().unwrap(), blobs[0].1);
+
+        // One sync, begun after both names were given, covers both.
+        gate.arrival();
+        assert!(still_waiting(&second));
+        assert!(still_waiting(&third));
+        gate.end(Verdict::Pass);
+        assert_eq!(second.recv_timeout(WAIT).unwrap().unwrap(), blobs[1].1);
+        assert_eq!(third.recv_timeout(WAIT).unwrap().unwrap(), blobs[2].1);
+        assert_eq!(
+            gate.syncs(),
+            2,
+            "the subdirectory is synced twice for three names"
+        );
+        assert!(!gate.arrives_soon());
+        let mut durable = disk.durable_names(&path);
+        durable.sort();
+        let mut names: Vec<String> = blobs.iter().map(|(_, blob)| blob_name(blob)).collect();
+        names.sort();
+        assert_eq!(durable, names, "each name was durable when it was reported");
+
+        // And they are there after a crash.
+        drop(store);
+        disk.crash();
+        let store = FileBlobStore::new(disk.dir("b")).unwrap();
+        for (content, blob) in &blobs {
+            assert!(store.contains(blob).unwrap());
+            assert_eq!(get(&store, blob), *content);
+        }
+    }
+
+    #[test]
+    fn a_finish_does_not_trust_a_sync_that_follows_one_that_failed() {
+        let (disk, mut store, gate) = gated();
+        let blobs = in_one_subdirectory(2);
+        let path = shard_path(&blobs[0].1);
+        let shard = disk.dir(&path);
+
+        let first = store_on_a_thread(&store, &blobs[0].0);
+        gate.arrival();
+        let second = store_on_a_thread(&store, &blobs[1].0);
+        eventually("a name is given while another is synced", || {
+            shard.exists(&blob_name(&blobs[1].1)).unwrap()
+        });
+        let asking = ask_on_a_thread(&store, &blobs[0].1);
+        assert!(still_waiting(&asking));
+
+        // The directory could not be synced. A file system says so once:
+        // a sync of it that came next could succeed, and would say nothing
+        // of the second name.
+        gate.end(Verdict::Fail);
+        assert!(matches!(
+            first.recv_timeout(WAIT).unwrap(),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(
+            second.recv_timeout(WAIT).unwrap(),
+            Err(StoreError::Io(_))
+        ));
+        assert!(
+            matches!(asking.recv_timeout(WAIT).unwrap(), Err(StoreError::Io(_))),
+            "a name whose sync failed is not reported"
+        );
+        assert!(store.is_failed());
+        assert_eq!(
+            gate.syncs(),
+            1,
+            "no sync is asked for after one that failed"
+        );
+        assert!(!gate.arrives_soon());
+        assert_eq!(disk.durable_names(&path), Vec::<String>::new());
+        assert!(matches!(store.begin(), Err(StoreError::Io(_))));
+
+        // The first names stay, for the next opening to see that the
+        // finishes may have been cut short.
+        let mut left = disk.dir("b").list().unwrap();
+        left.retain(|name| is_write_name(name));
+        left.sort();
+        assert_eq!(left, vec![write_name(1), write_name(2)]);
+
+        drop(store);
+        disk.crash();
+        let store = FileBlobStore::new(disk.dir("b")).unwrap();
+        for (content, blob) in &blobs {
+            if store.contains(blob).unwrap() {
+                assert_eq!(get(&store, blob), *content);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finish_that_dies_before_its_name_is_synced_stops_the_store() {
+        let (disk, mut store, gate) = gated();
+        let blobs = in_one_subdirectory(2);
+        let path = shard_path(&blobs[0].1);
+
+        let first = store_on_a_thread(&store, &blobs[0].0);
+        gate.arrival();
+        let asking = ask_on_a_thread(&store, &blobs[0].1);
+        let second = store_on_a_thread(&store, &blobs[1].0);
+        eventually("a name is given while another is synced", || {
+            disk.dir(&path).exists(&blob_name(&blobs[1].1)).unwrap()
+        });
+        assert!(still_waiting(&asking));
+
+        gate.end(Verdict::Panic);
+        assert!(
+            matches!(
+                first.recv_timeout(WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ),
+            "the thread of the finish died"
+        );
+        assert!(
+            matches!(asking.recv_timeout(WAIT).unwrap(), Err(StoreError::Io(_))),
+            "a name that may never have been synced is not reported"
+        );
+        assert!(matches!(
+            second.recv_timeout(WAIT).unwrap(),
+            Err(StoreError::Io(_))
+        ));
+        assert!(store.is_failed());
+        assert_eq!(gate.syncs(), 1);
+        assert!(matches!(store.begin(), Err(StoreError::Io(_))));
+        assert!(matches!(
+            store.contains(&blobs[0].1),
+            Err(StoreError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn a_pin_waits_for_the_sync_of_a_name_another_handle_gave() {
+        let (disk, mut store, gate) = gated();
+        let content = b"staged, then stored for good while it is pinned".to_vec();
+        let blob = stage(&mut store, b"", &content, 100).unwrap();
+        assert_eq!(
+            gate.syncs(),
+            0,
+            "a staged blob has no name in a subdirectory"
+        );
+
+        // Another handle stores the same content for good: it has its
+        // name, and the sync of the subdirectory is held up.
+        let storing = store_on_a_thread(&store, &content);
+        gate.arrival();
+
+        let mut pinner = store.handle().unwrap();
+        let pinning = on_a_thread(move || {
+            let mut out = Vec::new();
+            pinner.pin(&[blob], &mut out).map(|()| out)
+        });
+        assert!(
+            still_waiting(&pinning),
+            "a pin does not report a name before its sync has ended"
+        );
+
+        gate.end(Verdict::Pass);
+        assert_eq!(storing.recv_timeout(WAIT).unwrap().unwrap(), blob);
+        assert_eq!(
+            pinning.recv_timeout(WAIT).unwrap().unwrap(),
+            vec![BlobPin::Pinned]
+        );
+        assert_eq!(gate.syncs(), 1, "the name was there, so the pin gave none");
+        assert_eq!(store.staged(), (0, 0));
+        assert_eq!(
+            disk.durable_names(&shard_path(&blob)),
+            vec![blob_name(&blob)]
+        );
+        assert_eq!(get(&store, &blob), content);
+    }
+
+    #[test]
+    fn a_pin_reports_no_name_whose_sync_failed_on_another_handle() {
+        let (_disk, mut store, gate) = gated();
+        let content = b"staged, then stored for good while it is pinned".to_vec();
+        let blob = stage(&mut store, b"", &content, 100).unwrap();
+        let storing = store_on_a_thread(&store, &content);
+        gate.arrival();
+        let mut pinner = store.handle().unwrap();
+        let pinning = on_a_thread(move || {
+            let mut out = Vec::new();
+            pinner.pin(&[blob], &mut out).map(|()| out)
+        });
+        assert!(still_waiting(&pinning));
+
+        gate.end(Verdict::Fail);
+        assert!(matches!(
+            storing.recv_timeout(WAIT).unwrap(),
+            Err(StoreError::Io(_))
+        ));
+        assert!(matches!(
+            pinning.recv_timeout(WAIT).unwrap(),
+            Err(StoreError::Io(_))
+        ));
+        assert_eq!(gate.syncs(), 1);
+        assert_eq!(
+            store.staged(),
+            (1, content.len() as u64),
+            "the blob stays staged when its pin fails"
+        );
     }
 
     #[test]
