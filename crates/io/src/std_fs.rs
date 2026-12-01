@@ -643,7 +643,7 @@ struct Job {
 }
 
 struct Worker {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     done: mpsc::Receiver<(IoBuf, io::Result<()>)>,
     handle: Option<JoinHandle<()>>,
 }
@@ -682,8 +682,12 @@ impl StdFile {
 
     fn worker(&mut self) -> io::Result<&Worker> {
         if self.worker.is_none() {
-            let (jobs, job_rx) = mpsc::channel::<Job>();
-            let (done_tx, done) = mpsc::channel();
+            // A file has one write on its way at most, so each channel holds
+            // one message at most and no send waits. Bounded, a channel makes
+            // its slot once; unbounded, it took a new block every 31
+            // messages (D489).
+            let (jobs, job_rx) = mpsc::sync_channel::<Job>(1);
+            let (done_tx, done) = mpsc::sync_channel(1);
             let file = self.file.clone();
             let mode = self.mode;
             let flush = self.flush.clone();
