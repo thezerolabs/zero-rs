@@ -383,9 +383,9 @@ impl PeerLinks for NetLinks {
     }
 }
 
-#[test]
-fn a_query_whose_answer_panics_after_it_waited_for_its_group_gets_one_answer() {
-    let gate = Arc::new(Gate::default());
+/// A group of three replicas with one partition, and which of them is its
+/// primary.
+fn group_of_three(gate: &Arc<Gate>) -> (Vec<Runtime<Brittle>>, usize) {
     let net = Net::new(3);
     let nodes: Vec<Runtime<Brittle>> = (0..3)
         .map(|me| {
@@ -413,6 +413,13 @@ fn a_query_whose_answer_panics_after_it_waited_for_its_group_gets_one_answer() {
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     };
+    (nodes, primary)
+}
+
+#[test]
+fn a_query_whose_answer_panics_after_it_waited_for_its_group_gets_one_answer() {
+    let gate = Arc::new(Gate::default());
+    let (nodes, primary) = group_of_three(&gate);
 
     // The primary of a group of three asks its backups whether it still
     // leads before it answers a query, so the application is asked on a
@@ -433,13 +440,66 @@ fn a_query_whose_answer_panics_after_it_waited_for_its_group_gets_one_answer() {
     let Outcome::Refused(refusal) = given[0] else {
         panic!("the application answered nothing: {seen:?}");
     };
-    assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+    // A query changes nothing, so the query that panicked is refused alone
+    // and the partition goes on.
+    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
     assert!(
         refusal.detail.contains("seventeen cannot be answered"),
         "{}",
         refusal.detail
     );
     let later = answers(&seen, 1, 2);
+    assert_eq!(later.len(), 1, "{seen:?}");
+    assert!(matches!(later[0], Outcome::Accepted { .. }), "{seen:?}");
+    assert_eq!(port.outstanding(), 0);
+    assert!(nodes[primary].health().stopped.is_empty());
+    for node in nodes {
+        node.shutdown();
+    }
+}
+
+#[test]
+fn a_query_that_waits_for_its_group_when_a_command_panics_gets_one_answer() {
+    let gate = Arc::new(Gate::default());
+    let (nodes, primary) = group_of_three(&gate);
+
+    let mut port = nodes[primary].edge(|| {}).unwrap();
+    let mut seen = Seen::new();
+    // A subscriber, so that what is decided for the key is published.
+    port.subscribe(1, 1, "k").unwrap();
+    until_answered(&mut port, &mut seen, 1, 1);
+    // A query, which waits for the backups to say that the primary still
+    // leads, and right behind it a command whose fact cannot be published.
+    port.query(1, 2, Origin::key("k"), None, 1).unwrap();
+    port.command(1, 3, Origin::key("k"), None, UNPUBLISHED)
+        .unwrap();
+    until_answered(&mut port, &mut seen, 1, 3);
+    // One more request: whatever the partition had for the two, the
+    // answer to the query among it, has come out before its answer.
+    port.command(1, 4, Origin::key("k"), None, 1).unwrap();
+    until_answered(&mut port, &mut seen, 1, 4);
+
+    let given = answers(&seen, 1, 3);
+    assert_eq!(given.len(), 1, "one request, one answer: {seen:?}");
+    let refusal = given[0].refusal().expect("nothing was published");
+    assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+    // The query is answered once: refused with the partition, unless the
+    // backups had answered before the command was taken.
+    let waited = answers(&seen, 1, 2);
+    assert_eq!(waited.len(), 1, "one request, one answer: {seen:?}");
+    match waited[0] {
+        Outcome::Answer { .. } => {}
+        Outcome::Refused(refusal) => {
+            assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+            assert!(
+                refusal.detail.contains("nineteen cannot be published"),
+                "{}",
+                refusal.detail
+            );
+        }
+        other => panic!("not an answer to a query: {other:?}"),
+    }
+    let later = answers(&seen, 1, 4);
     assert_eq!(later.len(), 1, "{seen:?}");
     assert!(
         later[0]

@@ -1,7 +1,9 @@
 //! The partition state machine.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -404,6 +406,17 @@ pub struct EngineStats {
     pub stopped: bool,
 }
 
+/// What a panic said, for whoever is refused because of it.
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Class {
     /// The outcome of a request. Counted against `max_waiting`.
@@ -478,6 +491,10 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     /// `Stopped` that gives the reason, or, after a step-down, a
     /// `NotLeader` that names the primary.
     stopped: Option<Refusal>,
+    /// Set while a call that runs the application or the hooks is under
+    /// way. A call that panics never clears it, and the engine is poisoned
+    /// from then on (DX11230).
+    inside: bool,
     facts: Vec<A::Fact>,
     record: Vec<u8>,
     reply: Vec<u8>,
@@ -593,6 +610,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             starting: VecDeque::new(),
             over: Vec::new(),
             stopped: None,
+            inside: false,
             facts: Vec::new(),
             record: Vec::new(),
             reply: Vec::new(),
@@ -663,6 +681,38 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.stopped.as_ref().map(|refusal| refusal.detail.as_str())
     }
 
+    /// Whether the application or a hook panicked inside a call on this
+    /// engine: while it decided a command, applied or published its facts,
+    /// or ran for a timer or after a commit. What such a call left behind
+    /// cannot be trusted: the state may hold part of a record.
+    ///
+    /// A poisoned engine decides nothing more and answers nothing from its
+    /// state. Its next call, whichever it is, stops it with
+    /// [`POISONED`](crate::POISONED) as the reason, as [`Engine::halt`]
+    /// would, unless its driver has halted it with a reason of its own by
+    /// then. From then on it behaves as any stopped engine: requests are
+    /// refused `Stopped` with the reason, [`Engine::close`] and
+    /// [`Engine::reader`] fail, and what was held comes out of
+    /// [`Engine::next_outcome`], refused where it rested on records that are
+    /// not durable. The functions that only say what is, such as
+    /// [`Engine::state`] and [`Engine::stats`], still answer, so a driver
+    /// that reads the state asks here first.
+    ///
+    /// A panic in a query does not poison the engine: see
+    /// [`Engine::query`].
+    pub fn is_poisoned(&self) -> bool {
+        self.inside
+    }
+
+    /// Stops the engine if an earlier call into the application never
+    /// returned. First thing in every call that takes or gives anything
+    /// (DX11230).
+    fn check(&mut self) {
+        if self.inside && self.stopped.is_none() {
+            self.stop(crate::POISONED.to_string());
+        }
+    }
+
     /// Stops the engine because its replica is no longer the primary of the
     /// partition's replication group, as a failed append would stop it,
     /// except that what is refused is refused `NotLeader`, naming `leader`,
@@ -709,6 +759,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// idle and has not stopped (D201). The engine is to be given nothing
     /// afterwards: an append would fail and stop it.
     pub fn close(&mut self) -> Result<(), LogError> {
+        self.check();
         if self.stopped.is_some() {
             return Err(LogError::Stopped);
         }
@@ -727,6 +778,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// `timeout` has passed; without one, parks the thread for `timeout` or
     /// until it is unparked. Then [`Engine::tick`] collects what there is.
     pub fn wait(&mut self, timeout: std::time::Duration) {
+        self.check();
         if self.flying.is_some() {
             self.log.wait_append(timeout);
         } else {
@@ -754,6 +806,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// commands, from now on: for a driver that takes no more messages, as
     /// in a shutdown.
     pub fn stop_gathering(&mut self) {
+        self.check();
         self.gather.end();
     }
 
@@ -781,8 +834,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
-    /// A reader of the log for another thread.
+    /// A reader of the log for another thread. A poisoned engine gives
+    /// none ([`Engine::is_poisoned`]).
     pub fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        if self.inside {
+            return Err(LogError::Stopped);
+        }
         self.log.reader()
     }
 
@@ -805,6 +862,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Gives the engine the time. Time never goes backwards: an earlier time
     /// than the last is ignored, so the times on records only increase.
     pub fn set_time(&mut self, now: Timestamp) {
+        self.check();
         self.gather.clock_behind(now < self.now);
         if now > self.now {
             self.now = now;
@@ -815,7 +873,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// The outcome is `Accepted`, `Rejected` or `Refused`, and comes out of
     /// [`Engine::next_outcome`] once it may be released.
+    ///
+    /// If the application or a hook panics in here, the engine is poisoned
+    /// ([`Engine::is_poisoned`]).
     pub fn command(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+    ) {
+        self.check();
+        // A poisoned engine is stopped by now, and stays poisoned: the
+        // call below refuses the command and runs nothing of the
+        // application's.
+        let poisoned = self.inside;
+        self.inside = true;
+        self.decide(token, caller, idem, command);
+        self.inside = poisoned;
+    }
+
+    fn decide(
         &mut self,
         token: T,
         caller: &Caller<'_>,
@@ -927,7 +1005,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// `after` asks for an answer that reflects at least that position. The
     /// state always reflects every position the engine has given out, so a
     /// position beyond that is not one of this partition's and is refused.
+    ///
+    /// If the application panics while it answers, the engine takes the
+    /// panic: this one query is refused `Internal` with what the panic
+    /// said, and the engine goes on. A query has the state to read only, so
+    /// nothing was left half done (DX11231).
     pub fn query(&mut self, token: T, caller: &Caller<'_>, after: Option<Lsn>, query: &A::Query) {
+        self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
@@ -947,7 +1031,20 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             principal: caller.principal,
             tenant: caller.tenant,
         };
-        let answer = self.core.app.query(&self.core.state, query, &ctx);
+        let (app, state) = (&self.core.app, &self.core.state);
+        let answer = match catch_unwind(AssertUnwindSafe(|| app.query(state, query, &ctx))) {
+            Ok(answer) => answer,
+            Err(payload) => {
+                let refusal = Refusal::new(
+                    RefusalCode::Internal,
+                    format!(
+                        "the application panicked while it answered the query: {}",
+                        panic_text(&*payload)
+                    ),
+                );
+                return self.refuse(token, refusal);
+            }
+        };
         self.stats.queries += 1;
         let position = self.position();
         self.hold(token, Outcome::Answer { position, answer });
@@ -956,6 +1053,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Passes `payload` on to the subscribers of `key`, in order with that
     /// key's commands. Nothing is written.
     pub fn signal(&mut self, token: T, key: &[u8], payload: Bytes) {
+        self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
@@ -968,6 +1066,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Subscribes `token` to what is published for `key`. Items follow as
     /// `Push` outcomes for the same token.
     pub fn subscribe(&mut self, token: T, key: &[u8]) {
+        self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
@@ -1003,6 +1102,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// subscriber that resumes after a position gets none of that record's
     /// items again. Signals are not in the log and are not caught up on.
     pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
+        self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
@@ -1075,6 +1175,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// A subscription catching up is answered once its follower has
     /// stopped, so that nothing comes for it after the answer.
     pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
+        self.check();
         if let Some(refusal) = &self.stopped {
             let refusal = refusal.clone();
             return self.refuse(token, refusal);
@@ -1103,6 +1204,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// A subscription catching up is told to stop, and is gone once its
     /// follower has reported.
     pub fn drop_subscription(&mut self, token: &T, key: &[u8]) -> bool {
+        self.check();
         if let Some(id) = self.jobs.find(token, key) {
             if let Some(job) = self.jobs.get_mut(id)
                 && job.running
@@ -1124,6 +1226,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// delivered: the `Subscribed` of a catch-up comes out before its first
     /// part, and the subscriber must get it first.
     pub fn take_catch_up(&mut self) -> Option<CatchUp<T>> {
+        self.check();
         while let Some(id) = self.starting.pop_front() {
             let assigned = self.assigned;
             let Some(job) = self.jobs.get_mut(id) else {
@@ -1176,6 +1279,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// past that the subscriber is told it lagged. A report on a catch-up
     /// that has ended is ignored.
     pub fn caught_up(&mut self, id: u64, through: Lsn, how: CaughtUp) {
+        self.check();
         let Some(job) = self.jobs.get_mut(id) else {
             return;
         };
@@ -1207,6 +1311,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Costs a pass over the outcomes held, so it is for the rare case; an
     /// ordinary end of a subscription is a drop.
     pub fn cut_subscription(&mut self, token: &T, key: &[u8]) -> bool {
+        self.check();
         let found = self.subs.remove(key, token);
         if self.pushes > 0 {
             let before = self.held.len();
@@ -1229,7 +1334,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Never blocks. Call it after offering messages, and keep calling while
     /// [`Engine::is_idle`] is false; while [`Engine::is_gathering`], only
     /// after a new message or at [`Engine::next_timer`].
+    ///
+    /// If the application or a hook panics in here, the engine is poisoned
+    /// ([`Engine::is_poisoned`]).
     pub fn tick(&mut self) -> bool {
+        self.check();
+        let poisoned = self.inside;
+        self.inside = true;
+        let progress = self.advance();
+        self.inside = poisoned;
+        progress
+    }
+
+    fn advance(&mut self) -> bool {
         if self.stopped.is_some() {
             return false;
         }
@@ -1291,6 +1408,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// it sees that. Those that land after the notice are the driver's to
     /// drop, as it drops anything for a subscription that has ended.
     pub fn end_subscriptions(&mut self, refusal: Refusal) {
+        self.check();
         let gate = self.gate();
         for (key, token, _) in self.subs.drain() {
             self.held.push_back(Held {
@@ -1341,6 +1459,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// in the order it was produced; under [`Durability::Strict`], none of it
     /// before every record decided before it is durable.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
+        self.check();
         let held = match self.ready.pop_front() {
             Some(ready) => ready,
             None => {

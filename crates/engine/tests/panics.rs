@@ -174,9 +174,12 @@ fn a_request_whose_publishing_panics_was_taken_and_gets_its_one_answer_from_the_
         before + 1,
         "the engine held the answer before the application panicked"
     );
-    // Nothing comes out for it before the driver halts the engine: its
-    // record is not durable.
-    assert!(drain(&mut e).is_empty());
+    // Nothing has come out for it: its record is not durable. The driver
+    // halts the engine before it asks it for anything, so that the reason
+    // callers are told is the driver's. Asked first, the engine would have
+    // stopped itself.
+    assert!(e.is_poisoned());
+    assert!(!e.is_stopped());
 
     e.halt("the application panicked");
     let out = drain(&mut e);

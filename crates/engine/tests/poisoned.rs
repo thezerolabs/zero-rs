@@ -173,6 +173,7 @@ const CALLS: &[(&str, &str)] = &[
     ("now", "reads"),
     ("is_stopped", "reads"),
     ("stop_reason", "reads"),
+    ("is_poisoned", "reads"),
     ("taken", "reads"),
     ("can_accept", "reads"),
     ("is_appending", "reads"),
@@ -209,6 +210,8 @@ const CALLS: &[(&str, &str)] = &[
 /// [`CALLS`] says of each. Returns what came out of the engine first.
 fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)> {
     let a = Caller::key(b"a");
+    // The panic alone poisons the engine, before any later call.
+    assert!(e.is_poisoned());
     // refused
     e.command(10, &a, None, 1);
     e.query(11, &a, None, &0);
@@ -246,6 +249,9 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     assert!(drain(e).is_empty());
     assert!(e.is_idle());
     assert!(e.next_timer().is_none());
+    // No call that returned made the engine whole again.
+    assert!(e.is_poisoned());
+    assert_eq!(e.stop_reason(), Some(POISONED));
     out
 }
 
@@ -306,11 +312,20 @@ fn after_a_panic_in_decide_every_later_call_is_refused_by_name() {
     settle(&mut e);
     let (state, durable) = (*e.state(), e.durable());
 
+    // A command whose record is not yet durable when the next one panics.
+    e.command(3, &a, None, 2);
     let said = panic_of(|| e.command(2, &a, None, UNDECIDED));
     assert_eq!(said, "thirteen cannot be decided");
 
     let out = every_later_call_is_refused(&mut e);
     assert!(answers(&out, 2).is_empty(), "{out:?}");
+    // What the engine held for a record that was not durable is refused
+    // by name as well, once, and the record reaches no log.
+    let held = answers(&out, 3);
+    assert_eq!(held.len(), 1, "{out:?}");
+    let refusal = held[0].refusal().expect("the record was not durable");
+    assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+    assert_eq!(refusal.detail, POISONED);
     let again = open(&log, ());
     assert_eq!((*again.state(), again.assigned()), (state, durable));
 }
@@ -339,6 +354,41 @@ fn after_a_panic_in_a_hook_every_later_call_is_refused_by_name() {
 }
 
 #[test]
+fn a_driver_that_halts_a_poisoned_engine_keeps_its_own_reason() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, 5);
+    settle(&mut e);
+
+    let said = panic_of(|| e.command(2, &a, None, HALF));
+    assert_eq!(said, "twenty-three cannot be applied");
+    // A driver that caught the panic says what it saw, and that is what
+    // callers are told, in place of the engine's own words.
+    e.halt(format!("the application panicked: {said}"));
+    assert!(e.is_poisoned());
+
+    e.command(3, &a, None, 1);
+    e.query(4, &a, None, &0);
+    assert!(!e.tick());
+    let out = drain(&mut e);
+    for token in [3, 4] {
+        let given = answers(&out, token);
+        assert_eq!(given.len(), 1, "request {token}: {out:?}");
+        let refusal = given[0]
+            .refusal()
+            .unwrap_or_else(|| panic!("request {token} was not refused: {out:?}"));
+        assert_eq!(refusal.code, RefusalCode::Stopped, "request {token}");
+        assert_eq!(
+            refusal.detail, "the application panicked: twenty-three cannot be applied",
+            "request {token}"
+        );
+    }
+    assert!(e.is_poisoned());
+    assert!(matches!(e.reader(), Err(LogError::Stopped)));
+}
+
+#[test]
 fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
     let log = MemLog::new();
     let mut e = open(&log, ());
@@ -358,6 +408,7 @@ fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
         "{refusal:?}"
     );
     assert!(!e.is_stopped());
+    assert!(!e.is_poisoned());
 
     // A query has the state to read only, so nothing was left half done,
     // and the engine decides and answers as before.
