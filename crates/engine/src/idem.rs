@@ -17,6 +17,9 @@ pub(crate) struct Entry {
     pub lsn: Lsn,
     /// The reply it got, encoded.
     pub reply: Box<[u8]>,
+    /// Which insert into the table it was, counted from zero: what its place
+    /// in the queue of the oldest is known by.
+    seq: u64,
 }
 
 impl Entry {
@@ -36,9 +39,15 @@ impl Entry {
 ///
 /// The table is rebuilt from the log on replay, in the same order, so a
 /// restart remembers what the running partition remembered.
+///
+/// The queue of the oldest knows each entry by the insert that made it, not
+/// by its position in the log: a snapshot may hold one command twice at the
+/// same position, and then only the later insert is the entry (DX0876).
 pub(crate) struct IdemTable {
     map: HashMap<Scoped, Entry>,
-    order: VecDeque<(Lsn, Scoped)>,
+    order: VecDeque<(u64, Scoped)>,
+    /// The number of inserts so far, which numbers the next.
+    inserts: u64,
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -49,6 +58,7 @@ impl IdemTable {
         IdemTable {
             map: HashMap::new(),
             order: VecDeque::new(),
+            inserts: 0,
             bytes: 0,
             max_entries,
             max_bytes,
@@ -90,23 +100,26 @@ impl IdemTable {
             }
             return;
         }
+        let seq = self.inserts;
+        self.inserts += 1;
         let entry = Entry {
             key: routing.into(),
             lsn,
             reply: reply.into(),
+            seq,
         };
         self.bytes += entry.size();
         if let Some(old) = self.map.insert(k, entry) {
             self.bytes -= old.size();
         }
-        self.order.push_back((lsn, k));
+        self.order.push_back((seq, k));
         while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some((at, k)) = self.order.pop_front() else {
+            let Some((seq, k)) = self.order.pop_front() else {
                 break;
             };
             // An entry in the queue may be for a key that has since been
             // recorded again; only the current one counts.
-            if self.map.get(&k).is_some_and(|e| e.lsn == at)
+            if self.map.get(&k).is_some_and(|e| e.seq == seq)
                 && let Some(e) = self.map.remove(&k)
             {
                 self.bytes -= e.size();
@@ -115,7 +128,7 @@ impl IdemTable {
         if self.order.len() > 2 * self.max_entries + 64 {
             let map = &self.map;
             self.order
-                .retain(|(at, k)| map.get(k).is_some_and(|e| e.lsn == *at));
+                .retain(|(seq, k)| map.get(k).is_some_and(|e| e.seq == *seq));
         }
     }
 
@@ -123,7 +136,7 @@ impl IdemTable {
     pub(crate) fn entries(&self) -> impl Iterator<Item = (IdemKey, &Entry)> {
         self.order
             .iter()
-            .filter_map(|(at, k)| self.map.get(k).filter(|e| e.lsn == *at).map(|e| (k.0, e)))
+            .filter_map(|(seq, k)| self.map.get(k).filter(|e| e.seq == *seq).map(|e| (k.0, e)))
     }
 }
 
@@ -218,6 +231,36 @@ mod tests {
             t.insert(IdemKey(7), b"", Lsn(10 + i), b"x");
         }
         assert!(t.order.len() < 200, "stale queue entries are cleared out");
+    }
+
+    #[test]
+    fn a_command_inserted_twice_at_one_position_is_one_entry() {
+        // From a snapshot found by fuzzing, which remembered one command
+        // twice at the same position. Both inserts were taken for the entry,
+        // so the table listed it twice and counted it once, and the next
+        // snapshot of the partition did not restore.
+        let mut t = IdemTable::new(10, 1000);
+        t.insert(IdemKey(1), b"alice", Lsn(1), b"100");
+        t.insert(IdemKey(0), b"alice", Lsn(0), b"");
+        t.insert(IdemKey(0), b"alice", Lsn(0), b"");
+        assert_eq!((t.len(), t.entries().count()), (2, 2));
+        t.insert(IdemKey(0), b"alice", Lsn(2), b"b");
+        t.insert(IdemKey(0), b"alice", Lsn(0), b"c");
+        assert_eq!((t.len(), t.entries().count()), (2, 2));
+        assert_eq!(&*t.get(IdemKey(0), b"alice").unwrap().reply, b"c");
+        let keys: Vec<u128> = t.entries().map(|(k, _)| k.0).collect();
+        assert_eq!(keys, vec![1, 0]);
+
+        // The entry is the later insert, so what came between it and the
+        // earlier one is forgotten first.
+        let mut t = IdemTable::new(2, 1000);
+        t.insert(IdemKey(1), b"", Lsn(1), b"a");
+        t.insert(IdemKey(2), b"", Lsn(2), b"b");
+        t.insert(IdemKey(1), b"", Lsn(1), b"a");
+        t.insert(IdemKey(3), b"", Lsn(3), b"c");
+        assert!(t.get(IdemKey(2), b"").is_none());
+        assert!(t.get(IdemKey(1), b"").is_some() && t.get(IdemKey(3), b"").is_some());
+        assert_eq!(t.bytes, 2);
     }
 
     #[test]

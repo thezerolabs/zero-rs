@@ -6,11 +6,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use zr_base::Rng;
-use zr_core::{Hooks, IdemKey, Log, Lsn, Position, Refusal, RefusalCode, Timestamp, hash64};
+use zr_core::record::{RecordWriter, put_var};
+use zr_core::{
+    App, Hooks, IdemKey, Log, LogError, LogReader, Lsn, Position, Records, Refusal, RefusalCode,
+    Timestamp, hash64,
+};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query, Rejection};
 
-use zero_rs_engine::{Caller, Durability, Engine, EngineConfig, Outcome};
+use zero_rs_engine::{Caller, Core, Durability, Engine, EngineConfig, EngineError, Outcome};
 
 type Out = Outcome<Ledger>;
 type E<H = ()> = Engine<Ledger, u64, H>;
@@ -827,6 +831,151 @@ fn a_record_that_can_never_fit_is_refused_and_changes_nothing() {
     // The key was not used up, and the engine carries on.
     e.command(3, &Caller::key(b"a"), Some(IdemKey(4)), Command::Pad(10));
     assert_eq!(settle(&mut e), vec![(3, accepted(2, 5))]);
+}
+
+/// A log that ends one short of the last position there is, as a log can
+/// only after 2^64 - 2 records, or with damage that passes its checks. It
+/// holds no record and takes none.
+struct AtTheEnd;
+
+impl Log for AtTheEnd {
+    fn last(&self) -> Lsn {
+        Lsn(u64::MAX - 1)
+    }
+
+    fn first(&self) -> Lsn {
+        Lsn(u64::MAX)
+    }
+
+    fn begin_append(&mut self, _: &Records) -> Result<(), LogError> {
+        Err(LogError::Stopped)
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        None
+    }
+
+    fn replay(
+        &mut self,
+        _: Lsn,
+        _: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn release_before(&mut self, _: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Err(LogError::Stopped)
+    }
+}
+
+/// The snapshot `bytes`, as if taken at `lsn`.
+fn moved_to(mut bytes: Vec<u8>, lsn: u64) -> Vec<u8> {
+    bytes[12..20].copy_from_slice(&lsn.to_le_bytes());
+    let end = bytes.len() - 4;
+    let crc = zr_base::crc32c(&bytes[..end]);
+    bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn no_partition_reaches_the_last_position_there_is() {
+    // From a snapshot found by fuzzing: that of an empty partition, said to
+    // have been taken at the last position there is, 2^64 - 1. It restored,
+    // and the partition then ran its position past the end.
+    let empty = snapshot(&open(&MemLog::new()));
+    let last = moved_to(empty.clone(), u64::MAX);
+    assert!(matches!(
+        Core::restore(Arc::new(Ledger), 0, 0, 0, Lsn(u64::MAX), &last),
+        Err(EngineError::Snapshot(_))
+    ));
+
+    // One short of it, a partition takes no record there.
+    let short = moved_to(empty, u64::MAX - 1);
+    let mut core = Core::restore(Arc::new(Ledger), 0, 0, 0, Lsn(u64::MAX - 1), &short).unwrap();
+    let mut record = Vec::new();
+    let mut writer = RecordWriter::begin(&mut record, Timestamp(1), None, None, b"a", b"");
+    writer.fact(|out| Ledger.encode_fact(&Fact::Deposited(5), out));
+    writer.finish();
+    assert!(matches!(
+        core.apply_record(Lsn(u64::MAX), &record),
+        Err(EngineError::Record { .. })
+    ));
+    assert_eq!(core.applied(), Lsn(u64::MAX - 1));
+
+    // Nor does an engine on a log that ends there decide a command, however
+    // many it is given.
+    let mut e: E = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(AtTheEnd),
+        Some((Lsn(u64::MAX - 1), &short)),
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let before = snapshot(&e);
+    deposit(&mut e, 1, b"a", 5);
+    deposit(&mut e, 2, b"a", 5);
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(
+        out.iter().all(|(_, o)| refused(o, RefusalCode::Internal)),
+        "{out:?}"
+    );
+    assert_eq!(snapshot(&e), before, "not a byte of the partition changed");
+    assert_eq!(e.assigned(), Lsn(u64::MAX - 1));
+}
+
+/// A snapshot of an empty partition at `lsn` that remembers `commands`, each
+/// an idempotency key, a routing key, a position and a reply.
+fn remembering(lsn: u64, commands: &[(u128, &[u8], u64, &[u8])]) -> Vec<u8> {
+    let empty = snapshot(&open(&MemLog::new()));
+    // It ends with no command, no timer and the checksum.
+    let end = empty.len() - 6;
+    assert_eq!(empty[end..end + 2], [0, 0]);
+    let mut bytes = moved_to(empty, lsn)[..end].to_vec();
+    put_var(&mut bytes, commands.len() as u64);
+    for (idem, key, at, reply) in commands {
+        bytes.extend_from_slice(&idem.to_le_bytes());
+        put_var(&mut bytes, key.len() as u64);
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&at.to_le_bytes());
+        put_var(&mut bytes, reply.len() as u64);
+        bytes.extend_from_slice(reply);
+    }
+    put_var(&mut bytes, 0);
+    let crc = zr_base::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn a_snapshot_that_remembers_a_command_twice_gives_one_that_restores() {
+    // From a snapshot found by fuzzing, which remembered one command twice
+    // at the same position. The partition restored from it listed the
+    // command twice and counted it once, so its own snapshot did not
+    // restore.
+    let twice = remembering(
+        6,
+        &[
+            (1, b"alice", 1, b"100"),
+            (0, b"alice", 0, b""),
+            (0, b"alice", 0, b""),
+        ],
+    );
+    let core = Core::restore(Arc::new(Ledger), 0, 7, 200, Lsn(6), &twice).unwrap();
+    assert_eq!(core.remembered(), 2);
+    let mut bytes = Vec::new();
+    assert!(core.snapshot(&mut bytes));
+    assert_eq!(
+        bytes,
+        remembering(6, &[(1, b"alice", 1, b"100"), (0, b"alice", 0, b"")])
+    );
+    let again = Core::restore(Arc::new(Ledger), 0, 7, 200, Lsn(6), &bytes).unwrap();
+    assert_eq!(again.remembered(), 2);
 }
 
 #[test]

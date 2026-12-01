@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use zr_base::crc32c;
 use zr_core::record::{RecordView, get_var, put_var};
-use zr_core::{App, ApplyCtx, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp};
+use zr_core::{App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp};
 
 use crate::error::EngineError;
 use crate::idem::IdemTable;
@@ -16,6 +16,10 @@ use crate::timers::Timers;
 /// the routing key of each remembered command, where version 1 held its
 /// hash.
 const MAGIC: &[u8; 8] = b"ZRSNAP\0\x02";
+
+/// The last position there is, which no record takes, so that the position
+/// after every record is one there is (DX0872, DX0875).
+const LAST: Lsn = Lsn(u64::MAX);
 
 /// One partition's state, together with the idempotency table and the
 /// timers, and the position up to which records have been applied.
@@ -129,8 +133,16 @@ impl<A: App> Core<A> {
     }
 
     /// Applies one record read from the log. The record must be the one
-    /// after the last applied. On an error nothing has changed.
+    /// after the last applied. No record takes the last position there is,
+    /// 2^64 - 1, so one said to be there is refused (DX0875). On an error
+    /// nothing has changed.
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
+        if lsn == LAST {
+            return Err(EngineError::Record {
+                lsn,
+                error: CodecError::new("no record takes the last position there is"),
+            });
+        }
         if lsn != self.applied.next() {
             return Err(EngineError::Gap {
                 expected: self.applied.next(),
@@ -205,6 +217,9 @@ impl<A: App> Core<A> {
     }
 
     /// Rebuilds a partition from a snapshot taken at `lsn`.
+    ///
+    /// No record takes the last position there is, 2^64 - 1, so no snapshot
+    /// is taken there: one that says it was is refused (DX0875).
     pub fn restore(
         app: Arc<A>,
         partition: PartitionId,
@@ -230,6 +245,11 @@ impl<A: App> Core<A> {
         }
         if cur.u64() != Some(lsn.0) {
             return Err(bad("not taken at the position it is stored under"));
+        }
+        if lsn == LAST {
+            return Err(bad(
+                "taken at the last position there is, which no record takes",
+            ));
         }
         let truncated = || bad("ends early");
         let at = cur.u64().ok_or_else(truncated)?;

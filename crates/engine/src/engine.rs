@@ -1424,6 +1424,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         idem: Option<IdemKey>,
         timer: Option<u64>,
     ) -> Result<Lsn, Refusal> {
+        if self.assigned.0 >= u64::MAX - 1 {
+            // No record takes the last position there is, and the log ends
+            // just before it (DX0875).
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the log has no position left for another record",
+            ));
+        }
         self.record.clear();
         let mut writer =
             RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply);
