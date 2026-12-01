@@ -127,10 +127,13 @@ pub(crate) struct History {
     pub committed: BTreeMap<u64, u64>,
     /// The primary of each view, as replicas reported it.
     pub primaries: BTreeMap<u64, usize>,
-    /// The writes an engine made, by their first position, their number of
-    /// records and the CRC-32C of their records: an engine's records are
-    /// its own, not the payloads of [`payload`].
-    pub engine: BTreeMap<(u64, u32, u32), u64>,
+    /// The writes an engine made, by their first position and their chain
+    /// hash: an engine's records are its own, not the payloads of
+    /// [`payload`]. Two engines can write the same records at the same
+    /// position, as when both decide a command sent to one and then, with
+    /// its idempotency key, to the other; their batches differ in their
+    /// view, and so in their chain hash (DX0548).
+    pub engine: BTreeMap<(u64, u64), u64>,
     pub violations: Vec<ClusterViolation>,
 }
 
@@ -261,10 +264,10 @@ impl History {
                 }
             }
             // A batch an engine wrote holds records of its own, known by
-            // where it starts and what it holds.
+            // where it starts and its chain hash.
             if (!whole || op.is_none()) && records.len() == b.header.count as usize {
                 let all = records.iter().fold(0, |d, r| crc32c_append(d, r));
-                if let Some(&o) = self.engine.get(&(first, b.header.count, all)) {
+                if let Some(&o) = self.engine.get(&(first, b.header.hash())) {
                     op = Some(o);
                     digest = all;
                     whole = true;

@@ -795,18 +795,19 @@ impl ClusterWorld {
                 let op = *next_op;
                 *next_op += 1;
                 let invoked = history.next();
+                let hash = r.hash_at(Lsn(last)).unwrap_or(0);
                 history.writes.push(Write {
                     op,
                     node: i,
                     first: first.0,
                     last,
-                    hash: r.hash_at(Lsn(last)).unwrap_or(0),
+                    hash,
                     count,
                     digest,
                     invoked,
                     acked: None,
                 });
-                history.engine.insert((first.0, count, digest), op);
+                history.engine.insert((first.0, hash), op);
                 let w = history.writes.len() - 1;
                 history.pending[i].push(w);
             }
