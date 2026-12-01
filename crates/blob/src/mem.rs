@@ -320,17 +320,20 @@ impl BlobStore for MemBlobStore {
 
     fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
         let mut state = self.lock();
-        let expired: Vec<BlobRef> = state
+        let mut expired: Vec<(BlobRef, Timestamp)> = state
             .staged
             .iter()
             .filter(|(_, (_, expires))| *expires < before)
-            .map(|(blob, _)| *blob)
-            .take(max)
+            .map(|(blob, (_, expires))| (*blob, *expires))
             .collect();
+        // The earliest expiry first, then in the order of their names, as
+        // the file store does: never in the map's order.
+        expired.sort_unstable_by_key(|(blob, expires)| (*expires, blob.hash, blob.len));
+        expired.truncate(max);
         if !expired.is_empty() {
             state.swept = state.swept.max(before);
         }
-        for blob in &expired {
+        for (blob, _) in &expired {
             state.staged.remove(blob);
             state.staged_bytes -= blob.len;
         }
@@ -510,6 +513,22 @@ mod tests {
         assert_eq!(store.pinned(3).unwrap(), Lsn::ZERO);
         store.save_pinned(3, Lsn(8)).unwrap();
         assert_eq!(store.clone().pinned(3).unwrap(), Lsn(8));
+    }
+
+    #[test]
+    fn a_sweep_removes_the_earliest_expiry_first_as_the_file_store_does() {
+        let mut store = MemBlobStore::new();
+        for at in [3u64, 0, 4, 1, 2] {
+            stage(&mut store, b"", &at.to_le_bytes(), 100 + at).unwrap();
+        }
+        assert_eq!(store.sweep(Timestamp(500), 2).unwrap(), 2);
+        let mut left: Vec<u64> = store
+            .staged_blobs()
+            .into_iter()
+            .map(|(_, expires)| expires.0)
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, [102, 103, 104]);
     }
 
     #[test]

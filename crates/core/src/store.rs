@@ -307,9 +307,10 @@ pub trait BlobStore: Send + 'static {
     }
 
     /// Removes at most `max` staged blobs whose expiry is before `before`,
-    /// and returns how many it removed. Before it removes any, it records
-    /// `before` durably for [`BlobStore::swept`], unless a later time is
-    /// recorded already. The default removes none.
+    /// those with the earliest expiry first and, among equals, in the order
+    /// of their names, and returns how many it removed. Before it removes
+    /// any, it records `before` durably for [`BlobStore::swept`], unless a
+    /// later time is recorded already. The default removes none.
     fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
         let _ = (before, max);
         Ok(0)

@@ -112,10 +112,11 @@
 //! [`BlobStore::keep_staged`] pins every staged blob, a batch at a time.
 //!
 //! [`BlobStore::sweep`] removes the staged names of blobs whose expiry has
-//! passed. Before it removes any, it records the time it was given in
-//! `swept.time`, unless a later time is recorded there already, and syncs
-//! the store's directory; [`BlobStore::swept`] reads it back. A removal
-//! that a crash undoes is done again by a later sweep.
+//! passed, those with the earliest expiry first. Before it removes any, it
+//! records the time it was given in `swept.time`, unless a later time is
+//! recorded there already, and syncs the store's directory;
+//! [`BlobStore::swept`] reads it back. A removal that a crash undoes is
+//! done again by a later sweep.
 //!
 //! While one handle changes a staged blob, the others wait to read it or
 //! to change it.
@@ -1655,7 +1656,10 @@ impl BlobStore for FileBlobStore {
     /// Pins every blob staged when it is called, a batch at a time. See the
     /// module documentation.
     fn keep_staged(&mut self) -> Result<usize, StoreError> {
-        let staged: Vec<BlobRef> = self.shared.staged().blobs.keys().copied().collect();
+        let mut staged: Vec<BlobRef> = self.shared.staged().blobs.keys().copied().collect();
+        // In the order of their names, not the map's, so that the same
+        // store does the same operations every time.
+        staged.sort_unstable_by_key(|blob| (blob.hash, blob.len));
         let mut kept = 0;
         let mut found = Vec::with_capacity(KEEP_BATCH);
         for batch in staged.chunks(KEEP_BATCH) {
@@ -1676,13 +1680,27 @@ impl BlobStore for FileBlobStore {
         let mut claimed: Vec<(BlobRef, Timestamp)> = Vec::new();
         {
             let mut staged = shared.staged();
-            for (blob, staged) in staged.blobs.iter_mut() {
-                if claimed.len() == max {
-                    break;
-                }
-                if !staged.busy && staged.expires < before {
+            claimed.extend(
+                staged
+                    .blobs
+                    .iter()
+                    .filter(|(_, staged)| !staged.busy && staged.expires < before)
+                    .map(|(blob, staged)| (*blob, staged.expires)),
+            );
+            // The earliest expiry first, then in the order of their names:
+            // never in the map's order, so that the same store removes the
+            // same blobs every time. Only the batch is sorted, so that a
+            // sweep that leaves many for the next one does not sort them all
+            // each time.
+            let order = |(blob, expires): &(BlobRef, Timestamp)| (*expires, blob.hash, blob.len);
+            if claimed.len() > max {
+                claimed.select_nth_unstable_by_key(max, order);
+                claimed.truncate(max);
+            }
+            claimed.sort_unstable_by_key(order);
+            for (blob, _) in &claimed {
+                if let Some(staged) = staged.blobs.get_mut(blob) {
                     staged.busy = true;
-                    claimed.push((*blob, staged.expires));
                 }
             }
         }
@@ -2518,12 +2536,25 @@ mod tests {
     fn a_sweep_removes_no_more_than_it_is_asked_to() {
         let disk = disk();
         let mut store = FileBlobStore::new(disk.dir("b")).unwrap();
-        for at in 0..5u64 {
+        // Staged out of the order of their expiries.
+        for at in [3u64, 0, 4, 1, 2] {
             stage(&mut store, b"", &at.to_le_bytes(), 100 + at).unwrap();
         }
         let late = stage(&mut store, b"", b"late", 1_000).unwrap();
+        // Those with the earliest expiry go first.
+        let left = |store: &FileBlobStore| {
+            let mut left: Vec<u64> = store
+                .staged_blobs()
+                .into_iter()
+                .map(|(_, expires)| expires.0)
+                .collect();
+            left.sort_unstable();
+            left
+        };
         assert_eq!(store.sweep(Timestamp(500), 2).unwrap(), 2);
+        assert_eq!(left(&store), [102, 103, 104, 1_000]);
         assert_eq!(store.sweep(Timestamp(500), 2).unwrap(), 2);
+        assert_eq!(left(&store), [104, 1_000]);
         assert_eq!(store.sweep(Timestamp(500), 2).unwrap(), 1);
         assert_eq!(store.sweep(Timestamp(500), 2).unwrap(), 0);
         assert_eq!(store.staged_blobs(), vec![(late, Timestamp(1_000))]);
