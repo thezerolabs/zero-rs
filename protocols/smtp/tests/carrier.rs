@@ -100,6 +100,10 @@ fn the_default_settings() {
     assert_eq!(config.max_command_line, 512);
     assert_eq!(config.max_errors, 10);
     assert_eq!(config.write_timeout, 30 * SECOND);
+    assert_eq!(config.oversize_margin, 1024 * 1024);
+    assert_eq!(config.max_messages, 100);
+    assert_eq!(config.max_commands, 16_384);
+    assert_eq!(config.max_session_time, 5 * 3600 * SECOND);
 }
 
 #[test]
@@ -1021,7 +1025,7 @@ fn with_no_mistakes_allowed_the_first_ends_the_connection() {
 }
 
 #[test]
-fn an_accepted_message_starts_the_count_of_errors_again() {
+fn an_accepted_message_leaves_the_count_of_errors_as_it_is() {
     let mut h = Harness::greeted(SmtpConfig {
         max_errors: 2,
         ..config()
@@ -1032,12 +1036,12 @@ fn an_accepted_message_starts_the_count_of_errors_again() {
     h.say(".");
     h.settle(accepted());
     assert_eq!(h.read(), ACCEPTED);
-    assert_eq!(h.say("FOO"), UNRECOGNIZED);
-    assert_eq!(h.say("FOO"), UNRECOGNIZED);
+    // The two before the message still count: this is one too many.
     assert_eq!(h.say("FOO"), TOO_MANY_ERRORS);
     h.assert_ended();
 
-    // A message that is turned down does not.
+    // A message that is turned down is an error itself: here the third,
+    // so the client is told what became of it and then that it is over.
     let mut h = Harness::greeted(SmtpConfig {
         max_errors: 2,
         ..config()
@@ -1047,32 +1051,48 @@ fn an_accepted_message_starts_the_count_of_errors_again() {
     h.envelope("a@bar.example", &["b@foo.example"]);
     h.say(".");
     h.settle(rejected("no"));
-    assert_eq!(h.read(), "550 5.7.1 no\r\n");
+    assert_eq!(h.read(), format!("550 5.7.1 no\r\n{TOO_MANY_ERRORS}"));
+    h.assert_ended();
+}
+
+#[test]
+fn what_is_turned_down_before_any_content_without_being_a_mistake_does_not_count() {
+    let mut h = Harness::greeted(SmtpConfig {
+        max_errors: 1,
+        max_message_size: 10,
+        max_recipients: 1,
+        ..config()
+    });
+    for _ in 0..5 {
+        assert_eq!(h.say("MAIL FROM:<a@bar.example> SIZE=11"), TOO_BIG);
+        assert_eq!(h.say("MAIL FROM:<a@bar.example>"), SENDER_OK);
+        assert_eq!(h.say("RCPT TO:<b@foo.example>"), RECIPIENT_OK);
+        assert_eq!(h.say("RCPT TO:<c@foo.example>"), TOO_MANY_RECIPIENTS);
+        assert_eq!(h.say("RSET"), OK);
+    }
+    assert_eq!(h.say("FOO"), UNRECOGNIZED);
     assert_eq!(h.say("FOO"), TOO_MANY_ERRORS);
     h.assert_ended();
 }
 
 #[test]
-fn what_is_turned_down_without_being_a_mistake_does_not_count() {
+fn a_message_turned_down_at_its_end_counts_whatever_the_reason() {
     let mut h = Harness::greeted(SmtpConfig {
-        max_errors: 1,
+        max_errors: 3,
         max_message_size: 10,
         ..config()
     });
-    for _ in 0..5 {
-        assert_eq!(h.say("MAIL FROM:<a@bar.example> SIZE=11"), TOO_BIG);
-        h.envelope("a@bar.example", &["b@foo.example"]);
-        assert_eq!(h.say("more than ten bytes\r\n."), TOO_BIG);
-        h.envelope("a@bar.example", &["b@foo.example"]);
-        assert_eq!(h.say("."), "");
-        h.settle(rejected("not today"));
-        assert_eq!(h.read(), "550 5.7.1 not today\r\n");
-        h.envelope("a@bar.example", &["b@foo.example"]);
-        assert_eq!(h.say("."), "");
-        h.settle(refused(RefusalCode::Overloaded));
-        assert!(h.read().starts_with("452 4.3.1 "));
-    }
-    assert_eq!(h.say("FOO"), UNRECOGNIZED);
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("more than ten bytes\r\n."), TOO_BIG);
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("."), "");
+    h.settle(rejected("not today"));
+    assert_eq!(h.read(), "550 5.7.1 not today\r\n");
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("."), "");
+    h.settle(refused(RefusalCode::Overloaded));
+    assert!(h.read().starts_with("452 4.3.1 "));
+    // Those were three. A fourth is one too many, whatever it is.
     assert_eq!(h.say("FOO"), TOO_MANY_ERRORS);
     h.assert_ended();
 }
@@ -1174,9 +1194,11 @@ fn the_limit_counts_the_content_and_not_the_stuffing() {
 
 #[test]
 fn a_message_far_over_the_limit_is_read_to_its_end() {
+    // With a margin that no message passes.
     let mut h = Harness::in_data(
         SmtpConfig {
             max_message_size: 1000,
+            oversize_margin: usize::MAX,
             ..config()
         },
         "a@bar.example",
@@ -1563,7 +1585,15 @@ fn mail_data_has_to_keep_coming() {
 
 #[test]
 fn no_clock_runs_while_the_gateway_has_the_message() {
-    let mut h = storing();
+    // In a session with no bound on its time: the times here are hours
+    // apart.
+    let endless = SmtpConfig {
+        max_session_time: u64::MAX,
+        ..config()
+    };
+    let mut h = Harness::in_data(endless, "a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("hello\r\n."), "");
+    assert_eq!(h.gateway.stored.len(), 1);
     assert_eq!(h.carrier.next_timeout(), None);
     h.now = 10_000 * SECOND;
     h.drive();

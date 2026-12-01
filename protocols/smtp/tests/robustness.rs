@@ -680,8 +680,12 @@ fn a_flood_of_bad_commands_is_cut_short() {
 #[test]
 fn a_flood_of_good_commands_is_answered_as_fast_as_it_is_read() {
     // The client sends without reading. What it is owed never grows past
-    // a few replies: the carrier stops reading until they are taken.
-    let mut h = Harness::greeted(config());
+    // a few replies: the carrier stops reading until they are taken. The
+    // session has no bound on its commands, so that all of them are taken.
+    let mut h = Harness::greeted(SmtpConfig {
+        max_commands: usize::MAX,
+        ..config()
+    });
     h.client.set_window(1024);
     let flood = b"NOOP\r\n".repeat(20_000);
     let mut sent = 0;

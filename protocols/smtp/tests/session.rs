@@ -6,7 +6,7 @@ mod support;
 use support::*;
 use zero_rs_smtp::SmtpConfig;
 use zr_core::RefusalCode;
-use zr_gateway::{Carrier, Reply};
+use zr_gateway::{Budget, Carrier, Reply};
 
 /// The reply to MAIL once the session has had all its messages.
 const TOO_MANY_MESSAGES: &str =
@@ -109,7 +109,8 @@ fn an_accepted_message_does_not_start_the_count_of_errors_again() {
 
 #[test]
 fn a_message_turned_down_at_its_end_counts_as_an_error() {
-    let outcomes: [(&str, fn() -> Reply); 3] = [
+    type Outcome = fn() -> Reply;
+    let outcomes: [(&str, Outcome); 3] = [
         ("refused by a check", || refused(RefusalCode::Unauthorized)),
         ("refused for want of room", || {
             refused(RefusalCode::Overloaded)
@@ -140,4 +141,113 @@ fn a_message_turned_down_at_its_end_counts_as_an_error() {
         );
         h.assert_ended();
     }
+}
+
+#[test]
+fn the_most_messages_can_be_set_and_counts_the_ones_turned_down() {
+    let mut h = Harness::greeted(SmtpConfig {
+        max_messages: 2,
+        ..config()
+    });
+    deliver_one(&mut h);
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("."), "");
+    h.settle(rejected("no"));
+    assert_eq!(h.read(), "550 5.7.1 no\r\n");
+    // Anything but another message is still taken.
+    assert_eq!(h.say("NOOP"), OK);
+    assert_eq!(h.say("MAIL FROM:<a@bar.example>"), TOO_MANY_MESSAGES);
+    h.assert_ended();
+}
+
+#[test]
+fn a_limit_of_no_messages_is_taken_as_one() {
+    let mut h = Harness::greeted(SmtpConfig {
+        max_messages: 0,
+        ..config()
+    });
+    deliver_one(&mut h);
+    assert_eq!(h.say("MAIL FROM:<a@bar.example>"), TOO_MANY_MESSAGES);
+    h.assert_ended();
+}
+
+#[test]
+fn the_most_commands_can_be_set_and_counts_every_line_that_is_not_mail_data() {
+    // EHLO is the first of six.
+    let mut h = Harness::greeted(SmtpConfig {
+        max_commands: 6,
+        ..config()
+    });
+    // MAIL, RCPT and DATA.
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("line one\r\nline two\r\n."), "");
+    h.settle(accepted());
+    assert_eq!(h.read(), ACCEPTED);
+    // One that is turned down counts as any other.
+    assert_eq!(h.say("FOO"), UNRECOGNIZED);
+    assert_eq!(h.say("NOOP"), OK);
+    assert_eq!(h.say("QUIT"), TOO_MANY_COMMANDS);
+    h.assert_ended();
+}
+
+#[test]
+fn a_session_whose_time_is_up_in_the_middle_of_a_message_is_ended_there() {
+    let mut h = Harness::in_data(
+        SmtpConfig {
+            max_session_time: 100 * SECOND,
+            ..config()
+        },
+        "a@bar.example",
+        &["b@foo.example"],
+    );
+    h.now = 50 * SECOND;
+    h.write(b"half a mess");
+    assert_eq!(h.carrier.next_timeout(), Some(100 * SECOND));
+    assert_eq!(h.follow_timer(), 1);
+    assert_eq!(h.read(), SESSION_OVER);
+    h.assert_ended();
+    assert!(h.gateway.stored.is_empty());
+    assert!(h.gateway.messages.is_empty());
+}
+
+#[test]
+fn a_message_the_gateway_has_is_answered_before_the_session_is_ended() {
+    let mut h = Harness::greeted(SmtpConfig {
+        max_session_time: 1000 * SECOND,
+        ..config()
+    });
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    assert_eq!(h.say("."), "");
+    // No clock runs while the gateway has the message, and the session's
+    // time runs out meanwhile.
+    assert_eq!(h.carrier.next_timeout(), None);
+    h.now = 2000 * SECOND;
+    h.drive();
+    assert!(!h.carrier.is_done());
+    h.settle(accepted());
+    assert_eq!(h.read(), format!("{ACCEPTED}{SESSION_OVER}"));
+    h.assert_ended();
+}
+
+#[test]
+fn with_no_margin_a_message_is_given_up_where_it_passes_the_limit() {
+    let mut h = Harness::new(SmtpConfig {
+        max_message_size: 100,
+        oversize_margin: 0,
+        ..config()
+    });
+    h.gateway.budget = Budget::new(1 << 20);
+    h.drive();
+    assert_eq!(h.read(), GREETING);
+    assert!(h.say("EHLO client.example").starts_with("250-"));
+    h.envelope("a@bar.example", &["b@foo.example"]);
+    h.write(&[b'x'; 100]);
+    assert!(!h.carrier.is_done());
+    assert!(h.gateway.budget.used() >= 100);
+    h.write(b"x");
+    assert_eq!(h.read(), TOO_BIG);
+    h.assert_ended();
+    // What was held for the message is given back.
+    assert_eq!(h.gateway.budget.used(), 0);
+    assert!(h.gateway.stored.is_empty());
 }

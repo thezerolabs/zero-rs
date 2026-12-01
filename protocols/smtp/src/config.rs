@@ -15,8 +15,16 @@ pub struct SmtpConfig {
     /// The largest message accepted, in bytes: the content after
     /// dot-stuffing is undone, counting the CRLF of every line. It is
     /// announced with the SIZE extension. A larger message is read to its
-    /// end without being kept and answered with 552. Zero is taken as one.
+    /// end without being kept and answered with 552, unless it passes
+    /// [`oversize_margin`](SmtpConfig::oversize_margin) first. Zero is
+    /// taken as one.
     pub max_message_size: usize,
+    /// How far past [`max_message_size`](SmtpConfig::max_message_size) a
+    /// message is still read on, in bytes of content, so that it can be
+    /// answered with 552 at its end and the session can go on. A message
+    /// that goes further is answered with 552 where it is and the
+    /// connection is closed: its end may never come (DX11655).
+    pub oversize_margin: usize,
     /// The most recipients one message may have. RCPT commands beyond that
     /// many are answered with 452 and the recipients before them stay.
     /// RFC 5321 asks for at least 100. Zero is taken as one.
@@ -44,11 +52,29 @@ pub struct SmtpConfig {
     /// extensions let a MAIL command grow. A longer line is answered
     /// with 500.
     pub max_command_line: usize,
-    /// How many commands may be turned down for being unknown, malformed,
-    /// not offered or out of order. One more and the connection is closed:
-    /// that command is answered with 421 instead. The count starts again
-    /// when a message is accepted.
+    /// How many errors a session may have: commands turned down for being
+    /// unknown, malformed, not offered or out of order, and messages turned
+    /// down at the end of their data, whatever the reason. One more and the
+    /// connection is closed: a command is answered with 421 instead, and a
+    /// message with its own reply and then 421. The count runs for the
+    /// whole session: an accepted message does not start it again
+    /// (DX11656).
     pub max_errors: usize,
+    /// How many messages a session may send, counting each one the client
+    /// was told to go ahead with. The MAIL after that many is answered with
+    /// 421 and the connection is closed: the client sends the rest on
+    /// another connection. Zero is taken as one.
+    pub max_messages: usize,
+    /// How many command lines a session may send, counting every line that
+    /// is not mail data: commands, the lines of an AUTH exchange, and the
+    /// ones turned down. The line after that many is answered with 421 and
+    /// the connection is closed.
+    pub max_commands: usize,
+    /// How long a session may last, from the first the carrier knows of the
+    /// connection. When the time is up the client is told with 421 and the
+    /// connection is closed, whatever it was in the middle of sending. A
+    /// message the gateway already has is answered first.
+    pub max_session_time: Nanos,
     /// How long a reply may wait without the connection taking any of it
     /// before the connection is closed. What the connection takes buys
     /// only the time it is worth at [`min_rate`](SmtpConfig::min_rate), and
@@ -57,18 +83,24 @@ pub struct SmtpConfig {
 }
 
 impl Default for SmtpConfig {
-    /// The name `localhost`, messages of up to 16 MiB, 100 recipients, five
-    /// minutes for a command, at least 1024 bytes a second, command lines
-    /// of 512 bytes, 10 errors and 30 seconds for a stalled reply.
+    /// The name `localhost`, messages of up to 16 MiB read on for 1 MiB
+    /// past that, 100 recipients, five minutes for a command, at least 1024
+    /// bytes a second, command lines of 512 bytes, 10 errors, 100 messages,
+    /// 16384 commands and five hours for a session, and 30 seconds for a
+    /// stalled reply.
     fn default() -> SmtpConfig {
         SmtpConfig {
             hostname: String::from("localhost"),
             max_message_size: 16 * 1024 * 1024,
+            oversize_margin: 1024 * 1024,
             max_recipients: 100,
             command_timeout: 300 * SECOND,
             min_rate: 1024,
             max_command_line: 512,
             max_errors: 10,
+            max_messages: 100,
+            max_commands: 16_384,
+            max_session_time: 5 * 3600 * SECOND,
             write_timeout: 30 * SECOND,
         }
     }

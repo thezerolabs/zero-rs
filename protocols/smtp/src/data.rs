@@ -9,6 +9,8 @@
 pub(crate) struct Body {
     data: Vec<u8>,
     limit: usize,
+    /// How many bytes of content have arrived, kept or not.
+    seen: usize,
     /// The content outgrew the limit and was dropped.
     over: bool,
     /// The server's memory budget had no room for the content, so it was
@@ -31,6 +33,7 @@ impl Body {
         Body {
             data: Vec::new(),
             limit,
+            seen: 0,
             over: false,
             starved: false,
         }
@@ -39,6 +42,11 @@ impl Body {
     /// The bytes of content kept so far.
     pub(crate) fn held(&self) -> usize {
         self.data.len()
+    }
+
+    /// By how many bytes the content that has arrived is past the limit.
+    pub(crate) fn excess(&self) -> usize {
+        self.seen.saturating_sub(self.limit)
     }
 
     /// Drops the content kept so far, and keeps nothing more: the server
@@ -54,6 +62,7 @@ impl Body {
     /// Adds content. Once the content is longer than the limit, what was
     /// kept is dropped and nothing more is kept.
     fn push(&mut self, bytes: &[u8]) {
+        self.seen = self.seen.saturating_add(bytes.len());
         if self.over || self.starved {
             return;
         }

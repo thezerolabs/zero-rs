@@ -222,9 +222,16 @@ pub struct SmtpCarrier {
     body: Body,
     /// Some of the message being put together arrived as early data.
     early: bool,
-    /// How many commands have been turned down since the last accepted
-    /// message.
+    /// How many commands have been turned down in the session, and messages
+    /// at the end of their data.
     errors: usize,
+    /// How many messages the client has been told to go ahead with.
+    messages: usize,
+    /// How many command lines the client has sent.
+    commands: usize,
+    /// When the session has lasted as long as it may. Known from the first
+    /// `drive`.
+    ends: Nanos,
     /// The client's time to send: a whole command, counted from the reply
     /// to the one before, or mail data, which moves it on only by what the
     /// bytes are worth at the minimum rate (DX11650).
@@ -252,6 +259,7 @@ impl SmtpCarrier {
         // With a limit of zero no message could ever be sent.
         config.max_message_size = config.max_message_size.max(1);
         config.max_recipients = config.max_recipients.max(1);
+        config.max_messages = config.max_messages.max(1);
         let host = if address::is_host(config.hostname.as_bytes()) {
             config.hostname.clone()
         } else {
@@ -281,6 +289,9 @@ impl SmtpCarrier {
             body: Body::new(0),
             early: false,
             errors: 0,
+            messages: 0,
+            commands: 0,
+            ends: Nanos::MAX,
             input: Pace::start(0, 0),
             stall: None,
             requests: 0,
@@ -313,17 +324,18 @@ impl SmtpCarrier {
         )
     }
 
-    /// When the client has taken too long, if that is being counted. It is
-    /// not while the gateway has a message, nor while a reply waits to be
-    /// written: the stall deadline covers that. While TLS starts it is
-    /// counted from the answer to STARTTLS, so that a handshake that never
-    /// ends is given up even where nothing else bounds it.
+    /// When the client has taken too long, or the session has lasted as
+    /// long as it may, if that is being counted. It is not while the
+    /// gateway has a message, nor while a reply waits to be written: the
+    /// stall deadline covers that. While TLS starts it is counted from the
+    /// answer to STARTTLS, so that a handshake that never ends is given up
+    /// even where nothing else bounds it.
     fn deadline(&self) -> Option<Nanos> {
         let counting = matches!(
             self.phase,
             Phase::Greeting | Phase::Command | Phase::Data | Phase::Upgrading
         ) && self.out.pending() == 0;
-        counting.then(|| self.input.deadline())
+        counting.then(|| self.input.deadline().min(self.ends))
     }
 
     /// Does everything that can be done now: writes, reads, commands.
@@ -435,11 +447,25 @@ impl SmtpCarrier {
                     .moved(now, read, self.config.min_rate, self.config.command_timeout);
                 if ended {
                     self.on_message(conn, gateway, now);
+                } else if self.body.excess() > self.config.oversize_margin {
+                    // Too far past the limit to go on reading for an end
+                    // that may never come.
+                    self.say(conn, reply::TOO_BIG, now);
+                    self.close();
                 }
                 continue;
             }
             let (read, end) = self.lines.feed(&data[used..]);
             used += read;
+            if end.is_some() {
+                self.commands = self.commands.saturating_add(1);
+                if self.commands > self.config.max_commands {
+                    self.lines.take();
+                    self.exchange = None;
+                    self.part(conn, "Too many commands in one session", now);
+                    continue;
+                }
+            }
             match end {
                 Some(LineEnd::Complete) => {
                     let line = self.lines.take();
@@ -559,6 +585,8 @@ impl SmtpCarrier {
                 let limit = self.config.max_message_size as u64;
                 if self.helo.is_none() || self.from.is_some() {
                     self.fail(conn, reply::BAD_SEQUENCE, now);
+                } else if self.messages >= self.config.max_messages {
+                    self.part(conn, "Too many messages in one session", now);
                 } else if size.is_some_and(|size| size > limit) {
                     self.say(conn, reply::TOO_BIG, now);
                 } else {
@@ -586,6 +614,7 @@ impl SmtpCarrier {
                     self.body = Body::new(self.config.max_message_size);
                     self.unstuffer = Unstuffer::new();
                     self.phase = Phase::Data;
+                    self.messages += 1;
                     self.say(conn, reply::START_INPUT, now);
                 }
             }
@@ -714,8 +743,8 @@ impl SmtpCarrier {
         let body = std::mem::replace(&mut self.body, Body::new(0));
         let content = match body.into_content() {
             Ok(content) => content,
-            Err(Dropped::TooBig) => return self.conclude(conn, reply::TOO_BIG, now),
-            Err(Dropped::NoRoom) => return self.conclude(conn, reply::NO_ROOM, now),
+            Err(Dropped::TooBig) => return self.turn_down(conn, reply::TOO_BIG, now),
+            Err(Dropped::NoRoom) => return self.turn_down(conn, reply::NO_ROOM, now),
         };
         let request = self.next_request();
         // The mail is stored as any blob is: the gateway's checks see the
@@ -729,7 +758,7 @@ impl SmtpCarrier {
                 self.phase = Phase::Storing;
                 self.waiting = request;
             }
-            Err(refusal) => self.conclude(conn, reply::refused(&refusal).as_bytes(), now),
+            Err(refusal) => self.turn_down(conn, reply::refused(&refusal).as_bytes(), now),
         }
     }
 
@@ -758,7 +787,7 @@ impl SmtpCarrier {
                 self.phase = Phase::Deciding;
                 self.waiting = request;
             }
-            Err(refusal) => self.conclude(conn, reply::refused(&refusal).as_bytes(), now),
+            Err(refusal) => self.turn_down(conn, reply::refused(&refusal).as_bytes(), now),
         }
     }
 
@@ -770,15 +799,34 @@ impl SmtpCarrier {
         self.say(conn, reply, now);
     }
 
-    /// Turns a command down. A client that has had too many turned down is
-    /// told so instead, and the connection ends.
+    /// Ends a message that is not accepted with its reply, and counts it as
+    /// an error of the session: the client sent a whole message for
+    /// nothing, whatever the reason. A client that has had too many errors
+    /// is told so after the reply, and the connection ends (DX11656).
+    fn turn_down(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
+        self.conclude(conn, reply, now);
+        if self.errors < self.config.max_errors {
+            self.errors += 1;
+        } else {
+            self.part(conn, "Too many errors", now);
+        }
+    }
+
+    /// Turns a command down. A client that has had too many errors is told
+    /// so instead, and the connection ends.
     fn fail(&mut self, conn: &mut dyn Connection, reply: &[u8], now: Nanos) {
         if self.errors < self.config.max_errors {
             self.errors += 1;
             return self.say(conn, reply, now);
         }
+        self.part(conn, "Too many errors", now);
+    }
+
+    /// Tells the client that the session is over because it has passed one
+    /// of its bounds, and ends the connection once it has been told.
+    fn part(&mut self, conn: &mut dyn Connection, why: &str, now: Nanos) {
         let reply = format!(
-            "421 4.7.0 {} Too many errors, closing transmission channel\r\n",
+            "421 4.7.0 {} {why}, closing transmission channel\r\n",
             self.host
         );
         self.say(conn, reply.as_bytes(), now);
@@ -873,6 +921,11 @@ impl SmtpCarrier {
             Phase::Upgrading => return self.abandon(conn, b"TLS did not start in time"),
             _ => {}
         }
+        if !self.input.expired(now) {
+            // The client is in time, and the session has lasted as long as
+            // it may.
+            return self.part(conn, "Session has lasted too long", now);
+        }
         let reply = format!(
             "421 4.4.2 {} Timeout, closing transmission channel\r\n",
             self.host
@@ -960,6 +1013,7 @@ impl Carrier for SmtpCarrier {
         }
         if !self.started {
             self.started = true;
+            self.ends = now.saturating_add(self.config.max_session_time);
             self.listen(now);
             if conn.info().is_secure() {
                 self.offers_auth = true;
@@ -1040,24 +1094,25 @@ impl Carrier for SmtpCarrier {
                 self.on_stored(blob, conn, gateway, now);
             }
             (Phase::Deciding, Reply::Accepted { position, .. }) => {
-                self.errors = 0;
                 self.conclude(conn, reply::accepted(position).as_bytes(), now);
             }
             (Phase::Deciding, Reply::Rejected { body }) => {
-                self.conclude(conn, reply::rejected(&body).as_bytes(), now);
+                self.turn_down(conn, reply::rejected(&body).as_bytes(), now);
             }
             (_, Reply::Refused(refusal)) => {
-                self.conclude(conn, reply::refused(&refusal).as_bytes(), now);
+                self.turn_down(conn, reply::refused(&refusal).as_bytes(), now);
             }
             // Not an answer to what was asked. The client is told to try
             // again; the idempotency key keeps a second try from being
             // applied twice.
-            _ => self.conclude(conn, reply::LOCAL_ERROR, now),
+            _ => self.turn_down(conn, reply::LOCAL_ERROR, now),
         }
         // The message a shutdown waited for has its reply.
         if self.leaving && self.phase == Phase::Command {
             self.leave(conn, now);
         }
+        // So has the one a session waited for whose time ran out meanwhile.
+        self.expire(conn, now);
         self.pump(conn, gateway, now);
         self.charge_held(conn, gateway);
     }

@@ -132,10 +132,18 @@
 //!   and the ones before it stay.
 //! * A MAIL that declares a size over [`SmtpConfig::max_message_size`] is
 //!   answered with 552. A message that turns out larger is read to its end
-//!   without being kept, and then answered with 552.
+//!   without being kept, and then answered with 552. One that goes more
+//!   than [`SmtpConfig::oversize_margin`] past the limit is not read to its
+//!   end: it is answered with 552 where it is and the connection is closed.
 //! * A client that takes longer than [`SmtpConfig::command_timeout`] is
 //!   answered with 421 and the connection is closed. So is one that has had
-//!   more than [`SmtpConfig::max_errors`] commands turned down.
+//!   more than [`SmtpConfig::max_errors`] errors.
+//! * A session is bounded. The MAIL after [`SmtpConfig::max_messages`]
+//!   messages and the line after [`SmtpConfig::max_commands`] command lines
+//!   are answered with 421 and the connection is closed, and so is the
+//!   session once it has lasted [`SmtpConfig::max_session_time`], whatever
+//!   the client is in the middle of sending. A message the gateway already
+//!   has is answered first.
 //! * QUIT is answered with 221 and the connection is closed. If the client
 //!   goes away without it, a message it was in the middle of is dropped.
 //! * When the server shuts down, the client is told with `421 4.3.2` and
@@ -181,9 +189,13 @@
 //!   under a deadline: a client that sends a byte now and then is timed out
 //!   about as soon as one that sends nothing. The timeout does not run
 //!   while the gateway has a message.
-//! * A recipient over the limit and a message over the size limit do not
-//!   count as errors. The count of errors starts again when a message is
-//!   accepted.
+//! * A recipient over the limit and a MAIL that declares too large a size
+//!   do not count as errors. A message that is not accepted at the end of
+//!   its data does, whatever the reason: too large, refused by a check or
+//!   for want of room, or rejected by the application. The client is told
+//!   what became of the message, and if that was one error too many, a 421
+//!   follows the reply. The count of errors runs for the whole session: an
+//!   accepted message does not start it again.
 //! * A clean end (after QUIT, a timeout, too many errors, a shutdown, or
 //!   the client finishing its side) writes what is queued and then calls
 //!   `finish` on the stream. A client that does not take a reply for
