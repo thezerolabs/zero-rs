@@ -31,7 +31,7 @@ use bytes::Bytes;
 use zr_core::{BlobRef, Nanos, PartitionId, Refusal, RefusalCode, Timestamp};
 
 use crate::budget::Budget;
-use crate::carrier::Dispatch;
+use crate::carrier::{Dispatch, SharedCredential};
 use crate::check::{CheckCtx, Checks, Verdict};
 use crate::conn::ConnInfo;
 use crate::message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
@@ -336,7 +336,15 @@ impl<B: Backend> Gateway<B> {
         Ok(())
     }
 
-    fn submit(&mut self, state: &mut ConnState, mut message: Message) -> Result<(), Refusal> {
+    /// Takes a message for the gateway. A message sent with a batch's
+    /// shared credential comes with `shared`, which keeps what the checks
+    /// that look at nothing but the credential decided.
+    fn submit(
+        &mut self,
+        state: &mut ConnState,
+        mut message: Message,
+        shared: Option<&mut SharedCredential>,
+    ) -> Result<(), Refusal> {
         if state.closed {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -441,7 +449,11 @@ impl<B: Backend> Gateway<B> {
                 now: self.now,
                 wall: self.wall,
             };
-            if let Verdict::Refuse(refusal) = self.checks.run(&mut message, &ctx) {
+            let verdict = match shared {
+                Some(shared) => self.checks.run_shared(&mut message, &ctx, shared),
+                None => self.checks.run(&mut message, &ctx),
+            };
+            if let Verdict::Refuse(refusal) = verdict {
                 self.stats.checks += 1;
                 return Err(refusal);
             }
@@ -553,7 +565,19 @@ impl<B: Backend> ConnGate<'_, B> {
 
 impl<B: Backend> Dispatch for ConnGate<'_, B> {
     fn submit(&mut self, message: Message) -> Result<(), Refusal> {
-        self.gateway.submit(self.state, message)
+        self.gateway.submit(self.state, message, None)
+    }
+
+    fn submit_shared(
+        &mut self,
+        mut message: Message,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        if !message.credential.is_empty() {
+            return self.gateway.submit(self.state, message, None);
+        }
+        message.credential = shared.credential().clone();
+        self.gateway.submit(self.state, message, Some(shared))
     }
 
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {

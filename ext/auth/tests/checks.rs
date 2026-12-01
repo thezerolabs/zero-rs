@@ -300,6 +300,35 @@ fn the_checks_have_names() {
     assert_eq!(Acl::new().name(), "acl");
 }
 
+#[test]
+fn a_token_is_judged_by_the_credential_and_the_time_alone() {
+    // So the gateway may check a credential that a batch shares once, and
+    // must run the access list for each message.
+    let mut auth = TokenAuth::new(keys());
+    assert!(auth.credential_only());
+    assert!(!acl().credential_only());
+    let with_tenant = token(&alice().with_tenant("acme").unwrap());
+    let expired = token(&Claims::new("alice", Timestamp(10)).unwrap());
+    let messages = [
+        Message::query(1, "q", "key", ""),
+        Message::command(2, "orders.create", "other", "payload"),
+        Message::subscribe(3, "topic"),
+    ];
+    for message in messages {
+        let mut good = message.clone().with_credential(with_tenant.clone());
+        assert_eq!(run(&mut auth, &mut good), Verdict::Pass);
+        assert_eq!(
+            (&good.principal[..], &good.tenant[..]),
+            (&b"alice"[..], &b"acme"[..])
+        );
+        let mut old = message.with_credential(expired.clone());
+        assert_eq!(
+            refusal(run(&mut auth, &mut old)).detail,
+            "expired credential"
+        );
+    }
+}
+
 fn acl() -> Acl {
     Acl::new()
         .allow(Who::Anyone, Kinds::QUERY, Names::prefix("public."))

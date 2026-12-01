@@ -77,6 +77,31 @@ pub trait Dispatch {
     /// returned here and nothing else happens.
     fn submit(&mut self, message: Message) -> Result<(), Refusal>;
 
+    /// Hands the gateway a message sent with a credential that other
+    /// messages share, as the messages of one batch do.
+    ///
+    /// A message with no credential of its own is given `shared`'s, and is
+    /// then taken as [`Dispatch::submit`] would take it, with one
+    /// difference: the gateway may run the checks that look at nothing but
+    /// the credential (see [`Check::credential_only`](crate::Check::credential_only))
+    /// once for all the messages that share it, and give the others what
+    /// they decided. Every other limit and check applies to each message on
+    /// its own, and a refusal refuses that message alone. A message with a
+    /// credential of its own is taken as [`Dispatch::submit`] takes it.
+    ///
+    /// The default gives the message the shared credential and calls
+    /// [`Dispatch::submit`].
+    fn submit_shared(
+        &mut self,
+        mut message: Message,
+        shared: &mut SharedCredential,
+    ) -> Result<(), Refusal> {
+        if message.credential.is_empty() {
+            message.credential = shared.credential().clone();
+        }
+        self.submit(message)
+    }
+
     /// Stores `data` as a blob. `ask` says who asks: a message made with
     /// [`Message::store_blob`] that carries the request's id, credential and
     /// early-data mark. The gateway's limits, bookkeeping and check slots
@@ -104,4 +129,43 @@ pub trait Dispatch {
     /// Carriers charge against it what they hold between calls: the bodies
     /// of requests still arriving, and output the client has not taken.
     fn budget(&self) -> &Budget;
+}
+
+/// A credential that the messages of one batch share, and what the gateway
+/// made of it.
+///
+/// A carrier makes one for each batch it reads and hands it to
+/// [`Dispatch::submit_shared`] with each of the batch's messages, in the
+/// same call to the carrier. It starts out knowing nothing, and the gateway
+/// keeps in it what its checks decided, for the next message.
+#[derive(Clone, Debug, Default)]
+pub struct SharedCredential {
+    credential: Bytes,
+    pub(crate) decided: Option<Decided>,
+}
+
+impl SharedCredential {
+    /// A shared credential that nothing has been decided about.
+    pub fn new(credential: Bytes) -> SharedCredential {
+        SharedCredential {
+            credential,
+            decided: None,
+        }
+    }
+
+    /// The credential.
+    pub fn credential(&self) -> &Bytes {
+        &self.credential
+    }
+}
+
+/// What the checks that look at nothing but the credential decided about a
+/// shared credential, and on which connection and at what time: the
+/// principal and tenant they set, or their refusal.
+#[derive(Clone, Debug)]
+pub(crate) struct Decided {
+    pub(crate) conn: u64,
+    pub(crate) now: Nanos,
+    pub(crate) wall: Timestamp,
+    pub(crate) outcome: Result<(Bytes, Bytes), Refusal>,
 }

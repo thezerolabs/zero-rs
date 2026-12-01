@@ -10,6 +10,7 @@
 
 use zr_core::{Nanos, Refusal, Timestamp};
 
+use crate::carrier::{Decided, SharedCredential};
 use crate::conn::ConnInfo;
 use crate::message::Message;
 
@@ -58,12 +59,34 @@ pub trait Check: Send + 'static {
     /// Looks at a message and passes or refuses it. A check may fill in
     /// `principal` and `tenant`, and may rewrite the routing key.
     fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict;
+
+    /// Whether the check looks at nothing but the message's credential.
+    ///
+    /// A check that says so decides from the credential and the context
+    /// alone, sets nothing but `principal` and `tenant`, reads them only as
+    /// the checks before it in the same run set them, and keeps nothing
+    /// from one message for the next. Given the same credential and the same
+    /// context, it always decides the same way.
+    ///
+    /// When the checks at the front of the line all say so, the gateway
+    /// runs them once for the messages of a batch that share a credential
+    /// (see [`Dispatch::submit_shared`](crate::Dispatch::submit_shared)), and
+    /// gives each of those messages what they decided. Every check after
+    /// them still runs for each message.
+    ///
+    /// The default is false: the check runs for every message.
+    fn credential_only(&self) -> bool {
+        false
+    }
 }
 
 /// The checks of one edge core, in slot order.
 #[derive(Default)]
 pub struct Checks {
     checks: Vec<(Slot, Box<dyn Check>)>,
+    /// How many checks at the front say they look at nothing but the
+    /// credential.
+    lead: usize,
 }
 
 impl Checks {
@@ -77,6 +100,11 @@ impl Checks {
     pub fn add(&mut self, slot: Slot, check: Box<dyn Check>) {
         let at = self.checks.partition_point(|(s, _)| *s <= slot);
         self.checks.insert(at, (slot, check));
+        self.lead = self
+            .checks
+            .iter()
+            .take_while(|(_, check)| check.credential_only())
+            .count();
     }
 
     /// Adds a check to a slot.
@@ -97,13 +125,69 @@ impl Checks {
 
     /// Runs every check in order and stops at the first refusal.
     pub fn run(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
-        for (_, check) in &mut self.checks {
-            if let Verdict::Refuse(r) = check.check(message, ctx) {
-                return Verdict::Refuse(r);
-            }
-        }
-        Verdict::Pass
+        run_all(&mut self.checks, message, ctx)
     }
+
+    /// Runs every check for a message sent with `shared`'s credential, and
+    /// decides as [`Checks::run`] would.
+    ///
+    /// The checks at the front that look at nothing but the credential run
+    /// for the first such message on the connection at this time, and what
+    /// they decided is kept in `shared` for the others: the verdict, and the
+    /// principal and tenant they set. The checks after them run for each
+    /// message.
+    pub(crate) fn run_shared(
+        &mut self,
+        message: &mut Message,
+        ctx: &CheckCtx<'_>,
+        shared: &mut SharedCredential,
+    ) -> Verdict {
+        let lead = self.lead;
+        if lead == 0 {
+            return self.run(message, ctx);
+        }
+        let key = (ctx.conn.id, ctx.now, ctx.wall);
+        let outcome = match &shared.decided {
+            Some(decided) if (decided.conn, decided.now, decided.wall) == key => {
+                decided.outcome.clone()
+            }
+            _ => {
+                let outcome = match run_all(&mut self.checks[..lead], message, ctx) {
+                    Verdict::Pass => Ok((message.principal.clone(), message.tenant.clone())),
+                    Verdict::Refuse(refusal) => Err(refusal),
+                };
+                shared.decided = Some(Decided {
+                    conn: ctx.conn.id,
+                    now: ctx.now,
+                    wall: ctx.wall,
+                    outcome: outcome.clone(),
+                });
+                outcome
+            }
+        };
+        match outcome {
+            Ok((principal, tenant)) => {
+                message.principal = principal;
+                message.tenant = tenant;
+                run_all(&mut self.checks[lead..], message, ctx)
+            }
+            Err(refusal) => Verdict::Refuse(refusal),
+        }
+    }
+}
+
+/// Runs `checks` in order and stops at the first refusal.
+fn run_all(
+    checks: &mut [(Slot, Box<dyn Check>)],
+    message: &mut Message,
+    ctx: &CheckCtx<'_>,
+) -> Verdict {
+    for (_, check) in checks {
+        if let Verdict::Refuse(r) = check.check(message, ctx) {
+            return Verdict::Refuse(r);
+        }
+    }
+    Verdict::Pass
 }
 
 #[cfg(test)]
@@ -161,5 +245,40 @@ mod tests {
             b"abc",
             "checks after the refusal must not run"
         );
+    }
+
+    /// Looks at nothing but the credential.
+    struct Token(&'static str);
+    impl Check for Token {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn check(&mut self, m: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+            m.principal = m.credential.clone();
+            Verdict::Pass
+        }
+        fn credential_only(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn only_the_checks_at_the_front_that_look_at_nothing_but_the_credential_are_shared() {
+        let lead = |checks: &Checks| checks.lead;
+        let checks = Checks::new()
+            .with(Slot::Authorize, Box::new(Tag("x")))
+            .with(Slot::Authenticate, Box::new(Token("a")))
+            .with(Slot::Tenant, Box::new(Token("b")));
+        assert_eq!(lead(&checks), 2);
+        // Another in a later slot does not join them while one that is not
+        // shared stands before it.
+        let checks = checks.with(Slot::Custom, Box::new(Token("c")));
+        assert_eq!(lead(&checks), 2);
+        // One that is not shared, added ahead of them, ends the run.
+        let checks = Checks::new()
+            .with(Slot::Authenticate, Box::new(Tag("x")))
+            .with(Slot::Authenticate, Box::new(Token("a")));
+        assert_eq!(lead(&checks), 0);
+        assert_eq!(lead(&Checks::new()), 0);
     }
 }

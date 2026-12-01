@@ -1,9 +1,10 @@
 //! The gateway between carriers and the backend.
 
 use bytes::Bytes;
+use zero_rs_gateway::testing::Recorder;
 use zero_rs_gateway::{
     BLOB_LOAD, BLOB_STORE, Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch,
-    Gateway, Kind, Limits, Message, Outbound, Reply, RequestId, Slot, Verdict,
+    Gateway, Kind, Limits, Message, Outbound, Reply, RequestId, SharedCredential, Slot, Verdict,
 };
 use zr_core::{BlobRef, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
 
@@ -861,4 +862,266 @@ fn a_blob_request_with_a_credential_over_the_limit_is_refused() {
         code(g.conn(&mut c).store_blob(ask, Bytes::new())),
         RefusalCode::TooLarge
     );
+}
+
+/// Reads a credential `user:<name>` or `user:<name>@<tenant>`, sets the
+/// principal and the tenant from it, and refuses any other credential. It
+/// looks at nothing but the credential, and counts the messages it saw.
+#[derive(Default)]
+struct Tokens(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Tokens {
+    fn calls(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        self.0.clone()
+    }
+}
+
+impl Check for Tokens {
+    fn name(&self) -> &'static str {
+        "tokens"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(rest) = message.credential.strip_prefix(b"user:") else {
+            return Verdict::Refuse(Refusal::new(
+                RefusalCode::Unauthorized,
+                "unknown credential",
+            ));
+        };
+        match rest.iter().position(|&b| b == b'@') {
+            Some(at) => {
+                message.principal = Bytes::copy_from_slice(&rest[..at]);
+                message.tenant = Bytes::copy_from_slice(&rest[at + 1..]);
+            }
+            None => message.principal = Bytes::copy_from_slice(rest),
+        }
+        Verdict::Pass
+    }
+
+    fn credential_only(&self) -> bool {
+        true
+    }
+}
+
+fn calls(count: &std::sync::atomic::AtomicUsize) -> usize {
+    count.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn a_shared_credential_is_checked_once_for_the_messages_that_carry_none() {
+    let tokens = Tokens::default();
+    let count = tokens.calls();
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new()
+            .with(Slot::Authorize, Box::new(seen))
+            .with(Slot::Authenticate, Box::new(tokens)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(4));
+    let mut shared = SharedCredential::new(Bytes::from_static(b"user:ann@acme"));
+    let mut d = g.conn(&mut c);
+    for request in 1..=3 {
+        let mut message = Message::command(request, "n", "k", "");
+        message.principal = Bytes::from_static(b"root");
+        d.submit_shared(message, &mut shared).unwrap();
+    }
+    // A message with a credential of its own has it checked as usual.
+    let own = Message::query(4, "n", "k", "").with_credential("user:bob");
+    d.submit_shared(own, &mut shared).unwrap();
+    d.submit_shared(Message::command(5, "n", "k", ""), &mut shared)
+        .unwrap();
+    assert_eq!(calls(&count), 2);
+    // The check after it, which does not look only at the credential, saw
+    // every message, each with what the first check decided.
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 5);
+        assert!(log.iter().all(|m| !m.principal.is_empty()));
+    }
+    let routed: Vec<_> = g
+        .backend()
+        .routed
+        .iter()
+        .map(|(_, m)| {
+            (
+                m.request,
+                m.credential.clone(),
+                m.principal.clone(),
+                m.tenant.clone(),
+            )
+        })
+        .collect();
+    let ann = |request| {
+        (
+            request,
+            Bytes::from_static(b"user:ann@acme"),
+            Bytes::from_static(b"ann"),
+            Bytes::from_static(b"acme"),
+        )
+    };
+    let bob = (
+        4,
+        Bytes::from_static(b"user:bob"),
+        Bytes::from_static(b"bob"),
+        Bytes::new(),
+    );
+    assert_eq!(routed, vec![ann(1), ann(2), ann(3), bob, ann(5)]);
+    assert_eq!(c.in_flight(), 5);
+
+    // At another time, or for another batch, it is checked afresh.
+    g.set_time(78, Timestamp(5));
+    let mut d = g.conn(&mut c);
+    d.submit_shared(Message::command(6, "n", "k", ""), &mut shared)
+        .unwrap();
+    assert_eq!(calls(&count), 3);
+    let mut next = SharedCredential::new(Bytes::from_static(b"user:cy"));
+    d.submit_shared(Message::command(7, "n", "k", ""), &mut next)
+        .unwrap();
+    d.submit_shared(Message::command(8, "n", "k", ""), &mut next)
+        .unwrap();
+    assert_eq!(calls(&count), 4);
+    let last = &g.backend().routed[7].1;
+    assert_eq!(
+        (&last.principal[..], &last.tenant[..]),
+        (&b"cy"[..], &b""[..])
+    );
+}
+
+#[test]
+fn a_refused_shared_credential_refuses_each_message_that_uses_it_and_no_other() {
+    let tokens = Tokens::default();
+    let count = tokens.calls();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(tokens)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(5));
+    let mut shared = SharedCredential::new(Bytes::from_static(b"stolen"));
+    let mut d = g.conn(&mut c);
+    for request in 1..=3 {
+        let refused = d.submit_shared(Message::command(request, "n", "k", ""), &mut shared);
+        assert_eq!(code(refused), RefusalCode::Unauthorized);
+    }
+    let own = Message::command(4, "n", "k", "").with_credential("user:ann");
+    d.submit_shared(own, &mut shared).unwrap();
+    assert_eq!(calls(&count), 2);
+    let routed: Vec<_> = g.backend().routed.iter().map(|(_, m)| m.request).collect();
+    assert_eq!(routed, vec![4]);
+    assert_eq!((g.stats().checks, c.in_flight()), (3, 1));
+}
+
+#[test]
+fn each_message_sent_with_a_shared_credential_meets_every_other_rule_on_its_own() {
+    let tokens = Tokens::default();
+    let count = tokens.calls();
+    let limits = Limits {
+        max_in_flight: 3,
+        max_payload: 8,
+        ..Limits::default()
+    };
+    let mut g = gateway(
+        Checks::new()
+            .with(Slot::Authenticate, Box::new(tokens))
+            .with(Slot::Authorize, Box::new(Users)),
+        limits,
+    );
+    let mut c = ConnState::new(ConnInfo::memory(6));
+    let mut shared = SharedCredential::new(Bytes::from_static(b"user:ann"));
+    let early = |mut m: Message| {
+        m.early = true;
+        m
+    };
+    let mut d = g.conn(&mut c);
+    let mut send = |message: Message| d.submit_shared(message, &mut shared);
+    // Early data: a command that is not safe to repeat is refused, and the
+    // query after it is taken.
+    assert_eq!(
+        code(send(early(Message::command(1, "n", "k", "")))),
+        RefusalCode::TooEarly
+    );
+    assert_eq!(
+        code(send(Message::command(2, "n", "k", vec![0u8; 9]))),
+        RefusalCode::TooLarge
+    );
+    send(early(Message::query(3, "n", "k", ""))).unwrap();
+    send(Message::command(4, "n", "k", "")).unwrap();
+    send(Message::command(5, "n", "k", "")).unwrap();
+    // The connection's limit on requests in flight counts each message.
+    assert_eq!(
+        code(send(Message::command(6, "n", "k", ""))),
+        RefusalCode::Overloaded
+    );
+    let routed: Vec<_> = g.backend().routed.iter().map(|(_, m)| m.request).collect();
+    assert_eq!(routed, vec![3, 4, 5]);
+    let stats = g.stats();
+    assert_eq!(
+        (stats.too_early, stats.too_large, stats.bookkeeping),
+        (1, 1, 1)
+    );
+    assert_eq!(calls(&count), 1);
+
+    // A shared credential over the limit is refused for each message, before
+    // any check sees it.
+    let limits = Limits {
+        max_credential: 4,
+        ..Limits::default()
+    };
+    let tokens = Tokens::default();
+    let count = tokens.calls();
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(tokens)),
+        limits,
+    );
+    let mut c = ConnState::new(ConnInfo::memory(7));
+    let mut d = g.conn(&mut c);
+    for request in 1..=2 {
+        let refused = d.submit_shared(Message::query(request, "n", "k", ""), &mut shared);
+        assert_eq!(code(refused), RefusalCode::TooLarge);
+    }
+    assert_eq!(calls(&count), 0);
+}
+
+#[test]
+fn checks_behind_one_that_looks_at_more_than_the_credential_run_for_every_message() {
+    let tokens = Tokens::default();
+    let count = tokens.calls();
+    let seen = Seen::default();
+    let log = seen.0.clone();
+    let mut g = gateway(
+        Checks::new()
+            .with(Slot::Authenticate, Box::new(seen))
+            .with(Slot::Authenticate, Box::new(tokens)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(9));
+    let mut shared = SharedCredential::new(Bytes::from_static(b"user:ann"));
+    let mut d = g.conn(&mut c);
+    for request in 1..=3 {
+        d.submit_shared(Message::query(request, "n", "k", ""), &mut shared)
+            .unwrap();
+    }
+    assert_eq!((calls(&count), log.lock().unwrap().len()), (3, 3));
+    assert!(
+        g.backend()
+            .routed
+            .iter()
+            .all(|(_, m)| &m.principal[..] == b"ann")
+    );
+}
+
+#[test]
+fn a_dispatch_of_its_own_gives_each_message_the_shared_credential_by_default() {
+    let mut recorder = Recorder::new();
+    let mut shared = SharedCredential::new(Bytes::from_static(b"shared"));
+    recorder
+        .submit_shared(Message::query(1, "n", "k", ""), &mut shared)
+        .unwrap();
+    let own = Message::query(2, "n", "k", "").with_credential("own");
+    recorder.submit_shared(own, &mut shared).unwrap();
+    let credentials: Vec<_> = recorder.take().into_iter().map(|m| m.credential).collect();
+    assert_eq!(credentials, vec!["shared", "own"]);
+    assert_eq!(&shared.credential()[..], b"shared");
 }

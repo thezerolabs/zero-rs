@@ -175,6 +175,13 @@ impl Check for TokenAuth {
             Err(_) => refuse(DETAIL_INVALID),
         }
     }
+
+    /// True: the check decides from the credential and the wall-clock time
+    /// alone, and keeps nothing between messages, so the messages of a batch
+    /// that share a credential have it checked once.
+    fn credential_only(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
