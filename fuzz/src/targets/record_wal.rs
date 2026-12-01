@@ -498,21 +498,53 @@ fn records_in(body: &[u8]) -> Option<u32> {
 
 // Superblocks.
 
+/// A state of each of the superblock's three versions: one that released
+/// nothing, written in version 1 as before releases were made; one that
+/// released, in version 2; and one that is recovering, in version 3.
 fn superblock_state(input: &mut Input<'_>) -> SuperblockState {
-    SuperblockState {
+    let state = SuperblockState {
         cluster_id: input.u64(),
         partition: input.u32(),
         view: input.u64(),
         voted_view: input.u64(),
         commit_lsn: Lsn(input.u64()),
         commit_chain_hash: input.u64(),
+        ..SuperblockState::default()
+    };
+    match input.byte() % 4 {
+        2 => SuperblockState {
+            base: Lsn(input.u64()),
+            base_chain_hash: input.u64(),
+            ..state
+        },
+        3 => SuperblockState {
+            base: Lsn(input.u64()),
+            base_chain_hash: input.u64(),
+            recovering: true,
+            ..state
+        },
+        _ => state,
     }
+}
+
+/// Whether a copy of `state` is written in version 2 or 3, which give bytes
+/// 64..80 their meaning: the state records a release or is recovering.
+fn superblock_extended(state: &SuperblockState) -> bool {
+    state.recovering || state.base != Lsn::ZERO || state.base_chain_hash != 0
 }
 
 /// Writes a copy of the superblock at `generation` into `copy`.
 fn superblock_copy(copy: &mut [u8], generation: u64, state: &SuperblockState) {
     copy.fill(0);
+    let version = if state.recovering {
+        3
+    } else if superblock_extended(state) {
+        2
+    } else {
+        1
+    };
     copy[..8].copy_from_slice(&SUPERBLOCK_MAGIC);
+    copy[7] = version;
     copy[8..16].copy_from_slice(&generation.to_le_bytes());
     copy[16..24].copy_from_slice(&state.cluster_id.to_le_bytes());
     copy[24..28].copy_from_slice(&state.partition.to_le_bytes());
@@ -520,6 +552,10 @@ fn superblock_copy(copy: &mut [u8], generation: u64, state: &SuperblockState) {
     copy[40..48].copy_from_slice(&state.voted_view.to_le_bytes());
     copy[48..56].copy_from_slice(&state.commit_lsn.0.to_le_bytes());
     copy[56..64].copy_from_slice(&state.commit_chain_hash.to_le_bytes());
+    if superblock_extended(state) {
+        copy[64..72].copy_from_slice(&state.base.0.to_le_bytes());
+        copy[72..80].copy_from_slice(&state.base_chain_hash.to_le_bytes());
+    }
     seal(copy);
 }
 
@@ -551,11 +587,13 @@ fn superblock(input: &mut Input<'_>) {
                     superblock_copy(copy, generation, &state);
                     let lie = input.byte();
                     if lie & 1 != 0 {
-                        // A byte that must be zero is not.
+                        // A byte that must be zero is not: in versions 2
+                        // and 3, bytes 64..80 hold the release.
+                        let known = if superblock_extended(&state) { 80 } else { 64 };
                         let at = if lie & 2 != 0 {
                             28 + usize::from(lie >> 2) % 4
                         } else {
-                            64 + usize::from(lie >> 2)
+                            known + usize::from(lie >> 2)
                         };
                         copy[at] = 1;
                         seal(copy);
@@ -1421,6 +1459,22 @@ fn test_state(script: &mut Script) -> &mut Script {
         .u64(13)
         .u64(1001)
         .u64(0xfeed_f00d_dead_beef)
+        .byte(0)
+}
+
+/// The state of the superblock's own tests, released at 900 (version 2), or
+/// recovering with its log from 900 on (version 3).
+fn test_state_released(script: &mut Script, recovering: bool) -> &mut Script {
+    script
+        .u64(0x0c1a_57e4)
+        .u32(7)
+        .u64(12)
+        .u64(13)
+        .u64(1001)
+        .u64(0xfeed_f00d_dead_beef)
+        .byte(if recovering { 3 } else { 2 })
+        .u64(900)
+        .u64(0x0dd_ba11)
 }
 
 fn superblock_seeds(seeds: &mut Vec<Vec<u8>>) {
@@ -1443,6 +1497,19 @@ fn superblock_seeds(seeds: &mut Vec<Vec<u8>>) {
     let mut short = Script::new();
     short.byte(6).byte(3).byte(2).u64(4);
     seeds.push(test_state(&mut short).byte(0).byte(0).build());
+    // A copy that released at generation 4 and a recovering one at 5, then
+    // a released state written over them.
+    let mut kept = Script::new();
+    kept.byte(6).byte(1).byte(2).u64(4);
+    test_state_released(&mut kept, false).byte(0).byte(2).u64(5);
+    test_state_released(&mut kept, true).byte(0);
+    seeds.push(test_state_released(&mut kept, false).build());
+    // The newer, released copy with a byte past its release set.
+    let mut lie = Script::new();
+    lie.byte(6).byte(1).byte(2).u64(4);
+    test_state(&mut lie).byte(0).byte(2).u64(5);
+    test_state_released(&mut lie, false).byte(1);
+    seeds.push(test_state(&mut lie).build());
 }
 
 fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
