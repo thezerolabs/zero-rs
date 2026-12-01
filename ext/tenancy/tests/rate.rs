@@ -686,6 +686,59 @@ fn in_its_slot_after_the_tenant_check() {
     assert_eq!(checks.run(&mut m, &at(SECOND)), Verdict::Pass);
 }
 
+/// Stands in for an authentication check: whoever sends the credential
+/// `good` is "ann", and any other credential is refused.
+struct Password;
+
+impl Check for Password {
+    fn name(&self) -> &'static str {
+        "password"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        if &message.credential[..] != b"good" {
+            return Verdict::Refuse(Refusal::new(
+                RefusalCode::Unauthorized,
+                "invalid credential",
+            ));
+        }
+        message.principal = "ann".into();
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn a_message_that_authentication_refuses_never_reaches_the_limit() {
+    // The slots run in order and stop at the first refusal, so the limit is
+    // never asked about a message whose credential failed: it cannot slow
+    // the sender of such messages, and they take nothing from anyone's
+    // bucket. Counting failed credentials is the authentication check's own
+    // work.
+    let conn = ConnInfo::memory(1);
+    let ctx = CheckCtx {
+        conn: &conn,
+        now: 0,
+        wall: Timestamp(0),
+    };
+    let mut checks = Checks::new()
+        .with(Slot::RateLimit, Box::new(RateLimit::new(Limit::new(1, 2))))
+        .with(Slot::Authenticate, Box::new(Password));
+    for request in 0..1_000 {
+        let mut m = Message::query(request, "q", "k", "").with_credential("bad");
+        match checks.run(&mut m, &ctx) {
+            Verdict::Refuse(refusal) => assert_eq!(refusal.code, RefusalCode::Unauthorized),
+            Verdict::Pass => panic!("a bad credential passed"),
+        }
+    }
+    // The bucket still holds its whole burst.
+    for request in 0..2 {
+        let mut m = Message::query(request, "q", "k", "").with_credential("good");
+        assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
+    }
+    let mut m = Message::query(2, "q", "k", "").with_credential("good");
+    assert_eq!(hint(checks.run(&mut m, &ctx)), 1_000);
+}
+
 #[test]
 fn the_check_has_a_name() {
     assert_eq!(RateLimit::new(Limit::new(1, 1)).name(), "rate-limit");

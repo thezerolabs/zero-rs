@@ -186,7 +186,113 @@ impl Check for TokenAuth {
 
 #[cfg(test)]
 mod tests {
+    use zr_core::{Nanos, Timestamp};
+    use zr_gateway::ConnInfo;
+
     use super::*;
+    use crate::token::{Claims, issue, work};
+
+    const SECRET: [u8; 32] = [0x11; 32];
+    const OTHER_SECRET: [u8; 32] = [0x22; 32];
+    const WALL: Timestamp = Timestamp(1_000_000);
+    const LATER: Timestamp = Timestamp(2_000_000);
+
+    fn keys() -> Keys {
+        Keys::new(1, &SECRET).unwrap()
+    }
+
+    /// A token that is well formed and names key 1, signed with a secret
+    /// the server does not hold. Telling that it is not genuine takes
+    /// decoding it and computing its signature.
+    fn forged() -> String {
+        let claims = Claims::new("alice", LATER).unwrap();
+        issue(&Keys::new(1, &OTHER_SECRET).unwrap(), &claims)
+    }
+
+    /// One query with `credential`, from the address `peer`, at monotonic
+    /// time `now`.
+    fn send(auth: &mut TokenAuth, credential: &str, peer: &str, now: Nanos) -> Verdict {
+        let mut conn = ConnInfo::memory(1);
+        conn.peer = peer.parse().unwrap();
+        let ctx = CheckCtx {
+            conn: &conn,
+            now,
+            wall: WALL,
+        };
+        let mut message = Message::query(1, "q", "key", "").with_credential(credential.to_string());
+        auth.check(&mut message, &ctx)
+    }
+
+    #[test]
+    fn a_source_that_keeps_sending_forged_tokens_is_turned_away_as_rate_limited() {
+        let mut auth = TokenAuth::new(keys());
+        let forged = forged();
+        let mut limited = 0;
+        for _ in 0..1_000 {
+            match send(&mut auth, &forged, "192.0.2.1:4000", 0) {
+                Verdict::Refuse(refusal) if refusal.code == RefusalCode::RateLimited => {
+                    limited += 1;
+                }
+                Verdict::Refuse(refusal) => assert_eq!(refusal.code, RefusalCode::Unauthorized),
+                Verdict::Pass => panic!("a forged token passed"),
+            }
+        }
+        assert!(
+            limited > 0,
+            "1,000 forged tokens came from one address at one moment, and not one of them was \
+             turned away for coming too fast"
+        );
+    }
+
+    #[test]
+    fn turning_a_source_away_takes_no_decode_and_no_signature() {
+        let mut auth = TokenAuth::new(keys());
+        let forged = forged();
+        for _ in 0..999 {
+            assert!(matches!(
+                send(&mut auth, &forged, "192.0.2.1:4000", 0),
+                Verdict::Refuse(_)
+            ));
+        }
+        let (decodes, signatures) = work::done();
+        assert!(matches!(
+            send(&mut auth, &forged, "192.0.2.1:4000", 0),
+            Verdict::Refuse(_)
+        ));
+        assert_eq!(
+            work::done(),
+            (decodes, signatures),
+            "the thousandth forged token from one address was decoded and had its signature \
+             computed, after {decodes} decodes and {signatures} signatures for the 999 before it"
+        );
+    }
+
+    #[test]
+    fn only_a_well_formed_token_under_a_known_key_costs_a_signature() {
+        let mut auth = TokenAuth::new(keys());
+        let cost = |auth: &mut TokenAuth, credential: &str, peer: &str| {
+            let (decodes, signatures) = work::done();
+            assert!(matches!(
+                send(auth, credential, peer, 0),
+                Verdict::Refuse(_)
+            ));
+            let (decoded, signed) = work::done();
+            (decoded - decodes, signed - signatures)
+        };
+        // A text too short or too long to be a token is not decoded.
+        assert_eq!(cost(&mut auth, "garbage", "192.0.2.1:1"), (0, 0));
+        assert_eq!(cost(&mut auth, &"A".repeat(4_000), "192.0.2.2:1"), (0, 0));
+        // A token under a key the server does not know is decoded, and no
+        // signature is computed.
+        let claims = Claims::new("alice", LATER).unwrap();
+        let unknown = issue(&Keys::new(9, &SECRET).unwrap(), &claims);
+        assert_eq!(cost(&mut auth, &unknown, "192.0.2.3:1"), (1, 0));
+        // A forged token under a known key costs both, and so does a
+        // genuine one that has expired.
+        assert_eq!(cost(&mut auth, &forged(), "192.0.2.4:1"), (1, 1));
+        let expired = issue(&keys(), &Claims::new("alice", Timestamp(10)).unwrap());
+        assert_eq!(cost(&mut auth, &expired, "192.0.2.5:1"), (1, 1));
+    }
 
     #[test]
     fn the_scheme_is_optional_and_case_blind() {

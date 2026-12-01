@@ -345,6 +345,8 @@ pub fn verify(keys: &Keys, token: &[u8], wall: Timestamp) -> Result<Claims, Toke
         return Err(TokenError::Malformed);
     }
     let mut raw = [0u8; MAX_RAW_LEN];
+    #[cfg(test)]
+    work::decoded();
     let len = b64::decode(token, &mut raw).ok_or(TokenError::Malformed)?;
     if len < MIN_BODY_LEN + TAG_LEN {
         return Err(TokenError::Malformed);
@@ -355,6 +357,8 @@ pub fn verify(keys: &Keys, token: &[u8], wall: Timestamp) -> Result<Claims, Toke
     }
     let id = u32::from_be_bytes([body[1], body[2], body[3], body[4]]);
     let key = keys.get(id).ok_or(TokenError::UnknownKey)?;
+    #[cfg(test)]
+    work::signed();
     hmac::verify(key, body, tag).map_err(|_| TokenError::BadSignature)?;
     let claims = Claims::parse_body(body).ok_or(TokenError::Malformed)?;
     if wall >= claims.expires {
@@ -367,6 +371,36 @@ pub fn verify(keys: &Keys, token: &[u8], wall: Timestamp) -> Result<Claims, Toke
         return Err(TokenError::NotYetValid);
     }
     Ok(claims)
+}
+
+/// What checking tokens has cost the thread of the test that asks, so that
+/// a test can tell a token that was turned away unread from one that was
+/// decoded and had its signature computed. Compiled into the crate's own
+/// tests only.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DECODES: Cell<u64> = const { Cell::new(0) };
+        static SIGNATURES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A token's text is about to be decoded.
+    pub(crate) fn decoded() {
+        DECODES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// A token's signature is about to be computed.
+    pub(crate) fn signed() {
+        SIGNATURES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// How many tokens this thread has decoded, and how many signatures it
+    /// has computed to check one.
+    pub(crate) fn done() -> (u64, u64) {
+        (DECODES.with(Cell::get), SIGNATURES.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
