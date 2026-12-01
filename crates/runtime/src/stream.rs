@@ -90,7 +90,7 @@ impl<A: App> Stream<A> {
 
     /// Offers an item a subscription catches up on. It is taken only while
     /// the stream is less than half full, so that the items published while
-    /// the subscriber catches up find room when they follow.
+    /// the subscriber catches up find room when they follow (DX0305).
     pub(crate) fn offer_early(&self, outcome: Outcome<A>) -> Delivery {
         if self.gone.load(Ordering::Relaxed) {
             return Delivery::Gone;

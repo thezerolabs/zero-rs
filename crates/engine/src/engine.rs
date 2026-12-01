@@ -1474,7 +1474,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Ends a catch-up no follower has a part of, and tells its subscriber
     /// what it has to hear: nothing if it has gone, `Lagged` if it fell
     /// behind or its history is gone, and `Unsubscribed` for each
-    /// unsubscribe that waited.
+    /// unsubscribe that waited (DX0307, DX0308).
     fn end_catch_up(&mut self, id: u64, how: CaughtUp) {
         let Some(job) = self.jobs.remove(id) else {
             return;

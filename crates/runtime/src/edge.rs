@@ -163,7 +163,7 @@ impl<A: App> EdgeShared<A> {
     /// offered again later. It takes no more than half the room items have,
     /// so that live items still find room, and it waits while anything is
     /// on the side list: what is there was queued before it and has to come
-    /// out first.
+    /// out first (DX0305).
     pub(crate) fn early_item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
         if self.has_spilled.load(Ordering::SeqCst) || self.tx.len() >= (self.item_limit / 2).max(1)
         {
