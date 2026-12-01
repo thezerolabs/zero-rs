@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{DirStorage, Handle, Outcome, Runtime};
+use zero_rs_runtime::{DirStorage, Handle, Origin, Outcome, Runtime};
 use zr_base::Rng;
-use zr_core::Lsn;
+use zr_core::{Lsn, RefusalCode};
 use zr_io::{Dir, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 
@@ -201,12 +201,22 @@ fn held_runtime(disk: &SimDisk, hold: &Arc<AtomicBool>) -> Runtime<Ledger> {
         .unwrap()
 }
 
-/// Asks the partition for its counters, which only its thread can answer,
-/// and returns how long the answer took.
+/// Asks the partition something only its thread can answer, and returns how
+/// long the answer took. It is a query after a position the partition has
+/// not reached, which its thread refuses at once, even while a write is
+/// held. (The partition's counters are no longer asked of its thread: they
+/// are read from what it last published.)
 fn ask(handle: &Handle<Ledger>) -> Duration {
     let start = Instant::now();
-    handle.stats(0).wait().unwrap();
-    start.elapsed()
+    let outcome = handle
+        .query_from(Origin::key("a"), Some(Lsn(u64::MAX)), Query::Balance)
+        .wait();
+    let took = start.elapsed();
+    assert!(
+        matches!(&outcome, Outcome::Refused(refusal) if refusal.code == RefusalCode::BadMessage),
+        "{outcome:?}"
+    );
+    took
 }
 
 #[test]
