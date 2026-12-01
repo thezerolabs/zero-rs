@@ -580,6 +580,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 std::hint::spin_loop();
                 continue;
             }
+            #[cfg(test)]
+            crate::trip::at(&self.shared, self.id, crate::trip::Place::Sleep);
             let wait = self.until_due().min(shared.cfg.max_sleep);
             me.sleeping.store(PARKED, Ordering::SeqCst);
             // Pairs with the fence in `PartShared::wake`: either this thread
@@ -1089,6 +1091,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// read barrier. The request being decided is answered here if the
     /// member never took it.
     fn after_panic(&mut self, payload: &(dyn Any + Send)) {
+        #[cfg(test)]
+        crate::trip::at(&self.shared, self.id, crate::trip::Place::AfterPanic);
         self.fail(format!("the partition failed: {}", panic_text(payload)));
     }
 
@@ -1127,6 +1131,8 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// group, subscribers are told, and the disk thread ends once it has
     /// run what it was given.
     fn wind_down(&mut self) {
+        #[cfg(test)]
+        crate::trip::at(&self.shared, self.id, crate::trip::Place::WindDown);
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
         for request in left {

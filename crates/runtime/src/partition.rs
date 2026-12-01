@@ -132,6 +132,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 std::hint::spin_loop();
                 continue;
             }
+            #[cfg(test)]
+            crate::trip::at(&self.shared, self.id, crate::trip::Place::Sleep);
             // Nothing to do. Sleep until a sender wakes this thread, until a
             // timer is due, or, when a write is on its way to the disk, until
             // it is done: as long as the thread has nothing else to do where
@@ -434,6 +436,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     }
 
     fn after_panic(&mut self, payload: &(dyn Any + Send)) {
+        #[cfg(test)]
+        crate::trip::at(&self.shared, self.id, crate::trip::Place::AfterPanic);
         let reason = format!("the partition failed: {}", panic_text(payload));
         // The request in hand is answered here only if the engine never
         // took it: then its token went with the panic and nothing else
@@ -480,6 +484,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     /// Leaves in order: no request is left without an answer, and what was
     /// decided is given the chance to reach the disk.
     fn wind_down(&mut self) {
+        #[cfg(test)]
+        crate::trip::at(&self.shared, self.id, crate::trip::Place::WindDown);
         // From here on senders are refused at the door, and whatever is in
         // the queue is refused here.
         let mut left = Vec::new();

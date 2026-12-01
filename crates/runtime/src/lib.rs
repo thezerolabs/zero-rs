@@ -146,6 +146,8 @@ mod slot;
 mod stats;
 mod storage;
 mod stream;
+#[cfg(test)]
+mod trip;
 
 pub use config::RuntimeConfig;
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
