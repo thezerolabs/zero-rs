@@ -88,6 +88,13 @@ impl Doorbell {
     pub fn wait(&self, timeout: Duration) -> bool {
         #[cfg(target_os = "linux")]
         {
+            // A bell rung already, or a wait of no time, needs no `ppoll`.
+            if self.take() {
+                return true;
+            }
+            if timeout.is_zero() {
+                return false;
+            }
             let mut ready = libc::pollfd {
                 fd: self.fd.as_raw_fd(),
                 events: libc::POLLIN,
@@ -104,11 +111,8 @@ impl Doorbell {
             if n <= 0 {
                 return false;
             }
-            let mut count: u64 = 0;
-            // SAFETY: reads at most 8 bytes into `count`, which lives across
-            // the call, from a descriptor `self` owns. The descriptor does
-            // not block: if another wait took the rings first, this fails.
-            let _ = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) };
+            // It rang, even if another wait takes the rings first.
+            self.take();
             true
         }
         #[cfg(not(target_os = "linux"))]
@@ -116,6 +120,18 @@ impl Doorbell {
             let _ = timeout;
             match self.never {}
         }
+    }
+
+    /// Takes the rings so far, without waiting. Returns whether there were
+    /// any.
+    #[cfg(target_os = "linux")]
+    fn take(&self) -> bool {
+        let mut count: u64 = 0;
+        // SAFETY: reads at most 8 bytes into `count`, which lives across the
+        // call, from a descriptor `self` owns. The descriptor does not
+        // block: with no rings, the read fails at once.
+        let n = unsafe { libc::read(self.fd.as_raw_fd(), (&raw mut count).cast(), 8) };
+        n == 8
     }
 
     /// The eventfd, for a ring to watch.
