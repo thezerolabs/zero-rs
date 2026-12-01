@@ -1139,6 +1139,75 @@ fn a_record_of_a_close_that_does_not_describe_the_log_is_not_trusted() {
     }
 }
 
+/// The record a close in order leaves, of the fields given.
+fn closed_record(seq: u64, tail: u64, last: u64, spare: u64) -> Vec<u8> {
+    let mut b = b"ZRWALC\0\x01".to_vec();
+    for field in [seq, tail, last, spare] {
+        b.extend_from_slice(&field.to_le_bytes());
+    }
+    let crc = zr_base::crc32c(&b);
+    b.extend_from_slice(&crc.to_le_bytes());
+    b
+}
+
+/// Writes `bytes` as a new file of the log's directory, durably.
+fn put(disk: &SimDisk, name: &str, bytes: &[u8]) {
+    let dir = disk.dir("wal");
+    let mut file = dir.create(name).unwrap();
+    file.write_at(0, bytes).unwrap();
+    file.sync().unwrap();
+    dir.sync().unwrap();
+}
+
+#[test]
+fn a_record_of_a_close_naming_the_last_segment_there_is_is_not_trusted() {
+    // Found by fuzzing, from an input of 104 bytes: a directory that holds a
+    // prepared segment 2 and a record of a close whose fields, its sound
+    // checksum aside, are all u64::MAX. Asking whether segment 2 was the
+    // one prepared after the last added one to the sequence number named,
+    // which overflowed.
+    let (disk, clock) = sim(64);
+    put(&disk, "0000000002.seg", &[0; SEGMENT as usize]);
+    put(
+        &disk,
+        "closed",
+        &closed_record(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+    );
+    let mut wal = open(&disk).unwrap();
+    assert!(!all_names(&disk).iter().any(|n| n == "closed"));
+    let mut model = Vec::new();
+    assert_holds(&mut wal, &model);
+    fill(&mut wal, &clock, &mut model, 3);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
+#[test]
+fn a_record_of_a_close_naming_the_last_position_there_is_is_not_trusted() {
+    // The record of a real close, but for the position of the last record:
+    // the last there is, which has no position after it to compare with the
+    // end of the log.
+    let (disk, clock) = sim(65);
+    let mut wal = open(&disk).unwrap();
+    let mut model = Vec::new();
+    fill(&mut wal, &clock, &mut model, 3);
+    wal.close().unwrap();
+    drop(wal);
+    let record = disk.read_file("wal", "closed").unwrap();
+    let field = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+    let forged = closed_record(field(8), field(16), u64::MAX, field(32));
+    disk.dir("wal").remove("closed").unwrap();
+    put(&disk, "closed", &forged);
+    let mut wal = open(&disk).unwrap();
+    assert!(!all_names(&disk).iter().any(|n| n == "closed"));
+    assert_holds(&mut wal, &model);
+    fill(&mut wal, &clock, &mut model, 3);
+    disk.crash();
+    let mut wal = open(&disk).unwrap();
+    assert_holds(&mut wal, &model);
+}
+
 /// Rounds that end in a close in order, a close and then a crash, a crash
 /// while a batch is on its way, or a drop without a close, in any mix and
 /// with or without failing writes and syncs.

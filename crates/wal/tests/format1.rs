@@ -512,3 +512,79 @@ fn a_segment_of_format_2_that_names_a_chain_hash_for_one_of_format_1_is_reported
         Ok(_) => panic!("a chain hash named for a segment of format 1 was taken"),
     }
 }
+
+/// A segment of format 1 with sequence number `seq` whose first record is
+/// at `first`, holding only its header.
+fn old_segment(seq: u64, first: u64) -> Vec<u8> {
+    let mut b = vec![0u8; SEGMENT as usize];
+    b[0..8].copy_from_slice(b"ZRWAL\0\0\x01");
+    b[8..16].copy_from_slice(&seq.to_le_bytes());
+    b[16..24].copy_from_slice(&first.to_le_bytes());
+    b[24..32].copy_from_slice(&SEGMENT.to_le_bytes());
+    let crc = crc32c(&b[..60]);
+    b[60..64].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+
+/// A batch of format 1 of `count` records from `first` on, with `body`,
+/// whose header names `body_crc` as the body's checksum.
+fn old_batch(first: u64, count: u32, body: &[u8], body_crc: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 32];
+    b[0..4].copy_from_slice(b"ZRB1");
+    b[4..8].copy_from_slice(&count.to_le_bytes());
+    b[8..16].copy_from_slice(&first.to_le_bytes());
+    b[16..20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+    b[20..24].copy_from_slice(&body_crc.to_le_bytes());
+    let crc = crc32c(&b[..28]);
+    b[28..32].copy_from_slice(&crc.to_le_bytes());
+    b.extend_from_slice(body);
+    b
+}
+
+#[test]
+fn no_record_takes_the_last_position_there_is() {
+    // Found by fuzzing, from an input of 23 bytes: a segment holding only
+    // its header, then one that starts at the last position there is and
+    // holds a batch that a crash cut short. The log opened, took a batch at
+    // that position, and the next open overflowed adding up the position
+    // after it.
+    let (disk, clock) = sim(9);
+    put(&disk, &name(1), &old_segment(1, 1));
+    let mut second = old_segment(2, u64::MAX);
+    let body = body_of(&[Vec::new()]);
+    let torn = old_batch(0x0001_0200_0030_6e05, 1, &body, crc32c(&body) ^ 1);
+    second[64..64 + torn.len()].copy_from_slice(&torn);
+    put(&disk, &name(2), &second);
+
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(u64::MAX - 1));
+    match append(&mut wal, &clock, &[b"new".to_vec()]) {
+        Err(LogError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}"),
+        other => panic!("a record at the last position there is: {other:?}"),
+    }
+    // The refusal changes nothing, and stops nothing.
+    assert_eq!(wal.last(), Lsn(u64::MAX - 1));
+    assert_eq!(append(&mut wal, &clock, &[]).unwrap(), Lsn(u64::MAX - 1));
+    drop(wal);
+    disk.crash();
+    let wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(u64::MAX - 1));
+    drop(wal);
+
+    // A batch at that position whose checksums pass is damage.
+    let body = body_of(&[b"new".to_vec()]);
+    set(
+        &disk,
+        &name(2),
+        64,
+        &old_batch(u64::MAX, 1, &body, crc32c(&body)),
+    );
+    match open(&disk) {
+        Err(LogError::Corrupt { .. }) => {}
+        Err(e) => panic!("{e}"),
+        Ok(wal) => panic!(
+            "a batch at the last position there is was taken, up to {}",
+            wal.last()
+        ),
+    }
+}

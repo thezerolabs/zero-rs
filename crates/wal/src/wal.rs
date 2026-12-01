@@ -411,8 +411,10 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
                 chain = batch.hash;
             }
             Scan::End => {
+                // A record naming the last position there is names no
+                // position after it (DX0872).
                 trusted = closed.is_some_and(|c| {
-                    c.seq == info.seq && c.tail == offset && c.last.next() == next
+                    c.seq == info.seq && c.tail == offset && c.last.0.checked_add(1) == Some(next.0)
                 });
                 // Zeros where the next header would be. They are the end of
                 // the log unless a batch that goes on from it follows them:
@@ -948,8 +950,18 @@ impl Wal {
             )));
         }
         let frame = frame_len(records) as u64;
+        // The last record is never past the last position but one, so the
+        // next position is one there is. No batch runs past the last
+        // position there is, so that the position after its last record is
+        // one too (DX0872).
         let first = self.last.next();
-        let last = Lsn(self.last.0 + records.len() as u64);
+        let Some(after) = first.0.checked_add(records.len() as u64) else {
+            return Err(LogError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the log has no positions left for the batch",
+            )));
+        };
+        let last = Lsn(after - 1);
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
         // A segment of format 1 takes no more batches (DX0404). Nor does

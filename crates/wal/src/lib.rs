@@ -78,6 +78,12 @@
 //! only in a version that knows them. A batch with no padding is as it was
 //! before (DX0601).
 //!
+//! Positions start at 1, and no record takes the last there is, 2^64 - 1: a
+//! batch's first position and its number of records add up to at most
+//! that, so that the position after its last record is one there is. A
+//! batch header whose checksum passes and that says otherwise is damage,
+//! and an append that would need such a batch is refused (DX0872).
+//!
 //! # The chain
 //!
 //! A batch's chain hash is [`zr_base::batch_chain_hash`] of the chain hash

@@ -179,9 +179,11 @@ pub(crate) struct Closed {
 impl Closed {
     /// Whether segment `seq` was prepared and had nothing written to it
     /// when the log was closed: the one after the last, if it was ready,
-    /// and the first of a log that was empty.
+    /// and the first of a log that was empty. A record that names the last
+    /// sequence number there is names no segment after it (DX0871).
     pub(crate) fn left_unwritten(&self, seq: u64) -> bool {
-        (self.spare != 0 && seq == self.seq + 1) || (self.last == Lsn::ZERO && seq == self.seq)
+        (self.spare != 0 && self.seq.checked_add(1) == Some(seq))
+            || (self.last == Lsn::ZERO && seq == self.seq)
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -329,6 +331,16 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
     };
     if header.count == 0 {
         return Peek::Wrong("batch with no records");
+    }
+    // The position after a batch's last record is one there is: the log
+    // writes no batch that would run past it (DX0872).
+    if header
+        .first
+        .0
+        .checked_add(u64::from(header.count))
+        .is_none()
+    {
+        return Peek::Wrong("batch runs past the last position there is");
     }
     Peek::Header(header)
 }

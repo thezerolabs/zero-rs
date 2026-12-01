@@ -164,6 +164,40 @@ fn two_damaged_copies_are_reported_and_not_guessed_at() {
 }
 
 #[test]
+fn a_superblock_at_the_last_generation_takes_no_write_and_keeps_its_state() {
+    // Found by fuzzing: a sound copy at generation u64::MAX, which no number
+    // of writes reaches. The next write was numbered by adding one, which
+    // overflowed; without overflow checks it went to the first copy as
+    // generation 0 and was reported done, and the next open passed over it.
+    let disk = sim(9);
+    let mut sb = open(&disk).unwrap();
+    sb.write(&state(1)).unwrap();
+    drop(sb);
+    let mut copy = file(&disk)[512..].to_vec();
+    copy[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    let crc = zr_base::crc32c(&copy[..508]);
+    copy[508..].copy_from_slice(&crc.to_le_bytes());
+    set(&disk, 512, &copy);
+    let mut sb = open(&disk).unwrap();
+    assert_eq!(held(&sb), (u64::MAX, state(1)));
+    let before = file(&disk);
+    for _ in 0..2 {
+        match sb.write(&state(2)) {
+            Err(LogError::Corrupt { detail, .. }) => {
+                assert!(detail.contains("last generation"), "{detail}")
+            }
+            Err(e) => panic!("{e}"),
+            Ok(g) => panic!("a write after the last generation took generation {g}"),
+        }
+        assert_eq!(held(&sb), (u64::MAX, state(1)));
+        assert_eq!(file(&disk), before, "a write that was refused wrote");
+    }
+    drop(sb);
+    disk.crash();
+    assert_eq!(held(&open(&disk).unwrap()), (u64::MAX, state(1)));
+}
+
+#[test]
 fn a_superblock_file_that_is_not_two_copies_long_or_holds_only_zeros_is_reported() {
     for len in [0usize, 1, 511, 512, 1023, 1024, 1025, 2048] {
         let disk = sim(6);

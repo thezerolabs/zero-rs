@@ -274,6 +274,8 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
     let sound =
         h[..4] == FRAME_MAGIC[usize::from(v2)] && crc32c(&h[..len - 4]) == u32_at(h, len - 4);
     let flags = if v2 { u32_at(h, 40) } else { 0 };
+    // No batch runs past the last position there is.
+    let fits = u64_at(h, 8).checked_add(u64::from(u32_at(h, 4))).is_some();
     let peeked = fuzzing::peek_frame(h, v2);
     match &peeked {
         FramePeek::End => assert!(
@@ -285,7 +287,7 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
             "a sound batch header refused: {why}"
         ),
         FramePeek::Wrong(why) => assert!(
-            sound && (u32_at(h, 4) == 0 || flags != 0),
+            sound && (u32_at(h, 4) == 0 || flags != 0 || !fits),
             "a batch header that keeps the rules refused: {why}"
         ),
         FramePeek::Header {
@@ -297,7 +299,7 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
             body_crc,
         } => {
             assert!(
-                sound && *count != 0 && flags == 0,
+                sound && *count != 0 && flags == 0 && fits,
                 "a batch header taken that breaks the rules"
             );
             let fields = if v2 {
@@ -594,14 +596,28 @@ fn superblock(input: &mut Input<'_>) {
         return;
     };
     let generation = sb.generation();
+    let held = *sb.state();
     let state = superblock_state(input);
-    let written = sb
-        .write(&state)
-        .expect("a superblock on a sound disk takes a write");
-    assert_eq!(Some(written), generation.checked_add(1));
+    let written = sb.write(&state);
+    let (generation, state) = match generation.checked_add(1) {
+        Some(next) => {
+            let written = written.expect("a superblock on a sound disk takes a write");
+            assert_eq!(written, next);
+            (next, state)
+        }
+        // No write follows the last generation.
+        None => {
+            assert!(
+                matches!(written, Err(LogError::Corrupt { .. })),
+                "a write after the last generation: {written:?}"
+            );
+            assert_eq!((sb.generation(), *sb.state()), (generation, held));
+            (generation, held)
+        }
+    };
     drop(sb);
     let sb = Superblock::open(dir).expect("a superblock just written opens");
-    assert_eq!((sb.generation(), *sb.state()), (written, state));
+    assert_eq!((sb.generation(), *sb.state()), (generation, state));
 }
 
 // Whole logs.
@@ -1009,10 +1025,19 @@ fn check_log(disk: &SimDisk, clock: &SimClock, input: &mut Input<'_>, expect: Ex
     read_through(&wal, input, &written, sound);
 
     let appended = records(input, 200);
+    // A log that opens takes an append, unless it would need the last
+    // position there is, which no record takes.
+    let fits = u128::from(last.0) + (appended.len() as u128) < u128::from(u64::MAX);
     let at = match append(&mut wal, clock, &appended) {
-        Ok(at) => at,
+        Ok(at) => {
+            assert!(
+                fits,
+                "an append after {last} took the last position there is"
+            );
+            at
+        }
         Err(e) => {
-            assert!(!sound, "a sound log refuses an append: {e}");
+            assert!(!fits, "a log that opened refuses an append: {e}");
             return;
         }
     };

@@ -237,11 +237,19 @@ impl Superblock {
     /// the sync is not tried again: every later write fails with
     /// [`LogError::Stopped`]. The state written may or may not be on the
     /// disk; opening the superblock again tells.
+    ///
+    /// A superblock opened at generation `u64::MAX` takes no write, and each
+    /// fails with [`LogError::Corrupt`]: no number of writes reaches that
+    /// generation, so the copy was not written by a superblock, and the next
+    /// generation would have been 0, which an open passes over (DX0870).
     pub fn write(&mut self, state: &SuperblockState) -> Result<u64, LogError> {
         if self.stopped {
             return Err(LogError::Stopped);
         }
-        let generation = self.generation + 1;
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| corrupt("the superblock is at its last generation"))?;
         let at = (generation % 2) * COPY as u64;
         let copy = encode(generation, state);
         if let Err(e) = self
