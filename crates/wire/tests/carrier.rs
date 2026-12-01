@@ -3515,3 +3515,59 @@ fn a_subscription_that_ends_while_its_unsubscribe_waits_does_not_free_its_id_for
     rig.deliver(1, Reply::Unsubscribed);
     assert_eq!(rig.counts(), (0, 0));
 }
+
+/// Lets time pass until the carrier is done or `until` has come. The
+/// carrier is driven whenever it asks to be, as its owner drives it, and
+/// the client makes its move every `every` nanoseconds.
+fn drip(rig: &mut Rig, every: Nanos, until: Nanos, mut step: impl FnMut(&mut Rig)) {
+    let mut next_move = rig.now + every;
+    while !rig.carrier.is_done() && rig.now <= until {
+        match rig.carrier.next_timeout() {
+            Some(at) if at <= next_move => {
+                rig.now = rig.now.max(at);
+                rig.drive();
+            }
+            _ => {
+                rig.now = next_move;
+                step(rig);
+                rig.drive();
+                next_move += every;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_all_the_same() {
+    let grace = WireConfig::default().write_timeout;
+    // The output is the answer to a request, and then the pushes of a
+    // subscription.
+    for pushes in [false, true] {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.gateway.budget = Budget::new(1 << 20);
+        let before = rig.gateway.budget.used();
+        if pushes {
+            rig.send(&message_frame(&Message::subscribe(1, "topic")));
+            rig.deliver(1, subscribed());
+            assert_eq!(rig.read().len(), 1);
+            rig.client.set_window(64);
+            rig.deliver(1, push(4000));
+        } else {
+            rig.send(&message_frame(&query(1)));
+            rig.client.set_window(64);
+            rig.deliver(1, answer(4000));
+        }
+        assert!(rig.gateway.budget.used() >= before + 3000);
+        let start = rig.now;
+        drip(&mut rig, grace - 1, start + 2 * grace, |rig| {
+            assert_eq!(rig.client.read(S, &mut [0u8; 1]), Ok(Read::Data(1)));
+        });
+        assert!(
+            rig.now <= start + 2 * grace,
+            "pushes {pushes}: still open {} seconds after the output began to wait",
+            (rig.now - start) / SECOND
+        );
+        assert!(rig.carrier.is_done(), "pushes {pushes}");
+        assert_eq!(rig.gateway.budget.used(), before, "pushes {pushes}");
+    }
+}
