@@ -574,14 +574,14 @@ mod tests {
 
     use super::*;
 
-    /// The one file of a [`NeverSyncs`] log.
+    /// The one file of a [`Flawed`] log.
     const FILE: &str = "records";
     /// The bytes before each payload: its position, its length and the
     /// checksum of the three together.
     const HEADER: usize = 16;
 
-    /// The records of a file of a [`NeverSyncs`] log, as far as they are
-    /// whole and in order, and the offset after the last of them.
+    /// The records of the file of a [`Flawed`] log, as far as they are whole
+    /// and in order, and the offset after the last of them.
     fn whole_records(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
         let mut records = Vec::new();
         let mut at = 0;
@@ -618,12 +618,26 @@ mod tests {
         bytes
     }
 
-    /// A log that does everything a log should but one thing: it never
-    /// syncs. Each record goes into one file with its position, its length
-    /// and a checksum, in one write for a batch, and the append is reported
-    /// durable as soon as that write has reached the cache. Opening it cuts
-    /// off whatever does not read back whole.
-    struct NeverSyncs {
+    /// The one thing a [`Flawed`] log gets wrong.
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    enum Flaw {
+        /// It never syncs: an append is reported durable as soon as its
+        /// write has reached the cache.
+        NeverSyncs,
+        /// It syncs its file after every write, but never its directory, so
+        /// nothing says that the file's name outlives a crash.
+        NeverSyncsItsDirectory,
+        /// It syncs as it should, but it shows an append, to its readers
+        /// and in its own last position, as soon as the append has begun.
+        ShowsAnAppendEarly,
+    }
+
+    /// A log that does everything a log should but one thing, its [`Flaw`].
+    /// Each record goes into one file with its position, its length and a
+    /// checksum, in one write for a batch. Opening it cuts off whatever does
+    /// not read back whole.
+    struct Flawed {
+        flaw: Flaw,
         dir: Arc<dyn Dir>,
         file: Box<dyn File>,
         /// Where the next batch is written.
@@ -633,18 +647,26 @@ mod tests {
         flying: Option<(u64, u64)>,
     }
 
-    impl NeverSyncs {
-        fn open(dir: Arc<dyn Dir>) -> NeverSyncs {
+    impl Flawed {
+        fn open(flaw: Flaw, dir: Arc<dyn Dir>) -> Flawed {
             let mut file = if dir.exists(FILE).expect("looking for the file") {
                 dir.open(FILE).expect("opening the file")
             } else {
-                dir.create(FILE).expect("creating the file")
+                let file = dir.create(FILE).expect("creating the file");
+                if flaw == Flaw::ShowsAnAppendEarly {
+                    dir.sync().expect("syncing the directory");
+                }
+                file
             };
             let bytes = content(file.as_ref());
             let (records, end) = whole_records(&bytes);
             let last = records.len() as u64;
             file.set_len(end as u64).expect("cutting off the tail");
-            NeverSyncs {
+            if flaw != Flaw::NeverSyncs {
+                file.sync().expect("syncing the file");
+            }
+            Flawed {
+                flaw,
                 dir,
                 file,
                 end: end as u64,
@@ -678,7 +700,7 @@ mod tests {
         Ok(Lsn(at))
     }
 
-    impl Log for NeverSyncs {
+    impl Log for Flawed {
         fn last(&self) -> Lsn {
             Lsn(self.last.load(Ordering::Acquire))
         }
@@ -702,14 +724,24 @@ mod tests {
             }
             self.file.write_at(self.end, &bytes).map_err(LogError::Io)?;
             self.flying = Some((records.len() as u64, bytes.len() as u64));
+            if self.flaw == Flaw::ShowsAnAppendEarly {
+                self.last.fetch_add(records.len() as u64, Ordering::AcqRel);
+            }
             Ok(())
         }
 
         fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
             let (records, bytes) = self.flying.take()?;
             self.end += bytes;
-            let last = self.last.fetch_add(records, Ordering::AcqRel) + records;
-            Some(Ok(Lsn(last)))
+            if self.flaw != Flaw::NeverSyncs
+                && let Err(e) = self.file.sync()
+            {
+                return Some(Err(LogError::Io(e)));
+            }
+            if self.flaw != Flaw::ShowsAnAppendEarly {
+                self.last.fetch_add(records, Ordering::AcqRel);
+            }
+            Some(Ok(self.last()))
         }
 
         fn replay(
@@ -729,19 +761,19 @@ mod tests {
         }
 
         fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
-            Ok(Box::new(NeverSyncsReader {
+            Ok(Box::new(FlawedReader {
                 dir: self.dir.clone(),
                 last: self.last.clone(),
             }))
         }
     }
 
-    struct NeverSyncsReader {
+    struct FlawedReader {
         dir: Arc<dyn Dir>,
         last: Arc<AtomicU64>,
     }
 
-    impl LogReader for NeverSyncsReader {
+    impl LogReader for FlawedReader {
         fn last(&self) -> Lsn {
             Lsn(self.last.load(Ordering::Acquire))
         }
@@ -779,18 +811,45 @@ mod tests {
     #[test]
     fn a_log_that_never_syncs_passes_the_suite_and_loses_everything_in_a_crash() {
         let disk = harsh_disk(3);
-        check_log(&mut || Box::new(NeverSyncs::open(disk.dir("log"))));
-        let reported = NeverSyncs::open(disk.dir("log")).last();
+        let open = || Flawed::open(Flaw::NeverSyncs, disk.dir("log"));
+        check_log(&mut || Box::new(open()));
+        let reported = open().last();
         assert!(
             reported >= Lsn(400),
             "the suite was told that {reported} records are durable"
         );
         disk.crash();
         assert_eq!(
-            NeverSyncs::open(disk.dir("log")).last(),
+            open().last(),
             Lsn::ZERO,
             "none of them is left after a crash"
         );
+    }
+
+    #[test]
+    fn a_log_that_never_syncs_its_directory_passes_the_suite() {
+        let disk = harsh_disk(4);
+        let open = || Flawed::open(Flaw::NeverSyncsItsDirectory, disk.dir("log"));
+        check_log(&mut || Box::new(open()));
+        assert_eq!(disk.stats().dir_syncs, 0);
+        assert!(
+            disk.durable_names("log").is_empty(),
+            "the file's name is not durable, so a crash may take the file with it"
+        );
+    }
+
+    #[test]
+    fn a_log_that_shows_an_append_before_it_is_durable_passes_the_suite() {
+        let disk = harsh_disk(5);
+        let open = || Flawed::open(Flaw::ShowsAnAppendEarly, disk.dir("log"));
+        check_log(&mut || Box::new(open()));
+        // What the suite could not see: a reader is ahead of what the writer
+        // has reported for as long as the append is in flight.
+        let mut log = open();
+        let reported = log.last();
+        let reader = log.reader().unwrap();
+        log.begin_append(&batch(1, 3)).unwrap();
+        assert_eq!(reader.last(), Lsn(reported.0 + 3));
     }
 
     #[test]
