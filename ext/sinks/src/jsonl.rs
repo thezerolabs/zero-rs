@@ -302,6 +302,7 @@ impl JsonlSink {
         let options = StdOptions {
             sync: SyncMode::Full,
             uring: false,
+            ..StdOptions::default()
         };
         let dir = StdDir::open(&config.dir, options)
             .map_err(|error| failed("open", &config.dir, error))?;

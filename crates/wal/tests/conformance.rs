@@ -78,6 +78,7 @@ fn passes_the_suite_on_a_real_directory() {
         let opts = StdOptions {
             sync: SyncMode::Os,
             uring,
+            ..StdOptions::default()
         };
         check_log(&mut || {
             let dir: Arc<dyn Dir> = StdDir::open(&path, opts).unwrap();

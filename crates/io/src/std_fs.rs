@@ -26,6 +26,42 @@ pub enum SyncMode {
     Os,
 }
 
+/// How a file's io_uring is set up for the one thread that uses it (Linux).
+///
+/// Each level asks the kernel for more than the one below it. A kernel that
+/// does not know what a level asks for refuses it, and the ring is made with
+/// the level below, and so on down to [`RingSetup::Plain`] (DX0605).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RingSetup {
+    /// Nothing asked for: the kernel interrupts the thread to finish the
+    /// work of each completion.
+    Plain,
+    /// The kernel leaves the work of finishing completions until the thread
+    /// next enters it, instead of interrupting it, and flags that there is
+    /// some (`COOP_TASKRUN`, `TASKRUN_FLAG`; Linux 5.19).
+    Cooperative,
+    /// As [`RingSetup::Cooperative`], and the kernel is told that one
+    /// thread alone uses the ring (`SINGLE_ISSUER`; Linux 6.0).
+    SingleIssuer,
+    /// As [`RingSetup::SingleIssuer`], and the work of finishing completions
+    /// waits until the thread asks for completions (`DEFER_TASKRUN`;
+    /// Linux 6.1). The default.
+    #[default]
+    Deferred,
+}
+
+impl RingSetup {
+    /// The level below this one.
+    pub(crate) fn lower(self) -> Option<RingSetup> {
+        match self {
+            RingSetup::Plain => None,
+            RingSetup::Cooperative => Some(RingSetup::Plain),
+            RingSetup::SingleIssuer => Some(RingSetup::Cooperative),
+            RingSetup::Deferred => Some(RingSetup::SingleIssuer),
+        }
+    }
+}
+
 /// Options for [`StdDir`].
 #[derive(Copy, Clone, Debug)]
 pub struct StdOptions {
@@ -35,6 +71,9 @@ pub struct StdOptions {
     /// it. Ignored outside Linux. When io_uring is unavailable, a helper
     /// thread per file does the work instead.
     pub uring: bool,
+    /// How each file's io_uring is set up: as this asks, or with the most
+    /// below it that the kernel takes. Ignored without io_uring.
+    pub ring: RingSetup,
 }
 
 impl Default for StdOptions {
@@ -42,6 +81,7 @@ impl Default for StdOptions {
         StdOptions {
             sync: SyncMode::Full,
             uring: true,
+            ring: RingSetup::default(),
         }
     }
 }
@@ -135,7 +175,7 @@ impl StdDir {
     fn wrap(&self, file: fs::File) -> io::Result<Box<dyn File>> {
         #[cfg(target_os = "linux")]
         if self.uring {
-            return Ok(Box::new(crate::uring::UringFile::new(file)));
+            return Ok(Box::new(crate::uring::UringFile::new(file, self.opts.ring)));
         }
         Ok(Box::new(StdFile::new(file, self.opts.sync)))
     }
@@ -529,6 +569,7 @@ mod tests {
         StdOptions {
             sync: SyncMode::Os,
             uring: true,
+            ..StdOptions::default()
         }
     }
 

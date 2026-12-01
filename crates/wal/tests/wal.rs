@@ -707,6 +707,7 @@ fn a_wait_ends_once_the_append_is_durable() {
     let opts = StdOptions {
         sync: SyncMode::Os,
         uring: true,
+        ..StdOptions::default()
     };
     let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
     let cfg = WalConfig {
@@ -743,6 +744,7 @@ fn works_on_a_real_directory() {
     let opts = StdOptions {
         sync: SyncMode::Os,
         uring: true,
+        ..StdOptions::default()
     };
     let dir: Arc<dyn Dir> = StdDir::open(&root, opts).unwrap();
     let cfg = WalConfig {

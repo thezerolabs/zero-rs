@@ -16,6 +16,7 @@ fn real_dir(name: &str) -> Arc<dyn Dir> {
     let options = StdOptions {
         sync: SyncMode::Os,
         uring: true,
+        ..StdOptions::default()
     };
     let dir: Arc<dyn Dir> = StdDir::open(&path, options).expect("open the test directory");
     clear(&*dir);

@@ -5,24 +5,72 @@
 //! between and no system call to collect the result: completions are read
 //! from memory shared with the kernel. If the kernel does not take both,
 //! the write fails rather than go out without its sync.
+//!
+//! A file's ring belongs to the thread that made it, which alone begins,
+//! collects and waits for the file's writes, as the log's one thread does.
+//! The ring is set up for that ([`RingSetup`]): the kernel is told that one
+//! thread uses it, and leaves the work of finishing completions until that
+//! thread asks for them instead of interrupting it (DX0605). A write begun on
+//! another thread gets a ring of its own. A write collected on another
+//! thread fails: its completion may never come there.
 
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
-
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
 
 use crate::fs::{File, IoBuf};
+use crate::std_fs::RingSetup;
 
 const WRITE: u64 = 1;
 const SYNC: u64 = 2;
 
+/// The size of a ring's submission queue: a write and its sync, with room
+/// to spare.
+const ENTRIES: u32 = 8;
+
 /// Whether this process may create an io_uring. Containers often forbid it.
 pub(crate) fn available() -> bool {
-    IoUring::new(4).is_ok()
+    IoUring::new(ENTRIES).is_ok()
+}
+
+/// Makes a ring set up as `setup` asks or, where the kernel refuses that as
+/// unknown (`EINVAL`), as each level below it in turn. `refuses` plays a
+/// kernel that refuses a level, for tests.
+fn build_ring(
+    setup: RingSetup,
+    refuses: &dyn Fn(RingSetup) -> bool,
+) -> io::Result<(IoUring, RingSetup)> {
+    let mut level = setup;
+    loop {
+        let made = if refuses(level) {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        } else {
+            let mut builder = IoUring::builder();
+            if level >= RingSetup::Cooperative {
+                builder.setup_coop_taskrun().setup_taskrun_flag();
+            }
+            if level >= RingSetup::SingleIssuer {
+                builder.setup_single_issuer();
+            }
+            if level >= RingSetup::Deferred {
+                builder.setup_defer_taskrun();
+            }
+            builder.build(ENTRIES)
+        };
+        match made {
+            Ok(ring) => return Ok((ring, level)),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => match level.lower() {
+                Some(lower) => level = lower,
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 struct InFlight {
@@ -45,7 +93,14 @@ struct InFlight {
 /// read, or written directly, holds none.
 pub(crate) struct UringFile {
     file: fs::File,
+    /// The most the ring is set up to do.
+    setup: RingSetup,
     ring: Option<IoUring>,
+    /// What the ring got: `setup`, or less where the kernel refused it.
+    got: Option<RingSetup>,
+    /// The thread that made the ring, the only one that may use it. `None`
+    /// for a ring a test put in place, which any thread may use.
+    owner: Option<ThreadId>,
     in_flight: Option<InFlight>,
     /// The submission queue may hold entries the kernel never took. They
     /// must never run, so the ring takes nothing more.
@@ -58,10 +113,13 @@ pub(crate) struct UringFile {
 }
 
 impl UringFile {
-    pub(crate) fn new(file: fs::File) -> UringFile {
+    pub(crate) fn new(file: fs::File, setup: RingSetup) -> UringFile {
         UringFile {
             file,
+            setup,
             ring: None,
+            got: None,
+            owner: None,
             in_flight: None,
             spoiled: false,
             #[cfg(test)]
@@ -184,13 +242,34 @@ impl UringFile {
         }
     }
 
+    /// Whether the calling thread may use the ring.
+    fn on_owner(&self) -> bool {
+        self.owner
+            .is_none_or(|owner| owner == std::thread::current().id())
+    }
+
     /// Reads completions that have arrived.
     fn collect(&mut self) {
-        let (Some(op), Some(ring)) = (self.in_flight.as_mut(), self.ring.as_mut()) else {
+        let Some(ring) = self.ring.as_mut() else {
             return;
         };
+        // A ring that leaves the work of finishing completions to its thread
+        // flags when there is some; entering the kernel does it. Only the
+        // owner can, and only the owner collects.
+        if ring.submission().taskrun() {
+            // SAFETY: the kernel is asked to take nothing and to wait for
+            // nothing.
+            let _ = unsafe {
+                ring.submitter()
+                    .enter::<libc::sigset_t>(0, 0, EnterFlags::GETEVENTS.bits(), None)
+            };
+        }
+        let mut op = self.in_flight.as_mut();
         for cqe in ring.completion() {
             let res = cqe.result();
+            let Some(op) = op.as_deref_mut() else {
+                continue;
+            };
             match cqe.user_data() {
                 WRITE => {
                     op.write_done = true;
@@ -250,8 +329,19 @@ impl File for UringFile {
         if self.in_flight.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let me = std::thread::current().id();
+        if self.owner.is_some_and(|owner| owner != me) {
+            // The ring belongs to the thread that made it. Nothing is in
+            // flight, so it can go, and this thread gets one of its own.
+            self.ring = None;
+            self.got = None;
+            self.owner = None;
+        }
         if self.ring.is_none() {
-            self.ring = Some(IoUring::new(4)?);
+            let (ring, got) = build_ring(self.setup, &|_| false)?;
+            self.ring = Some(ring);
+            self.got = Some(got);
+            self.owner = Some(me);
         }
         self.in_flight = Some(InFlight {
             buf,
@@ -271,6 +361,21 @@ impl File for UringFile {
 
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
         self.in_flight.as_ref()?;
+        if !self.on_owner() {
+            // The completion may never come to this thread, so rather than
+            // wait for it forever the write fails. The kernel may still be
+            // using the buffer, so it is left to it, and the ring takes
+            // nothing more.
+            let op = self.in_flight.take()?;
+            std::mem::forget(op.buf);
+            self.spoiled = true;
+            return Some((
+                IoBuf::new(),
+                Err(io::Error::other(
+                    "a write was collected on a thread other than the one that began it",
+                )),
+            ));
+        }
         self.collect();
         let op = self.in_flight.as_mut()?;
         if !(op.write_done && op.sync_done) {
@@ -326,10 +431,10 @@ impl UringFile {
         // A wait through the ring hands the kernel whatever is queued. After
         // a failed submission something the kernel never took may be, and it
         // must never run, so such a ring is not waited on. Nor is one whose
-        // kernel cannot take a timeout.
-        let spoiled = self.spoiled;
+        // kernel cannot take a timeout, nor one of another thread.
+        let usable = !self.spoiled && self.on_owner();
         let ring = self.ring();
-        if spoiled || !ring.params().is_feature_ext_arg() || !ring.submission().is_empty() {
+        if !usable || !ring.params().is_feature_ext_arg() || !ring.submission().is_empty() {
             std::thread::park_timeout(timeout);
             return;
         }
@@ -352,6 +457,10 @@ impl UringFile {
             };
             if op.write_done && op.sync_done {
                 return true;
+            }
+            // The kernel finishes completions for the ring's own thread.
+            if !self.on_owner() {
+                return false;
             }
             // SAFETY: the kernel is asked to take nothing and to wait for
             // one completion.
@@ -421,7 +530,7 @@ mod tests {
             .create_new(true)
             .open(&path)
             .unwrap();
-        Some((dir, UringFile::new(f)))
+        Some((dir, UringFile::new(f, RingSetup::default())))
     }
 
     /// Waits for the write and sync in flight, for at most five seconds.
@@ -434,6 +543,152 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         None
+    }
+
+    /// Whether the kernel is at least version `major.minor`.
+    fn kernel_at_least(major: u32, minor: u32) -> bool {
+        let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut parts = release
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse::<u32>().ok());
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (major, minor)
+    }
+
+    /// The setup a ring asking for `asked` gets from this kernel: the most,
+    /// at or below it, that the kernel's version knows.
+    fn expected(asked: RingSetup) -> RingSetup {
+        let mut level = asked;
+        loop {
+            let (major, minor) = match level {
+                RingSetup::Plain => return level,
+                RingSetup::Cooperative => (5, 19),
+                RingSetup::SingleIssuer => (6, 0),
+                RingSetup::Deferred => (6, 1),
+            };
+            if kernel_at_least(major, minor) {
+                return level;
+            }
+            level = level.lower().expect("plain returns above");
+        }
+    }
+
+    const SETUPS: [RingSetup; 4] = [
+        RingSetup::Plain,
+        RingSetup::Cooperative,
+        RingSetup::SingleIssuer,
+        RingSetup::Deferred,
+    ];
+
+    /// Waits on the file until its write and sync are done, for at most ten
+    /// seconds.
+    fn wait_done(f: &mut UringFile) -> io::Result<()> {
+        let start = Instant::now();
+        loop {
+            f.wait_write_sync(Duration::from_secs(10));
+            if let Some((_, result)) = f.poll_write_sync() {
+                return result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never done");
+        }
+    }
+
+    #[test]
+    fn a_setup_the_kernel_refuses_gives_way_to_each_one_below_it_in_turn() {
+        if file("refuse").is_none() {
+            return;
+        }
+        let (_, got) = build_ring(RingSetup::Deferred, &|s| s > RingSetup::Cooperative).unwrap();
+        assert_eq!(got, RingSetup::Cooperative);
+        let (_, got) = build_ring(RingSetup::SingleIssuer, &|s| s != RingSetup::Plain).unwrap();
+        assert_eq!(got, RingSetup::Plain);
+        let Err(refused) = build_ring(RingSetup::Deferred, &|_| true) else {
+            panic!("a ring was made with every setup refused");
+        };
+        assert_eq!(refused.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn a_ring_gets_the_most_its_kernel_knows_up_to_what_it_asks_for() {
+        if file("most").is_none() {
+            return;
+        }
+        for asked in SETUPS {
+            let (_, got) = build_ring(asked, &|_| false).unwrap();
+            assert_eq!(got, expected(asked), "asked for {asked:?}");
+        }
+    }
+
+    #[test]
+    fn writes_and_waits_work_on_a_ring_of_every_setup() {
+        for setup in SETUPS {
+            let Some((dir, mut f)) = file(&format!("setup-{setup:?}")) else {
+                return;
+            };
+            f.setup = setup;
+            for round in 0..20u8 {
+                f.begin_write_sync(u64::from(round) * 4096, vec![round; 4096])
+                    .unwrap();
+                wait_done(&mut f).unwrap();
+            }
+            assert_eq!(f.got, Some(expected(setup)));
+            let mut back = vec![0u8; 20 * 4096];
+            assert_eq!(f.read_at(0, &mut back).unwrap(), back.len());
+            for (i, chunk) in back.chunks(4096).enumerate() {
+                assert!(chunk.iter().all(|b| usize::from(*b) == i), "{setup:?}");
+            }
+            drop(f);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_written_on_another_thread_gets_a_ring_there() {
+        let Some((dir, mut f)) = file("moved") else {
+            return;
+        };
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        wait_done(&mut f).unwrap();
+        let first = f.owner;
+        let mut f = std::thread::spawn(move || {
+            f.begin_write_sync(4096, vec![2; 4096]).unwrap();
+            wait_done(&mut f).unwrap();
+            f
+        })
+        .join()
+        .unwrap();
+        assert_ne!(f.owner, first);
+        let mut back = vec![0u8; 8192];
+        assert_eq!(f.read_at(0, &mut back).unwrap(), 8192);
+        assert!(back[..4096].iter().all(|b| *b == 1));
+        assert!(back[4096..].iter().all(|b| *b == 2));
+        // And back on this thread, a ring of its own again.
+        f.begin_write_sync(8192, vec![3; 4096]).unwrap();
+        wait_done(&mut f).unwrap();
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_write_collected_on_another_thread_fails_rather_than_wait_forever() {
+        let Some((dir, mut f)) = file("stray") else {
+            return;
+        };
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        let (first, again, mut f) = std::thread::spawn(move || {
+            let first = f.poll_write_sync().map(|(_, result)| result);
+            let again = f.poll_write_sync().is_none();
+            (first, again, f)
+        })
+        .join()
+        .unwrap();
+        assert!(first.expect("an answer at once").is_err());
+        assert!(again, "the failure is reported once");
+        assert!(
+            f.begin_write_sync(4096, vec![2; 4096]).is_err(),
+            "after a write whose fate is unknown the file takes no more"
+        );
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
