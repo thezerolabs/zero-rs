@@ -109,6 +109,7 @@
 //! its subdirectory under its final name, syncs each subdirectory once, and
 //! then removes the staged names. A blob kept for good already is left as
 //! it is, so the same blobs can be pinned again.
+//! [`BlobStore::keep_staged`] pins every staged blob, a batch at a time.
 //!
 //! [`BlobStore::sweep`] removes the staged names of blobs whose expiry has
 //! passed. Before it removes any, it records the time it was given in
@@ -192,6 +193,8 @@ const MARK_LEN: usize = 20;
 /// The file that records the latest time a sweep removed blobs before.
 const SWEPT: &str = "swept.time";
 const SWEPT_TMP: &str = "swept.tmp";
+/// The most staged blobs [`BlobStore::keep_staged`] pins at once.
+const KEEP_BATCH: usize = 1024;
 
 /// Limits of a blob store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1647,6 +1650,20 @@ impl BlobStore for FileBlobStore {
             }
         }
         Ok(())
+    }
+
+    /// Pins every blob staged when it is called, a batch at a time. See the
+    /// module documentation.
+    fn keep_staged(&mut self) -> Result<usize, StoreError> {
+        let staged: Vec<BlobRef> = self.shared.staged().blobs.keys().copied().collect();
+        let mut kept = 0;
+        let mut found = Vec::with_capacity(KEEP_BATCH);
+        for batch in staged.chunks(KEEP_BATCH) {
+            found.clear();
+            self.pin(batch, &mut found)?;
+            kept += found.iter().filter(|pin| **pin == BlobPin::Pinned).count();
+        }
+        Ok(kept)
     }
 
     /// Removes at most `max` staged blobs whose expiry is before `before`.

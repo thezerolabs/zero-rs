@@ -80,6 +80,12 @@ struct Floor {
 /// a start, so that a fact stamped at or before the expiry of a blob that
 /// was swept cannot be decided any more, whatever the clock says.
 ///
+/// Records released from the log that no pin follower read, as when
+/// uploads were not staged for a while, may name blobs still staged. A
+/// follower that finds its checkpoint before the first record the log
+/// holds keeps every staged blob for good before it starts
+/// ([`BlobPinFollower::new`]).
+///
 /// A fact that names a blob the store does not hold, because it was swept
 /// or never stored, is counted and remembered as a [`MissingBlob`]; it does
 /// not stop the follower.
@@ -249,9 +255,14 @@ impl<A: App> BlobPinFollower<A> {
     /// brought back to the end, and one before the first record the log
     /// holds is brought forward to it; either is saved at once. The records
     /// that will take the positions a cut-off checkpoint covered are then
-    /// pinned, and records released before the checkpoint was ever saved
-    /// named blobs that were stored for good, since nothing was pinning
-    /// them.
+    /// pinned.
+    ///
+    /// Records released before the checkpoint were released while nothing
+    /// pinned them: while uploads were not staged, or by a version that
+    /// does not stage. Blobs stored then were kept for good, but one staged
+    /// before may be named by one of those records and was never pinned.
+    /// So every staged blob is kept for good before the checkpoint is
+    /// brought forward.
     pub fn new(
         app: Arc<A>,
         partition: PartitionId,
@@ -262,6 +273,9 @@ impl<A: App> BlobPinFollower<A> {
     ) -> Result<BlobPinFollower<A>, EngineError> {
         let saved = lock(&store).pinned(partition)?;
         let start = saved.min(reader.last()).max(Lsn(first.0.saturating_sub(1)));
+        if start > saved {
+            lock(&store).keep_staged()?;
+        }
         if start != saved {
             lock(&store).save_pinned(partition, start)?;
         }

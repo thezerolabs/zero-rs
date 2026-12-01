@@ -307,6 +307,17 @@ impl BlobStore for MemBlobStore {
         Ok(())
     }
 
+    fn keep_staged(&mut self) -> Result<usize, StoreError> {
+        let mut state = self.lock();
+        let staged = std::mem::take(&mut state.staged);
+        state.staged_bytes = 0;
+        let kept = staged.len();
+        for (blob, (content, _)) in staged {
+            state.stored.entry(blob).or_insert(content);
+        }
+        Ok(kept)
+    }
+
     fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
         let mut state = self.lock();
         let expired: Vec<BlobRef> = state

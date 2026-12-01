@@ -285,3 +285,48 @@ fn a_checkpoint_behind_the_first_record_the_log_holds_starts_from_that_record() 
     assert_eq!(follower.pinned_to(), Lsn(6));
     assert_eq!(pins.missing(), 0);
 }
+
+#[test]
+fn a_checkpoint_behind_the_first_record_keeps_every_staged_blob_for_good() {
+    let log = MemLog::new();
+    let mut store = MemBlobStore::new();
+    let mut e = open(&log);
+    // Named by a fact that nothing pinned, as when the application did not
+    // say which blobs its facts name for a while.
+    let named = stage(&mut store, b"named while nothing pinned", 1_000);
+    deliver(&mut e, 1, b"ann", named);
+    let unnamed = stage(&mut store, b"never named", 1_000);
+    for at in 2..=6u64 {
+        let id = store.begin().unwrap();
+        store.write(id, format!("kept {at}").as_bytes()).unwrap();
+        let blob = store.finish(id).unwrap();
+        deliver(&mut e, at, b"ann", blob);
+    }
+    let mut writer = log.reopen();
+    writer.release_before(Lsn(5)).unwrap();
+    let first = writer.first();
+    assert!(
+        first > Lsn(1),
+        "the fact that names the staged blob is released"
+    );
+    let pins = Arc::new(BlobPins::new(1));
+    let mut follower = BlobPinFollower::new(
+        Arc::new(Inbox),
+        0,
+        handle(&store),
+        log.reopen().reader().unwrap(),
+        pins.clone(),
+        first,
+    )
+    .unwrap();
+    assert!(
+        staged(&store).is_empty(),
+        "every staged blob is kept for good"
+    );
+    assert_eq!(store.pinned(0).unwrap(), Lsn(first.0 - 1));
+    while follower.step().unwrap() {}
+    assert_eq!(store.sweep(Timestamp(u64::MAX), 10).unwrap(), 0);
+    assert!(store.contains(&named).unwrap());
+    assert!(store.contains(&unnamed).unwrap());
+    assert_eq!(pins.missing(), 0);
+}

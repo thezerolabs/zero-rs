@@ -297,6 +297,15 @@ pub trait BlobStore: Send + 'static {
         Ok(())
     }
 
+    /// Keeps every staged blob for good, durably, as [`BlobStore::pin`]
+    /// does, and returns how many it kept. For a runtime that finds records
+    /// released from the log that nothing pinned, any of which may name a
+    /// staged blob. The default, for a store that does not stage, keeps
+    /// none.
+    fn keep_staged(&mut self) -> Result<usize, StoreError> {
+        Ok(0)
+    }
+
     /// Removes at most `max` staged blobs whose expiry is before `before`,
     /// and returns how many it removed. Before it removes any, it records
     /// `before` durably for [`BlobStore::swept`], unless a later time is

@@ -1173,7 +1173,8 @@ fn expect_swept(store: &dyn BlobStore, expected: u64, rule: &str) {
 /// reopening removes what an earlier one removed; a sweep that removes
 /// blobs records the latest time it was given, which never goes back and
 /// survives reopening; the pinned position is kept for each partition and
-/// survives reopening.
+/// survives reopening; keeping every staged blob for good keeps each one
+/// it reports, so that no sweep removes them, also after reopening.
 pub fn check_staging_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
     let abc = blob_ref(SHA256_ABC, 3);
     let unknown = BlobRef {
@@ -1360,6 +1361,37 @@ pub fn check_staging_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
         &kept,
         b"kept for good",
         "a blob kept for good survives reopening after sweeps",
+    );
+
+    let first = stage_blob(&mut *store, b"", b"kept with the rest", 100);
+    let second_content = pattern(70_000, 0x4b33);
+    let second = stage_blob(&mut *store, b"", &second_content, 100);
+    match store.keep_staged() {
+        Ok(2) => {}
+        Ok(n) => panic!("blob store: keeping the two staged blobs for good kept {n}"),
+        Err(e) => panic!("blob store: keeping the staged blobs for good failed: {e}"),
+    }
+    drop(store);
+    let mut store = open();
+    let removed = sweep_blobs(&mut *store, u64::MAX, 100);
+    if removed != 0 {
+        panic!("blob store: a sweep leaves the blobs kept with keep_staged: it removed {removed}");
+    }
+    let got = pin_blobs(&mut *store, &[first, second]);
+    if got != [BlobPin::Kept, BlobPin::Kept] {
+        panic!("blob store: blobs kept with keep_staged are kept for good: got {got:?}");
+    }
+    expect_content(
+        &*store,
+        &first,
+        b"kept with the rest",
+        "a blob kept with keep_staged reads back after reopening",
+    );
+    expect_content(
+        &*store,
+        &second,
+        &second_content,
+        "a blob kept with keep_staged reads back after reopening",
     );
 }
 
