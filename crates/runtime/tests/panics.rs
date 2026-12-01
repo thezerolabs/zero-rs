@@ -1,0 +1,326 @@
+//! What a panic of the application does to a runtime: who gets an answer,
+//! and how many.
+
+use std::io;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zero_rs_runtime::{
+    DirStorage, EdgeEvent, EdgePort, GroupConfig, Handle, Inbound, Origin, Outcome, PeerLinks,
+    ReplicaConfig, Runtime,
+};
+use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
+use zr_io::{Faults, SimClock, SimDisk};
+
+/// Far longer than anything here takes when it works.
+const LONG: Duration = Duration::from_secs(20);
+
+/// The command [`Brittle`] waits with until its gate is opened.
+const WAIT: u64 = 99;
+/// The command whose fact [`Brittle`] cannot publish.
+const UNPUBLISHED: u64 = 19;
+
+/// Holds up whoever waits at it until it is opened.
+#[derive(Default)]
+struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    fn wait(&self) {
+        let deadline = Instant::now() + LONG;
+        let mut open = self.open.lock().unwrap();
+        while !*open && Instant::now() < deadline {
+            open = self.opened.wait_timeout(open, LONG).unwrap().0;
+        }
+    }
+
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// An application that adds up what it is sent, and fails where its
+/// commands tell it to.
+struct Brittle {
+    gate: Arc<Gate>,
+}
+
+impl App for Brittle {
+    type Command = u64;
+    type Query = ();
+    type Fact = u64;
+    type Reply = u64;
+    type Answer = u64;
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        state: &u64,
+        command: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<u64, ()> {
+        if *command == WAIT {
+            self.gate.wait();
+        }
+        facts.push(*command);
+        Ok(state + command)
+    }
+
+    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+        *state += fact;
+    }
+
+    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+        *state
+    }
+
+    fn publish(&self, fact: &u64, out: &mut Vec<u8>) -> bool {
+        assert!(*fact != UNPUBLISHED, "nineteen cannot be published");
+        out.extend_from_slice(&fact.to_le_bytes());
+        true
+    }
+
+    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| CodecError::new("not eight bytes"))
+    }
+
+    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        self.decode_fact(bytes)
+    }
+}
+
+/// A disk in memory whose writes take no time.
+fn disk() -> SimDisk {
+    let disk = SimDisk::new(1, SimClock::new(0));
+    disk.set_faults(Faults {
+        latency: (0, 0),
+        ..Faults::default()
+    });
+    disk
+}
+
+/// A key that the runtime routes to `partition`.
+fn key_for(handle: &Handle<Brittle>, partition: PartitionId) -> String {
+    (0..)
+        .map(|i| format!("k{i}"))
+        .find(|k| handle.partition_of(k.as_bytes()) == partition)
+        .unwrap()
+}
+
+/// What came out of a port, in order: connection, request, outcome.
+type Seen = Vec<(u64, u64, Outcome<Brittle>)>;
+
+/// Polls `port` until the answer to `request` of `conn` has come, and adds
+/// everything that came out to `seen`.
+fn until_answered(port: &mut EdgePort<Brittle>, seen: &mut Seen, conn: u64, request: u64) {
+    let deadline = Instant::now() + LONG;
+    loop {
+        match port.poll() {
+            Some(EdgeEvent::Outcome {
+                conn: c,
+                request: r,
+                outcome,
+            }) => {
+                let done = (c, r) == (conn, request) && outcome.is_answer();
+                seen.push((c, r, outcome));
+                if done {
+                    return;
+                }
+            }
+            Some(_) => panic!("no blob was asked for"),
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "no answer to request {request} of connection {conn}; so far {seen:?}"
+                );
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+}
+
+/// The answers `seen` holds for `request` of `conn`.
+fn answers(seen: &Seen, conn: u64, request: u64) -> Vec<&Outcome<Brittle>> {
+    seen.iter()
+        .filter(|(c, r, outcome)| (*c, *r) == (conn, request) && outcome.is_answer())
+        .map(|(_, _, outcome)| outcome)
+        .collect()
+}
+
+/// Sends a command whose fact cannot be published to a key that has a
+/// subscriber, while a request to another partition stays unanswered, and
+/// checks that the command got one answer and took one place off the count
+/// of what the port waits for.
+///
+/// `doomed` and `fine` are keys of two partitions. The partition of `fine`
+/// is held up in the application until the gate opens.
+fn one_answer_after_a_panic_while_publishing(
+    runtime: &Runtime<Brittle>,
+    gate: &Gate,
+    doomed: &str,
+    fine: &str,
+) {
+    let mut port = runtime.edge(|| {}).unwrap();
+    let mut seen = Seen::new();
+    // A subscriber, so that what is decided for the key is published.
+    port.subscribe(1, 1, doomed).unwrap();
+    until_answered(&mut port, &mut seen, 1, 1);
+    assert!(matches!(seen[0].2, Outcome::Subscribed { .. }), "{seen:?}");
+    // A request that stays unanswered throughout.
+    port.command(2, 1, Origin::key(fine), None, WAIT).unwrap();
+    assert_eq!(port.outstanding(), 1);
+
+    port.command(1, 2, Origin::key(doomed), None, UNPUBLISHED)
+        .unwrap();
+    until_answered(&mut port, &mut seen, 1, 2);
+    // Two more requests, one after the other. The partition hands out
+    // everything it holds in the turn it takes the first in, so whatever it
+    // had for the command has come out before the answer to the second.
+    for request in [3, 4] {
+        port.command(1, request, Origin::key(doomed), None, 1)
+            .unwrap();
+        until_answered(&mut port, &mut seen, 1, request);
+    }
+
+    let given = answers(&seen, 1, 2);
+    assert_eq!(given.len(), 1, "one request, one answer: {seen:?}");
+    let Outcome::Refused(refusal) = given[0] else {
+        panic!("nothing was published, so nothing was accepted: {seen:?}");
+    };
+    // The record was written to no log, and the caller is told what every
+    // caller of a partition that stops is told: the outcome is unknown.
+    assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+    assert!(
+        refusal.detail.contains("nineteen cannot be published"),
+        "{}",
+        refusal.detail
+    );
+    for request in [3, 4] {
+        let later = answers(&seen, 1, request);
+        assert_eq!(later.len(), 1, "{seen:?}");
+        assert!(
+            later[0]
+                .refusal()
+                .is_some_and(|r| r.code == RefusalCode::Stopped),
+            "{seen:?}"
+        );
+    }
+    // The subscriber is told once that its subscription is over.
+    let ended = seen
+        .iter()
+        .filter(|(c, r, o)| (*c, *r) == (1, 1) && matches!(o, Outcome::Ended { .. }))
+        .count();
+    assert_eq!(ended, 1, "{seen:?}");
+    assert_eq!(
+        port.outstanding(),
+        1,
+        "the port waits for the request that is held up, and for nothing else"
+    );
+    assert_eq!(runtime.health().stopped.len(), 1);
+
+    gate.open();
+    until_answered(&mut port, &mut seen, 2, 1);
+    assert!(
+        matches!(answers(&seen, 2, 1)[..], [Outcome::Accepted { .. }]),
+        "{seen:?}"
+    );
+    assert_eq!(port.outstanding(), 0);
+    assert!(port.poll().is_none());
+}
+
+#[test]
+fn a_panic_while_publishing_gives_the_request_one_answer() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Brittle { gate: gate.clone() })
+        .partitions(2)
+        .storage(DirStorage::new(disk().dir("data")))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let (doomed, fine) = (key_for(&handle, 0), key_for(&handle, 1));
+    one_answer_after_a_panic_while_publishing(&runtime, &gate, &doomed, &fine);
+    runtime.shutdown();
+}
+
+/// The links of a group of one: there is no one to send to.
+struct NoPeers;
+
+impl PeerLinks for NoPeers {
+    fn start(&self, _inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn send(&self, _to: u16, _message: Bytes) -> bool {
+        false
+    }
+
+    fn stop(&self) {}
+}
+
+/// Timers for a group that forms quickly.
+fn quick(c: &mut ReplicaConfig) {
+    c.heartbeat = 20_000_000;
+    c.election_timeout = 300_000_000;
+    c.request_timeout = 50_000_000;
+}
+
+/// A group of one replica that is the primary of both its partitions, each
+/// with its engine up.
+fn group_of_one(gate: &Arc<Gate>) -> Runtime<Brittle> {
+    let mut cfg = GroupConfig::new(7, 0, 1);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let runtime = Runtime::builder(Brittle { gate: gate.clone() })
+        .partitions(2)
+        .storage(DirStorage::new(disk().dir("node")))
+        .group(cfg, Arc::new(NoPeers))
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    for partition in 0..2 {
+        let key = key_for(&handle, partition);
+        let deadline = Instant::now() + LONG;
+        while !matches!(
+            handle.command(key.clone(), 1).wait(),
+            Outcome::Accepted { .. }
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "partition {partition} never took a command"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    runtime
+}
+
+#[test]
+fn a_panic_while_publishing_gives_the_request_one_answer_in_a_group() {
+    let gate = Arc::new(Gate::default());
+    let runtime = group_of_one(&gate);
+    let handle = runtime.handle();
+    let (doomed, fine) = (key_for(&handle, 0), key_for(&handle, 1));
+    one_answer_after_a_panic_while_publishing(&runtime, &gate, &doomed, &fine);
+    runtime.shutdown();
+}
