@@ -447,6 +447,13 @@ impl Edge {
         self.settle();
     }
 
+    /// Counts `units` more of input, for work the input asks for that its
+    /// length does not show, such as the requests of a flood, each of which
+    /// the server answers in full (DX0864).
+    pub fn allow(&mut self, units: u64) {
+        self.units = self.units.saturating_add(units);
+    }
+
     /// Sends `data` on `stream`: as much as the stream takes now, and the
     /// rest as it takes more.
     pub fn send(&mut self, stream: StreamId, data: &[u8]) {

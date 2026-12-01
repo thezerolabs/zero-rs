@@ -66,8 +66,8 @@ const CANCEL: u32 = 8;
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
-    let ((), allocations) = counted(|| connection(&mut Input::new(data), data.len() as u64));
-    ALLOCATIONS.check("h2 allocations", allocations, data.len() as u64);
+    let (units, allocations) = counted(|| connection(&mut Input::new(data), data.len() as u64));
+    ALLOCATIONS.check("h2 allocations", allocations, units);
 }
 
 /// One frame.
@@ -265,14 +265,17 @@ fn ping(input: &mut Input<'_>) -> Vec<u8> {
 
 /// Many small frames at once, of one kind: requests reset as soon as they
 /// are sent, window updates, PINGs, empty DATA, empty CONTINUATION after an
-/// unfinished header block, SETTINGS, PRIORITY or RST_STREAM.
-fn flood(client: &mut Client, input: &mut Input<'_>) -> Vec<u8> {
+/// unfinished header block, SETTINGS, PRIORITY or RST_STREAM. Returns the
+/// frames and the number of requests among them.
+fn flood(client: &mut Client, input: &mut Input<'_>) -> (Vec<u8>, u64) {
     let what = input.byte() % 8;
     let count = 1 + usize::from(input.byte() % 64);
     let mut out = Vec::new();
+    let mut requests = 0;
     match what {
         0 => {
             let path = web::target(input);
+            requests = count as u64;
             for _ in 0..count {
                 let stream = client.open();
                 let mut fields = web::owned(&[
@@ -320,7 +323,7 @@ fn flood(client: &mut Client, input: &mut Input<'_>) -> Vec<u8> {
             }
         }
     }
-    out
+    (out, requests)
 }
 
 /// A frame of any type, flags, stream and payload, whose length may not be
@@ -337,7 +340,9 @@ fn raw_frame(input: &mut Input<'_>) -> Vec<u8> {
     out
 }
 
-fn connection(input: &mut Input<'_>, units: u64) {
+/// Runs the connection an input describes. Returns the units of input it
+/// was given: one for each byte, and one for each request of a flood.
+fn connection(input: &mut Input<'_>, mut units: u64) -> u64 {
     let setup = Setup::read(input);
     let small = input.bool();
     let config = config(input, small);
@@ -392,7 +397,15 @@ fn connection(input: &mut Input<'_>, units: u64) {
                 payload.extend_from_slice(input.piece());
                 frame(GOAWAY, 0, 0, &payload)
             }
-            20 => flood(&mut client, input),
+            20 => {
+                // Over a small window the server answers each request in
+                // full before it reads the reset, as it would one sent on
+                // its own, which takes a byte of input at least (DX0864).
+                let (bytes, requests) = flood(&mut client, input);
+                units += requests;
+                edge.allow(requests);
+                bytes
+            }
             21 => raw_frame(input),
             22 => input.piece().to_vec(),
             _ => {
@@ -404,6 +417,7 @@ fn connection(input: &mut Input<'_>, units: u64) {
     }
     edge.finish();
     web::check_tally(&tally);
+    units
 }
 
 /// A whole conversation, after the one the carrier's own tests hold: a
@@ -632,4 +646,28 @@ pub fn seeds() -> Vec<Vec<u8>> {
     script.byte(19).u32(0).byte(0).piece(b"bye");
     seeds.push(script.build());
     seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    /// Floods of requests over a window of one byte, whose requests the
+    /// server answers in full before it reads their resets. Until each
+    /// request of a flood counted as a byte of input, the first input here,
+    /// eight bytes for a flood of 64 requests for the JMAP session, made the
+    /// server send more than its bound for eight bytes, and the last, 32
+    /// floods of 64 requests to open a command in 132 bytes, made it
+    /// allocate more than its bound for 132 (DX0864).
+    #[test]
+    fn floods_of_requests_answered_in_full_stay_within_the_bounds() {
+        run(&[0x04, 0x00, 0x00, 0x00, 0xec, 0x30, 0x3f, 0x0a]);
+        for (route, floods) in [(0x0a, 8), (0x05, 8), (0x80, 32)] {
+            let mut data = vec![0x04, 0x00, 0x00, 0x00];
+            for _ in 0..floods {
+                data.extend_from_slice(&[0xec, 0x30, 0xff, route]);
+            }
+            run(&data);
+        }
+    }
 }

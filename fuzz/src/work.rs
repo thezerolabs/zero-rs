@@ -5,8 +5,9 @@
 //! slow moment would look like a slow input. What is counted instead does
 //! not depend on the machine: the allocations made while an input runs,
 //! and what each target counts for itself, such as the rounds a connection
-//! takes to come to rest and the bytes it sends. libFuzzer's own `-timeout`
-//! stands behind these for work that neither allocates nor sends.
+//! takes to come to rest and the bytes it sends. Work that neither
+//! allocates nor moves bytes, such as a scan over bytes already held, is not
+//! bounded here: libFuzzer's own `-timeout` catches it only when it hangs.
 
 use zr_base::alloc::Counting;
 
