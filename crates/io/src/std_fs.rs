@@ -455,17 +455,36 @@ fn sync_dir(path: &Path, mode: SyncMode) -> io::Result<()> {
 
 /// Syncs a directory with the two syncs there are for it: `full`, which asks
 /// the device to flush its cache too, and `plain`, which does not.
+///
+/// The plain sync stands in for the full one only where the system refuses a
+/// full flush on a directory ([`refuses_full_flush`]). Any other error of
+/// the full sync is the failure of the sync: it is returned, and the
+/// directory is not synced again, because a sync made after one that failed
+/// can succeed without the changes the failed one was for (D30, DX11702).
 fn sync_dir_with(
     mode: SyncMode,
     full: impl FnOnce() -> io::Result<()>,
     plain: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if mode == SyncMode::Full && full().is_ok() {
-        return Ok(());
+    if mode == SyncMode::Full {
+        match full() {
+            Ok(()) => return Ok(()),
+            Err(e) if refuses_full_flush(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
-    // Some systems refuse a full flush on a directory; a plain fsync is what
-    // they offer for it.
     plain()
+}
+
+/// Whether the error of a directory's full sync says that the system does
+/// not make a full flush on a directory, and so made no attempt at one:
+/// `EINVAL`, `ENOTSUP` or `ENOTTY`. Everything else, an error without a
+/// number of the system's included, is a sync that failed.
+fn refuses_full_flush(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOTTY)
+    )
 }
 
 impl Dir for StdDir {
