@@ -192,6 +192,7 @@ mod tests {
             missing_blobs: 0,
             last_missing: Vec::new(),
             sweep_error: None,
+            blob_workers: Vec::new(),
         }
     }
 
