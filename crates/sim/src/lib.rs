@@ -138,6 +138,13 @@ pub struct SimConfig {
     pub wall_base: u64,
     /// How far [`World::settle`] moves the clock at a time.
     pub step: Nanos,
+    /// The alignment the disk's files report for direct writes
+    /// ([`SimDisk::set_direct_align`](zr_io::SimDisk::set_direct_align)),
+    /// set before the log is first opened. Above 1 the log pads every batch
+    /// to it, so that no append goes into a sector that holds an earlier
+    /// batch. 1, the default, is a disk that reports none: the log does not
+    /// pad.
+    pub direct_align: usize,
 }
 
 impl Default for SimConfig {
@@ -151,6 +158,7 @@ impl Default for SimConfig {
             release: false,
             wall_base: 1_700_000_000_000_000_000,
             step: 50_000,
+            direct_align: 1,
         }
     }
 }
@@ -193,6 +201,27 @@ impl SimError {
                     ..
                 }
         )
+    }
+
+    /// Whether this is damage that was found and reported: the log, or the
+    /// store of a snapshot or a view, held something that failed its
+    /// checksum or its framing away from the torn end, and whatever read it
+    /// refused to go on. On one node that is the right end for a disk that
+    /// changed or lost what it had reported durable: the partition halts,
+    /// and nothing is answered from what cannot be trusted.
+    pub fn is_damage(&self) -> bool {
+        let damage = |error: &EngineError| {
+            matches!(
+                error,
+                EngineError::Log(LogError::Corrupt { .. })
+                    | EngineError::Store(StoreError::Corrupt(_))
+            )
+        };
+        match self {
+            SimError::Log(LogError::Corrupt { .. }) => true,
+            SimError::Engine(error) | SimError::Follower { error, .. } => damage(error),
+            _ => false,
+        }
     }
 
     /// The violations, if this is a failed check.

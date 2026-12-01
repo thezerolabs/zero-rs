@@ -29,6 +29,17 @@
 //!   write that needs more room than there is takes only the bytes that
 //!   fit and fails, and a file cannot be made longer. Room comes back when
 //!   files go.
+//! * A directory made in another ([`Dir::subdir`]) is durable only after
+//!   the one it was made in is synced. With [`Faults::crash_lose_dir`], a
+//!   crash can take a directory that is not, with everything in and under
+//!   it.
+//! * A crash can be one of the process alone ([`Faults::crash_keep_cache`],
+//!   [`SimDisk::crash_process`]): the machine stays up, so every write and
+//!   every change to a directory is still there, and none of them is
+//!   durable until it is synced.
+//! * With [`Faults::crash_tear_block`], a torn write is torn in physical
+//!   blocks of 4 KiB, and a block can be left as noise from end to end,
+//!   with whatever else it held.
 //! * After a crash every handle from before it is dead.
 //! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
 //!   cache: they report an alignment for direct writes. The disk counts,
@@ -49,6 +60,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
@@ -60,6 +72,9 @@ use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
 /// The unit in which a write can be torn.
 const SECTOR: usize = 512;
+
+/// The physical block of a drive that has larger ones than its sectors.
+const BLOCK: usize = 4096;
 
 /// How many buffers of synced writes the disk keeps for later writes.
 const SPARE_BUFFERS: usize = 16;
@@ -150,6 +165,43 @@ pub struct Faults {
     /// stop cleanly, or that cannot start again once there is room
     /// (DX16005).
     pub full: (u64, u64),
+    /// At a crash, the chance that a directory made since the one it was
+    /// made in was last synced is lost, with everything in it and under it.
+    /// Syncing the new directory itself, or the files in it, does not save
+    /// it: its name is a change to the directory above. When the sync of
+    /// the directory above fails, the fate of the new one is settled then,
+    /// by the same chance, and a later sync does not save it.
+    ///
+    /// It models what a file system does: a new directory is an entry of
+    /// its parent, and reaches the disk with the parent. It is there to
+    /// find a caller that makes a directory, fills it, syncs what it filled
+    /// and acknowledges, and never syncs the directory above: a whole log
+    /// can go that way (DX16010).
+    pub crash_lose_dir: (u64, u64),
+    /// The chance that a crash is one of the process alone: the machine
+    /// stays up and its cache with it. Every handle dies, every write made
+    /// so far and every change to a directory is still there to be read,
+    /// and none of it is durable until it is synced: a crash of the machine
+    /// later can still take it.
+    ///
+    /// It models a process that is killed, or that panics. It is there to
+    /// find a caller that, starting again, takes what it reads for durable:
+    /// one that acknowledges, or shows to others, a record it found in the
+    /// cache and never synced (DX16011).
+    pub crash_keep_cache: (u64, u64),
+    /// At a crash, the chance that a torn write is torn in physical blocks
+    /// of 4 KiB and not in sectors: each block it touches gets its new
+    /// bytes, keeps its old ones, or is left as noise from end to end,
+    /// together with whatever else the block held, written and synced long
+    /// before or not.
+    ///
+    /// It models a drive whose physical block is larger than the sector it
+    /// reports, cut off in the middle of writing one. It is there to find
+    /// two things kept apart by less than a block that must not be lost
+    /// together, such as the two copies of a superblock in the first
+    /// kilobyte of one file, and an append that goes into a block holding
+    /// records already acknowledged (DX16012).
+    pub crash_tear_block: (u64, u64),
 }
 
 impl Default for Faults {
@@ -169,6 +221,9 @@ impl Default for Faults {
             remove_fail: (0, 1),
             set_len_fail: (0, 1),
             full: (0, 1),
+            crash_lose_dir: (0, 1),
+            crash_keep_cache: (0, 1),
+            crash_tear_block: (0, 1),
         }
     }
 }
@@ -221,6 +276,16 @@ pub struct SimStats {
     /// Writes and resizes that found the disk full. Such a write is counted
     /// in `failed_writes` too.
     pub no_room: u64,
+    /// Directories a crash took because the one they were made in had not
+    /// been synced since, each directory under one of them counted too.
+    pub lost_dirs: u64,
+    /// Of `crashes`, those of the process alone.
+    pub process_crashes: u64,
+    /// Sectors a crash left scrambled ([`Faults::crash_scramble`]).
+    pub scrambled_sectors: u64,
+    /// Blocks of 4 KiB a crash left as noise
+    /// ([`Faults::crash_tear_block`]).
+    pub torn_blocks: u64,
 }
 
 /// The calls, besides the writes and syncs of files, that can fail.
@@ -444,6 +509,16 @@ struct DirState {
     fail_calls: [u32; 5],
     /// What was asked of the directory and its files.
     stats: SimStats,
+    /// Whether the directory was made in another that has not been synced
+    /// since: a crash can take it.
+    unsynced: bool,
+    /// Whether the next crash takes the directory, whatever is synced
+    /// before it: the sync that would have made it durable failed, and it
+    /// was settled then that it is lost.
+    doomed: bool,
+    /// How many directories made in this one since its last sync are still
+    /// in doubt.
+    fresh: u32,
 }
 
 struct Disk {
@@ -526,6 +601,11 @@ impl Disk {
                 // may be scrambled instead, if the faults say so.
                 let start = *offset as usize;
                 let end = start + data.len();
+                let (bn, bd) = self.faults.crash_tear_block;
+                if bn > 0 && self.rng.chance(bn, bd) {
+                    self.tear_blocks(durable, start, data);
+                    return;
+                }
                 let (sn, sd) = self.faults.crash_scramble;
                 let mut at = start;
                 while at < end {
@@ -545,10 +625,37 @@ impl Disk {
                         let mut noise = vec![0u8; to - sector_start];
                         self.rng.fill(&mut noise);
                         write_into(durable, sector_start, &noise);
+                        self.stats.scrambled_sectors += 1;
                     }
                     at = upto;
                 }
             }
+        }
+    }
+
+    /// Tears a write of `data` at `start` in physical blocks of 4 KiB: each
+    /// block it touches gets its new bytes, keeps its old ones, or is left
+    /// as noise from end to end, with whatever else it held.
+    fn tear_blocks(&mut self, durable: &mut Vec<u8>, start: usize, data: &[u8]) {
+        let end = start + data.len();
+        let mut at = start;
+        while at < end {
+            let block = at / BLOCK * BLOCK;
+            let upto = (block + BLOCK).min(end);
+            match self.rng.below(3) {
+                0 => write_into(durable, at, &data[at - start..upto - start]),
+                1 => {}
+                _ => {
+                    // No further than the file reaches, or would have
+                    // reached with this write.
+                    let to = (block + BLOCK).min(durable.len().max(end));
+                    let mut noise = vec![0u8; to - block];
+                    self.rng.fill(&mut noise);
+                    write_into(durable, block, &noise);
+                    self.stats.torn_blocks += 1;
+                }
+            }
+            at = upto;
         }
     }
 
@@ -1080,6 +1187,122 @@ impl Disk {
         }
     }
 
+    /// The directory at `path`. A crash can have taken it away.
+    fn dir_at(&mut self, path: &str) -> io::Result<&mut DirState> {
+        self.dirs
+            .get_mut(path)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    /// The directory at `path` and every one under it.
+    fn under(&self, path: &str) -> Vec<String> {
+        let prefix = format!("{path}/");
+        let below = self
+            .dirs
+            .range::<str, _>((Bound::Excluded(prefix.as_str()), Bound::Unbounded))
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .map(|(p, _)| p.clone());
+        std::iter::once(path.to_string()).chain(below).collect()
+    }
+
+    /// The directory at `path` was synced, or its sync failed: the
+    /// directories made in it since its last sync are in doubt no longer.
+    /// After a sync they are durable. After one that failed, each is
+    /// durable or will be lost at the next crash, settled now by the chance
+    /// a crash would have used, and no later sync changes that.
+    fn settle_fresh(&mut self, path: &str, synced: bool) {
+        if self.dirs.get(path).is_none_or(|d| d.fresh == 0) {
+            return;
+        }
+        let prefix = format!("{path}/");
+        let made: Vec<String> = self
+            .under(path)
+            .into_iter()
+            .skip(1)
+            .filter(|p| !p[prefix.len()..].contains('/'))
+            .collect();
+        let (n, d) = self.faults.crash_lose_dir;
+        for child in made {
+            let in_doubt = self
+                .dirs
+                .get(&child)
+                .is_some_and(|c| c.unsynced && !c.doomed);
+            if !in_doubt {
+                continue;
+            }
+            let lost = !synced && n > 0 && self.rng.chance(n, d);
+            if let Some(c) = self.dirs.get_mut(&child) {
+                c.unsynced = lost;
+                c.doomed = lost;
+            }
+        }
+        if let Some(dir) = self.dirs.get_mut(path) {
+            dir.fresh = 0;
+        }
+    }
+
+    /// What a crash does to the directories made since the one they were
+    /// made in was last synced: each is lost, with everything in it and
+    /// under it, if that was settled already or the fault settings say so
+    /// now, and durable if not.
+    fn lose_dirs(&mut self) {
+        let (n, d) = self.faults.crash_lose_dir;
+        let unsynced: Vec<String> = self
+            .dirs
+            .iter()
+            .filter(|(_, dir)| dir.unsynced)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in unsynced {
+            // One that went with the directory above it is not looked at
+            // again.
+            let Some(doomed) = self.dirs.get(&path).map(|dir| dir.doomed) else {
+                continue;
+            };
+            if doomed || (n > 0 && self.rng.chance(n, d)) {
+                for gone in self.under(&path) {
+                    self.dirs.remove(&gone);
+                    self.stats.lost_dirs += 1;
+                }
+            } else if let Some(dir) = self.dirs.get_mut(&path) {
+                dir.unsynced = false;
+            }
+        }
+        for dir in self.dirs.values_mut() {
+            dir.fresh = 0;
+        }
+    }
+
+    /// The process dies and the machine stays up: every handle is dead,
+    /// and what was written is in the cache as it was, durable or not. A
+    /// write-and-sync whose time had come did finish; the sync of one
+    /// whose time had not is abandoned, as when its handle goes.
+    fn process_died(&mut self) {
+        self.stats.process_crashes += 1;
+        let now = self.clock.now();
+        let mut ids: Vec<u64> = self.files.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let due = self.files[&id]
+                .op
+                .as_ref()
+                .is_some_and(|op| op.shared.is_none() && now >= op.ready_at);
+            if due {
+                self.settle(id, true);
+            }
+            if let Some(f) = self.files.get_mut(&id) {
+                f.op = None;
+            }
+        }
+        // No write-and-sync waits for a flush any more. What the drive was
+        // handed stays with it, for a later flush or sync.
+        self.flush.running = None;
+        self.flush.next.clear();
+        self.flush.gathering = None;
+        self.flush.last = 0;
+        self.epoch += 1;
+    }
+
     /// Settles the changes to the directory at `path` since its last sync:
     /// each is kept, and made durable, or forgotten.
     fn settle_names(&mut self, path: &str) {
@@ -1153,6 +1376,11 @@ impl Disk {
         // looked.
         self.catch_up();
         self.stats.crashes += 1;
+        let (pn, pd) = self.faults.crash_keep_cache;
+        if pn > 0 && self.rng.chance(pn, pd) {
+            self.process_died();
+            return;
+        }
         let now = self.clock.now();
         let mut ids: Vec<u64> = self.files.keys().copied().collect();
         ids.sort_unstable();
@@ -1187,6 +1415,7 @@ impl Disk {
             let dir = self.dirs.get_mut(&name).expect("listed");
             dir.current = dir.durable.clone();
         }
+        self.lose_dirs();
         let live: std::collections::HashSet<u64> = self
             .dirs
             .values()
@@ -1240,7 +1469,10 @@ impl SimDisk {
         self.disk.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The directory at `path`, created if it does not exist.
+    /// The directory at `path`, created if it does not exist. One created
+    /// here is durable from the start, as a directory that was there before
+    /// the program ran. One made with [`Dir::subdir`] is durable once the
+    /// directory it was made in is synced ([`Faults::crash_lose_dir`]).
     pub fn dir(&self, path: &str) -> Arc<dyn Dir> {
         self.lock().dirs.entry(path.to_string()).or_default();
         Arc::new(SimDir {
@@ -1433,9 +1665,32 @@ impl SimDisk {
 
     /// Simulates a crash and restart of the machine: unsynced writes are
     /// kept, lost or torn, unsynced directory changes are partly forgotten,
-    /// and every open handle dies.
+    /// and every open handle dies. With [`Faults::crash_keep_cache`], the
+    /// crash is by that chance one of the process alone, as
+    /// [`SimDisk::crash_process`] makes one.
     pub fn crash(&self) {
         self.lock().crash();
+    }
+
+    /// Simulates a crash of the process alone: the machine stays up and its
+    /// cache with it. Every open handle dies. Every write and every change
+    /// to a directory made so far is still there to be read, and is no
+    /// more durable than it was: a crash of the machine later can still
+    /// take what was never synced. A write-and-sync on its way has reached
+    /// the cache; its sync is done if its time had come and abandoned if
+    /// not.
+    pub fn crash_process(&self) {
+        let mut d = self.lock();
+        d.catch_up();
+        d.stats.crashes += 1;
+        d.process_died();
+    }
+
+    /// Whether there is a directory at `path`. A crash can take one that
+    /// was made in a directory not synced since
+    /// ([`Faults::crash_lose_dir`]).
+    pub fn is_dir(&self, path: &str) -> bool {
+        self.lock().dirs.contains_key(path)
     }
 
     /// What the disk has been asked to do so far.
@@ -1515,11 +1770,8 @@ impl SimDir {
 
 impl Dir for SimDir {
     fn list(&self) -> io::Result<Vec<String>> {
-        let d = self.disk.lock();
-        Ok(d.dirs
-            .get(&self.path)
-            .map(|x| x.current.keys().cloned().collect())
-            .unwrap_or_default())
+        let mut d = self.disk.lock();
+        Ok(d.dir_at(&self.path)?.current.keys().cloned().collect())
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
@@ -1548,14 +1800,14 @@ impl Dir for SimDir {
         check_name(name)?;
         let mut d = self.disk.lock();
         let id = d.next_file;
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         if dir.current.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         if d.call_fails(&self.path, Call::Create) {
             return Err(injected(Call::Create.name()));
         }
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         dir.current.insert(name.to_string(), id);
         dir.ops.push(DirOp::Create(name.to_string(), id));
         d.next_file += 1;
@@ -1573,14 +1825,14 @@ impl Dir for SimDir {
     fn remove(&self, name: &str) -> io::Result<()> {
         check_name(name)?;
         let mut d = self.disk.lock();
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         if !dir.current.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
         }
         if d.call_fails(&self.path, Call::Remove) {
             return Err(injected(Call::Remove.name()));
         }
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         let gone = dir.current.remove(name);
         dir.ops.push(DirOp::Remove(name.to_string()));
         if let Some(id) = gone {
@@ -1593,14 +1845,14 @@ impl Dir for SimDir {
         check_name(from)?;
         check_name(to)?;
         let mut d = self.disk.lock();
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         if !dir.current.contains_key(from) {
             return Err(io::ErrorKind::NotFound.into());
         }
         if d.call_fails(&self.path, Call::Rename) {
             return Err(injected(Call::Rename.name()));
         }
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let dir = d.dir_at(&self.path)?;
         let Some(id) = dir.current.remove(from) else {
             return Err(io::ErrorKind::NotFound.into());
         };
@@ -1645,16 +1897,17 @@ impl Dir for SimDir {
 
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
+        d.dir_at(&self.path)?.stats.dir_syncs += 1;
         d.stats.dir_syncs += 1;
-        let dir = d.dirs.entry(self.path.clone()).or_default();
-        dir.stats.dir_syncs += 1;
         if d.call_fails(&self.path, Call::DirSync) {
             // The changes it covered are in doubt from now on, and no later
             // sync brings back one that is forgotten here.
             d.settle_names(&self.path);
+            d.settle_fresh(&self.path, false);
             return Err(injected(Call::DirSync.name()));
         }
-        let dir = d.dirs.entry(self.path.clone()).or_default();
+        d.settle_fresh(&self.path, true);
+        let dir = d.dir_at(&self.path)?;
         // The changes since the last sync, made in order to what was durable
         // then, which is what they were made to: the durable names become
         // the current ones at a cost in what changed, not in how many names
@@ -1668,7 +1921,25 @@ impl Dir for SimDir {
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
         check_name(name)?;
-        Ok(self.disk.dir(&format!("{}/{}", self.path, name)))
+        let path = format!("{}/{}", self.path, name);
+        let mut d = self.disk.lock();
+        d.dir_at(&self.path)?;
+        if !d.dirs.contains_key(&path) {
+            // Made now, and a change to this directory: durable once this
+            // one is synced.
+            d.dirs.insert(
+                path.clone(),
+                DirState {
+                    unsynced: true,
+                    ..DirState::default()
+                },
+            );
+            d.dir_at(&self.path)?.fresh += 1;
+        }
+        Ok(Arc::new(SimDir {
+            disk: self.disk.clone(),
+            path,
+        }))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
@@ -3336,5 +3607,432 @@ mod tests {
             f.write_at(len, &[9; 512]).unwrap();
         }
         assert!(filled > 15 && filled < 48, "{filled} of 50 disks filled up");
+    }
+
+    /// A disk on which a crash loses every write that was not synced and
+    /// forgets nothing else by chance, with `faults` on top.
+    fn losing(seed: u64, faults: Faults) -> (SimDisk, SimClock) {
+        let (disk, clock) = disk(seed);
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..faults
+        });
+        (disk, clock)
+    }
+
+    /// Makes the file `name` in `dir` with `content`, and syncs the file
+    /// and `dir`.
+    fn durable_file(dir: &Arc<dyn Dir>, name: &str, content: &[u8]) {
+        let mut f = dir.create(name).unwrap();
+        f.write_at(0, content).unwrap();
+        f.sync().unwrap();
+        dir.sync().unwrap();
+    }
+
+    #[test]
+    fn a_directory_made_in_one_not_synced_since_is_lost_at_a_crash_with_all_that_is_in_it() {
+        let (disk, _) = losing(
+            1,
+            Faults {
+                crash_lose_dir: (1, 1),
+                ..Faults::default()
+            },
+        );
+        let root = disk.dir("data");
+        let part = root.subdir("p0").unwrap();
+        let log = part.subdir("log").unwrap();
+        // Everything in the new directories is synced, and they are
+        // themselves; the directory they were made in is not.
+        durable_file(&log, "seg", &[7; 100]);
+        durable_file(&part, "meta", &[8; 10]);
+        assert!(disk.is_dir("data/p0") && disk.is_dir("data/p0/log"));
+        disk.crash();
+        assert!(disk.is_dir("data"));
+        assert!(!disk.is_dir("data/p0") && !disk.is_dir("data/p0/log"));
+        assert_eq!(disk.stats().lost_dirs, 2);
+        assert_eq!(disk.read_file("data/p0/log", "seg"), None);
+        assert_eq!(disk.used(), 0);
+        // A handle from before finds nothing there.
+        for gone in [&part, &log] {
+            assert_eq!(gone.list().unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(gone.sync().unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(
+                gone.create("x").err().map(|e| e.kind()),
+                Some(io::ErrorKind::NotFound)
+            );
+            assert!(!gone.exists("seg").unwrap());
+        }
+        assert_eq!(
+            log.subdir("deeper").err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        // Made again, it is empty.
+        let again = root.subdir("p0").unwrap().subdir("log").unwrap();
+        assert_eq!(again.list().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_directory_is_durable_once_the_one_it_was_made_in_is_synced_and_not_before() {
+        let (disk, _) = losing(
+            2,
+            Faults {
+                crash_lose_dir: (1, 1),
+                ..Faults::default()
+            },
+        );
+        let root = disk.dir("data");
+        let part = root.subdir("p0").unwrap();
+        root.sync().unwrap();
+        let log = part.subdir("log").unwrap();
+        let snap = part.subdir("snap").unwrap();
+        durable_file(&part, "meta", &[8; 10]);
+        durable_file(&log, "seg", &[7; 100]);
+        // The sync of `p0` above came after `log` was made and before
+        // `snap` got its file: both are durable. One made after it is not.
+        let late = part.subdir("late").unwrap();
+        durable_file(&late, "seg", &[6; 50]);
+        durable_file(&snap, "s", &[5; 5]);
+        disk.crash();
+        assert!(disk.is_dir("data/p0") && disk.is_dir("data/p0/log"));
+        assert!(disk.is_dir("data/p0/snap"));
+        assert!(!disk.is_dir("data/p0/late"));
+        assert_eq!(disk.read_file("data/p0/log", "seg"), Some(vec![7; 100]));
+        assert_eq!(disk.read_file("data/p0/snap", "s"), Some(vec![5; 5]));
+        assert_eq!(disk.read_file("data/p0", "meta"), Some(vec![8; 10]));
+        assert_eq!(disk.stats().lost_dirs, 1);
+        assert_eq!(disk.used(), 115);
+        // What a crash left is durable: the next one takes nothing.
+        disk.crash();
+        assert!(disk.is_dir("data/p0/log"));
+        assert_eq!(disk.stats().lost_dirs, 1);
+    }
+
+    #[test]
+    fn no_directory_is_lost_while_the_fault_is_none_and_one_from_the_disk_itself_never_is() {
+        for seed in 0..20 {
+            let (disk, _) = disk(seed);
+            let root = disk.dir("data");
+            let sub = root.subdir("p0").unwrap();
+            durable_file(&sub, "seg", &[7; 100]);
+            disk.crash();
+            assert!(disk.is_dir("data/p0"), "seed {seed}");
+            assert_eq!(disk.read_file("data/p0", "seg"), Some(vec![7; 100]));
+            // One made by the disk, under another or not, is there from the
+            // start.
+            disk.set_faults(Faults {
+                crash_lose_dir: (1, 1),
+                ..Faults::default()
+            });
+            let made = disk.dir("data/made");
+            durable_file(&made, "seg", &[7; 100]);
+            disk.crash();
+            assert!(disk.is_dir("data/made") && disk.is_dir("data/p0"));
+            assert_eq!(disk.stats().lost_dirs, 0, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn new_directories_are_lost_by_chance_each_on_its_own_and_one_goes_with_the_one_above_it() {
+        let (mut first, mut second, mut one_only) = (0, 0, 0);
+        for seed in 0..200 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_lose_dir: (1, 2),
+                ..Faults::default()
+            });
+            let root = disk.dir("data");
+            let a = root.subdir("a").unwrap();
+            root.subdir("b").unwrap();
+            a.subdir("deep").unwrap();
+            // The one under `a` is durable in `a`, and still goes with it.
+            a.sync().unwrap();
+            disk.crash();
+            let (a, b) = (disk.is_dir("data/a"), disk.is_dir("data/b"));
+            assert_eq!(disk.is_dir("data/a/deep"), a, "seed {seed}");
+            first += u32::from(!a);
+            second += u32::from(!b);
+            one_only += u32::from(a != b);
+            let lost = u64::from(!a) * 2 + u64::from(!b);
+            assert_eq!(disk.stats().lost_dirs, lost, "seed {seed}");
+        }
+        for (what, n) in [("first", first), ("second", second), ("one", one_only)] {
+            assert!(n > 60 && n < 140, "the {what} was lost in {n} of 200 seeds");
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_directory_above_settles_a_new_one_and_a_later_sync_does_not_save_it() {
+        let mut lost = 0;
+        for seed in 0..100 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_lose_dir: (1, 2),
+                ..Faults::default()
+            });
+            let root = disk.dir("data");
+            let sub = root.subdir("p0").unwrap();
+            durable_file(&sub, "seg", &[7; 100]);
+            disk.fail_next_dir_syncs_in("data", 1);
+            assert!(root.sync().is_err());
+            // The second sync succeeds, and says nothing about `p0`.
+            root.sync().unwrap();
+            // One made after the failure is saved by it.
+            let after = root.subdir("p1").unwrap();
+            durable_file(&after, "seg", &[7; 100]);
+            root.sync().unwrap();
+            // Settled at the failure: the crash itself decides nothing.
+            disk.set_faults(Faults::default());
+            disk.crash();
+            assert!(disk.is_dir("data/p1"), "seed {seed}");
+            lost += u32::from(!disk.is_dir("data/p0"));
+        }
+        assert!(lost > 25 && lost < 75, "lost in {lost} of 100 seeds");
+    }
+
+    #[test]
+    fn a_file_with_a_name_outside_a_lost_directory_lives_on_under_that_name() {
+        let (disk, _) = losing(
+            3,
+            Faults {
+                crash_lose_dir: (1, 1),
+                ..Faults::default()
+            },
+        );
+        let root = disk.dir("data");
+        durable_file(&root, "blob", &[4; 64]);
+        let sub = root.subdir("pinned").unwrap();
+        root.link_into("blob", "pinned", "b1").unwrap();
+        sub.sync().unwrap();
+        assert_eq!(disk.read_file("data/pinned", "b1"), Some(vec![4; 64]));
+        disk.crash();
+        assert!(!disk.is_dir("data/pinned"));
+        assert_eq!(disk.read_file("data", "blob"), Some(vec![4; 64]));
+        assert_eq!(disk.used(), 64);
+    }
+
+    #[test]
+    fn a_crash_of_the_process_alone_keeps_every_write_and_every_name_and_kills_every_handle() {
+        let (disk, _) = losing(4, Faults::default());
+        let dir = disk.dir("p");
+        durable_file(&dir, "old", &[1; 10]);
+        let mut old = dir.open("old").unwrap();
+        old.write_at(10, &[2; 10]).unwrap();
+        let mut new = dir.create("new").unwrap();
+        new.write_at(0, &[3; 30]).unwrap();
+        dir.rename("old", "moved").unwrap();
+        let sub = dir.subdir("q").unwrap();
+        disk.crash_process();
+        assert_eq!(disk.stats().crashes, 1);
+        assert_eq!(disk.stats().process_crashes, 1);
+        assert!(old.write_at(0, &[9]).is_err());
+        assert!(new.len().is_err());
+        // Everything is there, synced or not.
+        assert_eq!(dir.list().unwrap(), ["moved", "new"]);
+        let mut both = vec![1; 10];
+        both.extend([2; 10]);
+        assert_eq!(disk.read_file("p", "moved"), Some(both));
+        assert_eq!(disk.read_file("p", "new"), Some(vec![3; 30]));
+        assert_eq!(sub.list().unwrap(), Vec::<String>::new());
+        assert_eq!(disk.used(), 50);
+        // And no more durable than it was: the machine can still lose it.
+        assert_eq!(disk.durable_names("p"), ["old"]);
+        disk.crash();
+        assert_eq!(disk.stats().process_crashes, 1);
+        // The names are kept or forgotten as ever; the bytes that were not
+        // synced are gone under whichever name is left.
+        let name = if dir.exists("old").unwrap() {
+            "old"
+        } else {
+            "moved"
+        };
+        assert_eq!(disk.read_file("p", name), Some(vec![1; 10]));
+        if let Some(new) = disk.read_file("p", "new") {
+            assert_eq!(new, Vec::<u8>::new());
+        }
+        assert!(disk.is_dir("p/q"));
+    }
+
+    #[test]
+    fn what_a_crash_of_the_process_left_in_the_cache_is_durable_once_it_is_synced() {
+        let (disk, _) = losing(5, Faults::default());
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[3; 30]).unwrap();
+        disk.crash_process();
+        let mut f = dir.open("a").unwrap();
+        assert_eq!(f.len().unwrap(), 30);
+        f.sync().unwrap();
+        dir.sync().unwrap();
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a"), Some(vec![3; 30]));
+    }
+
+    #[test]
+    fn a_write_and_sync_cut_off_by_a_crash_of_the_process_is_durable_only_if_its_time_had_come() {
+        for in_time in [false, true] {
+            let (disk, clock) = losing(
+                6,
+                Faults {
+                    latency: (1_000, 1_000),
+                    ..Faults::default()
+                },
+            );
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            dir.sync().unwrap();
+            f.begin_write_sync(0, vec![5; 40]).unwrap();
+            clock.advance(if in_time { 1_000 } else { 999 });
+            disk.crash_process();
+            assert!(f.poll_write_sync().is_none());
+            // The write reached the cache either way, and the file is free
+            // for the next handle.
+            assert_eq!(disk.read_file("p", "a"), Some(vec![5; 40]));
+            let mut again = dir.open("a").unwrap();
+            again.begin_write_sync(40, vec![6; 8]).unwrap();
+            disk.crash();
+            let left = disk.read_file("p", "a").unwrap();
+            assert_eq!(left, if in_time { vec![5; 40] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn crashes_are_of_the_process_alone_by_chance_when_the_faults_say_so() {
+        let (disk, _) = disk(7);
+        disk.set_faults(Faults {
+            crash_keep_cache: (1, 3),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut kept = 0;
+        for i in 0..300u64 {
+            let name = format!("f{i}");
+            let mut f = dir.create(&name).unwrap();
+            f.write_at(0, &[1; 8]).unwrap();
+            dir.sync().unwrap();
+            let before = disk.stats().process_crashes;
+            disk.crash();
+            let process = disk.stats().process_crashes > before;
+            if process {
+                // Nothing was lost or torn.
+                assert_eq!(disk.read_file("p", &name), Some(vec![1; 8]));
+                kept += 1;
+            }
+            assert!(f.len().is_err());
+        }
+        assert_eq!(disk.stats().crashes, 300);
+        assert_eq!(disk.stats().process_crashes, kept);
+        assert!(kept > 60 && kept < 140, "{kept} of 300 crashes");
+    }
+
+    /// What a crash that tears every write by blocks leaves of a file of
+    /// two blocks of sevens, synced, into which `len` eights were written at
+    /// `offset` and not synced. Also how many blocks the disk says were left
+    /// as noise.
+    fn after_torn_block(seed: u64, offset: u64, len: usize) -> (Vec<u8>, u64) {
+        let (disk, _) = disk(seed);
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            crash_tear_block: (1, 1),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 2 * BLOCK]);
+        let mut f = dir.open("a").unwrap();
+        f.write_at(offset, &vec![8; len]).unwrap();
+        disk.crash();
+        (disk.read_file("p", "a").unwrap(), disk.stats().torn_blocks)
+    }
+
+    #[test]
+    fn a_torn_write_can_leave_a_whole_block_as_noise_with_what_else_it_held() {
+        let (mut new, mut old, mut noise) = (0, 0, 0);
+        for seed in 0..90 {
+            // The second half of the first kilobyte, as the second copy of
+            // a superblock that has its first copy before it.
+            let (left, torn) = after_torn_block(seed, 512, 512);
+            assert_eq!(left.len(), 2 * BLOCK);
+            // The block after is never touched.
+            assert_eq!(left[BLOCK..], [7; BLOCK], "seed {seed}");
+            let mut written = vec![7; BLOCK];
+            written[512..1024].fill(8);
+            if left[..BLOCK] == written {
+                new += 1;
+                assert_eq!(torn, 0);
+            } else if left[..BLOCK] == [7; BLOCK] {
+                old += 1;
+                assert_eq!(torn, 0);
+            } else {
+                noise += 1;
+                assert_eq!(torn, 1);
+                // Nothing of the block is left: not what the write did not
+                // cover before it, nor after it.
+                assert_ne!(left[..512], [7; 512], "seed {seed}");
+                assert_ne!(left[1024..BLOCK], [7; BLOCK - 1024], "seed {seed}");
+            }
+        }
+        for (what, n) in [("new", new), ("old", old), ("noise", noise)] {
+            assert!(n >= 15, "the block was left {what} in {n} of 90 seeds");
+        }
+    }
+
+    #[test]
+    fn a_write_over_several_blocks_is_torn_block_by_block_and_no_further_than_the_file_reaches() {
+        let mut shapes = std::collections::HashSet::new();
+        for seed in 0..60 {
+            // From the middle of the first block to the middle of a third
+            // one that the file does not have yet.
+            let (left, torn) = after_torn_block(seed, 2048, 2 * BLOCK);
+            assert!(left.len() <= 2 * BLOCK + 2048, "seed {seed}");
+            let mut shape = [0u8; 3];
+            let mut noisy = 0;
+            for (i, kind) in shape.iter_mut().enumerate() {
+                let from = (i * BLOCK).min(left.len());
+                let to = ((i + 1) * BLOCK).min(left.len());
+                let block = &left[from..to];
+                let before = if i < 2 { 7 } else { 0 };
+                let (wrote_from, wrote_to) = (from.max(2048), to.min(2 * BLOCK + 2048));
+                let mut written = vec![before; to - from];
+                written[wrote_from - from..wrote_to - from].fill(8);
+                *kind = if block == written {
+                    1
+                } else if block.iter().all(|b| *b == before) {
+                    0
+                } else {
+                    noisy += 1;
+                    2
+                };
+            }
+            assert_eq!(torn, noisy, "seed {seed}: {shape:?}");
+            shapes.insert(shape);
+        }
+        assert!(
+            shapes.len() >= 12,
+            "only {} shapes: {shapes:?}",
+            shapes.len()
+        );
+    }
+
+    #[test]
+    fn a_torn_write_is_torn_by_sectors_unless_the_faults_say_by_blocks() {
+        for seed in 0..40 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                crash_scramble: (0, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            durable_file(&dir, "a", &[7; 2 * BLOCK]);
+            let mut f = dir.open("a").unwrap();
+            f.write_at(512, &[8; 512]).unwrap();
+            disk.crash();
+            let left = disk.read_file("p", "a").unwrap();
+            assert_eq!(left[..512], [7; 512], "seed {seed}");
+            assert_eq!(left[1024..], [7; 2 * BLOCK - 1024], "seed {seed}");
+            assert_eq!(disk.stats().torn_blocks, 0);
+        }
     }
 }

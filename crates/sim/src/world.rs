@@ -167,6 +167,10 @@ fn struck(stats: &SimStats) -> Vec<(&'static str, u64)> {
         ("removal(s) failed", stats.failed_removes),
         ("resize(s) failed", stats.failed_set_lens),
         ("call(s) found the disk full", stats.no_room),
+        ("crash(es) of the process alone", stats.process_crashes),
+        ("new directory(ies) lost", stats.lost_dirs),
+        ("sector(s) scrambled", stats.scrambled_sectors),
+        ("block(s) torn whole", stats.torn_blocks),
     ]
 }
 
@@ -258,7 +262,8 @@ where
     /// The partitions of one storage directory share the disk this way, and
     /// can share its full flushes ([`SimDisk::set_shared_full_flush`]). The
     /// disk's fault settings are the caller's, as is its clock:
-    /// [`SimConfig::faults`] and [`SimConfig::wall_base`] are not used. Each
+    /// [`SimConfig::faults`], [`SimConfig::wall_base`] and
+    /// [`SimConfig::direct_align`] are not used. Each
     /// world moves the clock in [`World::advance`], so one of them is
     /// usually given the time and the others are advanced by none. A crash
     /// of the machine is one [`World::crash`] and a [`World::crashed`] for
@@ -287,6 +292,9 @@ where
         let mut rng = Rng::new(cfg.seed);
         let disk = SimDisk::new(rng.next_u64(), clock);
         disk.set_faults(cfg.faults.clone());
+        if cfg.direct_align > 1 {
+            disk.set_direct_align(cfg.direct_align);
+        }
         World::assemble(app, cfg, wrap, followers, rng, disk, "")
     }
 
