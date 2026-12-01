@@ -24,6 +24,12 @@ fn disk(seed: u32) -> (SimDisk, SimClock) {
     (disk, clock)
 }
 
+/// The storage in the directory `data` of `disk`, with segments small
+/// enough that a log is made in no time.
+fn storage(disk: &SimDisk) -> DirStorage {
+    DirStorage::new(disk.dir("data")).segment_size(16 << 10)
+}
+
 fn partition(seed: u32, partition: PartitionId) -> String {
     format!("seed {seed}, partition {partition}")
 }
@@ -32,7 +38,7 @@ fn partition(seed: u32, partition: PartitionId) -> String {
 fn the_directories_of_a_partition_that_was_opened_are_there_after_a_crash() {
     for seed in SEEDS {
         let (disk, _) = disk(seed);
-        let mut storage = DirStorage::new(disk.dir("data"));
+        let mut storage = storage(&disk);
         storage.check_partitions(4).unwrap();
         // The crash comes when some of the partitions have been opened and
         // the others not yet.
@@ -60,10 +66,10 @@ fn the_directories_of_a_partition_that_was_opened_are_there_after_a_crash() {
 fn a_record_that_a_new_partition_reported_durable_is_there_after_a_crash() {
     for seed in SEEDS {
         let (disk, clock) = disk(seed);
-        let mut storage = DirStorage::new(disk.dir("data"));
-        storage.check_partitions(2).unwrap();
+        let mut opened = storage(&disk);
+        opened.check_partitions(2).unwrap();
         let p: PartitionId = seed % 2;
-        let mut log = storage.log(p).unwrap();
+        let mut log = opened.log(p).unwrap();
         let mut records = Records::new();
         records.push(b"acknowledged");
         log.begin_append(&records).unwrap();
@@ -75,12 +81,12 @@ fn a_record_that_a_new_partition_reported_durable_is_there_after_a_crash() {
         };
         assert_eq!(durable, Lsn(1));
         drop(log);
-        drop(storage);
+        drop(opened);
         disk.crash();
 
-        let mut storage = DirStorage::new(disk.dir("data"));
-        storage.check_partitions(2).unwrap();
-        let log = storage.log(p).unwrap();
+        let mut again = storage(&disk);
+        again.check_partitions(2).unwrap();
+        let log = again.log(p).unwrap();
         assert_eq!(log.last(), Lsn(1), "{}", partition(seed, p));
     }
 }
@@ -89,7 +95,7 @@ fn a_record_that_a_new_partition_reported_durable_is_there_after_a_crash() {
 fn the_directories_of_a_replica_are_there_after_a_crash() {
     for seed in SEEDS {
         let (disk, _) = disk(seed);
-        let mut storage = DirStorage::new(disk.dir("data"));
+        let mut storage = storage(&disk);
         storage.check_partitions(2).unwrap();
         let p: PartitionId = seed % 2;
         let dirs = storage.replica(p).unwrap();
@@ -118,7 +124,7 @@ fn the_directories_of_a_replica_are_there_after_a_crash() {
 fn a_partition_directory_asked_for_by_itself_is_there_after_a_crash() {
     for seed in SEEDS {
         let (disk, _) = disk(seed);
-        let storage = DirStorage::new(disk.dir("data"));
+        let storage = storage(&disk);
         let p: PartitionId = seed % 7;
         drop(storage.partition_dir(p).unwrap());
         disk.crash();
