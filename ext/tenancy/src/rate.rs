@@ -357,6 +357,16 @@ impl Table {
 /// bucket that has been drawn from never fills up again, and keeps its place
 /// for good.
 ///
+/// A full table does not give up its oldest bucket to make room (DX11507).
+/// If it did, senders with one identity more than the table has buckets
+/// could reset their buckets by taking turns, and together they could send
+/// without limit. As it is, all the senders of one table together are let
+/// send at most `max_buckets × (burst + per_second × seconds)`, with the
+/// largest burst and the largest rate among the limit and its overrides.
+/// The price is that senders who keep every bucket short of full shut out
+/// those who have no bucket, a sender whose bucket has filled up again
+/// among them, for as long as they go on sending at their rate.
+///
 /// # One instance per edge core
 ///
 /// The gateway gives every edge core its own instance, and instances do not

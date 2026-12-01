@@ -548,6 +548,113 @@ fn a_flood_of_senders_never_grows_the_table_past_its_limit() {
     assert_eq!(check.buckets(), 2 * 64);
 }
 
+/// One message without a principal from the host `peer` at `now`.
+fn send_host(check: &mut RateLimit, peer: &str, now: Nanos) -> Verdict {
+    send_from(check, "acme", "", peer, now)
+}
+
+/// The address of the `i`th of a run of hosts that send nothing else.
+fn new_host(i: u64) -> String {
+    format!("198.51.{}.{}:1000", i >> 8, i & 255)
+}
+
+#[test]
+fn a_flood_of_new_hosts_cannot_free_a_host_that_is_being_slowed() {
+    // Four buckets for hosts without a principal, and four hosts that have
+    // each spent theirs at time zero. A bucket is full again at two seconds.
+    let mut check = RateLimit::new(Limit::new(1, 2))
+        .scope(Scope::Principal)
+        .max_buckets(4);
+    let slowed = |host: u8| format!("192.0.2.{host}:1000");
+    for host in 1..=4 {
+        assert!(passes(send_host(&mut check, &slowed(host), 0)));
+        assert!(passes(send_host(&mut check, &slowed(host), 0)));
+        assert_eq!(hint(send_host(&mut check, &slowed(host), 0)), 1_000);
+    }
+    // 10,000 hosts that are new to the table arrive in the 0.9 seconds
+    // after. No bucket has filled up, so none is given up: each new host is
+    // told how long it is until one will have.
+    for i in 0..10_000u64 {
+        let now = i * 90_000;
+        let refused = send_host(&mut check, &new_host(i), now);
+        assert_eq!(hint(refused) as u64, (2 * SECOND - now).div_ceil(MILLI));
+    }
+    assert_eq!(check.buckets(), 4);
+    // The four are where they would have been without the flood: nothing
+    // they owe was forgotten.
+    for host in 1..=4 {
+        assert_eq!(hint(send_host(&mut check, &slowed(host), 900 * MILLI)), 100);
+        assert!(passes(send_host(&mut check, &slowed(host), SECOND)));
+        assert_eq!(hint(send_host(&mut check, &slowed(host), SECOND)), 1_000);
+    }
+}
+
+#[test]
+fn a_full_table_turns_a_new_host_away_only_until_a_bucket_has_filled_up_again() {
+    let mut check = RateLimit::new(Limit::new(1, 2))
+        .scope(Scope::Principal)
+        .max_buckets(2);
+    let (first, second, third) = ("192.0.2.1:1000", "192.0.2.2:1000", "192.0.2.3:1000");
+    // The first host spends its bucket, which is full again at two seconds.
+    // The second sends once, and its bucket is full again at one second.
+    assert!(passes(send_host(&mut check, first, 0)));
+    assert!(passes(send_host(&mut check, first, 0)));
+    assert!(passes(send_host(&mut check, second, 0)));
+
+    // A third host finds no place, and is told when there will be one.
+    assert_eq!(hint(send_host(&mut check, third, 0)), 1_000);
+    assert_eq!(hint(send_host(&mut check, third, 999 * MILLI)), 1);
+    // At one second it takes the place of the second, with a full bucket.
+    assert!(passes(send_host(&mut check, third, SECOND)));
+    assert!(passes(send_host(&mut check, third, SECOND)));
+    assert_eq!(hint(send_host(&mut check, third, SECOND)), 1_000);
+    assert_eq!(check.buckets(), 2);
+
+    // The second host comes back. A host whose bucket had filled up again
+    // has no place to keep, so it waits like any new host: for the first
+    // host's bucket, which is full at two seconds.
+    assert_eq!(hint(send_host(&mut check, second, SECOND)), 1_000);
+    // Then it has a full bucket, which is what its own would have held.
+    assert!(passes(send_host(&mut check, second, 2 * SECOND)));
+    assert!(passes(send_host(&mut check, second, 2 * SECOND)));
+    assert_eq!(hint(send_host(&mut check, second, 2 * SECOND)), 1_000);
+    // And the first host waits in its turn, for the third's bucket.
+    assert_eq!(hint(send_host(&mut check, first, 2 * SECOND)), 1_000);
+    assert_eq!(check.buckets(), 2);
+}
+
+#[test]
+fn what_a_flood_of_hosts_is_let_send_is_bounded_by_the_table() {
+    // Eight buckets of five tokens that gain ten a second. For ten seconds
+    // a host that is new arrives every millisecond and tries to send a
+    // whole burst. If a full table gave up its oldest bucket, each of the
+    // 10,000 would be let send its five.
+    const BUCKETS: u64 = 8;
+    const SECONDS: u64 = 10;
+    let mut check = RateLimit::new(Limit::new(10, 5))
+        .scope(Scope::Principal)
+        .max_buckets(BUCKETS as usize);
+    let mut passed = 0;
+    for i in 0..SECONDS * 1_000 {
+        let peer = new_host(i);
+        for _ in 0..5 {
+            if passes(send_host(&mut check, &peer, i * MILLI)) {
+                passed += 1;
+            }
+        }
+        assert!(check.buckets() <= BUCKETS as usize);
+    }
+    // Each place is let send what one bucket is, whoever holds it: a burst,
+    // and the rate from then on.
+    assert!(
+        passed <= BUCKETS * (5 + 10 * SECONDS),
+        "{passed} messages passed"
+    );
+    // The table was not shut either: a host got in whenever a bucket had
+    // filled up again.
+    assert!(passed >= 700, "{passed} messages passed");
+}
+
 #[test]
 fn the_table_size_has_a_default_and_a_range() {
     let limit = Limit::new(1, 1);
