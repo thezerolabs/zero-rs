@@ -940,8 +940,9 @@ fn the_counters_answer_at_once_and_exactly_while_a_partition_queue_is_full() {
         median(health_checks).as_micros(),
         ctl_took.as_micros()
     );
-    // Nothing here waits for the partition. The bounds only catch a read
-    // that does; the figures printed above are the real measure.
+    // Nothing here waits for the partition: a read that did would not return
+    // while the disk is held. The bounds only catch a read that is slow and
+    // still returns; the figures printed above are the real measure.
     assert!(snapshot_took < Duration::from_secs(2), "{snapshot_took:?}");
     assert!(metrics_took < Duration::from_secs(2), "{metrics_took:?}");
     assert!(ctl_took < Duration::from_secs(2), "{ctl_took:?}");

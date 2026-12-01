@@ -684,3 +684,60 @@ fn http3_connections_and_requests_are_counted_and_the_counters_are_served_over_i
     server.shutdown();
     runtime.shutdown();
 }
+
+/// The status of `GET {path}` over HTTP/1.1, on a connection of its own.
+fn http1_status(addr: SocketAddr, path: &str) -> u16 {
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        tcp,
+        "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    tcp.read_to_string(&mut response).unwrap();
+    response
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("not an HTTP/1.1 response: {response}"))
+}
+
+#[test]
+fn metrics_are_served_only_on_the_listener_named_whether_it_is_tcp_or_quic() {
+    // A listener is named by its place among all of them, whatever it is
+    // carried on: HTTP/3 first and HTTP named, then the other way round.
+    for metrics_over_h3 in [false, true] {
+        let runtime = runtime(1);
+        let builder =
+            Server::builder(&runtime).tls(TlsSettings::self_signed(&["localhost"]).unwrap());
+        let builder = if metrics_over_h3 {
+            builder
+                .listen(Protocol::Http, local())
+                .listen_with_metrics(Protocol::Http3, local())
+        } else {
+            builder
+                .listen(Protocol::Http3, local())
+                .listen_with_metrics(Protocol::Http, local())
+        };
+        let server = builder.start().unwrap();
+        assert_eq!(server.config().metrics_listeners, [1]);
+        let http = server.addr(Protocol::Http).unwrap();
+        let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+
+        let (over_h3, over_http) = if metrics_over_h3 {
+            (200, 404)
+        } else {
+            (404, 200)
+        };
+        assert_eq!(h3.request("GET", "/metrics", "").status, over_h3);
+        assert_eq!(http1_status(http, "/metrics"), over_http);
+        // Both serve everything else.
+        assert_eq!(h3.request("GET", "/healthz", "").status, 200);
+        assert_eq!(http1_status(http, "/healthz"), 200);
+
+        h3.close();
+        server.shutdown();
+        runtime.shutdown();
+    }
+}

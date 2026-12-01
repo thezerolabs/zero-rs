@@ -2386,8 +2386,9 @@ fn the_counters_answer_at_once_and_exactly_while_the_queue_is_full() {
     assert_eq!(stats.queue_capacity, 8);
     assert_eq!(stats.queue_refused, turned_away);
     assert_eq!(engine, stats.engine);
-    // Nothing here waits for the partition. The bound only catches a call
-    // that does; the figures printed above are the real measure.
+    // Nothing here waits for the partition: a call that did would not return
+    // while the disk is held. The bounds only catch a call that is slow and
+    // still returns; the figures printed above are the real measure.
     assert!(snapshot_took < Duration::from_secs(2), "{snapshot_took:?}");
     assert!(stats_took < Duration::from_secs(2), "{stats_took:?}");
 
