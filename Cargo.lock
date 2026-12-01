@@ -877,8 +877,14 @@ name = "zero-rs-client"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "rcgen",
+ "rustls",
+ "zero-rs-blob",
  "zero-rs-core",
  "zero-rs-gateway",
+ "zero-rs-runtime",
+ "zero-rs-server",
+ "zero-rs-testkit",
  "zero-rs-wire",
 ]
 

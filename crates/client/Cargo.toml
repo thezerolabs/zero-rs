@@ -7,8 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["tls"]
+# Connections over TLS: `Client::connect_tls` and `GroupClient::with_tls`.
+# Without it the crate has no TLS library among its dependencies.
+tls = ["dep:rustls"]
+
 [dependencies]
 zr-gateway.workspace = true
 zr-wire.workspace = true
 zr-core.workspace = true
 bytes.workspace = true
+rustls = { workspace = true, optional = true }
+
+# The tests of TLS run against a live server. The server tests itself with
+# this client, so these are given by path alone: a dependency without a
+# version is left out of the published crate, and the two crates can still
+# be published one after the other.
+[dev-dependencies]
+zr-server = { package = "zero-rs-server", path = "../server" }
+zr-runtime = { package = "zero-rs-runtime", path = "../runtime" }
+zr-testkit = { package = "zero-rs-testkit", path = "../testkit" }
+zr-blob = { package = "zero-rs-blob", path = "../blob" }
+rcgen.workspace = true

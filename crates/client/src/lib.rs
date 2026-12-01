@@ -1,9 +1,10 @@
 //! A Rust client for the zero-rs native protocol.
 //!
-//! A [`Client`] is one blocking TCP connection to a server. It sends
-//! commands, queries, signals and blobs, subscribes to keys, and hands back
-//! the server's replies and pushes. The protocol itself, its frames and its
-//! rules, comes from `zero-rs-wire`; the client only moves the bytes.
+//! A [`Client`] is one blocking TCP connection to a server, plain or under
+//! TLS. It sends commands, queries, signals and blobs, subscribes to keys,
+//! and hands back the server's replies and pushes. The protocol itself, its
+//! frames and its rules, comes from `zero-rs-wire`; the client only moves the
+//! bytes.
 //!
 //! ```no_run
 //! use zero_rs_client::{Client, Reply};
@@ -19,6 +20,23 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! # TLS
+//!
+//! [`Client::connect`] speaks to a server's plain listener, where everything
+//! travels in clear, credentials included. [`Client::connect_tls`] speaks to
+//! a server's TLS listener, the one that also serves HTTPS, and asks it for
+//! the native protocol by ALPN, as `zr1`. The server has to present a
+//! certificate that chains to one of the roots the caller trusts and is
+//! valid for the name the caller gives. Nothing is sent to a server that
+//! does not, and there is no way to connect without those checks. Everything
+//! else about a client is the same on both.
+//!
+//! TLS is the cargo feature `tls`, which is on by default. A build without
+//! it, with `default-features = false`, has no TLS library among its
+//! dependencies, and no `connect_tls`. The TLS library is rustls, re-exported
+//! as `zero_rs_client::rustls`, with the process-wide crypto provider when
+//! the application has installed one and *ring*'s otherwise.
 //!
 //! # One request at a time
 //!
@@ -94,14 +112,17 @@
 //! | The server closed without a word | `ConnectionAborted` | over |
 //! | The connection ended inside a frame | `UnexpectedEof` | over |
 //! | The server sent something that is not the protocol | `InvalidData` | over |
+//! | TLS failed, or the server's certificate, name or protocol was not accepted | `InvalidData` | over, or never made |
 //! | The request is too large to send | `InvalidInput` | as before |
 //! | A read or write timeout passed | `TimedOut` | as before |
 //! | Replies have to be received first | `WouldBlock` | as before |
 //!
-//! An error of one of the first five kinds carries a [`ClientError`], which
-//! [`io::Error::get_ref`] gives access to. Once a connection is over, every
-//! call returns the error that ended it, except that [`Client::recv`] first
-//! hands out what had already arrived.
+//! An error of one of the first four kinds, or for a request too large to
+//! send, carries a [`ClientError`], which [`io::Error::get_ref`] gives access
+//! to. One from TLS carries the `rustls::Error` the same way when it comes
+//! from connecting. Once a connection is over, every call returns the error
+//! that ended it, except that [`Client::recv`] first hands out what had
+//! already arrived.
 //!
 //! Sending can be over while receiving is not: after [`Client::finish`], or
 //! when the server no longer takes what is sent. Calls that send then fail
@@ -113,32 +134,46 @@
 //! A read timeout limits a whole call that waits for the server, whatever
 //! the call is waiting on, and a write timeout limits how long sending may
 //! make no progress: see [`Client::set_read_timeout`] and
-//! [`Client::set_write_timeout`].
+//! [`Client::set_write_timeout`]. Under TLS, sending is seen to progress one
+//! TLS record at a time, which is up to 16 KiB.
 //!
 //! # Asking a server how it is
 //!
 //! The `zr-ctl` binary of this crate asks a server's HTTP listener for its
 //! health and its counters. [`ctl`] holds what it does.
 
+#![cfg_attr(not(feature = "tls"), doc = "")]
+#![cfg_attr(not(feature = "tls"), doc = "[`Client::connect_tls`]: #tls")]
 #![forbid(unsafe_code)]
 
 pub mod ctl;
 mod group;
 mod inbox;
+mod stream;
+#[cfg(feature = "tls")]
+mod tls;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{self, Read as _, Write as _};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zr_wire::{ClientCodec, ClientEvent};
 
 use crate::inbox::Inbox;
+use crate::stream::Stream;
 
 pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
+
+/// The TLS library the client is built on, for its root store and its
+/// certificate and error types.
+#[cfg(feature = "tls")]
+pub use rustls;
 
 pub use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
 pub use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
@@ -202,12 +237,12 @@ enum ReadEnd {
     Failed(Failure),
 }
 
-/// A blocking connection to a zero-rs server over TCP.
+/// A blocking connection to a zero-rs server over TCP, plain or under TLS.
 ///
 /// See the [crate documentation](crate) for how the calls fit together and
 /// what the errors mean.
 pub struct Client {
-    stream: TcpStream,
+    stream: Stream,
     codec: ClientCodec,
     /// What arrived while a call was waiting for something else.
     inbox: Inbox,
@@ -241,7 +276,7 @@ impl fmt::Debug for Client {
     /// themselves.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("peer", &self.stream.peer_addr().ok())
+            .field("peer", &self.stream.socket().peer_addr().ok())
             .field("last_request", &self.last_request)
             .field("unsent", &self.codec.output().len())
             .field("waiting", &self.inbox.len())
@@ -272,10 +307,115 @@ impl Client {
     /// takes charge of the stream's settings: it turns `TCP_NODELAY` on and
     /// sets the stream's timeouts as it needs them.
     pub fn from_stream(stream: TcpStream, config: ClientConfig) -> io::Result<Client> {
+        Client::over(Stream::Plain(stream), config)
+    }
+
+    /// Connects to a server over TLS and sends the protocol's opening bytes.
+    ///
+    /// The server has to present a certificate that chains to one of `roots`
+    /// and is valid for `server_name`, a DNS name or an IP address, and has
+    /// to agree to the native protocol, which the client asks for by ALPN as
+    /// `zr1`. If it does not, the connection is given up before anything
+    /// else is sent, and the error, of the kind
+    /// [`io::ErrorKind::InvalidData`], carries the [`rustls::Error`] that
+    /// says why. There is no way to connect without these checks.
+    ///
+    /// The handshake waits for the server as long as it takes:
+    /// [`connect_tls_timeout`](Client::connect_tls_timeout) sets a limit.
+    ///
+    /// ```no_run
+    /// use zero_rs_client::rustls::RootCertStore;
+    /// use zero_rs_client::rustls::pki_types::CertificateDer;
+    /// use zero_rs_client::rustls::pki_types::pem::PemObject;
+    /// use zero_rs_client::{Client, Reply};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let mut roots = RootCertStore::empty();
+    ///     for cert in CertificateDer::pem_file_iter("ca.pem").map_err(std::io::Error::other)? {
+    ///         roots
+    ///             .add(cert.map_err(std::io::Error::other)?)
+    ///             .map_err(std::io::Error::other)?;
+    ///     }
+    ///     let mut client = Client::connect_tls("ledger.example:8443", "ledger.example", roots)?;
+    ///     client.set_credential("a token nobody on the way can read");
+    ///     if let Reply::Answer { body, .. } = client.query("balance", "account-7", "")? {
+    ///         println!("{body:?}");
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(
+        addr: impl ToSocketAddrs,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+    ) -> io::Result<Client> {
+        let name = tls::server_name(server_name)?;
+        let settings = tls::settings(roots, zr_wire::ALPN)?;
+        let stream = TcpStream::connect(addr)?;
+        Client::over_tls(stream, name, settings, ClientConfig::default(), None)
+    }
+
+    /// Connects to a server over TLS as
+    /// [`connect_tls`](Client::connect_tls) does, giving up with
+    /// [`io::ErrorKind::TimedOut`] if the connection and its handshake
+    /// together take longer than `timeout`.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls_timeout(
+        addr: &SocketAddr,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+        timeout: Duration,
+    ) -> io::Result<Client> {
+        let name = tls::server_name(server_name)?;
+        let settings = tls::settings(roots, zr_wire::ALPN)?;
+        let deadline = Instant::now() + timeout;
+        let stream = TcpStream::connect_timeout(addr, timeout)?;
+        let config = ClientConfig::default();
+        Client::over_tls(stream, name, settings, config, Some(deadline))
+    }
+
+    /// Makes a client of a connection that is already open, by running the
+    /// TLS handshake on it as [`connect_tls`](Client::connect_tls) does and
+    /// then sending the protocol's opening bytes, as
+    /// [`from_stream`](Client::from_stream) does.
+    ///
+    /// The handshake gives up with [`io::ErrorKind::TimedOut`] after
+    /// `handshake_timeout`, and waits as long as it takes if there is none.
+    #[cfg(feature = "tls")]
+    pub fn from_stream_tls(
+        stream: TcpStream,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+        config: ClientConfig,
+        handshake_timeout: Option<Duration>,
+    ) -> io::Result<Client> {
+        let name = tls::server_name(server_name)?;
+        let settings = tls::settings(roots, zr_wire::ALPN)?;
+        let deadline = handshake_timeout.map(|timeout| Instant::now() + timeout);
+        Client::over_tls(stream, name, settings, config, deadline)
+    }
+
+    /// Runs the TLS handshake on `stream`, until `deadline` at the latest,
+    /// and makes a client of the result.
+    #[cfg(feature = "tls")]
+    pub(crate) fn over_tls(
+        stream: TcpStream,
+        name: rustls::pki_types::ServerName<'static>,
+        settings: Arc<rustls::ClientConfig>,
+        config: ClientConfig,
+        deadline: Option<Instant>,
+    ) -> io::Result<Client> {
+        let stream = tls::TlsStream::connect(stream, name, settings, deadline)?;
+        Client::over(Stream::Tls(Box::new(stream)), config)
+    }
+
+    /// Makes a client of a stream and sends the protocol's opening bytes.
+    fn over(mut stream: Stream, config: ClientConfig) -> io::Result<Client> {
         stream.set_nonblocking(false)?;
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(None)?;
-        stream.set_write_timeout(Some(STALL_TICK))?;
+        stream.socket().set_nodelay(true)?;
+        stream.socket().set_read_timeout(None)?;
+        stream.socket().set_write_timeout(Some(STALL_TICK))?;
         let mut client = Client {
             stream,
             codec: ClientCodec::new(config),
@@ -336,7 +476,8 @@ impl Client {
     /// Sets how long sending may go without the server taking anything
     /// before it fails with [`io::ErrorKind::TimedOut`]. `None`, which is
     /// how a client starts out, waits for as long as it takes. Zero is not
-    /// allowed.
+    /// allowed. Under TLS the server counts as taking something when it has
+    /// taken a whole TLS record, which is up to 16 KiB.
     ///
     /// A flush that times out leaves the connection as it was: what was not
     /// sent stays queued, and the next flush goes on from there. In a call
@@ -346,7 +487,7 @@ impl Client {
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let timeout = nonzero(timeout)?;
         let tick = timeout.map_or(STALL_TICK, |limit| limit.min(STALL_TICK));
-        self.stream.set_write_timeout(Some(tick))?;
+        self.stream.socket().set_write_timeout(Some(tick))?;
         self.write_timeout = timeout;
         Ok(())
     }
@@ -693,6 +834,11 @@ impl Client {
     ///
     /// If what is queued cannot be sent, the error says why and this side
     /// is not ended.
+    ///
+    /// On a plain connection the socket's sending side is shut down. Under
+    /// TLS this side ends with a TLS close and the socket stays as it is,
+    /// until the server, which closes it when it has answered, or dropping
+    /// the client closes it.
     pub fn finish(&mut self) -> io::Result<()> {
         self.flush()?;
         if self.write_end.is_some() {
@@ -702,7 +848,7 @@ impl Client {
             io::ErrorKind::BrokenPipe,
             "this side of the connection has been finished".into(),
         ));
-        match self.stream.shutdown(Shutdown::Write) {
+        match self.stream.finish() {
             // The server has closed the connection already, so there is
             // nothing left to end. The next `recv` says how it ended.
             Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
@@ -729,7 +875,7 @@ impl Client {
 
     /// The address of the server.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.stream.peer_addr()
+        self.stream.socket().peer_addr()
     }
 
     /// Checks that requests can still be sent, and sends what is queued if
@@ -1079,7 +1225,7 @@ impl Client {
     /// Sets the socket's read timeout, unless it is already set to that.
     fn set_socket_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         if self.socket_read_timeout != timeout {
-            self.stream.set_read_timeout(timeout)?;
+            self.stream.socket().set_read_timeout(timeout)?;
             self.socket_read_timeout = timeout;
         }
         Ok(())
@@ -1360,6 +1506,7 @@ fn nonzero(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::net::TcpListener;
 
     use super::*;

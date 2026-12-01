@@ -3,7 +3,11 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
+#[cfg(feature = "tls")]
+use std::sync::Arc;
+#[cfg(feature = "tls")]
+use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -16,6 +20,15 @@ use crate::Client;
 /// How long a [`GroupClient`] waits for a connection to a node, unless
 /// [`GroupClient::set_connect_timeout`] says otherwise.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a group's connections are made with when they go over TLS.
+#[cfg(feature = "tls")]
+struct Tls {
+    /// The roots and the protocol, shared by every connection.
+    settings: Arc<rustls::ClientConfig>,
+    /// The name each node's certificate is checked against.
+    names: Vec<rustls::pki_types::ServerName<'static>>,
+}
 
 /// A client of a replication group: the group's nodes, by replica number,
 /// and a connection to each node it has needed.
@@ -53,6 +66,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// ```
 pub struct GroupClient {
     nodes: Vec<SocketAddr>,
+    #[cfg(feature = "tls")]
+    tls: Option<Tls>,
     config: ClientConfig,
     clients: Vec<Option<Client>>,
     /// The node a request goes to first.
@@ -82,6 +97,8 @@ impl GroupClient {
         GroupClient {
             clients: nodes.iter().map(|_| None).collect(),
             nodes,
+            #[cfg(feature = "tls")]
+            tls: None,
             config,
             at: 0,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -92,7 +109,34 @@ impl GroupClient {
         }
     }
 
-    /// Sets how long to wait for a connection to a node.
+    /// A client of the group whose nodes listen at the addresses in `nodes`,
+    /// in the order of their replica numbers, whose connections all go over
+    /// TLS and are held to `config`.
+    ///
+    /// Each connection is made as [`Client::connect_tls`] makes one: the
+    /// node has to present a certificate that chains to one of `roots` and
+    /// is valid for the name given with its address, and has to agree to the
+    /// native protocol. A request that is sent again to the node a refusal
+    /// names goes over TLS like any other.
+    #[cfg(feature = "tls")]
+    pub fn with_tls(
+        nodes: &[(SocketAddr, &str)],
+        roots: rustls::RootCertStore,
+        config: ClientConfig,
+    ) -> io::Result<GroupClient> {
+        let names = nodes
+            .iter()
+            .map(|(_, name)| crate::tls::server_name(name))
+            .collect::<io::Result<Vec<_>>>()?;
+        let settings = crate::tls::settings(roots, zr_wire::ALPN)?;
+        let addrs = nodes.iter().map(|(addr, _)| *addr).collect();
+        let mut group = GroupClient::with_config(addrs, config);
+        group.tls = Some(Tls { settings, names });
+        Ok(group)
+    }
+
+    /// Sets how long to wait for a connection to a node. Over TLS that
+    /// includes the handshake.
     pub fn set_connect_timeout(&mut self, timeout: Duration) {
         self.connect_timeout = timeout;
     }
@@ -126,15 +170,14 @@ impl GroupClient {
 
     /// The connection to node `node`, made if there is none.
     pub fn client(&mut self, node: usize) -> io::Result<&mut Client> {
-        let Some(addr) = self.nodes.get(node).copied() else {
+        if node >= self.nodes.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("the group has no node {node}"),
             ));
-        };
+        }
         if self.clients[node].is_none() {
-            let stream = std::net::TcpStream::connect_timeout(&addr, self.connect_timeout)?;
-            let mut client = Client::from_stream(stream, self.config.clone())?;
+            let mut client = self.connect(node)?;
             client.set_read_timeout(self.read_timeout)?;
             self.clients[node] = Some(client);
         }
@@ -142,6 +185,23 @@ impl GroupClient {
             Some(client) => Ok(client),
             None => Err(io::Error::other("the connection was just made")),
         }
+    }
+
+    /// Connects to node `node`, over TLS if that is how this client was
+    /// made. The connect timeout is for the whole of it.
+    fn connect(&self, node: usize) -> io::Result<Client> {
+        let addr = self.nodes[node];
+        let config = self.config.clone();
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            let deadline = Instant::now() + self.connect_timeout;
+            let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+            let name = tls.names[node].clone();
+            let settings = tls.settings.clone();
+            return Client::over_tls(stream, name, settings, config, Some(deadline));
+        }
+        let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
+        Client::from_stream(stream, config)
     }
 
     /// Sends a message and waits for its final reply, following a
