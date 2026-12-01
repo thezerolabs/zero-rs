@@ -620,3 +620,67 @@ fn http3_answers_from_the_address_the_client_sent_to() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// The value of the one sample of `series` in a scrape, written as its name
+/// and its labels.
+fn sample(text: &str, series: &str) -> u64 {
+    let found: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+        .collect();
+    assert_eq!(found.len(), 1, "{series} in:\n{text}");
+    found[0].parse().unwrap()
+}
+
+#[test]
+fn http3_connections_and_requests_are_counted_and_the_counters_are_served_over_it() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen_with_metrics(Protocol::Http3, local())
+        .start()
+        .unwrap();
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let response = h3.request("POST", "/c/deposit?key=pia", "6");
+    assert_eq!((response.status, response.text()), (200, "6"));
+
+    // The request was counted before it was answered, so the counters show
+    // it now. The scrape is answered without the gateway: it adds nothing.
+    let metrics = h3.request("GET", "/metrics", "");
+    assert_eq!(metrics.status, 200, "{metrics:?}");
+    assert_eq!(
+        metrics.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let text = metrics.text();
+    let h3_labels = "{edge=\"0\",protocol=\"h3\"}";
+    assert_eq!(sample(text, &format!("zr_edge_open{h3_labels}")), 1);
+    assert_eq!(
+        sample(text, &format!("zr_edge_requests_total{h3_labels}")),
+        1
+    );
+    assert_eq!(sample(text, "zr_edge_connections{edge=\"0\"}"), 1);
+    assert_eq!(sample(text, "zr_gateway_routed_total{edge=\"0\"}"), 1);
+    let stats = server.edge_stats().remove(0);
+    assert_eq!(stats.connections, 1);
+    let counted = stats.protocol("h3").unwrap();
+    assert_eq!((counted.open, counted.requests), (1, 1));
+    assert_eq!(stats.gateway.routed, 1);
+
+    // Once the connection has closed it is no longer open, and its request
+    // stays counted.
+    h3.close();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let stats = server.edge_stats().remove(0);
+        let counted = stats.protocol("h3").unwrap();
+        if stats.connections == 0 && counted.open == 0 {
+            assert_eq!(counted.requests, 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "still open: {stats:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    server.shutdown();
+    runtime.shutdown();
+}

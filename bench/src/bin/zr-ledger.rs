@@ -3,22 +3,24 @@
 //! ```text
 //! zr-ledger [--http 127.0.0.1:8080] [--https 127.0.0.1:8443]
 //!           [--h3 127.0.0.1:8443] [--native 127.0.0.1:7070] [--mqtt 127.0.0.1:1883]
-//!           [--smtp 127.0.0.1:2525] [--smtps 127.0.0.1:4465] [--partitions 4]
-//!           [--edges 2] [--dir PATH] [--seconds N]
+//!           [--smtp 127.0.0.1:2525] [--smtps 127.0.0.1:4465] [--metrics 127.0.0.1:9090]
+//!           [--partitions 4] [--edges 2] [--dir PATH] [--seconds N]
 //! ```
 //!
 //! Each listener is opened only when its option is given; with none, HTTP
 //! and the native protocol are opened on their default addresses. HTTPS,
 //! HTTP/3 and SMTPS use a self-signed certificate for `localhost`; HTTP/3
-//! listens on UDP, so it can share a port number with HTTPS. Without
-//! `--dir` everything is kept in memory. It runs until it is killed, or for
-//! `--seconds`.
+//! listens on UDP, so it can share a port number with HTTPS. `--metrics`
+//! opens one more HTTP listener, the only one that also serves the
+//! counters, at `/metrics`. Without `--dir` everything is kept in memory.
+//! It runs until it is killed, or for `--seconds`.
 //!
 //! ```text
 //! curl -d 5 'http://127.0.0.1:8080/c/deposit?key=alice'
 //! curl 'http://127.0.0.1:8080/q/balance?key=alice'
 //! curl -N 'http://127.0.0.1:8080/sub?key=alice'
 //! curl -k --http3-only 'https://localhost:8443/q/balance?key=alice'
+//! zr-ctl --addr 127.0.0.1:9090 stats
 //! ```
 
 use std::net::SocketAddr;
@@ -71,9 +73,17 @@ fn main() {
     for (protocol, at) in &listeners {
         builder = builder.listen(*protocol, *at);
     }
+    if let Some(text) = args.get("metrics") {
+        builder = builder.listen_with_metrics(Protocol::Http, addr(text));
+    }
     let server = builder.start().expect("the server did not start");
-    for (protocol, at) in server.addrs() {
-        println!("{protocol:?} on {at}");
+    let counters = &server.config().metrics_listeners;
+    for (i, (protocol, at)) in server.addrs().iter().enumerate() {
+        if counters.contains(&i) {
+            println!("{protocol:?} on {at}, with /metrics");
+        } else {
+            println!("{protocol:?} on {at}");
+        }
     }
     match args.get("seconds") {
         Some(_) => std::thread::sleep(Duration::from_secs_f64(args.num("seconds", 0.0))),

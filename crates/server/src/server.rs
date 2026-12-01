@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 
 use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
+use zr_base::CachePadded;
 use zr_core::App;
 use zr_gateway::{Budget, Checks};
 use zr_h1::H1Config;
@@ -22,6 +23,8 @@ use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
 use crate::health::HealthBinding;
 use crate::listen;
+use crate::metrics::MetricsBinding;
+use crate::stats::{EdgeBlock, EdgeStats};
 use crate::steer::Steer;
 
 /// What every edge thread of a server shares.
@@ -37,6 +40,11 @@ pub(crate) struct Shared {
     pub(crate) tls_smtp: Option<Arc<rustls::ServerConfig>>,
     /// The HTTP bindings, in the order they are asked.
     pub(crate) router: Arc<Router>,
+    /// The same with `/metrics` after `/healthz`, for the listeners in
+    /// [`ServerConfig::metrics_listeners`]. `None` if there are none.
+    pub(crate) metrics_router: Option<Arc<Router>>,
+    /// What each edge last published of its counters, by edge.
+    pub(crate) edge_stats: Arc<[CachePadded<EdgeBlock>]>,
     /// Set when the server is to stop.
     pub(crate) stop: AtomicBool,
     /// One clock for every edge, so their times compare.
@@ -44,6 +52,17 @@ pub(crate) struct Shared {
     /// What the connections of every edge hold for their clients, against
     /// [`ServerConfig::memory_budget`].
     pub(crate) budget: Budget,
+}
+
+impl Shared {
+    /// The bindings for a connection made through listener `listener`, by
+    /// its place in the configuration.
+    pub(crate) fn router(&self, listener: usize) -> &Arc<Router> {
+        match &self.metrics_router {
+            Some(router) if self.config.metrics_listeners.contains(&listener) => router,
+            _ => &self.router,
+        }
+    }
 }
 
 /// Sets up a server over a runtime.
@@ -70,6 +89,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// Adds a listener.
     pub fn listen(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
         self.config.listeners.push(Listener { protocol, addr });
+        self
+    }
+
+    /// Adds a listener that also answers `GET /metrics`. It must speak
+    /// HTTP: [`Protocol::Http`], [`Protocol::Https`] or [`Protocol::Http3`].
+    /// See [`ServerConfig::metrics_listeners`].
+    pub fn listen_with_metrics(mut self, protocol: Protocol, addr: SocketAddr) -> Self {
+        let at = self.config.listeners.len();
+        self.config.listeners.push(Listener { protocol, addr });
+        self.config.metrics_listeners.push(at);
         self
     }
 
@@ -107,6 +136,28 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             return Err(ServerError::Config(
                 "HTTPS, HTTP/3 and SMTPS listeners need a certificate: call tls()".into(),
             ));
+        }
+        for &at in &config.metrics_listeners {
+            match config.listeners.get(at) {
+                None => {
+                    return Err(ServerError::Config(format!(
+                        "metrics_listeners names listener {at}, but there are only {}",
+                        config.listeners.len()
+                    )));
+                }
+                Some(listener)
+                    if !matches!(
+                        listener.protocol,
+                        Protocol::Http | Protocol::Https | Protocol::Http3
+                    ) =>
+                {
+                    return Err(ServerError::Config(format!(
+                        "listener {at} speaks {:?}, which cannot answer GET /metrics",
+                        listener.protocol
+                    )));
+                }
+                Some(_) => {}
+            }
         }
 
         // Every listener keeps its place in the configuration, which gives
@@ -198,21 +249,45 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             _ => None,
         };
 
+        let budget = Budget::new(config.memory_budget);
+        let edge_stats: Arc<[CachePadded<EdgeBlock>]> =
+            (0..config.edges).map(|_| CachePadded::default()).collect();
         let handle = self.runtime.handle();
-        let mut router = Router::new().mount(Arc::new(HealthBinding::new(move || handle.health())));
-        for binding in self.bindings.drain(..) {
-            router = router.mount(binding);
-        }
-        let router = router.mount(Arc::new(PlainBinding::new(config.plain.clone())));
+        let health: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(move || handle.health()));
+        let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
+        let router_with = |metrics: Option<Arc<dyn HttpBinding>>| {
+            let mut router = Router::new().mount(health.clone());
+            if let Some(metrics) = metrics {
+                router = router.mount(metrics);
+            }
+            for binding in &self.bindings {
+                router = router.mount(binding.clone());
+            }
+            Arc::new(router.mount(plain.clone()))
+        };
+        let router = router_with(None);
+        // Where no listener serves `/metrics`, no binding for it is made.
+        let metrics_router = (!config.metrics_listeners.is_empty()).then(|| {
+            let handle = self.runtime.handle();
+            let partitions = move || {
+                (0..handle.partitions())
+                    .filter_map(|partition| handle.stats_snapshot(partition))
+                    .collect()
+            };
+            let metrics = MetricsBinding::new(partitions, edge_stats.clone(), budget.clone());
+            router_with(Some(Arc::new(metrics)))
+        });
 
         let shared = Arc::new(Shared {
             h1,
             h2,
-            budget: Budget::new(config.memory_budget),
+            budget,
             config,
             tls_tcp,
             tls_smtp,
-            router: Arc::new(router),
+            router,
+            metrics_router,
+            edge_stats,
             stop: AtomicBool::new(false),
             clock: SystemClock::new(),
         });
@@ -309,6 +384,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 }
             }
             let parts = EdgeParts {
+                index,
                 poll,
                 port,
                 checks: (self.checks)(index),
@@ -370,6 +446,17 @@ impl Server {
     /// [`ServerConfig::memory_budget`].
     pub fn memory_held(&self) -> usize {
         self.shared.budget.used()
+    }
+
+    /// What each edge thread has counted, as it last published it: by edge,
+    /// in the order of their threads. These are the figures `/metrics`
+    /// shows for the edges.
+    pub fn edge_stats(&self) -> Vec<EdgeStats> {
+        self.shared
+            .edge_stats
+            .iter()
+            .map(|block| block.load().stats())
+            .collect()
     }
 
     /// Stops taking connections, closes each one once it has nothing on its

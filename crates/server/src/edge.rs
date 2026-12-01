@@ -37,13 +37,14 @@ use zr_mqtt::MqttCarrier;
 use zr_runtime::EdgePort;
 use zr_smtp::SmtpCarrier;
 use zr_transport::{ByteLink, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
-use zr_web::GatewayHandler;
+use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
 
 use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::server::Shared;
+use crate::stats::{EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
 
 /// The poll token of the waker.
@@ -95,6 +96,8 @@ fn table_limit(max_connections: usize) -> usize {
 
 /// What an edge thread is started with. Everything here can cross threads.
 pub(crate) struct EdgeParts<A: App> {
+    /// The edge's place among the edges.
+    pub(crate) index: usize,
     pub(crate) poll: Poll,
     pub(crate) port: EdgePort<A>,
     pub(crate) checks: Checks,
@@ -242,11 +245,21 @@ struct Edge<A: App> {
     /// When accepting may be tried again after the system ran out of
     /// something, such as file descriptors.
     accept_again: Option<Nanos>,
+    /// The edge's place among the edges, which says where it publishes.
+    index: usize,
+    /// Where the WebSockets of its connections are counted.
+    web: Arc<WebTally>,
+    /// What it counts as it works: connections by protocol and what the
+    /// gateway routed for them. The rest is filled in when it publishes.
+    counts: EdgeCounts,
+    /// What it last published.
+    published: EdgeCounts,
 }
 
 /// Runs an edge thread until the server stops.
 pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
     let EdgeParts {
+        index,
         poll,
         port,
         checks,
@@ -286,8 +299,20 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         to_close: Vec::new(),
         more_outcomes: false,
         accept_again: None,
+        index,
+        web: Arc::new(WebTally::new()),
+        counts: EdgeCounts::default(),
+        published: EdgeCounts::default(),
     };
     edge.run();
+}
+
+/// How much the gateway has routed so far, in all and for WebSockets.
+fn mark<A: App>(gateway: &Gateway<EdgeBackend<A>>, web: &WebTally) -> Mark {
+    Mark {
+        routed: gateway.stats().routed,
+        ws: web.requests(),
+    }
 }
 
 impl<A: App> Edge<A> {
@@ -378,6 +403,7 @@ impl<A: App> Edge<A> {
             self.fire_timers(now);
             self.serve_ready(now);
             self.serve_quic(now);
+            self.publish();
         }
         let now = self.now();
         // Each HTTP/3 peer is told once that its connection is closed.
@@ -386,6 +412,20 @@ impl<A: App> Edge<A> {
             self.remove_quic(id);
         }
         self.send_quic(now);
+        self.publish();
+    }
+
+    /// Publishes the edge's counts for other threads, if they have changed
+    /// since it last did (DX0805).
+    fn publish(&mut self) {
+        let mut counts = self.counts.clone();
+        counts.gateway = self.gateway.stats().clone();
+        counts.connections = self.held() as u64;
+        counts.open[Label::Ws.at()] = self.web.open();
+        if counts != self.published {
+            self.shared.edge_stats[self.index].store(&counts);
+            self.published = counts;
+        }
     }
 
     /// How long the loop may sleep.
@@ -491,18 +531,22 @@ impl<A: App> Edge<A> {
             } else {
                 Box::new(TcpLink::with_limits(info, limits))
             };
+            let mut label = None;
             let phase = match protocol {
                 Protocol::Http => Phase::Sniff(Vec::new()),
                 Protocol::Https => Phase::Handshake(None),
                 Protocol::Smtps => Phase::Handshake(Some(Choice::Smtp)),
-                _ => Phase::Running(make_carrier(
-                    &self.shared,
-                    choice_for(protocol),
-                    link.info(),
-                )),
+                _ => {
+                    let choice = choice_for(protocol);
+                    let (carrier, chosen) =
+                        make_carrier(&self.shared, &self.web, i, choice, link.info());
+                    label = Some(chosen);
+                    Phase::Running(carrier)
+                }
             };
             let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
-            let mut conn = Conn::new(socket, link, phase, now + handshake);
+            let mut conn = Conn::new(socket, link, phase, i, now + handshake);
+            conn.label = label;
             if matches!(conn.phase, Phase::Running(_)) {
                 conn.hard_deadline = None;
             }
@@ -526,8 +570,13 @@ impl<A: App> Edge<A> {
                 continue;
             }
             conn.queued = true;
-            let taken = self.conns.insert(Entry::Tcp(conn));
-            debug_assert_eq!(taken.ok(), Some(id));
+            let taken = self.conns.insert(Entry::Tcp(conn)).ok();
+            debug_assert_eq!(taken, Some(id));
+            if taken.is_some()
+                && let Some(label) = label
+            {
+                self.counts.opened(label);
+            }
             self.ready.push(id);
         }
     }
@@ -548,8 +597,11 @@ impl<A: App> Edge<A> {
                         continue;
                     };
                     if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                        let before = mark(&self.gateway, &self.web);
                         q.carrier
                             .deliver(conn, &mut self.gateway.conn(&mut q.state), out, now);
+                        let after = mark(&self.gateway, &self.web);
+                        self.counts.routed(Some(Label::H3), before, after);
                     }
                     if !q.queued {
                         q.queued = true;
@@ -568,7 +620,10 @@ impl<A: App> Edge<A> {
                     events: &mut conn.held,
                     upgrade: &mut conn.upgrade,
                 };
+                let before = mark(&self.gateway, &self.web);
                 carrier.deliver(&mut held, &mut self.gateway.conn(&mut conn.state), out, now);
+                let after = mark(&self.gateway, &self.web);
+                self.counts.routed(conn.label, before, after);
                 if !conn.queued {
                     conn.queued = true;
                     self.ready.push(id);
@@ -633,12 +688,20 @@ impl<A: App> Edge<A> {
                 else {
                     unreachable!()
                 };
-                let carrier = make_carrier(&self.shared, choice, conn.link.info());
+                let (carrier, label) = make_carrier(
+                    &self.shared,
+                    &self.web,
+                    conn.listener,
+                    choice,
+                    conn.link.info(),
+                );
                 conn.link.feed(&sniffed, now);
                 if conn.read_eof() {
                     conn.link.feed_eof();
                 }
                 conn.phase = Phase::Running(carrier);
+                conn.label = Some(label);
+                self.counts.opened(label);
                 conn.hard_deadline = None;
             }
             if matches!(conn.phase, Phase::Handshake(_) | Phase::Upgrading(_)) {
@@ -658,7 +721,16 @@ impl<A: App> Edge<A> {
                                 Phase::Upgrading(carrier) => carrier,
                                 Phase::Handshake(chosen) => {
                                     let choice = chosen.unwrap_or_else(|| alpn_choice(&info.alpn));
-                                    make_carrier(&self.shared, choice, &info)
+                                    let (carrier, label) = make_carrier(
+                                        &self.shared,
+                                        &self.web,
+                                        conn.listener,
+                                        choice,
+                                        &info,
+                                    );
+                                    conn.label = Some(label);
+                                    self.counts.opened(label);
+                                    carrier
                                 }
                                 _ => unreachable!(),
                             };
@@ -680,7 +752,10 @@ impl<A: App> Edge<A> {
                     events: &mut conn.held,
                     upgrade: &mut conn.upgrade,
                 };
+                let before = mark(&self.gateway, &self.web);
                 carrier.drive(&mut held, &mut self.gateway.conn(&mut conn.state), now);
+                let after = mark(&self.gateway, &self.web);
+                self.counts.routed(conn.label, before, after);
                 if carrier.is_done() && !conn.closing {
                     conn.closing = true;
                     conn.link.close(0, b"");
@@ -735,6 +810,9 @@ impl<A: App> Edge<A> {
         let Some(Entry::Tcp(mut conn)) = self.conns.remove(id) else {
             return;
         };
+        if let Some(label) = conn.label {
+            self.counts.closed(label);
+        }
         if let Some(at) = conn.filed.take() {
             self.timers.remove(&(at, id));
         }
@@ -794,7 +872,15 @@ impl<A: App> Edge<A> {
                             events: &mut conn.held,
                             upgrade: &mut conn.upgrade,
                         };
-                        carrier.shutdown(&mut held, &mut self.gateway.conn(&mut conn.state), now)
+                        let before = mark(&self.gateway, &self.web);
+                        let told = carrier.shutdown(
+                            &mut held,
+                            &mut self.gateway.conn(&mut conn.state),
+                            now,
+                        );
+                        let after = mark(&self.gateway, &self.web);
+                        self.counts.routed(conn.label, before, after);
+                        told
                     }
                     _ => false,
                 };
@@ -817,9 +903,12 @@ impl<A: App> Edge<A> {
                 }
                 q.closing = true;
                 if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+                    let before = mark(&self.gateway, &self.web);
                     let told = q
                         .carrier
                         .shutdown(conn, &mut self.gateway.conn(&mut q.state), now);
+                    let after = mark(&self.gateway, &self.web);
+                    self.counts.routed(Some(Label::H3), before, after);
                     if !told {
                         conn.close(0, b"the server is shutting down");
                     }
@@ -929,13 +1018,15 @@ impl<A: App> Edge<A> {
                     continue;
                 };
                 let shared = &self.shared;
+                let web = &self.web;
+                let listener = side.index;
                 let made = self.conns.insert_with(|id| {
                     conn.set_id(id);
                     let info = conn.info().clone();
                     Entry::Quic(QConn {
                         side: s,
                         handle,
-                        carrier: make_h3_carrier(shared, &info),
+                        carrier: make_h3_carrier(shared, web, listener, &info),
                         state: ConnState::new(info),
                         closing: false,
                         hard_deadline: None,
@@ -948,6 +1039,7 @@ impl<A: App> Edge<A> {
                     continue;
                 };
                 side.ids.insert(handle.raw(), id);
+                self.counts.opened(Label::H3);
                 self.qready.push(id);
             }
             while let Some(handle) = side.endpoint.poll_ready() {
@@ -980,8 +1072,11 @@ impl<A: App> Edge<A> {
             return;
         }
         if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
+            let before = mark(&self.gateway, &self.web);
             q.carrier
                 .drive(conn, &mut self.gateway.conn(&mut q.state), now);
+            let after = mark(&self.gateway, &self.web);
+            self.counts.routed(Some(Label::H3), before, after);
         }
         let carrier_due = if q.carrier.is_done() {
             None
@@ -1084,6 +1179,7 @@ impl<A: App> Edge<A> {
         side.ids.remove(&q.handle.raw());
         side.endpoint.remove(q.handle);
         self.gateway.closed(&mut q.state);
+        self.counts.closed(Label::H3);
     }
 }
 
@@ -1100,31 +1196,65 @@ fn to_send<A: App>(
     }
 }
 
-/// Makes the carrier for an HTTP/3 connection.
-fn make_h3_carrier(shared: &Shared, info: &ConnInfo) -> Box<dyn Carrier> {
+/// Makes the carrier for an HTTP/3 connection made through listener
+/// `listener`, by its place in the configuration.
+fn make_h3_carrier(
+    shared: &Shared,
+    web: &Arc<WebTally>,
+    listener: usize,
+    info: &ConnInfo,
+) -> Box<dyn Carrier> {
     let handler = GatewayHandler::new(
-        shared.router.clone(),
+        shared.router(listener).clone(),
         shared.config.web.clone(),
         info.clone(),
-    );
+    )
+    .with_tally(web.clone());
     Box::new(H3Carrier::new(handler, shared.config.h3.clone()))
 }
 
-/// Makes the carrier for a protocol.
-fn make_carrier(shared: &Shared, choice: Choice, info: &ConnInfo) -> Box<dyn Carrier> {
+/// Makes the carrier for a protocol, for a connection made through listener
+/// `listener`, and says what the connection is counted under.
+fn make_carrier(
+    shared: &Shared,
+    web: &Arc<WebTally>,
+    listener: usize,
+    choice: Choice,
+    info: &ConnInfo,
+) -> (Box<dyn Carrier>, Label) {
     let handler = || {
         GatewayHandler::new(
-            shared.router.clone(),
+            shared.router(listener).clone(),
             shared.config.web.clone(),
             info.clone(),
         )
+        .with_tally(web.clone())
     };
     match choice {
-        Choice::H1 => Box::new(H1Carrier::new(handler(), shared.h1.clone())),
-        Choice::H2 => Box::new(H2Carrier::new(handler(), shared.h2.clone())),
-        Choice::Native => Box::new(WireCarrier::new(shared.config.wire.clone())),
-        Choice::Mqtt => Box::new(MqttCarrier::new(shared.config.mqtt.clone())),
-        Choice::Smtp => Box::new(SmtpCarrier::new(shared.config.smtp.clone())),
+        Choice::H1 => (
+            Box::new(H1Carrier::new(handler(), shared.h1.clone())),
+            Label::H1,
+        ),
+        Choice::H2 => (
+            Box::new(H2Carrier::new(handler(), shared.h2.clone())),
+            Label::H2,
+        ),
+        Choice::Native => (
+            Box::new(WireCarrier::new(shared.config.wire.clone())),
+            Label::Zr1,
+        ),
+        Choice::Mqtt => (
+            Box::new(MqttCarrier::new(shared.config.mqtt.clone())),
+            Label::Mqtt,
+        ),
+        Choice::Smtp => {
+            let smtps = shared.config.listeners[listener].protocol == Protocol::Smtps;
+            let label = if smtps { Label::Smtps } else { Label::Smtp };
+            (
+                Box::new(SmtpCarrier::new(shared.config.smtp.clone())),
+                label,
+            )
+        }
     }
 }
 

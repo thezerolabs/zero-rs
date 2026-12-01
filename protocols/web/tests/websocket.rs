@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use support::*;
 use zero_rs_web::ws::{self, Opcode, WsEvent};
-use zero_rs_web::{Router, WebLimits};
+use zero_rs_web::{Router, WebLimits, WebTally};
 use zr_core::{IdemKey, Refusal, RefusalCode};
 use zr_gateway::{Budget, ConnInfo, Kind, Message, Outbound, Reply, codec};
 use zr_http::{
@@ -748,6 +748,47 @@ fn a_client_that_vanishes_ends_its_subscriptions() {
     f.closed(3);
     assert_eq!(f.gateway.take(), vec![Message::unsubscribe(2, "b")]);
     assert!(f.is_idle());
+}
+
+#[test]
+fn a_tally_counts_websockets_and_what_the_gateway_takes_from_them() {
+    let tally = Arc::new(WebTally::new());
+    let mut f = Fixture::plain();
+    f.handler = f.handler.with_tally(tally.clone());
+    let counts = |t: &WebTally| (t.opened(), t.closed(), t.open(), t.requests());
+
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    open_h2(&mut f, 5);
+    assert_eq!(counts(&tally), (3, 0, 3, 0));
+
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    assert!(say(&mut f, 1, &Message::command(2, "c", "k", "")).is_empty());
+    assert!(say(&mut f, 3, &Message::subscribe(1, "b")).is_empty());
+    // What the gateway refuses is not counted.
+    f.gateway.refuse.push_back(Refusal::overloaded(250));
+    let refused = say(&mut f, 3, &Message::command(2, "c", "k", ""));
+    assert_eq!(heard(&refused, 3).len(), 1);
+    assert_eq!(f.gateway.take().len(), 3);
+    assert_eq!(counts(&tally), (3, 0, 3, 3));
+
+    // The unsubscribe sent for a WebSocket that ends is counted as its own.
+    let out = f.tunnel(1, &client_close(Some(1000), ""));
+    assert_eq!(closed_with(&out, 1), (Some(1000), String::new()));
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert_eq!(counts(&tally), (3, 1, 2, 4));
+
+    // A WebSocket whose stream goes has ended too. Its unsubscribe is
+    // refused, so it is let go of, and not counted.
+    f.gateway.refuse.push_back(Refusal::overloaded(1));
+    f.closed(3);
+    assert!(f.gateway.take().is_empty());
+    assert_eq!(f.gateway.dropped, vec![3]);
+    assert_eq!(counts(&tally), (3, 2, 1, 4));
+
+    // The last one goes with the handler, when its connection does.
+    drop(f);
+    assert_eq!(counts(&tally), (3, 3, 0, 4));
 }
 
 #[test]

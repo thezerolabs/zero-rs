@@ -15,6 +15,8 @@ use zr_gateway::{
 };
 use zr_transport::{ByteLink, LinkLimits, TlsLink, rustls};
 
+use crate::stats::Label;
+
 /// How much is read from a socket at a time.
 pub(crate) const READ_CHUNK: usize = 64 * 1024;
 /// How much is read from one socket before others get their turn.
@@ -139,6 +141,10 @@ pub(crate) struct Conn {
     pub(crate) socket: TcpStream,
     pub(crate) link: Box<dyn ByteLink + Send>,
     pub(crate) phase: Phase,
+    /// The listener it came in on, by its place in the configuration.
+    pub(crate) listener: usize,
+    /// What it is counted under, from when it has a carrier.
+    pub(crate) label: Option<Label>,
     /// Events read from the link while choosing a carrier, or while it
     /// turned into TLS.
     pub(crate) held: VecDeque<ConnEvent>,
@@ -170,6 +176,7 @@ impl Conn {
         socket: TcpStream,
         link: Box<dyn ByteLink + Send>,
         phase: Phase,
+        listener: usize,
         hard_deadline: Nanos,
     ) -> Conn {
         let state = ConnState::new(link.info().clone());
@@ -177,6 +184,8 @@ impl Conn {
             socket,
             link,
             phase,
+            listener,
+            label: None,
             held: VecDeque::new(),
             upgrade: Upgrade::No,
             state,

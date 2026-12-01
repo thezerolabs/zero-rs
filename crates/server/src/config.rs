@@ -130,6 +130,17 @@ impl fmt::Debug for TlsSettings {
 pub struct ServerConfig {
     /// Where to listen.
     pub listeners: Vec<Listener>,
+    /// The listeners, by their place in [`ServerConfig::listeners`], that
+    /// also answer `GET /metrics`: the counters of every partition and every
+    /// edge, in the Prometheus text format. Only HTTP, HTTPS and HTTP/3
+    /// listeners can.
+    ///
+    /// None does by default. The counters tell whoever reads them how busy
+    /// the server is and how each partition fares, so they are served only
+    /// where the operator puts them, such as on a listener bound to a
+    /// private address (DX0807). See also
+    /// [`ServerBuilder::listen_with_metrics`](crate::ServerBuilder::listen_with_metrics).
+    pub metrics_listeners: Vec<usize>,
     /// How many edge threads serve connections. Each takes connections from
     /// every TCP listener. On Linux each edge listens on a socket of its own,
     /// bound with `SO_REUSEPORT`, and the system spreads new connections
@@ -214,6 +225,7 @@ impl Default for ServerConfig {
     fn default() -> ServerConfig {
         ServerConfig {
             listeners: Vec::new(),
+            metrics_listeners: Vec::new(),
             edges: 1,
             pin_from: None,
             tls: None,

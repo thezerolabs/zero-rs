@@ -31,6 +31,13 @@
 //! and the plain binding (`POST /c/{name}`, `GET /q/{name}`, `GET /sub`,
 //! `GET /ws` and the rest).
 //!
+//! `GET /metrics` gives the counters of every partition and every edge in the
+//! Prometheus text format, on the listeners named in
+//! [`ServerConfig::metrics_listeners`] and nowhere else; there are none by
+//! default. It reads what the partitions and the edges last published, so
+//! it answers at once even while a partition's queue is full.
+//! [`Server::edge_stats`] gives the edges' figures to the program itself.
+//!
 //! ```no_run
 //! use zr_runtime::Runtime;
 //! use zero_rs_server::{Protocol, Server};
@@ -57,10 +64,13 @@ mod edge;
 mod error;
 mod health;
 mod listen;
+mod metrics;
 mod server;
+mod stats;
 mod steer;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;
 pub use server::{Server, ServerBuilder};
+pub use stats::{EdgeStats, ProtocolStats};
 pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Slot, Verdict};

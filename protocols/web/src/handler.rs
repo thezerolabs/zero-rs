@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use zr_core::{Nanos, Refusal, RefusalCode};
@@ -264,11 +265,18 @@ impl Subscription {
 /// Ends a subscription nobody waits on any more, because its exchange has
 /// gone. If the unsubscribe is refused, as when the partition's queue is
 /// full, the subscription is let go of without an answer instead, so it does
-/// not live on until the connection closes.
-fn end_subscription(gateway: &mut dyn Dispatch, subscription: &Subscription, request: RequestId) {
+/// not live on until the connection closes. Returns whether the gateway took
+/// the unsubscribe.
+fn end_subscription(
+    gateway: &mut dyn Dispatch,
+    subscription: &Subscription,
+    request: RequestId,
+) -> bool {
     if gateway.submit(subscription.end(request)).is_err() {
         gateway.drop_subscription(request);
+        return false;
     }
+    true
 }
 
 /// An exchange that is waiting for the reply to a step of its binding.
@@ -322,6 +330,55 @@ fn too_many() -> Refusal {
     }
 }
 
+/// What the WebSockets of the handlers that share it have done, for
+/// whoever reports on them, such as a server's metrics (DX0806).
+///
+/// A handler counts into a tally only once it has been given one, with
+/// [`GatewayHandler::with_tally`]. Each count is exact, but they are kept
+/// apart, so two read one after the other may be from different moments.
+#[derive(Debug, Default)]
+pub struct WebTally {
+    opened: AtomicU64,
+    closed: AtomicU64,
+    requests: AtomicU64,
+}
+
+impl WebTally {
+    /// A tally with nothing counted.
+    pub fn new() -> WebTally {
+        WebTally::default()
+    }
+
+    /// WebSockets opened.
+    pub fn opened(&self) -> u64 {
+        self.opened.load(Ordering::Relaxed)
+    }
+
+    /// WebSockets that have ended: closed by either end, or gone with their
+    /// stream or their connection.
+    pub fn closed(&self) -> u64 {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// WebSockets open now.
+    pub fn open(&self) -> u64 {
+        self.opened().saturating_sub(self.closed())
+    }
+
+    /// Messages the gateway took from WebSocket sessions, and the
+    /// unsubscribes it took for the subscriptions a WebSocket still held
+    /// when it ended. What the gateway refused is not counted.
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn add(count: &AtomicU64, n: u64) {
+        if n > 0 {
+            count.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Handles the HTTP requests of one connection by running bindings against
 /// the gateway.
 ///
@@ -342,6 +399,8 @@ pub struct GatewayHandler {
     /// When the next keep-alive is due. `None` until `tick` has been told
     /// the time since the first long-lived exchange opened.
     keep_alive_at: Option<Nanos>,
+    /// Where its WebSockets are counted, if anywhere.
+    tally: Option<Arc<WebTally>>,
 }
 
 impl GatewayHandler {
@@ -359,6 +418,20 @@ impl GatewayHandler {
             exchanges: BTreeMap::new(),
             long_lived: 0,
             keep_alive_at: None,
+            tally: None,
+        }
+    }
+
+    /// Counts what the handler's WebSockets do in `tally`, from now on.
+    pub fn with_tally(mut self, tally: Arc<WebTally>) -> GatewayHandler {
+        self.tally = Some(tally);
+        self
+    }
+
+    /// Adds `n` to one of the tally's counts, if there is a tally.
+    fn add_to_tally(&self, count: impl FnOnce(&WebTally) -> &AtomicU64, n: u64) {
+        if let Some(tally) = &self.tally {
+            WebTally::add(count(tally), n);
         }
     }
 
@@ -589,6 +662,7 @@ impl GatewayHandler {
         self.exchanges
             .insert(stream, Exchange::Socket(Box::new(socket)));
         self.long_lived_opened();
+        self.add_to_tally(|t| &t.opened, 1);
     }
 
     /// Gives a waiting exchange the reply to its last step.
@@ -796,6 +870,7 @@ impl GatewayHandler {
             message.key = subscription.key.clone();
             gateway.submit(message)?;
             subscription.ending = true;
+            self.add_to_tally(|t| &t.requests, 1);
             return Ok(());
         }
         if socket.open.contains_key(&local) {
@@ -809,6 +884,7 @@ impl GatewayHandler {
         message.request = request;
         let subscription = (message.kind == Kind::Subscribe).then(|| Subscription::of(&message));
         gateway.submit(message)?;
+        self.add_to_tally(|t| &t.requests, 1);
         self.requests.insert(request, Route { stream, local });
         socket.open.insert(local, request);
         if let Some(subscription) = subscription {
@@ -844,15 +920,18 @@ impl GatewayHandler {
 
     /// Forgets a WebSocket's open requests and ends its subscriptions.
     fn release_socket(&mut self, socket: &Socket, gateway: &mut dyn Dispatch) {
+        let mut ended = 0;
         for (request, subscription) in &socket.subscriptions {
-            if !subscription.ending {
-                end_subscription(gateway, subscription, *request);
+            if !subscription.ending && end_subscription(gateway, subscription, *request) {
+                ended += 1;
             }
         }
         for request in socket.open.values() {
             self.requests.remove(request);
         }
         self.long_lived_closed();
+        self.add_to_tally(|t| &t.requests, ended);
+        self.add_to_tally(|t| &t.closed, 1);
     }
 }
 
@@ -1019,6 +1098,19 @@ impl HttpHandler for GatewayHandler {
         }
         // Zero asks for a call as soon as possible, to learn the time.
         Some(self.keep_alive_at.unwrap_or(0))
+    }
+}
+
+impl Drop for GatewayHandler {
+    /// The WebSockets still open go with the handler: its connection has
+    /// gone.
+    fn drop(&mut self) {
+        let sockets = self
+            .exchanges
+            .values()
+            .filter(|exchange| matches!(exchange, Exchange::Socket(_)))
+            .count();
+        self.add_to_tally(|t| &t.closed, sockets as u64);
     }
 }
 

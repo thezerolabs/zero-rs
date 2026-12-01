@@ -1,0 +1,319 @@
+//! What each edge thread counts, published for `/metrics` and
+//! [`Server::edge_stats`](crate::Server::edge_stats) (DX0805).
+//!
+//! An edge counts in plain integers as it works. At the end of each turn of
+//! its loop it publishes what has changed into a block of atomics of its
+//! own, which readers load without asking the edge anything.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use zr_gateway::GatewayStats;
+
+/// How many protocols an edge counts.
+pub(crate) const LABELS: usize = 8;
+
+/// What a connection, and what the gateway routes for it, is counted
+/// under.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Label {
+    H1,
+    H2,
+    H3,
+    /// WebSockets, whichever HTTP version carries them.
+    Ws,
+    /// The native protocol, over plain TCP or over TLS.
+    Zr1,
+    Mqtt,
+    /// SMTP on a plain listener, STARTTLS or not.
+    Smtp,
+    /// SMTP on a listener that speaks TLS from the first byte.
+    Smtps,
+}
+
+impl Label {
+    /// Every label, in the order they are reported.
+    pub(crate) const ALL: [Label; LABELS] = [
+        Label::H1,
+        Label::H2,
+        Label::H3,
+        Label::Ws,
+        Label::Zr1,
+        Label::Mqtt,
+        Label::Smtp,
+        Label::Smtps,
+    ];
+
+    /// The name `/metrics` gives it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Label::H1 => "h1",
+            Label::H2 => "h2",
+            Label::H3 => "h3",
+            Label::Ws => "ws",
+            Label::Zr1 => "zr1",
+            Label::Mqtt => "mqtt",
+            Label::Smtp => "smtp",
+            Label::Smtps => "smtps",
+        }
+    }
+
+    /// Its place in the counts.
+    pub(crate) fn at(self) -> usize {
+        self as usize
+    }
+}
+
+/// How much the gateway had routed before a call into a carrier: in all,
+/// and for WebSockets. Compared with the same after the call, it tells what
+/// the call routed and for whom.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Mark {
+    pub(crate) routed: u64,
+    pub(crate) ws: u64,
+}
+
+/// What an edge counts as it works.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EdgeCounts {
+    /// Its gateway's counters.
+    pub(crate) gateway: GatewayStats,
+    /// The connections it holds, those still in their handshake included.
+    pub(crate) connections: u64,
+    /// Connections open, by label. For `ws`, the WebSockets open.
+    pub(crate) open: [u64; LABELS],
+    /// What the gateway routed, by label.
+    pub(crate) requests: [u64; LABELS],
+}
+
+impl EdgeCounts {
+    /// A connection now has a carrier that speaks `label`.
+    pub(crate) fn opened(&mut self, label: Label) {
+        self.open[label.at()] += 1;
+    }
+
+    /// A connection that had a carrier has gone.
+    pub(crate) fn closed(&mut self, label: Label) {
+        self.open[label.at()] = self.open[label.at()].saturating_sub(1);
+    }
+
+    /// Counts what the gateway routed between `before` and `after`, both
+    /// taken around one call into the carrier of a connection labelled
+    /// `label` (DX0806). What a WebSocket sent counts for `ws`, the rest for
+    /// the connection's own protocol, so the counts of every label add up
+    /// to the gateway's `routed`.
+    ///
+    /// A connection is labelled when its carrier is made, and nothing but a
+    /// carrier routes anything, so `label` is `None` only when nothing was
+    /// routed.
+    pub(crate) fn routed(&mut self, label: Option<Label>, before: Mark, after: Mark) {
+        let routed = after.routed.wrapping_sub(before.routed);
+        if routed == 0 {
+            return;
+        }
+        // Only an HTTP carrier has WebSockets, and each message a WebSocket
+        // counts was one the gateway routed.
+        let ws = after.ws.wrapping_sub(before.ws).min(routed);
+        self.requests[Label::Ws.at()] += ws;
+        debug_assert!(label.is_some(), "a connection with no carrier routed");
+        if let Some(label) = label {
+            self.requests[label.at()] += routed - ws;
+        }
+    }
+
+    /// The figures for the public, by protocol.
+    pub(crate) fn stats(&self) -> EdgeStats {
+        EdgeStats {
+            gateway: self.gateway.clone(),
+            connections: self.connections,
+            protocols: Label::ALL
+                .iter()
+                .map(|label| ProtocolStats {
+                    name: label.name(),
+                    open: self.open[label.at()],
+                    requests: self.requests[label.at()],
+                })
+                .collect(),
+        }
+    }
+}
+
+/// An edge's counts as it last published them, for other threads to read.
+/// Only the edge's own thread stores into it.
+#[derive(Debug, Default)]
+pub(crate) struct EdgeBlock {
+    routed: AtomicU64,
+    too_large: AtomicU64,
+    too_early: AtomicU64,
+    bookkeeping: AtomicU64,
+    checks: AtomicU64,
+    backend: AtomicU64,
+    dropped: AtomicU64,
+    connections: AtomicU64,
+    open: [AtomicU64; LABELS],
+    requests: [AtomicU64; LABELS],
+}
+
+impl EdgeBlock {
+    /// Publishes `counts`, one field at a time.
+    pub(crate) fn store(&self, counts: &EdgeCounts) {
+        // Every field is named, so that one added to `GatewayStats` cannot
+        // be left out here unseen.
+        let EdgeCounts {
+            gateway:
+                GatewayStats {
+                    routed,
+                    too_large,
+                    too_early,
+                    bookkeeping,
+                    checks,
+                    backend,
+                    dropped,
+                },
+            connections,
+            open,
+            requests,
+        } = counts;
+        let relaxed = Ordering::Relaxed;
+        self.routed.store(*routed, relaxed);
+        self.too_large.store(*too_large, relaxed);
+        self.too_early.store(*too_early, relaxed);
+        self.bookkeeping.store(*bookkeeping, relaxed);
+        self.checks.store(*checks, relaxed);
+        self.backend.store(*backend, relaxed);
+        self.dropped.store(*dropped, relaxed);
+        self.connections.store(*connections, relaxed);
+        for (to, from) in self.open.iter().zip(open) {
+            to.store(*from, relaxed);
+        }
+        for (to, from) in self.requests.iter().zip(requests) {
+            to.store(*from, relaxed);
+        }
+    }
+
+    /// Reads what was last published, one field at a time.
+    pub(crate) fn load(&self) -> EdgeCounts {
+        let relaxed = Ordering::Relaxed;
+        EdgeCounts {
+            gateway: GatewayStats {
+                routed: self.routed.load(relaxed),
+                too_large: self.too_large.load(relaxed),
+                too_early: self.too_early.load(relaxed),
+                bookkeeping: self.bookkeeping.load(relaxed),
+                checks: self.checks.load(relaxed),
+                backend: self.backend.load(relaxed),
+                dropped: self.dropped.load(relaxed),
+            },
+            connections: self.connections.load(relaxed),
+            open: std::array::from_fn(|i| self.open[i].load(relaxed)),
+            requests: std::array::from_fn(|i| self.requests[i].load(relaxed)),
+        }
+    }
+}
+
+/// What one edge thread has counted, as it last published it.
+///
+/// An edge publishes at the end of each turn of its loop, so what it is
+/// doing in the turn under way is not here yet. Each figure is exact as of
+/// some turn, but the figures are not read together atomically.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeStats {
+    /// The counters of the edge's gateway.
+    pub gateway: GatewayStats,
+    /// The connections the edge holds, TCP and HTTP/3, those still in their
+    /// handshake included: what [`ServerConfig::max_connections`] bounds.
+    ///
+    /// [`ServerConfig::max_connections`]: crate::ServerConfig::max_connections
+    pub connections: u64,
+    /// By protocol: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp` and
+    /// `smtps`, in that order.
+    pub protocols: Vec<ProtocolStats>,
+}
+
+impl EdgeStats {
+    /// The figures of the protocol called `name`.
+    pub fn protocol(&self, name: &str) -> Option<&ProtocolStats> {
+        self.protocols.iter().find(|p| p.name == name)
+    }
+}
+
+/// One protocol's figures on one edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolStats {
+    /// Its name, as `/metrics` labels it: `h1`, `h2`, `h3`, `ws`, `zr1`,
+    /// `mqtt`, `smtp` or `smtps`. `zr1` is the native protocol, whether
+    /// over plain TCP or over TLS. `smtps` is SMTP on an SMTPS listener;
+    /// SMTP that turned into TLS with STARTTLS stays `smtp`.
+    pub name: &'static str,
+    /// Connections that speak it, open now. A TCP connection is counted
+    /// once it has chosen its protocol, so one still in its TLS handshake is
+    /// not; an HTTP/3 connection, whose protocol is known from its first
+    /// packet, is counted from then. For `ws`, the WebSockets open now: the
+    /// HTTP connections that carry them are counted under their own versions
+    /// as well.
+    pub open: u64,
+    /// Messages and blob requests the gateway routed to the partitions for
+    /// connections that speak it, since the server started. What a
+    /// WebSocket sent counts for `ws`, not for the connection that carries
+    /// it. Over every protocol they add up to the gateway's `routed`.
+    pub requests: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_field_comes_back_as_it_was_published() {
+        let counts = EdgeCounts {
+            gateway: GatewayStats {
+                routed: 1,
+                too_large: 2,
+                too_early: 3,
+                bookkeeping: 4,
+                checks: 5,
+                backend: 6,
+                dropped: 7,
+            },
+            connections: 8,
+            open: std::array::from_fn(|i| 10 + i as u64),
+            requests: std::array::from_fn(|i| 20 + i as u64),
+        };
+        let block = EdgeBlock::default();
+        assert_eq!(block.load(), EdgeCounts::default());
+        block.store(&counts);
+        assert_eq!(block.load(), counts);
+        let stats = counts.stats();
+        let names: Vec<_> = stats.protocols.iter().map(|p| p.name).collect();
+        assert_eq!(
+            names,
+            ["h1", "h2", "h3", "ws", "zr1", "mqtt", "smtp", "smtps"]
+        );
+        assert_eq!(
+            stats.protocol("ws"),
+            Some(&ProtocolStats {
+                name: "ws",
+                open: 13,
+                requests: 23
+            })
+        );
+        assert_eq!(stats.protocol("h4"), None);
+    }
+
+    #[test]
+    fn what_was_routed_is_split_between_websockets_and_their_carrier() {
+        let mut counts = EdgeCounts::default();
+        let at = |routed, ws| Mark { routed, ws };
+        counts.routed(Some(Label::H2), at(10, 4), at(15, 6));
+        counts.routed(Some(Label::Zr1), at(15, 6), at(18, 6));
+        counts.routed(None, at(18, 6), at(18, 6));
+        assert_eq!(counts.requests[Label::H2.at()], 3);
+        assert_eq!(counts.requests[Label::Ws.at()], 2);
+        assert_eq!(counts.requests[Label::Zr1.at()], 3);
+        assert_eq!(counts.requests.iter().sum::<u64>(), 18 - 10);
+
+        counts.opened(Label::Mqtt);
+        counts.opened(Label::Mqtt);
+        counts.closed(Label::Mqtt);
+        assert_eq!(counts.open[Label::Mqtt.at()], 1);
+    }
+}

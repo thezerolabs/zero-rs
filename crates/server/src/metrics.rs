@@ -1,0 +1,524 @@
+//! `GET /metrics`: the counters of every partition and every edge, in the
+//! Prometheus text format (DX0807, DX0808).
+//!
+//! Nothing here asks a partition or an edge anything. The partitions' and
+//! the edges' counters are read from what each last published, and the
+//! memory figures from the server's budget, so the answer comes at once
+//! however busy they are.
+
+use std::fmt::Write;
+use std::sync::Arc;
+
+use zr_base::CachePadded;
+use zr_gateway::{Budget, ConnInfo, GatewayStats, Reply};
+use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
+use zr_runtime::PartitionStats;
+
+use crate::stats::{EdgeBlock, EdgeCounts, Label};
+
+/// The content type of the text format, version 0.0.4.
+pub(crate) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Answers `GET /metrics`.
+pub(crate) struct MetricsBinding {
+    partitions: Box<dyn Fn() -> Vec<PartitionStats> + Send + Sync>,
+    edges: Arc<[CachePadded<EdgeBlock>]>,
+    budget: Budget,
+}
+
+impl MetricsBinding {
+    pub(crate) fn new(
+        partitions: impl Fn() -> Vec<PartitionStats> + Send + Sync + 'static,
+        edges: Arc<[CachePadded<EdgeBlock>]>,
+        budget: Budget,
+    ) -> MetricsBinding {
+        MetricsBinding {
+            partitions: Box::new(partitions),
+            edges,
+            budget,
+        }
+    }
+}
+
+impl HttpBinding for MetricsBinding {
+    fn matches(&self, head: &HttpRequest) -> bool {
+        head.path_str() == "/metrics"
+    }
+
+    fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
+        let method = request.method_str();
+        if method != "GET" && method != "HEAD" {
+            return Step::Respond(
+                HttpResponse::json(
+                    405,
+                    "{\"error\":\"methodnotallowed\",\"detail\":\"use GET\"}",
+                )
+                .header("allow", "GET, HEAD"),
+            );
+        }
+        let partitions = (self.partitions)();
+        let edges: Vec<EdgeCounts> = self.edges.iter().map(|edge| edge.load()).collect();
+        let memory = Memory {
+            held: self.budget.used(),
+            limit: self.budget.limit(),
+        };
+        Step::Respond(
+            HttpResponse::new(200)
+                .header("content-type", CONTENT_TYPE)
+                .header("cache-control", "no-store")
+                .body(render(&partitions, &edges, memory)),
+        )
+    }
+
+    fn resume(&self, _state: State, _reply: Reply) -> Step {
+        Step::Respond(HttpResponse::json(
+            500,
+            "{\"error\":\"internal\",\"detail\":\"\"}",
+        ))
+    }
+}
+
+/// What the connections hold, against the budget.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Memory {
+    pub(crate) held: usize,
+    pub(crate) limit: Option<usize>,
+}
+
+/// A family of samples, one per partition or per edge.
+struct Family<T> {
+    name: &'static str,
+    kind: &'static str,
+    help: &'static str,
+    value: fn(&T) -> u64,
+}
+
+const COUNTER: &str = "counter";
+const GAUGE: &str = "gauge";
+
+/// Every partition family, in the order they are written. The names of
+/// counters end in `_total`.
+const PARTITION: &[Family<PartitionStats>] = &[
+    Family {
+        name: "zr_partition_commands_total",
+        kind: COUNTER,
+        help: "Commands offered to the engine.",
+        value: |p| p.engine.commands,
+    },
+    Family {
+        name: "zr_partition_accepted_total",
+        kind: COUNTER,
+        help: "Commands accepted, not counting duplicates.",
+        value: |p| p.engine.accepted,
+    },
+    Family {
+        name: "zr_partition_rejected_total",
+        kind: COUNTER,
+        help: "Commands the application rejected.",
+        value: |p| p.engine.rejected,
+    },
+    Family {
+        name: "zr_partition_duplicates_total",
+        kind: COUNTER,
+        help: "Commands answered from the idempotency table.",
+        value: |p| p.engine.duplicates,
+    },
+    Family {
+        name: "zr_partition_queries_total",
+        kind: COUNTER,
+        help: "Queries answered.",
+        value: |p| p.engine.queries,
+    },
+    Family {
+        name: "zr_partition_signals_total",
+        kind: COUNTER,
+        help: "Signals passed on.",
+        value: |p| p.engine.signals,
+    },
+    Family {
+        name: "zr_partition_refused_total",
+        kind: COUNTER,
+        help: "Requests the engine refused. Those refused at a full queue are in zr_partition_queue_refused_total.",
+        value: |p| p.engine.refused,
+    },
+    Family {
+        name: "zr_partition_records_total",
+        kind: COUNTER,
+        help: "Records written to the log.",
+        value: |p| p.engine.records,
+    },
+    Family {
+        name: "zr_partition_batches_total",
+        kind: COUNTER,
+        help: "Batches made durable.",
+        value: |p| p.engine.batches,
+    },
+    Family {
+        name: "zr_partition_pushes_total",
+        kind: COUNTER,
+        help: "Items queued for subscribers.",
+        value: |p| p.engine.pushes,
+    },
+    Family {
+        name: "zr_partition_lagged_total",
+        kind: COUNTER,
+        help: "Subscribers dropped for lagging.",
+        value: |p| p.engine.lagged,
+    },
+    Family {
+        name: "zr_partition_timers_fired_total",
+        kind: COUNTER,
+        help: "Timers fired.",
+        value: |p| p.engine.timers_fired,
+    },
+    Family {
+        name: "zr_partition_timers_dropped_total",
+        kind: COUNTER,
+        help: "Timers whose command was dropped because its record could never fit.",
+        value: |p| p.engine.timers_dropped,
+    },
+    Family {
+        name: "zr_partition_waiting",
+        kind: GAUGE,
+        help: "Outcomes of requests waiting for the disk.",
+        value: |p| p.engine.waiting as u64,
+    },
+    Family {
+        name: "zr_partition_subscriptions",
+        kind: GAUGE,
+        help: "Subscriptions held.",
+        value: |p| p.engine.subscriptions as u64,
+    },
+    Family {
+        name: "zr_partition_remembered",
+        kind: GAUGE,
+        help: "Commands remembered for idempotency.",
+        value: |p| p.engine.remembered as u64,
+    },
+    Family {
+        name: "zr_partition_timers",
+        kind: GAUGE,
+        help: "Timers set.",
+        value: |p| p.engine.timers as u64,
+    },
+    Family {
+        name: "zr_partition_assigned_lsn",
+        kind: GAUGE,
+        help: "The last position given to a record.",
+        value: |p| p.engine.assigned.0,
+    },
+    Family {
+        name: "zr_partition_durable_lsn",
+        kind: GAUGE,
+        help: "The last position known durable.",
+        value: |p| p.engine.durable.0,
+    },
+    Family {
+        name: "zr_partition_stopped",
+        kind: GAUGE,
+        help: "1 once the partition has stopped, 0 while it serves.",
+        value: |p| u64::from(p.engine.stopped),
+    },
+    Family {
+        name: "zr_partition_queued",
+        kind: GAUGE,
+        help: "Requests waiting in the partition's queue for its engine to take them.",
+        value: |p| p.queued as u64,
+    },
+    Family {
+        name: "zr_partition_queue_capacity",
+        kind: GAUGE,
+        help: "The most requests the partition's queue holds.",
+        value: |p| p.queue_capacity as u64,
+    },
+    Family {
+        name: "zr_partition_queue_refused_total",
+        kind: COUNTER,
+        help: "Requests refused as overloaded because the partition's queue was full.",
+        value: |p| p.queue_refused,
+    },
+];
+
+/// A reason the gateway refuses, as `zr_gateway_refused_total` labels it,
+/// and where the gateway counts it.
+type Reason = (&'static str, fn(&GatewayStats) -> u64);
+
+/// The gateway's reasons to refuse.
+const REASONS: &[Reason] = &[
+    ("too_large", |g| g.too_large),
+    ("too_early", |g| g.too_early),
+    ("bookkeeping", |g| g.bookkeeping),
+    ("checks", |g| g.checks),
+    ("backend", |g| g.backend),
+];
+
+/// Writes the `# HELP` and `# TYPE` lines of a family.
+fn header(out: &mut String, name: &str, kind: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {kind}");
+}
+
+/// The text for one scrape. Every label value is a number or one of a few
+/// fixed names, so none needs escaping.
+pub(crate) fn render(
+    partitions: &[PartitionStats],
+    edges: &[EdgeCounts],
+    memory: Memory,
+) -> String {
+    let mut out = String::with_capacity(8192 + 2048 * partitions.len() + 4096 * edges.len());
+    for family in PARTITION {
+        header(&mut out, family.name, family.kind, family.help);
+        for (i, partition) in partitions.iter().enumerate() {
+            let value = (family.value)(partition);
+            let _ = writeln!(out, "{}{{partition=\"{i}\"}} {value}", family.name);
+        }
+    }
+
+    let name = "zr_edge_connections";
+    let help =
+        "Connections the edge holds, TCP and HTTP/3, those still in their handshake included.";
+    header(&mut out, name, GAUGE, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.connections);
+    }
+    let name = "zr_edge_open";
+    let help = "Connections open, by the protocol they chose. For ws, the WebSockets open, whose HTTP connections are counted under their own versions too.";
+    header(&mut out, name, GAUGE, help);
+    for (i, edge) in edges.iter().enumerate() {
+        for label in Label::ALL {
+            let value = edge.open[label.at()];
+            let protocol = label.name();
+            let _ = writeln!(
+                out,
+                "{name}{{edge=\"{i}\",protocol=\"{protocol}\"}} {value}"
+            );
+        }
+    }
+    let name = "zr_edge_requests_total";
+    let help = "Messages and blob requests the gateway routed, by the protocol of the connection they came on. What a WebSocket sent counts for ws.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        for label in Label::ALL {
+            let value = edge.requests[label.at()];
+            let protocol = label.name();
+            let _ = writeln!(
+                out,
+                "{name}{{edge=\"{i}\",protocol=\"{protocol}\"}} {value}"
+            );
+        }
+    }
+
+    let name = "zr_gateway_routed_total";
+    let help = "Messages and blob requests the gateway handed to the partitions.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.gateway.routed);
+    }
+    let name = "zr_gateway_refused_total";
+    let help = "Messages and blob requests the gateway refused, by why: too_large, too_early, bookkeeping, checks, or backend, for a full partition queue or a message the application cannot read.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        for (reason, value) in REASONS {
+            let value = value(&edge.gateway);
+            let _ = writeln!(out, "{name}{{edge=\"{i}\",reason=\"{reason}\"}} {value}");
+        }
+    }
+    let name = "zr_gateway_dropped_total";
+    let help = "Pushes and notices dropped because their subscription was unknown.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.gateway.dropped);
+    }
+
+    let name = "zr_memory_held_bytes";
+    let help = "Bytes the connections hold for their clients, against the memory budget.";
+    header(&mut out, name, GAUGE, help);
+    let _ = writeln!(out, "{name} {}", memory.held);
+    if let Some(limit) = memory.limit {
+        let name = "zr_memory_budget_bytes";
+        let help = "The most bytes the connections may hold together for their clients.";
+        header(&mut out, name, GAUGE, help);
+        let _ = writeln!(out, "{name} {limit}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_core::Lsn;
+    use zr_runtime::EngineStats;
+
+    /// The value of the one sample with this name and these labels.
+    fn sample(text: &str, series: &str) -> u64 {
+        let found: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .collect();
+        assert_eq!(found.len(), 1, "{series}: {found:?}");
+        found[0].parse().unwrap()
+    }
+
+    fn partition(base: u64) -> PartitionStats {
+        PartitionStats {
+            engine: EngineStats {
+                commands: base + 1,
+                accepted: base + 2,
+                rejected: base + 3,
+                duplicates: base + 4,
+                queries: base + 5,
+                signals: base + 6,
+                refused: base + 7,
+                records: base + 8,
+                batches: base + 9,
+                pushes: base + 10,
+                lagged: base + 11,
+                timers_fired: base + 12,
+                timers_dropped: base + 13,
+                waiting: base as usize + 14,
+                subscriptions: base as usize + 15,
+                remembered: base as usize + 16,
+                timers: base as usize + 17,
+                assigned: Lsn(base + 18),
+                durable: Lsn(base + 19),
+                stopped: base > 0,
+            },
+            queued: base as usize + 20,
+            queue_capacity: base as usize + 21,
+            queue_refused: base + 22,
+        }
+    }
+
+    fn edge(base: u64) -> EdgeCounts {
+        EdgeCounts {
+            gateway: GatewayStats {
+                routed: base + 1,
+                too_large: base + 2,
+                too_early: base + 3,
+                bookkeeping: base + 4,
+                checks: base + 5,
+                backend: base + 6,
+                dropped: base + 7,
+            },
+            connections: base + 8,
+            open: std::array::from_fn(|i| base + 10 + i as u64),
+            requests: std::array::from_fn(|i| base + 20 + i as u64),
+        }
+    }
+
+    #[test]
+    fn every_counter_is_written_where_it_belongs() {
+        let memory = Memory {
+            held: 4096,
+            limit: Some(1 << 30),
+        };
+        let text = render(
+            &[partition(0), partition(100)],
+            &[edge(0), edge(200)],
+            memory,
+        );
+        let p = |name: &str, i: u32| sample(&text, &format!("{name}{{partition=\"{i}\"}}"));
+        let expected = [
+            ("zr_partition_commands_total", 1),
+            ("zr_partition_accepted_total", 2),
+            ("zr_partition_rejected_total", 3),
+            ("zr_partition_duplicates_total", 4),
+            ("zr_partition_queries_total", 5),
+            ("zr_partition_signals_total", 6),
+            ("zr_partition_refused_total", 7),
+            ("zr_partition_records_total", 8),
+            ("zr_partition_batches_total", 9),
+            ("zr_partition_pushes_total", 10),
+            ("zr_partition_lagged_total", 11),
+            ("zr_partition_timers_fired_total", 12),
+            ("zr_partition_timers_dropped_total", 13),
+            ("zr_partition_waiting", 14),
+            ("zr_partition_subscriptions", 15),
+            ("zr_partition_remembered", 16),
+            ("zr_partition_timers", 17),
+            ("zr_partition_assigned_lsn", 18),
+            ("zr_partition_durable_lsn", 19),
+            ("zr_partition_queued", 20),
+            ("zr_partition_queue_capacity", 21),
+            ("zr_partition_queue_refused_total", 22),
+        ];
+        assert_eq!(expected.len() + 1, PARTITION.len());
+        for (name, value) in expected {
+            assert_eq!(p(name, 0), value, "{name}");
+            assert_eq!(p(name, 1), value + 100, "{name}");
+        }
+        assert_eq!(p("zr_partition_stopped", 0), 0);
+        assert_eq!(p("zr_partition_stopped", 1), 1);
+
+        for (i, base) in [(0, 0), (1, 200)] {
+            let e = |series: &str| sample(&text, &series.replace("EDGE", &i.to_string()));
+            assert_eq!(e("zr_gateway_routed_total{edge=\"EDGE\"}"), base + 1);
+            for (reason, offset) in [
+                ("too_large", 2),
+                ("too_early", 3),
+                ("bookkeeping", 4),
+                ("checks", 5),
+                ("backend", 6),
+            ] {
+                let series =
+                    format!("zr_gateway_refused_total{{edge=\"EDGE\",reason=\"{reason}\"}}");
+                assert_eq!(e(&series), base + offset, "{reason}");
+            }
+            assert_eq!(e("zr_gateway_dropped_total{edge=\"EDGE\"}"), base + 7);
+            assert_eq!(e("zr_edge_connections{edge=\"EDGE\"}"), base + 8);
+            for (at, protocol) in ["h1", "h2", "h3", "ws", "zr1", "mqtt", "smtp", "smtps"]
+                .into_iter()
+                .enumerate()
+            {
+                let labels = format!("{{edge=\"EDGE\",protocol=\"{protocol}\"}}");
+                assert_eq!(e(&format!("zr_edge_open{labels}")), base + 10 + at as u64);
+                let requests = e(&format!("zr_edge_requests_total{labels}"));
+                assert_eq!(requests, base + 20 + at as u64);
+            }
+        }
+        assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
+        assert_eq!(sample(&text, "zr_memory_budget_bytes"), 1 << 30);
+    }
+
+    #[test]
+    fn the_text_is_well_formed() {
+        let memory = Memory {
+            held: 0,
+            limit: None,
+        };
+        let text = render(&[partition(0)], &[edge(0), edge(1)], memory);
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains("zr_memory_budget_bytes"));
+        let mut families = Vec::new();
+        let mut current = "";
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let (name, help) = rest.split_once(' ').unwrap();
+                assert!(!help.is_empty(), "{name}");
+                assert!(!families.contains(&name), "{name} twice");
+                families.push(name);
+                current = name;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest.split_once(' ').unwrap();
+                assert_eq!(name, current);
+                assert!(kind == COUNTER || kind == GAUGE, "{line}");
+                assert_eq!(kind == COUNTER, name.ends_with("_total"), "{line}");
+                continue;
+            }
+            // Every sample belongs to the family whose header came last, so
+            // each family's samples are together.
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            let name = series.split('{').next().unwrap();
+            assert_eq!(name, current, "{line}");
+            assert!(value.parse::<u64>().is_ok(), "{line}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+                "{name}"
+            );
+        }
+        assert_eq!(families.len(), PARTITION.len() + 7);
+    }
+}
