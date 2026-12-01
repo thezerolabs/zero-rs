@@ -2432,11 +2432,16 @@ fn a_stopped_partition_still_shows_its_counters() {
     assert!(stats.engine.stopped);
     assert_eq!(stats.engine.commands, 2);
 
-    // What a stopped partition refuses is counted as it is refused.
+    // What a stopped partition refuses is counted as it is refused. The
+    // refusal stops waiting as it is handed out, which the partition
+    // publishes just after, so the counters are compared once it has.
     assert_eq!(
         refused(handle.command("alice", Command::Deposit(1)).wait()),
         RefusalCode::Stopped
     );
+    wait_for("the refusal to be handed out", || {
+        handle.stats_snapshot(0).unwrap().engine.waiting == 0
+    });
     let after = handle.stats_snapshot(0).unwrap();
     assert_eq!(after.engine.commands, 3);
     assert_eq!(after.engine.refused, stats.engine.refused + 1);
