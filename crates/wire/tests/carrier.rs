@@ -2419,11 +2419,11 @@ impl Backend for Takes {
 
     fn drop_subscription(&mut self, _: u64, _: RequestId, _: Bytes) {}
 
-    fn store_blob(&mut self, _: u64, _: RequestId, _: Bytes) -> Result<(), Refusal> {
+    fn store_blob(&mut self, _: u64, _: RequestId, _: Bytes, _: Bytes) -> Result<(), Refusal> {
         Ok(())
     }
 
-    fn load_blob(&mut self, _: u64, _: RequestId, _: BlobRef) -> Result<(), Refusal> {
+    fn load_blob(&mut self, _: u64, _: RequestId, _: Bytes, _: BlobRef) -> Result<(), Refusal> {
         Ok(())
     }
 }
