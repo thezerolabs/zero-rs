@@ -157,6 +157,10 @@ struct Counts {
     full_flushes: u64,
     failed_full_flushes: u64,
     flush_waits: u64,
+    /// Flushes begun after their maker waited for other write-and-syncs.
+    flush_gathers: u64,
+    /// Of those, the ones begun when the wait ran out.
+    flush_gather_timeouts: u64,
     /// Failed flushes after which two or more partitions stopped at once.
     coupled: u64,
     stops: u64,
@@ -282,6 +286,8 @@ fn run(seed: u64, steps: u64) -> Result<Counts, String> {
     counts.full_flushes = stats.full_flushes;
     counts.failed_full_flushes = stats.failed_full_flushes;
     counts.flush_waits = stats.flush_waits;
+    counts.flush_gathers = stats.flush_gathers;
+    counts.flush_gather_timeouts = stats.flush_gather_timeouts;
     Ok(counts)
 }
 
@@ -303,6 +309,8 @@ fn partitions_that_share_full_flushes_keep_every_rule_through_failed_flushes_and
         sum.full_flushes += c.full_flushes;
         sum.failed_full_flushes += c.failed_full_flushes;
         sum.flush_waits += c.flush_waits;
+        sum.flush_gathers += c.flush_gathers;
+        sum.flush_gather_timeouts += c.flush_gather_timeouts;
         sum.coupled += c.coupled;
         sum.stops += c.stops;
         sum.crashes += c.crashes;
@@ -312,9 +320,11 @@ fn partitions_that_share_full_flushes_keep_every_rule_through_failed_flushes_and
         sum.kept += c.kept;
     }
     println!(
-        "{count} seeds of {steps} steps, {PARTITIONS} partitions each: {} full flushes for {} write-and-syncs, {} of them failed, {} of those stopped two partitions or more at once; {} stops, {} crashes, {} restarts; {} acknowledged commands found in their logs; {} records lost and {} kept that were not acknowledged",
+        "{count} seeds of {steps} steps, {PARTITIONS} partitions each: {} full flushes for {} write-and-syncs, {} of them begun after waiting for others, {} of those when the wait ran out; {} failed, {} of those stopped two partitions or more at once; {} stops, {} crashes, {} restarts; {} acknowledged commands found in their logs; {} records lost and {} kept that were not acknowledged",
         sum.full_flushes,
         sum.flush_waits,
+        sum.flush_gathers,
+        sum.flush_gather_timeouts,
         sum.failed_full_flushes,
         sum.coupled,
         sum.stops,
@@ -330,6 +340,10 @@ fn partitions_that_share_full_flushes_keep_every_rule_through_failed_flushes_and
     assert!(
         sum.full_flushes < sum.flush_waits,
         "the partitions never shared a flush"
+    );
+    assert!(
+        sum.flush_gathers > 0,
+        "no flush waited for the write-and-syncs on their way"
     );
     assert!(sum.failed_full_flushes > 0, "no flush failed");
     assert!(

@@ -92,7 +92,11 @@ pub struct StdOptions {
     /// otherwise). Each writes, syncs its own file with a plain `fsync`, and
     /// waits for a full flush (`F_FULLFSYNC`) that began after that, which
     /// the first of them to find none on its way makes for everyone
-    /// waiting. A flush that fails fails every write-and-sync it was made
+    /// waiting. Before it begins the flush, that one waits a little, a
+    /// quarter of the time a flush takes at most, for the write-and-syncs
+    /// still writing or syncing, and for those the last flush served to come
+    /// back with their next write, so that one flush serves them all
+    /// (DX0613). A flush that fails fails every write-and-sync it was made
     /// for, and every one that was on its way while it was made; so does a
     /// full sync of one of the files that fails (DX0607). Off by default.
     pub shared_full_flush: bool,
@@ -132,6 +136,13 @@ pub struct StdStats {
     /// Asynchronous write-and-syncs that waited for a shared full flush.
     /// Over `shared_flushes`, how many each flush served.
     pub shared_flush_waits: u64,
+    /// Shared full flushes whose maker first waited for other
+    /// write-and-syncs: those still writing or syncing, and those the last
+    /// flush served, to come back with their next write (DX0613).
+    pub shared_flush_gathers: u64,
+    /// Of `shared_flush_gathers`, those begun when the wait ran out, before
+    /// everyone it waited for had come.
+    pub shared_flush_gather_timeouts: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -145,6 +156,8 @@ pub(crate) struct Counters {
     pub(crate) direct_refused: AtomicU64,
     pub(crate) shared_flushes: AtomicU64,
     pub(crate) shared_flush_waits: AtomicU64,
+    pub(crate) shared_flush_gathers: AtomicU64,
+    pub(crate) shared_flush_gather_timeouts: AtomicU64,
 }
 
 impl Counters {
@@ -157,6 +170,8 @@ impl Counters {
             direct_refused: self.direct_refused.load(Relaxed),
             shared_flushes: self.shared_flushes.load(Relaxed),
             shared_flush_waits: self.shared_flush_waits.load(Relaxed),
+            shared_flush_gathers: self.shared_flush_gathers.load(Relaxed),
+            shared_flush_gather_timeouts: self.shared_flush_gather_timeouts.load(Relaxed),
         }
     }
 }
@@ -697,7 +712,7 @@ impl StdFile {
 
 /// Writes `data` at `offset`, hands it to the drive with a plain `fsync` of
 /// the file, and waits for a full flush of the device that began after
-/// that, made by this writer or another (DX0607).
+/// that, made by this writer or another (DX0607, DX0613).
 fn write_and_share(
     file: &fs::File,
     offset: u64,
@@ -706,16 +721,24 @@ fn write_and_share(
     counters: &Counters,
 ) -> io::Result<()> {
     // Taken before the write: a flush that fails from here on may have lost
-    // what this write hands to the drive.
+    // what this write hands to the drive. Until the writer waits for a flush
+    // with it, the writer is on its way, and the one about to make a flush
+    // waits for it a little; a write or sync that fails drops it.
     let ticket = device.coordinator.ticket();
     file.write_all_at(data, offset)?;
     os_sync(file)?;
     counters.shared_flush_waits.fetch_add(1, Relaxed);
-    let (made, result) = device.coordinator.flush(ticket, || device.full_flush(file));
-    if made {
+    let shared = device.coordinator.share(ticket, || device.full_flush(file));
+    if shared.made {
         counters.shared_flushes.fetch_add(1, Relaxed);
     }
-    result
+    if shared.gathered {
+        counters.shared_flush_gathers.fetch_add(1, Relaxed);
+    }
+    if shared.ran_out {
+        counters.shared_flush_gather_timeouts.fetch_add(1, Relaxed);
+    }
+    shared.result
 }
 
 impl File for StdFile {
@@ -1031,6 +1054,33 @@ mod tests {
         let stats = dir.stats();
         assert_eq!(stats.shared_flush_waits, 3);
         assert_eq!(stats.shared_flushes, 3);
+        drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_shared_full_flush_waits_a_while_for_a_write_and_sync_on_its_way() {
+        let root = temp_dir("shared-gather");
+        let dir = StdDir::open(&root, shared_opts(SyncMode::Full)).unwrap();
+        let device = dir.flush.clone().unwrap();
+        let bound = Duration::from_millis(40);
+        device.coordinator.set_bound(bound);
+        let mut f = dir.create("log").unwrap();
+        // Another write-and-sync of the device is on its way, and stays so:
+        // the flush waits for it until the wait runs out.
+        let other = device.coordinator.ticket();
+        let started = Instant::now();
+        write_sync(&mut *f, 0, vec![1; 100]).unwrap();
+        assert!(started.elapsed() >= bound);
+        drop(other);
+        // With none on its way, and the last flush having served one, the
+        // next flush begins at once.
+        write_sync(&mut *f, 100, vec![2; 100]).unwrap();
+        let stats = dir.stats();
+        assert_eq!(stats.shared_flush_waits, 2);
+        assert_eq!(stats.shared_flushes, 2);
+        assert_eq!(stats.shared_flush_gathers, 1);
+        assert_eq!(stats.shared_flush_gather_timeouts, 1);
         drop(f);
         fs::remove_dir_all(&root).unwrap();
     }

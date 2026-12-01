@@ -32,9 +32,11 @@
 //!   the asynchronous write-and-syncs of every file, as on macOS. The sync
 //!   of such a write hands it to the drive, which holds it in its cache;
 //!   it is on the medium once a full flush that began after that has
-//!   ended. A full flush that fails, or a full sync of a file that does,
-//!   leaves everything the drive held in doubt, and fails every
-//!   write-and-sync that was waiting for a flush or on its way to one.
+//!   ended. The write-and-sync about to begin a flush first waits a little
+//!   for the others, as the real one does. A full flush that fails, or a
+//!   full sync of a file that does, leaves everything the drive held in
+//!   doubt, and fails every write-and-sync that was waiting for a flush or
+//!   on its way to one.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -44,6 +46,7 @@ use zr_base::Rng;
 use zr_core::Nanos;
 
 use crate::clock::{Clock, SimClock};
+use crate::flush::{gather_bound, smoothed};
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
 /// The unit in which a write can be torn.
@@ -129,6 +132,11 @@ pub struct SimStats {
     /// Asynchronous write-and-syncs that waited for a shared full flush.
     /// Over `full_flushes`, how many each flush served.
     pub flush_waits: u64,
+    /// Shared full flushes that began after the write-and-sync about to
+    /// begin them waited for others (DX0613).
+    pub flush_gathers: u64,
+    /// Of `flush_gathers`, those that began when the wait ran out.
+    pub flush_gather_timeouts: u64,
 }
 
 enum Pend {
@@ -177,15 +185,27 @@ enum Stage {
 const FLUSH_FAILED: &str = "simulated full flush failure";
 
 /// The full flushes shared by the asynchronous write-and-syncs of every
-/// file of the disk (DX0608).
+/// file of the disk (DX0608, DX0613).
 #[derive(Default)]
 struct SharedFlush {
     on: bool,
     /// The flush on its way: when it ends, and the files whose
     /// write-and-syncs it was made for.
     running: Option<(Nanos, Vec<u64>)>,
-    /// The files whose write-and-syncs wait for the flush after it.
+    /// When the flush on its way began.
+    began: Nanos,
+    /// The files whose write-and-syncs wait for the next flush.
     next: Vec<u64>,
+    /// While no flush is on its way and the first write-and-sync of `next`
+    /// gathers the others for the next one: when it begins that flush at
+    /// the latest.
+    gathering: Option<Nanos>,
+    /// How many write-and-syncs the last flush to begin was made for, if
+    /// none has failed since.
+    last: usize,
+    /// How long a flush takes, smoothed over the last few; zero until one
+    /// has ended.
+    took: Nanos,
     /// Flushes begun so far.
     begun: u64,
     /// Flushes failed so far, with the full syncs of files that failed.
@@ -375,20 +395,19 @@ impl Disk {
 
     /// Runs what has happened by now on a disk that shares full flushes, in
     /// the order of time: the ends of the plain syncs of write-and-syncs on
-    /// their way, and the end of the flush on its way. A flush that ends at
-    /// the time a sync does ends first, so that the sync waits for the next.
+    /// their way, the end of the flush on its way, and the end of the wait
+    /// for the others before the next one, which never comes while a flush
+    /// is on its way. A flush that ends, or a wait that runs out, at the
+    /// time a sync ends comes first, so that the sync waits for the next
+    /// flush.
     fn catch_up(&mut self) {
         if !self.flush.on {
             return;
         }
         let now = self.clock.now();
         loop {
-            let flush_end = self
-                .flush
-                .running
-                .as_ref()
-                .map(|(at, _)| *at)
-                .filter(|at| *at <= now);
+            let flush_end = self.flush.running.as_ref().map(|(at, _)| *at);
+            let timed = flush_end.or(self.flush.gathering).filter(|at| *at <= now);
             let synced = self
                 .files
                 .iter()
@@ -398,12 +417,22 @@ impl Disk {
                     (syncing && op.ready_at <= now).then_some((op.ready_at, *id))
                 })
                 .min();
-            match (flush_end, synced) {
-                (Some(end), Some((at, _))) if end <= at => self.flush_ended(end),
-                (Some(end), None) => self.flush_ended(end),
+            match (timed, synced) {
+                (Some(t), Some((at, _))) if t <= at => self.timed(t),
+                (Some(t), None) => self.timed(t),
                 (_, Some((at, id))) => self.file_synced(id, at),
                 (None, None) => return,
             }
+        }
+    }
+
+    /// The flush on its way ends at `at`, or, if none is, the wait for the
+    /// others before the next one runs out.
+    fn timed(&mut self, at: Nanos) {
+        if self.flush.running.is_some() {
+            self.flush_ended(at);
+        } else {
+            self.gathering_ran_out(at);
         }
     }
 
@@ -427,6 +456,8 @@ impl Disk {
         if let Some(e) = error {
             self.sync_failed(id);
             self.finish(id, Err(e));
+            // It is no longer on its way.
+            self.check_gathered(at);
             return;
         }
         let begun = self.flush.begun;
@@ -437,17 +468,80 @@ impl Disk {
             shared.stage = Stage::Waiting;
         }
         self.stats.flush_waits += 1;
-        if self.flush.running.is_some() {
-            self.flush.next.push(id);
-        } else {
-            self.begin_flush(at, vec![id]);
+        self.flush.next.push(id);
+        if self.flush.running.is_none() {
+            if self.flush.gathering.is_some() {
+                self.check_gathered(at);
+            } else {
+                self.gather(at);
+            }
         }
+    }
+
+    /// With no flush on its way, the first write-and-sync of `next` is about
+    /// to begin the next one at `at`. It begins it at once if it has no one
+    /// to wait for; if not, it waits until it has, or until a quarter of the
+    /// time a flush takes has passed, as the real one does (DX0613).
+    fn gather(&mut self, at: Nanos) {
+        let bound = gather_bound(self.flush.took);
+        if bound == 0 || self.gathered() {
+            let next = std::mem::take(&mut self.flush.next);
+            self.begin_flush(at, next);
+        } else {
+            self.flush.gathering = Some(at + bound);
+        }
+    }
+
+    /// Whether the write-and-sync about to begin the next flush has everyone
+    /// it waits for: none with a ticket of now is still on its way, and as
+    /// many wait for the flush as the last one served.
+    fn gathered(&self) -> bool {
+        let failed = self.flush.failed;
+        let on_way = self
+            .files
+            .values()
+            .filter_map(|f| f.op.as_ref()?.shared.as_ref())
+            .filter(|shared| matches!(shared.stage, Stage::Syncing) && shared.ticket == failed)
+            .count();
+        on_way == 0 && self.flush.next.len() >= self.flush.last
+    }
+
+    /// While a write-and-sync gathers the others for the next flush, at
+    /// `at`, after one came or left: it begins the flush if it has everyone
+    /// it waits for, and gives up if no one waits for it any more.
+    fn check_gathered(&mut self, at: Nanos) {
+        if self.flush.gathering.is_none() {
+            return;
+        }
+        if self.flush.next.is_empty() {
+            self.flush.gathering = None;
+        } else if self.gathered() {
+            self.stats.flush_gathers += 1;
+            let next = std::mem::take(&mut self.flush.next);
+            self.begin_flush(at, next);
+        }
+    }
+
+    /// The wait for the others before the next flush ran out at `at`: the
+    /// flush begins for those that came.
+    fn gathering_ran_out(&mut self, at: Nanos) {
+        self.flush.gathering = None;
+        if self.flush.next.is_empty() {
+            return;
+        }
+        self.stats.flush_gathers += 1;
+        self.stats.flush_gather_timeouts += 1;
+        let next = std::mem::take(&mut self.flush.next);
+        self.begin_flush(at, next);
     }
 
     /// Begins a full flush at `at` for the write-and-syncs of `members`.
     fn begin_flush(&mut self, at: Nanos, members: Vec<u64>) {
         self.flush.begun += 1;
         self.stats.full_flushes += 1;
+        self.flush.gathering = None;
+        self.flush.last = members.len();
+        self.flush.began = at;
         let (lo, hi) = self.faults.flush_latency;
         let end = at + self.rng.range(lo.min(hi), hi.max(lo));
         self.flush.running = Some((end, members));
@@ -455,11 +549,13 @@ impl Disk {
 
     /// The flush on its way ended at `at`. If it went well, what the drive
     /// held before it began is on the medium, and its write-and-syncs have
-    /// succeeded. Then the next one begins, for those that wait for it.
+    /// succeeded. Then the first of those waiting for the next one is about
+    /// to begin it.
     fn flush_ended(&mut self, at: Nanos) {
         let Some((_, members)) = self.flush.running.take() else {
             return;
         };
+        self.flush.took = smoothed(self.flush.took, at - self.flush.began);
         let fails = if self.flush.fail_next > 0 {
             self.flush.fail_next -= 1;
             true
@@ -491,8 +587,7 @@ impl Disk {
             self.finish(id, Ok(()));
         }
         if !self.flush.next.is_empty() {
-            let next = std::mem::take(&mut self.flush.next);
-            self.begin_flush(at, next);
+            self.gather(at);
         }
     }
 
@@ -502,6 +597,10 @@ impl Disk {
     /// their plain sync ends.
     fn flush_failed(&mut self, waiting: impl IntoIterator<Item = u64>) {
         self.flush.failed += 1;
+        // Every write-and-sync waiting or on its way fails: none is waited
+        // for, and none comes back from the last flush.
+        self.flush.gathering = None;
+        self.flush.last = 0;
         for id in self.holding() {
             let f = self.files.get_mut(&id).expect("listed");
             let handed = std::mem::take(&mut f.handed);
@@ -781,6 +880,8 @@ impl Disk {
         self.files.retain(|id, _| live.contains(id));
         self.flush.running = None;
         self.flush.next.clear();
+        self.flush.gathering = None;
+        self.flush.last = 0;
         self.epoch += 1;
     }
 }
@@ -858,7 +959,11 @@ impl SimDisk {
     /// `StdOptions::shared_full_flush`. The plain sync of each hands its
     /// write to the drive, which holds it in its cache; it then waits for a
     /// full flush that began after that, which the first of them to find
-    /// none on its way begins for all those waiting. Each flush takes
+    /// none on its way begins for all those waiting. Before it begins it,
+    /// that one waits until no write-and-sync is still on its way and as
+    /// many wait as the last flush served, or until a quarter of the time a
+    /// flush takes has passed, as with `StdOptions::shared_full_flush`.
+    /// Each flush takes
     /// [`Faults::flush_latency`], and fails as [`Faults::flush_fail`] and
     /// [`SimDisk::fail_next_full_flushes`] say. When one ends well, what
     /// the drive held when it began is on the medium. When one fails, or a
@@ -1174,6 +1279,7 @@ impl Drop for SimFile {
             if let Some(f) = d.files.get_mut(&self.id) {
                 f.op = None;
             }
+            d.check_gathered(now);
         } else if now >= op.ready_at {
             d.settle(self.id, true);
         } else if let Some(f) = d.files.get_mut(&self.id) {
@@ -2004,6 +2110,95 @@ mod tests {
         for name in &NAMES[1..] {
             assert_eq!(disk.read_file("p", name).unwrap(), vec![2; 10]);
         }
+    }
+
+    /// Makes one shared full flush for the first of `files`, so that the
+    /// disk knows how long a flush takes, and returns at its end.
+    fn first_flush(files: &mut [Box<dyn File>], clock: &SimClock) {
+        files[0].begin_write_sync(0, vec![1; 10]).unwrap();
+        clock.advance(1_100);
+        outcome(&mut files[0]).unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_flush_waits_for_a_write_and_sync_still_syncing_and_covers_it_too() {
+        let (disk, clock) = shared(6);
+        let mut files = four(&disk);
+        first_flush(&mut files, &clock);
+        files[0].begin_write_sync(10, vec![1; 10]).unwrap();
+        clock.advance(50);
+        files[1].begin_write_sync(0, vec![2; 10]).unwrap();
+        // The first is synced at 1,200, while the second is still syncing:
+        // the flush waits for it, and begins when it is synced at 1,250.
+        clock.advance(1_050);
+        assert!(files[..2].iter_mut().all(|f| outcome(f).is_none()));
+        clock.advance(50);
+        for f in &mut files[..2] {
+            outcome(f).unwrap().unwrap();
+        }
+        let stats = disk.stats();
+        assert_eq!(stats.full_flushes, 2);
+        assert_eq!(stats.flush_waits, 3);
+        assert_eq!(stats.flush_gathers, 1);
+        assert_eq!(stats.flush_gather_timeouts, 0);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), vec![1; 20]);
+        assert_eq!(disk.read_file("p", "b").unwrap(), vec![2; 10]);
+    }
+
+    #[test]
+    fn the_wait_for_a_write_and_sync_still_syncing_runs_out_and_the_flush_does_not_cover_it() {
+        let (disk, clock) = shared(7);
+        let mut files = four(&disk);
+        first_flush(&mut files, &clock);
+        files[0].begin_write_sync(10, vec![1; 10]).unwrap();
+        clock.advance(50);
+        let faults = disk.faults();
+        disk.set_faults(Faults {
+            latency: (1_000, 1_000),
+            ..faults
+        });
+        files[1].begin_write_sync(0, vec![2; 10]).unwrap();
+        // The first is synced at 1,200; the flush waits a quarter of the
+        // 1,000 a flush takes for the second, and begins at 1,450 without
+        // it. The second is synced at 2,150, and waits for the next flush.
+        clock.advance(1_300);
+        outcome(&mut files[0]).unwrap().unwrap();
+        assert!(outcome(&mut files[1]).is_none());
+        let stats = disk.stats();
+        assert_eq!(stats.full_flushes, 3);
+        assert_eq!(stats.flush_gathers, 1);
+        assert_eq!(stats.flush_gather_timeouts, 1);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), vec![1; 20]);
+        assert_eq!(disk.read_file("p", "b").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_write_and_sync_whose_handle_goes_is_no_longer_waited_for() {
+        let (disk, clock) = shared(8);
+        let mut files = four(&disk);
+        first_flush(&mut files, &clock);
+        files[0].begin_write_sync(10, vec![1; 10]).unwrap();
+        clock.advance(50);
+        let faults = disk.faults();
+        disk.set_faults(Faults {
+            latency: (1_000, 1_000),
+            ..faults
+        });
+        files[1].begin_write_sync(0, vec![2; 10]).unwrap();
+        // The first is synced at 1,200 and the flush waits for the second,
+        // whose handle goes at 1,300: the flush begins then.
+        clock.advance(150);
+        drop(files.remove(1));
+        clock.advance(999);
+        assert!(outcome(&mut files[0]).is_none());
+        clock.advance(1);
+        outcome(&mut files[0]).unwrap().unwrap();
+        let stats = disk.stats();
+        assert_eq!(stats.full_flushes, 2);
+        assert_eq!(stats.flush_gathers, 1);
+        assert_eq!(stats.flush_gather_timeouts, 0);
     }
 
     #[test]
