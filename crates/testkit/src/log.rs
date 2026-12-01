@@ -567,7 +567,231 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use zr_base::crc32c;
+    use zr_io::{Dir, Faults, File, SimClock, SimDisk};
+
     use super::*;
+
+    /// The one file of a [`NeverSyncs`] log.
+    const FILE: &str = "records";
+    /// The bytes before each payload: its position, its length and the
+    /// checksum of the three together.
+    const HEADER: usize = 16;
+
+    /// The records of a file of a [`NeverSyncs`] log, as far as they are
+    /// whole and in order, and the offset after the last of them.
+    fn whole_records(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
+        let mut records = Vec::new();
+        let mut at = 0;
+        while bytes.len() - at >= HEADER {
+            let lsn = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().expect("4 bytes"));
+            let sum = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("4 bytes"));
+            let end = at + HEADER + len as usize;
+            if lsn != records.len() as u64 + 1 || end > bytes.len() {
+                break;
+            }
+            let payload = &bytes[at + HEADER..end];
+            if sum != checksum(lsn, payload) {
+                break;
+            }
+            records.push(payload);
+            at = end;
+        }
+        (records, at)
+    }
+
+    fn checksum(lsn: u64, payload: &[u8]) -> u32 {
+        let mut covered = Vec::with_capacity(12 + payload.len());
+        covered.extend_from_slice(&lsn.to_le_bytes());
+        covered.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        covered.extend_from_slice(payload);
+        crc32c(&covered)
+    }
+
+    fn content(file: &dyn File) -> Vec<u8> {
+        let mut bytes = vec![0; file.len().expect("the length of the file") as usize];
+        let n = file.read_at(0, &mut bytes).expect("reading the file");
+        bytes.truncate(n);
+        bytes
+    }
+
+    /// A log that does everything a log should but one thing: it never
+    /// syncs. Each record goes into one file with its position, its length
+    /// and a checksum, in one write for a batch, and the append is reported
+    /// durable as soon as that write has reached the cache. Opening it cuts
+    /// off whatever does not read back whole.
+    struct NeverSyncs {
+        dir: Arc<dyn Dir>,
+        file: Box<dyn File>,
+        /// Where the next batch is written.
+        end: u64,
+        last: Arc<AtomicU64>,
+        /// The records and the bytes of the batch in flight.
+        flying: Option<(u64, u64)>,
+    }
+
+    impl NeverSyncs {
+        fn open(dir: Arc<dyn Dir>) -> NeverSyncs {
+            let mut file = if dir.exists(FILE).expect("looking for the file") {
+                dir.open(FILE).expect("opening the file")
+            } else {
+                dir.create(FILE).expect("creating the file")
+            };
+            let bytes = content(file.as_ref());
+            let (records, end) = whole_records(&bytes);
+            let last = records.len() as u64;
+            file.set_len(end as u64).expect("cutting off the tail");
+            NeverSyncs {
+                dir,
+                file,
+                end: end as u64,
+                last: Arc::new(AtomicU64::new(last)),
+                flying: None,
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity, reason = "the visitor of LogReader::read")]
+    fn visit_file(
+        dir: &dyn Dir,
+        from: Lsn,
+        upto: u64,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let file = dir.open(FILE).map_err(LogError::Io)?;
+        let bytes = content(file.as_ref());
+        let (records, _) = whole_records(&bytes);
+        let mut at = from.0;
+        while at <= upto {
+            let Some(payload) = at.checked_sub(1).and_then(|i| records.get(i as usize)) else {
+                return Err(LogError::Corrupt {
+                    lsn: Lsn(at),
+                    detail: "the file ends before its durable records".into(),
+                });
+            };
+            visit(Lsn(at), payload)?;
+            at += 1;
+        }
+        Ok(Lsn(at))
+    }
+
+    impl Log for NeverSyncs {
+        fn last(&self) -> Lsn {
+            Lsn(self.last.load(Ordering::Acquire))
+        }
+
+        fn first(&self) -> Lsn {
+            Lsn(1)
+        }
+
+        fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+            if self.flying.is_some() {
+                return Err(LogError::Busy);
+            }
+            let mut bytes = Vec::new();
+            let mut lsn = self.last().0;
+            for payload in records.iter() {
+                lsn += 1;
+                bytes.extend_from_slice(&lsn.to_le_bytes());
+                bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&checksum(lsn, payload).to_le_bytes());
+                bytes.extend_from_slice(payload);
+            }
+            self.file.write_at(self.end, &bytes).map_err(LogError::Io)?;
+            self.flying = Some((records.len() as u64, bytes.len() as u64));
+            Ok(())
+        }
+
+        fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+            let (records, bytes) = self.flying.take()?;
+            self.end += bytes;
+            let last = self.last.fetch_add(records, Ordering::AcqRel) + records;
+            Some(Ok(Lsn(last)))
+        }
+
+        fn replay(
+            &mut self,
+            from: Lsn,
+            visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<(), LogError> {
+            let last = self.last();
+            if from.0 > last.0 + 1 {
+                return Err(LogError::OutOfRange(from));
+            }
+            visit_file(self.dir.as_ref(), from, last.0, visit).map(|_| ())
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+
+        fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+            Ok(Box::new(NeverSyncsReader {
+                dir: self.dir.clone(),
+                last: self.last.clone(),
+            }))
+        }
+    }
+
+    struct NeverSyncsReader {
+        dir: Arc<dyn Dir>,
+        last: Arc<AtomicU64>,
+    }
+
+    impl LogReader for NeverSyncsReader {
+        fn last(&self) -> Lsn {
+            Lsn(self.last.load(Ordering::Acquire))
+        }
+
+        fn read(
+            &mut self,
+            from: Lsn,
+            max: usize,
+            visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        ) -> Result<Lsn, LogError> {
+            let last = self.last().0;
+            if from.0 > last {
+                return Ok(from);
+            }
+            let upto = last.min(from.0.saturating_add(max as u64).saturating_sub(1));
+            visit_file(self.dir.as_ref(), from, upto, visit)
+        }
+
+        fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    /// A disk on which nothing that was not synced survives a crash.
+    fn harsh_disk(seed: u64) -> SimDisk {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        disk
+    }
+
+    #[test]
+    fn a_log_that_never_syncs_passes_the_suite_and_loses_everything_in_a_crash() {
+        let disk = harsh_disk(3);
+        check_log(&mut || Box::new(NeverSyncs::open(disk.dir("log"))));
+        let reported = NeverSyncs::open(disk.dir("log")).last();
+        assert!(
+            reported >= Lsn(400),
+            "the suite was told that {reported} records are durable"
+        );
+        disk.crash();
+        assert_eq!(
+            NeverSyncs::open(disk.dir("log")).last(),
+            Lsn::ZERO,
+            "none of them is left after a crash"
+        );
+    }
 
     #[test]
     fn the_memory_log_passes_the_suite() {
