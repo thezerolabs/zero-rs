@@ -31,7 +31,9 @@
 //!
 //! Each run ends with what the storage did and how the partitions slept,
 //! counted from the start, so that a comparison can see that its options
-//! took effect.
+//! took effect. With `--dir`, each loop of `closed` and `open` is followed
+//! by what the storage did during that loop alone: its write-and-syncs, and
+//! the shared full flushes made for them, with how many each served.
 //!
 //! `h3` is run only when it is asked for: `all` leaves it out.
 //!
@@ -47,7 +49,7 @@ use std::time::Duration;
 
 use zero_rs_bench::{Args, Caller, closed_loop, h3, network, open_loop};
 use zr_base::alloc::Counting;
-use zr_io::{RingSetup, StdDir, StdOptions, SyncMode};
+use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
 use zr_runtime::{DirStorage, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
@@ -123,13 +125,19 @@ fn main() {
     if what == "closed" || what == "all" {
         let threads = args.num("threads", 4);
         let depth = args.num("depth", 64);
+        let before = stats(dir.as_deref());
         println!("{}", closed_loop(&handle, threads, depth, keys, duration));
+        storage_in_loop(dir.as_deref(), before);
+        let before = stats(dir.as_deref());
         println!("{}", closed_loop(&handle, 1, 1, keys, duration));
+        storage_in_loop(dir.as_deref(), before);
     }
     if what == "open" || what == "all" {
         let rate = args.num("rate", 100_000);
         let senders = args.num("senders", 2);
+        let before = stats(dir.as_deref());
         println!("{}", open_loop(&handle, rate, keys, duration, senders));
+        storage_in_loop(dir.as_deref(), before);
     }
     if what == "allocs" || what == "all" {
         let mut caller = Caller::new(&handle, 64, keys);
@@ -180,7 +188,7 @@ fn main() {
     if let Some(dir) = &dir {
         let s = dir.stats();
         println!(
-            "storage: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs",
+            "storage: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out",
             s.direct_writes,
             s.paired_writes,
             s.thread_writes,
@@ -191,6 +199,8 @@ fn main() {
             s.rings[RingSetup::Deferred as usize],
             s.shared_flushes,
             s.shared_flush_waits,
+            s.shared_flush_gathers,
+            s.shared_flush_gather_timeouts,
         );
     }
     let mut sleeps = Sleeps::default();
@@ -207,6 +217,34 @@ fn main() {
     );
     drop(handle);
     runtime.shutdown();
+}
+
+/// What the storage has done so far, if the log is on disk.
+fn stats(dir: Option<&StdDir>) -> StdStats {
+    dir.map(StdDir::stats).unwrap_or_default()
+}
+
+/// Prints what the storage did during one loop, from `before` on: its
+/// write-and-syncs, and the full flushes shared between them.
+fn storage_in_loop(dir: Option<&StdDir>, before: StdStats) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let after = dir.stats();
+    let writes = (after.direct_writes + after.paired_writes + after.thread_writes)
+        - (before.direct_writes + before.paired_writes + before.thread_writes);
+    let flushes = after.shared_flushes - before.shared_flushes;
+    if flushes == 0 {
+        println!("  storage in this loop: {writes} write-and-syncs");
+        return;
+    }
+    let waits = after.shared_flush_waits - before.shared_flush_waits;
+    println!(
+        "  storage in this loop: {writes} write-and-syncs; {flushes} shared full flushes for {waits} of them, {:.2} each, {} after waiting for others, {} until the wait ran out",
+        waits as f64 / flushes as f64,
+        after.shared_flush_gathers - before.shared_flush_gathers,
+        after.shared_flush_gather_timeouts - before.shared_flush_gather_timeouts,
+    );
 }
 
 /// How a switch is written on the command line.
