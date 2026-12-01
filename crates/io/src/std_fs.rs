@@ -438,17 +438,34 @@ fn os_sync(file: &fs::File) -> io::Result<()> {
 
 fn sync_dir(path: &Path, mode: SyncMode) -> io::Result<()> {
     let dir = fs::File::open(path)?;
-    if mode == SyncMode::Full && dir.sync_all().is_ok() {
+    sync_dir_with(
+        mode,
+        || dir.sync_all(),
+        || {
+            // SAFETY: `fsync` takes a file descriptor, which is valid for as
+            // long as `dir` is borrowed, and touches no memory of ours.
+            if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+    )
+}
+
+/// Syncs a directory with the two syncs there are for it: `full`, which asks
+/// the device to flush its cache too, and `plain`, which does not.
+fn sync_dir_with(
+    mode: SyncMode,
+    full: impl FnOnce() -> io::Result<()>,
+    plain: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if mode == SyncMode::Full && full().is_ok() {
         return Ok(());
     }
     // Some systems refuse a full flush on a directory; a plain fsync is what
     // they offer for it.
-    // SAFETY: as in `os_sync`.
-    if unsafe { libc::fsync(dir.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    plain()
 }
 
 impl Dir for StdDir {
@@ -1173,6 +1190,105 @@ mod tests {
             3 * (1 << 20) + 17,
             "left untouched"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn os_error(code: i32) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(code))
+    }
+
+    /// Syncs a directory whose full sync gives `full` and whose plain sync
+    /// gives `plain`, and says what came of it and how often each was made.
+    fn dir_syncs(
+        mode: SyncMode,
+        full: io::Result<()>,
+        plain: io::Result<()>,
+    ) -> (io::Result<()>, u32, u32) {
+        let (mut fulls, mut plains) = (0, 0);
+        let result = sync_dir_with(
+            mode,
+            || {
+                fulls += 1;
+                full
+            },
+            || {
+                plains += 1;
+                plain
+            },
+        );
+        (result, fulls, plains)
+    }
+
+    #[test]
+    fn a_full_sync_of_a_directory_that_fails_is_the_failure_and_nothing_syncs_it_again() {
+        for code in [
+            libc::EIO,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EROFS,
+            libc::EBADF,
+            libc::ENOMEM,
+        ] {
+            let (result, fulls, plains) = dir_syncs(SyncMode::Full, os_error(code), Ok(()));
+            assert_eq!(
+                result.map_err(|e| e.raw_os_error()),
+                Err(Some(code)),
+                "the error of the full sync is what the caller gets"
+            );
+            assert_eq!(
+                (fulls, plains),
+                (1, 0),
+                "error {code}: the descriptor is not synced again"
+            );
+        }
+        // An error without a number of the system's says nothing of a
+        // refusal either.
+        let (result, fulls, plains) =
+            dir_syncs(SyncMode::Full, Err(io::Error::other("failed")), Ok(()));
+        assert!(result.is_err());
+        assert_eq!((fulls, plains), (1, 0));
+    }
+
+    #[test]
+    fn a_full_flush_the_system_refuses_for_a_directory_gives_way_to_a_plain_sync() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::ENOTTY] {
+            let (result, fulls, plains) = dir_syncs(SyncMode::Full, os_error(code), Ok(()));
+            result.unwrap();
+            assert_eq!((fulls, plains), (1, 1), "error {code}");
+            // What the plain sync says is then what the caller gets.
+            let (result, fulls, plains) =
+                dir_syncs(SyncMode::Full, os_error(code), os_error(libc::EIO));
+            assert_eq!(result.map_err(|e| e.raw_os_error()), Err(Some(libc::EIO)));
+            assert_eq!((fulls, plains), (1, 1), "error {code}");
+        }
+    }
+
+    #[test]
+    fn a_full_sync_of_a_directory_that_succeeds_is_its_only_sync() {
+        let (result, fulls, plains) = dir_syncs(SyncMode::Full, Ok(()), os_error(libc::EIO));
+        result.unwrap();
+        assert_eq!((fulls, plains), (1, 0));
+    }
+
+    #[test]
+    fn without_a_full_flush_a_directory_gets_the_plain_sync_alone() {
+        let (result, fulls, plains) = dir_syncs(SyncMode::Os, os_error(libc::EIO), Ok(()));
+        result.unwrap();
+        assert_eq!((fulls, plains), (0, 1));
+        let (result, fulls, plains) = dir_syncs(SyncMode::Os, Ok(()), os_error(libc::EIO));
+        assert_eq!(result.map_err(|e| e.raw_os_error()), Err(Some(libc::EIO)));
+        assert_eq!((fulls, plains), (0, 1));
+    }
+
+    #[test]
+    fn a_directory_syncs_in_both_modes_and_one_that_is_not_there_does_not() {
+        let root = temp_dir("dirsync");
+        fs::create_dir_all(&root).unwrap();
+        drop(fs::File::create(root.join("a")).unwrap());
+        sync_dir(&root, SyncMode::Full).unwrap();
+        sync_dir(&root, SyncMode::Os).unwrap();
+        let missing = sync_dir(&root.join("missing"), SyncMode::Full);
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
         fs::remove_dir_all(&root).unwrap();
     }
 }
