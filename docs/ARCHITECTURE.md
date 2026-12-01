@@ -114,9 +114,11 @@ A key is routed to its partition by a hash. The number of partitions is
 recorded on disk and cannot change (D86).
 
 Embedded callers use a `Handle`. Each request returns a `Call`, which is a
-future and also has a blocking `wait` (D80). Subscriptions are bounded
-buffers. A subscriber that falls behind is told `Lagged`, with the position
-to resume from (D71, D81).
+future and also has a blocking `wait` (D80). Once a call is over, its reply
+slot is kept by the thread it ended on for that thread's next call, so a
+call allocates nothing once the thread is warm (DX0106). Subscriptions are
+bounded buffers. A subscriber that falls behind is told `Lagged`, with the
+position to resume from (D71, D81).
 
 A server uses **edge ports** instead. An edge port is a pair of bounded
 queues between one edge thread and every partition. It is sized so that an
