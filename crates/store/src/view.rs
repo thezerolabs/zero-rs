@@ -96,6 +96,22 @@
 //! value into the buffer the map holds, when it fits; only a key that is
 //! new is given buffers of its own.
 //!
+//! # Reading
+//!
+//! `get` copies the value under the read lock. `scan` copies the entries
+//! it is to visit a page at a time. Under the read lock it copies entries
+//! in key order until they come to [`ViewConfig::scan_page_bytes`], one at
+//! least; it lets the lock go, calls the visitor with each entry of the
+//! page, and takes the lock again to go on from the key after the last
+//! one. The visitor never runs under the lock: no commit waits for it,
+//! however long it takes, and it may read the view it is scanning.
+//!
+//! A page is the view as it was at one moment, between two commits. A scan
+//! of more than one page is not: a batch committed while the visitor works
+//! through a page shows in the pages after it and not in those before. A
+//! scan still visits keys in ascending order, each once at most, and every
+//! entry it visits was durable when it was copied.
+//!
 //! # Compaction
 //!
 //! Before a commit appends its record, it checks the journal. If the
@@ -215,6 +231,13 @@ pub struct ViewConfig {
     /// plus its key and value. Default 2. With 0, `compact_min_bytes` alone
     /// decides.
     pub compact_ratio: u32,
+    /// The most a scan copies out of the map at a time, where an entry
+    /// counts as 8 bytes plus its key and value; an entry larger than this
+    /// is copied on its own. The visitor is called between the copies and
+    /// never under the store's lock, and a scan whose entries fit in one
+    /// page sees the view as it was at one moment: see the module
+    /// documentation. Default 64 KiB. With 0, every page is one entry.
+    pub scan_page_bytes: usize,
 }
 
 impl Default for ViewConfig {
@@ -225,6 +248,7 @@ impl Default for ViewConfig {
             max_batch_bytes: 64 * 1024 * 1024,
             compact_min_bytes: 1024 * 1024,
             compact_ratio: 2,
+            scan_page_bytes: 64 * 1024,
         }
     }
 }
@@ -280,6 +304,17 @@ struct State {
     live_bytes: u64,
 }
 
+/// Entries copied out of the map, for a scan to visit outside the lock.
+#[derive(Default)]
+struct Page {
+    /// The keys and values, one after the other.
+    bytes: Vec<u8>,
+    /// The length of each entry's key and of its value.
+    lens: Vec<(usize, usize)>,
+    /// The sum of [`entry_size`] over the entries.
+    size: u64,
+}
+
 impl State {
     /// Puts `value` under `key`. For a key that is already there the value
     /// is copied into the buffer the map holds, when it fits and fills at
@@ -309,13 +344,34 @@ impl State {
         }
     }
 
-    fn scan(&self, prefix: &[u8], visit: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
-        let from = (Bound::Included(prefix), Bound::Unbounded);
-        for (key, value) in self.entries.range::<[u8], _>(from) {
-            if !key.starts_with(prefix) || !visit(key, value) {
+    /// Replaces the content of `page` with the next entries whose keys
+    /// start with `prefix`, in key order: from the first of them, or from
+    /// the one after `after`, a key with that prefix. Entries are taken
+    /// until one more would take the page over `limit` bytes, counted by
+    /// [`entry_size`], and one is taken in any case. Returns whether an
+    /// entry with the prefix follows the last one taken.
+    fn page(&self, prefix: &[u8], after: Option<&[u8]>, limit: u64, page: &mut Page) -> bool {
+        page.bytes.clear();
+        page.lens.clear();
+        page.size = 0;
+        let from = match after {
+            Some(key) => Bound::Excluded(key),
+            None => Bound::Included(prefix),
+        };
+        for (key, value) in self.entries.range::<[u8], _>((from, Bound::Unbounded)) {
+            if !key.starts_with(prefix) {
                 break;
             }
+            let size = entry_size(key.len(), value.len());
+            if !page.lens.is_empty() && page.size.saturating_add(size) > limit {
+                return true;
+            }
+            page.bytes.extend_from_slice(key);
+            page.bytes.extend_from_slice(value);
+            page.lens.push((key.len(), value.len()));
+            page.size += size;
         }
+        false
     }
 }
 
@@ -332,6 +388,42 @@ fn write(state: &RwLock<State>) -> RwLockWriteGuard<'_, State> {
     state
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Calls `visit` with the entries of `state` whose keys start with
+/// `prefix`, in key order, until it returns `false`. The entries are
+/// copied under the read lock a page of at most `limit` bytes at a time,
+/// and `visit` is called outside the lock: see the module documentation.
+fn scan_pages(
+    state: &RwLock<State>,
+    limit: usize,
+    prefix: &[u8],
+    visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+) {
+    let mut page = Page::default();
+    // The last key visited, once a page has been visited.
+    let mut last = Vec::new();
+    let mut started = false;
+    loop {
+        let after = started.then_some(&last[..]);
+        let more = read(state).page(prefix, after, limit as u64, &mut page);
+        let mut at = 0;
+        let mut last_key = 0..0;
+        for &(key_len, value_len) in &page.lens {
+            let value_at = at + key_len;
+            last_key = at..value_at;
+            at = value_at + value_len;
+            if !visit(&page.bytes[last_key.clone()], &page.bytes[value_at..at]) {
+                return;
+            }
+        }
+        if !more {
+            return;
+        }
+        last.clear();
+        last.extend_from_slice(&page.bytes[last_key]);
+        started = true;
+    }
 }
 
 fn journal_header(generation: u64) -> [u8; JOURNAL_HEADER] {
@@ -1026,28 +1118,35 @@ impl ViewStore for FileViewStore {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        read(&self.state).scan(prefix, visit);
+        scan_pages(&self.state, self.config.scan_page_bytes, prefix, visit);
         Ok(())
     }
 
     /// A reader that shares the store's map. It answers from the batches
     /// known to be durable, also while a commit writes, syncs or compacts,
-    /// and after the store has failed or been dropped.
+    /// and after the store has failed or been dropped. Its scans go a page
+    /// at a time, as the store's own do.
     fn reader(&self) -> Option<Arc<dyn ViewReader>> {
-        Some(Arc::new(FileViewReader(self.state.clone())))
+        Some(Arc::new(FileViewReader {
+            state: self.state.clone(),
+            scan_page_bytes: self.config.scan_page_bytes,
+        }))
     }
 }
 
 /// Reads a [`FileViewStore`] from other threads.
-struct FileViewReader(Shared);
+struct FileViewReader {
+    state: Shared,
+    scan_page_bytes: usize,
+}
 
 impl ViewReader for FileViewReader {
     fn checkpoint(&self) -> Lsn {
-        Lsn(read(&self.0).checkpoint)
+        Lsn(read(&self.state).checkpoint)
     }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(read(&self.0).entries.get(key).cloned())
+        Ok(read(&self.state).entries.get(key).cloned())
     }
 
     fn scan(
@@ -1055,7 +1154,7 @@ impl ViewReader for FileViewReader {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        read(&self.0).scan(prefix, visit);
+        scan_pages(&self.state, self.scan_page_bytes, prefix, visit);
         Ok(())
     }
 }
@@ -1766,6 +1865,135 @@ mod tests {
         );
         assert_eq!(store.checkpoint(), Lsn(2));
         assert_eq!(entries(&store), pairs(&[("a", "1"), ("c", "3")]));
+    }
+
+    fn paged(scan_page_bytes: usize) -> ViewConfig {
+        ViewConfig {
+            scan_page_bytes,
+            ..ViewConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_page_holds_one_entry_at_least_and_stops_at_its_limit() {
+        let mut state = State::default();
+        // They count for 11, 9, 19 and 10 bytes.
+        for (key, value) in [("a", "12"), ("b", ""), ("c", "1234567890"), ("d", "1")] {
+            state.put(key.as_bytes(), value.as_bytes());
+        }
+        let mut page = Page::default();
+        assert!(state.page(b"", None, 20, &mut page));
+        assert_eq!(page.lens, vec![(1, 2), (1, 0)]);
+        assert_eq!(page.bytes, b"a12b");
+        assert_eq!(page.size, 20);
+        // An entry over the limit is taken alone.
+        assert!(state.page(b"", Some(b"b".as_slice()), 5, &mut page));
+        assert_eq!(page.lens, vec![(1, 10)]);
+        assert_eq!(page.bytes, b"c1234567890");
+        assert!(!state.page(b"", Some(b"c".as_slice()), 5, &mut page));
+        assert_eq!(page.bytes, b"d1");
+        assert!(!state.page(b"", Some(b"d".as_slice()), 5, &mut page));
+        assert!(page.lens.is_empty() && page.bytes.is_empty() && page.size == 0);
+        // Only keys with the prefix are taken.
+        assert!(!state.page(b"b", None, 1000, &mut page));
+        assert_eq!(page.bytes, b"b");
+        assert!(!state.page(b"bb", None, 1000, &mut page));
+        assert!(page.lens.is_empty());
+    }
+
+    #[test]
+    fn a_scan_visits_every_entry_once_in_key_order_whatever_the_size_of_a_page() {
+        for page in [0, 1, 9, 10, 25, 100, 1000, usize::MAX] {
+            let disk = disk();
+            let mut store = FileViewStore::open(disk.dir("v"), paged(page)).unwrap();
+            let reader = store.reader().expect("a file view store has a reader");
+            let mut batch = ViewBatch::new();
+            let mut expected = Vec::new();
+            for i in 0..40usize {
+                let key = format!("{}/{i:02}", ["a", "b", "c"][i % 3]);
+                let value = "x".repeat(i * 7 % 23);
+                batch.put(key.clone(), value.clone());
+                expected.push((key, value));
+            }
+            expected.sort();
+            store.commit(&batch, Lsn(1)).unwrap();
+            assert_eq!(entries(&store), expected, "pages of {page} bytes");
+            assert_eq!(read_back(&*reader), (Lsn(1), expected.clone()));
+
+            let with_b: Vec<_> = expected
+                .iter()
+                .filter(|(key, _)| key.starts_with("b/"))
+                .cloned()
+                .collect();
+            let mut found = Vec::new();
+            reader
+                .scan(b"b/", &mut |key, value| {
+                    found.push((
+                        String::from_utf8(key.to_vec()).unwrap(),
+                        String::from_utf8(value.to_vec()).unwrap(),
+                    ));
+                    true
+                })
+                .unwrap();
+            assert_eq!(found, with_b, "pages of {page} bytes");
+
+            // A visitor that says stop is not called again.
+            for stop in 1..=expected.len() {
+                let mut visited = 0;
+                store
+                    .scan(b"", &mut |_, _| {
+                        visited += 1;
+                        visited < stop
+                    })
+                    .unwrap();
+                assert_eq!(visited, stop, "pages of {page} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scan_of_several_pages_shows_a_batch_committed_meanwhile_in_its_later_pages() {
+        let disk = disk();
+        // Every page holds one entry.
+        let mut store = FileViewStore::open(disk.dir("v"), paged(0)).unwrap();
+        store
+            .commit(
+                &batch(&[("a", "1"), ("b", "1"), ("c", "1"), ("e", "1")], &[]),
+                Lsn(1),
+            )
+            .unwrap();
+        let reader = store.reader().expect("a file view store has a reader");
+        let mut seen = Vec::new();
+        reader
+            .scan(b"", &mut |key, value| {
+                // The visitor is not under the lock: it can read the view it
+                // is scanning, and a commit made meanwhile does not wait.
+                assert_eq!(reader.get(key).unwrap().as_deref(), Some(value));
+                if key == b"b" {
+                    store
+                        .commit(
+                            &batch(&[("a", "2"), ("d", "2"), ("e", "2")], &["c"]),
+                            Lsn(2),
+                        )
+                        .unwrap();
+                }
+                seen.push((
+                    String::from_utf8(key.to_vec()).unwrap(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                ));
+                true
+            })
+            .unwrap();
+        // What was visited before the batch is as it was, and what comes
+        // after it in key order is as the batch left it.
+        assert_eq!(
+            seen,
+            pairs(&[("a", "1"), ("b", "1"), ("d", "2"), ("e", "2")])
+        );
+        assert_eq!(
+            entries(&store),
+            pairs(&[("a", "2"), ("b", "1"), ("d", "2"), ("e", "2")])
+        );
     }
 
     #[test]

@@ -2010,6 +2010,7 @@ fn view_store(input: &mut Input<'_>, given: usize) {
         max_batch_bytes: 2048,
         compact_min_bytes: 64u64 << input.below(6),
         compact_ratio: input.below(4) as u32,
+        ..ViewConfig::default()
     };
     let mut store =
         FileViewStore::open(disk.dir("view"), config.clone()).expect("a new view store opens");
