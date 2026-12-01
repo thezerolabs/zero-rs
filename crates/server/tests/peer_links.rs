@@ -289,6 +289,123 @@ fn messages_go_both_ways_in_order_over_tls_links() {
     assert_eq!((b.connects, b.failed, b.refused), (1, 0, 0), "{b:?}");
 }
 
+/// A message of the cluster from replica `from`, made `len` bytes long
+/// with bytes that change from place to place, so that a byte lost, added
+/// or moved shows.
+fn long_message(from: u16, n: u64, len: usize) -> Bytes {
+    let mut out = message(from, n).to_vec();
+    let mut x = (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.push(x as u8);
+    }
+    Bytes::from(out)
+}
+
+/// Checks that the messages `got` are those `sent`, naming the first
+/// message and byte that differ rather than printing megabytes.
+fn assert_same(got: &[Bytes], sent: &[Bytes]) {
+    assert_eq!(got.len(), sent.len());
+    for (n, (got, sent)) in got.iter().zip(sent).enumerate() {
+        assert_eq!(got.len(), sent.len(), "the length of message {n}");
+        let differs = got.iter().zip(sent.iter()).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "the first byte that differs in message {n}");
+    }
+}
+
+#[test]
+fn messages_longer_than_a_tls_record_arrive_whole_both_ways() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (la, ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    // A record of TLS carries 16 KiB, rustls takes up to 64 KiB of a write
+    // at a time, and a sender gathers up to 256 KiB to write at once: the
+    // lengths fall on either side of each, up to 3 MiB.
+    let lengths = [
+        (16 << 10) - 1,
+        (16 << 10) + 1,
+        (64 << 10) + 3,
+        (256 << 10) + 5,
+        1 << 20,
+        3 << 20,
+    ];
+    let there: Vec<Bytes> = lengths
+        .iter()
+        .zip(1..)
+        .map(|(&len, n)| long_message(0, n, len))
+        .collect();
+    let back: Vec<Bytes> = lengths
+        .iter()
+        .rev()
+        .zip(1..)
+        .map(|(&len, n)| long_message(1, n, len))
+        .collect();
+    for message in &there {
+        assert!(la.send(1, message.clone()));
+    }
+    for message in &back {
+        assert!(lb.send(0, message.clone()));
+    }
+    wait_for(|| cb.count() == there.len() && ca.count() == back.len());
+    assert_same(&cb.got(), &there);
+    assert_same(&ca.got(), &back);
+    la.stop();
+    lb.stop();
+    let (a, b) = (la.stats(), lb.stats());
+    assert_eq!(
+        (a.sent, a.received, a.dropped, a.refused),
+        (6, 6, 0, 0),
+        "{a:?}"
+    );
+    assert_eq!(
+        (b.sent, b.received, b.dropped, b.refused),
+        (6, 6, 0, 0),
+        "{b:?}"
+    );
+    assert_eq!((a.connects, a.failed), (1, 0), "{a:?}");
+    assert_eq!((b.connects, b.failed), (1, 0), "{b:?}");
+}
+
+#[test]
+fn a_peer_that_renews_its_keys_on_a_link_is_still_heard() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let replica_0 = client(&ours, Some(ours.issue(&[NAMES[0]])));
+    let (said, mut conn) = intrude(
+        lb.local_addr(),
+        replica_0,
+        NAMES[1],
+        0,
+        &frame(&[message(0, 1)]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| cb.count() == 1);
+    // TLS 1.3 renews the keys of a connection with a key update, which
+    // rustls sends of itself before a key has carried too many records:
+    // here one before each message...
+    for v in 2..=4 {
+        conn.conn.refresh_traffic_keys().unwrap();
+        conn.write_all(&frame(&[message(0, v)])).unwrap();
+        conn.flush().unwrap();
+    }
+    // ...and two with nothing between them.
+    conn.conn.refresh_traffic_keys().unwrap();
+    conn.conn.refresh_traffic_keys().unwrap();
+    conn.write_all(&frame(&[message(0, 5)])).unwrap();
+    conn.flush().unwrap();
+    wait_for(|| cb.count() == 5);
+    assert_eq!(
+        cb.got().iter().map(view).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    let stats = lb.stats();
+    assert_eq!((stats.received, stats.refused), (5, 0), "{stats:?}");
+}
+
 #[test]
 fn a_peer_without_a_certificate_from_the_group_is_refused_counted_and_carries_nothing() {
     let ours = Authority::new("ours");
@@ -743,7 +860,16 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
                 .unwrap()
         })
         .collect();
-    let keys = ["erin", "frank", "gina", "hal", "ida", "jon"];
+    // Between them the keys fall in all four partitions, so that the
+    // group of each has commands to decide.
+    let keys = ["erin", "frank", "gina", "hal", "ida", "ned"];
+    let mut owners: Vec<u32> = keys
+        .iter()
+        .map(|key| nodes[0].handle().partition_of(key.as_bytes()))
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    assert_eq!(owners, vec![0, 1, 2, 3]);
     let mut sums = [0u64; 6];
     for i in 0..60u64 {
         let at = (i % 6) as usize;
@@ -757,6 +883,9 @@ fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
     for tls in links {
         let stats = tls.stats();
         assert!(stats.sent > 0 && stats.received > 0, "{stats:?}");
+        // Every message of the protocol names the replica that sent it,
+        // so none was cut off for naming another.
+        assert_eq!(stats.refused, 0, "{stats:?}");
     }
 }
 

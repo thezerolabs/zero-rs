@@ -188,7 +188,9 @@ impl fmt::Debug for PeerTls {
 /// sends nothing until the other end has said so, since in TLS 1.3 a client
 /// finishes its handshake before the server has judged its certificate
 /// (DX0591). Then each message must name, as its sender, the replica its
-/// connection proved (DX0592).
+/// connection proved (DX0592). A message names the replica number of the
+/// node's `GroupConfig`, so a node's [`PeerTls`] must be given that same
+/// number, as in the example below, or its peers refuse all it sends.
 ///
 /// The limits of [`LinkConfig`] hold as over plain TCP. A connection whose
 /// setup fails, or that brings a record that does not decrypt, is closed
