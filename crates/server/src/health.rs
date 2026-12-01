@@ -76,7 +76,8 @@ impl ServerHealth {
 /// 200 while every partition is serving and every edge thread is alive, 503
 /// once a partition has stopped or an edge has died, since neither starts
 /// again. The body lists what has stopped, which followers are failing, the
-/// UDP sockets whose reads keep failing, and the edges that have died
+/// blob workers whose store panicked, the UDP sockets whose reads keep
+/// failing, and the edges that have died
 /// (DX11111).
 ///
 /// The answer comes from an edge that is alive, so a server whose every
@@ -151,7 +152,18 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         Some(error) => json_string(&mut out, error),
         None => out.push_str("null"),
     }
-    out.push_str(",\"edges\":");
+    out.push_str(",\"blob_workers\":[");
+    for (i, (worker, reason)) in health.blob_workers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"worker\":");
+        out.push_str(&worker.to_string());
+        out.push_str(",\"reason\":");
+        json_string(&mut out, reason);
+        out.push('}');
+    }
+    out.push_str("],\"edges\":");
     out.push_str(&server.edges.to_string());
     out.push_str(",\"udp\":[");
     for (i, (edge, listener, error)) in server.udp.iter().enumerate() {
@@ -231,6 +243,29 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_worker_whose_store_panicked_is_named_in_the_body() {
+        let server = ServerHealth {
+            edges: 1,
+            ..ServerHealth::default()
+        };
+        let mut health = serving();
+        health
+            .blob_workers
+            .push((2, "the store said \"no\"".to_string()));
+        health.blob_workers.push((3, "gone".to_string()));
+        assert!(!health.is_ok());
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.contains(
+                ",\"blob_workers\":[{\"worker\":2,\"reason\":\"the store said \\\"no\\\"\"},\
+                 {\"worker\":3,\"reason\":\"gone\"}],\"edges\":1,"
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
         let server = ServerHealth {
             edges: 3,
@@ -239,7 +274,7 @@ mod tests {
         assert_eq!(
             health_json(&serving(), &server),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
-             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
+             \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
     }
 
@@ -256,8 +291,8 @@ mod tests {
         assert_eq!(
             body,
             "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
-             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":2,\"udp\":[],\
-             \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
+             \"missing_blobs\":0,\"sweep_error\":null,\"blob_workers\":[],\"edges\":2,\
+             \"udp\":[],\"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
         );
         // A UDP socket whose reads fail does not stop a server, and neither
         // does a server with nothing to say.
