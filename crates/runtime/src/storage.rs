@@ -1,7 +1,7 @@
 //! Where a runtime keeps what must survive.
 
 use std::hash::{BuildHasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -103,14 +103,29 @@ impl DirStorage {
     }
 
     /// Storage in a directory of the operating system, created if it is not
-    /// there.
+    /// there, with the directories above it that are missing. Each
+    /// directory made is on the disk before this returns: the one it was
+    /// made in is synced.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<DirStorage> {
         DirStorage::open_with(path, StdOptions::default())
     }
 
     /// Storage in a directory of the operating system, with options.
     pub fn open_with(path: impl AsRef<Path>, options: StdOptions) -> std::io::Result<DirStorage> {
-        Ok(DirStorage::new(StdDir::open(path, options)?))
+        let path = path.as_ref();
+        let above = parents_of_missing(path);
+        let root = StdDir::open(path, options)?;
+        // Only the sync is wanted of these, so they are opened with nothing
+        // that costs anything to set up.
+        let plain = StdOptions {
+            uring: false,
+            shared_full_flush: false,
+            ..options
+        };
+        for parent in above {
+            StdDir::open(parent, plain)?.sync()?;
+        }
+        Ok(DirStorage::new(root))
     }
 
     /// Storage in memory that is gone when the process ends. For tests and
@@ -135,10 +150,48 @@ impl DirStorage {
         self
     }
 
-    /// The directory of a partition.
+    /// The directory of a partition, made if it is not there. The storage's
+    /// own directory is synced once it is, so that a crash does not take the
+    /// partition's directory and all that is in it.
     pub fn partition_dir(&self, partition: PartitionId) -> std::io::Result<Arc<dyn Dir>> {
-        self.root.subdir(&format!("p{partition:04}"))
+        made_in(&*self.root, &format!("p{partition:04}"))
     }
+}
+
+/// The directory `name` in `parent`, made if it is not there, with `parent`
+/// synced after it.
+///
+/// A new directory is on the disk only once the directory it was made in has
+/// been synced. Until then a crash of the machine takes it, and every file
+/// in it with it, however well those files were synced themselves. [`Dir`]
+/// does not say whether the directory was there before, so the sync is made
+/// every time (DX11703).
+fn made_in(parent: &dyn Dir, name: &str) -> std::io::Result<Arc<dyn Dir>> {
+    let dir = parent.subdir(name)?;
+    parent.sync()?;
+    Ok(dir)
+}
+
+/// The directories to sync once `path` has been made with every directory
+/// above it that is missing: for each directory that is not there, the one
+/// it will be made in, from `path`'s upwards. It ends at the first directory
+/// that is there. A relative path that is missing from its first name on
+/// ends at the current directory.
+fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
+    let mut parents = Vec::new();
+    let mut at = path;
+    while !at.as_os_str().is_empty() && !at.exists() {
+        let Some(parent) = at.parent() else {
+            break;
+        };
+        parents.push(if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        });
+        at = parent;
+    }
+    parents
 }
 
 impl Storage for DirStorage {
@@ -173,7 +226,7 @@ impl Storage for DirStorage {
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
         let dir = self
             .partition_dir(partition)
-            .and_then(|dir| dir.subdir("log"));
+            .and_then(|dir| made_in(&*dir, "log"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         let wal = Wal::open_with_secret(
             dir,
@@ -195,7 +248,7 @@ impl Storage for DirStorage {
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
         let dir = self
             .partition_dir(partition)
-            .and_then(|dir| dir.subdir("snap"));
+            .and_then(|dir| made_in(&*dir, "snap"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         let store = FileSnapshotStore::open(dir, self.keep_snapshots)?;
         Ok(Some(Box::new(store)))
@@ -207,16 +260,83 @@ impl Storage for DirStorage {
         let io = |e| RuntimeError::Storage(StoreError::Io(e));
         let dir = self
             .partition_dir(partition)
-            .and_then(|dir| dir.subdir("replica"))
+            .and_then(|dir| made_in(&*dir, "replica"))
             .map_err(io)?;
         let log = dir.subdir("batches").map_err(io)?;
         let meta = dir.subdir("meta").map_err(io)?;
         let snap = dir.subdir("snap").map_err(io)?;
+        // One sync for the three made in it.
+        dir.sync().map_err(io)?;
         Ok(ReplicaDirs {
             log,
             meta,
             snapshots: Some(snap),
             keep_snapshots: self.keep_snapshots,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_io::SyncMode;
+
+    /// A directory of the operating system for one test, not made yet.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("zr-storage-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn the_directories_to_sync_are_those_above_each_directory_that_is_not_there() {
+        let base = temp_dir("above");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("a").join("b").join("c");
+        assert_eq!(
+            parents_of_missing(&root),
+            vec![base.join("a").join("b"), base.join("a"), base.clone()],
+            "from the root's upwards, ending at the first that is there"
+        );
+        assert_eq!(
+            parents_of_missing(&base),
+            Vec::<PathBuf>::new(),
+            "a directory that is there needs none"
+        );
+        // A relative path with nothing of it there ends at the current
+        // directory.
+        let missing = format!("zr-storage-none-{}", std::process::id());
+        assert_eq!(
+            parents_of_missing(&Path::new(&missing).join("x")),
+            vec![PathBuf::from(&missing), PathBuf::from(".")]
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_storage_opens_in_a_directory_that_is_not_there_under_others_that_are_not() {
+        let base = temp_dir("open");
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("a").join("b").join("c");
+        let options = StdOptions {
+            sync: SyncMode::Os,
+            ..StdOptions::default()
+        };
+        let mut storage = DirStorage::open_with(&root, options).unwrap();
+        assert!(root.is_dir());
+        assert_eq!(parents_of_missing(&root), Vec::<PathBuf>::new());
+        storage.check_partitions(2).unwrap();
+        drop(storage.partition_dir(1).unwrap());
+        drop(storage.snapshots(1).unwrap());
+        assert!(root.join("p0001").join("snap").is_dir());
+        drop(storage);
+        // Opened again, it is the storage it was.
+        let mut storage = DirStorage::open_with(&root, options).unwrap();
+        storage.check_partitions(2).unwrap();
+        assert!(storage.check_partitions(3).is_err());
+        drop(storage);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

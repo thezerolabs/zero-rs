@@ -6,7 +6,7 @@
 //! disk here loses every such directory at every crash.
 
 use zero_rs_runtime::{DirStorage, Storage};
-use zr_core::{Log, Lsn, PartitionId, Records};
+use zr_core::{Lsn, PartitionId, Records};
 use zr_io::{Faults, SimClock, SimDisk};
 
 /// The seeds every case here is run over.
