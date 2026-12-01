@@ -163,7 +163,15 @@ impl WalReader {
         while left > 0 && at.0 <= durable {
             self.seek(at)?;
             let Some(c) = self.cursor.as_mut() else { break };
-            match c.reader.scan(c.offset, c.size)? {
+            let scanned = c.reader.scan(c.offset, c.size);
+            // A release empties a segment's file after it took the segment
+            // out of the log (DX11322). A reader that was in it finds the
+            // end of the file, or less than a batch, where durable records
+            // were: they are released, not damaged.
+            if !matches!(scanned, Ok(Scan::Frame(_))) && self.shared.released(c.seq) {
+                return Err(LogError::OutOfRange(at));
+            }
+            match scanned? {
                 Scan::Frame(batch) => {
                     if let Some(why) = batch.out_of_place(c.format, c.next, c.parent) {
                         return Err(LogError::Corrupt {

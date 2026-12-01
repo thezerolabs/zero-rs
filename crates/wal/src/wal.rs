@@ -61,6 +61,10 @@ pub(crate) struct Shared {
     pub headed: AtomicU64,
     /// The segments in use, oldest first. The last one is being written.
     segments: Mutex<Vec<SegInfo>>,
+    /// Held by a release from its start to its end, so that there is one at
+    /// a time. What it guards: whether this log releases nothing more, after
+    /// a sync failed while a segment was released (DX11322).
+    release_stopped: Mutex<bool>,
 }
 
 impl Shared {
@@ -68,16 +72,46 @@ impl Shared {
         self.segments.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether segment `seq` is out of the log: released, or about to be.
+    pub(crate) fn released(&self, seq: u64) -> bool {
+        self.segments().first().is_none_or(|s| s.seq > seq)
+    }
+
     /// Removes whole segments that hold only records before `lsn`.
     ///
     /// A segment goes only when the one after it has a durable header.
     /// Otherwise a crash could leave no segment that says where the log had
     /// got to.
+    ///
+    /// Each segment is emptied, and its file synced, before it is removed
+    /// and before the next one is touched. Whether a removal is on disk is
+    /// known only once the directory was synced, and when that sync fails it
+    /// is never known: each removal it covered is kept or forgotten on its
+    /// own, no later sync says which, and a process that starts afterwards
+    /// sees none of it. So a crash at any later time may bring a removed
+    /// segment back, below others that are gone for good. It comes back
+    /// empty, which the open takes for a released segment; it never comes
+    /// back whole with a hole after it (DX11322).
     pub(crate) fn release_before(&self, lsn: Lsn) -> Result<(), LogError> {
+        let mut stopped = self
+            .release_stopped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *stopped {
+            return Err(LogError::Io(io::Error::other(
+                "a sync failed while a segment was released: \
+                 the log releases nothing more until it is opened again",
+            )));
+        }
         let mut removed = false;
+        let mut failed = None;
         loop {
-            let seq = {
-                let segs = self.segments();
+            // Out of the list before its file is touched: a reader that
+            // meets the end of the file where records were then finds the
+            // segment gone as well, and reports the position as released,
+            // not the segment as damaged.
+            let info = {
+                let mut segs = self.segments();
                 if segs.len() < 2 {
                     break;
                 }
@@ -85,25 +119,58 @@ impl Shared {
                 if next.first > lsn || next.seq > self.headed.load(Ordering::Acquire) {
                     break;
                 }
-                segs[0].seq
+                segs.remove(0)
             };
-            // Oldest first, so that whatever part of this survives a crash
-            // leaves the segments without a hole.
-            match self.dir.remove(&segment_name(seq)) {
-                Ok(()) => {}
+            let name = segment_name(info.seq);
+            let emptied = self.dir.open(&name).and_then(|mut file| {
+                file.set_len(0)?;
+                Ok(file)
+            });
+            let mut file = match emptied {
+                Ok(file) => file,
+                // Removed already.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    // Nothing was changed: the segment is whole, and still
+                    // part of the log.
+                    self.segments().insert(0, info);
+                    failed = Some(e);
+                    break;
+                }
+            };
+            if let Err(e) = file.sync() {
+                // Whether the segment is empty on disk is not known, and a
+                // second sync would not make it so. The segment is out of
+                // the log and its file stays. Nothing after it is released
+                // before an open has emptied it again: were the next
+                // segment to go, a crash could leave this one whole below
+                // the hole.
+                *stopped = true;
+                failed = Some(e);
+                break;
+            }
+            match self.dir.remove(&name) {
+                Ok(()) => removed = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(LogError::Io(e)),
+                Err(e) => {
+                    // Empty on disk and still there, which the next open
+                    // puts right.
+                    failed = Some(e);
+                    break;
+                }
             }
-            let mut segs = self.segments();
-            if segs.first().is_some_and(|s| s.seq == seq) {
-                segs.remove(0);
-            }
-            removed = true;
         }
         if removed {
-            self.dir.sync()?;
+            // When this fails the removals are in doubt and nothing else
+            // is: a segment that comes back is empty.
+            if let Err(e) = self.dir.sync() {
+                failed.get_or_insert(e);
+            }
         }
-        Ok(())
+        match failed {
+            Some(e) => Err(LogError::Io(e)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -592,8 +659,17 @@ impl Wal {
         // much of their headers was read: they are read through only if the
         // close turns out not to describe the log.
         let mut unread: Vec<(u64, u64)> = Vec::new();
+        // Files without a byte, below every segment that has a header and
+        // every prepared one. If a segment with a header follows them, they
+        // are segments that a release emptied and whose removal did not
+        // reach the disk, or was not made (DX11322).
+        let mut emptied: Vec<u64> = Vec::new();
         for seq in seqs {
             let file = dir.open(&segment_name(seq))?;
+            if valid.is_empty() && blank.is_empty() && file.len()? == 0 {
+                emptied.push(seq);
+                continue;
+            }
             let mut head = [0u8; SEG_HEADER];
             let mut got = 0;
             while got < SEG_HEADER {
@@ -754,6 +830,12 @@ impl Wal {
                 prev_chain_hash: header.prev_chain_hash,
             });
         }
+        if valid.is_empty() {
+            // No segment with a header follows them: files that were made
+            // and never written, like the prepared ones after them.
+            emptied.append(&mut blank);
+            blank = std::mem::take(&mut emptied);
+        }
         if valid.is_empty() && blank.iter().any(|s| *s > 2) {
             return Err(corrupt(Lsn::ZERO, "the segment written last is missing"));
         }
@@ -793,6 +875,19 @@ impl Wal {
             for (seq, from) in &unread {
                 check_headless(&*dir.open(&segment_name(*seq))?, *seq, *from, on_disk)?;
             }
+        }
+        // What a release left behind goes now. Each file is emptied again
+        // and synced first: the process that emptied it may have stopped on
+        // a failed sync, with the machine up, and then the file reads empty
+        // here while the disk may hold it whole. That is a new change and a
+        // sync of it, not a failed sync tried again. Whether the removal
+        // reaches the disk does not matter after it (DX11322).
+        for seq in &emptied {
+            let name = segment_name(*seq);
+            let mut file = dir.open(&name)?;
+            file.set_len(0)?;
+            file.sync()?;
+            dir.remove(&name)?;
         }
         // The segment after the one to be written next.
         let spare_seq = valid.last().map_or(2, |info| info.seq + 1);
@@ -914,6 +1009,7 @@ impl Wal {
             // not the first append writes it again.
             headed: AtomicU64::new(active.seq),
             segments: Mutex::new(valid),
+            release_stopped: Mutex::new(false),
         });
         let mut wal = Wal {
             shared,
