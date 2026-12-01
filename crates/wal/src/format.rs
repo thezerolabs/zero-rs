@@ -16,6 +16,12 @@ pub(crate) const SEG_HEADER: usize = 64;
 pub(crate) const FRAME_HEADER: usize = 48;
 /// How much is read at a time when scanning a segment.
 const READ_AHEAD: usize = 256 * 1024;
+/// Where in the flags of a batch header of format 2 the length of its
+/// padding starts: the high 16 bits are the number of zero bytes that follow
+/// the body, and the low 16 bits are not defined (DX0601).
+const PAD_SHIFT: u32 = 16;
+/// The most padding a batch can carry.
+pub(crate) const MAX_PAD: u64 = u16::MAX as u64;
 
 /// The format of a segment, told by the magic of its header.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -209,13 +215,22 @@ impl Closed {
 /// Appends one batch of format 2 holding `records`, the first of which is
 /// at `first`, written in `view` after the batch whose chain hash is
 /// `parent`. Returns the chain hash of the new batch.
+///
+/// `pad` zero bytes follow the body, at most [`MAX_PAD`]: a log written
+/// past the page cache ends each batch on the device's alignment, so that
+/// the next one starts on it and no write touches a block that holds a
+/// batch already written (DX0601). The header says how many there are, so
+/// the reader knows where the next batch starts, and zeros where a header
+/// would be still end the data.
 pub(crate) fn encode_frame(
     out: &mut Vec<u8>,
     first: Lsn,
     view: u64,
     parent: u64,
     records: &Records,
+    pad: usize,
 ) -> u64 {
+    debug_assert!(pad as u64 <= MAX_PAD);
     let start = out.len();
     out.resize(start + FRAME_HEADER, 0);
     for r in records.iter() {
@@ -223,8 +238,10 @@ pub(crate) fn encode_frame(
         out.extend_from_slice(r);
     }
     let count = records.len() as u32;
-    let body_len = (out.len() - start - FRAME_HEADER) as u32;
-    let body_crc = crc32c(&out[start + FRAME_HEADER..]);
+    let body_end = out.len();
+    let body_len = (body_end - start - FRAME_HEADER) as u32;
+    let body_crc = crc32c(&out[start + FRAME_HEADER..body_end]);
+    out.resize(body_end + pad, 0);
     let h = &mut out[start..start + FRAME_HEADER];
     h[0..4].copy_from_slice(&Format::V2.frame_magic());
     h[4..8].copy_from_slice(&count.to_le_bytes());
@@ -233,7 +250,8 @@ pub(crate) fn encode_frame(
     h[24..32].copy_from_slice(&parent.to_le_bytes());
     h[32..36].copy_from_slice(&body_len.to_le_bytes());
     h[36..40].copy_from_slice(&body_crc.to_le_bytes());
-    // Bytes 40..44 are flags, none of which is defined.
+    // Bytes 40..44 are flags: the length of the padding, in the high half.
+    h[40..44].copy_from_slice(&((pad as u32) << PAD_SHIFT).to_le_bytes());
     let crc = crc32c(&h[..44]);
     h[44..48].copy_from_slice(&crc.to_le_bytes());
     batch_chain_hash(parent, view, first.0, count, body_crc)
@@ -255,6 +273,8 @@ pub(crate) struct FrameHeader {
     pub parent: u64,
     pub body_len: u32,
     pub body_crc: u32,
+    /// The zero bytes after the body. Always 0 in format 1.
+    pub pad: u32,
 }
 
 /// What the bytes where a batch header would be turned out to hold.
@@ -289,9 +309,11 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
             parent: 0,
             body_len: u32_at(h, 16),
             body_crc: u32_at(h, 20),
+            pad: 0,
         },
         Format::V2 => {
-            if u32_at(h, 40) != 0 {
+            let flags = u32_at(h, 40);
+            if flags & ((1 << PAD_SHIFT) - 1) != 0 {
                 return Peek::Wrong("batch header has flags this version does not know");
             }
             FrameHeader {
@@ -301,6 +323,7 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
                 parent: u64_at(h, 24),
                 body_len: u32_at(h, 32),
                 body_crc: u32_at(h, 36),
+                pad: flags >> PAD_SHIFT,
             }
         }
     };
@@ -612,21 +635,24 @@ impl SegReader {
             Peek::Header(h) => h,
         };
         let body_at = offset + header_len as u64;
-        let end = body_at + header.body_len as u64;
+        let body_len = header.body_len as usize;
+        let end = body_at + body_len as u64 + header.pad as u64;
         if end > size {
             return Ok(Scan::Bad {
                 why: "batch runs past the end of its segment",
                 torn: DAMAGED,
             });
         }
-        let (start, n) = self.fill(body_at, header.body_len as usize, size)?;
-        if n < header.body_len as usize {
+        // The body and its padding, in one read.
+        let whole = body_len + header.pad as usize;
+        let (start, n) = self.fill(body_at, whole, size)?;
+        if n < whole {
             return Ok(Scan::Bad {
                 why: "segment is shorter than its header says",
                 torn: DAMAGED,
             });
         }
-        let body = &self.buf[start..start + n];
+        let body = &self.buf[start..start + body_len];
         if crc32c(body) != header.body_crc {
             return Ok(Scan::Bad {
                 why: "batch body fails its checksum",
@@ -642,7 +668,16 @@ impl SegReader {
                 torn: DAMAGED,
             });
         }
-        self.body = (start, n);
+        // The padding was zeros before the batch was written and the batch
+        // wrote zeros over it, so no crash leaves anything else there
+        // (DX0601).
+        if !zero(&self.buf[start + body_len..start + whole]) {
+            return Ok(Scan::Bad {
+                why: "batch padding is not zero",
+                torn: DAMAGED,
+            });
+        }
+        self.body = (start, body_len);
         Ok(Scan::Frame(self.batch(&header, end)))
     }
 
@@ -668,7 +703,7 @@ impl SegReader {
             Peek::Bad(why) | Peek::Wrong(why) => return Ok(Err(why)),
             Peek::Header(h) => h,
         };
-        let end = offset + header_len as u64 + header.body_len as u64;
+        let end = offset + header_len as u64 + header.body_len as u64 + header.pad as u64;
         if end > size {
             return Ok(Err("batch runs past the end of its segment"));
         }
@@ -842,7 +877,7 @@ mod tests {
     fn frame_header_rejects_damage() {
         let records = three_records();
         let mut bytes = Vec::new();
-        let hash = encode_frame(&mut bytes, Lsn(42), 5, 0xabcd, &records);
+        let hash = encode_frame(&mut bytes, Lsn(42), 5, 0xabcd, &records, 0);
         assert_eq!(bytes.len(), frame_len(&records));
         let Peek::Header(h) = peek_frame(&bytes[..FRAME_HEADER], Format::V2) else {
             panic!("valid header")
@@ -894,7 +929,7 @@ mod tests {
     fn a_batch_header_of_format_2_is_laid_out_as_documented() {
         let records = three_records();
         let mut b = Vec::new();
-        encode_frame(&mut b, Lsn(42), 5, 0xabcd, &records);
+        encode_frame(&mut b, Lsn(42), 5, 0xabcd, &records, 0);
         assert_eq!(&b[0..4], b"ZRB2");
         assert_eq!(u32_at(&b, 4), 3);
         assert_eq!(u64_at(&b, 8), 42);
@@ -910,7 +945,7 @@ mod tests {
     fn a_header_that_passes_its_checksum_and_breaks_a_rule_is_never_taken_for_a_torn_write() {
         let records = three_records();
         let mut b = Vec::new();
-        encode_frame(&mut b, Lsn(42), 0, 0, &records);
+        encode_frame(&mut b, Lsn(42), 0, 0, &records, 0);
         for (at, value) in [(40, 1u32), (4, 0)] {
             let mut h = b[..FRAME_HEADER].to_vec();
             h[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -967,7 +1002,7 @@ mod tests {
     fn a_header_torn_at_a_sector_boundary_keeps_its_length_where_the_format_has_it() {
         let records = three_records();
         let mut b = Vec::new();
-        encode_frame(&mut b, Lsn(2), 0, 7, &records);
+        encode_frame(&mut b, Lsn(2), 0, 7, &records, 0);
         let h = &b[..FRAME_HEADER];
         // The header starts 30 bytes before a boundary: the length, at 32,
         // is in the second sector.
@@ -991,5 +1026,122 @@ mod tests {
                 batch_from: Some(body_at),
             }
         );
+    }
+
+    #[test]
+    fn a_padded_batch_names_its_padding_in_the_high_half_of_its_flags() {
+        let records = three_records();
+        let mut plain = Vec::new();
+        let plain_hash = encode_frame(&mut plain, Lsn(42), 5, 0xabcd, &records, 0);
+        let mut b = Vec::new();
+        let hash = encode_frame(&mut b, Lsn(42), 5, 0xabcd, &records, 100);
+        assert_eq!(b.len(), plain.len() + 100);
+        assert!(b[plain.len()..].iter().all(|x| *x == 0), "padding is zeros");
+        assert_eq!(u32_at(&b, 40), 100 << 16);
+        assert_eq!(u32_at(&b, 44), crc32c(&b[..44]));
+        // The body, its checksum and so the chain do not depend on padding.
+        assert_eq!(&b[32..40], &plain[32..40]);
+        assert_eq!(hash, plain_hash);
+        let Peek::Header(h) = peek_frame(&b[..FRAME_HEADER], Format::V2) else {
+            panic!("valid header")
+        };
+        assert_eq!((h.pad, h.body_len as usize), (100, plain.len() - 48));
+        let mut most = Vec::new();
+        encode_frame(&mut most, Lsn(42), 5, 0xabcd, &records, MAX_PAD as usize);
+        let Peek::Header(h) = peek_frame(&most[..FRAME_HEADER], Format::V2) else {
+            panic!("valid header")
+        };
+        assert_eq!(h.pad as u64, MAX_PAD);
+    }
+
+    #[test]
+    fn a_flag_in_the_low_half_is_one_this_version_does_not_know_padded_or_not() {
+        let records = three_records();
+        for pad in [0u32, 7] {
+            for bit in 0..16 {
+                let mut b = Vec::new();
+                encode_frame(&mut b, Lsn(42), 0, 0, &records, pad as usize);
+                let mut h = b[..FRAME_HEADER].to_vec();
+                let flags = (pad << 16) | (1 << bit);
+                h[40..44].copy_from_slice(&flags.to_le_bytes());
+                let crc = crc32c(&h[..44]);
+                h[44..48].copy_from_slice(&crc.to_le_bytes());
+                assert!(
+                    matches!(peek_frame(&h, Format::V2), Peek::Wrong(_)),
+                    "pad {pad} bit {bit}"
+                );
+            }
+        }
+    }
+
+    /// A segment of format 2 on a simulated disk holding `frames` one after
+    /// another from the end of its header, and the reader of it.
+    fn segment_of(frames: &[Vec<u8>], size: u64) -> SegReader {
+        let disk = zr_io::SimDisk::new(1, zr_io::SimClock::new(0));
+        let dir = disk.dir("seg");
+        let mut f = dir.create("0000000001.seg").unwrap();
+        f.set_len(size).unwrap();
+        // The reader is pointed at batches only; the segment header is not
+        // read.
+        let mut at = SEG_HEADER as u64;
+        for frame in frames {
+            f.write_at(at, frame).unwrap();
+            at += frame.len() as u64;
+        }
+        SegReader::new(f, Format::V2)
+    }
+
+    #[test]
+    fn a_reader_steps_over_the_padding_to_the_next_batch() {
+        let records = three_records();
+        let mut first = Vec::new();
+        let hash = encode_frame(&mut first, Lsn(1), 0, 0, &records, 61);
+        let mut second = Vec::new();
+        encode_frame(&mut second, Lsn(4), 0, hash, &records, 0);
+        let mut r = segment_of(&[first.clone(), second.clone()], 4096);
+        let at = SEG_HEADER as u64;
+        let Scan::Frame(batch) = r.scan(at, 4096).unwrap() else {
+            panic!("the padded batch")
+        };
+        assert_eq!(batch.end, at + first.len() as u64);
+        assert_eq!(r.body(), &first[FRAME_HEADER..first.len() - 61]);
+        let skimmed = r.skim(at, 4096).unwrap().unwrap();
+        assert_eq!(skimmed.end, batch.end);
+        let Scan::Frame(next) = r.scan(batch.end, 4096).unwrap() else {
+            panic!("the batch after the padding")
+        };
+        assert_eq!((next.first, next.parent), (Lsn(4), hash));
+        assert!(matches!(r.scan(next.end, 4096).unwrap(), Scan::End));
+    }
+
+    #[test]
+    fn padding_that_is_not_zero_is_damage_and_never_a_torn_write() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame(&mut b, Lsn(1), 0, 0, &records, 40);
+        let last = b.len() - 1;
+        b[last] = 1;
+        let mut r = segment_of(&[b], 4096);
+        match r.scan(SEG_HEADER as u64, 4096).unwrap() {
+            Scan::Bad { why, torn } => {
+                assert_eq!(why, "batch padding is not zero");
+                assert_eq!(torn, Torn::No);
+            }
+            _ => panic!("padding that is not zero was taken"),
+        }
+    }
+
+    #[test]
+    fn padding_that_runs_past_the_segment_is_damage() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame(&mut b, Lsn(1), 0, 0, &records, 1000);
+        let size = SEG_HEADER as u64 + b.len() as u64 - 1;
+        let mut r = segment_of(&[b[..b.len() - 1].to_vec()], size);
+        assert!(matches!(
+            r.scan(SEG_HEADER as u64, size).unwrap(),
+            Scan::Bad { torn: Torn::No, .. }
+        ));
+        assert!(r.skim(SEG_HEADER as u64, size).unwrap().is_err());
     }
 }

@@ -9,8 +9,8 @@ use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, SEG_HEADER, Scan, SegHeader, SegReader,
-    Torn, batch_after, encode_frame, frame_len, parse_segment_name, segment_name,
+    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, MAX_PAD, SEG_HEADER, Scan, SegHeader,
+    SegReader, Torn, batch_after, encode_frame, frame_len, parse_segment_name, segment_name,
 };
 use crate::reader::WalReader;
 
@@ -119,6 +119,30 @@ struct Active {
     format: Format,
     /// The chain hash its header names for the batch before its first.
     prev_chain_hash: u64,
+    /// What its batches are padded to, so that each starts where the
+    /// device can take a write directly; 1 for no padding (DX0601).
+    align: u64,
+}
+
+/// What to pad the batches of `file` to: the alignment its direct writes
+/// need, if it has one and a batch header can say how much padding that
+/// takes; otherwise 1, for none.
+fn pad_align(file: &dyn File) -> u64 {
+    let align = file.direct_align() as u64;
+    if align > 1 && align.is_power_of_two() && align - 1 <= MAX_PAD {
+        align
+    } else {
+        1
+    }
+}
+
+/// The zero bytes that take a batch ending at `end` to the next multiple of
+/// `align`, but not past `size`, the end of its segment.
+fn padding(end: u64, align: u64, size: u64) -> u64 {
+    if align <= 1 {
+        return 0;
+    }
+    end.next_multiple_of(align).min(size).saturating_sub(end)
 }
 
 struct InFlight {
@@ -695,23 +719,31 @@ impl Wal {
         // The last segment, the last record and the chain hash of the last
         // batch. A last segment of format 1 takes no more batches: the next
         // append starts a segment of format 2 (DX0404).
-        let (active, last, chain) = match (valid.last().copied(), end) {
+        let (active, last, chain, found) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
                 if !end.trusted {
                     settle_tail(&mut *file, end.last_start, end.offset, info.size)?;
                 }
+                let align = pad_align(&*file);
+                // Nothing but a header, left so by a crash in the segment's
+                // first write. In a log that pads its batches, the header
+                // goes out again with the first batch, the same bytes in
+                // one write from the start of the segment, rather than the
+                // batch going into the sector the header is in (DX0602).
+                let rewrite_header = align > 1 && end.offset == SEG_HEADER as u64;
                 let active = Active {
                     file,
                     seq: info.seq,
                     size: info.size,
                     first: info.first,
                     offset: end.offset,
-                    headed: true,
+                    headed: !rewrite_header,
                     format: info.format,
                     prev_chain_hash: info.prev_chain_hash,
+                    align,
                 };
-                (active, Lsn(end.next.0 - 1), end.chain)
+                (active, Lsn(end.next.0 - 1), end.chain, true)
             }
             _ => {
                 let file = match kept_first {
@@ -728,6 +760,7 @@ impl Wal {
                     format: Format::V2,
                     prev_chain_hash: 0,
                 });
+                let align = pad_align(&*file);
                 let active = Active {
                     file,
                     seq: 1,
@@ -737,8 +770,9 @@ impl Wal {
                     headed: false,
                     format: Format::V2,
                     prev_chain_hash: 0,
+                    align,
                 };
-                (active, Lsn::ZERO, 0)
+                (active, Lsn::ZERO, 0, false)
             }
         };
         if marked {
@@ -751,7 +785,9 @@ impl Wal {
         let shared = Arc::new(Shared {
             dir,
             durable: AtomicU64::new(last.0),
-            headed: AtomicU64::new(if active.headed { active.seq } else { 0 }),
+            // The header of a segment found on disk is durable, whether or
+            // not the first append writes it again.
+            headed: AtomicU64::new(if found { active.seq } else { 0 }),
             segments: Mutex::new(valid),
         });
         let mut wal = Wal {
@@ -869,6 +905,7 @@ impl Wal {
             format: Format::V2,
             prev_chain_hash: self.chain,
         });
+        let align = pad_align(&*file);
         self.active = Active {
             file,
             seq,
@@ -878,6 +915,7 @@ impl Wal {
             headed: false,
             format: Format::V2,
             prev_chain_hash: self.chain,
+            align,
         };
         self.prepare_spare();
         self.active
@@ -914,8 +952,14 @@ impl Wal {
         let last = Lsn(self.last.0 + records.len() as u64);
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        // A segment of format 1 takes no more batches (DX0404).
-        if self.active.format == Format::V1 || self.active.offset + frame > self.active.size {
+        // A segment of format 1 takes no more batches (DX0404). Nor does
+        // one whose batches end off the alignment the log pads to, as one
+        // written before the log padded them: the next batch would go into
+        // the sector the last one ends in (DX0602).
+        if self.active.format == Format::V1
+            || self.active.offset + frame > self.active.size
+            || (self.active.headed && !self.active.offset.is_multiple_of(self.active.align))
+        {
             // The batch opens the next segment, whose header goes out with
             // it in the same write.
             SegHeader {
@@ -927,10 +971,15 @@ impl Wal {
                 prev_chain_hash: self.chain,
             }
             .encode(&mut buf);
-            let chain = encode_frame(&mut buf, first, view, self.chain, records);
+            // Padded as this segment's batches are: the next one is in the
+            // same directory. Were its alignment to differ, the append after
+            // this one would open the segment after it.
+            let end = SEG_HEADER as u64 + frame;
+            let pad = padding(end, self.active.align, self.cfg.segment_size);
+            let chain = encode_frame(&mut buf, first, view, self.chain, records, pad as usize);
             self.in_flight = Some(InFlight {
                 last,
-                end: SEG_HEADER as u64 + frame,
+                end: end + pad,
                 empty: false,
                 rolling: Some(Rolling {
                     buf,
@@ -960,14 +1009,16 @@ impl Wal {
             .encode(&mut buf);
             0
         };
-        let chain = encode_frame(&mut buf, first, view, self.chain, records);
+        let end = self.active.offset + frame;
+        let pad = padding(end, self.active.align, self.active.size);
+        let chain = encode_frame(&mut buf, first, view, self.chain, records, pad as usize);
         if let Err(e) = self.active.file.begin_write_sync(at, buf) {
             self.stopped = true;
             return Err(LogError::Io(e));
         }
         self.in_flight = Some(InFlight {
             last,
-            end: self.active.offset + frame,
+            end: end + pad,
             empty: false,
             rolling: None,
             chain,

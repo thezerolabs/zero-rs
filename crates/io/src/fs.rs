@@ -131,6 +131,17 @@ pub trait File: Send {
     fn wait_write_sync(&mut self, timeout: Duration) {
         std::thread::park_timeout(timeout);
     }
+
+    /// The alignment, in bytes, that an asynchronous write's offset and
+    /// length must both have for the write to go to the device directly,
+    /// past the page cache; 1 for a file that never writes so. A write that
+    /// is not aligned still works, through the cache.
+    ///
+    /// A log pads its batches to it, so that each starts on it and no write
+    /// touches a block that holds data written before (DX0601).
+    fn direct_align(&self) -> usize {
+        1
+    }
 }
 
 /// Checks that `name` is a plain file name: not empty, at most 255 bytes, no

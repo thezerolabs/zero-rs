@@ -21,6 +21,13 @@
 //!   survives only if every earlier change to that name did: a file is
 //!   never renamed before it was created.
 //! * After a crash every handle from before it is dead.
+//! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
+//!   cache: they report an alignment for direct writes. The disk counts,
+//!   always, the sectors whose durable data an asynchronous write puts at
+//!   risk ([`SimStats::rewritten_sectors`]). With
+//!   [`Faults::crash_scramble`], a crash can leave a sector a torn write
+//!   covered in part neither old nor new, as a drive that writes whole
+//!   sectors can.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -55,6 +62,14 @@ pub struct Faults {
     /// At a crash, the chance that an unsynced write that does not survive
     /// whole is torn rather than lost whole.
     pub crash_tear: (u64, u64),
+    /// At a crash, the chance that a sector which a torn write covered only
+    /// in part, and did not get its new bytes, is left scrambled when the
+    /// rest of it holds data: what was there before the write is lost with
+    /// the rest. A drive writes whole sectors, so a write into part of one
+    /// puts what the rest of it holds at risk. None by default; with none,
+    /// no random choice is made for it, so seeds give what they gave before
+    /// it existed.
+    pub crash_scramble: (u64, u64),
 }
 
 impl Default for Faults {
@@ -65,6 +80,7 @@ impl Default for Faults {
             latency: (20_000, 200_000),
             crash_keep: (1, 3),
             crash_tear: (1, 2),
+            crash_scramble: (0, 1),
         }
     }
 }
@@ -84,6 +100,13 @@ pub struct SimStats {
     pub dir_syncs: u64,
     /// Crashes simulated.
     pub crashes: u64,
+    /// Sectors holding durable data that an asynchronous write put at risk:
+    /// a byte that is not zero lay in a sector the write touched, and the
+    /// write either did not cover it or changed it. A drive writes whole
+    /// sectors, so a crash in such a write could take that byte with it. A
+    /// log that pads its batches to the alignment of direct writes puts
+    /// none at risk (DX0601).
+    pub rewritten_sectors: u64,
 }
 
 enum Pend {
@@ -162,6 +185,8 @@ struct Disk {
     /// disk (DX0105). At most [`SPARE_BUFFERS`], none larger than
     /// [`SPARE_BUFFER_BYTES`].
     spare: Vec<Vec<u8>>,
+    /// What files report from [`File::direct_align`].
+    direct_align: usize,
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
@@ -211,15 +236,29 @@ impl Disk {
             Pend::SetLen(_) => {}
             Pend::Write { offset, data } => {
                 // Each sector the write touches gets the new bytes or keeps
-                // the old ones, independently.
+                // the old ones, independently. One it covers only in part
+                // may be scrambled instead, if the faults say so.
                 let start = *offset as usize;
                 let end = start + data.len();
+                let (sn, sd) = self.faults.crash_scramble;
                 let mut at = start;
                 while at < end {
-                    let sector_end = ((at / SECTOR) + 1) * SECTOR;
+                    let sector_start = (at / SECTOR) * SECTOR;
+                    let sector_end = sector_start + SECTOR;
                     let upto = sector_end.min(end);
+                    let held = |from: usize, to: usize| {
+                        durable
+                            .get(from..to.min(durable.len()))
+                            .is_some_and(|b| b.iter().any(|x| *x != 0))
+                    };
+                    let shared = held(sector_start, at) || held(upto, sector_end);
                     if self.rng.chance(1, 2) {
                         write_into(durable, at, &data[at - start..upto - start]);
+                    } else if shared && sn > 0 && self.rng.chance(sn, sd) {
+                        let to = sector_end.min(durable.len().max(end));
+                        let mut noise = vec![0u8; to - sector_start];
+                        self.rng.fill(&mut noise);
+                        write_into(durable, sector_start, &noise);
                     }
                     at = upto;
                 }
@@ -315,6 +354,36 @@ impl Disk {
             }
         }
         fail
+    }
+
+    /// Counts the sectors of file `id` whose durable data a write of `data`
+    /// at `offset` puts at risk: those with a byte that is not zero which
+    /// the write leaves out or changes.
+    fn count_rewrites(&mut self, id: u64, offset: u64, data: &[u8]) {
+        let Some(f) = self.files.get(&id) else {
+            return;
+        };
+        let from = offset as usize;
+        let to = from + data.len();
+        let at_risk = |i: usize| {
+            let old = f.durable[i];
+            old != 0 && (i < from || i >= to || data[i - from] != old)
+        };
+        let mut held = 0;
+        let mut sector = from / SECTOR * SECTOR;
+        while sector < to.min(f.durable.len()) {
+            let end = (sector + SECTOR).min(f.durable.len());
+            if (sector..end).any(at_risk) {
+                held += 1;
+            }
+            sector += SECTOR;
+        }
+        if held > 0 {
+            self.stats.rewritten_sectors += held;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.rewritten_sectors += held;
+            }
+        }
     }
 
     /// Records a write. Returns false if it failed part of the way through.
@@ -466,6 +535,7 @@ impl SimDisk {
                 fail_writes: 0,
                 stats: SimStats::default(),
                 spare: Vec::with_capacity(SPARE_BUFFERS),
+                direct_align: 1,
             })),
         }
     }
@@ -491,6 +561,20 @@ impl SimDisk {
     /// The fault settings.
     pub fn faults(&self) -> Faults {
         self.lock().faults.clone()
+    }
+
+    /// Makes every file report `align` as the alignment of its direct
+    /// writes ([`File::direct_align`]), as files on a device that takes
+    /// writes past the cache do. 1, the default, for none. Nothing else
+    /// changes: the disk then counts the sectors of durable data that
+    /// asynchronous writes touch again, in [`SimStats::rewritten_sectors`],
+    /// as it always does.
+    pub fn set_direct_align(&self, align: usize) {
+        assert!(
+            align.is_power_of_two(),
+            "alignment {align} is not a power of two"
+        );
+        self.lock().direct_align = align;
     }
 
     /// Makes the next `n` syncs fail, whatever the fault settings say.
@@ -835,6 +919,7 @@ impl File for SimFile {
         if d.files[&self.id].op.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        d.count_rewrites(self.id, offset, &buf);
         let written = d.write(self.id, offset, &buf);
         let sync_fails = written && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
@@ -852,6 +937,10 @@ impl File for SimFile {
             sync_fails,
         });
         Ok(())
+    }
+
+    fn direct_align(&self) -> usize {
+        self.disk.lock().direct_align
     }
 
     fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
@@ -1402,5 +1491,121 @@ mod tests {
         assert!(disk.corrupt("p", "seg", 10, 0xff));
         assert_eq!(disk.read_file("p", "seg").unwrap()[10], 0xff);
         assert!(!disk.corrupt("p", "seg", 5000, 1));
+    }
+
+    #[test]
+    fn a_disk_with_a_direct_alignment_reports_it_to_every_file() {
+        let (disk, _) = disk(3);
+        let dir = disk.dir("p");
+        let f = dir.create("a").unwrap();
+        assert_eq!(f.direct_align(), 1);
+        disk.set_direct_align(512);
+        assert_eq!(f.direct_align(), 512);
+        assert_eq!(dir.create("b").unwrap().direct_align(), 512);
+    }
+
+    /// Writes `len` bytes of `byte` at `offset` and syncs them, as a log
+    /// appends, and waits for the outcome.
+    fn append(f: &mut Box<dyn File>, clock: &SimClock, offset: u64, len: usize, byte: u8) {
+        f.begin_write_sync(offset, vec![byte; len]).unwrap();
+        loop {
+            if let Some((_, result)) = f.poll_write_sync() {
+                result.unwrap();
+                return;
+            }
+            clock.advance(10_000);
+        }
+    }
+
+    #[test]
+    fn a_write_that_leaves_out_or_changes_durable_data_in_a_sector_is_counted() {
+        let (disk, clock) = disk(4);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.set_len(4096).unwrap();
+        f.sync().unwrap();
+        append(&mut f, &clock, 0, 100, 7);
+        assert_eq!(disk.stats().rewritten_sectors, 0, "the sector held zeros");
+        // Into the rest of the sector that holds the first write.
+        append(&mut f, &clock, 100, 100, 8);
+        assert_eq!(disk.stats().rewritten_sectors, 1);
+        // Two sectors on: nothing durable there.
+        append(&mut f, &clock, 1024, 512, 9);
+        assert_eq!(disk.stats().rewritten_sectors, 1);
+        // Over all of it: two of its four sectors hold data it changes.
+        append(&mut f, &clock, 0, 2048, 10);
+        assert_eq!(disk.stats().rewritten_sectors, 3);
+        // The same bytes again, over whole sectors: nothing is at risk.
+        append(&mut f, &clock, 512, 1024, 10);
+        assert_eq!(disk.stats().rewritten_sectors, 3);
+        // The same bytes over part of a sector leave the rest of it out.
+        append(&mut f, &clock, 0, 100, 10);
+        assert_eq!(disk.stats().rewritten_sectors, 4);
+        assert_eq!(disk.stats_in("p").rewritten_sectors, 4);
+    }
+
+    /// The first 100 bytes of a file as a crash leaves them, after they were
+    /// synced and a second write, `offset` for `len` bytes, was not.
+    fn after_torn_write(seed: u64, offset: u64, len: usize) -> Vec<u8> {
+        let (disk, clock) = disk(seed);
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            crash_scramble: (1, 1),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        dir.sync().unwrap();
+        f.set_len(4096).unwrap();
+        f.sync().unwrap();
+        append(&mut f, &clock, 0, 100, 7);
+        f.write_at(offset, &vec![8; len]).unwrap();
+        disk.crash();
+        disk.read_file("p", "a").unwrap()[..100].to_vec()
+    }
+
+    #[test]
+    fn a_crash_can_scramble_durable_data_in_a_sector_a_torn_write_covered_in_part() {
+        let damaged = (0..64)
+            .filter(|seed| after_torn_write(*seed, 100, 100) != vec![7; 100])
+            .count();
+        assert!(damaged > 0, "no seed scrambled the shared sector");
+    }
+
+    #[test]
+    fn a_crash_never_touches_a_sector_that_no_torn_write_covered() {
+        for seed in 0..64 {
+            assert_eq!(
+                after_torn_write(seed, 512, 1536),
+                vec![7; 100],
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_scrambling_a_torn_write_leaves_the_rest_of_its_sector_alone() {
+        for seed in 0..64 {
+            let (disk, clock) = disk(seed);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            dir.sync().unwrap();
+            f.set_len(4096).unwrap();
+            f.sync().unwrap();
+            append(&mut f, &clock, 0, 100, 7);
+            f.write_at(100, &[8; 100]).unwrap();
+            disk.crash();
+            assert_eq!(
+                disk.read_file("p", "a").unwrap()[..100],
+                [7; 100],
+                "seed {seed}"
+            );
+        }
     }
 }

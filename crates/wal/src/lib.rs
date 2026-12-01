@@ -49,7 +49,7 @@
 //!
 //! The header is written together with the segment's first batch, in the same
 //! write. Batches follow one another with no gaps. A batch never spans
-//! segments. Each batch is a 48-byte header and a body:
+//! segments. Each batch is a 48-byte header, a body and its padding:
 //!
 //! | bytes | content |
 //! |---|---|
@@ -60,12 +60,23 @@
 //! | 24..32 | chain hash of the batch before, or 0 |
 //! | 32..36 | length of the body in bytes |
 //! | 36..40 | CRC-32C of the body |
-//! | 40..44 | flags, none defined: zero |
+//! | 40..42 | flags, none defined: zero |
+//! | 42..44 | length of the padding in bytes |
 //! | 44..48 | CRC-32C of bytes 0..44 |
 //!
 //! The body is the records in order, each a 4-byte length and the payload.
-//! The first 48 zero bytes where a batch header would be mark the end of the
-//! data in a segment.
+//! The padding is zero bytes after the body, as many as its header says, and
+//! the next batch starts after them. A log whose files take writes directly
+//! to the device pads each batch so that the next one starts on the
+//! device's alignment for such writes: then no write goes into a sector
+//! that holds a batch written before it (DX0601). Padding that is not zero
+//! is damage. The first 48 zero bytes where a batch header would be mark
+//! the end of the data in a segment.
+//!
+//! A reader that predates padding reads its length as flags it does not
+//! know and refuses the batch as damage, so a log with padded batches opens
+//! only in a version that knows them. A batch with no padding is as it was
+//! before (DX0601).
 //!
 //! # The chain
 //!
