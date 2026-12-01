@@ -16,3 +16,4 @@ bytes.workspace = true
 zr-io.workspace = true
 zr-wal.workspace = true
 zr-testkit.workspace = true
+zr-blob.workspace = true

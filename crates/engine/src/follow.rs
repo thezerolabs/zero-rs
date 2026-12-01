@@ -1,10 +1,11 @@
 //! Followers: everything that reads the log behind the partition core.
 //!
 //! A follower runs on another thread and only ever sees durable records,
-//! because that is all a log reader gives out. There are three: a replica
-//! that rebuilds the partition's state to take snapshots, a view follower
-//! that feeds a projection into a view store, and a sink follower that
-//! delivers records downstream.
+//! because that is all a log reader gives out. There are three here: a
+//! replica that rebuilds the partition's state to take snapshots, a view
+//! follower that feeds a projection into a view store, and a sink follower
+//! that delivers records downstream. The fourth, which pins the blobs facts
+//! name, is in its own module.
 //!
 //! Each does a bounded amount of work per step and reports how far it has
 //! got, so one thread can run several in turn and the log can be released up
@@ -40,7 +41,7 @@ pub trait Follower: Send {
 
 /// Runs `visit` over up to `max` records from `from`, carrying an engine
 /// error out through the log's visitor.
-fn read_records(
+pub(crate) fn read_records(
     reader: &mut dyn LogReader,
     from: Lsn,
     max: usize,

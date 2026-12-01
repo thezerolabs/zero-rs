@@ -37,6 +37,7 @@ mod error;
 mod follow;
 mod idem;
 mod part;
+mod pins;
 mod subs;
 mod timers;
 
@@ -46,3 +47,4 @@ pub use follow::{
     Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
 };
 pub use part::Core;
+pub use pins::{BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore};
