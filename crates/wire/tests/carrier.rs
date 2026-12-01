@@ -1473,12 +1473,15 @@ fn the_ways_a_subscription_ends_are_all_accounted_for() {
     rig.deliver(4, refused(RefusalCode::NotFound, "no such subscription"));
     assert_eq!(rig.counts(), (0, 0));
 
-    // An unsubscribe that is refused leaves the subscription counted.
+    // An unsubscribe that is refused ends the subscription all the same:
+    // the server refuses one it has taken only when it holds the
+    // subscription no longer. A second unsubscribe finds nothing to end,
+    // and its answer frees its slot.
     rig.send(&message_frame(&Message::subscribe(5, "t")));
     rig.deliver(5, subscribed.clone());
     rig.send(&message_frame(&Message::unsubscribe(5, "t")));
     rig.deliver(5, refused(RefusalCode::Stopped, ""));
-    assert_eq!(rig.counts(), (0, 1));
+    assert_eq!(rig.counts(), (0, 0));
     rig.send(&message_frame(&Message::unsubscribe(5, "t")));
     rig.deliver(5, Reply::Unsubscribed);
     assert_eq!(rig.counts(), (0, 0));
@@ -1502,17 +1505,19 @@ fn a_request_id_used_twice_does_not_lose_a_slot() {
     let subscribed = Reply::Subscribed {
         position: position(1),
     };
-    // The same id is subscribed twice before either is answered.
+    // The same id is subscribed twice before either is answered. The
+    // second is refused at once and takes no slot.
     rig.send(&message_frame(&Message::subscribe(1, "t")));
     rig.send(&message_frame(&Message::subscribe(1, "t")));
-    assert_eq!(rig.counts(), (2, 1));
+    assert_eq!(rig.counts(), (1, 1));
     rig.deliver(1, subscribed.clone());
     rig.deliver(1, subscribed.clone());
     assert_eq!(rig.counts(), (0, 1));
 
-    // A query borrows the id of the open subscription and is refused.
+    // A query borrows the id of the open subscription and is refused, by
+    // the carrier itself: the gateway is not handed it.
     rig.send(&message_frame(&query(1)));
-    rig.deliver(1, refused(RefusalCode::NotFound, ""));
+    assert_eq!(rig.gateway.messages.len(), 1);
     assert_eq!(rig.counts(), (0, 1));
     rig.send(&message_frame(&query(1)));
     rig.deliver(1, answer(1));

@@ -7,8 +7,8 @@
 //! 2. the early-data rule: a message that arrived as early data is taken only
 //!    if handling it twice has the same effect as handling it once;
 //! 3. the connection's own bookkeeping: how many requests it has open, how
-//!    many subscriptions it holds, and whether an unsubscribe names one of
-//!    them;
+//!    many subscriptions it holds, whether the request id is that of one of
+//!    them, and whether an unsubscribe names one of them;
 //! 4. the check slots, after the principal and the tenant have been cleared,
 //!    so only a check can set them;
 //! 5. a position to read after, or to catch a subscription up from, must
@@ -136,8 +136,17 @@ struct Sub {
     /// The key the client sent. The client ends the subscription with it,
     /// and pushes and lag notices name it.
     sent: Bytes,
-    /// An unsubscribe for it has been queued.
+    /// An unsubscribe for it has been queued and not answered yet.
     ending: bool,
+}
+
+/// The refusal of a request sent under the id of a subscription the
+/// connection holds.
+fn id_in_use() -> Refusal {
+    Refusal::new(
+        RefusalCode::BadMessage,
+        "this request id is already in use for a subscription",
+    )
 }
 
 /// What the gateway keeps for one connection.
@@ -265,51 +274,90 @@ impl<B: Backend> Gateway<B> {
     ///
     /// A push or a lag notice for a subscription the connection does not
     /// hold is dropped. One for a subscription it holds is given the key the
-    /// client sent, if a check rewrote it. A reply that ends a subscription
-    /// removes it.
+    /// client sent, if a check rewrote it.
+    ///
+    /// A subscription is removed only by a reply that ends it: a lag notice,
+    /// the answer to its unsubscribe, or a refusal. Any other reply under
+    /// its id answers a request the client sent under that id before it
+    /// subscribed, and leaves the subscription alone (DX11001).
+    ///
+    /// A refusal ends the subscription whatever it answers, since the
+    /// client reads it so. With an unsubscribe waiting, the backend holds
+    /// the subscription no longer: it refuses an unsubscribe only once it
+    /// has let go of its subscriptions (DX11003). With none waiting, the
+    /// refusal answers the subscribe, or a request sent under the same id
+    /// before it, and the gateway cannot tell which. The backend is told to
+    /// drop the subscription, in case it has put it in place or is about to
+    /// (DX11004).
     pub fn outgoing(&mut self, state: &mut ConnState, out: &mut Outbound) -> bool {
         let is_answer = !matches!(out.reply, Reply::Push { .. } | Reply::Lagged { .. });
         if is_answer {
             state.in_flight = state.in_flight.saturating_sub(1);
         }
-        match state.subs.get(&out.request) {
-            Some(sub) => {
-                if let Reply::Push { topic, .. } | Reply::Lagged { topic, .. } = &mut out.reply
-                    && *topic == sub.key
-                {
-                    *topic = sub.sent.clone();
-                }
-                if !matches!(out.reply, Reply::Subscribed { .. } | Reply::Push { .. }) {
-                    state.subs.remove(&out.request);
-                }
-                true
-            }
-            None if is_answer => true,
-            None => {
+        let Some(sub) = state.subs.get(&out.request) else {
+            if !is_answer {
                 self.stats.dropped += 1;
-                false
             }
+            return is_answer;
+        };
+        if let Reply::Push { topic, .. } | Reply::Lagged { topic, .. } = &mut out.reply
+            && *topic == sub.key
+        {
+            *topic = sub.sent.clone();
         }
+        let ends = match &out.reply {
+            Reply::Lagged { .. } | Reply::Refused(_) => true,
+            Reply::Unsubscribed => sub.ending,
+            Reply::Push { .. }
+            | Reply::Subscribed { .. }
+            | Reply::Accepted { .. }
+            | Reply::Rejected { .. }
+            | Reply::Answer { .. }
+            | Reply::Signalled
+            | Reply::BlobStored { .. }
+            | Reply::Blob { .. } => false,
+        };
+        if ends
+            && let Some(sub) = state.subs.remove(&out.request)
+            && matches!(out.reply, Reply::Refused(_))
+            && !sub.ending
+        {
+            self.backend
+                .drop_subscription(state.info.id, out.request, sub.key);
+        }
+        true
     }
 
     /// Takes the notice that a subscription ended without the client asking:
-    /// the partition stopped or the server is shutting down. Returns what to
-    /// give the carrier, a refusal of the subscribe, if the connection still
-    /// holds the subscription.
+    /// the partition stopped or stepped down, or the server is shutting
+    /// down. Returns what to give the carrier, a refusal of the subscribe,
+    /// if the connection still holds the subscription. The notice answers no
+    /// request, so the count of requests waiting stays as it is.
+    ///
+    /// While an unsubscribe for the subscription waits for its answer,
+    /// nothing is returned and the subscription stays. The answer to the
+    /// unsubscribe, which a partition that has let go of its subscriptions
+    /// refuses, is the one thing the client is told, and it ends the
+    /// subscription here (DX11003).
     pub fn ended(
         &mut self,
         state: &mut ConnState,
         request: RequestId,
         refusal: Refusal,
     ) -> Option<Outbound> {
-        if state.subs.remove(&request).is_some() {
-            Some(Outbound {
-                request,
-                reply: Reply::Refused(refusal),
-            })
-        } else {
-            self.stats.dropped += 1;
-            None
+        match state.subs.get(&request) {
+            Some(sub) if sub.ending => None,
+            Some(_) => {
+                state.subs.remove(&request);
+                Some(Outbound {
+                    request,
+                    reply: Reply::Refused(refusal),
+                })
+            }
+            None => {
+                self.stats.dropped += 1;
+                None
+            }
         }
     }
 
@@ -376,25 +424,6 @@ impl<B: Backend> Gateway<B> {
         let sent = message.key.clone();
         let mut ending = None;
         match message.kind {
-            Kind::Subscribe => {
-                if state.subs.contains_key(&message.request) {
-                    self.stats.bookkeeping += 1;
-                    return Err(Refusal::new(
-                        RefusalCode::BadMessage,
-                        "this request id is already in use for a subscription",
-                    ));
-                }
-                if state.subs.len() >= self.limits.max_subscriptions {
-                    self.stats.bookkeeping += 1;
-                    return Err(Refusal::new(
-                        RefusalCode::RateLimited,
-                        format!(
-                            "this connection already holds {} subscriptions, the most it may",
-                            state.subs.len()
-                        ),
-                    ));
-                }
-            }
             Kind::Unsubscribe => match state.subs.get(&message.request) {
                 None => {
                     self.stats.bookkeeping += 1;
@@ -419,7 +448,25 @@ impl<B: Backend> Gateway<B> {
                 }
                 Some(sub) => ending = Some(sub.key.clone()),
             },
-            _ => {}
+            kind => {
+                // The id of a subscription names it until it has ended: its
+                // pushes carry the id, and so does the reply that ends it.
+                // Only its unsubscribe may be sent under it (DX11001).
+                if state.subs.contains_key(&message.request) {
+                    self.stats.bookkeeping += 1;
+                    return Err(id_in_use());
+                }
+                if kind == Kind::Subscribe && state.subs.len() >= self.limits.max_subscriptions {
+                    self.stats.bookkeeping += 1;
+                    return Err(Refusal::new(
+                        RefusalCode::RateLimited,
+                        format!(
+                            "this connection already holds {} subscriptions, the most it may",
+                            state.subs.len()
+                        ),
+                    ));
+                }
+            }
         }
         // An unsubscribe is taken even from a connection at its limit, since
         // it can only reduce work. At most one can wait per subscription, so
@@ -524,6 +571,10 @@ impl<B: Backend> Gateway<B> {
         }
         let max_credential = self.limits.max_credential;
         self.refuse_size("credential", ask.credential.len(), max_credential)?;
+        if state.subs.contains_key(&ask.request) {
+            self.stats.bookkeeping += 1;
+            return Err(id_in_use());
+        }
         if state.in_flight >= self.limits.max_in_flight {
             self.stats.bookkeeping += 1;
             return Err(Refusal::overloaded(1));

@@ -68,11 +68,12 @@ struct Joinable {
 
 /// A subscription the carrier keeps count of.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum Sub {
-    /// The subscribe message is with the gateway and has not been answered.
-    Pending,
-    /// `Subscribed` has been delivered.
-    Open,
+struct Sub {
+    /// `Subscribed` has been delivered. Until then the subscribe message is
+    /// with the gateway and counts as a request that has not been answered.
+    open: bool,
+    /// An unsubscribe for it is with the gateway and has not been answered.
+    ending: bool,
 }
 
 /// The server side of the native protocol on one connection.
@@ -473,6 +474,9 @@ impl WireCarrier {
                 credential,
                 data,
             } => {
+                if self.refuse_id_in_use(request) {
+                    return;
+                }
                 let mut ask = Message::store_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.store_blob(ask, data) {
@@ -485,6 +489,9 @@ impl WireCarrier {
                 credential,
                 blob,
             } => {
+                if self.refuse_id_in_use(request) {
+                    return;
+                }
                 let mut ask = Message::load_blob(request).with_credential(credential);
                 ask.early = early;
                 match gateway.load_blob(ask, blob) {
@@ -515,11 +522,11 @@ impl WireCarrier {
     ) {
         message.early = early;
         let request = message.request;
-        let subscribe = message.kind == Kind::Subscribe;
-        if subscribe
-            && self.subs.len() >= self.config.max_subscriptions
-            && !self.subs.contains_key(&request)
-        {
+        let kind = message.kind;
+        if kind != Kind::Unsubscribe && self.refuse_id_in_use(request) {
+            return;
+        }
+        if kind == Kind::Subscribe && self.subs.len() >= self.config.max_subscriptions {
             let detail = format!(
                 "the connection already has {} subscriptions, the most allowed",
                 self.subs.len()
@@ -534,12 +541,41 @@ impl WireCarrier {
         match taken {
             Ok(()) => {
                 self.in_flight += 1;
-                if subscribe {
-                    self.subs.entry(request).or_insert(Sub::Pending);
+                match kind {
+                    Kind::Subscribe => {
+                        let sub = Sub {
+                            open: false,
+                            ending: false,
+                        };
+                        self.subs.insert(request, sub);
+                    }
+                    Kind::Unsubscribe => {
+                        if let Some(sub) = self.subs.get_mut(&request) {
+                            sub.ending = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Err(refusal) => self.refuse(request, refusal),
         }
+    }
+
+    /// Refuses a request sent under the id of a subscription the carrier
+    /// counts, and says whether it did. Until a subscription has ended its
+    /// id names it: what the gateway delivers under that id is taken to be
+    /// about the subscription. Only its unsubscribe may be sent under it
+    /// (DX11001).
+    fn refuse_id_in_use(&mut self, request: RequestId) -> bool {
+        if !self.subs.contains_key(&request) {
+            return false;
+        }
+        let refusal = Refusal::new(
+            RefusalCode::BadMessage,
+            "this request id is already in use for a subscription",
+        );
+        self.refuse(request, refusal);
+        true
     }
 
     /// Queues the answer to a request the gateway would not take.
@@ -606,43 +642,59 @@ impl WireCarrier {
     }
 
     /// Keeps count of requests and subscriptions as a reply goes out.
+    ///
+    /// A subscription ends here on what ends it in the gateway, so that the
+    /// two count the same (DX11002).
     fn account(&mut self, outbound: &Outbound) {
         let request = outbound.request;
         match &outbound.reply {
             Reply::Push { .. } => {}
             Reply::Subscribed { .. } => {
                 // The subscribe has been answered. From here on it counts as
-                // a subscription and no longer as a request.
+                // a subscription and no longer as a request. An answer that
+                // finds no subscribe waiting makes no subscription: the
+                // gateway holds none for it either.
                 self.release();
                 if let Some(sub) = self.subs.get_mut(&request) {
-                    *sub = Sub::Open;
-                } else if self.subs.len() < self.config.max_subscriptions {
-                    self.subs.insert(request, Sub::Open);
+                    sub.open = true;
                 }
             }
             Reply::Unsubscribed => {
                 // The answer to an unsubscribe, and the end of the
-                // subscription.
-                self.subs.remove(&request);
+                // subscription it was sent for. If that subscription ended
+                // first, the answer finds none, or a later one under the
+                // same id, which it leaves alone.
+                if self.subs.get(&request).is_some_and(|sub| sub.ending) {
+                    self.subs.remove(&request);
+                }
                 self.release();
             }
             Reply::Lagged { .. } => {
                 // The gateway dropped the subscription. No request asked
                 // for that, so none is answered, unless the subscribe itself
                 // was still waiting.
-                if self.subs.remove(&request) == Some(Sub::Pending) {
+                if self.subs.remove(&request).is_some_and(|sub| !sub.open) {
                     self.release();
                 }
             }
             Reply::Refused(_) => {
-                // A refusal answers a message. If the subscribe was still
-                // waiting, it is the subscribe that was refused. An open
-                // subscription stays counted: what was refused may be its
-                // unsubscribe.
-                if self.subs.get(&request) == Some(&Sub::Pending) {
-                    self.subs.remove(&request);
+                // A refusal under the id of a subscription ends it: the
+                // subscribe was refused, or its unsubscribe was, which the
+                // server does only when it holds the subscription no longer
+                // (DX11003). For an open subscription with no unsubscribe
+                // waiting the carrier knows of no request the refusal could
+                // answer: the server ended the subscription, and no slot is
+                // freed.
+                let ended_by_server = matches!(
+                    self.subs.remove(&request),
+                    Some(Sub {
+                        open: true,
+                        ending: false,
+                    })
+                );
+                if !ended_by_server {
+                    self.release();
                 }
-                self.release();
             }
             Reply::Accepted { .. }
             | Reply::Rejected { .. }

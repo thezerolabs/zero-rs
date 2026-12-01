@@ -85,9 +85,12 @@
 //!
 //! Every `MESSAGE`, `STORE_BLOB` and `LOAD_BLOB` is a request and carries a
 //! request id that the client chooses. An id must be unique among the
-//! client's open requests; the server does not check that it is. An
-//! unsubscribe is the one message that reuses an id: it carries the id of
-//! the subscription it ends.
+//! client's open requests and subscriptions. An unsubscribe is the one
+//! message that reuses an id: it carries the id of the subscription it
+//! ends. Any other request under the id of a subscription that has not
+//! ended is refused with `BadMessage`, from the subscribe on, answered or
+//! not. Two requests that share an id and are not subscriptions are not
+//! told apart by the server, nor are their answers.
 //!
 //! The answer to a request is an `OUTBOUND` frame with the same id. A client
 //! may send any number of requests without waiting, and the answers come
@@ -97,7 +100,17 @@
 //!
 //! A subscribe is answered with `Subscribed`, after which pushes with the
 //! same id follow until a final reply for that id: `Unsubscribed`, `Lagged`
-//! or `Refused`.
+//! or `Refused`. `Unsubscribed` answers the client's unsubscribe. `Lagged`
+//! and `Refused` come when the server ends the subscription itself, and
+//! answer nothing: the client was too slow for it, or the partition stopped,
+//! stepped down or is shutting down. A `Refused` that answers an
+//! unsubscribe ends the subscription too: the server refuses an unsubscribe
+//! it has taken only when it holds the subscription no longer. If the
+//! server ends a subscription while the client's unsubscribe for it is on
+//! its way, the client is sent one final reply for the id, the answer to
+//! the unsubscribe. A client that has sent an unsubscribe and is sent
+//! `Lagged` for the subscription is still sent the answer to the
+//! unsubscribe after it.
 //!
 //! The fields of a message that say who sent it and whether it arrived as
 //! early data are never read from the wire. The server sets the early-data
