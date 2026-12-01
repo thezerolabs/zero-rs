@@ -3382,3 +3382,26 @@ fn the_carrier_ends_a_subscription_on_what_the_gateway_ends_it_on() {
     assert_eq!(rig.counts(), (0, 1));
     assert!(!rig.carrier.is_done());
 }
+
+#[test]
+fn the_carrier_is_open_from_the_preface_until_it_begins_to_close() {
+    let mut rig = Rig::new(WireConfig::default());
+    assert!(!rig.carrier.is_open());
+    rig.send(&PREFACE);
+    assert!(rig.carrier.is_open());
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    rig.deliver(1, subscribed());
+    assert_eq!(rig.counts(), (0, 1));
+    assert!(rig.carrier.is_open());
+
+    // After its goodbye the carrier drops what it is handed, so what it
+    // counts stands still.
+    let now = rig.now;
+    rig.carrier
+        .go_away(&mut rig.server, RefusalCode::ShuttingDown, "bye", now);
+    assert!(!rig.carrier.is_open());
+    let counts = rig.counts();
+    rig.deliver(1, refused(RefusalCode::Stopped, ""));
+    assert_eq!(rig.counts(), counts);
+    assert!(!rig.carrier.is_open());
+}

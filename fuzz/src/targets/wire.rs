@@ -1,7 +1,7 @@
 //! `fuzz_wire_frame`: the framing of the native protocol, its client codec
 //! and its carrier.
 //!
-//! The first byte picks one of three runs.
+//! The first byte picks one of four runs.
 //!
 //! - Frames to the server: bytes go through a frame decoder whole and in
 //!   pieces, and both must give the same frames and the same error, with
@@ -15,21 +15,44 @@
 //!   the input or raw, to a `WireCarrier` on an edge, with the checks the
 //!   edge makes ([`crate::edge`]). The connection's settings are the
 //!   server's, or for some inputs ones small enough to be reached.
+//! - The carrier's subscriptions: the same, for a client that keeps to four
+//!   request ids and two keys ([`values::narrow`]), so that a short input
+//!   uses an id again, asks under the id of a subscription, and ends a
+//!   subscription from both sides at once. The one thing this client does
+//!   not do is subscribe under an id that a request of its own still waits
+//!   under.
+//!
+//! In both runs of the carrier the counts of subscriptions are held to each
+//! other whenever the connection is at rest: what the carrier counts, what
+//! the gateway counts, and what the backend was told
+//! ([`Edge::watch_subscriptions`]). The backend's count is left out once a
+//! client has subscribed under the id of a request of its own that waited
+//! for its answer, which the first of the two runs can do: the server
+//! cannot see that, and the counts can then part.
 
 use bytes::Bytes;
-use zr_core::Lsn;
-use zr_gateway::{Kind, Message, Outbound, Reply, StreamId};
+use zr_core::{BlobRef, Lsn, Nanos, RefusalCode};
+use zr_gateway::{Carrier, Connection, Dispatch, Kind, Message, Outbound, Reply, StreamId};
 use zr_wire::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
 use zr_wire::{ClientCodec, ClientConfig, ClientError, ClientEvent, ClientFrame, PREFACE};
 use zr_wire::{WireCarrier, WireConfig};
 
-use crate::edge::{Bounds, Edge, SECOND, Setup, write_answer as answer};
+use crate::edge::{Bounds, Edge, SECOND, Setup, Tally, write_answer as answer, write_push};
 use crate::input::{Input, Script, split};
-use crate::values;
+use crate::values::{self, Narrow, narrow_byte, write_refusal};
 use crate::work::{Linear, counted};
 
 /// The allocations one run may make, for each byte of input.
 const ALLOCATIONS: Linear = Linear {
+    base: 2_000,
+    per_unit: 16,
+};
+
+/// The allocations a run of the carrier's subscriptions may make, for each
+/// byte of input. There a byte of input stands for a whole request, and the
+/// frame it comes in, the refusal or the answer it gets and the frame that
+/// goes back in are all allocated for it.
+const SUBSCRIPTION_ALLOCATIONS: Linear = Linear {
     base: 2_000,
     per_unit: 16,
 };
@@ -48,15 +71,28 @@ const BOUNDS: Bounds = Bounds {
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
-    let ((), allocations) = counted(|| {
+    let units = data.len() as u64;
+    let (narrow, allocations) = counted(|| {
         let mut input = Input::new(data);
-        match input.byte() % 3 {
+        // One first byte in four picks the run added last, and the others
+        // pick as they did when there were three.
+        let first = input.byte();
+        if first % 4 == 3 {
+            subscriptions(&mut input, units);
+            return true;
+        }
+        match first % 3 {
             0 => to_server(&mut input),
             1 => to_client(&mut input),
-            _ => carrier(&mut input, data.len() as u64),
+            _ => carrier(&mut input, units),
         }
+        false
     });
-    ALLOCATIONS.check("wire allocations", allocations, data.len() as u64);
+    if narrow {
+        SUBSCRIPTION_ALLOCATIONS.check("wire subscription allocations", allocations, units);
+    } else {
+        ALLOCATIONS.check("wire allocations", allocations, units);
+    }
 }
 
 /// Frame limits: the defaults, or small ones.
@@ -206,17 +242,77 @@ fn config(input: &mut Input<'_>) -> WireConfig {
     }
 }
 
+/// The carrier, telling the edge after everything it does how many
+/// subscriptions it counts.
+struct Telling {
+    carrier: WireCarrier,
+    tally: Tally,
+}
+
+impl Telling {
+    /// Tells the count while the carrier is open. Before the preface and
+    /// after its goodbye it drops the replies it is handed, and what it
+    /// counts does not follow the gateway.
+    fn tell(&self) {
+        let open = self.carrier.is_open();
+        self.tally.tell(open.then(|| self.carrier.subscriptions()));
+    }
+}
+
+impl Carrier for Telling {
+    fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        self.carrier.drive(conn, gateway, now);
+        self.tell();
+    }
+
+    fn deliver(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        out: Outbound,
+        now: Nanos,
+    ) {
+        self.carrier.deliver(conn, gateway, out, now);
+        self.tell();
+    }
+
+    fn next_timeout(&self) -> Option<Nanos> {
+        self.carrier.next_timeout()
+    }
+
+    fn is_done(&self) -> bool {
+        self.carrier.is_done()
+    }
+
+    fn shutdown(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) -> bool {
+        let said = self.carrier.shutdown(conn, gateway, now);
+        self.tell();
+        said
+    }
+}
+
+/// An edge with a `WireCarrier` on it whose counts of subscriptions are held
+/// to the gateway's and the backend's.
+fn edge(name: &'static str, setup: &Setup, config: WireConfig, units: u64) -> Edge {
+    let tally = Tally::new();
+    let carrier = Telling {
+        carrier: WireCarrier::new(config),
+        tally: tally.clone(),
+    };
+    let mut edge = Edge::new(name, Box::new(carrier), setup, false, BOUNDS, units);
+    edge.watch_subscriptions(tally);
+    edge
+}
+
 fn carrier(input: &mut Input<'_>, units: u64) {
     let setup = Setup::read(input);
     let config = config(input);
-    let mut edge = Edge::new(
-        "wire",
-        Box::new(WireCarrier::new(config)),
-        &setup,
-        false,
-        BOUNDS,
-        units,
-    );
+    let mut edge = edge("wire", &setup, config, units);
     edge.start();
     let s = StreamId::SINGLE;
     if !input.bool() {
@@ -267,6 +363,55 @@ fn carrier(input: &mut Input<'_>, units: u64) {
     }
     edge.finish();
 }
+
+/// The step of [`subscriptions`] that sends a request from the client.
+const ASK: u8 = 8;
+
+fn subscriptions(input: &mut Input<'_>, units: u64) {
+    let setup = Setup::read(input);
+    let config = config(input);
+    let mut edge = edge("wire subscriptions", &setup, config, units);
+    edge.start();
+    let s = StreamId::SINGLE;
+    edge.send(s, &PREFACE);
+    while !input.is_empty() {
+        match input.byte() % 12 {
+            // The backend's answers, pushes and endings, the clock, the
+            // client's reading and the handshake.
+            op @ 0..ASK => edge.common(op, input),
+            _ => {
+                let mut out = Vec::new();
+                let written = match values::narrow(input.byte()) {
+                    // This client keeps to the one rule the server cannot
+                    // hold it to: it subscribes under no id that a request
+                    // of its own still waits under.
+                    Narrow::Message(message)
+                        if message.kind == Kind::Subscribe && edge.waits_under(message.request) =>
+                    {
+                        continue;
+                    }
+                    Narrow::Message(message) => frame::put_message(&mut out, &message, usize::MAX),
+                    Narrow::Store(request) => {
+                        frame::put_store_blob(&mut out, request, b"", b"blob", usize::MAX)
+                    }
+                    Narrow::Load(request) => frame::put_load_blob(&mut out, request, b"", &BLOB),
+                };
+                written.expect("a small request fits a frame");
+                // The byte stood for the whole frame, so the frame is what
+                // the work of the connection is held to.
+                edge.allow(out.len() as u64);
+                edge.send(s, &out);
+            }
+        }
+    }
+    edge.finish();
+}
+
+/// The blob a client of [`subscriptions`] asks for.
+const BLOB: BlobRef = BlobRef {
+    hash: [7; 32],
+    len: 4,
+};
 
 /// What the carrier's tests send: a command, pings, a blob stored and one
 /// loaded, a query and a subscription.
@@ -422,6 +567,122 @@ pub fn seeds() -> Vec<Vec<u8>> {
     script.byte(5);
     script.byte(3).byte(0).byte(4).piece(b"moved").u32(0);
     answer(&mut script, Some(Kind::Command), b"done");
+    seeds.push(script.build());
+    seeds.extend(subscription_seeds());
+    seeds
+}
+
+/// Starts a seed for [`subscriptions`]: the run, the server's settings or
+/// small ones, and the carrier's own.
+fn narrow_script(small: bool) -> Script {
+    let mut script = Script::new();
+    script.byte(3);
+    if small {
+        // A budget of 256 bytes more than the two that follow say, small
+        // limits, and for the carrier three requests and two subscriptions
+        // at a time.
+        script.byte(3).u16(64);
+        script
+            .byte(1)
+            .u16(512)
+            .u16(512)
+            .u16(512)
+            .byte(3)
+            .byte(2)
+            .byte(1)
+            .u16(512);
+    } else {
+        script.byte(0).byte(0);
+    }
+    script
+}
+
+/// Writes the step by which the client of [`subscriptions`] asks for `what`,
+/// one of the constants of [`Narrow`].
+fn ask(script: &mut Script, what: u8, request: u64, other: bool) {
+    script.byte(ASK).byte(narrow_byte(what, request, other));
+}
+
+/// Writes the step by which the backend refuses the first request waiting.
+fn refuse(script: &mut Script, code: RefusalCode) {
+    script.byte(0).byte(0).byte(7);
+    write_refusal(script, code, "no", 0);
+}
+
+/// The seeds of [`subscriptions`]: what the carrier's and the gateway's
+/// tests do to a subscription and its request id.
+fn subscription_seeds() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for small in [false, true] {
+        // A subscription, and everything else asked under its id while it
+        // lasts; then its end, and the id used again with the other key,
+        // for a subscription that lags.
+        let mut script = narrow_script(small);
+        ask(&mut script, Narrow::SUBSCRIBE, 1, false);
+        answer(&mut script, Some(Kind::Subscribe), b"");
+        for what in [
+            Narrow::QUERY,
+            Narrow::COMMAND,
+            Narrow::SUBSCRIBE,
+            Narrow::STORE,
+            Narrow::LOAD,
+        ] {
+            ask(&mut script, what, 1, false);
+        }
+        write_push(&mut script, b"pushed");
+        ask(&mut script, Narrow::UNSUBSCRIBE, 1, false);
+        answer(&mut script, Some(Kind::Unsubscribe), b"");
+        ask(&mut script, Narrow::SUBSCRIBE, 1, true);
+        answer(&mut script, Some(Kind::Subscribe), b"");
+        script.byte(2).byte(0).byte(7).u16(3);
+        ask(&mut script, Narrow::QUERY, 1, false);
+        answer(&mut script, Some(Kind::Query), b"42");
+        seeds.push(script.build());
+
+        // Subscriptions the server ends: one with nothing waiting, one
+        // while its unsubscribe waits, which is then refused, and one whose
+        // unsubscribe is refused though the server had not ended it.
+        let mut script = narrow_script(small);
+        for request in [1, 2] {
+            ask(&mut script, Narrow::SUBSCRIBE, request, false);
+            answer(&mut script, Some(Kind::Subscribe), b"");
+        }
+        script.byte(3).byte(0);
+        write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
+        ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+        script.byte(3).byte(0);
+        write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
+        refuse(&mut script, RefusalCode::Stopped);
+        ask(&mut script, Narrow::SUBSCRIBE, 2, false);
+        answer(&mut script, Some(Kind::Subscribe), b"");
+        ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+        refuse(&mut script, RefusalCode::Stopped);
+        ask(&mut script, Narrow::SUBSCRIBE, 2, true);
+        answer(&mut script, Some(Kind::Subscribe), b"");
+        seeds.push(script.build());
+    }
+
+    // A subscribe under the id of a request that has been answered, and
+    // one under the id of a request that has not, which this client leaves
+    // unsent; a subscribe that is refused; and one that is refused at once
+    // because the backend takes nothing.
+    let mut script = narrow_script(false);
+    ask(&mut script, Narrow::QUERY, 3, false);
+    answer(&mut script, Some(Kind::Query), b"42");
+    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    refuse(&mut script, RefusalCode::Stopped);
+    ask(&mut script, Narrow::QUERY, 3, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    answer(&mut script, Some(Kind::Query), b"42");
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    refuse(&mut script, RefusalCode::Overloaded);
+    script.byte(6).byte(1);
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    script.byte(6).byte(0);
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 4, true);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    answer(&mut script, Some(Kind::Unsubscribe), b"");
     seeds.push(script.build());
     seeds
 }

@@ -9,14 +9,20 @@
 //! must survive an encoding and a decoding unchanged. Every run counts its
 //! allocations and holds them to a bound that grows with the input
 //! (D462).
+//!
+//! One run in eight puts a gateway behind the codec: see [`bookkeeping`].
 
 use bytes::Bytes;
-use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal};
+use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::codec::{decode_message, decode_outbound, encode_message, encode_outbound};
-use zr_gateway::{Kind, Message, Outbound, Reply};
+use zr_gateway::{
+    Budget, Checks, ConnInfo, ConnState, Dispatch, Gateway, Kind, Limits, Message, Outbound, Reply,
+    RequestId,
+};
 
+use crate::edge::{Waiting, write_answer as answer, write_push};
 use crate::input::{Input, Script};
-use crate::values;
+use crate::values::{self, Narrow, narrow_byte, write_refusal};
 use crate::work::{Linear, counted};
 
 /// The allocations one run may make, for each byte of input.
@@ -25,18 +31,192 @@ const ALLOCATIONS: Linear = Linear {
     per_unit: 4,
 };
 
+/// The allocations a run of the bookkeeping may make, for each byte of
+/// input. There a byte of input stands for a whole request, and the message
+/// it is, the refusal or the answer it gets and what the gateway keeps for
+/// it are all allocated for it.
+const BOOKKEEPING_ALLOCATIONS: Linear = Linear {
+    base: 64,
+    per_unit: 8,
+};
+
 /// Runs one input.
 pub fn run(data: &[u8]) {
-    let ((), allocations) = counted(|| {
+    let units = data.len() as u64;
+    let (kept, allocations) = counted(|| {
         let mut input = Input::new(data);
-        match input.byte() % 4 {
+        // One first byte in eight picks the run added last, and the others
+        // pick as they did when there were four.
+        let first = input.byte();
+        if first % 8 == 4 {
+            bookkeeping(&mut input);
+            return true;
+        }
+        match first % 4 {
             0 => message_bytes(input.rest()),
             1 => outbound_bytes(input.rest()),
             2 => message_value(&mut input),
             _ => outbound_value(&mut input),
         }
+        false
     });
-    ALLOCATIONS.check("gateway codec allocations", allocations, data.len() as u64);
+    if kept {
+        BOOKKEEPING_ALLOCATIONS.check("gateway bookkeeping allocations", allocations, units);
+    } else {
+        ALLOCATIONS.check("gateway codec allocations", allocations, units);
+    }
+}
+
+/// The step of [`bookkeeping`] by which the carrier lets go of a
+/// subscription.
+const DROP: u8 = 5;
+/// The step that submits a message decoded from bytes of the input.
+const DECODED: u8 = 6;
+/// The step that submits a request of [`values::narrow`].
+const ASK: u8 = 7;
+
+/// The gateway's bookkeeping of one connection's subscriptions, with the
+/// codec on both sides of it and no carrier.
+///
+/// The connection sends messages, decoded from bytes of the input or built
+/// from it and taken through the codec, and requests for blobs. Behind the
+/// gateway is the backend the edges use ([`Waiting`]), and what it answers,
+/// pushes and ends goes through the codec as well before the gateway is
+/// given it. After every step:
+///
+/// - the subscriptions the gateway counts for the connection must agree
+///   with what the backend was told ([`Waiting::agrees_with`]);
+/// - the server's budget must be charged the keys of those subscriptions
+///   and nothing else, whenever no unsubscribe waits for its answer.
+///
+/// When the connection closes the backend must be left with no
+/// subscription, and the budget with nothing charged.
+///
+/// The backend's side of this holds only until a client subscribes under
+/// the id of a request of its own that still waits for its answer
+/// ([`Waiting::reused_an_id`]). The requests built here never do; a message
+/// decoded from the input can.
+fn bookkeeping(input: &mut Input<'_>) {
+    let flags = input.byte();
+    // Room for every key, or for a few bytes of them.
+    let room = match flags & 1 {
+        0 => 1 << 20,
+        _ => usize::from(input.byte()),
+    };
+    let limits = match flags & 2 {
+        0 => Limits::default(),
+        _ => Limits {
+            max_in_flight: 3,
+            max_subscriptions: 2,
+            ..Limits::default()
+        },
+    };
+    let budget = Budget::new(room);
+    let mut gateway =
+        Gateway::new(Waiting::default(), Checks::new(), limits).with_budget(budget.clone());
+    let mut state = ConnState::new(ConnInfo::memory(1));
+    while !input.is_empty() {
+        match input.byte() % 8 {
+            0 | 1 => {
+                if let Some(out) = gateway.backend_mut().answer(input) {
+                    let mut out = through_codec(out);
+                    gateway.outgoing(&mut state, &mut out);
+                }
+            }
+            2 => {
+                if let Some(out) = gateway.backend_mut().push(input) {
+                    let mut out = through_codec(out);
+                    gateway.outgoing(&mut state, &mut out);
+                }
+            }
+            3 => {
+                if let Some((request, refusal)) = gateway.backend_mut().end(input)
+                    && let Some(out) = gateway.ended(&mut state, request, refusal)
+                {
+                    through_codec(out);
+                }
+            }
+            4 => gateway.backend_mut().refuse_all(input.bool()),
+            DROP => {
+                let request = 1 + RequestId::from(input.byte() & 3);
+                gateway.conn(&mut state).drop_subscription(request);
+            }
+            DECODED => {
+                if let Ok(message) = decode_message(&Bytes::copy_from_slice(input.piece())) {
+                    let _ = gateway.conn(&mut state).submit(message);
+                }
+            }
+            _ => {
+                let asked = values::narrow(input.byte());
+                // This client keeps to the one rule the gateway cannot hold
+                // it to: it subscribes under no id that a request of its own
+                // still waits under.
+                if let Narrow::Message(message) = &asked
+                    && message.kind == Kind::Subscribe
+                    && gateway.backend().waits_under(message.request)
+                {
+                    continue;
+                }
+                let mut conn = gateway.conn(&mut state);
+                let _ = match asked {
+                    Narrow::Message(message) => {
+                        let mut bytes = Vec::new();
+                        encode_message(&message, &mut bytes);
+                        let read = decode_message(&Bytes::from(bytes))
+                            .expect("a message built here reads back");
+                        assert_eq!(read, *message);
+                        conn.submit(read)
+                    }
+                    Narrow::Store(request) => {
+                        conn.store_blob(Message::store_blob(request), Bytes::from_static(b"blob"))
+                    }
+                    Narrow::Load(request) => conn.load_blob(Message::load_blob(request), BLOB),
+                };
+            }
+        }
+        let told = gateway
+            .backend()
+            .agrees_with("gateway bookkeeping", state.subscriptions());
+        if told.ending == 0 && !gateway.backend().reused_an_id() {
+            assert_eq!(
+                budget.used(),
+                told.key_bytes,
+                "the budget is charged {} bytes for {} subscriptions whose keys are {} bytes",
+                budget.used(),
+                state.subscriptions(),
+                told.key_bytes
+            );
+        }
+    }
+    gateway.closed(&mut state);
+    if !gateway.backend().reused_an_id() {
+        let left = gateway.backend().left();
+        assert_eq!(
+            left, 0,
+            "the backend is left with {left} subscriptions after the connection closed"
+        );
+    }
+    assert_eq!(
+        budget.used(),
+        0,
+        "the budget is charged after the connection closed"
+    );
+}
+
+/// The blob a connection of [`bookkeeping`] asks for.
+const BLOB: BlobRef = BlobRef {
+    hash: [7; 32],
+    len: 4,
+};
+
+/// Takes something the backend made through the codec, as it travels to the
+/// edge that holds the connection.
+fn through_codec(out: Outbound) -> Outbound {
+    let mut bytes = Vec::new();
+    encode_outbound(&out, &mut bytes);
+    let read = decode_outbound(&Bytes::from(bytes)).expect("what the backend sends reads back");
+    assert_eq!(read, out);
+    read
 }
 
 fn message_bytes(bytes: &[u8]) {
@@ -186,5 +366,115 @@ pub fn seeds() -> Vec<Vec<u8>> {
             .piece(b"hello")
             .build(),
     );
+    seeds.extend(bookkeeping_seeds(&subscribe));
+    seeds
+}
+
+/// Writes the step by which the connection of [`bookkeeping`] asks for
+/// `what`, one of the constants of [`Narrow`].
+fn ask(script: &mut Script, what: u8, request: RequestId, other: bool) {
+    script.byte(ASK).byte(narrow_byte(what, request, other));
+}
+
+/// Writes the step by which the backend refuses the first request waiting.
+fn refuse(script: &mut Script, code: RefusalCode) {
+    script.byte(0).byte(0).byte(7);
+    write_refusal(script, code, "no", 0);
+}
+
+/// The seeds of [`bookkeeping`]: what the gateway's tests do to a
+/// subscription and its request id. `subscribe` is a subscribe to send as
+/// the bytes of a message.
+fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+
+    // A subscription, and everything else asked under its id while it
+    // lasts; then its end, and the id used again with the other key, for a
+    // subscription that lags.
+    let mut script = Script::new();
+    script.byte(4).byte(0);
+    ask(&mut script, Narrow::SUBSCRIBE, 1, false);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    for what in [
+        Narrow::QUERY,
+        Narrow::COMMAND,
+        Narrow::SUBSCRIBE,
+        Narrow::STORE,
+        Narrow::LOAD,
+    ] {
+        ask(&mut script, what, 1, false);
+    }
+    write_push(&mut script, b"pushed");
+    ask(&mut script, Narrow::UNSUBSCRIBE, 1, false);
+    answer(&mut script, Some(Kind::Unsubscribe), b"");
+    ask(&mut script, Narrow::SUBSCRIBE, 1, true);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    script.byte(2).byte(0).byte(7).u16(3);
+    ask(&mut script, Narrow::QUERY, 1, false);
+    answer(&mut script, Some(Kind::Query), b"42");
+    seeds.push(script.build());
+
+    // Subscriptions the server ends: one with nothing waiting, one while
+    // its unsubscribe waits, which is then refused, and one whose
+    // unsubscribe is refused though the server had not ended it.
+    let mut script = Script::new();
+    script.byte(4).byte(0);
+    for request in [1, 2] {
+        ask(&mut script, Narrow::SUBSCRIBE, request, false);
+        answer(&mut script, Some(Kind::Subscribe), b"");
+    }
+    script.byte(3).byte(0);
+    write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+    script.byte(3).byte(0);
+    write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
+    refuse(&mut script, RefusalCode::Stopped);
+    ask(&mut script, Narrow::SUBSCRIBE, 2, false);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+    refuse(&mut script, RefusalCode::Stopped);
+    seeds.push(script.build());
+
+    // A subscribe under the id of a request that has been answered, and
+    // one under the id of a request that has not, which this client leaves
+    // unsent; a subscription the carrier lets go of before it is answered;
+    // and one that is refused at once because the backend takes nothing.
+    let mut script = Script::new();
+    script.byte(4).byte(2);
+    ask(&mut script, Narrow::QUERY, 3, false);
+    answer(&mut script, Some(Kind::Query), b"42");
+    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    refuse(&mut script, RefusalCode::Stopped);
+    ask(&mut script, Narrow::QUERY, 3, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    answer(&mut script, Some(Kind::Query), b"42");
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    script.byte(DROP).byte(3);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    script.byte(4).byte(1);
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    script.byte(4).byte(0);
+    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 4, true);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    answer(&mut script, Some(Kind::Unsubscribe), b"");
+    seeds.push(script.build());
+
+    // A budget with room for six bytes of keys: a key of five fits, a
+    // second does not, a key of one does; and a subscribe that arrives as
+    // the bytes of a message once the first has gone.
+    let mut script = Script::new();
+    script.byte(4).byte(1).byte(6);
+    ask(&mut script, Narrow::SUBSCRIBE, 1, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 2, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 2, false);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    script.byte(DROP).byte(0);
+    let mut bytes = Vec::new();
+    encode_message(subscribe, &mut bytes);
+    script.byte(DECODED).piece(&bytes);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    seeds.push(script.build());
     seeds
 }

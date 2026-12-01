@@ -10,8 +10,10 @@
 //! under test, the targets check what the code promises and they can see:
 //! that what is decoded encodes back to the same thing, that bytes a
 //! connection holds for its client go back to the server's budget once the
-//! connection is closed, and that the work an input causes stays within a
-//! bound that grows with the input ([`work`]).
+//! connection is closed, that the subscriptions the native carrier, the
+//! gateway and the backend count for a connection agree, and that the work
+//! an input causes stays within a bound that grows with the input
+//! ([`work`]).
 
 #![forbid(unsafe_code)]
 

@@ -21,8 +21,16 @@
 //!   before the carrier is dropped and after;
 //! - the drives it took and the bytes it sent must be within bounds that
 //!   grow with the input.
+//!
+//! A target whose carrier keeps a count of its subscriptions can have the
+//! counts held to each other as well ([`Edge::watch_subscriptions`]): the
+//! carrier's against the gateway's, and the gateway's against what the
+//! backend was told, each time the connection comes to rest, and when the
+//! connection has closed the backend must be left with no subscription.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use zr_core::{BlobRef, Lsn, Nanos, PartitionId, Position, Refusal, Timestamp};
@@ -127,6 +135,9 @@ enum Ask {
         kind: Kind,
         request: RequestId,
         key: Bytes,
+        /// For a subscribe: the backend has since been told to drop the
+        /// subscription, so answering it puts none in place.
+        dropped: bool,
     },
     Store {
         request: RequestId,
@@ -150,6 +161,26 @@ impl Ask {
 
 /// The backend behind the gateway: it keeps what it is given until the
 /// input answers it.
+///
+/// It holds subscriptions as the engine does. A subscription is put in
+/// place when its subscribe is answered, and goes when the backend ends it,
+/// when its unsubscribe is answered, and when the backend is told to drop
+/// it. What it is given under one request id it acts on in the order it was
+/// given, so a drop that comes behind a subscribe not answered yet ends
+/// that subscription as soon as it is made.
+///
+/// What it sends reaches the gateway at once. A notice that is still on its
+/// way when the client uses the subscription's id again is not something a
+/// run can show.
+///
+/// A client must not use a request id again while a request of its own
+/// under that id waits for its answer. The gateway refuses what it can see,
+/// a request under the id of a subscription it holds. It keeps no list of
+/// the single requests that wait, so a subscribe under the id of one of
+/// those is taken, and the answer to the earlier request is then read as
+/// being about the subscription. From there on the gateway's count and the
+/// backend's can part, and the backend notes that it happened
+/// ([`Waiting::reused_an_id`]).
 #[derive(Debug, Default)]
 pub struct Waiting {
     asks: Vec<Ask>,
@@ -157,8 +188,26 @@ pub struct Waiting {
     subs: Vec<(RequestId, Bytes)>,
     /// Whether every request is refused as it arrives.
     refusing: bool,
+    /// A subscribe was taken under the id of a request that waited.
+    reused: bool,
     /// The requests the backend took.
     pub taken: u64,
+}
+
+/// What a backend was told about subscriptions, as counts: see
+/// [`Waiting::agrees_with`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    /// The subscriptions it holds.
+    pub held: usize,
+    /// The subscribes it has not answered, without those it has since been
+    /// told to drop.
+    pub asked: usize,
+    /// The unsubscribes it has not answered.
+    pub ending: usize,
+    /// The bytes of the keys of the subscriptions it holds and of those
+    /// asked for.
+    pub key_bytes: usize,
 }
 
 impl Waiting {
@@ -170,6 +219,232 @@ impl Waiting {
         self.asks.push(ask);
         Ok(())
     }
+
+    /// Makes the backend refuse every request as it arrives, or take them
+    /// again.
+    pub fn refuse_all(&mut self, refusing: bool) {
+        self.refusing = refusing;
+    }
+
+    /// Whether a request under this id waits for its answer.
+    pub fn waits_under(&self, request: RequestId) -> bool {
+        self.asks.iter().any(|ask| ask.request() == request)
+    }
+
+    /// Whether the client has subscribed under the id of a request of its
+    /// own that waited for its answer, which it must not do and the gateway
+    /// cannot see. What the gateway and the backend count is held to each
+    /// other only until then.
+    pub fn reused_an_id(&self) -> bool {
+        self.reused
+    }
+
+    /// Answers one of the requests waiting, as the input says, and returns
+    /// the answer. With none waiting, nothing is read and nothing returned.
+    pub fn answer(&mut self, input: &mut Input<'_>) -> Option<Outbound> {
+        if self.asks.is_empty() {
+            return None;
+        }
+        // The engine answers what it is given under one request id in the
+        // order it was given: a subscription before its unsubscribe.
+        let request = self.asks[input.below(self.asks.len())].request();
+        let first = self
+            .asks
+            .iter()
+            .position(|ask| ask.request() == request)
+            .expect("the request chosen is there");
+        let ask = self.asks.remove(first);
+        let refused = input.byte() % 8 == 7;
+        let (request, reply) = match ask {
+            Ask::Message {
+                kind,
+                request,
+                key,
+                dropped,
+            } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    match kind {
+                        Kind::Command if input.byte() % 4 == 3 => {
+                            Reply::Rejected { body: body(input) }
+                        }
+                        Kind::Command => Reply::Accepted {
+                            position: position(input),
+                            body: body(input),
+                        },
+                        Kind::Query => Reply::Answer {
+                            position: position(input),
+                            body: body(input),
+                        },
+                        Kind::Signal => Reply::Signalled,
+                        Kind::Subscribe => {
+                            if !dropped {
+                                self.subs.push((request, key.clone()));
+                            }
+                            Reply::Subscribed {
+                                position: position(input),
+                            }
+                        }
+                        Kind::Unsubscribe => Reply::Unsubscribed,
+                    }
+                };
+                if kind == Kind::Unsubscribe {
+                    // Refused or not, the subscription is gone: the engine
+                    // refuses an unsubscribe only once it has let go of its
+                    // subscriptions.
+                    self.subs
+                        .retain(|(id, held)| !(*id == request && *held == key));
+                }
+                (request, reply)
+            }
+            Ask::Store { request, len } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    let mut blob = BlobRef { hash: [0; 32], len };
+                    blob.hash[..8].copy_from_slice(&input.u64().to_le_bytes());
+                    Reply::BlobStored { blob }
+                };
+                (request, reply)
+            }
+            Ask::Load { request, blob } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    Reply::Blob {
+                        blob,
+                        body: body(input),
+                    }
+                };
+                (request, reply)
+            }
+        };
+        Some(Outbound { request, reply })
+    }
+
+    /// Something for one of the subscriptions, as the input says: a push,
+    /// or the notice that it lagged, which ends it. With no subscription,
+    /// nothing is read and nothing returned.
+    pub fn push(&mut self, input: &mut Input<'_>) -> Option<Outbound> {
+        if self.subs.is_empty() {
+            return None;
+        }
+        let at = input.below(self.subs.len());
+        let (request, topic) = self.subs[at].clone();
+        let reply = if input.byte() % 8 == 7 {
+            self.subs.remove(at);
+            Reply::Lagged {
+                topic,
+                position: position(input),
+            }
+        } else {
+            Reply::Push {
+                topic,
+                position: position(input),
+                body: body(input),
+            }
+        };
+        Some(Outbound { request, reply })
+    }
+
+    /// Ends one of the subscriptions from the server's side, as a partition
+    /// that moves away does, and returns its request id and the refusal the
+    /// gateway is to be told of it with. With no subscription, nothing is
+    /// read and nothing returned.
+    pub fn end(&mut self, input: &mut Input<'_>) -> Option<(RequestId, Refusal)> {
+        if self.subs.is_empty() {
+            return None;
+        }
+        let (request, _) = self.subs.remove(input.below(self.subs.len()));
+        Some((request, refusal(input)))
+    }
+
+    /// What the backend was told about subscriptions, as counts.
+    pub fn told(&self) -> Told {
+        let mut told = Told {
+            held: self.subs.len(),
+            asked: 0,
+            ending: 0,
+            key_bytes: self.subs.iter().map(|(_, key)| key.len()).sum(),
+        };
+        for ask in &self.asks {
+            match ask {
+                Ask::Message {
+                    kind: Kind::Subscribe,
+                    key,
+                    dropped: false,
+                    ..
+                } => {
+                    told.asked += 1;
+                    told.key_bytes += key.len();
+                }
+                Ask::Message {
+                    kind: Kind::Unsubscribe,
+                    ..
+                } => told.ending += 1,
+                _ => {}
+            }
+        }
+        told
+    }
+
+    /// Fails the run unless what the backend was told agrees with
+    /// `counted`, the subscriptions the gateway counts for the connection.
+    /// Returns what the backend was told.
+    ///
+    /// The gateway counts a subscription from the moment its subscribe is
+    /// queued, so the subscriptions the backend holds and those it was
+    /// asked for must be as many as the gateway counts. For each
+    /// unsubscribe that waits for its answer the two may differ by one: the
+    /// gateway counts the subscription until the answer, and the backend
+    /// may have ended it already, or may still be asked for one that the
+    /// unsubscribe behind it ends.
+    ///
+    /// Nothing is held to anything once the client has used an id again
+    /// that it was not free to use ([`Waiting::reused_an_id`]).
+    pub fn agrees_with(&self, name: &str, counted: usize) -> Told {
+        let told = self.told();
+        if self.reused {
+            return told;
+        }
+        let backend = told.held + told.asked;
+        assert!(
+            backend <= counted + told.ending && counted <= backend + told.ending,
+            "{name}: the gateway counts {counted} subscriptions, and the backend holds {} and \
+             was asked for {} more, with {} unsubscribes waiting",
+            told.held,
+            told.asked,
+            told.ending
+        );
+        told
+    }
+
+    /// How many subscriptions the backend would hold once it had answered
+    /// everything that waits, in the order it was given and refusing none
+    /// of it.
+    pub fn left(&self) -> usize {
+        let mut held: Vec<(RequestId, &Bytes)> =
+            self.subs.iter().map(|(id, key)| (*id, key)).collect();
+        for ask in &self.asks {
+            match ask {
+                Ask::Message {
+                    kind: Kind::Subscribe,
+                    request,
+                    key,
+                    dropped: false,
+                } => held.push((*request, key)),
+                Ask::Message {
+                    kind: Kind::Unsubscribe,
+                    request,
+                    key,
+                    ..
+                } => held.retain(|(id, of)| !(id == request && *of == key)),
+                _ => {}
+            }
+        }
+        held.len()
+    }
 }
 
 impl Backend for Waiting {
@@ -178,15 +453,33 @@ impl Backend for Waiting {
     }
 
     fn route(&mut self, _conn: u64, message: Message) -> Result<(), Refusal> {
+        let reused = message.kind == Kind::Subscribe && self.waits_under(message.request);
         self.take(Ask::Message {
             kind: message.kind,
             request: message.request,
             key: message.key,
-        })
+            dropped: false,
+        })?;
+        self.reused |= reused;
+        Ok(())
     }
 
-    fn drop_subscription(&mut self, _conn: u64, request: RequestId, _key: Bytes) {
-        self.subs.retain(|(id, _)| *id != request);
+    fn drop_subscription(&mut self, _conn: u64, request: RequestId, key: Bytes) {
+        self.subs
+            .retain(|(id, held)| !(*id == request && *held == key));
+        for ask in &mut self.asks {
+            if let Ask::Message {
+                kind: Kind::Subscribe,
+                request: id,
+                key: asked,
+                dropped,
+            } = ask
+                && *id == request
+                && *asked == key
+            {
+                *dropped = true;
+            }
+        }
     }
 
     fn store_blob(
@@ -323,6 +616,41 @@ struct ClientStream {
     received: Vec<u8>,
 }
 
+/// A carrier's own count of its subscriptions, for a carrier that keeps
+/// one: the carrier tells it after everything it does, and the edge holds
+/// it against the gateway's ([`Edge::watch_subscriptions`]).
+#[derive(Clone, Debug)]
+pub struct Tally(Arc<AtomicUsize>);
+
+impl Tally {
+    /// Stands for a carrier that does not say.
+    const SILENT: usize = usize::MAX;
+
+    /// A tally nothing has been told yet.
+    pub fn new() -> Tally {
+        Tally(Arc::new(AtomicUsize::new(Tally::SILENT)))
+    }
+
+    /// The carrier counts `count` subscriptions. `None` says that its count
+    /// does not follow the gateway's just now, as when it has said goodbye
+    /// and takes no more replies.
+    pub fn tell(&self, count: Option<usize>) {
+        self.0
+            .store(count.unwrap_or(Tally::SILENT), Ordering::Relaxed);
+    }
+
+    fn told(&self) -> Option<usize> {
+        let count = self.0.load(Ordering::Relaxed);
+        (count != Tally::SILENT).then_some(count)
+    }
+}
+
+impl Default for Tally {
+    fn default() -> Tally {
+        Tally::new()
+    }
+}
+
 /// One connection, from the client's side and the server's.
 pub struct Edge {
     name: &'static str,
@@ -350,6 +678,9 @@ pub struct Edge {
     taken_in: u64,
     /// The most of the budget held at once.
     peak: usize,
+    /// The carrier's count of its subscriptions, when the counts are held
+    /// to each other.
+    tally: Option<Tally>,
 }
 
 impl Edge {
@@ -401,7 +732,27 @@ impl Edge {
             sent: 0,
             taken_in: 0,
             peak: 0,
+            tally: None,
         }
+    }
+
+    /// Holds the counts of subscriptions to each other from here on, each
+    /// time the connection comes to rest: what the gateway counts for the
+    /// connection against what the backend was told
+    /// ([`Waiting::agrees_with`]), and against what the carrier counts,
+    /// whenever `tally` holds a count. When the connection has closed, the
+    /// backend must be left with no subscription. The carrier's count is
+    /// held to the gateway's whatever the client does; the backend's only
+    /// until the client uses an id again that it was not free to use
+    /// ([`Waiting::reused_an_id`]).
+    pub fn watch_subscriptions(&mut self, tally: Tally) {
+        self.tally = Some(tally);
+    }
+
+    /// Whether a request the client sent under this id waits for its answer
+    /// in the backend.
+    pub fn waits_under(&self, request: RequestId) -> bool {
+        self.gateway.backend().waits_under(request)
     }
 
     /// Lets the server turn the connection into TLS when its protocol asks
@@ -512,7 +863,7 @@ impl Edge {
                 self.settle();
             }
             6 => {
-                self.gateway.backend_mut().refusing = input.bool();
+                self.gateway.backend_mut().refuse_all(input.bool());
             }
             7 => self.handshake(),
             8 => self.shutdown(),
@@ -522,111 +873,25 @@ impl Edge {
 
     /// Answers one of the requests waiting, as the input says.
     pub fn answer(&mut self, input: &mut Input<'_>) {
-        let backend = self.gateway.backend_mut();
-        if backend.asks.is_empty() {
-            return;
+        if let Some(out) = self.gateway.backend_mut().answer(input) {
+            self.deliver(out);
         }
-        // The engine answers what it is given under one request id in the
-        // order it was given: a subscription before its unsubscribe.
-        let request = backend.asks[input.below(backend.asks.len())].request();
-        let first = backend
-            .asks
-            .iter()
-            .position(|ask| ask.request() == request)
-            .expect("the request chosen is there");
-        let ask = backend.asks.remove(first);
-        let refused = input.byte() % 8 == 7;
-        let (request, reply) = match ask {
-            Ask::Message { kind, request, key } => {
-                let reply = if refused {
-                    Reply::Refused(refusal(input))
-                } else {
-                    match kind {
-                        Kind::Command if input.byte() % 4 == 3 => {
-                            Reply::Rejected { body: body(input) }
-                        }
-                        Kind::Command => Reply::Accepted {
-                            position: position(input),
-                            body: body(input),
-                        },
-                        Kind::Query => Reply::Answer {
-                            position: position(input),
-                            body: body(input),
-                        },
-                        Kind::Signal => Reply::Signalled,
-                        Kind::Subscribe => {
-                            backend.subs.push((request, key));
-                            Reply::Subscribed {
-                                position: position(input),
-                            }
-                        }
-                        Kind::Unsubscribe => Reply::Unsubscribed,
-                    }
-                };
-                if kind == Kind::Unsubscribe {
-                    backend.subs.retain(|(id, _)| *id != request);
-                }
-                (request, reply)
-            }
-            Ask::Store { request, len } => {
-                let reply = if refused {
-                    Reply::Refused(refusal(input))
-                } else {
-                    let mut blob = BlobRef { hash: [0; 32], len };
-                    blob.hash[..8].copy_from_slice(&input.u64().to_le_bytes());
-                    Reply::BlobStored { blob }
-                };
-                (request, reply)
-            }
-            Ask::Load { request, blob } => {
-                let reply = if refused {
-                    Reply::Refused(refusal(input))
-                } else {
-                    Reply::Blob {
-                        blob,
-                        body: body(input),
-                    }
-                };
-                (request, reply)
-            }
-        };
-        self.deliver(Outbound { request, reply });
     }
 
     /// Sends something to one of the subscriptions: a push, or that it
     /// lagged, which ends it.
     pub fn push(&mut self, input: &mut Input<'_>) {
-        let backend = self.gateway.backend_mut();
-        if backend.subs.is_empty() {
-            return;
+        if let Some(out) = self.gateway.backend_mut().push(input) {
+            self.deliver(out);
         }
-        let at = input.below(backend.subs.len());
-        let (request, topic) = backend.subs[at].clone();
-        let reply = if input.byte() % 8 == 7 {
-            backend.subs.remove(at);
-            Reply::Lagged {
-                topic,
-                position: position(input),
-            }
-        } else {
-            Reply::Push {
-                topic,
-                position: position(input),
-                body: body(input),
-            }
-        };
-        self.deliver(Outbound { request, reply });
     }
 
     /// Ends one of the subscriptions from the server's side, as a partition
     /// that moves away does.
     pub fn end_subscription(&mut self, input: &mut Input<'_>) {
-        let backend = self.gateway.backend_mut();
-        if backend.subs.is_empty() {
+        let Some((request, refusal)) = self.gateway.backend_mut().end(input) else {
             return;
-        }
-        let (request, _) = backend.subs.remove(input.below(backend.subs.len()));
-        let refusal = refusal(input);
+        };
         if let Some(out) = self.gateway.ended(&mut self.state, request, refusal) {
             self.hand_over(out);
         }
@@ -723,8 +988,26 @@ impl Edge {
             let mut busy = self.client_turn();
             busy |= self.drive();
             if !busy {
-                return;
+                break;
             }
+        }
+        self.check_subscriptions();
+    }
+
+    /// Holds the counts of subscriptions to each other, if the target asked
+    /// for that: see [`Edge::watch_subscriptions`].
+    fn check_subscriptions(&self) {
+        let Some(tally) = &self.tally else {
+            return;
+        };
+        let counted = self.state.subscriptions();
+        self.gateway.backend().agrees_with(self.name, counted);
+        if let Some(carrier) = tally.told() {
+            assert_eq!(
+                carrier, counted,
+                "{}: the carrier counts {carrier} subscriptions and the gateway {counted}",
+                self.name
+            );
         }
     }
 
@@ -838,6 +1121,14 @@ impl Edge {
         // The gateway gives back what the connection's subscriptions held,
         // which leaves what the carrier holds.
         self.gateway.closed(&mut self.state);
+        if self.tally.is_some() && !self.gateway.backend().reused_an_id() {
+            let left = self.gateway.backend().left();
+            assert_eq!(
+                left, 0,
+                "{}: the backend is left with {left} subscriptions after the connection closed",
+                self.name
+            );
+        }
         assert_eq!(
             self.budget.used(),
             0,

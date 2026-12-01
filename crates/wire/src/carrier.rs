@@ -202,6 +202,14 @@ impl WireCarrier {
         self.subs.len()
     }
 
+    /// Whether the carrier takes requests and replies: the preface has
+    /// arrived and it has not begun to close. Outside of that it is handed
+    /// replies and drops them, so what it counts no longer follows what the
+    /// gateway counts.
+    pub fn is_open(&self) -> bool {
+        self.phase == Phase::Open
+    }
+
     /// How many bytes of output are waiting for the connection to take them.
     pub fn pending_output(&self) -> usize {
         self.out.len() - self.sent
