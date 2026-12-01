@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// ask before it queues a reply (DX11101):
 ///
 /// ```
-/// use zr_gateway::{Budget, Charge};
+/// use zero_rs_gateway::{Budget, Charge};
 ///
 /// let server = Budget::new(1 << 30);
 /// // What the carrier is given as `gateway.budget()`.

@@ -18,7 +18,7 @@ const SECOND: u128 = 1_000_000_000;
 /// runs out of time.
 ///
 /// ```
-/// use zr_gateway::Pace;
+/// use zero_rs_gateway::Pace;
 ///
 /// const SECOND: u64 = 1_000_000_000;
 /// let (grace, min_rate) = (30 * SECOND, 1024);
