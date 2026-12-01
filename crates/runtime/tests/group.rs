@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime,
     RuntimeConfig, RuntimeError, TcpLinks,
 };
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, IdemKey, PartitionId, QueryCtx, RefusalCode};
@@ -64,6 +64,12 @@ impl Net {
 
     fn cut(&self, node: usize, cut: bool) {
         lock(&self.cut)[node] = cut;
+    }
+
+    /// Lets a node that stopped be started again: what is sent to it waits
+    /// until it is.
+    fn restart(&self, node: usize) {
+        lock(&self.nodes)[node] = Node::Waiting(VecDeque::new());
     }
 }
 
@@ -200,11 +206,19 @@ fn ask(
     }
 }
 
+/// The answer to a call, which must come within [`PATIENCE`]: a group
+/// that stalls fails the test instead of hanging it.
+fn answered<T>(call: Call<T>) -> T {
+    call.wait_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("no answer within {PATIENCE:?}"))
+}
+
 fn deposit(nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amount: u64) -> (usize, u64) {
     let (at, outcome) = ask(nodes, |node| {
-        node.handle()
-            .command_once(key, IdemKey(idem), Command::Deposit(amount))
-            .wait()
+        answered(
+            node.handle()
+                .command_once(key, IdemKey(idem), Command::Deposit(amount)),
+        )
     });
     match outcome {
         Outcome::Accepted {
@@ -217,7 +231,7 @@ fn deposit(nodes: &[Option<Runtime<Ledger>>], key: &str, idem: u128, amount: u64
 
 fn balance(nodes: &[Option<Runtime<Ledger>>], key: &str) -> (usize, u64) {
     let (at, outcome) = ask(nodes, |node| {
-        node.handle().query(key, Query::Balance).wait()
+        answered(node.handle().query(key, Query::Balance))
     });
     match outcome {
         Outcome::Answer {
@@ -623,5 +637,221 @@ fn a_replica_whose_application_panics_leaves_its_group_which_goes_on_without_it(
     assert_eq!(reply, 7);
     for node in nodes {
         node.shutdown();
+    }
+}
+
+/// The directory of what node's replica of partition 0 keeps on `disk`.
+fn replica_dir(disk: &SimDisk, name: &str) -> Arc<dyn zr_io::Dir> {
+    disk.dir("node")
+        .subdir("p0000")
+        .and_then(|p| p.subdir("replica"))
+        .and_then(|r| r.subdir(name))
+        .unwrap()
+}
+
+/// What the superblock of a node that has stopped says.
+fn superblock(disk: &SimDisk) -> zr_wal::SuperblockState {
+    *zr_wal::Superblock::open(replica_dir(disk, "meta"))
+        .unwrap()
+        .state()
+}
+
+/// The first position of every batch a node's replica holds on `disk`.
+fn batches(disk: &SimDisk) -> Vec<u64> {
+    let mut firsts: Vec<u64> = replica_dir(disk, "batches")
+        .list()
+        .unwrap()
+        .iter()
+        .filter_map(|name| zr_store::batches::batch_of(name))
+        .collect();
+    firsts.sort_unstable();
+    firsts
+}
+
+/// Snapshots every few records, so that the log is released often.
+fn often(cfg: &mut RuntimeConfig) {
+    cfg.snapshot_every = 8;
+}
+
+#[test]
+fn a_group_that_takes_snapshots_serves_many_times_more_batches_than_its_log_may_hold() {
+    // A log of at most 32 batches: without its release, the primary would
+    // refuse every append past the 32nd.
+    fn small(c: &mut ReplicaConfig) {
+        quick(c);
+        c.max_batches = 32;
+        c.release_step = 4;
+    }
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = small;
+            Some(start(&disks[usize::from(me)], cfg, net.links(me), often).unwrap())
+        })
+        .collect();
+    for i in 1..=400u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    assert_eq!(balance(&nodes, "erin").1, 400);
+    for node in nodes.into_iter().flatten() {
+        assert!(node.health().followers.is_empty());
+        node.shutdown();
+    }
+    // Every replica released the front of its log, behind a snapshot, and
+    // its superblock says where the log now starts. (A release the shutdown
+    // cut short leaves files before that, which the next start removes.)
+    for disk in &disks {
+        let state = superblock(disk);
+        assert!(state.base.0 > 300, "{state:?}");
+        let kept = batches(disk)
+            .into_iter()
+            .filter(|&first| first > state.base.0);
+        assert!(kept.count() <= 32);
+    }
+}
+
+/// Makes node `want` the primary: as long as another leads, that one is
+/// cut off until the rest have chosen another, and joined again.
+fn lead(nodes: &[Option<Runtime<Ledger>>], net: &Net, want: usize, key: &str) -> u64 {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "node {want} never led");
+        let outcome = answered(
+            nodes[want]
+                .as_ref()
+                .unwrap()
+                .handle()
+                .query(key, Query::Balance),
+        );
+        let leader = match outcome {
+            Outcome::Answer {
+                answer: Answer(balance),
+                ..
+            } => return balance,
+            Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => refusal.leader,
+            Outcome::Refused(_) => None,
+            other => panic!("expected an answer or a refusal, got {other:?}"),
+        };
+        let Some(leader) = leader.map(usize::from).filter(|&l| l != want) else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        // Cut off, the leader is replaced once the others notice; joined
+        // again, it learns of the new view.
+        net.cut(leader, true);
+        let moved = Instant::now() + PATIENCE;
+        loop {
+            assert!(Instant::now() < moved, "no other node led");
+            let refused = answered(
+                nodes[want]
+                    .as_ref()
+                    .unwrap()
+                    .handle()
+                    .query(key, Query::Balance),
+            );
+            match refused {
+                Outcome::Refused(r)
+                    if r.code == RefusalCode::NotLeader
+                        && r.leader.map(usize::from) == Some(leader) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Outcome::Refused(r) if r.leader.is_none() => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
+        net.cut(leader, false);
+    }
+}
+
+#[test]
+fn a_node_that_lost_its_disk_rejoins_its_group_through_a_snapshot_from_a_peer() {
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let config = |me: usize| {
+        let mut cfg = GroupConfig::new(7, me as u16, 3);
+        cfg.new_group = true;
+        cfg.tune = quick;
+        cfg
+    };
+    let mut nodes: Vec<Option<Runtime<Ledger>>> = (0..3)
+        .map(|me| Some(start(&disks[me], config(me), net.links(me as u16), often).unwrap()))
+        .collect();
+    let mut total = 0;
+    let mut primary = 0;
+    for i in 1..=100u64 {
+        total += i;
+        let (at, now) = deposit(&nodes, "gil", u128::from(i), i);
+        assert_eq!(now, total);
+        primary = at;
+    }
+
+    // A backup goes, and its disk is lost, while the others go on and
+    // release the front of their logs.
+    let lost = (primary + 1) % 3;
+    let other = 3 - primary - lost;
+    nodes[lost].take().unwrap().shutdown();
+    for i in 101..=200u64 {
+        total += i;
+        assert_eq!(deposit(&nodes, "gil", u128::from(i), i).1, total);
+    }
+
+    // Started again on an empty disk, and not as a new group, it recovers
+    // from its peers (DX0510), which hold the log only from well past its
+    // start: it takes a snapshot from one of them. Recovery needs the
+    // answers of f + 1 peers, so the others stay up until it follows the
+    // primary again, which it shows by the batches it then writes after
+    // the snapshot.
+    let fresh = disk();
+    net.restart(lost);
+    let mut cfg = config(lost);
+    cfg.new_group = false;
+    nodes[lost] = Some(start(&fresh, cfg, net.links(lost as u16), often).unwrap());
+    let mut next = 201u64;
+    let deadline = Instant::now() + PATIENCE;
+    while batches(&fresh).is_empty() {
+        assert!(Instant::now() < deadline, "the node never followed again");
+        total += next;
+        assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+        next += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // With the other backup gone, nothing is committed unless the node that
+    // lost its disk takes part.
+    nodes[other].take().unwrap().shutdown();
+    for _ in 0..20 {
+        total += next;
+        assert_eq!(deposit(&nodes, "gil", u128::from(next), next).1, total);
+        next += 1;
+    }
+
+    // The other backup comes back, and the node that lost its disk is made
+    // the primary: its engine, built from its standby, which started again
+    // from the snapshot, has every deposit.
+    net.restart(other);
+    let mut cfg = config(other);
+    cfg.new_group = false;
+    nodes[other] = Some(start(&disks[other], cfg, net.links(other as u16), often).unwrap());
+    assert_eq!(lead(&nodes, &net, lost, "gil"), total);
+    let (at, now) = deposit(&nodes, "gil", u128::from(next), 1);
+    assert_eq!((at, now), (lost, total + 1));
+    assert!(nodes[lost].as_ref().unwrap().health().followers.is_empty());
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+
+    // Its log starts after the snapshot's base: it never held the first
+    // batch, which its peers no longer hold either.
+    let state = superblock(&fresh);
+    assert!(state.base.0 > 0 && !state.recovering, "{state:?}");
+    assert!(!batches(&fresh).contains(&1));
+    for &peer in &[primary, other] {
+        assert!(!batches(&disks[peer]).contains(&1));
     }
 }

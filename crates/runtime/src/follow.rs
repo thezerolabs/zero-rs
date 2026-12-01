@@ -9,7 +9,7 @@ use zr_core::{App, Lsn, PartitionId};
 use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
-use crate::group;
+use crate::group::{self, StandbyStart};
 use crate::request::Token;
 use crate::shared::Shared;
 
@@ -24,6 +24,12 @@ pub(crate) struct PartFollowers<A: App> {
     pub(crate) others: Vec<Box<dyn Follower>>,
     /// How far the log has been released.
     pub(crate) released: Lsn,
+    /// For a partition of a group: how its standby starts again once its
+    /// replica installed a snapshot from a peer.
+    pub(crate) restart: Option<StandbyStart<A>>,
+    /// The position of the last snapshot installed from a peer that the
+    /// standby started again from.
+    restarted: Lsn,
     pub(crate) retry_at: Option<Instant>,
     /// Subscriptions catching up. They do not hold the log back: one whose
     /// history is released before it is read lags (DX0306).
@@ -42,6 +48,8 @@ impl<A: App> PartFollowers<A> {
             replica: None,
             others: Vec::new(),
             released: Lsn::ZERO,
+            restart: None,
+            restarted: Lsn::ZERO,
             retry_at: None,
             catch_up,
             touched: Vec::new(),
@@ -101,11 +109,37 @@ impl<A: App> PartFollowers<A> {
         }
     }
 
+    /// Starts the standby of a partition of a group again from the newest
+    /// snapshot on its disk once its replica installed one from a peer: the
+    /// log may now start past where the standby got to (DX0578). Returns
+    /// whether it did.
+    fn restart(&mut self, shared: &Shared<A>) -> Result<bool, EngineError> {
+        let part = &shared.parts[self.partition as usize];
+        let (Some(begin), Some(inbox)) = (&self.restart, part.group.get()) else {
+            return Ok(false);
+        };
+        let installed = inbox.installed();
+        if installed <= self.restarted {
+            return Ok(false);
+        }
+        self.replica = Some(begin.start()?);
+        self.restarted = installed;
+        Ok(true)
+    }
+
     /// One bounded round of work for every follower of the partition.
     /// Returns whether any of them got further.
     fn step(&mut self, shared: &Shared<A>) -> bool {
         let mut progress = false;
         let mut failed = false;
+        match self.restart(shared) {
+            Ok(started) => progress |= started,
+            Err(e) => {
+                self.note(shared, "snapshots", &Err(e));
+                self.retry_at = Some(Instant::now() + RETRY);
+                return false;
+            }
+        }
         if let Some(replica) = &mut self.replica {
             let result = replica.step();
             let unsupported = replica.is_unsupported();
@@ -119,6 +153,15 @@ impl<A: App> PartFollowers<A> {
                 // their whole log when they open, and the log is kept.
                 self.replica = None;
             }
+        }
+        if let (Some(replica), Some(inbox)) = (
+            &self.replica,
+            shared.parts[self.partition as usize].group.get(),
+        ) && inbox.saved(replica.newest())
+        {
+            // A partition of a group learns of the snapshot, which lets its
+            // log go and which it can send a peer (DX0565).
+            shared.parts[self.partition as usize].wake();
         }
         for at in 0..self.others.len() {
             let result = self.others[at].step();
@@ -139,10 +182,15 @@ impl<A: App> PartFollowers<A> {
         let Some(replica) = &mut self.replica else {
             return;
         };
+        // In a group, a view or a sink that the log no longer reaches back
+        // to, after a snapshot from a peer was installed past it, can never
+        // catch up: it holds nothing back (DX0579).
+        let first = self.restart.as_ref().map_or(Lsn::ZERO, |r| r.first());
         let others = self
             .others
             .iter()
             .map(|f| f.settled())
+            .filter(|at| at.next() >= first)
             .min()
             .unwrap_or(Lsn(u64::MAX));
         let upto = replica.settled().min(others);

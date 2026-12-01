@@ -36,12 +36,17 @@
 //!   (DX0514, DX0515).
 //! * A read is answered only from committed state that includes every write
 //!   committed before the read arrived (DX0517).
+//! * A replica releases only committed batches, behind a durable snapshot
+//!   of its standby, and its superblock says where its log starts before
+//!   any file of what it released is removed (DX0565). A replica that needs
+//!   what its peers released, having lost its disk or been away, takes a
+//!   snapshot from one of them, sent in chunks that are each checked, and
+//!   checked whole before it is installed (DX0566, DX0567).
 //!
 //! # Not here yet
 //!
-//! Releasing the log behind a snapshot, sending a snapshot to a replica that
-//! is too far behind, and leases for reads that skip the round trip are not
-//! part of this version (DX0526).
+//! Leases for reads that skip the round trip are not part of this version
+//! (DX0526).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

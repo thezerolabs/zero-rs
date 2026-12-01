@@ -20,11 +20,18 @@
 //! Whatever reads the log, the standby, views, sinks and subscriptions
 //! catching up, reads it behind the replica's read point, never past what
 //! the group committed.
+//!
+//! The standby's snapshots let the log go: the replica learns of each one
+//! the standby saves, which it can send a peer that needs it, and releases
+//! the batches that neither the snapshot before it nor a view or a sink
+//! still needs (DX0565). A snapshot a peer sends travels over the same
+//! links, and once the replica has installed it the standby starts again
+//! from it (DX0578).
 
 use std::any::Any;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,12 +41,15 @@ use zr_cluster::{
     Bounded, Config as ReplicaConfig, DiskDone, DiskOp, Message, OpenReader, Output, ReadPoint,
     Replica, Role,
 };
-use zr_core::{App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode};
-use zr_engine::{
-    Caller, CatchUpFollower, Core, EngineConfig, EngineStats, Follower, Member, Outcome,
-    Replica as Standby, SharedView, SinkFollower, ViewFollower,
+use zr_core::{
+    App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode, SnapshotStore,
 };
-use zr_io::Clock;
+use zr_engine::{
+    Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
+    Outcome, Replica as Standby, SharedView, SinkFollower, ViewFollower,
+};
+use zr_io::{Clock, Dir};
+use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore};
 
 use crate::catchup::deliver as deliver_item;
@@ -147,11 +157,18 @@ struct Copying<A: App> {
 }
 
 /// What reaches a partition of a group from other threads: messages from
-/// peers, reports from its disk, and the copy of its standby it asked for.
+/// peers, reports from its disk, and the copy of its standby it asked for;
+/// and what the partition tells its follower thread about the standby.
 pub(crate) struct GroupInbox<A: App> {
     peer: Mutex<PeerQueue>,
     disk: Mutex<VecDeque<DiskDone>>,
     copying: Mutex<Copying<A>>,
+    /// The position of the newest snapshot the standby saved, durable.
+    newest: AtomicU64,
+    /// The position of the last snapshot the replica installed from a
+    /// peer, 0 for none: the standby starts again from the newest snapshot
+    /// on the disk once it has not.
+    installed: AtomicU64,
     cap: usize,
     cap_bytes: usize,
 }
@@ -180,6 +197,8 @@ impl<A: App> GroupInbox<A> {
                 asked: None,
                 answer: None,
             }),
+            newest: AtomicU64::new(0),
+            installed: AtomicU64::new(0),
             cap: cap.max(1),
             cap_bytes,
         }
@@ -223,6 +242,69 @@ impl<A: App> GroupInbox<A> {
 
     fn take_answer(&self) -> Option<Copied<A>> {
         lock(&self.copying).answer.take()
+    }
+
+    /// Records that the standby saved a snapshot at `lsn`, durable. Returns
+    /// whether it is newer than any before it.
+    pub(crate) fn saved(&self, lsn: Lsn) -> bool {
+        self.newest.fetch_max(lsn.0, Ordering::AcqRel) < lsn.0
+    }
+
+    /// The position of the newest snapshot the standby saved.
+    fn newest(&self) -> Lsn {
+        Lsn(self.newest.load(Ordering::Acquire))
+    }
+
+    /// The position of the last snapshot the replica installed from a peer.
+    pub(crate) fn installed(&self) -> Lsn {
+        Lsn(self.installed.load(Ordering::Acquire))
+    }
+}
+
+/// What a partition of a group needs to start its standby: from the newest
+/// snapshot on its disk as it opens, and again once its replica installed a
+/// snapshot from a peer, since its log may then start past the standby.
+pub(crate) struct StandbyStart<A: App> {
+    app: Arc<A>,
+    partition: PartitionId,
+    idem_entries: usize,
+    idem_bytes: usize,
+    every: u64,
+    snapshots: Arc<dyn Dir>,
+    keep: usize,
+    open: OpenReader,
+    point: ReadPoint,
+}
+
+impl<A: App> StandbyStart<A> {
+    /// A standby from the newest snapshot that reads back whole, or from an
+    /// empty partition if there is none, fed what the group committed
+    /// (DX0539).
+    pub(crate) fn start(&self) -> Result<Standby<A>, EngineError> {
+        let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
+        let core = match store.latest()? {
+            Some((lsn, bytes)) => Core::restore(
+                self.app.clone(),
+                self.partition,
+                self.idem_entries,
+                self.idem_bytes,
+                lsn,
+                &bytes,
+            )?,
+            None => Core::new(
+                self.app.clone(),
+                self.partition,
+                self.idem_entries,
+                self.idem_bytes,
+            ),
+        };
+        let reader = committed_reader(&self.open, &self.point)?;
+        Ok(Standby::new(core, reader, Box::new(store), self.every))
+    }
+
+    /// The first position the replica's log holds.
+    pub(crate) fn first(&self) -> Lsn {
+        self.point.first()
     }
 }
 
@@ -551,6 +633,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.retry_at = None;
             self.after();
         }
+        self.keep(now);
         let mut taken = 0;
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
             let Some(request) = self.rx.pop() else { break };
@@ -581,6 +664,20 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         worked
     }
 
+    /// Has the log released behind the standby's snapshots: the replica
+    /// learns of the newest, durable, which it can send a peer, and releases
+    /// what the one before it, the views and the sinks no longer need, as
+    /// they asked through their readers (DX0565).
+    fn keep(&mut self, now: Nanos) {
+        self.replica.snapshot_saved(self.inbox.newest());
+        let wanted = self.member.point().release_wanted();
+        self.replica
+            .release(now, Lsn(wanted.0.saturating_sub(1)), &mut self.out);
+        if !self.out.is_empty() {
+            self.after();
+        }
+    }
+
     /// Brings the member in line with the replica after a call into it,
     /// then carries out what the replica asked for, in order.
     fn after(&mut self) {
@@ -596,11 +693,19 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     let _ = self.links.send(to, Bytes::from(bytes));
                 }
                 Output::Disk(op) => self.disk.give(op),
+                Output::Installed { lsn } => {
+                    // The log may now start past the standby: it starts
+                    // again from the snapshot, on its own thread (DX0578).
+                    self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
+                    let me = &self.shared.parts[self.id as usize];
+                    if let Some(follower) = me.catch_up.follower.get() {
+                        follower.unpark();
+                    }
+                }
                 Output::Committed { .. }
                 | Output::ReadReady { .. }
                 | Output::ReadFailed { .. }
-                | Output::Role { .. }
-                | Output::Installed { .. } => {}
+                | Output::Role { .. } => {}
             }
         }
         if self.member.engine().is_none() {
@@ -1014,6 +1119,8 @@ struct Opened<A: App, H: Hooks<A>> {
     open: OpenReader,
     store: BatchStore,
     followers: PartFollowers<A>,
+    /// The position of the snapshot the standby started from.
+    newest: Lsn,
 }
 
 /// Opens every partition as a replica of its group and starts the threads.
@@ -1044,13 +1151,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         };
         let failed = |error| RuntimeError::Partition { partition, error };
         let dirs = storage.replica(partition)?;
-        let mut snapshots = dirs.snapshots;
-        let snapshot = match &mut snapshots {
-            Some(store) => store.latest()?,
-            None => None,
+        let held = match &dirs.snapshots {
+            Some(dir) => !FileSnapshotStore::open(dir.clone(), dirs.keep_snapshots)?
+                .held()
+                .is_empty(),
+            None => false,
         };
         if group.new_group && !BatchStore::formatted(&*dirs.meta).map_err(io)? {
-            if snapshot.is_some() || !dirs.log.list().map_err(io)?.is_empty() {
+            if held || !dirs.log.list().map_err(io)?.is_empty() {
                 return Err(RuntimeError::Config(format!(
                     "partition {partition} holds data, so it cannot start a new group"
                 )));
@@ -1058,7 +1166,14 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
                 .map_err(io)?;
         }
-        let (store, boot, _) = BatchStore::boot(dirs.log.clone(), dirs.meta.clone()).map_err(io)?;
+        let (mut store, boot, _) =
+            BatchStore::boot(dirs.log.clone(), dirs.meta.clone()).map_err(io)?;
+        // Without a standby that takes snapshots, the replica keeps its
+        // whole log, and has no snapshot to send or to start from.
+        let snapshots = dirs.snapshots.filter(|_| cfg.snapshot_every > 0);
+        if let Some(dir) = &snapshots {
+            store.keep_snapshots(dir.clone()).map_err(io)?;
+        }
         let rc = group.replica_config(partition, seed(group.me, partition));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
         let origin = Instant::now();
@@ -1074,31 +1189,27 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         };
         let member = Member::new(engine_cfg, point.clone(), open.clone());
         let mut part = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
-        if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
-            // The standby starts from what is on disk, and is fed only what
-            // the group committed (DX0539).
-            let core = match &snapshot {
-                Some((lsn, bytes)) => Core::restore(
-                    app.clone(),
-                    partition,
-                    cfg.engine.idem_entries,
-                    cfg.engine.idem_bytes,
-                    *lsn,
-                    bytes,
-                )
-                .map_err(failed)?,
-                None => Core::new(
-                    app.clone(),
-                    partition,
-                    cfg.engine.idem_entries,
-                    cfg.engine.idem_bytes,
-                ),
+        let mut newest = Lsn::ZERO;
+        if let Some(dir) = snapshots {
+            let begin = StandbyStart {
+                app: app.clone(),
+                partition,
+                idem_entries: cfg.engine.idem_entries,
+                idem_bytes: cfg.engine.idem_bytes,
+                every: cfg.snapshot_every,
+                snapshots: dir,
+                keep: dirs.keep_snapshots,
+                open: open.clone(),
+                point: point.clone(),
             };
-            part.replica = Some(Standby::new(core, reader()?, store, cfg.snapshot_every));
+            let standby = begin.start().map_err(failed)?;
+            newest = standby.newest();
+            part.replica = Some(standby);
+            part.restart = Some(begin);
         }
-        drop(snapshot);
-        // A group keeps its whole log (DX0554), so every view and sink can
-        // start from its first position.
+        // A view or a sink starts only where the log still reaches back
+        // to: its replica's log holds the batches after its base (DX0565).
+        let first = replica.base().next();
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;
             reaches(
@@ -1106,7 +1217,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
                 "view",
                 projection.name(),
                 store.checkpoint(),
-                Lsn(1),
+                first,
             )?;
             if partition == 0 {
                 view_stores[at].0 = projection.name().to_string();
@@ -1123,7 +1234,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         for make in sinks.iter_mut() {
             let mut sink = make(partition);
             if let Ok(at) = sink.position(partition) {
-                reaches(partition, "sink", sink.name(), at, Lsn(1))?;
+                reaches(partition, "sink", sink.name(), at, first)?;
             }
             part.others
                 .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
@@ -1138,16 +1249,20 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             open,
             store,
             followers: part,
+            newest,
         });
     }
 
     let mut parts = Vec::new();
     let mut queues = Vec::new();
     let mut inboxes = Vec::new();
-    for _ in 0..cfg.partitions {
+    for o in &opened {
         let (tx, rx) = mpsc::channel(cfg.request_queue);
         let part = PartShared::new(tx);
         let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes));
+        // The standby started from a snapshot on the disk: the replica can
+        // send it, once it has committed that far.
+        inbox.saved(o.newest);
         let _ = part.group.set(inbox.clone());
         parts.push(part);
         queues.push(rx);

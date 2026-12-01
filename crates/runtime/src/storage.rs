@@ -36,9 +36,9 @@ pub trait Storage: Send + 'static {
 
     /// Opens what a partition keeps as a replica of a replication group
     /// ([`Builder::group`](crate::Builder::group)): the directory of its
-    /// log, a file per batch, the directory of its superblock, and its
-    /// snapshot store. They are kept apart from the partition's log as a
-    /// single node, which a replica never reads (DX0558).
+    /// log, a file per batch, the directory of its superblock, and the
+    /// directory of its snapshots. They are kept apart from the partition's
+    /// log as a single node, which a replica never reads (DX0558).
     ///
     /// The default refuses: a storage that does not say where to keep them
     /// cannot run a group.
@@ -57,8 +57,14 @@ pub struct ReplicaDirs {
     /// The directory of its superblock. Not the log's: the log's files are
     /// listed as batches.
     pub meta: Arc<dyn Dir>,
-    /// Its snapshot store. `None` means the replica takes no snapshots.
-    pub snapshots: Option<Box<dyn SnapshotStore>>,
+    /// The directory of its snapshots, which a [`FileSnapshotStore`] keeps:
+    /// its standby saves them there, the replica reads them there for a
+    /// peer that needs one, and installs there one a peer sent. `None`
+    /// means the replica takes no snapshots: its log is never released,
+    /// and it cannot take a snapshot from a peer either.
+    pub snapshots: Option<Arc<dyn Dir>>,
+    /// How many snapshots its standby keeps.
+    pub keep_snapshots: usize,
 }
 
 /// Storage in a directory: one subdirectory per partition, holding the
@@ -193,11 +199,11 @@ impl Storage for DirStorage {
         let log = dir.subdir("batches").map_err(io)?;
         let meta = dir.subdir("meta").map_err(io)?;
         let snap = dir.subdir("snap").map_err(io)?;
-        let store = FileSnapshotStore::open(snap, self.keep_snapshots)?;
         Ok(ReplicaDirs {
             log,
             meta,
-            snapshots: Some(Box::new(store)),
+            snapshots: Some(snap),
+            keep_snapshots: self.keep_snapshots,
         })
     }
 }
