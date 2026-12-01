@@ -3974,6 +3974,34 @@ mod tests {
     }
 
     #[test]
+    fn no_sync_of_a_subdirectory_follows_one_that_died() {
+        let (_disk, store, gate) = gated();
+        let index = 7;
+
+        // A sync of the subdirectory dies with its mutex held. The handle
+        // it dies in stops the store, but only once the mutex is free.
+        let dying = store.shared.clone();
+        let died = std::thread::spawn(move || {
+            let _held = dying.synced[index].lock().unwrap();
+            // Without the message a panic prints.
+            std::panic::resume_unwind(Box::new("the thread died in the sync"))
+        })
+        .join();
+        assert!(died.is_err());
+
+        // Another handle that waited for the mutex takes it before the
+        // store is stopped. A sync of its own would end well, and would
+        // say nothing of the names the dead one was for.
+        gate.end(Verdict::Pass);
+        assert!(matches!(
+            store.shared.sync_names(index, 1),
+            Err(PublishError::Stopped)
+        ));
+        assert_eq!(gate.syncs(), 0, "no sync was made after the one that died");
+        assert!(store.is_failed());
+    }
+
+    #[test]
     fn a_pin_waits_for_the_sync_of_a_name_another_handle_gave() {
         let (disk, mut store, gate) = gated();
         let content = b"staged, then stored for good while it is pinned".to_vec();
