@@ -325,6 +325,35 @@ fn a_file_without_a_byte_below_the_segments_of_a_log_is_taken_for_a_released_seg
 }
 
 #[test]
+fn a_log_whose_first_segment_lost_every_byte_says_where_it_starts_and_reads_nothing_below() {
+    // What keeps the rule from hiding a loss: the log says where it starts,
+    // and whoever recovers from it compares that with what its snapshot
+    // covers. Segment 1 held the records 1 to 4.
+    let (disk, clock) = sim(1);
+    let (wal, count) = filled(&disk, &clock, 22);
+    assert_eq!(wal.first(), Lsn(1));
+    drop(wal);
+    empty(&disk, 1);
+    let wal = open(&disk).unwrap();
+    assert_eq!(wal.first(), Lsn(5));
+    assert_eq!(wal.last(), Lsn(count));
+    let mut reader: Box<dyn LogReader> = wal.reader().unwrap();
+    for below in 1..5 {
+        let read = reader.read(Lsn(below), 1, &mut |_, _| Ok(()));
+        assert!(
+            matches!(read, Err(LogError::OutOfRange(_))),
+            "at {below}: {read:?}"
+        );
+    }
+    drop(reader);
+    drop(wal);
+    // The next open, which finds no such file, says the same.
+    let wal = open(&disk).unwrap();
+    assert_eq!(wal.first(), Lsn(5));
+    holds(&wal, count).unwrap();
+}
+
+#[test]
 fn a_file_without_a_byte_between_segments_that_hold_records_is_reported() {
     let (disk, clock) = sim(1);
     let (wal, _) = filled(&disk, &clock, 22);
