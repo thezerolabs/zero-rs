@@ -49,6 +49,18 @@ impl Stream {
         }
     }
 
+    /// Whether the end of the server's side, once a read has reported it, is
+    /// known to be the server's doing. A plain socket has one kind of end,
+    /// and it counts. Under TLS only an end that came with a TLS close does:
+    /// the socket alone can be ended by anyone on the way.
+    pub(crate) fn server_ended(&self) -> bool {
+        match self {
+            Stream::Plain(_) => true,
+            #[cfg(feature = "tls")]
+            Stream::Tls(tls) => tls.closed(),
+        }
+    }
+
     /// Sends some of `buf` and returns how much. After a timeout the caller
     /// offers the same bytes again.
     pub(crate) fn write(&mut self, buf: &[u8]) -> io::Result<usize> {

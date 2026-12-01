@@ -6,11 +6,16 @@
 //! cut the connection. As in the tests of the plain client, a script and its
 //! test are never lined up by letting time pass: they block on each other's
 //! bytes, or on a channel.
+//!
+//! The last tests run the `zr-ctl` binary over TLS, against a live server
+//! and against a scripted one.
 
 #![cfg(feature = "tls")]
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -733,18 +738,36 @@ fn a_group_client_follows_a_refusal_to_the_primary_over_tls() {
     }
 
     // The primary of the key's partition is the node that answers for it.
+    // A new group chooses its first primary as it starts, and for a moment
+    // a node that has not yet heard who that is refuses without a name, or
+    // goes on to ask for another primary. So the group has settled once
+    // both other nodes name the one that answers.
+    let asked = |at: usize| -> Option<Reply> {
+        let (addr, name) = nodes[at];
+        let mut client =
+            Client::connect_tls_timeout(&addr, name, authority.roots(), PATIENCE).ok()?;
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
+        client.query("balance", "olga", "").ok()
+    };
+    let names = |at: usize, primary: usize| match asked(at) {
+        Some(Reply::Refused(refusal)) => {
+            refusal.code == RefusalCode::NotLeader
+                && refusal.leader.map(usize::from) == Some(primary)
+        }
+        _ => false,
+    };
     let deadline = Instant::now() + PATIENCE;
-    let primary = 'found: loop {
-        assert!(Instant::now() < deadline, "no node answered");
-        for (at, (addr, name)) in nodes.iter().enumerate() {
-            let Ok(mut client) =
-                Client::connect_tls_timeout(addr, name, authority.roots(), PATIENCE)
-            else {
-                continue;
-            };
-            client.set_read_timeout(Some(PATIENCE)).unwrap();
-            if let Ok(Reply::Answer { .. }) = client.query("balance", "olga", "") {
-                break 'found at;
+    let primary = 'settled: loop {
+        assert!(
+            Instant::now() < deadline,
+            "the group did not settle on a primary"
+        );
+        for at in 0..3 {
+            if matches!(asked(at), Some(Reply::Answer { .. }))
+                && names((at + 1) % 3, at)
+                && names((at + 2) % 3, at)
+            {
+                break 'settled at;
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -1312,4 +1335,367 @@ fn a_socket_that_ends_without_a_tls_close_is_reported_as_a_plain_one_that_ends()
 fn a_client_that_is_dropped_says_goodbye_in_tls() {
     let (client, script) = scripted(|mut peer| peer.try_frame().unwrap_err());
     assert_eq!(done(client, script), End::Closed);
+}
+
+/// The `zr-ctl` binary of this crate.
+const ZR_CTL: &str = env!("CARGO_BIN_EXE_zr-ctl");
+
+fn zr_ctl(args: &[&str]) -> Output {
+    Command::new(ZR_CTL).args(args).output().unwrap()
+}
+
+/// Runs `zr-ctl` over TLS against the listener at `addr`, with the roots in
+/// `roots` and whatever else `more` says. It is given far longer than it
+/// needs, unless `more` says otherwise.
+fn zr_ctl_tls(roots: &PemFile, addr: &str, more: &[&str]) -> Output {
+    let path = roots.path.as_str();
+    let mut args = vec!["--tls", "--roots", path, "--addr", addr, "--timeout", "20"];
+    args.extend_from_slice(more);
+    zr_ctl(&args)
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+/// A file for `zr-ctl` to read its roots from, in a directory of its own
+/// that goes when this does.
+struct PemFile {
+    dir: PathBuf,
+    path: String,
+}
+
+impl PemFile {
+    fn new(content: &str) -> PemFile {
+        // Tests of one run share a process, so each file has its number.
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zr-client-tls-{}-{}",
+            std::process::id(),
+            MADE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roots.pem");
+        std::fs::write(&path, content).unwrap();
+        PemFile {
+            path: path.to_str().unwrap().to_string(),
+            dir,
+        }
+    }
+
+    /// The certificate of `authority`, as the roots to trust.
+    fn of(authority: &Authority) -> PemFile {
+        PemFile::new(&authority.cert.pem())
+    }
+}
+
+impl Drop for PemFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn zr_ctl_asks_a_live_server_for_its_health_and_its_counters_over_tls() {
+    let authority = Authority::new();
+    let roots = PemFile::of(&authority);
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen_with_metrics(Protocol::Https, local())
+        .tls(authority.settings(&["localhost", "127.0.0.1"]))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+    // Something for the counters to show, from a client of the same
+    // listener.
+    let mut client = connect(addr, &authority);
+    let reply = client.command("deposit", "zoe", "4").unwrap();
+    assert_eq!(balance(&reply), Some(4), "{reply:?}");
+
+    // The listener is named by its address, which its certificate holds.
+    let output = zr_ctl_tls(&roots, &addr.to_string(), &["health"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stdout), "ok: 2 partitions\n");
+    assert_eq!(text(&output.stderr), "");
+
+    // `https://` in front of the address asks for TLS as `--tls` does, and
+    // the name to check can be given apart from the address. The roots may
+    // come from a file that holds more than them: what cannot be a root is
+    // passed over.
+    let bundle = PemFile::new(&format!(
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n{}",
+        authority.cert.pem()
+    ));
+    let output = zr_ctl(&[
+        "--addr",
+        &format!("https://{addr}/"),
+        "--roots",
+        &bundle.path,
+        "--server-name=localhost",
+        "--timeout=20",
+        "--json",
+        "health",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = text(&output.stdout);
+    assert!(
+        report.starts_with("{\"status\":\"ok\",\"partitions\":2,"),
+        "{report}"
+    );
+
+    // The counters, which this listener serves.
+    let output = zr_ctl_tls(&roots, &addr.to_string(), &["stats"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let counters = text(&output.stdout);
+    for line in ["partition 0", "partition 1"] {
+        assert!(counters.lines().any(|l| l == line), "{line}: {counters}");
+    }
+    assert!(
+        counters.lines().any(|l| l.starts_with("  commands ")),
+        "{counters}"
+    );
+    let output = zr_ctl_tls(&roots, &addr.to_string(), &["--json", "stats"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let counters = text(&output.stdout);
+    assert!(
+        counters.starts_with("{\"partitions\":[{\"partition\":0,"),
+        "{counters}"
+    );
+
+    drop(client);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn zr_ctl_gets_no_answer_over_tls_from_a_server_it_cannot_check() {
+    let authority = Authority::new();
+    let roots = PemFile::of(&authority);
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Smtps, local())
+        .tls(authority.settings(&["localhost"]))
+        .start()
+        .unwrap();
+    let https = server.addr(Protocol::Https).unwrap().to_string();
+    let http = server.addr(Protocol::Http).unwrap().to_string();
+    let smtps = server.addr(Protocol::Smtps).unwrap().to_string();
+    let no_answer = |output: &Output, why: &[&str]| {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(text(&output.stdout), "", "{output:?}");
+        for word in why {
+            assert!(text(&output.stderr).contains(word), "{word}: {output:?}");
+        }
+    };
+
+    // With the right roots and the name the certificate holds, it answers.
+    let named = &["--server-name", "localhost", "health"];
+    let output = zr_ctl_tls(&roots, &https, named);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stdout), "ok: 1 partition\n");
+
+    // Roots the server's certificate does not chain to.
+    let others = PemFile::of(&Authority::new());
+    let output = zr_ctl_tls(&others, &https, named);
+    no_answer(&output, &["the TLS handshake", "certificate"]);
+
+    // A name the certificate does not hold: one given, and the one taken
+    // from the address when none is given.
+    let output = zr_ctl_tls(
+        &roots,
+        &https,
+        &["--server-name", "ledger.example", "health"],
+    );
+    no_answer(&output, &["the TLS handshake", "certificate"]);
+    let output = zr_ctl_tls(&roots, &https, &["health"]);
+    no_answer(&output, &["the TLS handshake", "certificate"]);
+
+    // A listener that speaks TLS and does not choose HTTP/1.1 by name: the
+    // one for mail.
+    let output = zr_ctl_tls(&roots, &smtps, named);
+    no_answer(&output, &["the TLS handshake", "protocol"]);
+
+    // A listener without TLS asked over TLS, and the one with TLS asked
+    // without: neither is answered, whichever way the server turns them
+    // down.
+    let output = zr_ctl_tls(
+        &roots,
+        &http,
+        &["--server-name=localhost", "--timeout=2", "health"],
+    );
+    no_answer(&output, &[]);
+    let output = zr_ctl(&["--addr", &https, "--timeout", "2", "health"]);
+    no_answer(&output, &[]);
+
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn zr_ctl_takes_roots_it_cannot_use_for_a_wrong_command_line() {
+    let authority = Authority::new();
+    let roots = PemFile::of(&authority);
+    let wrong = |args: &[&str], why: &[&str]| {
+        let output = zr_ctl(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert_eq!(text(&output.stdout), "", "{args:?}");
+        for word in why {
+            assert!(
+                text(&output.stderr).contains(word),
+                "{args:?}, {word}: {output:?}"
+            );
+        }
+    };
+
+    // A file that is not there, one without a certificate, and one whose
+    // certificate is none. No server is asked: the status would be 3.
+    let missing = format!("{}.none", roots.path);
+    wrong(
+        &["--tls", "--roots", &missing, "health"],
+        &[missing.as_str()],
+    );
+    let empty = PemFile::new("nothing of use\n");
+    wrong(
+        &["--tls", "--roots", &empty.path, "health"],
+        &[empty.path.as_str(), "no certificate"],
+    );
+    let other = PemFile::new("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    wrong(
+        &["--tls", "--roots", &other.path, "health"],
+        &[other.path.as_str(), "no certificate"],
+    );
+
+    // TLS without roots, roots without TLS, and TLS with an address that
+    // says the listener has none.
+    wrong(&["--tls", "health"], &["--roots", "usage: zr-ctl"]);
+    wrong(
+        &["--addr", "https://127.0.0.1:8443", "health"],
+        &["--roots", "usage: zr-ctl"],
+    );
+    wrong(
+        &["--roots", &roots.path, "health"],
+        &["--tls", "usage: zr-ctl"],
+    );
+    wrong(
+        &["--server-name", "localhost", "health"],
+        &["--tls", "usage: zr-ctl"],
+    );
+    wrong(
+        &[
+            "--tls",
+            "--roots",
+            &roots.path,
+            "--addr",
+            "http://127.0.0.1:8080",
+            "health",
+        ],
+        &["http://", "usage: zr-ctl"],
+    );
+
+    let output = zr_ctl(&["--help"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    for option in ["--tls", "--roots", "--server-name"] {
+        assert!(text(&output.stdout).contains(option), "{option}");
+    }
+}
+
+/// Starts a server that speaks TLS and HTTP/1.1, takes one connection, reads
+/// one request and sends `answer`. It then ends its side as `end` says: with
+/// a TLS close, or by ending the socket alone. The thread gives back the
+/// head of the request.
+fn https_answer_once(
+    authority: &Authority,
+    answer: String,
+    end: End,
+) -> (SocketAddr, JoinHandle<String>) {
+    let config = peer_config(authority, &[b"http/1.1"]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let thread = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a connection from zr-ctl");
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut conn = rustls::ServerConnection::new(config).unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream).expect("the TLS handshake");
+        }
+        assert_eq!(conn.alpn_protocol(), Some(&b"http/1.1"[..]));
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !contains(&head, b"\r\n\r\n") {
+            match conn.reader().read(&mut buf) {
+                Ok(0) => panic!("the request ended early"),
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    conn.read_tls(&mut stream).expect("reading the request");
+                    conn.process_new_packets().expect("TLS from zr-ctl");
+                }
+                Err(error) => panic!("reading the request: {error}"),
+            }
+        }
+        conn.writer().write_all(answer.as_bytes()).unwrap();
+        if end == End::Closed {
+            conn.send_close_notify();
+        }
+        while conn.wants_write() {
+            conn.write_tls(&mut stream).unwrap();
+        }
+        // The socket ends either way, and what zr-ctl still sends is taken,
+        // so that nothing sent to it is lost to a reset.
+        stream.shutdown(Shutdown::Write).unwrap();
+        while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        String::from_utf8(head).unwrap()
+    });
+    (addr, thread)
+}
+
+#[test]
+fn an_answer_without_a_length_counts_over_tls_only_if_the_server_ends_it_with_a_tls_close() {
+    let authority = Authority::new();
+    let roots = PemFile::of(&authority);
+    let ask = |answer: String, end: End| {
+        let (addr, server) = https_answer_once(&authority, answer, end);
+        let output = zr_ctl_tls(
+            &roots,
+            &addr.to_string(),
+            &["--server-name", "localhost", "health"],
+        );
+        // Had zr-ctl never come, the script would be waiting for it still.
+        drop(TcpStream::connect(addr));
+        (output, server.join().expect("the server's script"))
+    };
+    let body = r#"{"status":"ok","partitions":1,"stopped":[],"followers":[]}"#;
+    let open = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{body}");
+
+    // Ended by the server in TLS, the answer is whole.
+    let (output, head) = ask(open.clone(), End::Closed);
+    assert!(head.starts_with("GET /healthz HTTP/1.1\r\n"), "{head}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stdout), "ok: 1 partition\n");
+
+    // The same bytes and then the end of the socket alone, which anyone on
+    // the way could have brought about, and sooner.
+    let (output, _) = ask(open, End::Cut);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert!(
+        text(&output.stderr).contains("without a TLS close"),
+        "{output:?}"
+    );
+
+    // An answer that says how long it is is whole when that much has come,
+    // however the connection ends after it.
+    let sized = format!(
+        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (output, _) = ask(sized, End::Cut);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(text(&output.stdout), "ok: 1 partition\n");
 }

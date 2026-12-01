@@ -91,6 +91,8 @@ pub(crate) struct TlsStream {
     nonblocking: bool,
     /// Whether the TLS close has been queued.
     closing: bool,
+    /// Whether the server has ended its side with a TLS close.
+    closed: bool,
 }
 
 impl TlsStream {
@@ -115,6 +117,7 @@ impl TlsStream {
             owed: 0,
             nonblocking: false,
             closing: false,
+            closed: false,
         };
         stream.handshake(deadline)?;
         // A server that knows nothing of ALPN finishes the handshake without
@@ -144,8 +147,9 @@ impl TlsStream {
     /// Reads bytes the server sent.
     ///
     /// `Ok(0)` is the end of the server's side, whether it ended with a TLS
-    /// close or the socket just ended: the caller's protocol frames what it
-    /// sends, so a caller knows what it got whole (DX11407). A timeout of
+    /// close or the socket just ended: the native protocol frames what it
+    /// sends, so its client knows what it got whole (DX11407), and a caller
+    /// that cannot tell asks [`TlsStream::closed`]. A timeout of
     /// the socket comes back as the socket gives it, and
     /// [`io::ErrorKind::WouldBlock`] also means that what has come so far
     /// holds nothing to hand out yet.
@@ -185,6 +189,14 @@ impl TlsStream {
             self.conn.read_tls(&mut self.socket)?;
             self.process()?;
         }
+    }
+
+    /// Whether the server has ended its side with a TLS close. A read that
+    /// returns `Ok(0)` without one means the socket just ended, which anyone
+    /// on the way can bring about. A caller whose protocol does not say
+    /// where an answer ends has to ask.
+    pub(crate) fn closed(&self) -> bool {
+        self.closed
     }
 
     /// Sends some of `buf` and returns how much.
@@ -279,7 +291,10 @@ impl TlsStream {
     /// it, and the failure is the error.
     fn process(&mut self) -> io::Result<()> {
         match self.conn.process_new_packets() {
-            Ok(_) => Ok(()),
+            Ok(state) => {
+                self.closed |= state.peer_has_closed();
+                Ok(())
+            }
             Err(error) => {
                 let _ = self.send_records();
                 Err(tls_error(error))

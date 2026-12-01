@@ -3,6 +3,8 @@
 //! ```text
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] health
 //! zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] stats
+//! zr-ctl --tls --roots FILE [--server-name NAME] [...] health
+//! zr-ctl --tls --roots FILE [--server-name NAME] [...] stats
 //! ```
 //!
 //! * `health` asks for `GET /healthz`, which every HTTP listener of a
@@ -21,9 +23,26 @@
 //! `health`, the report as the server sent it; for `stats`, the counters by
 //! partition, by edge, and for the server as a whole.
 //!
-//! `zr-ctl` speaks plain HTTP/1.1, one request per connection, written here
-//! by hand so that the client needs nothing more. A listener that speaks
-//! only TLS, HTTPS or HTTP/3, is out of its reach.
+//! `zr-ctl` speaks HTTP/1.1, one request per connection, written here by
+//! hand so that the client needs nothing more for it.
+//!
+//! With `--tls` it speaks it over TLS, to an HTTPS listener (DX11413).
+//! `--roots` names a file of certificates in PEM, and has to be given: the
+//! server's certificate must chain to one of them, and must be valid for
+//! the host in `--addr`, or for `--server-name` where the listener is named
+//! by an address its certificate does not hold. There is no way to ask over
+//! TLS without those checks (DX11404). The listener also has to choose
+//! HTTP/1.1 by ALPN, as every HTTPS listener of a server does (DX11414). An
+//! address that starts with `https://` asks for TLS as `--tls` does, and
+//! `--roots` or `--server-name` without either is a wrong command line, so
+//! that nobody takes a plain exchange for a checked one. An answer without
+//! a length ends where the connection does, and over TLS that counts only
+//! if the server ended it with a TLS close (DX11415).
+//!
+//! All of that needs the crate's feature `tls`, which is on unless turned
+//! off. Without it `zr-ctl` asks plain listeners only and says so when
+//! asked for more. A listener that speaks only HTTP/3 is out of its reach
+//! either way.
 //!
 //! The exit status says how it went:
 //!
@@ -31,16 +50,23 @@
 //! |---|---|
 //! | 0 | The server answered. For `health`: every partition is serving and no follower is failing. |
 //! | 1 | The server answered `health`: a partition has stopped, or a follower is failing. |
-//! | 2 | The command line is wrong. |
-//! | 3 | No answer: the server could not be reached, did not answer in time, answered something other than what was asked for, or does not serve `/metrics` on that listener. |
+//! | 2 | The command line is wrong, or the file of roots it names cannot be used. |
+//! | 3 | No answer: the server could not be reached, did not answer in time, did not pass the checks of TLS, answered something other than what was asked for, or does not serve `/metrics` on that listener. |
 //!
 //! [`run`] is the whole program, so that it can be run against a live
 //! server without starting a process.
 
 use std::fmt::Write as _;
-use std::io::{self, Read as _, Write};
+use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "tls")]
+use rustls::pki_types::ServerName;
+
+use crate::stream::Stream;
 
 /// The exit status when the server answered and all is well.
 const OK: i32 = 0;
@@ -63,24 +89,49 @@ const MAX_HEAD: usize = 64 << 10;
 /// How deep the health report's JSON may nest.
 const MAX_DEPTH: usize = 32;
 
+/// The protocol asked for by ALPN when the listener speaks TLS.
+#[cfg(feature = "tls")]
+const HTTP_1_1: &[u8] = b"http/1.1";
+
+#[cfg(feature = "tls")]
+const USAGE_LINE: &str = "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] \
+                          [--tls --roots FILE [--server-name NAME]] <health|stats>";
+#[cfg(not(feature = "tls"))]
 const USAGE_LINE: &str =
     "usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats>";
 
-const HELP: &str = "\
-zr-ctl: asks a running zero-rs server how it is, over one of its HTTP listeners.
+/// What help says before the usage line.
+const HELP_HEAD: &str =
+    "zr-ctl: asks a running zero-rs server how it is, over one of its HTTP listeners.\n";
 
-usage: zr-ctl [--addr HOST:PORT] [--timeout SECONDS] [--json] <health|stats>
+/// What help says of the commands and of the options every build has.
+const HELP_OPTIONS: &str = "
+  health         whether every partition is serving (GET /healthz)
+  stats          the counters of every partition and every edge (GET /metrics,
+                 served only on the listeners named in metrics_listeners)
 
-  health     whether every partition is serving (GET /healthz)
-  stats      the counters of every partition and every edge (GET /metrics,
-             served only on the listeners named in metrics_listeners)
+  --addr         the listener: 127.0.0.1:8080 unless given
+  --timeout      how long to wait for the answer, in seconds: 5 unless given
+  --json         write the answer as JSON
+";
 
-  --addr     the listener: 127.0.0.1:8080 unless given; plain HTTP only
-  --timeout  how long to wait for the answer, in seconds: 5 unless given
-  --json     write the answer as JSON
+/// What help says of TLS.
+#[cfg(feature = "tls")]
+const HELP_TLS: &str = "\
+  --tls          ask an HTTPS listener, over TLS; --roots has to be given
+  --roots        a PEM file of the certificates the server's own must chain to
+  --server-name  the name the server's certificate must be valid for: the host
+                 in --addr unless given
+";
+#[cfg(not(feature = "tls"))]
+const HELP_TLS: &str = "
+This zr-ctl was built without TLS: it asks plain HTTP listeners only.
+";
 
+/// What help says last.
+const HELP_EXIT: &str = "
 exit status: 0 answered and well; 1 a partition has stopped or a follower is
-failing; 2 a wrong command line; 3 no answer
+failing; 2 a wrong command line, or roots that cannot be used; 3 no answer
 ";
 
 /// Runs `zr-ctl` with `args`, the command line without the program's name.
@@ -94,7 +145,10 @@ where
     let options = match Options::parse(args.into_iter().map(Into::into)) {
         Ok(Some(options)) => options,
         Ok(None) => {
-            let _ = out.write_all(HELP.as_bytes());
+            let _ = write!(
+                out,
+                "{HELP_HEAD}\n{USAGE_LINE}\n{HELP_OPTIONS}{HELP_TLS}{HELP_EXIT}"
+            );
             return OK;
         }
         Err(why) => {
@@ -102,9 +156,19 @@ where
             return USAGE;
         }
     };
+    // What the command line names has to be usable before the server is
+    // asked anything, so that a file that cannot be read is not taken for a
+    // server that does not answer.
+    let link = match options.link() {
+        Ok(link) => link,
+        Err(why) => {
+            let _ = writeln!(err, "zr-ctl: {why}");
+            return USAGE;
+        }
+    };
     let answered = match options.command {
-        Command::Health => health(&options),
-        Command::Stats => stats(&options),
+        Command::Health => health(&options, &link),
+        Command::Stats => stats(&options, &link),
     };
     match answered {
         Ok((text, status)) => match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
@@ -129,6 +193,9 @@ struct Options {
     timeout: Duration,
     json: bool,
     command: Command,
+    /// What asking over TLS takes, if the listener is to be asked so.
+    #[cfg(feature = "tls")]
+    tls: Option<TlsOptions>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,12 +204,42 @@ enum Command {
     Stats,
 }
 
+/// What an address says of its listener by how it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+/// What asking a listener over TLS takes.
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+struct TlsOptions {
+    /// The file of the certificates the server's own must chain to.
+    roots: String,
+    /// The name the server's certificate is checked against.
+    name: ServerName<'static>,
+}
+
+/// How a listener is asked: as it is, or over TLS with settings made ready.
+enum Link {
+    Plain,
+    #[cfg(feature = "tls")]
+    Tls {
+        settings: Arc<rustls::ClientConfig>,
+        name: ServerName<'static>,
+    },
+}
+
 impl Options {
     /// Reads the command line. `None` means help was asked for.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
         let mut addr = DEFAULT_ADDR.to_string();
         let mut timeout = DEFAULT_TIMEOUT;
         let mut json = false;
+        let mut tls = false;
+        let mut roots = None;
+        let mut server_name = None;
         let mut command = None;
         while let Some(arg) = args.next() {
             // `--name=value` is taken as well as `--name value`.
@@ -153,21 +250,119 @@ impl Options {
             match name {
                 "-h" | "--help" | "help" if inline.is_none() => return Ok(None),
                 "--json" if inline.is_none() => json = true,
+                "--tls" if inline.is_none() => tls = true,
                 "--addr" => addr = value(name, inline, &mut args)?,
                 "--timeout" => timeout = seconds(&value(name, inline, &mut args)?)?,
+                "--roots" => roots = Some(value(name, inline, &mut args)?),
+                "--server-name" => server_name = Some(value(name, inline, &mut args)?),
                 "health" if command.is_none() => command = Some(Command::Health),
                 "stats" if command.is_none() => command = Some(Command::Stats),
                 _ => return Err(format!("{arg}: not understood")),
             }
         }
         let command = command.ok_or("say what to ask: health or stats")?;
+        let (addr, scheme) = listener(&addr)?;
+        // A build without TLS says so to anything that asks for it, before
+        // it finds fault with how it was asked.
+        #[cfg(not(feature = "tls"))]
+        if tls || scheme == Some(Scheme::Https) || roots.is_some() || server_name.is_some() {
+            return Err(
+                "this zr-ctl was built without TLS, so it cannot ask a listener that speaks it"
+                    .to_string(),
+            );
+        }
+        if tls && scheme == Some(Scheme::Http) {
+            return Err(format!(
+                "--tls with http://{addr}: an address that starts with http:// names a listener \
+                 without TLS"
+            ));
+        }
+        let tls = tls || scheme == Some(Scheme::Https);
+        // Roots that are named and then not used would let a plain exchange
+        // pass for a checked one.
+        if !tls && (roots.is_some() || server_name.is_some()) {
+            let option = if roots.is_some() {
+                "--roots"
+            } else {
+                "--server-name"
+            };
+            return Err(format!(
+                "{option} is for a listener that speaks TLS: say --tls as well"
+            ));
+        }
+        #[cfg(feature = "tls")]
+        let tls = if tls {
+            let roots = roots.ok_or(
+                "a listener that speaks TLS is asked with --roots FILE, the certificates its own \
+                 must chain to",
+            )?;
+            let name = server_name.unwrap_or_else(|| host_of(&addr).to_string());
+            let name = crate::tls::server_name(&name).map_err(|_| {
+                format!(
+                    "{name:?} is not a name a certificate can be checked against: give one with \
+                     --server-name"
+                )
+            })?;
+            Some(TlsOptions { roots, name })
+        } else {
+            None
+        };
         Ok(Some(Options {
-            addr: listener(&addr)?,
+            addr,
             timeout,
             json,
             command,
+            #[cfg(feature = "tls")]
+            tls,
         }))
     }
+
+    /// Makes ready what asking the listener takes. For one that speaks TLS
+    /// that is reading the roots.
+    fn link(&self) -> Result<Link, String> {
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls {
+            let settings = crate::tls::settings(read_roots(&tls.roots)?, HTTP_1_1)
+                .map_err(|e| format!("TLS could not be set up: {e}"))?;
+            return Ok(Link::Tls {
+                settings,
+                name: tls.name.clone(),
+            });
+        }
+        Ok(Link::Plain)
+    }
+}
+
+/// The certificates in the PEM file `file`, as the roots a server's own
+/// certificate must chain to. A certificate that cannot serve as a root is
+/// passed over, as the bundles that systems keep hold some; a file with none
+/// that can is an error.
+#[cfg(feature = "tls")]
+fn read_roots(file: &str) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject as _;
+
+    let certs = CertificateDer::pem_file_iter(file)
+        .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+        .map_err(|e| format!("--roots {file}: {e}"))?;
+    let mut roots = rustls::RootCertStore::empty();
+    let (usable, _) = roots.add_parsable_certificates(certs);
+    if usable == 0 {
+        return Err(format!(
+            "--roots {file}: no certificate in it that can be a root"
+        ));
+    }
+    Ok(roots)
+}
+
+/// The host of a listener given as `host:port`, without the brackets an
+/// IPv6 address is written in.
+#[cfg(feature = "tls")]
+fn host_of(addr: &str) -> &str {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// The value of an option: what follows its `=`, or else the next argument.
@@ -190,24 +385,26 @@ fn seconds(text: &str) -> Result<Duration, String> {
     }
 }
 
-/// The `host:port` of a listener given with or without `http://`.
-fn listener(addr: &str) -> Result<String, String> {
-    if addr.starts_with("https://") {
-        return Err(format!(
-            "{addr}: zr-ctl speaks plain HTTP only, so it cannot ask a listener that speaks TLS"
-        ));
-    }
-    let bare = addr.strip_prefix("http://").unwrap_or(addr);
+/// The `host:port` of a listener, and what its address said of it by
+/// starting with `http://` or `https://`, if it did.
+fn listener(addr: &str) -> Result<(String, Option<Scheme>), String> {
+    let (bare, scheme) = if let Some(bare) = addr.strip_prefix("https://") {
+        (bare, Some(Scheme::Https))
+    } else if let Some(bare) = addr.strip_prefix("http://") {
+        (bare, Some(Scheme::Http))
+    } else {
+        (addr, None)
+    };
     let bare = bare.strip_suffix('/').unwrap_or(bare);
     if bare.is_empty() || bare.contains('/') {
         return Err(format!("{addr}: give the listener as HOST:PORT"));
     }
-    Ok(bare.to_string())
+    Ok((bare.to_string(), scheme))
 }
 
 /// Asks for the health report and says what it holds.
-fn health(options: &Options) -> Result<(String, i32), String> {
-    let response = get(&options.addr, "/healthz", options.timeout)?;
+fn health(options: &Options, link: &Link) -> Result<(String, i32), String> {
+    let response = get(&options.addr, "/healthz", options.timeout, link)?;
     // 503 is an answer too: it is how a server says a partition has
     // stopped.
     if response.status != 200 && response.status != 503 {
@@ -278,8 +475,8 @@ fn text_at(item: &Json, key: &str) -> String {
 }
 
 /// Asks for the counters and writes them out by partition and by edge.
-fn stats(options: &Options) -> Result<(String, i32), String> {
-    let response = get(&options.addr, "/metrics", options.timeout)?;
+fn stats(options: &Options, link: &Link) -> Result<(String, i32), String> {
+    let response = get(&options.addr, "/metrics", options.timeout, link)?;
     match response.status {
         200 => {}
         404 => {
@@ -330,50 +527,78 @@ struct Response {
 }
 
 /// Asks `addr` for `path` with one `GET`, on a connection of its own, and
-/// reads the answer. The whole exchange takes at most `timeout`.
-fn get(addr: &str, path: &str, timeout: Duration) -> Result<Response, String> {
+/// reads the answer. The whole exchange takes at most `timeout`, the TLS
+/// handshake included where there is one.
+fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Response, String> {
     let deadline = Instant::now() + timeout;
     let late = || format!("{addr} did not answer GET {path} within {timeout:?}");
-    let mut stream = connect(addr, deadline)?;
-    let _ = stream.set_nodelay(true);
+    let socket = connect(addr, deadline)?;
+    let _ = socket.set_nodelay(true);
+    let mut stream = match link {
+        Link::Plain => Stream::Plain(socket),
+        #[cfg(feature = "tls")]
+        Link::Tls { settings, name } => {
+            let (name, settings) = (name.clone(), settings.clone());
+            match crate::tls::TlsStream::connect(socket, name, settings, Some(deadline)) {
+                Ok(tls) => Stream::Tls(Box::new(tls)),
+                Err(e) if again(&e) => return Err(late()),
+                Err(e) => return Err(format!("the TLS handshake with {addr} failed: {e}")),
+            }
+        }
+    };
     let request = format!(
         "GET {path} HTTP/1.1\r\nhost: {addr}\r\nuser-agent: zr-ctl/{}\r\naccept: */*\r\n\
          connection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
-    let wait = left(deadline).ok_or_else(late)?;
-    stream
-        .set_write_timeout(Some(wait))
-        .map_err(|e| format!("{addr}: {e}"))?;
-    if let Err(e) = stream.write_all(request.as_bytes()) {
-        return Err(match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => late(),
-            _ => format!("sending the request to {addr}: {e}"),
-        });
+    let mut unsent = request.as_bytes();
+    while !unsent.is_empty() {
+        let wait = left(deadline).ok_or_else(late)?;
+        stream
+            .socket()
+            .set_write_timeout(Some(wait))
+            .map_err(|e| format!("{addr}: {e}"))?;
+        match stream.write(unsent) {
+            Ok(0) => {
+                return Err(format!(
+                    "sending the request to {addr}: the connection takes no more"
+                ));
+            }
+            Ok(n) => unsent = &unsent[n..],
+            // Whether there is time left is looked into at the top of the
+            // loop, and the same bytes are offered again.
+            Err(e) if again(&e) => {}
+            Err(e) => return Err(format!("sending the request to {addr}: {e}")),
+        }
     }
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let wait = left(deadline).ok_or_else(late)?;
         stream
+            .socket()
             .set_read_timeout(Some(wait))
             .map_err(|e| format!("{addr}: {e}"))?;
         let n = match stream.read(&mut chunk) {
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(late());
-            }
+            // Whether there is time left is looked into at the top of the
+            // loop. Under TLS this also means that what has come so far
+            // holds nothing to hand out yet.
+            Err(e) if again(&e) => continue,
             Err(e) => return Err(format!("reading the answer from {addr}: {e}")),
         };
         if n == 0 {
             // At the end of the connection an answer is whole or wrong.
             return match parse_response(&buf, true) {
+                // Only an answer without a length is made whole by the end
+                // of the connection, so the end has to be the server's own:
+                // someone on the way who ends the socket early must not be
+                // able to pass off the first part of an answer as all of it
+                // (DX11415).
+                Ok(Some(_)) if !stream.server_ended() => Err(format!(
+                    "{addr}: the connection ended without a TLS close, so the answer may have \
+                     been cut short"
+                )),
                 Ok(Some(response)) => Ok(response),
                 Ok(None) => Err(format!("{addr}: the answer was cut short")),
                 Err(why) => Err(format!("{addr}: {why}")),
@@ -410,6 +635,15 @@ fn connect(addr: &str, deadline: Instant) -> Result<TcpStream, String> {
         Some(e) => format!("could not connect to {addr}: {e}"),
         None => format!("{addr} names no address"),
     })
+}
+
+/// Whether a call on the connection should be made again if there is time
+/// left: it was interrupted, or the socket's timeout passed.
+fn again(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 /// The time left before `deadline`, if any is.
@@ -1192,6 +1426,117 @@ mod tests {
             &["--json=yes", "stats"],
         ] {
             assert!(options(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn the_options_for_tls_are_read_and_checked() {
+        let read = options(&[
+            "--tls",
+            "--roots",
+            "ca.pem",
+            "--addr",
+            "ledger.example:8443",
+            "health",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(read.addr, "ledger.example:8443");
+        let tls = read.tls.unwrap();
+        assert_eq!(tls.roots, "ca.pem");
+        assert_eq!(tls.name.to_str(), "ledger.example");
+
+        // An address that starts with `https://` asks for TLS as `--tls`
+        // does, and an IPv6 address is a name without its brackets.
+        let read = options(&["--addr", "https://[::1]:8443/", "--roots=ca.pem", "stats"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.addr, "[::1]:8443");
+        assert_eq!(read.tls.unwrap().name.to_str(), "::1");
+
+        // The name can be given apart from the address.
+        let read = options(&[
+            "--tls",
+            "--roots",
+            "ca.pem",
+            "--server-name=ledger.example",
+            "--addr",
+            "10.0.0.1:8443",
+            "health",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(read.addr, "10.0.0.1:8443");
+        assert_eq!(read.tls.unwrap().name.to_str(), "ledger.example");
+
+        // Without any of it the listener is asked as it is.
+        for plain in [
+            &["health"][..],
+            &["--addr", "http://127.0.0.1:8080", "health"],
+        ] {
+            assert!(options(plain).unwrap().unwrap().tls.is_none(), "{plain:?}");
+        }
+
+        for wrong in [
+            // TLS without roots to check the certificate against.
+            &["--tls", "health"][..],
+            &["--addr", "https://127.0.0.1:8443", "health"],
+            // TLS asked of a listener that the address says has none.
+            &[
+                "--tls",
+                "--roots",
+                "ca.pem",
+                "--addr",
+                "http://127.0.0.1:8080",
+                "health",
+            ],
+            // Roots or a name that nothing would be checked against.
+            &["--roots", "ca.pem", "health"],
+            &["--server-name", "ledger.example", "health"],
+            &[
+                "--addr",
+                "http://127.0.0.1:8080",
+                "--roots",
+                "ca.pem",
+                "health",
+            ],
+            // A name no certificate can hold.
+            &[
+                "--tls",
+                "--roots",
+                "ca.pem",
+                "--server-name",
+                "not a name",
+                "health",
+            ],
+            &["--tls=yes", "--roots", "ca.pem", "health"],
+            &["--tls", "--roots"],
+        ] {
+            assert!(options(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn a_build_without_tls_says_so_when_it_is_asked_for_tls() {
+        for asked in [
+            &["--tls", "--roots", "ca.pem", "health"][..],
+            &[
+                "--addr",
+                "https://127.0.0.1:8443",
+                "--roots",
+                "ca.pem",
+                "health",
+            ],
+            &["--tls", "health"],
+            &["--addr", "https://127.0.0.1:8443", "health"],
+            &["--roots", "ca.pem", "health"],
+            &["--server-name", "ledger.example", "health"],
+            &["--tls", "--addr", "http://127.0.0.1:8080", "health"],
+        ] {
+            let why = options(asked).unwrap_err();
+            assert!(why.contains("built without TLS"), "{asked:?}: {why}");
         }
     }
 

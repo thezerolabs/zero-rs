@@ -9,8 +9,9 @@ repository.workspace = true
 
 [features]
 default = ["tls"]
-# Connections over TLS: `Client::connect_tls` and `GroupClient::with_tls`.
-# Without it the crate has no TLS library among its dependencies.
+# Connections over TLS: `Client::connect_tls`, `GroupClient::with_tls` and
+# `zr-ctl --tls`. Without it the crate has no TLS library among its
+# dependencies.
 tls = ["dep:rustls"]
 
 [dependencies]

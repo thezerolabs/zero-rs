@@ -34,9 +34,10 @@
 //!
 //! TLS is the cargo feature `tls`, which is on by default. A build without
 //! it, with `default-features = false`, has no TLS library among its
-//! dependencies, and no `connect_tls`. The TLS library is rustls, re-exported
-//! as `zero_rs_client::rustls`, with the process-wide crypto provider when
-//! the application has installed one and *ring*'s otherwise.
+//! dependencies and no `connect_tls`, and its `zr-ctl` asks plain listeners
+//! only. The TLS library is rustls, re-exported as `zero_rs_client::rustls`,
+//! with the process-wide crypto provider when the application has installed
+//! one and *ring*'s otherwise.
 //!
 //! # One request at a time
 //!
@@ -140,7 +141,8 @@
 //! # Asking a server how it is
 //!
 //! The `zr-ctl` binary of this crate asks a server's HTTP listener for its
-//! health and its counters. [`ctl`] holds what it does.
+//! health and its counters, and with `--tls` an HTTPS listener, whose
+//! certificate it checks as a client does. [`ctl`] holds what it does.
 
 #![cfg_attr(not(feature = "tls"), doc = "")]
 #![cfg_attr(not(feature = "tls"), doc = "[`Client::connect_tls`]: #tls")]
