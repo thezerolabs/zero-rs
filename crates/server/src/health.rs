@@ -76,8 +76,8 @@ impl ServerHealth {
 /// 200 while every partition is serving and every edge thread is alive, 503
 /// once a partition has stopped or an edge has died, since neither starts
 /// again. The body lists what has stopped, which followers are failing, the
-/// blob workers whose store panicked, the UDP sockets whose reads keep
-/// failing, and the edges that have died
+/// numbers of the blob workers whose store panicked, the UDP sockets whose
+/// reads keep failing, and the edges that have died
 /// (DX11111).
 ///
 /// The answer comes from an edge that is alive, so a server whose every
@@ -152,16 +152,15 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         Some(error) => json_string(&mut out, error),
         None => out.push_str("null"),
     }
+    // Only the numbers of the blob workers whose store panicked: what a
+    // store said as it panicked may hold the name of a blob, and is read
+    // from the runtime's own health.
     out.push_str(",\"blob_workers\":[");
-    for (i, (worker, reason)) in health.blob_workers.iter().enumerate() {
+    for (i, (worker, _)) in health.blob_workers.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str("{\"worker\":");
         out.push_str(&worker.to_string());
-        out.push_str(",\"reason\":");
-        json_string(&mut out, reason);
-        out.push('}');
     }
     out.push_str("],\"edges\":");
     out.push_str(&server.edges.to_string());
@@ -243,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_worker_whose_store_panicked_is_named_in_the_body() {
+    fn a_blob_worker_whose_store_panicked_is_given_by_number_in_the_body() {
         let server = ServerHealth {
             edges: 1,
             ..ServerHealth::default()
@@ -257,12 +256,10 @@ mod tests {
         let body = health_json(&health, &server);
         assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
         assert!(
-            body.contains(
-                ",\"blob_workers\":[{\"worker\":2,\"reason\":\"the store said \\\"no\\\"\"},\
-                 {\"worker\":3,\"reason\":\"gone\"}],\"edges\":1,"
-            ),
+            body.contains(",\"blob_workers\":[2,3],\"edges\":1,"),
             "{body}"
         );
+        assert!(!body.contains("the store said"), "{body}");
     }
 
     #[test]
