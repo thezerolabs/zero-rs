@@ -69,7 +69,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use bytes::Bytes;
-    use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
+    use zr_core::{
+        App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Refusal, RefusalCode,
+    };
     use zr_io::{Faults, SimClock, SimDisk};
 
     use super::{Place, arm};
@@ -305,6 +307,49 @@ mod tests {
         outcome.refusal().is_some_and(|r| r.code == code)
     }
 
+    /// Sends requests to a partition whose thread has failed, numbered from
+    /// `first` on, until one is refused at the door, and checks that every
+    /// one of them is told that the partition stopped, and `why`.
+    ///
+    /// A thread that gives up says so where health reads it before it
+    /// closes its queue, so a sender who has seen the one may still get
+    /// past the other. Its request is then refused by the thread as it
+    /// empties the queue, once, in the same words as the door uses.
+    fn told_at_the_door_in_the_end(
+        port: &mut EdgePort<Jumpy>,
+        seen: &mut Seen,
+        first: u64,
+        why: &str,
+    ) {
+        let told = |refusal: &Refusal| {
+            assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+            assert!(refusal.detail.contains(why), "{refusal:?}");
+        };
+        let deadline = Instant::now() + SOON;
+        let mut request = first;
+        loop {
+            match port.command(1, request, Origin::key("a"), None, 1) {
+                // Refused at the door: the queue is closed.
+                Err(refusal) => return told(&refusal),
+                Ok(()) => {
+                    until_answered(port, seen, &[request]);
+                    let given = answers(seen, request);
+                    assert_eq!(given.len(), 1, "{seen:?}");
+                    let refusal = given[0]
+                        .refusal()
+                        .unwrap_or_else(|| panic!("a stopped partition decided: {seen:?}"));
+                    told(refusal);
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the partition's queue was never closed; so far {seen:?}"
+            );
+            request += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Checks that nothing more comes out of `port` and that it waits for
     /// nothing.
     fn nothing_more(port: &mut EdgePort<Jumpy>, seen: &Seen) {
@@ -364,15 +409,9 @@ mod tests {
         // Its counters are still there to read, as they were when it failed.
         assert!(runtime.handle().stats(0).wait().is_ok());
 
-        // Whoever comes later is told the same at the door.
-        let refusal = port
-            .command(1, 5, Origin::key("a"), None, 1)
-            .expect_err("the partition's queue is closed");
-        assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
-        assert!(
-            refusal.detail.contains("tripped at AfterPanic"),
-            "{refusal:?}"
-        );
+        // Whoever comes later is told the same, at the door once the queue
+        // is closed.
+        told_at_the_door_in_the_end(&mut port, &mut seen, 5, "tripped at AfterPanic");
         nothing_more(&mut port, &seen);
         runtime.shutdown();
     }
@@ -408,11 +447,10 @@ mod tests {
             Err(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}"),
         }
 
-        let refusal = port
-            .command(1, 2, Origin::key("a"), None, 1)
-            .expect_err("the partition's queue is closed");
-        assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
-        assert!(refusal.detail.contains("tripped at Sleep"), "{refusal:?}");
+        // Health says that the partition stopped before its queue is
+        // closed, so the next request may still get into the queue. It is
+        // told the same either way.
+        told_at_the_door_in_the_end(&mut port, &mut seen, 2, "tripped at Sleep");
         nothing_more(&mut port, &seen);
         runtime.shutdown();
     }
