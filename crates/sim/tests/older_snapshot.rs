@@ -202,11 +202,12 @@ fn a_replica_that_starts_takes_the_newest_older_snapshot_that_reads_back() {
         assert_eq!(first(&log), one.next(), "seed {seed}");
 
         // The damaged one no longer counts among the three kept: the next
-        // save does not remove the first to make room.
+        // save does not remove the first to make room. Its file went when
+        // it failed, so a store opened later does not list it either.
         let four = saved(&mut e, &mut rng, &mut r);
         assert_eq!(r.settled(), three, "seed {seed}");
         drop(r);
         let held = keeping_three(&disk).held();
-        assert_eq!(held, vec![one, two, three, four], "seed {seed}");
+        assert_eq!(held, vec![one, three, four], "seed {seed}");
     }
 }

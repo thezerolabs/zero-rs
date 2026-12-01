@@ -97,9 +97,11 @@
 //! says whether it is whole; a replica asks it of a snapshot before it lets
 //! the log go up to it (DX11704). One that fails is no longer held: it does
 //! not count among the snapshots kept, so the next save does not remove the
-//! snapshot before it to make room for it. Its file stays. When the store
-//! is opened again it is listed like any other, and goes once enough newer
-//! snapshots are held.
+//! snapshot before it to make room for it. Its file is removed, as the file
+//! of a damaged snapshot that `latest` passes over is, so that a store
+//! opened later does not count it either. That removal is best effort: a
+//! file that could not be removed, or that a crash brings back, is listed
+//! when the store is next opened and fails again when it is next read.
 //!
 //! # Failures
 //!
@@ -599,9 +601,10 @@ impl SnapshotStore for FileSnapshotStore {
     /// One that is damaged or gone is no longer held from then on: it does
     /// not count among the snapshots kept, so the next save does not remove
     /// the one before it to make room, and `latest` does not try it. Its
-    /// file stays where it is. A position at which no snapshot is held, one
-    /// whose name is in doubt among them, gets `Ok(false)` and nothing is
-    /// read.
+    /// file is removed, as far as that succeeds, so that a store opened
+    /// later does not list it either. A position at which no snapshot is
+    /// held, one whose name is in doubt among them, gets `Ok(false)`, and
+    /// nothing is read or removed.
     ///
     /// The two things `latest` reports and does not take for damage, a
     /// version this code does not know and a payload over the size limit,
@@ -625,6 +628,13 @@ impl SnapshotStore for FileSnapshotStore {
             Ok(true) => Ok(true),
             Ok(false) => {
                 self.held.remove(&lsn.0);
+                // Best effort, as for a damaged snapshot that `latest`
+                // passes over. A file that is not removed, or that a crash
+                // brings back, is listed when the store is next opened and
+                // fails again when it is next read.
+                if remove_if_present(&*self.dir, &snapshot_name(lsn.0)).is_ok() {
+                    let _ = self.dir.sync();
+                }
                 Ok(false)
             }
             // Told from the header alone, and the same at every asking.
@@ -1177,13 +1187,12 @@ mod tests {
 
         // The one at 20 decays where it lies.
         assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
-        let files = (names(&dir), disk.durable_names("s"));
         assert!(!store.check(Lsn(20)).unwrap());
         assert_eq!(store.held(), vec![Lsn(10)]);
         assert_eq!(
             (names(&dir), disk.durable_names("s")),
-            files,
-            "its file stays"
+            (vec![snapshot_name(10)], vec![snapshot_name(10)]),
+            "its file goes, and stays gone after a crash"
         );
         // Asked again, it is not one the store holds.
         let before = disk.stats();
@@ -1197,6 +1206,37 @@ mod tests {
         assert_eq!(store.held(), vec![Lsn(10), Lsn(30)]);
         assert!(names(&dir).contains(&snapshot_name(10)));
         assert_eq!(store.latest().unwrap(), Some((Lsn(30), b"thirty".to_vec())));
+    }
+
+    #[test]
+    fn a_snapshot_that_failed_its_check_is_not_counted_by_a_store_opened_later() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        store.save(Lsn(20), b"twenty").unwrap();
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        assert!(!store.check(Lsn(20)).unwrap());
+        store.save(Lsn(30), b"thirty").unwrap();
+        drop(store);
+
+        // A new process does not list the one that failed.
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(30)]);
+
+        // The next one decays as well. The save after it still leaves the
+        // one at 10, the last that read back: a file at 20 would have been
+        // counted, and the one at 10 removed to make room.
+        assert!(disk.corrupt("s", &snapshot_name(30), 34, 0x08));
+        assert!(!store.check(Lsn(30)).unwrap());
+        store.save(Lsn(40), b"forty").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(40)]);
+
+        // And when that one decays too, there is still one to start from.
+        assert!(disk.corrupt("s", &snapshot_name(40), 34, 0x08));
+        drop(store);
+        let mut store = FileSnapshotStore::open(dir, 2).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
     }
 
     #[test]
