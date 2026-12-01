@@ -16,6 +16,10 @@
 //!   nodes on this machine, whose replicas talk over TCP on the loopback
 //!   interface ([`LocalGroup`], [`group_loop`]).
 //!
+//! Beside these, [`compare`] is the zero-rs driver of one load shape that
+//! is written out for any system, so that their figures can be set side by
+//! side.
+//!
 //! A latency runs from just before the caller hands its command over to
 //! just after it has taken the answer; in the open loop it runs from when
 //! the command was due. Whatever the caller does in between to hand the
@@ -33,6 +37,7 @@
 #![forbid(unsafe_code)]
 
 mod cluster;
+pub mod compare;
 mod h3;
 mod load;
 mod options;

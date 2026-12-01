@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::{Args, Load};
 
-/// The runs `zr-bench` has.
+/// The runs `zr-bench` has, but for `compare`, which reads its own options.
 const RUNS: &[&str] = &[
     "closed", "open", "network", "h3", "allocs", "cluster", "all",
 ];
@@ -97,7 +97,7 @@ impl Options {
         let what = args.words.first().map_or("all", String::as_str);
         assert!(
             RUNS.contains(&what) && args.words.len() <= 1,
-            "{}: one of {}",
+            "{}: one of {}, or compare",
             args.words.join(" "),
             RUNS.join(", ")
         );

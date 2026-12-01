@@ -140,6 +140,13 @@ impl LocalGroup {
         self.routes[partition].load(Ordering::Relaxed)
     }
 
+    /// Hears the outcome of a command of `partition` that was sent to
+    /// `node`: a refusal that says the node is not the primary sends the
+    /// partition's next commands to the node it names.
+    pub(crate) fn heard(&self, partition: usize, node: usize, outcome: &Outcome<Ledger>) {
+        hear(&self.routes, partition, node, outcome);
+    }
+
     /// The handle of the node that the commands for `key` go to now: the
     /// primary of the key's partition, once [`LocalGroup::wait_ready`] has
     /// found it. A subscription is made there.

@@ -8,6 +8,9 @@
 //!          [--dir PATH] [--sync full|os] [--uring on|off]
 //!          [--ring deferred|single|coop|plain] [--direct-io on|off]
 //!          [--shared-flush on|off] [--bell on|off]
+//! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
+//!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
+//!          [the options after --dir above] [--bell on|off]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -76,6 +79,19 @@
 //! directory a run left is taken up where that run ended. Its subscribers
 //! subscribe at the primary of each key's partition.
 //!
+//! `compare` is run only when it is asked for, and reads options of its
+//! own. It is the zero-rs driver of the load shape that
+//! `bench/compare/README.md` writes out for any system: one writer sends
+//! messages of `--payload` bytes at `--rate` a second for `--seconds`,
+//! after `--warmup` seconds that are not measured, takes one
+//! acknowledgement for each, and times each from when it was due. `--level`
+//! says what an acknowledgement promises: `none`, without a wait for any
+//! disk (a log in memory, or with `--dir` a log on disk and relaxed
+//! durability); `disk`, after a full flush of the log under `--dir`;
+//! `quorum`, after a majority of three nodes in this process, with their
+//! logs in `PATH/node<n>`, have the message on disk. It ends with the one
+//! line that every driver of the shape prints (DX10010).
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -89,13 +105,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use zero_rs_bench::compare::{self, Level, Shape};
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, Options, REPLICAS, closed_loop, group_loop,
     h3, network, open_loop,
 };
 use zr_base::alloc::Counting;
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
-use zr_runtime::{DirStorage, Handle, Runtime, Sleeps};
+use zr_runtime::{DirStorage, Durability, Handle, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
@@ -108,8 +125,33 @@ static ALLOCATOR: Counting = Counting::new();
 /// the subscriptions, before the loop's load is printed without them.
 const SETTLE: Duration = Duration::from_secs(1);
 
+/// The options of `compare`.
+const COMPARE_OPTIONS: &[&str] = &[
+    "level",
+    "payload",
+    "rate",
+    "seconds",
+    "duration",
+    "warmup",
+    "grace",
+    "dir",
+    "sync",
+    "uring",
+    "ring",
+    "direct-io",
+    "shared-flush",
+    "bell",
+];
+
+/// The options that say how the files under `--dir` are written.
+const STORAGE_OPTIONS: &[&str] = &["sync", "uring", "ring", "direct-io", "shared-flush"];
+
 fn main() {
     let args = Args::parse();
+    if args.words.first().is_some_and(|what| what == "compare") {
+        run_compare(&args);
+        return;
+    }
     let options = Options::from_args(&args);
     if options.what == "cluster" {
         cluster(&args, &options);
@@ -411,6 +453,149 @@ fn cluster(args: &Args, options: &Options) {
     );
     drop(subscribers);
     group.shutdown();
+}
+
+/// Runs the zero-rs driver of the load shape that `bench/compare/README.md`
+/// writes out: one writer, messages of a fixed size at a fixed rate, one
+/// acknowledgement for each, at the level asked for. An option that the
+/// level cannot honour is refused.
+fn run_compare(args: &Args) {
+    args.only(COMPARE_OPTIONS);
+    assert!(
+        args.words.len() == 1,
+        "{}: compare takes options only",
+        args.words.join(" ")
+    );
+    let level = match args.get("level").map(Level::parse) {
+        Some(Some(level)) => level,
+        _ => panic!("--level none, disk or quorum"),
+    };
+    assert!(
+        args.get("seconds").is_none() || args.get("duration").is_none(),
+        "--seconds and --duration are two names for one option: give one"
+    );
+    let standard = Shape::standard();
+    let seconds = |name: &str, default: Duration| {
+        Duration::from_secs_f64(args.num(name, default.as_secs_f64()))
+    };
+    let shape = Shape {
+        payload: args.num("payload", standard.payload),
+        rate: args.num("rate", standard.rate),
+        run: match args.get("duration") {
+            Some(_) => seconds("duration", standard.run),
+            None => seconds("seconds", standard.run),
+        },
+        warmup: seconds("warmup", standard.warmup),
+        grace: seconds("grace", standard.grace),
+    };
+    if let Err(why) = shape.check() {
+        panic!("{why}");
+    }
+    let path = args.get("dir");
+    let options = std_options(args);
+    if path.is_none() {
+        for option in STORAGE_OPTIONS {
+            assert!(
+                args.get(option).is_none(),
+                "--{option}: says how the log under --dir is written, and there is no --dir"
+            );
+        }
+    }
+    if level != Level::None {
+        assert!(
+            path.is_some(),
+            "--level {}: an acknowledgement waits for the disk, so it needs --dir",
+            level.name()
+        );
+        assert!(
+            options.sync == SyncMode::Full,
+            "--level {}: --sync os leaves the flush to the operating system",
+            level.name()
+        );
+    }
+    assert!(
+        level != Level::Quorum || args.get("bell").is_none(),
+        "--bell: the nodes of --level quorum are started as `zr-bench cluster` starts them"
+    );
+    let bell = args.switch("bell", true);
+    // Without a wait for the disk, a log on disk is written and flushed
+    // after the acknowledgement.
+    let relaxed = level == Level::None && path.is_some();
+    let own = format!(
+        "durability={} storage={} sync={}",
+        if relaxed { "relaxed" } else { "strict" },
+        if path.is_some() { "dir" } else { "memory" },
+        match (path, options.sync) {
+            (None, _) => "none",
+            (Some(_), SyncMode::Full) => "full",
+            (Some(_), SyncMode::Os) => "os",
+        }
+    );
+    println!(
+        "zero-rs {}: compare, level {}: one writer, messages of {} bytes, {} a second for {:?} \
+         after {:?} of warm-up",
+        env!("CARGO_PKG_VERSION"),
+        level.name(),
+        shape.payload,
+        shape.rate,
+        shape.run,
+        shape.warmup
+    );
+    let measured = if level == Level::Quorum {
+        let path = path.expect("the level needs a directory");
+        let dirs: Vec<Arc<StdDir>> = (0..REPLICAS)
+            .map(|node| {
+                StdDir::open(Path::new(path).join(format!("node{node}")), options)
+                    .expect("the directory did not open")
+            })
+            .collect();
+        println!(
+            "a group of {REPLICAS} on the loopback interface, one partition, storage {}",
+            describe(&format!("{path}/node<n>"), &options)
+        );
+        let group = LocalGroup::start(1, &dirs).expect("the group did not start");
+        let primaries = group
+            .wait_ready(Duration::from_secs(30))
+            .expect("the group did not become ready");
+        println!("primary of the partition: node {}", primaries[0]);
+        let measured = compare::write_to_group(&group, &shape);
+        for (node, dir) in dirs.iter().enumerate() {
+            print_storage(&format!("storage of node {node}"), dir);
+        }
+        group.shutdown();
+        measured
+    } else {
+        let builder = Runtime::builder(Ledger).partitions(1).configure(|cfg| {
+            cfg.bell = bell;
+            if relaxed {
+                cfg.engine.durability = Durability::Relaxed;
+            }
+        });
+        let (builder, dir) = match path {
+            Some(path) => {
+                let dir = StdDir::open(path, options).expect("the directory did not open");
+                (builder.storage(DirStorage::new(dir.clone())), Some(dir))
+            }
+            None => (builder.memory(), None),
+        };
+        println!(
+            "one runtime, one partition, {} durability, bells {}, storage {}",
+            if relaxed { "relaxed" } else { "strict" },
+            on(bell),
+            path.map_or("memory".to_string(), |path| describe(path, &options))
+        );
+        let runtime = builder.start().expect("the runtime did not start");
+        let handle = runtime.handle();
+        let measured = compare::write_to(&handle, &shape);
+        if let Some(dir) = &dir {
+            print_storage("storage", dir);
+        }
+        drop(handle);
+        runtime.shutdown();
+        measured
+    };
+    println!("{measured}");
+    println!("{}", compare::line(level, &shape, &measured, &own));
 }
 
 /// How the files under `--dir` are written, from the options that follow
