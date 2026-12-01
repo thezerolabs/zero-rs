@@ -35,6 +35,10 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// The edge request being decided, so that it still gets an answer if
     /// the application panics while deciding it.
     current: Option<(u32, u64, u64)>,
+    /// How many requests the engine had taken when `current` was noted. If
+    /// it has taken one more since, the answer to `current` is the engine's
+    /// to give (DX11201).
+    taken: u64,
     reported_stop: bool,
     /// Whether a request has come in while an append was on its way to the
     /// disk, since the engine was last idle. Then more are likely to come
@@ -68,6 +72,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             rx,
             touched: Vec::new(),
             current: None,
+            taken: 0,
             reported_stop: false,
             arriving: false,
             published: EngineStats::default(),
@@ -312,6 +317,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         } = token
         {
             self.current = Some((*edge, *conn, *request));
+            self.taken = self.engine.taken();
         }
     }
 
@@ -428,8 +434,21 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
 
     fn after_panic(&mut self, payload: &(dyn Any + Send)) {
         let reason = format!("the partition failed: {}", panic_text(payload));
-        if let Some((edge, conn, request)) = self.current.take() {
-            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+        // The request in hand is answered here only if the engine never
+        // took it: then its token went with the panic and nothing else
+        // answers it. A request the engine took has its answer there
+        // already, as when the application panics while it publishes what
+        // was just decided, and the halt below settles what that answer is.
+        // A second one from here would be one too many (DX11201).
+        let lost = self
+            .current
+            .take()
+            .filter(|_| self.engine.taken() == self.taken);
+        // What the application left behind cannot be trusted. Nothing more
+        // is decided on it; the log has what was durable.
+        self.engine.halt(reason.clone());
+        if let Some((edge, conn, request)) = lost {
+            let refusal = Refusal::new(RefusalCode::Internal, reason);
             self.deliver(
                 Token::Edge {
                     edge,
@@ -439,9 +458,6 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 Outcome::Refused(refusal),
             );
         }
-        // What the application left behind cannot be trusted. Nothing more
-        // is decided on it; the log has what was durable.
-        self.engine.halt(reason);
     }
 
     fn report_stop(&mut self) {

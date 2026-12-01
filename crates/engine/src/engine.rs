@@ -463,6 +463,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     ready: VecDeque<Held<A, T>>,
     held: VecDeque<Held<A, T>>,
     waiting: usize,
+    /// How many requests the engine has taken ([`Engine::taken`]).
+    taken: u64,
     pushes: usize,
     commits: VecDeque<Commit<A>>,
     subs: Subs<T>,
@@ -583,6 +585,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             ready: VecDeque::new(),
             held: VecDeque::new(),
             waiting: 0,
+            taken: 0,
             pushes: 0,
             commits: VecDeque::new(),
             subs: Subs::new(),
@@ -676,6 +679,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             leader,
             "this replica is no longer the primary of the partition",
         ));
+    }
+
+    /// How many requests the engine has taken since it was opened. A request
+    /// is taken from the moment the engine holds its answer, or, for an
+    /// unsubscribe that waits for a follower, the promise of one: from then
+    /// on the answer comes out of [`Engine::next_outcome`], also after a
+    /// halt, and nobody else may give the request another (DX11201).
+    ///
+    /// For a driver that catches a panic of the application. It reads the
+    /// count before it offers a request. If the count has not moved when the
+    /// panic is caught, the engine never took the request, the token went
+    /// with the panic, and the answer is the driver's to give. If it has
+    /// moved, the engine gives the answer and the driver must not.
+    pub fn taken(&self) -> u64 {
+        self.taken
     }
 
     /// Whether the engine has room for another message. A message offered
@@ -1041,6 +1059,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             .jobs
             .add(Job::new(token.clone(), key, after, self.assigned, gate));
         self.waiting += 1;
+        self.taken += 1;
         self.held.push_back(Held {
             gate,
             class: Class::CatchUp(id),
@@ -1068,6 +1087,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 job.halt();
                 // Answered when the follower reports.
                 self.waiting += 1;
+                self.taken += 1;
                 return;
             }
             self.jobs.remove(id);
@@ -1389,6 +1409,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     fn hold(&mut self, token: T, outcome: Outcome<A>) {
         let gate = self.gate();
         self.waiting += 1;
+        self.taken += 1;
         self.held.push_back(Held {
             gate,
             class: Class::Request,
@@ -1407,6 +1428,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// durable, to come out ahead of whatever waits for the log.
     fn ready_now(&mut self, token: T, outcome: Outcome<A>) {
         self.waiting += 1;
+        self.taken += 1;
         self.ready.push_back(Held {
             gate: Lsn::ZERO,
             class: Class::Request,

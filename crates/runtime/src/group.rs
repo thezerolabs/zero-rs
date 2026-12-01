@@ -495,6 +495,10 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// The edge request being decided, so that it still gets an answer if
     /// the application panics while deciding it.
     current: Option<(u32, u64, u64)>,
+    /// How many requests the member had taken when `current` was noted. If
+    /// it has taken more since, the answer to `current` is the member's to
+    /// give (DX11202).
+    taken: u64,
     reported_stop: bool,
     published: EngineStats,
 }
@@ -857,6 +861,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         } = token
         {
             self.current = Some((*edge, *conn, *request));
+            self.taken = self.member.taken();
         }
     }
 
@@ -1045,24 +1050,32 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         me.stopped.store(true, Ordering::SeqCst);
     }
 
-    /// After the application panicked on this thread: the request being
-    /// decided is answered, the engine halts, and what it held is refused.
+    /// After the application panicked on this thread: the engine halts,
+    /// what it held is refused, and so is every query that waited for its
+    /// read barrier. The request being decided is answered here if the
+    /// member never took it.
     fn after_panic(&mut self, payload: &(dyn Any + Send)) {
         let reason = format!("the partition failed: {}", panic_text(payload));
-        if let Some((edge, conn, request)) = self.current.take() {
-            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
-            self.deliver(
-                Token::Edge {
-                    edge,
-                    conn,
-                    request,
-                },
-                Outcome::Refused(refusal),
-            );
-        }
+        // A request the member took has its answer there already, and the
+        // halt below settles what it is. Only one whose token went with the
+        // panic is answered from here: a second answer would be one too
+        // many (DX11202).
+        let lost = self
+            .current
+            .take()
+            .filter(|_| self.member.taken() == self.taken);
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(engine) = self.member.engine_mut() {
-                engine.halt(reason.clone());
+            self.member.halt(reason.clone());
+            if let Some((edge, conn, request)) = lost {
+                let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+                self.deliver(
+                    Token::Edge {
+                        edge,
+                        conn,
+                        request,
+                    },
+                    Outcome::Refused(refusal),
+                );
             }
             self.release();
         }));
@@ -1364,6 +1377,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             dones: VecDeque::new(),
             touched: Vec::new(),
             current: None,
+            taken: 0,
             reported_stop: false,
             published: EngineStats::default(),
         };

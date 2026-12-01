@@ -87,6 +87,9 @@ pub struct Member<A: App, T: Clone + PartialEq, H: Hooks<A> = ()> {
     answers: VecDeque<(T, Outcome<A>)>,
     /// What a request is refused with while there is no engine.
     refusal: Refusal,
+    /// How many requests the member took itself, and how many the engines
+    /// it has dropped took ([`Member::taken`]).
+    taken: u64,
     now: Timestamp,
     stats: MemberStats,
     _app: std::marker::PhantomData<A>,
@@ -106,6 +109,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
             next_read: 1,
             answers: VecDeque::new(),
             refusal: Refusal::not_leader(None, "the replica has not joined its group yet"),
+            taken: 0,
             now: Timestamp::default(),
             stats: MemberStats::default(),
             _app: std::marker::PhantomData,
@@ -131,6 +135,35 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
     /// What the member has done.
     pub fn stats(&self) -> &MemberStats {
         &self.stats
+    }
+
+    /// A count that moves whenever the member or its engine takes a request:
+    /// from then on the request's answer comes out of
+    /// [`Member::next_outcome`], also after [`Member::halt`], and nobody
+    /// else may give it another. For a driver that catches a panic of the
+    /// application, as [`Engine::taken`] is: if the count has not moved
+    /// since the driver read it before it offered a request, the answer is
+    /// the driver's to give.
+    pub fn taken(&self) -> u64 {
+        self.taken + self.seat.as_ref().map_or(0, |seat| seat.engine.taken())
+    }
+
+    /// Stops the engine, if there is one, for a reason outside it, as
+    /// [`Engine::halt`] does, and refuses every query that waits for its
+    /// read barrier with the same reason. For the driver to call when it can
+    /// no longer trust the state, for example after the application
+    /// panicked: every request the member took still gets its one answer
+    /// from [`Member::next_outcome`].
+    pub fn halt(&mut self, reason: impl Into<String>) {
+        let reason = reason.into();
+        if let Some(seat) = self.seat.as_mut() {
+            seat.engine.halt(reason.clone());
+        }
+        for (_, w) in std::mem::take(&mut self.queries) {
+            self.stats.queries_failed += 1;
+            let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+            self.answers.push_back((w.token, Outcome::Refused(refusal)));
+        }
     }
 
     /// Gives the member the time, for the engine's records and timers.
@@ -262,6 +295,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
             }
             self.answers.push_back((token, outcome));
         }
+        // The count of what was taken never goes back.
+        self.taken += seat.engine.taken();
     }
 
     /// Takes the outcomes of the member's own reads out of `out`.
@@ -273,23 +308,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         for o in out.drain(..) {
             match o {
                 Output::ReadReady { id, .. } if self.queries.contains_key(&id) => {
-                    let Some(w) = self.queries.remove(&id) else {
-                        continue;
-                    };
-                    match self.seat.as_mut() {
-                        Some(seat) => {
+                    match (self.seat.as_mut(), self.queries.get(&id)) {
+                        (Some(seat), Some(w)) => {
                             self.stats.queries_read += 1;
                             let caller = Caller {
                                 key: &w.key,
                                 principal: &w.principal,
                                 tenant: &w.tenant,
                             };
-                            seat.engine.query(w.token, &caller, w.after, &w.query);
+                            // The query stays among those that wait until
+                            // the engine has taken it. If the application
+                            // panics while it answers, the query is still
+                            // here for `halt` to refuse (DX11202).
+                            seat.engine
+                                .query(w.token.clone(), &caller, w.after, &w.query);
+                            self.queries.remove(&id);
                         }
-                        None => {
-                            self.stats.queries_failed += 1;
-                            let refusal = self.refusal.clone();
-                            self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                        _ => {
+                            if let Some(w) = self.queries.remove(&id) {
+                                self.stats.queries_failed += 1;
+                                let refusal = self.refusal.clone();
+                                self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                            }
                         }
                     }
                 }
@@ -307,6 +347,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
 
     fn refuse(&mut self, token: T) {
         self.stats.refused_without_engine += 1;
+        self.taken += 1;
         let refusal = self.refusal.clone();
         self.answers.push_back((token, Outcome::Refused(refusal)));
     }
@@ -351,6 +392,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
         self.next_read += 1;
         match replica.read(now, id, out) {
             Ok(()) => {
+                self.taken += 1;
                 self.queries.insert(
                     id,
                     Waiting {
@@ -366,7 +408,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
                 // no one else to ask.
                 self.reads(out);
             }
-            Err(refusal) => self.answers.push_back((token, Outcome::Refused(refusal))),
+            Err(refusal) => {
+                self.taken += 1;
+                self.answers.push_back((token, Outcome::Refused(refusal)));
+            }
         }
     }
 
