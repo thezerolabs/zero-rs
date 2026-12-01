@@ -18,7 +18,9 @@ use zr_engine::EngineStats;
 /// together atomically: a snapshot taken while the partition publishes may
 /// have some fields from one turn and the rest from the next. A partition
 /// publishes before it hands out the answers of a turn, so whoever has had
-/// an answer from the engine reads counters that count its request.
+/// an answer from the engine reads counters that count its request. What
+/// handing out changes is published just after: `waiting` falls as the
+/// answers go out, so it may lag the last of them by a moment.
 ///
 /// The queue's figures are read when the snapshot is taken.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
