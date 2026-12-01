@@ -26,6 +26,12 @@ const SUBSCRIPTIONS: usize = 1024;
 /// The payload each subscribe carries: the largest a message may.
 const PAYLOAD: usize = 1 << 20;
 
+/// The request id of the first subscribe. A frame writes its request id in
+/// as few bytes as the number needs, and from here every id of the test
+/// needs two, so every frame is as long as the first and no buffer on the
+/// way has to grow again after it.
+const FIRST_REQUEST: RequestId = 1_000;
+
 /// A backend that takes every message and keeps none of it, as a partition
 /// does once it has acted on a subscribe.
 #[derive(Default)]
@@ -76,7 +82,7 @@ fn subscribes_with_large_payloads_leave_their_keys_charged_and_their_frames_free
     // when every buffer on the way had grown to hold a frame.
     let mut settled = None;
     for n in 0..SUBSCRIPTIONS {
-        let request = 1 + n as RequestId;
+        let request = FIRST_REQUEST + n as RequestId;
         let key = format!("room-{n:04}");
         keys += key.len();
         let mut subscribe = Message::subscribe(request, key);
@@ -104,6 +110,9 @@ fn subscribes_with_large_payloads_leave_their_keys_charged_and_their_frames_free
         let (answer, _) = client.read_available(S).expect("read failed");
         assert!(!answer.is_empty(), "subscribe {n} was not answered");
         carrier.drive(&mut server, &mut gateway.conn(&mut state), NOW);
+        // Nobody here waits on the client's events, so they are taken off
+        // its end and do not pile up in the count.
+        client.events();
 
         let Some((in_use, charged, first_key)) = settled else {
             settled = Some((ALLOCATOR.bytes(), budget.used(), keys));
