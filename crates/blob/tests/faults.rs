@@ -1438,24 +1438,168 @@ fn forged(blob: &BlobRef, content: &[u8], index: usize) -> (Vec<u8>, Vec<u8>) {
     (file_of(blob, &other), other)
 }
 
+/// A store on `disk` that works out the SHA-256 of what it reads.
+fn verifying_on(disk: &SimDisk) -> FileBlobStore {
+    let config = BlobConfig {
+        verify_on_read: true,
+        ..BlobConfig::default()
+    };
+    FileBlobStore::open(disk.dir(DIR), config).expect("open")
+}
+
 #[test]
 fn a_chunk_altered_with_its_checksum_worked_out_again_is_not_read_as_the_blob() {
     let disk = disk(21);
     for content in samples() {
         let blob = ref_of(&content);
-        for index in 0..content.len().div_ceil(CHUNK) {
+        let chunks = content.len().div_ceil(CHUNK);
+        for index in 0..chunks {
             let what = format!("blob of {} bytes, chunk {index} forged", content.len());
             let (file, _) = forged(&blob, &content, index);
             plant(&*disk.dir(&shard_of(&blob)), &name_of(&blob), &file);
-            let store = open_on(&disk);
+            let store = verifying_on(&disk);
             let read = read_all(&store, &blob);
             assert!(
                 matches!(read, Err(StoreError::Corrupt(_))),
                 "{what}: reading it returned {:?}",
                 read.map(|bytes| bytes.len())
             );
+
+            // No byte is returned from any part of it, the chunks that were
+            // left alone included, however often it is asked for.
+            for chunk in 0..chunks {
+                let store = verifying_on(&disk);
+                let mut buf = [0u8; 1];
+                for _ in 0..2 {
+                    let read = store.read(&blob, (chunk * CHUNK) as u64, &mut buf);
+                    assert!(
+                        matches!(read, Err(StoreError::Corrupt(_))),
+                        "{what}: reading chunk {chunk} returned {read:?}"
+                    );
+                }
+                let read = store.read(&blob, blob.len, &mut buf);
+                assert!(
+                    matches!(read, Err(StoreError::Corrupt(_))),
+                    "{what}: reading at the end returned {read:?}"
+                );
+            }
+
+            // The file is there, with the length and the header of the blob:
+            // asking whether the store holds it does not read the content.
+            let store = verifying_on(&disk);
+            assert!(matches!(store.contains(&blob), Ok(true)), "{what}");
         }
+        plant(
+            &*disk.dir(&shard_of(&blob)),
+            &name_of(&blob),
+            &file_of(&blob, &content),
+        );
+        let store = verifying_on(&disk);
+        assert!(
+            read_all(&store, &blob).is_ok_and(|found| found == content),
+            "the true file of {} bytes",
+            content.len()
+        );
     }
+}
+
+#[test]
+fn without_the_hash_check_a_chunk_altered_with_its_checksum_is_read() {
+    // What the default setting does, written down: the checksums are there
+    // against damage, and a file written on purpose with checksums to match
+    // passes them.
+    let disk = disk(22);
+    let content = pattern(150_000, 14);
+    let blob = ref_of(&content);
+    let (file, other) = forged(&blob, &content, 1);
+    plant(&*disk.dir(&shard_of(&blob)), &name_of(&blob), &file);
+    assert!(!BlobConfig::default().verify_on_read);
+    let mut store = open_on(&disk);
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == other));
+    // Storing the true content finds a file that passes every checksum, and
+    // leaves it.
+    assert_eq!(put(&mut store, &content), blob);
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == other));
+    drop(store);
+
+    // A store that works the hash out replaces it.
+    let mut store = verifying_on(&disk);
+    assert!(matches!(
+        read_all(&store, &blob),
+        Err(StoreError::Corrupt(_))
+    ));
+    let syncs = disk.stats().syncs;
+    assert_eq!(put(&mut store, &content), blob);
+    assert_eq!(disk.stats().syncs, syncs + 1, "a new file is synced");
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == content));
+    drop(store);
+    disk.crash();
+    let store = verifying_on(&disk);
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == content));
+    assert_eq!(files(&disk), BTreeSet::from([path_of(&blob)]));
+}
+
+#[test]
+fn a_staged_blob_altered_with_its_checksum_is_not_read_with_the_hash_check() {
+    let disk = disk(23);
+    let content = pattern(100_000, 15);
+    let mut store = verifying_on(&disk);
+    let blob = stage_on(&mut store, &content, 500);
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == content));
+    drop(store);
+    let staged = format!("staged-{:020}-{}", 500, name_of(&blob));
+    assert!(disk.read_file(DIR, &staged).is_some());
+    let (file, _) = forged(&blob, &content, 1);
+    plant(&*disk.dir(DIR), &staged, &file);
+
+    let mut store = verifying_on(&disk);
+    assert!(matches!(store.contains(&blob), Ok(true)));
+    assert!(matches!(
+        read_all(&store, &blob),
+        Err(StoreError::Corrupt(_))
+    ));
+    // Staging the content again puts a true copy in its place.
+    assert_eq!(stage_on(&mut store, &content, 500), blob);
+    assert!(read_all(&store, &blob).is_ok_and(|found| found == content));
+}
+
+#[test]
+fn a_tenants_blob_altered_with_its_checksum_is_not_read_with_the_hash_check() {
+    let disk = disk(24);
+    let config = BlobConfig {
+        scope: BlobScope::TenantKeyed {
+            secret: BlobSecret::new(*b"a secret of thirty-two bytes ..."),
+        },
+        verify_on_read: true,
+        ..BlobConfig::default()
+    };
+    let content = pattern(100_000, 16);
+    let mut store = FileBlobStore::open(disk.dir(DIR), config.clone()).expect("open");
+    let id = store.begin_for(b"tenant").expect("begin");
+    store.write(id, &content).expect("write");
+    let name = store.finish(id).expect("finish");
+    let read = |store: &FileBlobStore| {
+        let mut out = vec![0u8; content.len() + 1];
+        let n = store.read_for(b"tenant", &name, 0, &mut out)?;
+        out.truncate(n);
+        Ok::<Vec<u8>, StoreError>(out)
+    };
+    assert!(read(&store).is_ok_and(|found| found == content));
+    drop(store);
+
+    // The header holds the hash of the content, which the tenant's name is
+    // derived from: the file keeps its header and its name, and one chunk
+    // is changed with its checksum.
+    let true_file = disk
+        .read_file(&shard_of(&name), &name_of(&name))
+        .expect("the file of the blob");
+    let (forged_file, _) = forged(&ref_of(&content), &content, 0);
+    assert_eq!(forged_file[..HEADER], true_file[..HEADER]);
+    assert!(forged_file != true_file);
+    plant(&*disk.dir(&shard_of(&name)), &name_of(&name), &forged_file);
+    let store = FileBlobStore::open(disk.dir(DIR), config).expect("open");
+    assert!(matches!(store.contains_for(b"tenant", &name), Ok(true)));
+    assert!(matches!(read(&store), Err(StoreError::Corrupt(_))));
 }
 
 /// A way of damaging the file of a blob, and what to call it.

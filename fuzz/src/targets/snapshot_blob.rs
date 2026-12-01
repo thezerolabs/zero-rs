@@ -1139,6 +1139,7 @@ fn blob_config(input: &mut Input<'_>) -> BlobConfig {
         },
         max_staged: [65_536, 2, 1][usize::from(how >> 4) % 3],
         max_staged_bytes: [0, 100, 1 << 16, 1 << 20][usize::from(how >> 6)],
+        ..BlobConfig::default()
     }
 }
 

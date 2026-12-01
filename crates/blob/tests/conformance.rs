@@ -179,6 +179,31 @@ fn file_blob_store_keeps_tenants_apart_on_a_real_directory() {
 }
 
 #[test]
+fn file_blob_store_that_checks_the_hash_of_what_it_reads() {
+    let checked = |config: BlobConfig| BlobConfig {
+        verify_on_read: true,
+        ..config
+    };
+    let disk = SimDisk::new(47, SimClock::new(0));
+    let dir = disk.dir("blobs");
+    check_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), checked(BlobConfig::default())).expect("open"))
+    });
+    let dir = disk.dir("small-blobs");
+    check_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), checked(small_limits())).expect("open"))
+    });
+    let dir = disk.dir("staged-blobs");
+    check_staging_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), checked(BlobConfig::default())).expect("open"))
+    });
+    let dir = disk.dir("keyed-blobs");
+    check_tenant_keyed_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), checked(keyed())).expect("open"))
+    });
+}
+
+#[test]
 fn mem_blob_store_keeps_tenants_apart() {
     let store = MemBlobStore::with_config(keyed()).expect("a keyed store");
     check_tenant_keyed_blob_store(&mut || Box::new(store.clone()));

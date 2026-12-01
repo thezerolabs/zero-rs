@@ -89,9 +89,20 @@
 //! [`StoreError::NotFound`]. The file read last stays open, so reading a
 //! blob piece by piece opens it once.
 //!
-//! The hash is not computed again when a blob is read. The checksums catch
-//! damage; they do not catch a file that someone wrote on purpose with
-//! other content and checksums to match.
+//! The hash is not computed again when a blob is read, unless
+//! [`BlobConfig::verify_on_read`] is set. The checksums catch damage; they
+//! do not catch a file that someone wrote on purpose with other content
+//! and checksums to match.
+//!
+//! With the setting, a handle reads a blob through from its first byte to
+//! its last the first time it reads from a file it has opened, works out
+//! the SHA-256 of the content and compares it with the one the name stands
+//! for, before it returns any byte. A file whose content is not what its
+//! name says is then [`StoreError::Corrupt`]. `contains` does not read the
+//! content. The check is of the file as the handle found it: bytes changed
+//! while the handle keeps the file open are checked by the checksums
+//! alone. Storing the same content again then also replaces a copy whose
+//! content is not what its name says, as it replaces a damaged one.
 //!
 //! # Staging
 //!
@@ -117,6 +128,9 @@
 //! recorded there already, and syncs the store's directory;
 //! [`BlobStore::swept`] reads it back. A removal that a crash undoes is
 //! done again by a later sweep.
+//!
+//! A sweep also removes the file of a blob being written that belongs to
+//! no handle any more: one that a handle gave up and could not remove.
 //!
 //! While one handle changes a staged blob, the others wait to read it or
 //! to change it.
@@ -146,6 +160,12 @@
 //! finish the same content at once, both return its name and it is stored
 //! once.
 //!
+//! A handle that is dropped removes the files of its writes in progress,
+//! as `abort` does, unless the store has stopped. A finish that a panic cut
+//! short leaves its file until the store is opened again, because its first
+//! name is what tells the next opening that a finish may have been cut
+//! short.
+//!
 //! # Failures
 //!
 //! When a storage operation of `begin`, `write`, a finish, `pin`, `sweep`
@@ -157,7 +177,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -215,6 +235,14 @@ pub struct BlobConfig {
     /// larger than this is never staged, so it should be at least
     /// `max_blob`.
     pub max_staged_bytes: u64,
+    /// Whether the SHA-256 of a blob's content is worked out again when a
+    /// handle first reads from a file it has opened, before any byte of
+    /// it is returned, and when the same content is stored again over a
+    /// copy that is there. Default `false`: a read then checks the
+    /// CRC-32C of each chunk and nothing more (DX20003). See Reading in
+    /// [`crate::file`]. The store in memory keeps no files and takes no
+    /// notice of it.
+    pub verify_on_read: bool,
 }
 
 impl Default for BlobConfig {
@@ -225,6 +253,7 @@ impl Default for BlobConfig {
             scope: BlobScope::Shared,
             max_staged: 65_536,
             max_staged_bytes: 16 << 30,
+            verify_on_read: false,
         }
     }
 }
@@ -300,6 +329,15 @@ fn is_write_name(name: &str) -> bool {
     name.strip_prefix("write-")
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .is_some_and(|digits| digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The number of the write in a name [`is_write_name`] accepts, or `None`
+/// if the digits stand for more than any write is numbered.
+fn write_id(name: &str) -> Option<u64> {
+    name.strip_prefix("write-")?
+        .strip_suffix(".tmp")?
+        .parse()
+        .ok()
 }
 
 /// The name of the file of `blob` while it is staged until `expires`.
@@ -446,6 +484,12 @@ struct OpenBlob {
     blob: BlobRef,
     file: Box<dyn File>,
     header_crc: u32,
+    /// The SHA-256 of the content, from the header, which was checked
+    /// against the name.
+    hash: [u8; 32],
+    /// Whether the content has been hashed through this file and found to
+    /// be what `hash` says.
+    verified: bool,
     /// The chunk in memory, followed by its four checksum bytes.
     frame: Vec<u8>,
     /// The index of the chunk in `frame`, once it has been checked.
@@ -479,6 +523,25 @@ impl OpenBlob {
             )));
         }
         self.loaded = Some(index);
+        Ok(())
+    }
+
+    /// Reads the content from its first byte to its last, checking every
+    /// chunk, and checks that its SHA-256 is the one the name stands for.
+    fn verify(&mut self) -> Result<(), StoreError> {
+        let mut hasher = Sha256::new();
+        for index in 0..chunk_count(self.blob.len) {
+            self.load(index)?;
+            hasher.update(&self.frame[..self.frame.len() - 4]);
+        }
+        let found: [u8; 32] = hasher.finalize().into();
+        if found != self.hash {
+            return Err(StoreError::Corrupt(format!(
+                "the content of blob {} does not hash to its name",
+                self.blob
+            )));
+        }
+        self.verified = true;
         Ok(())
     }
 }
@@ -558,6 +621,14 @@ struct Shared {
     next_id: AtomicU64,
     /// The writes in progress, on every handle.
     open_writes: AtomicUsize,
+    /// The numbers of the writes whose file a handle may still finish or
+    /// remove. A write is entered before its file is created and leaves
+    /// once its handle is done with the file's first name, so a file named
+    /// as a write's whose number is not here belongs to no handle.
+    writing: Mutex<BTreeSet<u64>>,
+    /// Whether a handle gave a write up and could not remove its file. A
+    /// sweep then looks for such files (DX20002).
+    strays: AtomicBool,
     handles: AtomicUsize,
     failed: AtomicBool,
     /// How many blob files a new copy has replaced or a sweep has removed,
@@ -592,6 +663,49 @@ impl Shared {
 
     fn staged(&self) -> MutexGuard<'_, Staged> {
         self.staged.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn writing(&self) -> MutexGuard<'_, BTreeSet<u64>> {
+        self.writing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Removes the first name of write `id`, which its handle has given up
+    /// or finished, and takes the write off the list of those in progress.
+    /// Best effort: a name that cannot be removed is left for a sweep, or
+    /// for the next opening.
+    fn discard_write(&self, id: u64) {
+        if remove_if_present(&*self.root, &write_name(id)).is_err() {
+            self.strays.store(true, Ordering::SeqCst);
+        }
+        self.writing().remove(&id);
+    }
+
+    /// Removes the files of writes that belong to no handle, at most `max`
+    /// of them, if a handle left one behind. Best effort, as the removal
+    /// that left them was: one that stays is looked for again by the next
+    /// sweep.
+    fn remove_strays(&self, max: usize) {
+        if !self.strays.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(listed) = self.root.list() else {
+            self.strays.store(true, Ordering::SeqCst);
+            return;
+        };
+        let mut removed = 0;
+        for name in listed.iter().filter(|name| is_write_name(name)) {
+            // A write's number is entered before its file is created and no
+            // number is used twice, so a file whose number is not entered
+            // now is never written or named again.
+            if write_id(name).is_some_and(|id| self.writing().contains(&id)) {
+                continue;
+            }
+            if removed == max || remove_if_present(&*self.root, name).is_err() {
+                self.strays.store(true, Ordering::SeqCst);
+                break;
+            }
+            removed += 1;
+        }
     }
 
     fn swept(&self) -> MutexGuard<'_, u64> {
@@ -752,6 +866,8 @@ impl FileBlobStore {
             config,
             next_id: AtomicU64::new(1),
             open_writes: AtomicUsize::new(0),
+            writing: Mutex::new(BTreeSet::new()),
+            strays: AtomicBool::new(false),
             handles: AtomicUsize::new(1),
             failed: AtomicBool::new(false),
             replaced: AtomicU64::new(0),
@@ -816,8 +932,10 @@ impl FileBlobStore {
             .collect()
     }
 
-    /// Whether `file` holds `blob`, checked from the first byte to the last.
-    /// A file that cannot be read counts as not holding it.
+    /// Whether `file` holds `blob`, checked from the first byte to the last:
+    /// its length, its header and the checksum of every chunk, and with
+    /// [`BlobConfig::verify_on_read`] the SHA-256 of the content too. A file
+    /// that cannot be read counts as not holding it.
     fn intact(&mut self, file: &dyn File, blob: &BlobRef) -> bool {
         if !matches!(file.len(), Ok(len) if len == file_len(blob.len)) {
             return false;
@@ -828,6 +946,7 @@ impl FileBlobStore {
             return false;
         }
         let header_crc = le_u32(&expected, 48);
+        let mut hasher = self.shared.config.verify_on_read.then(Sha256::new);
         let mut at = HEADER as u64;
         for index in 0..chunk_count(blob.len) {
             let size = (blob.len - index * CHUNK as u64).min(CHUNK as u64) as usize;
@@ -839,9 +958,12 @@ impl FileBlobStore {
             if le_u32(stored, 0) != chunk_crc(header_crc, index, data) {
                 return false;
             }
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(data);
+            }
             at += self.frame.len() as u64;
         }
-        true
+        hasher.is_none_or(|hasher| <[u8; 32]>::from(hasher.finalize()) == blob.hash)
     }
 
     /// What is under the name `name` of the content `content` now, with
@@ -1134,11 +1256,10 @@ impl FileBlobStore {
     /// first name unless the store stopped, and turns `outcome` into what
     /// the caller is told.
     fn settle_write(&self, id: u64, outcome: Result<(), PublishError>) -> Result<(), StoreError> {
-        let first_name = || {
-            // Best effort: a first name that stays is removed at the next
-            // open.
-            let _ = remove_if_present(&*self.shared.root, &write_name(id));
-        };
+        // Best effort: a first name that stays is removed by a sweep, or at
+        // the next open. When the store has stopped the name stays, and
+        // the next open sees by it that a finish may have been cut short.
+        let first_name = || self.shared.discard_write(id);
         match outcome {
             Ok(()) => {
                 first_name();
@@ -1270,6 +1391,8 @@ impl FileBlobStore {
             blob: *name,
             file,
             header_crc: le_u32(&expected, 48),
+            hash: content.hash,
+            verified: false,
             frame: Vec::new(),
             loaded: None,
             replaced,
@@ -1355,13 +1478,22 @@ impl FileBlobStore {
 }
 
 impl Drop for FileBlobStore {
-    /// Changes nothing on the disk. What the writes in progress on this
-    /// handle wrote is removed when the store is opened again.
+    /// Removes the files of the writes in progress on this handle, as
+    /// `abort` does, so that a thread that dies in the middle of a store
+    /// leaves nothing behind (DX20001). It syncs nothing, and a file it
+    /// cannot remove is left for a sweep. A store that has stopped is left
+    /// as it is: what is there is removed when the store is opened again.
     fn drop(&mut self) {
-        self.shared
-            .open_writes
-            .fetch_sub(self.writes.len(), Ordering::SeqCst);
-        self.shared.handles.fetch_sub(1, Ordering::SeqCst);
+        let shared = &*self.shared;
+        let writes = std::mem::take(&mut self.writes);
+        shared.open_writes.fetch_sub(writes.len(), Ordering::SeqCst);
+        shared.handles.fetch_sub(1, Ordering::SeqCst);
+        for (id, writing) in writes {
+            drop(writing.file);
+            if !shared.failed() {
+                shared.discard_write(id);
+            }
+        }
     }
 }
 
@@ -1448,7 +1580,7 @@ impl BlobStore for FileBlobStore {
             self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
             drop(writing.file);
             if !self.shared.failed() {
-                let _ = remove_if_present(&*self.shared.root, &write_name(id.0));
+                self.shared.discard_write(id.0);
             }
         }
     }
@@ -1484,9 +1616,13 @@ impl BlobStore for FileBlobStore {
             )));
         }
         let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+        // Entered before the file is there, so that no sweep takes the
+        // file for one that belongs to no handle.
+        shared.writing().insert(id);
         let file = match shared.root.create(&write_name(id)) {
             Ok(file) => file,
             Err(e) => {
+                shared.writing().remove(&id);
                 shared.open_writes.fetch_sub(1, Ordering::SeqCst);
                 shared.stop();
                 return Err(e.into());
@@ -1540,7 +1676,11 @@ impl BlobStore for FileBlobStore {
         if !namer.admits(blob) {
             return Err(StoreError::NotFound);
         }
+        let verify = self.shared.config.verify_on_read;
         self.with_blob(blob, &namer, false, |open| {
+            if verify && !open.verified {
+                open.verify()?;
+            }
             if offset >= blob.len {
                 return Ok(0);
             }
@@ -1694,6 +1834,7 @@ impl BlobStore for FileBlobStore {
         if shared.failed() {
             return Err(stopped());
         }
+        shared.remove_strays(max);
         let mut claimed: Vec<(BlobRef, Timestamp)> = Vec::new();
         {
             let mut staged = shared.staged();
@@ -2210,7 +2351,9 @@ mod tests {
         let blob = put(&mut store, b"kept");
         let id = store.begin().unwrap();
         store.write(id, b"left behind").unwrap();
-        drop(store);
+        // As a process that was killed leaves it: a handle that is dropped
+        // removes what it was writing.
+        std::mem::forget(store);
         drop(disk.dir("b/3c").create(INCOMING).unwrap());
         drop(dir.create("unrelated.txt").unwrap());
         let before = disk.stats().dir_syncs;
@@ -2258,6 +2401,297 @@ mod tests {
         );
         let blob = put(&mut store, b"the store carries on");
         assert_eq!(get(&store, &blob), b"the store carries on");
+    }
+
+    #[test]
+    fn a_dropped_handle_removes_its_own_writes_and_no_others() {
+        let disk = disk();
+        let dir = disk.dir("b");
+        let mut first = FileBlobStore::new(dir.clone()).unwrap();
+        let mut second = first.handle().unwrap();
+        let mine = first.begin().unwrap();
+        first.write(mine, b"mine").unwrap();
+        let theirs = second.begin().unwrap();
+        second.write(theirs, &pattern(70_000, 43)).unwrap();
+        let also_theirs = second.begin().unwrap();
+        let syncs = disk.stats();
+        drop(second);
+        assert_eq!(dir.list().unwrap(), vec![write_name(mine.0)]);
+        assert_eq!(disk.stats(), syncs, "a drop syncs nothing");
+        assert_eq!(first.open_writes(), 1);
+        assert_ne!(theirs, also_theirs);
+        let blob = first.finish(mine).unwrap();
+        assert_eq!(get(&first, &blob), b"mine");
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_handle_dropped_after_the_store_stopped_leaves_the_disk_alone() {
+        let disk = disk();
+        let dir = disk.dir("b");
+        let mut first = FileBlobStore::new(dir.clone()).unwrap();
+        let mut second = first.handle().unwrap();
+        let waiting = second.begin().unwrap();
+        second.write(waiting, b"never finished").unwrap();
+        let id = first.begin().unwrap();
+        first.write(id, b"lost").unwrap();
+        disk.fail_next_syncs(1);
+        assert!(matches!(first.finish(id), Err(StoreError::Io(_))));
+        assert!(second.is_failed());
+        let mut left = dir.list().unwrap();
+        left.sort();
+        assert_eq!(left, vec![write_name(waiting.0), write_name(id.0)]);
+        drop(second);
+        drop(first);
+        let mut after = dir.list().unwrap();
+        after.sort();
+        assert_eq!(
+            after, left,
+            "the files of a stopped store stay for the next opening to see"
+        );
+        let store = FileBlobStore::new(dir.clone()).unwrap();
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        assert_eq!(store.open_writes(), 0);
+    }
+
+    /// A directory whose `remove` fails while `stuck` is set, and that
+    /// counts how often it is listed and how often the files opened in it
+    /// and in its subdirectories are read from.
+    #[derive(Clone)]
+    struct Watched {
+        inner: Arc<dyn Dir>,
+        stuck: Arc<AtomicBool>,
+        lists: Arc<AtomicU64>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Watched {
+        fn over(inner: Arc<dyn Dir>) -> Watched {
+            Watched {
+                inner,
+                stuck: Arc::new(AtomicBool::new(false)),
+                lists: Arc::new(AtomicU64::new(0)),
+                reads: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    struct WatchedFile {
+        inner: Box<dyn File>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl File for WatchedFile {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: zr_io::IoBuf) -> io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+    }
+
+    impl Dir for Watched {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(Box::new(WatchedFile {
+                inner: self.inner.open(name)?,
+                reads: self.reads.clone(),
+            }))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            self.inner.create(name)
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            if self.stuck.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the file cannot be removed now"));
+            }
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+            self.inner.link_into(name, subdir, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            Ok(Arc::new(Watched {
+                inner: self.inner.subdir(name)?,
+                ..self.clone()
+            }))
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.inner.begin_prepare(name, len)
+        }
+    }
+
+    #[test]
+    fn the_hash_is_worked_out_once_for_each_file_a_handle_opens() {
+        let disk = disk();
+        let watched = Watched::over(disk.dir("b"));
+        let reads = watched.reads.clone();
+        let count = || reads.load(Ordering::SeqCst);
+        let config = BlobConfig {
+            verify_on_read: true,
+            ..BlobConfig::default()
+        };
+        let mut store = FileBlobStore::open(Arc::new(watched), config).unwrap();
+        let content = pattern(5 * CHUNK + 100, 53);
+        let blob = put(&mut store, &content);
+        let small = put(&mut store, b"in one chunk");
+        let mut buf = [0u8; 10];
+
+        // Asking whether the blob is held reads its header and no more.
+        let before = count();
+        assert!(store.contains(&blob).unwrap());
+        assert_eq!(count() - before, 1);
+
+        // The first read goes through all six chunks, and then reads the
+        // one it was asked for.
+        let before = count();
+        assert_eq!(store.read(&blob, 0, &mut buf).unwrap(), 10);
+        assert_eq!(buf, content[..10]);
+        assert_eq!(count() - before, 6 + 1);
+
+        // Later reads through the same open file read the chunk they are
+        // asked for, once.
+        let before = count();
+        for chunk in (0..6).rev() {
+            let at = chunk * CHUNK + 50;
+            assert_eq!(store.read(&blob, at as u64, &mut buf).unwrap(), 10);
+            assert_eq!(buf, content[at..at + 10]);
+            assert_eq!(store.read(&blob, at as u64 + 10, &mut buf).unwrap(), 10);
+        }
+        assert_eq!(count() - before, 6);
+
+        // A blob of one chunk is read once, header apart: the chunk that was
+        // hashed is the one returned.
+        let before = count();
+        assert_eq!(get(&store, &small), b"in one chunk");
+        assert_eq!(count() - before, 1 + 1);
+
+        // Coming back to the first blob opens its file again, and the hash
+        // is worked out again.
+        let before = count();
+        assert_eq!(store.read(&blob, 0, &mut buf).unwrap(), 10);
+        assert_eq!(count() - before, 1 + 6 + 1);
+    }
+
+    #[test]
+    fn a_sweep_removes_the_files_no_handle_could_remove() {
+        let disk = disk();
+        let watched = Watched::over(disk.dir("b"));
+        let stuck = watched.stuck.clone();
+        let lists = watched.lists.clone();
+        let dir: Arc<dyn Dir> = Arc::new(watched);
+        let mut store = FileBlobStore::new(dir.clone()).unwrap();
+        let mut worker = store.handle().unwrap();
+        let listed = lists.load(Ordering::SeqCst);
+        assert_eq!(store.sweep(Timestamp(0), 16).unwrap(), 0);
+        assert_eq!(
+            lists.load(Ordering::SeqCst),
+            listed,
+            "a sweep does not list the directory while nothing was left behind"
+        );
+
+        // Three writes are given up while their files cannot be removed: one
+        // by a drop, one by an abort, one by a finish of content the store
+        // holds already.
+        let held = put(&mut store, b"held already");
+        let dropped = worker.begin().unwrap();
+        worker.write(dropped, &pattern(70_000, 47)).unwrap();
+        let aborted = store.begin().unwrap();
+        store.write(aborted, b"given up").unwrap();
+        let again = store.begin().unwrap();
+        store.write(again, b"held already").unwrap();
+        stuck.store(true, Ordering::SeqCst);
+        drop(worker);
+        store.abort(aborted);
+        assert_eq!(store.finish(again).unwrap(), held);
+        assert!(!store.is_failed());
+        assert_eq!(store.open_writes(), 0);
+        let mut left = dir.list().unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                write_name(dropped.0),
+                write_name(aborted.0),
+                write_name(again.0)
+            ]
+        );
+
+        // A sweep that still cannot remove them leaves them for the next.
+        assert_eq!(store.sweep(Timestamp(0), 16).unwrap(), 0);
+        let mut still = dir.list().unwrap();
+        still.sort();
+        assert_eq!(still, left);
+
+        // A write in progress is not one of them, and neither is any other
+        // file.
+        stuck.store(false, Ordering::SeqCst);
+        let live = store.begin().unwrap();
+        store.write(live, b"still being written").unwrap();
+        drop(dir.create("unrelated.txt").unwrap());
+        assert_eq!(store.sweep(Timestamp(0), 2).unwrap(), 0);
+        assert_eq!(
+            dir.list().unwrap().len(),
+            3,
+            "a sweep removes no more of them than it was asked to"
+        );
+        assert_eq!(store.sweep(Timestamp(0), 2).unwrap(), 0);
+        let mut after = dir.list().unwrap();
+        after.sort();
+        assert_eq!(after, vec!["unrelated.txt".to_string(), write_name(live.0)]);
+        let listed = lists.load(Ordering::SeqCst);
+        assert_eq!(store.sweep(Timestamp(0), 2).unwrap(), 0);
+        assert_eq!(
+            lists.load(Ordering::SeqCst),
+            listed,
+            "nothing is left, so the next sweep does not look"
+        );
+        let blob = store.finish(live).unwrap();
+        assert_eq!(get(&store, &blob), b"still being written");
+        assert_eq!(get(&store, &held), b"held already");
     }
 
     #[test]
@@ -2371,8 +2805,8 @@ mod tests {
         assert_eq!(get(&first, &blob), b"mine");
         assert_eq!(
             dir.list().unwrap(),
-            vec![write_name(theirs.0)],
-            "what a dropped handle was writing stays until the store is opened again"
+            Vec::<String>::new(),
+            "what a dropped handle was writing is removed when it is dropped"
         );
         drop(first);
         let store = FileBlobStore::new(dir.clone()).unwrap();

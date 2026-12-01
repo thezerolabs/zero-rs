@@ -17,8 +17,23 @@
 //!
 //! The file-backed store reaches storage only through [`zr_io::Dir`] and
 //! [`zr_io::File`], so it runs unchanged on a real disk and on the simulated
-//! one. It checks everything it reads back: a damaged, cut-off or hostile
-//! file produces an error, never a panic and never wrong bytes.
+//! one.
+//!
+//! What it checks, and when:
+//!
+//! * When a blob is stored, the SHA-256 that names it is worked out from
+//!   the bytes the store is given. Before the name is given, the bytes
+//!   written are read back and compared with them by a CRC-32C.
+//! * Every read checks the length of the file and its header against the
+//!   name asked for, and the CRC-32C of each chunk it returns bytes from.
+//!   A damaged or cut-off file produces an error, never a panic and never
+//!   wrong bytes.
+//! * The SHA-256 is not worked out again when a blob is read, unless
+//!   [`BlobConfig::verify_on_read`] is set. Without it, a file that someone
+//!   wrote on purpose, with other content under the blob's name and
+//!   checksums to match, is read as the blob. With it, a handle works the
+//!   SHA-256 out again when it first reads from a file it has opened,
+//!   before it returns any byte, and such a file produces an error.
 //!
 //! When a write or a sync fails, the store stops and refuses every later
 //! change with an error. It never syncs again in the hope of a better
