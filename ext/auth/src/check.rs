@@ -178,7 +178,7 @@ impl Check for TokenAuth {
 
     /// True: the check decides from the credential and the wall-clock time
     /// alone, and keeps nothing between messages, so the messages of a batch
-    /// that share a credential have it checked once.
+    /// that share a credential have it checked once (DX0207).
     fn credential_only(&self) -> bool {
         true
     }

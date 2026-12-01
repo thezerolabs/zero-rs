@@ -37,7 +37,7 @@
 //! nothing waiting, by [`EdgePort::sleep`] and when it is dropped, so an
 //! edge that flushes at the end of each turn of its loop wakes each
 //! partition once a turn at most, and never waits with a request that has
-//! not been looked at.
+//! not been looked at (DX0210).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
@@ -356,7 +356,7 @@ impl<A: App> EdgePort<A> {
     /// flushes itself when [`poll`](Self::poll) finds nothing waiting, in
     /// [`sleep`](Self::sleep), and when it is dropped. An edge calls this at
     /// the end of each turn of its loop, so that requests do not wait while
-    /// it works on, and before it waits for anything but its port.
+    /// it works on, and before it waits for anything but its port (DX0210).
     pub fn flush(&mut self) {
         if self.touched.is_empty() {
             return;

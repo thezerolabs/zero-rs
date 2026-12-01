@@ -452,7 +452,7 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 /// when its reply is taken, and the commands still on their way when the
 /// time is up are waited for. A command that gets no reply, because the
 /// connection failed, counts as failed, under `unanswered`, and not as
-/// answered.
+/// answered (DX0212).
 pub fn network(
     addr: SocketAddr,
     clients: usize,

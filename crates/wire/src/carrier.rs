@@ -443,7 +443,7 @@ impl WireCarrier {
         // A frame starts the idle clock afresh: see `settle`.
         self.idle_at = None;
         // A batch is decoded whole before any of it is taken, so a batch
-        // that breaks the protocol is not taken in part.
+        // that breaks the protocol is not taken in part (DX0202).
         let frame = match ClientFrame::parse_with(frame, &self.limits) {
             Ok(frame) => frame,
             Err(error) => {
@@ -457,7 +457,7 @@ impl WireCarrier {
                 credential,
                 messages,
             } => {
-                // The client reads batches from now on.
+                // The client reads batches from now on (DX0201).
                 self.batching = true;
                 let mut shared = SharedCredential::new(credential);
                 for message in messages {
@@ -496,7 +496,8 @@ impl WireCarrier {
     }
 
     /// Hands one message to the gateway, with the shared credential of the
-    /// batch it came in if it came in one, and answers it if it is refused.
+    /// batch it came in if it came in one, and answers it if it is refused:
+    /// a message of a batch is taken as if it had come alone (DX0208).
     /// `early` says whether it may have arrived as early data.
     fn take_message(
         &mut self,
@@ -563,7 +564,7 @@ impl WireCarrier {
     /// For a client that reads batches: gathers the `OUTBOUND` frame just
     /// queued at `at` into the frame queued before it, if that is right
     /// before it, not offered to the connection yet, and has room. Otherwise
-    /// the new frame is the one the next may be gathered into.
+    /// the new frame is the one the next may be gathered into (DX0209).
     fn join(&mut self, at: usize) {
         if !self.batching || at >= self.out.len() {
             return;
@@ -821,7 +822,8 @@ impl Carrier for WireCarrier {
         {
             // More may be delivered before the owner drives the carrier,
             // which `next_timeout` asks for at once, and it goes out with
-            // this. What is queued is held, so it is charged.
+            // this. What is queued is held, so it is charged (DX0204,
+            // DX0209).
             self.charge_held(conn, gateway, now);
             return;
         }

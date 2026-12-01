@@ -74,7 +74,7 @@ pub trait Check: Send + 'static {
     /// gives each of those messages what they decided. Every check after
     /// them still runs for each message.
     ///
-    /// The default is false: the check runs for every message.
+    /// The default is false: the check runs for every message (DX0207).
     fn credential_only(&self) -> bool {
         false
     }

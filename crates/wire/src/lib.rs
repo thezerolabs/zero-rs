@@ -113,14 +113,14 @@
 //! them in order, each as if it had come in a `MESSAGE` frame of its own, and
 //! answers each on its own: a message the gateway will not take, for
 //! whatever reason, is answered with its own `Refused`, and the rest of the
-//! batch goes on. A message that carries no credential is sent with the
-//! batch's shared credential, which the server may check once for all of
-//! them.
+//! batch goes on (DX0208). A message that carries no credential is sent
+//! with the batch's shared credential, which the server may check once for
+//! all of them (DX0207).
 //!
 //! A batch carries 1 to 4096 messages unless set otherwise, and none may be
 //! longer than the body of a `MESSAGE` frame. A batch that breaks these
 //! rules, or whose layout or messages cannot be decoded, is a protocol error,
-//! and none of its messages is taken.
+//! and none of its messages is taken (DX0202).
 //!
 //! Once a client has sent a `MESSAGE_BATCH`, the server may gather what it
 //! has for the client into `OUTBOUND_BATCH` frames, up to 64 KiB or 4096
@@ -128,7 +128,7 @@
 //! one. Before that it sends none: a client that never sends a batch sees
 //! the protocol as it was before batches were added. A server from before
 //! then answers a `MESSAGE_BATCH` with a `GOAWAY` that says its type is
-//! unknown.
+//! unknown (DX0201).
 //!
 //! ## Limits and what happens at them
 //!
@@ -137,7 +137,7 @@
 //!   answered one. A client that keeps sending is held back by the
 //!   transport's flow control. The server looks between frames, so a batch
 //!   can take the count past this; the gateway still refuses each message
-//!   past its own limit.
+//!   past its own limit (DX0205).
 //! * A subscribe beyond the number of subscriptions the server allows on
 //!   one connection (1024 unless set otherwise) is answered with `Refused`
 //!   and the code `RateLimited`.
@@ -198,5 +198,5 @@ pub const PREFACE: [u8; 4] = *b"ZRW1";
 /// The version of the protocol this crate speaks.
 ///
 /// No frame carries it. The batch frames were added to version 1 without
-/// changing it, since a client that sends none sees no change.
+/// changing it, since a client that sends none sees no change (DX0201).
 pub const VERSION: u8 = 1;
