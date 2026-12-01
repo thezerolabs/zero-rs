@@ -10,8 +10,8 @@ use std::sync::Arc;
 use mio::net::TcpStream;
 use zr_core::Nanos;
 use zr_gateway::{
-    Carrier, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead, StreamError, StreamId,
-    StreamKind,
+    Budget, Carrier, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead, StreamError,
+    StreamId, StreamKind,
 };
 use zr_transport::{ByteLink, LinkLimits, TlsLink, rustls};
 
@@ -151,6 +151,9 @@ pub(crate) struct Conn {
     /// Whether the link can turn into TLS.
     pub(crate) upgrade: Upgrade,
     pub(crate) state: ConnState,
+    /// Its share of the server's memory budget: what everything it is
+    /// charged is counted against.
+    pub(crate) share: Budget,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
     read_eof: bool,
@@ -178,6 +181,7 @@ impl Conn {
         phase: Phase,
         listener: usize,
         hard_deadline: Nanos,
+        share: Budget,
     ) -> Conn {
         let state = ConnState::new(link.info().clone());
         Conn {
@@ -189,6 +193,7 @@ impl Conn {
             held: VecDeque::new(),
             upgrade: Upgrade::No,
             state,
+            share,
             readable: true,
             writable: true,
             read_eof: false,

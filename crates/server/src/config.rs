@@ -184,6 +184,28 @@ pub struct ServerConfig {
     /// its carrier: those of its link, which [`ServerConfig::link`] bounds,
     /// and up to 64 KiB on its way to the socket. The default is 1 GiB.
     pub memory_budget: usize,
+    /// The most of [`ServerConfig::memory_budget`] one connection may hold,
+    /// in bytes: its share. Everything a connection is charged counts
+    /// against its share, however many requests, streams or WebSockets it
+    /// has open. What would take a connection past its share is refused in
+    /// its protocol's words, exactly as what would take the server past its
+    /// budget is, while the other connections still get memory.
+    ///
+    /// `None`, the default, gives each connection twice
+    /// [`ServerConfig::largest_frame`]: room for the largest request to
+    /// arrive while the largest answer leaves. With every other default
+    /// that is 128 MiB, an eighth of the budget (DX11103). The default
+    /// follows the limits it is made from, so raising one of them raises
+    /// it.
+    ///
+    /// A share may be set lower than the largest frame. A request or an
+    /// answer larger than the share is then never held whole: it is
+    /// refused once it has grown past the share. An HTTP binding may name
+    /// a larger body limit for a request than any limit here. The default
+    /// cannot see it, so where a binding takes bodies larger than
+    /// [`ServerConfig::largest_frame`], set the share by hand. See
+    /// [`ServerConfig::share`].
+    pub connection_share: Option<usize>,
     /// How long a new connection may take to send its first bytes or finish
     /// its TLS handshake. It also bounds the handshake that STARTTLS starts
     /// on a plain SMTP connection, counted from the STARTTLS.
@@ -221,6 +243,46 @@ pub struct ServerConfig {
     pub smtp: SmtpConfig,
 }
 
+impl ServerConfig {
+    /// The largest single request or answer the configuration allows, in
+    /// bytes: the largest of the gateway's payload and blob limits, the
+    /// native protocol's three frame limits, the HTTP body, blob and
+    /// WebSocket message limits, the header limits of the three HTTP
+    /// versions, the SMTP message limit and the MQTT packet limit. With
+    /// the defaults it is the gateway's blob limit, 64 MiB.
+    pub fn largest_frame(&self) -> usize {
+        let header_list = usize::try_from(self.h2.max_header_list_size).unwrap_or(usize::MAX);
+        [
+            self.limits.max_payload,
+            self.limits.max_blob,
+            self.wire.max_frame,
+            self.wire.max_batch_frame,
+            self.wire.max_blob_frame,
+            self.web.max_body,
+            self.web.max_ws_message,
+            self.plain.max_body,
+            self.plain.max_blob,
+            self.h1.max_head_bytes,
+            header_list,
+            self.h2.max_header_block_size,
+            self.h3.max_field_section_size,
+            self.smtp.max_message_size,
+            self.mqtt.max_packet,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+
+    /// The share of [`ServerConfig::memory_budget`] each connection gets,
+    /// in bytes: [`ServerConfig::connection_share`] where it is set, and
+    /// otherwise twice [`ServerConfig::largest_frame`].
+    pub fn share(&self) -> usize {
+        self.connection_share
+            .unwrap_or_else(|| self.largest_frame().saturating_mul(2))
+    }
+}
+
 impl Default for ServerConfig {
     fn default() -> ServerConfig {
         ServerConfig {
@@ -233,6 +295,7 @@ impl Default for ServerConfig {
             link: LinkLimits::default(),
             max_connections: 100_000,
             memory_budget: 1 << 30,
+            connection_share: None,
             handshake_timeout: Duration::from_secs(10),
             linger: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(5),
@@ -250,5 +313,67 @@ impl Default for ServerConfig {
             mqtt: MqttConfig::default(),
             smtp: SmtpConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_share_is_twice_the_largest_frame_the_configuration_allows() {
+        let config = ServerConfig::default();
+        assert_eq!(config.connection_share, None);
+        assert_eq!(config.largest_frame(), 64 << 20);
+        assert_eq!(config.share(), 128 << 20);
+        assert!(config.share() <= config.memory_budget);
+    }
+
+    #[test]
+    fn the_default_share_follows_every_limit_it_is_made_from() {
+        // Each limit in turn, raised past all the others.
+        let raised: [fn(&mut ServerConfig, usize); 15] = [
+            |c, n| c.limits.max_payload = n,
+            |c, n| c.limits.max_blob = n,
+            |c, n| c.wire.max_frame = n,
+            |c, n| c.wire.max_batch_frame = n,
+            |c, n| c.wire.max_blob_frame = n,
+            |c, n| c.web.max_body = n,
+            |c, n| c.web.max_ws_message = n,
+            |c, n| c.plain.max_body = n,
+            |c, n| c.plain.max_blob = n,
+            |c, n| c.h1.max_head_bytes = n,
+            |c, n| c.h2.max_header_list_size = n as u32,
+            |c, n| c.h2.max_header_block_size = n,
+            |c, n| c.h3.max_field_section_size = n,
+            |c, n| c.smtp.max_message_size = n,
+            |c, n| c.mqtt.max_packet = n,
+        ];
+        for (at, raise) in raised.iter().enumerate() {
+            let mut config = ServerConfig::default();
+            let large = 1 << 30;
+            raise(&mut config, large);
+            assert_eq!(config.largest_frame(), large, "limit {at}");
+            assert!(config.share() >= config.largest_frame(), "limit {at}");
+            assert_eq!(config.share(), 2 << 30, "limit {at}");
+        }
+        // Lowering every limit lowers it too.
+        let mut config = ServerConfig::default();
+        for raise in &raised {
+            raise(&mut config, 1000);
+        }
+        assert_eq!((config.largest_frame(), config.share()), (1000, 2000));
+    }
+
+    #[test]
+    fn a_share_that_is_set_is_the_share_and_the_largest_never_wraps() {
+        let mut config = ServerConfig {
+            connection_share: Some(4096),
+            ..ServerConfig::default()
+        };
+        assert_eq!(config.share(), 4096);
+        config.connection_share = None;
+        config.limits.max_blob = usize::MAX;
+        assert_eq!(config.share(), usize::MAX);
     }
 }

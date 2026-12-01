@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_server::{Protocol, Server, TlsSettings};
@@ -95,6 +95,11 @@ struct H2<S: Read + Write> {
     block: Option<(u32, u8, Vec<u8>)>,
     /// The last stream id and the error code of a GOAWAY, if one came.
     goaway: Option<(u32, u32)>,
+    /// Whether the test expects the server to reset streams. Where it does
+    /// not, a reset fails the test.
+    resets_expected: bool,
+    /// The streams the server reset, with the codes it gave.
+    resets: Vec<(u32, u32)>,
 }
 
 impl<S: Read + Write> H2<S> {
@@ -110,7 +115,34 @@ impl<S: Read + Write> H2<S> {
             responses: HashMap::new(),
             block: None,
             goaway: None,
+            resets_expected: false,
+            resets: Vec::new(),
         }
+    }
+
+    /// Starts a `POST` to `path` and sends `part` of its body without
+    /// ending it. Returns its stream id. Nothing is read.
+    fn start(&mut self, path: &str, part: &[u8]) -> u32 {
+        let stream = self.next_stream;
+        self.next_stream += 2;
+        let mut block = Vec::new();
+        let fields: [(&[u8], &[u8]); 4] = [
+            (b":method", b"POST"),
+            (b":scheme", b"http"),
+            (b":path", path.as_bytes()),
+            (b":authority", b"localhost"),
+        ];
+        self.encoder.encode(fields, &mut block);
+        write_frame(&mut self.io, HEADERS, END_HEADERS, stream, &block);
+        write_frame(&mut self.io, DATA, 0, stream, part);
+        self.io.flush().unwrap();
+        stream
+    }
+
+    /// Ends the body of a request begun with `start`.
+    fn end(&mut self, stream: u32) {
+        write_frame(&mut self.io, DATA, END_STREAM, stream, &[]);
+        self.io.flush().unwrap();
     }
 
     /// Sends a request and returns its stream id. Nothing is read.
@@ -246,7 +278,11 @@ impl<S: Read + Write> H2<S> {
             }
             RST_STREAM => {
                 let code = u32::from_be_bytes(payload[..4].try_into().unwrap());
-                panic!("stream {stream} was reset with code {code:#x}");
+                assert!(
+                    self.resets_expected,
+                    "stream {stream} was reset with code {code:#x}"
+                );
+                self.resets.push((stream, code));
             }
             GOAWAY => {
                 let last = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
@@ -385,5 +421,82 @@ fn http2_clients_are_told_with_goaway_that_the_server_is_shutting_down() {
     while h2.read_frame() {}
     // NO_ERROR, naming the last stream the server took on.
     assert_eq!(h2.goaway, Some((stream, 0)));
+    runtime.shutdown();
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn the_streams_of_one_http2_connection_add_up_against_its_share() {
+    // Three parts fit in a connection's share and a fourth does not. The
+    // budget has room for many more.
+    const SHARE: usize = 40_000;
+    const PART: usize = 12_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+
+    // Three uploads on one connection each hold a part, each on a stream
+    // of its own.
+    let mut h2 = H2::new(connect(addr));
+    let held: Vec<u32> = (0..3).map(|_| h2.start("/blobs", &[b'x'; PART])).collect();
+    wait_for("three parts held", || server.memory_held() == 3 * PART);
+    assert_eq!(server.memory_refused().share, 0);
+
+    // The part of a fourth would take the connection past its share: that
+    // upload is refused, and the stream of an answered request is closed.
+    h2.resets_expected = true;
+    let fourth = h2.start("/blobs", &[b'x'; PART]);
+    let refused = h2.response(fourth);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    let counted = server.memory_refused();
+    assert!(counted.share >= 1, "{counted:?}");
+    assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
+    wait_for("the answer to be sent", || server.memory_held() == 3 * PART);
+
+    // A second connection holds a part of its own meanwhile, so the two
+    // hold more than one share between them, and its upload is stored.
+    let mut other = H2::new(connect(addr));
+    let part = other.start("/blobs", &[b'y'; PART]);
+    wait_for("four parts held", || server.memory_held() == 4 * PART);
+    other.end(part);
+    let stored = other.response(part);
+    assert_eq!(stored.status, 201, "{stored:?}");
+
+    // The three uploads that kept within the share are stored too.
+    for stream in held {
+        h2.end(stream);
+        let stored = h2.response(stream);
+        assert_eq!(stored.status, 201, "{stored:?}");
+    }
+    assert!(
+        h2.resets
+            .iter()
+            .all(|&(stream, code)| (stream, code) == (fourth, 0)),
+        "{:?}",
+        h2.resets
+    );
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    let after = server.memory_refused();
+    assert_eq!((after.share, after.full), (counted.share, 0), "{after:?}");
+    drop((h2, other));
+    server.shutdown();
     runtime.shutdown();
 }

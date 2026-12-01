@@ -74,6 +74,7 @@ mod listen;
 mod metrics;
 mod peer;
 mod server;
+mod share;
 mod stats;
 mod steer;
 
@@ -82,4 +83,4 @@ pub use error::ServerError;
 pub use peer::{PeerTls, TlsLinks};
 pub use server::{Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
-pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Slot, Verdict};
+pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Refused, Slot, Verdict};

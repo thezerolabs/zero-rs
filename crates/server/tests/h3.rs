@@ -244,6 +244,32 @@ impl H3 {
         stream.0
     }
 
+    /// Starts a `POST` to `path` on a new stream and sends `part` of its
+    /// body without ending it. Returns the stream.
+    fn start(&mut self, path: &str, part: &[u8]) -> u64 {
+        let stream = self.conn().open(StreamKind::Bi).unwrap();
+        let mut fields = Vec::new();
+        qpack::encode_field_section(
+            [
+                (&b":method"[..], &b"POST"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"localhost"),
+                (b":path", path.as_bytes()),
+            ],
+            &mut fields,
+        );
+        let mut out = Vec::new();
+        frame::encode_frame(frame::HEADERS, &fields, &mut out);
+        frame::encode_frame(frame::DATA, part, &mut out);
+        self.write_all(stream, &out);
+        stream.0
+    }
+
+    /// Ends the body of a request begun with `start`.
+    fn end(&mut self, stream: u64) {
+        self.conn().finish(StreamId(stream)).unwrap();
+    }
+
     /// Waits for the whole response on `stream`.
     fn response(&mut self, stream: u64) -> Response {
         self.until("a response", |h3| h3.ended.contains(&stream));
@@ -740,4 +766,69 @@ fn metrics_are_served_only_on_the_listener_named_whether_it_is_tcp_or_quic() {
         server.shutdown();
         runtime.shutdown();
     }
+}
+
+#[test]
+fn the_streams_of_one_http3_connection_add_up_against_its_share() {
+    // Three parts fit in a connection's share and a fourth does not. The
+    // budget has room for many more.
+    const SHARE: usize = 40_000;
+    const PART: usize = 12_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .configure(|c| {
+            c.memory_budget = 1 << 20;
+            c.connection_share = Some(SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http3).unwrap();
+
+    // Three uploads on one connection each hold a part, each on a stream
+    // of its own.
+    let mut h3 = H3::connect(addr);
+    let held: Vec<u64> = (0..3).map(|_| h3.start("/blobs", &[b'x'; PART])).collect();
+    h3.until("three parts held", |_| server.memory_held() == 3 * PART);
+    assert_eq!(server.memory_refused().share, 0);
+
+    // The part of a fourth would take the connection past its share: that
+    // upload is refused.
+    let fourth = h3.start("/blobs", &[b'x'; PART]);
+    let refused = h3.response(fourth);
+    assert_eq!(refused.status, 503, "{refused:?}");
+    let counted = server.memory_refused();
+    assert!(counted.share >= 1, "{counted:?}");
+    assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
+    h3.until("the answer to be sent", |_| {
+        server.memory_held() == 3 * PART
+    });
+
+    // A second connection holds a part of its own meanwhile, so the two
+    // hold more than one share between them, and its upload is stored.
+    let mut other = H3::connect(addr);
+    let part = other.start("/blobs", &[b'y'; PART]);
+    other.until("four parts held", |_| server.memory_held() == 4 * PART);
+    other.end(part);
+    let stored = other.response(part);
+    assert_eq!(stored.status, 201, "{stored:?}");
+
+    // The three uploads that kept within the share are stored too.
+    for stream in held {
+        h3.end(stream);
+        let stored = h3.response(stream);
+        assert_eq!(stored.status, 201, "{stored:?}");
+    }
+    h3.until("the budget to come back", |_| server.memory_held() == 0);
+    let after = server.memory_refused();
+    assert_eq!((after.share, after.full), (counted.share, 0), "{after:?}");
+    h3.close();
+    other.close();
+    server.shutdown();
+    runtime.shutdown();
 }

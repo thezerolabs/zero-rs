@@ -27,7 +27,8 @@ use zr_base::Slab;
 use zr_base::slab::slot;
 use zr_core::{App, Nanos};
 use zr_gateway::{
-    Carrier, Checks, ConnEvent, ConnInfo, ConnState, Connection, Gateway, Outbound, Transport,
+    Budget, Carrier, Checks, ConnEvent, ConnGate, ConnInfo, ConnState, Connection, Gateway,
+    Outbound, Transport,
 };
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
@@ -44,6 +45,7 @@ use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::server::Shared;
+use crate::share::Sharing;
 use crate::stats::{EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
 
@@ -198,6 +200,8 @@ struct QConn {
     handle: QuicHandle,
     carrier: Box<dyn Carrier>,
     state: ConnState,
+    /// Its share of the server's memory budget.
+    share: Budget,
     closing: bool,
     /// When it is removed regardless, once shutdown has asked it to close.
     hard_deadline: Option<Nanos>,
@@ -550,7 +554,8 @@ impl<A: App> Edge<A> {
                 }
             };
             let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
-            let mut conn = Conn::new(socket, link, phase, i, now + handshake);
+            let share = self.shared.budget.share(self.shared.share);
+            let mut conn = Conn::new(socket, link, phase, i, now + handshake, share);
             conn.label = label;
             if matches!(conn.phase, Phase::Running(_)) {
                 conn.hard_deadline = None;
@@ -603,8 +608,12 @@ impl<A: App> Edge<A> {
                     };
                     if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                         let before = mark(&self.gateway, &self.web);
-                        q.carrier
-                            .deliver(conn, &mut self.gateway.conn(&mut q.state), out, now);
+                        q.carrier.deliver(
+                            conn,
+                            &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                            out,
+                            now,
+                        );
                         let after = mark(&self.gateway, &self.web);
                         self.counts.routed(Some(Label::H3), before, after);
                     }
@@ -626,7 +635,12 @@ impl<A: App> Edge<A> {
                     upgrade: &mut conn.upgrade,
                 };
                 let before = mark(&self.gateway, &self.web);
-                carrier.deliver(&mut held, &mut self.gateway.conn(&mut conn.state), out, now);
+                carrier.deliver(
+                    &mut held,
+                    &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                    out,
+                    now,
+                );
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(conn.label, before, after);
                 if !conn.queued {
@@ -758,7 +772,11 @@ impl<A: App> Edge<A> {
                     upgrade: &mut conn.upgrade,
                 };
                 let before = mark(&self.gateway, &self.web);
-                carrier.drive(&mut held, &mut self.gateway.conn(&mut conn.state), now);
+                carrier.drive(
+                    &mut held,
+                    &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
+                    now,
+                );
                 let after = mark(&self.gateway, &self.web);
                 self.counts.routed(conn.label, before, after);
                 if carrier.is_done() && !conn.closing {
@@ -880,7 +898,7 @@ impl<A: App> Edge<A> {
                         let before = mark(&self.gateway, &self.web);
                         let told = carrier.shutdown(
                             &mut held,
-                            &mut self.gateway.conn(&mut conn.state),
+                            &mut gate(&mut self.gateway, &mut conn.state, &conn.share),
                             now,
                         );
                         let after = mark(&self.gateway, &self.web);
@@ -909,9 +927,11 @@ impl<A: App> Edge<A> {
                 q.closing = true;
                 if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
                     let before = mark(&self.gateway, &self.web);
-                    let told = q
-                        .carrier
-                        .shutdown(conn, &mut self.gateway.conn(&mut q.state), now);
+                    let told = q.carrier.shutdown(
+                        conn,
+                        &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                        now,
+                    );
                     let after = mark(&self.gateway, &self.web);
                     self.counts.routed(Some(Label::H3), before, after);
                     if !told {
@@ -1033,6 +1053,7 @@ impl<A: App> Edge<A> {
                         handle,
                         carrier: make_h3_carrier(shared, web, listener, &info),
                         state: ConnState::new(info),
+                        share: shared.budget.share(shared.share),
                         closing: false,
                         hard_deadline: None,
                         filed: None,
@@ -1078,8 +1099,11 @@ impl<A: App> Edge<A> {
         }
         if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
             let before = mark(&self.gateway, &self.web);
-            q.carrier
-                .drive(conn, &mut self.gateway.conn(&mut q.state), now);
+            q.carrier.drive(
+                conn,
+                &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                now,
+            );
             let after = mark(&self.gateway, &self.web);
             self.counts.routed(Some(Label::H3), before, after);
         }
@@ -1186,6 +1210,18 @@ impl<A: App> Edge<A> {
         self.gateway.closed(&mut q.state);
         self.counts.closed(Label::H3);
     }
+}
+
+/// The gateway for one call to the carrier of the connection whose state
+/// and share these are. Every call to a carrier is given this and nothing
+/// else, so that no carrier ever charges the server's budget past its
+/// connection's share (DX11102).
+fn gate<'a, A: App>(
+    gateway: &'a mut Gateway<EdgeBackend<A>>,
+    state: &'a mut ConnState,
+    share: &'a Budget,
+) -> Sharing<'a, ConnGate<'a, EdgeBackend<A>>> {
+    Sharing::new(gateway.conn(state), share)
 }
 
 /// What the gateway lets through to a connection's carrier of a delivery,

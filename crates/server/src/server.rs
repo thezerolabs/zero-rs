@@ -9,7 +9,7 @@ use mio::{Interest, Poll, Waker};
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use zr_base::CachePadded;
 use zr_core::App;
-use zr_gateway::{Budget, Checks};
+use zr_gateway::{Budget, Checks, Refused};
 use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_http::HttpBinding;
@@ -52,6 +52,9 @@ pub(crate) struct Shared {
     /// What the connections of every edge hold for their clients, against
     /// [`ServerConfig::memory_budget`].
     pub(crate) budget: Budget,
+    /// The most of the budget one connection may hold:
+    /// [`ServerConfig::share`], worked out once.
+    pub(crate) share: usize,
 }
 
 impl Shared {
@@ -282,6 +285,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h1,
             h2,
             budget,
+            share: config.share(),
             config,
             tls_tcp,
             tls_smtp,
@@ -446,6 +450,16 @@ impl Server {
     /// [`ServerConfig::memory_budget`].
     pub fn memory_held(&self) -> usize {
         self.shared.budget.used()
+    }
+
+    /// What the connections were refused so far for want of memory: how
+    /// often one could not hold more because the server's budget was full
+    /// (`full`), how often because its own share of the budget was
+    /// (`share`, see [`ServerConfig::connection_share`]), and how many
+    /// answers were not queued because their connection had no room for
+    /// them (`replies`).
+    pub fn memory_refused(&self) -> Refused {
+        self.shared.budget.refused()
     }
 
     /// What each edge thread has counted, as it last published it: by edge,

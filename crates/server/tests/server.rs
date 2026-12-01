@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Protocol, Server, TlsSettings};
+use zero_rs_server::{Protocol, Refused, Server, TlsSettings};
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
 use zr_core::BlobStore;
@@ -1283,6 +1283,78 @@ fn uploads_past_the_memory_budget_are_refused_until_others_end() {
         let response = read_response(&mut BufReader::new(stream));
         assert_eq!(response.status, 201, "{response:?}");
     }
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn one_connection_cannot_hold_more_than_its_share_while_another_still_gets_memory() {
+    // The budget has room for everything that is sent here. A connection's
+    // share of it has not.
+    const BUDGET: usize = 1 << 20;
+    const SHARE: usize = 100_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|c| {
+            c.memory_budget = BUDGET;
+            c.connection_share = Some(SHARE);
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    // The head of an upload of `body` bytes and the first `sent` of them.
+    let start = |body: usize, sent: usize| {
+        let mut stream = connect(addr);
+        let head = format!("POST /blobs HTTP/1.1\r\nhost: test\r\ncontent-length: {body}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&vec![b'x'; sent]).unwrap();
+        stream
+    };
+
+    // Two connections each hold a part of an upload, each within its own
+    // share, and together more than one share.
+    let mut first = start(150_000, 80_000);
+    wait_for("the first part held", || server.memory_held() == 80_000);
+    let mut second = start(95_000, 90_000);
+    wait_for("both parts held", || server.memory_held() == 170_000);
+    assert_eq!(server.memory_refused(), Refused::default());
+
+    // 40,000 bytes more would take the first past its share. It is
+    // refused, though the budget has room for them many times over, and
+    // the refusal is counted as its share's.
+    first.write_all(&[b'x'; 40_000]).unwrap();
+    let refused = read_response(&mut BufReader::new(&first));
+    assert_eq!(refused.status, 503, "{refused:?}");
+    let counted = server.memory_refused();
+    assert!(counted.share >= 1, "{counted:?}");
+    assert_eq!((counted.full, counted.replies), (0, 0), "{counted:?}");
+    // What it held comes back, and the second, which kept within its
+    // share all along, finishes its upload.
+    wait_for("the first connection's bytes to come back", || {
+        server.memory_held() == 90_000
+    });
+    second.write_all(&[b'x'; 5_000]).unwrap();
+    let stored = read_response(&mut BufReader::new(&second));
+    assert_eq!(stored.status, 201, "{stored:?}");
+    wait_for("the second connection's bytes to come back", || {
+        server.memory_held() == 0
+    });
+
+    // A share can be used to its last byte.
+    let mut third = start(SHARE + 1, SHARE);
+    wait_for("a whole share held", || server.memory_held() == SHARE);
+    third.write_all(b"x").unwrap();
+    let stored = read_response(&mut BufReader::new(&third));
+    assert_eq!(stored.status, 201, "{stored:?}");
+    let after = server.memory_refused();
+    assert_eq!((after.share, after.full), (counted.share, 0), "{after:?}");
+    drop((first, second, third));
     wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();

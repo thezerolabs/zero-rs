@@ -1,9 +1,9 @@
 //! The bytes the connections of a server hold for their clients, counted
-//! together across every edge.
+//! together across every edge, and each connection's share of them.
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// The most bytes the carriers of a server's connections may hold together
 /// in the buffers that grow with what their clients do: request bodies
@@ -21,6 +21,46 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 ///
 /// A budget is a handle: its clones share one count. The default has no
 /// limit and counts nothing.
+///
+/// # A connection's share
+///
+/// One connection must not hold the whole budget, however many requests it
+/// has in flight. So the owner of a connection gives its carrier not the
+/// server's budget but a share of it, made with [`Budget::share`]: a budget
+/// with a ceiling of its own, whose bytes count against the server's as
+/// well. Every charge of the connection draws on the one share, whether
+/// the carrier keeps one charge or one for each stream, and so do the
+/// buffers of its link. Growth past the share is refused as growth past
+/// the whole budget is.
+///
+/// A carrier needs to know none of this to keep to its share: what
+/// [`Dispatch::budget`](crate::Dispatch::budget) gives it is the share,
+/// and [`Charge::hold`] refuses past it. What a carrier does have to do is
+/// ask before it queues a reply (DX11101):
+///
+/// ```
+/// use zr_gateway::{Budget, Charge};
+///
+/// let server = Budget::new(1 << 30);
+/// // What the carrier is given as `gateway.budget()`.
+/// let budget = server.share(64 << 10);
+/// let mut charge = Charge::new();
+/// assert!(charge.hold(&budget, 60 << 10));
+///
+/// // A reply of 16 KiB has come for one of the connection's requests.
+/// // It would take the connection past its share, so it is not queued:
+/// // the carrier answers that request with its protocol's overload answer
+/// // in its place. The no has been counted.
+/// assert!(!budget.admit_reply(16 << 10));
+/// assert_eq!(server.refused().replies, 1);
+/// // A small one still fits.
+/// assert!(budget.admit_reply(2 << 10));
+/// assert!(charge.hold(&budget, 62 << 10));
+/// ```
+///
+/// The command behind a reply that was not queued may have taken effect,
+/// as after any answer that is lost on its way: a protocol's documentation
+/// should say so where it describes its overload answer.
 #[derive(Clone, Default)]
 pub struct Budget {
     shared: Option<Arc<Shared>>,
@@ -29,16 +69,97 @@ pub struct Budget {
 struct Shared {
     limit: usize,
     used: AtomicUsize,
+    /// The budget this one is a share of, if it is one. What is taken from
+    /// a share is taken from this too.
+    pool: Option<Arc<Shared>>,
+    /// Times growth was refused because this budget was full.
+    full: AtomicU64,
+    /// Times growth was refused because a share of this budget was full.
+    share: AtomicU64,
+    /// Replies [`Budget::admit_reply`] found no room for, asked of this
+    /// budget or of a share of it.
+    replies: AtomicU64,
+}
+
+impl Shared {
+    fn new(limit: usize, pool: Option<Arc<Shared>>) -> Arc<Shared> {
+        Arc::new(Shared {
+            limit,
+            used: AtomicUsize::new(0),
+            pool,
+            full: AtomicU64::new(0),
+            share: AtomicU64::new(0),
+            replies: AtomicU64::new(0),
+        })
+    }
+
+    /// Takes `more` bytes from this budget and from every budget it is a
+    /// share of, or from none of them. A share is asked before its pool,
+    /// so a connection at its ceiling does not touch the count every
+    /// thread shares.
+    fn take(&self, more: usize) -> bool {
+        let taken = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(more).filter(|&total| total <= self.limit)
+            });
+        if taken.is_err() {
+            self.full.fetch_add(1, Ordering::Relaxed);
+            let mut above = &self.pool;
+            while let Some(pool) = above {
+                pool.share.fetch_add(1, Ordering::Relaxed);
+                above = &pool.pool;
+            }
+            return false;
+        }
+        if let Some(pool) = &self.pool
+            && !pool.take(more)
+        {
+            self.used.fetch_sub(more, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Gives `less` bytes back to this budget and to every budget it is a
+    /// share of.
+    fn give(&self, less: usize) {
+        self.used.fetch_sub(less, Ordering::Relaxed);
+        if let Some(pool) = &self.pool {
+            pool.give(less);
+        }
+    }
+
+    /// How many more bytes this budget, and every budget it is a share of,
+    /// could give now.
+    fn room(&self) -> usize {
+        let own = self.limit.saturating_sub(self.used.load(Ordering::Relaxed));
+        match &self.pool {
+            Some(pool) => own.min(pool.room()),
+            None => own,
+        }
+    }
+}
+
+/// What a [`Budget`] has refused so far.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    /// Times a charge could not grow because the budget itself was full.
+    pub full: u64,
+    /// Times a charge could not grow because a share of the budget, one
+    /// connection's, was full. Always zero for a share itself, whose own
+    /// ceiling is counted in `full`.
+    pub share: u64,
+    /// Replies [`Budget::admit_reply`] found no room for, asked of this
+    /// budget or of a share of it.
+    pub replies: u64,
 }
 
 impl Budget {
     /// A budget of `limit` bytes.
     pub fn new(limit: usize) -> Budget {
         Budget {
-            shared: Some(Arc::new(Shared {
-                limit,
-                used: AtomicUsize::new(0),
-            })),
+            shared: Some(Shared::new(limit, None)),
         }
     }
 
@@ -47,16 +168,77 @@ impl Budget {
         Budget { shared: None }
     }
 
-    /// The limit, if there is one.
+    /// A share of this budget for one connection: a budget of `ceiling`
+    /// bytes whose bytes count against this one too. A charge that takes
+    /// from the share grows only while both have room.
+    ///
+    /// The share of a budget with no limit has its ceiling and nothing
+    /// above it. Each call makes a share of its own; the clones of one
+    /// share are one share.
+    pub fn share(&self, ceiling: usize) -> Budget {
+        Budget {
+            shared: Some(Shared::new(ceiling, self.shared.clone())),
+        }
+    }
+
+    /// The limit, if there is one: of a share, its ceiling.
     pub fn limit(&self) -> Option<usize> {
         self.shared.as_ref().map(|shared| shared.limit)
     }
 
-    /// The bytes charged now.
+    /// The bytes charged now: to a share, those of its connection.
     pub fn used(&self) -> usize {
         self.shared
             .as_ref()
             .map_or(0, |shared| shared.used.load(Ordering::Relaxed))
+    }
+
+    /// How many more bytes a charge could take now: what is left of this
+    /// budget, or of the budget it is a share of if that is less.
+    ///
+    /// It is counted against what is charged at this moment, so a carrier
+    /// charges what it holds before it asks. Another thread may take what
+    /// is left of the whole budget in the meantime; what is left of a
+    /// connection's share only its own carrier and link take.
+    pub fn room(&self) -> usize {
+        self.shared
+            .as_ref()
+            .map_or(usize::MAX, |shared| shared.room())
+    }
+
+    /// Asks whether a reply of `bytes` may be queued for the connection:
+    /// whether [`Budget::room`] has that many. A no is counted in
+    /// [`Refused::replies`], here and in the budget this is a share of.
+    ///
+    /// A carrier asks this once for each reply, with the bytes the reply
+    /// adds to what it holds, before it queues it. On a no it does not
+    /// queue the reply. It answers that request with its protocol's
+    /// overload answer, which is small, in its place.
+    pub fn admit_reply(&self, bytes: usize) -> bool {
+        let Some(shared) = &self.shared else {
+            return true;
+        };
+        if shared.room() >= bytes {
+            return true;
+        }
+        let mut at = Some(shared);
+        while let Some(budget) = at {
+            budget.replies.fetch_add(1, Ordering::Relaxed);
+            at = budget.pool.as_ref();
+        }
+        false
+    }
+
+    /// What this budget has refused so far.
+    pub fn refused(&self) -> Refused {
+        self.shared.as_ref().map_or(Refused::default(), |shared| {
+            let relaxed = Ordering::Relaxed;
+            Refused {
+                full: shared.full.load(relaxed),
+                share: shared.share.load(relaxed),
+                replies: shared.replies.load(relaxed),
+            }
+        })
     }
 }
 
@@ -65,6 +247,10 @@ impl fmt::Debug for Budget {
         f.debug_struct("Budget")
             .field("limit", &self.limit())
             .field("used", &self.used())
+            .field(
+                "share",
+                &self.shared.as_ref().is_some_and(|s| s.pool.is_some()),
+            )
             .finish()
     }
 }
@@ -96,8 +282,11 @@ impl Charge {
     }
 
     /// Makes the charge `bytes`. Fewer bytes than it holds always do; more
-    /// only when `budget` has room for the difference. Returns whether the
-    /// charge is now `bytes`. When it is not, the charge is as it was.
+    /// only when `budget` has room for the difference, and where `budget`
+    /// is a connection's share, when the budget it is a share of has room
+    /// too. Returns whether the charge is now `bytes`. When it is not, the
+    /// charge is as it was, and the refusal has been counted
+    /// ([`Budget::refused`]).
     pub fn hold(&mut self, budget: &Budget, bytes: usize) -> bool {
         if bytes <= self.bytes {
             self.shrink(bytes);
@@ -106,17 +295,10 @@ impl Charge {
         if self.bytes == 0 && !same(&self.budget, &budget.shared) {
             self.budget = budget.shared.clone();
         }
-        if let Some(shared) = &self.budget {
-            let more = bytes - self.bytes;
-            let taken = shared
-                .used
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(more)
-                        .filter(|&total| total <= shared.limit)
-                });
-            if taken.is_err() {
-                return false;
-            }
+        if let Some(shared) = &self.budget
+            && !shared.take(bytes - self.bytes)
+        {
+            return false;
         }
         self.bytes = bytes;
         true
@@ -128,7 +310,7 @@ impl Charge {
             return;
         }
         if let Some(shared) = &self.budget {
-            shared.used.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+            shared.give(self.bytes - bytes);
         }
         self.bytes = bytes;
     }
@@ -253,5 +435,259 @@ mod tests {
         // thread.
         assert_eq!(held, 10_000 / 7 * 7);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_share_refuses_growth_past_its_ceiling_while_the_budget_has_room() {
+        let server = Budget::new(1000);
+        let share = server.share(100);
+        assert_eq!((share.limit(), share.used()), (Some(100), 0));
+        let mut charge = Charge::new();
+        assert!(charge.hold(&share, 100));
+        assert_eq!((share.used(), server.used()), (100, 100));
+        // One more byte is past the share: the charge stays as it was.
+        assert!(!charge.hold(&share, 101));
+        assert_eq!(
+            (charge.bytes(), share.used(), server.used()),
+            (100, 100, 100)
+        );
+        // Less always fits.
+        assert!(charge.hold(&share, 40));
+        assert_eq!((share.used(), server.used()), (40, 40));
+    }
+
+    #[test]
+    fn a_second_share_still_grows_while_the_first_is_at_its_ceiling() {
+        let server = Budget::new(1000);
+        let (first, second) = (server.share(100), server.share(100));
+        let (mut a, mut b) = (Charge::new(), Charge::new());
+        assert!(a.hold(&first, 100));
+        assert!(!a.hold(&first, 150));
+        assert!(b.hold(&second, 100));
+        assert_eq!(
+            (first.used(), second.used(), server.used()),
+            (100, 100, 200)
+        );
+        // The clones of a share are the same share.
+        let again = first.clone();
+        assert!(!Charge::new().hold(&again, 1));
+        assert_eq!(again.used(), 100);
+    }
+
+    #[test]
+    fn the_charges_of_one_connection_add_up_against_its_share() {
+        let server = Budget::new(1000);
+        let share = server.share(100);
+        // One charge for each of its streams, and one for its link.
+        let mut charges: Vec<Charge> = (0..4).map(|_| Charge::new()).collect();
+        for charge in &mut charges {
+            assert!(charge.hold(&share, 25));
+        }
+        assert_eq!((share.used(), server.used()), (100, 100));
+        // However many more streams it opens, it gets no more.
+        for _ in 0..100 {
+            assert!(!Charge::new().hold(&share, 1));
+        }
+        assert!(!charges[0].hold(&share, 26));
+        // What one stream gives back another may take.
+        charges[3].shrink(5);
+        assert!(charges[0].hold(&share, 45));
+        assert_eq!((share.used(), server.used()), (100, 100));
+    }
+
+    #[test]
+    fn a_refusal_by_the_whole_budget_leaves_the_share_as_it_was() {
+        let server = Budget::new(150);
+        let (first, second) = (server.share(100), server.share(100));
+        let (mut a, mut b) = (Charge::new(), Charge::new());
+        assert!(a.hold(&first, 100));
+        assert!(b.hold(&second, 30));
+        // The second share has room for 70 more, the budget for 20.
+        assert!(!b.hold(&second, 51));
+        assert_eq!((b.bytes(), second.used(), server.used()), (30, 30, 130));
+        assert!(b.hold(&second, 50));
+        assert_eq!((second.used(), server.used()), (50, 150));
+    }
+
+    #[test]
+    fn shrinking_and_dropping_give_back_to_the_share_and_to_the_budget() {
+        let server = Budget::new(1000);
+        let share = server.share(100);
+        let (mut a, mut b) = (Charge::new(), Charge::new());
+        assert!(a.hold(&share, 60));
+        assert!(b.hold(&share, 40));
+        a.shrink(10);
+        assert_eq!((share.used(), server.used()), (50, 50));
+        drop(b);
+        assert_eq!((share.used(), server.used()), (10, 10));
+        // A charge outlives the handle of its share, and still gives back
+        // to the budget.
+        drop(share);
+        assert_eq!(server.used(), 10);
+        drop(a);
+        assert_eq!(server.used(), 0);
+    }
+
+    #[test]
+    fn room_is_the_least_left_of_the_share_and_of_the_budget() {
+        let server = Budget::new(150);
+        let (first, second) = (server.share(100), server.share(100));
+        assert_eq!((server.room(), first.room()), (150, 100));
+        let mut a = Charge::new();
+        assert!(a.hold(&first, 90));
+        assert_eq!((server.room(), first.room(), second.room()), (60, 10, 60));
+        assert!(a.hold(&first, 100));
+        assert_eq!((first.room(), second.room()), (0, 50));
+        // No limit is all the room there is.
+        assert_eq!(Budget::unlimited().room(), usize::MAX);
+        assert_eq!(Budget::unlimited().share(7).room(), 7);
+    }
+
+    #[test]
+    fn a_reply_is_admitted_only_while_there_is_room_for_it() {
+        let server = Budget::new(150);
+        let (first, second) = (server.share(100), server.share(100));
+        let mut a = Charge::new();
+        assert!(a.hold(&first, 60));
+        assert!(first.admit_reply(40));
+        assert!(first.admit_reply(0));
+        assert!(!first.admit_reply(41));
+        // Asking takes nothing.
+        assert_eq!((first.used(), server.used()), (60, 60));
+        // A no is counted for the connection and for the server, and a
+        // yes is not.
+        assert_eq!(first.refused().replies, 1);
+        assert_eq!(second.refused().replies, 0);
+        assert_eq!(server.refused().replies, 1);
+        // Where the whole budget is what is short, the answer is no too.
+        let mut b = Charge::new();
+        assert!(b.hold(&second, 80));
+        assert!(!first.admit_reply(20));
+        assert!(first.admit_reply(10));
+        assert_eq!((first.refused().replies, server.refused().replies), (2, 2));
+        // Asked of the server's budget itself, as a carrier with no share
+        // would.
+        assert!(!server.admit_reply(11));
+        assert_eq!((first.refused().replies, server.refused().replies), (2, 3));
+        // No limit admits everything and counts nothing.
+        let unlimited = Budget::unlimited();
+        assert!(unlimited.admit_reply(usize::MAX));
+        assert_eq!(unlimited.refused(), Refused::default());
+    }
+
+    #[test]
+    fn each_refusal_is_counted_where_it_happened() {
+        let server = Budget::new(150);
+        let (first, second) = (server.share(100), server.share(100));
+        let (mut a, mut b) = (Charge::new(), Charge::new());
+        assert!(a.hold(&first, 100));
+        assert_eq!(server.refused(), Refused::default());
+        // Past the first connection's share, twice.
+        assert!(!a.hold(&first, 101));
+        assert!(!Charge::new().hold(&first, 1));
+        let at_share = Refused {
+            full: 2,
+            share: 0,
+            replies: 0,
+        };
+        assert_eq!(first.refused(), at_share);
+        assert_eq!(second.refused(), Refused::default());
+        assert_eq!(
+            server.refused(),
+            Refused {
+                full: 0,
+                share: 2,
+                replies: 0
+            }
+        );
+        // Past the whole budget, through the second connection, whose
+        // own share had room.
+        assert!(!b.hold(&second, 51));
+        assert_eq!(second.refused(), Refused::default());
+        assert_eq!(first.refused(), at_share);
+        assert_eq!(
+            server.refused(),
+            Refused {
+                full: 1,
+                share: 2,
+                replies: 0
+            }
+        );
+        // Growth that fits and every shrink count nothing.
+        assert!(b.hold(&second, 50));
+        b.shrink(0);
+        assert_eq!(server.refused().full, 1);
+    }
+
+    #[test]
+    fn a_share_of_a_budget_with_no_limit_still_has_its_ceiling() {
+        let server = Budget::unlimited();
+        let share = server.share(100);
+        let mut charge = Charge::new();
+        assert!(charge.hold(&share, 100));
+        assert!(!charge.hold(&share, 101));
+        assert_eq!(
+            (share.limit(), share.used(), server.used()),
+            (Some(100), 100, 0)
+        );
+        assert_eq!(share.refused().full, 1);
+        assert_eq!(server.refused(), Refused::default());
+    }
+
+    #[test]
+    fn a_share_of_a_share_counts_against_every_budget_above_it() {
+        let server = Budget::new(1000);
+        let connection = server.share(100);
+        let stream = connection.share(10);
+        let mut charge = Charge::new();
+        assert!(charge.hold(&stream, 10));
+        assert_eq!(
+            (stream.used(), connection.used(), server.used()),
+            (10, 10, 10)
+        );
+        assert!(!charge.hold(&stream, 11));
+        assert_eq!((connection.refused().share, server.refused().share), (1, 1));
+        assert!(!stream.admit_reply(1));
+        assert_eq!(
+            (connection.refused().replies, server.refused().replies),
+            (1, 1)
+        );
+        drop(charge);
+        assert_eq!((connection.used(), server.used()), (0, 0));
+    }
+
+    #[test]
+    fn shares_on_many_threads_never_take_more_than_their_ceilings_or_the_budget() {
+        // Eight connections of 2,000 bytes each want 16,000 of a budget of
+        // 10,000.
+        let server = Budget::new(10_000);
+        let all_charged = std::sync::Barrier::new(8);
+        let held: Vec<usize> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    let (share, all_charged) = (server.share(2000), &all_charged);
+                    s.spawn(move || {
+                        let mut charges = Vec::new();
+                        for _ in 0..1000 {
+                            let mut charge = Charge::new();
+                            if charge.hold(&share, 7) {
+                                charges.push(charge);
+                            }
+                        }
+                        all_charged.wait();
+                        let held: usize = charges.iter().map(Charge::bytes).sum();
+                        assert_eq!(held, share.used());
+                        held
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        assert!(held.iter().all(|&bytes| bytes <= 2000 / 7 * 7), "{held:?}");
+        // What a connection was refused at its ceiling was left for the
+        // others, so together they took as many sevens as the budget has,
+        // and every charge went back with its thread.
+        assert_eq!(held.iter().sum::<usize>(), 10_000 / 7 * 7);
+        assert_eq!(server.used(), 0);
     }
 }

@@ -16,9 +16,10 @@ pub mod codec;
 pub mod conn;
 pub mod gate;
 pub mod message;
+pub mod pace;
 pub mod testing;
 
-pub use budget::{Budget, Charge};
+pub use budget::{Budget, Charge, Refused};
 pub use carrier::{Carrier, Dispatch, SharedCredential};
 pub use check::{Check, CheckCtx, Checks, Slot, Verdict};
 pub use conn::{
@@ -27,3 +28,4 @@ pub use conn::{
 };
 pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits};
 pub use message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
+pub use pace::Pace;
