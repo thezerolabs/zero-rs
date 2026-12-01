@@ -189,6 +189,8 @@ struct InFlight {
     /// submitted last has come, or never will.
     write_done: bool,
     sync_done: bool,
+    /// Whether the sync of the pair submitted last was cancelled.
+    sync_cancelled: bool,
     error: Option<io::Error>,
     /// The number of bytes the last write reported.
     last_write: usize,
@@ -213,9 +215,13 @@ impl InFlight {
             }
             SYNC => {
                 self.sync_done = true;
-                // A sync cancelled because the write before it came up
-                // short is not a failure of its own.
-                if res < 0 && res != -libc::ECANCELED {
+                // A sync cancelled because the write before it failed or
+                // came up short is not a failure of its own. Whether that
+                // is why is seen once the write's result is in, in
+                // `poll_write_sync`: the two come in either order.
+                if res == -libc::ECANCELED {
+                    self.sync_cancelled = true;
+                } else if res < 0 {
                     self.error
                         .get_or_insert_with(|| io::Error::from_raw_os_error(-res));
                 }
@@ -473,6 +479,7 @@ impl UringFile {
         // Until the kernel takes them, no completion is to be waited for.
         op.write_done = true;
         op.sync_done = true;
+        op.sync_cancelled = false;
         if self.spoiled {
             return Err(io::Error::other(
                 "io_uring takes nothing more after a failed submission",
@@ -751,6 +758,7 @@ impl File for UringFile {
             written: 0,
             write_done: false,
             sync_done: false,
+            sync_cancelled: false,
             error: None,
             last_write: 0,
             direct,
@@ -823,6 +831,15 @@ impl File for UringFile {
                 } else {
                     return None;
                 }
+            } else if op.sync_cancelled {
+                // The write was whole, so the sync was not cancelled on its
+                // account, and no sync has run since the last of the bytes
+                // went out: they are not durable. The write fails and
+                // nothing is synced again, as after a sync that failed
+                // (DX11302).
+                op.error = Some(io::Error::other(
+                    "the sync behind a write that was whole was cancelled",
+                ));
             }
         }
         let op = self.in_flight.take()?;
