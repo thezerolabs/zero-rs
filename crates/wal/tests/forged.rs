@@ -8,6 +8,7 @@ use zr_io::{SimClock, SimDisk};
 use zero_rs_wal::{Wal, WalConfig};
 
 const FIRST_SEGMENT: &str = "0000000001.seg";
+const SECOND_SEGMENT: &str = "0000000002.seg";
 
 fn sim(seed: u64) -> (SimDisk, SimClock) {
     let clock = SimClock::new(0);
@@ -46,11 +47,16 @@ fn replay(wal: &mut Wal, from: Lsn) -> Vec<(Lsn, Vec<u8>)> {
 /// Sets bytes of the first segment to zero, as a sector a write never
 /// reached would be.
 fn zero(disk: &SimDisk, range: std::ops::Range<u64>) {
-    let content = disk.read_file("wal", FIRST_SEGMENT).unwrap();
+    zero_in(disk, FIRST_SEGMENT, range);
+}
+
+/// Sets bytes of the segment in the file `name` to zero.
+fn zero_in(disk: &SimDisk, name: &str, range: std::ops::Range<u64>) {
+    let content = disk.read_file("wal", name).unwrap();
     for at in range {
         let byte = content[at as usize];
         if byte != 0 {
-            assert!(disk.corrupt("wal", FIRST_SEGMENT, at, byte));
+            assert!(disk.corrupt("wal", name, at, byte));
         }
     }
 }
@@ -137,6 +143,46 @@ fn a_record_that_holds_a_batch_header_of_format_2_is_not_taken_for_a_batch_after
         let mut wal = open(&disk).unwrap_or_else(|e| panic!("first {first}: {e:?}"));
         assert_eq!(wal.last(), Lsn(1), "first {first}");
         assert_eq!(replay(&mut wal, Lsn(1)), vec![(Lsn(1), vec![7u8; 396])]);
+        assert_eq!(
+            append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
+            Lsn(2)
+        );
+    }
+}
+
+/// A log whose second batch opened the second segment, in one write with
+/// the segment's header, and whose one record holds `payload` from offset
+/// 512 of that segment on, the start of its second sector: 64 bytes of
+/// segment header, 48 of batch header and 4 of length, then 396 bytes that
+/// fill the first sector.
+fn into_a_second_segment(disk: &SimDisk, clock: &SimClock, payload: &[u8]) {
+    let mut wal = open(disk).unwrap();
+    // The first batch leaves 980 bytes of the first segment, which the
+    // second, of 1052, does not fit in.
+    append(&mut wal, clock, &[vec![7u8; 3000]]).unwrap();
+    let mut record = vec![9u8; 396];
+    record.extend_from_slice(payload);
+    record.resize(1000, 9);
+    assert_eq!(append(&mut wal, clock, &[record]).unwrap(), Lsn(2));
+    assert_eq!(wal.segments(), 2);
+    drop(wal);
+    let content = disk.read_file("wal", SECOND_SEGMENT).unwrap();
+    assert_eq!(&content[64..67], b"ZRB");
+    assert_eq!(&content[512..512 + payload.len()], payload);
+}
+
+#[test]
+fn a_record_that_holds_a_batch_header_does_not_make_a_torn_first_write_a_lost_header() {
+    for first in [1, 2, 3] {
+        let (disk, clock) = sim(7);
+        into_a_second_segment(&disk, &clock, &header_of_format_2(first));
+        // The first sector of the write that opened the second segment,
+        // which holds the segment's header and the batch's, was not written;
+        // the ones after it were.
+        zero_in(&disk, SECOND_SEGMENT, 0..512);
+        let mut wal = open(&disk).unwrap_or_else(|e| panic!("first {first}: {e:?}"));
+        assert_eq!(wal.last(), Lsn(1), "first {first}");
+        assert_eq!(replay(&mut wal, Lsn(1)), vec![(Lsn(1), vec![7u8; 3000])]);
         assert_eq!(
             append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
             Lsn(2)
