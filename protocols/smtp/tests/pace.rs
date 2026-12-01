@@ -3,19 +3,20 @@
 mod support;
 
 use support::*;
+use zero_rs_smtp::SmtpConfig;
 use zr_core::Nanos;
-use zr_gateway::{Budget, Carrier, Connection, StreamId};
+use zr_gateway::{Budget, Carrier, Connection, Read, StreamId};
 
 /// What the client does each time its turn comes.
 #[derive(Copy, Clone)]
 enum Step {
-    /// Reads one byte of what the server has sent.
-    TakeAByte,
-    /// Sends one byte of mail data.
-    SendAByte,
+    /// Reads this many bytes of what the server has sent.
+    Take(usize),
+    /// Sends this many bytes of mail data.
+    Send(usize),
 }
 
-/// Plays a client that moves one byte every `gap` and a driver that calls
+/// Plays a client that moves some bytes every `gap` and a driver that calls
 /// the carrier whenever it asks to be called, as the server does. Stops
 /// when the carrier is finished or once `until` has passed, and leaves the
 /// time where it stopped.
@@ -31,12 +32,12 @@ fn trickle(h: &mut Harness, step: Step, gap: Nanos, until: Nanos) {
         if next == byte_at {
             byte_at += gap;
             match step {
-                Step::TakeAByte => {
-                    let mut byte = [0u8; 1];
-                    let _ = h.client.read(StreamId::SINGLE, &mut byte);
+                Step::Take(bytes) => {
+                    let mut taken = vec![0u8; bytes];
+                    let _ = h.client.read(StreamId::SINGLE, &mut taken);
                 }
-                Step::SendAByte => {
-                    let _ = h.client.write(StreamId::SINGLE, b"x");
+                Step::Send(bytes) => {
+                    let _ = h.client.write(StreamId::SINGLE, &vec![b'x'; bytes]);
                 }
             }
         }
@@ -72,7 +73,7 @@ fn a_client_that_takes_a_byte_of_a_reply_now_and_then_is_given_up_within_twice_t
     // It then takes one byte a second before the reply would be given up.
     let grace = config().write_timeout;
     let started = h.now;
-    trickle(&mut h, Step::TakeAByte, grace - SECOND, started + 4 * grace);
+    trickle(&mut h, Step::Take(1), grace - SECOND, started + 4 * grace);
     assert!(
         h.carrier.is_done(),
         "still connected {} seconds on",
@@ -100,7 +101,7 @@ fn a_client_that_sends_a_byte_of_a_message_now_and_then_is_timed_out_within_twic
     // out, and never the end of the message.
     let grace = config().command_timeout;
     let started = h.now;
-    trickle(&mut h, Step::SendAByte, grace - SECOND, started + 4 * grace);
+    trickle(&mut h, Step::Send(1), grace - SECOND, started + 4 * grace);
     assert!(
         h.carrier.is_done(),
         "still connected {} seconds on",
@@ -113,4 +114,117 @@ fn a_client_that_sends_a_byte_of_a_message_now_and_then_is_timed_out_within_twic
     assert!(h.gateway.stored.is_empty());
     assert!(h.gateway.messages.is_empty());
     assert_eq!(h.gateway.budget.used(), before);
+}
+
+#[test]
+fn a_client_that_sends_its_message_at_the_minimum_rate_is_never_timed_out() {
+    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    let rate = config().min_rate as usize;
+    let grace = config().command_timeout;
+    // An hour at exactly the rate: the client is always a whole command's
+    // time from being timed out.
+    for _ in 0..3600 {
+        h.now += SECOND;
+        h.write(&vec![b'x'; rate]);
+        assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    }
+    // It ends its message, and the message is taken.
+    h.write(b"\r\n.\r\n");
+    let (content, _) = h.settle(accepted());
+    assert_eq!(content.len(), 3600 * rate + 2);
+    assert_eq!(h.read(), ACCEPTED);
+}
+
+#[test]
+fn a_client_that_sends_its_message_at_half_the_minimum_rate_is_timed_out_after_about_twice_the_time_for_a_command()
+ {
+    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    let rate = config().min_rate as usize;
+    let grace = config().command_timeout;
+    // Each second it sends what is worth half a second.
+    trickle(&mut h, Step::Send(rate / 2), SECOND, 4 * grace);
+    assert!(h.carrier.is_done());
+    assert!(h.now > 2 * grace - 5 * SECOND, "{}", h.now / SECOND);
+    assert!(h.now <= 2 * grace, "{}", h.now / SECOND);
+    assert_eq!(h.read(), TIMED_OUT);
+    h.assert_ended();
+    assert!(h.gateway.stored.is_empty());
+}
+
+#[test]
+fn a_burst_of_mail_data_buys_no_more_than_the_time_for_a_command() {
+    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    let grace = config().command_timeout;
+    h.now = 10 * SECOND;
+    // A mebibyte at once is worth a quarter of an hour at the rate.
+    h.write(&vec![b'x'; 1 << 20]);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    assert_eq!(h.follow_timer(), 1);
+    assert_eq!(h.now, 10 * SECOND + grace);
+    assert_eq!(h.read(), TIMED_OUT);
+    h.assert_ended();
+}
+
+#[test]
+fn a_command_that_arrives_in_pieces_buys_no_time() {
+    let mut h = Harness::greeted(config());
+    let grace = config().command_timeout;
+    h.now = 100 * SECOND;
+    h.write(b"MAIL FROM:<a@bar");
+    assert_eq!(h.carrier.next_timeout(), Some(grace));
+    h.now = 200 * SECOND;
+    h.write(b".example");
+    assert_eq!(h.carrier.next_timeout(), Some(grace));
+    assert_eq!(h.follow_timer(), 1);
+    assert_eq!(h.read(), TIMED_OUT);
+    h.assert_ended();
+}
+
+/// A carrier that asks for one byte a second, after its client has said
+/// EHLO on a connection with room for sixteen bytes of the reply.
+fn owed_a_reply() -> Harness {
+    let mut h = Harness::started(SmtpConfig {
+        min_rate: 1,
+        ..config()
+    });
+    h.client.set_window(16);
+    h.now = SECOND;
+    h.write(b"EHLO client.example\r\n");
+    assert!(!h.carrier.is_done());
+    h
+}
+
+#[test]
+fn a_client_that_takes_its_reply_at_the_minimum_rate_is_not_given_up() {
+    let mut h = owed_a_reply();
+    let grace = config().write_timeout;
+    let mut reply = Vec::new();
+    let mut byte = [0u8; 1];
+    // A byte a second, for longer than three times the time a stalled
+    // reply is given.
+    while reply.len() < EHLO_REPLY.len() {
+        h.now += SECOND;
+        let read = h.client.read(StreamId::SINGLE, &mut byte);
+        assert!(matches!(read, Ok(Read::Data(1))));
+        reply.push(byte[0]);
+        h.drive();
+        assert!(!h.carrier.is_done());
+    }
+    assert!(h.now > 3 * grace);
+    assert_eq!(reply, EHLO_REPLY.as_bytes());
+    // With the reply out, the client's time for its next command runs.
+    assert_eq!(h.say("NOOP"), OK);
+}
+
+#[test]
+fn a_client_that_takes_its_reply_at_half_the_minimum_rate_is_given_up_after_about_twice_the_time_for_a_stalled_reply()
+ {
+    let mut h = owed_a_reply();
+    let grace = config().write_timeout;
+    let started = h.now;
+    trickle(&mut h, Step::Take(1), 2 * SECOND, started + 4 * grace);
+    assert!(h.carrier.is_done());
+    assert!(h.now > started + 2 * grace - 5 * SECOND);
+    assert!(h.now <= started + 2 * grace);
+    h.assert_closed("client is not reading");
 }

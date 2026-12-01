@@ -96,6 +96,7 @@ fn the_default_settings() {
     assert_eq!(config.max_message_size, 16 * 1024 * 1024);
     assert_eq!(config.max_recipients, 100);
     assert_eq!(config.command_timeout, 300 * SECOND);
+    assert_eq!(config.min_rate, 1024);
     assert_eq!(config.max_command_line, 512);
     assert_eq!(config.max_errors, 10);
     assert_eq!(config.write_timeout, 30 * SECOND);
@@ -1535,7 +1536,12 @@ fn the_time_for_a_command_can_be_set() {
 
 #[test]
 fn mail_data_has_to_keep_coming() {
-    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    // With no minimum rate asked for, any mail data starts the time again.
+    let unpaced = SmtpConfig {
+        min_rate: 0,
+        ..config()
+    };
+    let mut h = Harness::in_data(unpaced, "a@bar.example", &["b@foo.example"]);
     assert_eq!(h.carrier.next_timeout(), Some(300 * SECOND));
     h.now = 200 * SECOND;
     h.write(b"some of the message\r\n");
@@ -1594,7 +1600,11 @@ fn a_reply_the_client_does_not_take_is_given_up_on() {
 
 #[test]
 fn a_client_that_reads_slowly_is_given_time() {
-    let mut h = Harness::new(config());
+    // With no minimum rate asked for.
+    let mut h = Harness::new(SmtpConfig {
+        min_rate: 0,
+        ..config()
+    });
     h.client.set_window(16);
     h.drive();
     assert_eq!(h.carrier.next_timeout(), Some(30 * SECOND));

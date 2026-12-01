@@ -174,9 +174,13 @@
 //! * The command for a message is marked as early data if any of the
 //!   message, from MAIL to the end of its content, was read while the
 //!   connection was still in early data.
-//! * The command timeout counts from the reply to the previous command, or
-//!   from the last mail data received. It does not run while the gateway
-//!   has a message.
+//! * The command timeout counts from the reply to the previous command.
+//!   Part of a command buys no more time. Mail data moves the deadline on
+//!   only by the time it is worth at [`SmtpConfig::min_rate`], and never
+//!   past one command timeout from when it came, so a whole message is
+//!   under a deadline: a client that sends a byte now and then is timed out
+//!   about as soon as one that sends nothing. The timeout does not run
+//!   while the gateway has a message.
 //! * A recipient over the limit and a message over the size limit do not
 //!   count as errors. The count of errors starts again when a message is
 //!   accepted.
@@ -185,7 +189,8 @@
 //!   `finish` on the stream. A client that does not take a reply for
 //!   [`SmtpConfig::write_timeout`] is dropped: the connection is closed
 //!   with a non-zero code and a short reason, as it is when the transport
-//!   fails.
+//!   fails. What it takes of a reply buys time at the same minimum rate as
+//!   mail data does, in every phase.
 //! * On a transport with many streams the carrier uses the first stream the
 //!   client opens, greets on it once it is open, and turns the others away.
 //!   Until that stream is open there is nothing to tell the client of a

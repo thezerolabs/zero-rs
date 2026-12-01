@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use zr_core::{BlobRef, Nanos};
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId,
-    StreamId, StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
+    RequestId, StreamId, StreamKind,
 };
 
 use crate::address;
@@ -108,14 +108,14 @@ impl Outbox {
 
     /// Sends `bytes`: straight to the connection for as long as it takes
     /// them, into the buffer after that. Nothing is buffered if that would
-    /// leave more than `limit` bytes waiting. Returns whether the connection
-    /// took anything.
+    /// leave more than `limit` bytes waiting. Returns how many bytes the
+    /// connection took.
     fn send(
         &mut self,
         conn: &mut dyn Connection,
         bytes: &[u8],
         limit: usize,
-    ) -> Result<bool, SendError> {
+    ) -> Result<usize, SendError> {
         let mut taken = 0;
         if self.pending() == 0 {
             while !self.blocked && taken < bytes.len() {
@@ -130,7 +130,7 @@ impl Outbox {
         }
         let rest = &bytes[taken..];
         if rest.is_empty() {
-            return Ok(taken > 0);
+            return Ok(taken);
         }
         if self.pending() + rest.len() > limit {
             return Err(SendError::Full);
@@ -140,20 +140,20 @@ impl Outbox {
             self.written = 0;
         }
         self.buf.extend_from_slice(rest);
-        Ok(taken > 0)
+        Ok(taken)
     }
 
-    /// Writes as much of the buffer as the connection takes. Returns whether
-    /// it took anything.
-    fn flush(&mut self, conn: &mut dyn Connection) -> Result<bool, SendError> {
-        let mut progress = false;
+    /// Writes as much of the buffer as the connection takes. Returns how
+    /// many bytes it took.
+    fn flush(&mut self, conn: &mut dyn Connection) -> Result<usize, SendError> {
+        let mut taken = 0;
         while !self.blocked && self.written < self.buf.len() {
             let waiting = &self.buf[self.written..];
             let n = conn
                 .write(StreamId::SINGLE, waiting)
                 .map_err(|_| SendError::Failed)?
                 .min(waiting.len());
-            progress |= n > 0;
+            taken += n;
             self.blocked = n < waiting.len();
             self.written += n;
         }
@@ -161,7 +161,7 @@ impl Outbox {
             self.written = 0;
             self.buf.clear();
         }
-        Ok(progress)
+        Ok(taken)
     }
 }
 
@@ -225,11 +225,13 @@ pub struct SmtpCarrier {
     /// How many commands have been turned down since the last accepted
     /// message.
     errors: usize,
-    /// When the client was last answered, or last sent mail data: what its
-    /// time to send more is counted from.
-    heard: Nanos,
-    /// When unsent output is given up on.
-    stall: Option<Nanos>,
+    /// The client's time to send: a whole command, counted from the reply
+    /// to the one before, or mail data, which moves it on only by what the
+    /// bytes are worth at the minimum rate (DX11650).
+    input: Pace,
+    /// The client's time to take the output that waits for it, if any
+    /// does. What it takes moves it on in the same way.
+    stall: Option<Pace>,
     /// How many request ids have been handed out.
     requests: u64,
     /// The request the gateway has yet to answer, while a message is being
@@ -279,7 +281,7 @@ impl SmtpCarrier {
             body: Body::new(0),
             early: false,
             errors: 0,
-            heard: 0,
+            input: Pace::start(0, 0),
             stall: None,
             requests: 0,
             waiting: 0,
@@ -321,7 +323,7 @@ impl SmtpCarrier {
             self.phase,
             Phase::Greeting | Phase::Command | Phase::Data | Phase::Upgrading
         ) && self.out.pending() == 0;
-        counting.then(|| self.heard.saturating_add(self.config.command_timeout))
+        counting.then(|| self.input.deadline())
     }
 
     /// Does everything that can be done now: writes, reads, commands.
@@ -383,9 +385,6 @@ impl SmtpCarrier {
         match conn.read(StreamId::SINGLE, buf) {
             Ok(Read::Data(n)) if n > 0 => {
                 let n = n.min(buf.len());
-                if self.phase == Phase::Data {
-                    self.heard = now;
-                }
                 let early = conn.in_early_data();
                 let used = self.consume(&buf[..n], early, conn, gateway, now);
                 if used < n && self.keeps_input() {
@@ -430,6 +429,10 @@ impl SmtpCarrier {
             if self.phase == Phase::Data {
                 let (read, ended) = self.unstuffer.feed(&data[used..], &mut self.body);
                 used += read;
+                // A command line buys no time, and mail data only what it
+                // is worth at the minimum rate.
+                self.input
+                    .moved(now, read, self.config.min_rate, self.config.command_timeout);
                 if ended {
                     self.on_message(conn, gateway, now);
                 }
@@ -688,7 +691,7 @@ impl SmtpCarrier {
         self.carry_early = false;
         self.lines = LineReader::new(self.longest_any());
         self.readable = true;
-        self.heard = now;
+        self.listen(now);
     }
 
     /// Takes the client's name. A message being put together is dropped, as
@@ -807,9 +810,9 @@ impl SmtpCarrier {
         if self.phase == Phase::Done {
             return;
         }
-        self.heard = now;
+        self.listen(now);
         match self.out.send(conn, reply, MAX_PENDING_OUTPUT) {
-            Ok(progress) => self.note_output(progress, now),
+            Ok(taken) => self.note_output(taken, now),
             Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
             Err(SendError::Failed) => self.abandon(conn, b"write failed"),
         }
@@ -819,8 +822,8 @@ impl SmtpCarrier {
     /// which case the carrier is finished.
     fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
         match self.out.flush(conn) {
-            Ok(progress) => {
-                self.note_output(progress, now);
+            Ok(taken) => {
+                self.note_output(taken, now);
                 true
             }
             Err(_) => {
@@ -830,15 +833,25 @@ impl SmtpCarrier {
         }
     }
 
-    /// Keeps the deadline for stalled output in step with the queue.
-    fn note_output(&mut self, progress: bool, now: Nanos) {
+    /// Starts the client's time to send its next command, or the mail data
+    /// it has been asked for.
+    fn listen(&mut self, now: Nanos) {
+        self.input = Pace::start(now, self.config.command_timeout);
+    }
+
+    /// Keeps the deadline for stalled output in step with the queue, of
+    /// which the connection has just taken `taken` bytes.
+    fn note_output(&mut self, taken: usize, now: Nanos) {
+        let grace = self.config.write_timeout;
         if self.out.pending() == 0 {
             if self.stall.take().is_some() {
                 // The client has only now been given its reply in full.
-                self.heard = now;
+                self.listen(now);
             }
-        } else if progress || self.stall.is_none() {
-            self.stall = Some(now.saturating_add(self.config.write_timeout));
+        } else if let Some(stall) = &mut self.stall {
+            stall.moved(now, taken, self.config.min_rate, grace);
+        } else {
+            self.stall = Some(Pace::start(now, grace));
         }
     }
 
@@ -847,7 +860,7 @@ impl SmtpCarrier {
         if self.phase == Phase::Done || !self.flush(conn, now) {
             return;
         }
-        if self.stall.is_some_and(|at| at <= now) {
+        if self.stall.is_some_and(|stall| stall.expired(now)) {
             return self.abandon(conn, b"client is not reading");
         }
         if !self.deadline().is_some_and(|at| at <= now) {
@@ -947,7 +960,7 @@ impl Carrier for SmtpCarrier {
         }
         if !self.started {
             self.started = true;
-            self.heard = now;
+            self.listen(now);
             if conn.info().is_secure() {
                 self.offers_auth = true;
                 self.lines.set_limit(self.longest_any());
@@ -1057,7 +1070,8 @@ impl Carrier for SmtpCarrier {
             // Ask to be driven at once, to learn the time.
             return Some(0);
         }
-        [self.deadline(), self.stall].into_iter().flatten().min()
+        let stall = self.stall.map(|stall| stall.deadline());
+        [self.deadline(), stall].into_iter().flatten().min()
     }
 
     fn is_done(&self) -> bool {

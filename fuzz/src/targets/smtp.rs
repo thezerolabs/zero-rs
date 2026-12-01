@@ -282,6 +282,7 @@ fn config(input: &mut Input<'_>, small: bool) -> SmtpConfig {
         max_command_line: usize::from(input.u16() % 1024),
         max_errors: usize::from(input.byte() % 4),
         write_timeout: 2 * SECOND,
+        ..SmtpConfig::default()
     }
 }
 
