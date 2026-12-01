@@ -341,9 +341,13 @@ fn shutdown_answers_every_request_and_keeps_what_it_acknowledged() {
         .storage(storage())
         .start()
         .unwrap();
+    // The runtime is shut down only once a command has been accepted, so
+    // that the test does not depend on how soon a busy machine runs it.
+    let first = Arc::new(AtomicBool::new(false));
     let senders: Vec<_> = (0..4)
         .map(|t| {
             let handle = runtime.handle();
+            let first = first.clone();
             std::thread::spawn(move || {
                 let key = format!("account-{t}");
                 let mut accepted = 0u64;
@@ -360,7 +364,10 @@ fn shutdown_answers_every_request_and_keeps_what_it_acknowledged() {
                             .ok()
                             .expect("every call is answered");
                         match outcome {
-                            Outcome::Accepted { .. } => accepted += 1,
+                            Outcome::Accepted { .. } => {
+                                accepted += 1;
+                                first.store(true, Ordering::Release);
+                            }
                             Outcome::Refused(refusal) => match refusal.code {
                                 RefusalCode::Overloaded => {}
                                 RefusalCode::ShuttingDown => over = true,
@@ -374,6 +381,11 @@ fn shutdown_answers_every_request_and_keeps_what_it_acknowledged() {
             })
         })
         .collect();
+    let start = Instant::now();
+    while !first.load(Ordering::Acquire) {
+        assert!(start.elapsed() < LONG, "no command was accepted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(100));
     runtime.shutdown();
     let acknowledged: u64 = senders.into_iter().map(|t| t.join().unwrap()).sum();
