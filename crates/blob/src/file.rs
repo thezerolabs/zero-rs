@@ -840,9 +840,18 @@ impl Shared {
     /// after another, and none is trusted once the store has stopped: a
     /// file system reports a directory it could not write once, to one
     /// sync, and a later sync that succeeds says nothing about a name
-    /// given before the failure.
+    /// given before the failure. Nor is one made after a sync that died: the
+    /// handle it died in stops the store, but the mutex is free before
+    /// that, and whoever takes it next finds it poisoned and stops the
+    /// store there.
     fn sync_names(&self, index: usize, upto: u64) -> Result<(), PublishError> {
-        let mut synced = self.synced[index].lock().unwrap_or_else(|e| e.into_inner());
+        let mut synced = match self.synced[index].lock() {
+            Ok(synced) => synced,
+            Err(_) => {
+                self.stop();
+                return Err(PublishError::Stopped);
+            }
+        };
         if self.failed() {
             return Err(PublishError::Stopped);
         }
