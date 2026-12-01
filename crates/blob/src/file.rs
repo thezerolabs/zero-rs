@@ -86,8 +86,9 @@
 //! file that is shorter or longer than its name says, a header that does
 //! not match the name, and a chunk that fails its checksum are
 //! [`StoreError::Corrupt`]. A blob that is not there is
-//! [`StoreError::NotFound`]. The file read last stays open, so reading a
-//! blob piece by piece opens it once.
+//! [`StoreError::NotFound`]. The files read last stay open, as many as
+//! [`BlobConfig::max_open_reads`] for each handle, so reading a blob piece
+//! by piece opens it once, and so does reading a few blobs in turn.
 //!
 //! The hash is not computed again when a blob is read, unless
 //! [`BlobConfig::verify_on_read`] is set. The checksums catch damage; they
@@ -154,10 +155,14 @@
 //! another thread to use at the same time. The handles share the store's
 //! limits, the numbering of writes and the stop described under Failures. A
 //! write belongs to the handle that began it, and each handle keeps its own
-//! file open for reading. A finish gives a name in a subdirectory and then
-//! syncs the subdirectory, and until that sync has ended no handle looks a
-//! blob up by that name, so no handle reports a blob before its name is
-//! durable. The other names in the subdirectory are looked up meanwhile.
+//! files open for reading: the [`BlobConfig::max_open_reads`] blobs it read
+//! last, each with its last chunk in memory, so that reads of a few blobs
+//! in turn open each file once.
+//!
+//! A finish gives a name in a subdirectory and then syncs the subdirectory,
+//! and until that sync has ended no handle looks a blob up by that name, so
+//! no handle reports a blob before its name is durable. The other names in
+//! the subdirectory are looked up meanwhile.
 //! The syncs of one subdirectory come one after another, and a finish
 //! whose name a sync begun after it was given has covered does not sync
 //! again. When two handles finish the same content at once, both return
@@ -231,6 +236,10 @@ pub struct BlobConfig {
     /// The largest number of blobs being written at once. Default 64; at
     /// least 1. Each one holds a file open.
     pub max_open_writes: usize,
+    /// The most blob files one handle keeps open for reading between
+    /// calls. Default 4; at least 1. Each one holds a file open and up to
+    /// 64 KiB of memory, for every handle onto the store (DX20005).
+    pub max_open_reads: usize,
     /// How blobs are named: in one space for everyone, the default, or in a
     /// space for each tenant. See [`crate::scope`].
     pub scope: BlobScope,
@@ -255,6 +264,7 @@ impl Default for BlobConfig {
         BlobConfig {
             max_blob: 64 * 1024 * 1024,
             max_open_writes: 64,
+            max_open_reads: 4,
             scope: BlobScope::Shared,
             max_staged: 65_536,
             max_staged_bytes: 16 << 30,
@@ -275,6 +285,11 @@ impl BlobConfig {
         if self.max_open_writes == 0 {
             return Err(StoreError::Invalid(
                 "max_open_writes must be at least 1".into(),
+            ));
+        }
+        if self.max_open_reads == 0 {
+            return Err(StoreError::Invalid(
+                "max_open_reads must be at least 1".into(),
             ));
         }
         if self.max_staged == 0 {
@@ -901,8 +916,9 @@ pub struct FileBlobStore {
     shared: Arc<Shared>,
     /// The writes begun on this handle and neither finished nor aborted.
     writes: BTreeMap<u64, Writing>,
-    /// The blob file read last, kept open.
-    open: RefCell<Option<OpenBlob>>,
+    /// The blob files read last, kept open: at most `max_open_reads`, the
+    /// one used last at the end.
+    open: RefCell<Vec<OpenBlob>>,
     /// Scratch space for the part of a blob file being written or checked.
     frame: Vec<u8>,
 }
@@ -1016,7 +1032,7 @@ impl FileBlobStore {
         FileBlobStore {
             shared,
             writes: BTreeMap::new(),
-            open: RefCell::new(None),
+            open: RefCell::new(Vec::new()),
             frame: Vec::new(),
         }
     }
@@ -1547,9 +1563,11 @@ impl FileBlobStore {
     }
 
     /// Runs `f` on the open file of the blob named `name`, opening it
-    /// unless it is the one already open and no file has been replaced or
-    /// removed since. `namer` and `vouch` are as for
-    /// [`FileBlobStore::open_blob`].
+    /// unless it is one of those the handle has open and no file has been
+    /// replaced or removed since. `namer` and `vouch` are as for
+    /// [`FileBlobStore::open_blob`]. When the handle has as many files open
+    /// as it keeps, the one used longest ago is closed for the new one; a
+    /// blob that cannot be opened closes none.
     fn with_blob<R>(
         &self,
         name: &BlobRef,
@@ -1557,17 +1575,25 @@ impl FileBlobStore {
         vouch: bool,
         f: impl FnOnce(&mut OpenBlob) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let mut slot = self.open.borrow_mut();
+        let mut open = self.open.borrow_mut();
         let replaced = self.shared.replaced.load(Ordering::SeqCst);
-        if slot
-            .as_ref()
-            .is_none_or(|open| open.blob != *name || open.replaced != replaced)
-        {
-            *slot = None;
-            *slot = Some(self.open_blob(name, namer, vouch, replaced)?);
+        // A file replaced or removed since one of these was opened may be
+        // that one's.
+        open.retain(|blob| blob.replaced == replaced);
+        match open.iter().position(|blob| blob.blob == *name) {
+            // The one used last goes to the end.
+            Some(at) => open[at..].rotate_left(1),
+            None => {
+                let mut blob = self.open_blob(name, namer, vouch, replaced)?;
+                if open.len() >= self.shared.config.max_open_reads {
+                    // Its buffer serves the new one.
+                    blob.frame = open.remove(0).frame;
+                }
+                open.push(blob);
+            }
         }
-        match slot.as_mut() {
-            Some(open) => f(open),
+        match open.last_mut() {
+            Some(blob) => f(blob),
             None => Err(StoreError::NotFound),
         }
     }
@@ -2424,9 +2450,18 @@ mod tests {
             FileBlobStore::open(disk.dir("b"), no_writes),
             Err(StoreError::Invalid(_))
         ));
+        let no_reads = BlobConfig {
+            max_open_reads: 0,
+            ..BlobConfig::default()
+        };
+        assert!(matches!(
+            FileBlobStore::open(disk.dir("b"), no_reads),
+            Err(StoreError::Invalid(_))
+        ));
         let defaults = BlobConfig::default();
         assert_eq!(defaults.max_blob, 64 * 1024 * 1024);
         assert_eq!(defaults.max_open_writes, 64);
+        assert_eq!(defaults.max_open_reads, 4);
     }
 
     #[test]
@@ -2631,15 +2666,16 @@ mod tests {
     }
 
     /// A directory whose `remove` fails while `stuck` is set, and that
-    /// counts how often it is listed, how often the files opened in it and
-    /// in its subdirectories are read from, and how often its
-    /// subdirectories are synced. With a gate, every sync of a subdirectory
-    /// waits there to be told how it ends.
+    /// counts how often it is listed, how many files are opened in it and
+    /// in its subdirectories and how often they are read from, and how
+    /// often its subdirectories are synced. With a gate, every sync of a
+    /// subdirectory waits there to be told how it ends.
     #[derive(Clone)]
     struct Watched {
         inner: Arc<dyn Dir>,
         stuck: Arc<AtomicBool>,
         lists: Arc<AtomicU64>,
+        opens: Arc<AtomicU64>,
         reads: Arc<AtomicU64>,
         /// Whether this is one of the subdirectories.
         below: bool,
@@ -2653,6 +2689,7 @@ mod tests {
                 inner,
                 stuck: Arc::new(AtomicBool::new(false)),
                 lists: Arc::new(AtomicU64::new(0)),
+                opens: Arc::new(AtomicU64::new(0)),
                 reads: Arc::new(AtomicU64::new(0)),
                 below: false,
                 syncs_below: Arc::new(AtomicU64::new(0)),
@@ -2773,8 +2810,10 @@ mod tests {
         }
 
         fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            let inner = self.inner.open(name)?;
+            self.opens.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(WatchedFile {
-                inner: self.inner.open(name)?,
+                inner,
                 reads: self.reads.clone(),
             }))
         }
@@ -2849,6 +2888,7 @@ mod tests {
         let count = || reads.load(Ordering::SeqCst);
         let config = BlobConfig {
             verify_on_read: true,
+            max_open_reads: 1,
             ..BlobConfig::default()
         };
         let mut store = FileBlobStore::open(Arc::new(watched), config).unwrap();
@@ -2891,6 +2931,129 @@ mod tests {
         let before = count();
         assert_eq!(store.read(&blob, 0, &mut buf).unwrap(), 10);
         assert_eq!(count() - before, 1 + 6 + 1);
+    }
+
+    #[test]
+    fn a_handle_keeps_open_the_files_it_read_last() {
+        let disk = disk();
+        let watched = Watched::over(disk.dir("b"));
+        let (opens, reads) = (watched.opens.clone(), watched.reads.clone());
+        let opened = || opens.load(Ordering::SeqCst);
+        let config = BlobConfig {
+            max_open_reads: 2,
+            ..BlobConfig::default()
+        };
+        let mut store = FileBlobStore::open(Arc::new(watched), config).unwrap();
+        let contents: Vec<Vec<u8>> = (0..3)
+            .map(|i| pattern(CHUNK + 1000 + i, 60 + i as u64))
+            .collect();
+        let blobs: Vec<BlobRef> = contents
+            .iter()
+            .map(|content| put(&mut store, content))
+            .collect();
+        let check = |store: &FileBlobStore, i: usize| {
+            let mut buf = [0u8; 16];
+            let at = CHUNK + 100;
+            assert_eq!(store.read(&blobs[i], at as u64, &mut buf).unwrap(), 16);
+            assert_eq!(buf, contents[i][at..at + 16]);
+        };
+
+        // Two blobs read in turn are opened once each, and each keeps its
+        // last chunk in memory: nothing more is read.
+        let before = opened();
+        check(&store, 0);
+        check(&store, 1);
+        assert_eq!(opened() - before, 2);
+        let read = reads.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            check(&store, 0);
+            assert!(store.contains(&blobs[1]).unwrap());
+            check(&store, 1);
+        }
+        assert_eq!(opened() - before, 2);
+        assert_eq!(reads.load(Ordering::SeqCst), read);
+
+        // A third takes the place of the one used longest ago, the first.
+        check(&store, 2);
+        assert_eq!(opened() - before, 3);
+        check(&store, 1);
+        assert_eq!(opened() - before, 3, "the second stayed open");
+        check(&store, 0);
+        assert_eq!(opened() - before, 4, "the first was closed for the third");
+        check(&store, 1);
+        assert_eq!(
+            opened() - before,
+            4,
+            "the second stayed open: the third was closed for the first"
+        );
+        check(&store, 2);
+        assert_eq!(opened() - before, 5);
+
+        // A blob that is not there closes none of them.
+        let missing = content_ref(b"never stored");
+        let before = opened();
+        assert!(!store.contains(&missing).unwrap());
+        let mut buf = [0u8; 4];
+        assert!(matches!(
+            store.read(&missing, 0, &mut buf),
+            Err(StoreError::NotFound)
+        ));
+        check(&store, 1);
+        check(&store, 2);
+        assert_eq!(opened() - before, 0);
+
+        // Once a file has been replaced, any of them may be the one, so
+        // each is opened again when it is next read.
+        assert!(disk.corrupt(&shard_path(&blobs[0]), &blob_name(&blobs[0]), 60_000, 0x10));
+        assert_eq!(put(&mut store, &contents[0]), blobs[0]);
+        let before = opened();
+        check(&store, 1);
+        check(&store, 2);
+        assert_eq!(opened() - before, 2);
+        check(&store, 1);
+        check(&store, 2);
+        assert_eq!(opened() - before, 2);
+        check(&store, 0);
+    }
+
+    #[test]
+    fn a_file_a_handle_keeps_open_is_hashed_once() {
+        let disk = disk();
+        let watched = Watched::over(disk.dir("b"));
+        let reads = watched.reads.clone();
+        let count = || reads.load(Ordering::SeqCst);
+        let config = BlobConfig {
+            verify_on_read: true,
+            ..BlobConfig::default()
+        };
+        let mut store = FileBlobStore::open(Arc::new(watched), config).unwrap();
+        let contents: Vec<Vec<u8>> = (0..4)
+            .map(|i| pattern(2 * CHUNK + 50 + i, 70 + i as u64))
+            .collect();
+        let blobs: Vec<BlobRef> = contents
+            .iter()
+            .map(|content| put(&mut store, content))
+            .collect();
+        let mut buf = [0u8; 8];
+
+        // The first read of each reads its header, hashes its three chunks
+        // and reads the one asked for.
+        let before = count();
+        for (content, blob) in contents.iter().zip(&blobs) {
+            assert_eq!(store.read(blob, 0, &mut buf).unwrap(), 8);
+            assert_eq!(buf, content[..8]);
+        }
+        assert_eq!(count() - before, 4 * (1 + 3 + 1));
+
+        // Coming back to each of the four, none is opened or hashed again.
+        let before = count();
+        for _ in 0..3 {
+            for (content, blob) in contents.iter().zip(&blobs) {
+                assert_eq!(store.read(blob, 3, &mut buf).unwrap(), 8);
+                assert_eq!(buf, content[3..11]);
+            }
+        }
+        assert_eq!(count() - before, 0);
     }
 
     #[test]
