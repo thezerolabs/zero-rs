@@ -385,6 +385,48 @@ impl Wired {
         self.gateway.closed(&mut self.state);
         self.gateway.backend_mut().0.flush();
     }
+
+    /// Sends a subscribe and waits for the engine's answer to it, which is
+    /// handed back without being passed on. Hands back nothing if the
+    /// subscribe was refused before it reached an engine.
+    fn subscribe(&mut self, message: &Message) -> Option<EdgeEvent<Ledger>> {
+        let waiting = self.state.in_flight();
+        self.send(message);
+        (self.state.in_flight() > waiting).then(|| self.take(1).pop().unwrap())
+    }
+
+    /// Lets everything on its way arrive, then requires that the engines
+    /// hold the subscriptions the gateway and the carrier count and no
+    /// other, and none once the connection has closed. Returns what the
+    /// client was sent.
+    fn nobody_holds_what_another_forgot(&mut self) -> Vec<Outbound> {
+        self.settle();
+        let replies = self.read();
+        let (carrier, gateway) = (self.carrier_counts(), self.gateway_counts());
+        let held = self.engines_settle_at(gateway.subscriptions, Duration::from_secs(2));
+        self.close();
+        let left = self.engines_settle_at(0, Duration::from_secs(2));
+        assert!(
+            held == gateway.subscriptions && left == 0,
+            "the engines held {held} subscriptions for a connection whose gateway counted {}, \
+             and {left} once it had closed",
+            gateway.subscriptions
+        );
+        assert_eq!(carrier.subscriptions, gateway.subscriptions);
+        replies
+    }
+}
+
+/// How many of `replies` refuse `request` as a message that breaks the
+/// protocol.
+fn bad_messages(replies: &[Outbound], request: RequestId) -> usize {
+    replies
+        .iter()
+        .filter(|out| {
+            out.request == request
+                && matches!(&out.reply, Reply::Refused(refusal) if refusal.code == RefusalCode::BadMessage)
+        })
+        .count()
 }
 
 /// Storage in memory whose logs the test can hold up and break.
@@ -411,9 +453,14 @@ impl Storage for Breakable {
 
 /// A runtime of two partitions in memory, and the logs of both.
 fn breakable() -> (Runtime<Ledger>, Vec<MemLog>) {
-    let logs = vec![MemLog::new(), MemLog::new()];
+    breakable_of(2)
+}
+
+/// A runtime of `partitions` partitions in memory, and the log of each.
+fn breakable_of(partitions: u32) -> (Runtime<Ledger>, Vec<MemLog>) {
+    let logs: Vec<MemLog> = (0..partitions).map(|_| MemLog::new()).collect();
     let runtime = Runtime::builder(Ledger)
-        .partitions(2)
+        .partitions(partitions)
         .storage(Breakable { logs: logs.clone() })
         .start()
         .unwrap();
@@ -767,5 +814,104 @@ fn a_refusal_for_an_earlier_request_under_the_same_id_plants_no_subscription_the
     wired.engines_come_to_hold(held);
     wired.close();
     wired.engines_come_to_hold(0);
+    runtime.shutdown();
+}
+
+/// Three partitions for a client that subscribes under an id it has used:
+/// the first has stopped and refuses what it is sent, the second holds a
+/// subscription and stops later, the third runs on. Returns a key on each.
+fn one_stopped_of_three(runtime: &Runtime<Ledger>, logs: &[MemLog]) -> (String, String, String) {
+    let handle = runtime.handle();
+    let stopped = key_on(&handle, 0, 0);
+    stop(&handle, &logs[0], &stopped);
+    (stopped, key_on(&handle, 1, 0), key_on(&handle, 2, 0))
+}
+
+/// What a client that uses the id of a request that waits does next, in
+/// both tests of it. `late` is the answer to that request, a refusal that
+/// has not been passed on yet. The client subscribes under the id on the
+/// partition that will stop, the partition stops, and its notice for the
+/// subscription waits in the port while the refusal is passed on and the
+/// client subscribes under the id a last time, on the partition that runs.
+/// Then the notice arrives.
+fn subscribe_twice_more_under(
+    wired: &mut Wired,
+    runtime: &Runtime<Ledger>,
+    log: &MemLog,
+    late: EdgeEvent<Ledger>,
+    stopping: &str,
+    running: &str,
+) {
+    if let Some(subscribed) = wired.subscribe(&Message::subscribe(9, stopping.to_owned())) {
+        wired.pass(subscribed);
+    }
+    // Every subscription an engine holds now is on the partition that
+    // stops, and each is ended with a notice.
+    let planted = wired.engine_subscriptions();
+    stop(&runtime.handle(), log, stopping);
+    let notices = wired.take(planted);
+    wired.pass(late);
+    if let Some(subscribed) = wired.subscribe(&Message::subscribe(9, running.to_owned())) {
+        wired.pass(subscribed);
+    }
+    for notice in notices {
+        wired.pass(notice);
+    }
+}
+
+#[test]
+fn a_subscribe_under_the_id_of_an_unsubscribe_that_waits_plants_nothing_the_gateway_forgot() {
+    let (runtime, logs) = breakable_of(3);
+    let (stopped, stopping, running) = one_stopped_of_three(&runtime, &logs);
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+
+    // A subscribe and its unsubscribe go to the partition that has stopped,
+    // which refuses both. The first refusal is passed on and ends the
+    // subscription, and the answer to the unsubscribe is still to come.
+    wired.send(&Message::subscribe(9, stopped.clone()));
+    wired.send(&Message::unsubscribe(9, stopped));
+    let mut refusals = wired.take(2);
+    let unsubscribe_refused = refusals.pop().unwrap();
+    wired.pass(refusals.pop().unwrap());
+    assert_eq!(wired.gateway_counts(), counts(1, 0));
+    assert_eq!(wired.carrier_counts(), counts(1, 0));
+
+    subscribe_twice_more_under(
+        &mut wired,
+        &runtime,
+        &logs[1],
+        unsubscribe_refused,
+        &stopping,
+        &running,
+    );
+    let replies = wired.nobody_holds_what_another_forgot();
+    // Neither of the later subscribes was taken: the id had been used.
+    assert_eq!(bad_messages(&replies, 9), 2, "{replies:?}");
+    runtime.shutdown();
+}
+
+#[test]
+fn a_subscribe_under_the_id_of_a_request_that_waits_plants_nothing_the_gateway_forgot() {
+    let (runtime, logs) = breakable_of(3);
+    let (stopped, stopping, running) = one_stopped_of_three(&runtime, &logs);
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+
+    // A command goes to the partition that has stopped, and its refusal is
+    // not passed on yet.
+    wired.send(&Message::command(9, "deposit", stopped, "5"));
+    let command_refused = wired.take(1).pop().unwrap();
+    assert_eq!(wired.gateway_counts(), counts(1, 0));
+
+    subscribe_twice_more_under(
+        &mut wired,
+        &runtime,
+        &logs[1],
+        command_refused,
+        &stopping,
+        &running,
+    );
+    let replies = wired.nobody_holds_what_another_forgot();
+    // Neither subscribe was taken: the id had been used.
+    assert_eq!(bad_messages(&replies, 9), 2, "{replies:?}");
     runtime.shutdown();
 }
