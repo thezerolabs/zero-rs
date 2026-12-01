@@ -1,0 +1,378 @@
+//! What an engine does once its application, or a hook, has panicked inside
+//! it: it is poisoned, and whatever it is given from then on is refused by
+//! name, whether or not its driver halts it. A query that panics changed
+//! nothing, and is refused alone.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use zr_core::{
+    App, ApplyCtx, CodecError, DecideCtx, Hooks, LogError, Lsn, PartitionId, QueryCtx, Refusal,
+    RefusalCode,
+};
+use zr_testkit::MemLog;
+
+use zero_rs_engine::{Caller, CaughtUp, Engine, EngineConfig, Outcome, POISONED};
+
+/// The command [`Moody`] cannot decide.
+const UNDECIDED: u64 = 13;
+/// The query [`Moody`] cannot answer.
+const UNANSWERED: u64 = 17;
+/// The command whose second fact [`Moody`] cannot apply.
+const HALF: u64 = 23;
+/// The fact [`Grudge`] does not take once it is durable.
+const UNWELCOME: u64 = 31;
+
+/// An application that adds up what it is sent, and fails where its
+/// commands and queries tell it to.
+struct Moody;
+
+impl App for Moody {
+    type Command = u64;
+    type Query = u64;
+    type Fact = u64;
+    type Reply = u64;
+    type Answer = u64;
+    type Rejection = ();
+    type State = u64;
+
+    fn init(&self, _partition: PartitionId) -> u64 {
+        0
+    }
+
+    fn decide(
+        &self,
+        state: &u64,
+        command: &u64,
+        _ctx: &DecideCtx<'_>,
+        facts: &mut Vec<u64>,
+    ) -> Result<u64, ()> {
+        assert!(*command != UNDECIDED, "thirteen cannot be decided");
+        if *command == HALF {
+            // Two facts, of which the second cannot be applied.
+            facts.push(1);
+        }
+        facts.push(*command);
+        Ok(state + command)
+    }
+
+    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+        assert!(*fact != HALF, "twenty-three cannot be applied");
+        *state += fact;
+    }
+
+    fn query(&self, state: &u64, query: &u64, _ctx: &QueryCtx<'_>) -> u64 {
+        assert!(*query != UNANSWERED, "seventeen cannot be answered");
+        state + query
+    }
+
+    fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&fact.to_le_bytes());
+    }
+
+    fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        bytes
+            .try_into()
+            .map(u64::from_le_bytes)
+            .map_err(|_| CodecError::new("not eight bytes"))
+    }
+
+    fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(&reply.to_le_bytes());
+    }
+
+    fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+        self.decode_fact(bytes)
+    }
+}
+
+/// Hooks that fail on one fact once its record is durable.
+struct Grudge;
+
+impl Hooks<Moody> for Grudge {
+    const AFTER_COMMIT: bool = true;
+
+    fn after_commit(&mut self, _lsn: Lsn, _key: &[u8], facts: &[u64]) {
+        assert!(!facts.contains(&UNWELCOME), "thirty-one is not welcome");
+    }
+}
+
+type Out = Outcome<Moody>;
+type E<H = ()> = Engine<Moody, u64, H>;
+
+fn open<H: Hooks<Moody>>(log: &MemLog, hooks: H) -> E<H> {
+    let cfg = EngineConfig::default();
+    Engine::open(Arc::new(Moody), hooks, Box::new(log.reopen()), None, cfg).unwrap()
+}
+
+fn drain<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)> {
+    let mut out = Vec::new();
+    while let Some(o) = e.next_outcome() {
+        out.push(o);
+    }
+    out
+}
+
+/// Ticks until the engine has nothing left to do, and returns what came out.
+fn settle<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)> {
+    let mut out = drain(e);
+    for _ in 0..1000 {
+        e.tick();
+        out.extend(drain(e));
+        if e.is_idle() {
+            return out;
+        }
+    }
+    panic!("the engine never became idle");
+}
+
+/// Runs `f`, in which the application must panic, as a driver that guards
+/// its calls into the engine does, and returns what the panic said.
+fn panic_of(f: impl FnOnce()) -> String {
+    let payload = catch_unwind(AssertUnwindSafe(f)).expect_err("the application was to panic");
+    match payload.downcast_ref::<&str>() {
+        Some(text) => (*text).to_string(),
+        None => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+/// The answers among `out` for `token`.
+fn answers(out: &[(u64, Out)], token: u64) -> Vec<&Out> {
+    out.iter()
+        .filter(|(t, o)| *t == token && o.is_answer())
+        .map(|(_, o)| o)
+        .collect()
+}
+
+/// What each public function of the engine does once the engine is
+/// poisoned. Every function is here, so that one added later has to be
+/// thought about: `every_public_function_of_the_engine_is_accounted_for`
+/// compares this list with the source.
+///
+/// - `made`: makes an engine, and is not a call on one.
+/// - `reads`: says what is, and decides nothing. These are the exemptions:
+///   they cannot refuse, since they return no outcome and no error.
+/// - `stops`: the driver's own stop, which keeps the driver's reason.
+/// - `refused`: takes a request, and refuses it `Stopped` with [`POISONED`].
+/// - `error`: returns the error of a stopped engine.
+/// - `nothing`: finds the engine stopped, and has nothing to do or to give.
+const CALLS: &[(&str, &str)] = &[
+    ("open", "made"),
+    ("from_core", "made"),
+    ("state", "reads"),
+    ("core", "reads"),
+    ("hooks", "reads"),
+    ("partition", "reads"),
+    ("assigned", "reads"),
+    ("durable", "reads"),
+    ("now", "reads"),
+    ("is_stopped", "reads"),
+    ("stop_reason", "reads"),
+    ("taken", "reads"),
+    ("can_accept", "reads"),
+    ("is_appending", "reads"),
+    ("wait_ends_on_bell", "reads"),
+    ("is_gathering", "reads"),
+    ("is_idle", "reads"),
+    ("next_timer", "reads"),
+    ("stats", "reads"),
+    ("held", "reads"),
+    ("halt", "stops"),
+    ("step_down", "stops"),
+    ("command", "refused"),
+    ("query", "refused"),
+    ("signal", "refused"),
+    ("subscribe", "refused"),
+    ("subscribe_after", "refused"),
+    ("unsubscribe", "refused"),
+    ("close", "error"),
+    ("reader", "error"),
+    ("set_time", "nothing"),
+    ("wait", "nothing"),
+    ("stop_gathering", "nothing"),
+    ("drop_subscription", "nothing"),
+    ("cut_subscription", "nothing"),
+    ("take_catch_up", "nothing"),
+    ("caught_up", "nothing"),
+    ("end_subscriptions", "nothing"),
+    ("tick", "nothing"),
+    ("next_outcome", "nothing"),
+];
+
+/// Makes every call a driver can make on `e`, in which the application has
+/// panicked and which its driver has not halted, and checks what
+/// [`CALLS`] says of each. Returns what came out of the engine first.
+fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)> {
+    let a = Caller::key(b"a");
+    // refused
+    e.command(10, &a, None, 1);
+    e.query(11, &a, None, &0);
+    e.signal(12, b"a", Bytes::from_static(b"s"));
+    e.subscribe(13, b"a");
+    e.subscribe_after(14, b"a", Lsn(0));
+    e.unsubscribe(15, b"a");
+    assert!(!e.tick());
+    let out = drain(e);
+    for token in 10..=15 {
+        let given = answers(&out, token);
+        assert_eq!(given.len(), 1, "request {token}: {out:?}");
+        let refusal = given[0]
+            .refusal()
+            .unwrap_or_else(|| panic!("request {token} was not refused: {out:?}"));
+        assert_eq!(refusal.code, RefusalCode::Stopped, "request {token}");
+        assert_eq!(refusal.detail, POISONED, "request {token}");
+    }
+    assert!(e.is_stopped());
+    assert_eq!(e.stop_reason(), Some(POISONED));
+    // error
+    assert!(matches!(e.close(), Err(LogError::Stopped)));
+    assert!(matches!(e.reader(), Err(LogError::Stopped)));
+    // nothing
+    let now = e.now();
+    e.set_time(now);
+    e.wait(Duration::ZERO);
+    e.stop_gathering();
+    assert!(!e.drop_subscription(&13, b"a"));
+    assert!(!e.cut_subscription(&13, b"a"));
+    assert!(e.take_catch_up().is_none());
+    e.caught_up(1, Lsn(0), CaughtUp::Done);
+    e.end_subscriptions(Refusal::new(RefusalCode::ShuttingDown, "over"));
+    assert!(!e.tick());
+    assert!(drain(e).is_empty());
+    assert!(e.is_idle());
+    assert!(e.next_timer().is_none());
+    out
+}
+
+#[test]
+fn every_public_function_of_the_engine_is_accounted_for() {
+    let source = include_str!("../src/engine.rs");
+    // The functions of the engine itself: from its first one on.
+    let mut found: Vec<&str> = source
+        .lines()
+        .skip_while(|line| !line.starts_with("    pub fn open("))
+        .filter_map(|line| line.strip_prefix("    pub fn "))
+        .filter_map(|rest| rest.split(['(', '<']).next())
+        .collect();
+    let mut listed: Vec<&str> = CALLS.iter().map(|(name, _)| *name).collect();
+    found.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        found, listed,
+        "say in CALLS what the function does once the engine is poisoned, and call it in \
+         every_later_call_is_refused"
+    );
+}
+
+#[test]
+fn after_a_panic_in_apply_every_later_call_is_refused_by_name() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, 5);
+    let first = settle(&mut e);
+    assert!(matches!(
+        answers(&first, 1).as_slice(),
+        [Outcome::Accepted { .. }]
+    ));
+    let (state, durable) = (*e.state(), e.durable());
+
+    let said = panic_of(|| e.command(2, &a, None, HALF));
+    assert_eq!(said, "twenty-three cannot be applied");
+    // The state holds the first of the record's two facts and not the
+    // second: nothing may be decided on it, and no answer given from it.
+    assert_eq!(*e.state(), state + 1);
+
+    let out = every_later_call_is_refused(&mut e);
+    // The token of the request that panicked went with the panic.
+    assert!(answers(&out, 2).is_empty(), "{out:?}");
+    assert_eq!(*e.state(), state + 1);
+    // Nothing of the record, and nothing decided after it, reached the log.
+    let again = open(&log, ());
+    assert_eq!((*again.state(), again.assigned()), (state, durable));
+}
+
+#[test]
+fn after_a_panic_in_decide_every_later_call_is_refused_by_name() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, 5);
+    settle(&mut e);
+    let (state, durable) = (*e.state(), e.durable());
+
+    let said = panic_of(|| e.command(2, &a, None, UNDECIDED));
+    assert_eq!(said, "thirteen cannot be decided");
+
+    let out = every_later_call_is_refused(&mut e);
+    assert!(answers(&out, 2).is_empty(), "{out:?}");
+    let again = open(&log, ());
+    assert_eq!((*again.state(), again.assigned()), (state, durable));
+}
+
+#[test]
+fn after_a_panic_in_a_hook_every_later_call_is_refused_by_name() {
+    let log = MemLog::new();
+    let mut e = open(&log, Grudge);
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, UNWELCOME);
+    // The hook runs on the tick that finds the record durable.
+    let said = panic_of(|| {
+        settle(&mut e);
+    });
+    assert_eq!(said, "thirty-one is not welcome");
+
+    let out = every_later_call_is_refused(&mut e);
+    // The record was durable before the hook ran, so its command keeps the
+    // one answer it had: accepted.
+    assert!(
+        matches!(answers(&out, 1).as_slice(), [Outcome::Accepted { .. }]),
+        "{out:?}"
+    );
+    let again = open(&log, ());
+    assert_eq!(*again.state(), UNWELCOME);
+}
+
+#[test]
+fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, 5);
+    settle(&mut e);
+
+    // The engine takes the panic itself: its driver sees none.
+    e.query(2, &a, None, &UNANSWERED);
+    let out = settle(&mut e);
+    let given = answers(&out, 2);
+    assert_eq!(given.len(), 1, "{out:?}");
+    let refusal = given[0].refusal().expect("the query is refused");
+    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
+    assert!(
+        refusal.detail.contains("seventeen cannot be answered"),
+        "{refusal:?}"
+    );
+    assert!(!e.is_stopped());
+
+    // A query has the state to read only, so nothing was left half done,
+    // and the engine decides and answers as before.
+    e.command(3, &a, None, 2);
+    e.query(4, &a, None, &1);
+    let out = settle(&mut e);
+    assert!(
+        matches!(answers(&out, 3).as_slice(), [Outcome::Accepted { .. }]),
+        "{out:?}"
+    );
+    assert!(
+        matches!(
+            answers(&out, 4).as_slice(),
+            [Outcome::Answer { answer: 8, .. }]
+        ),
+        "{out:?}"
+    );
+}

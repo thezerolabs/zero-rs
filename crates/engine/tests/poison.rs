@@ -234,6 +234,10 @@ fn a_copy_that_holds_half_a_record_is_not_applied_to_saved_or_copied() {
     assert!(bytes.is_empty());
     assert!(matches!(core.duplicate(), Err(EngineError::Poisoned)));
     assert_eq!(EngineError::Poisoned.to_string(), POISONED);
+    // And no engine is opened from it.
+    let opened: Result<E, EngineError> =
+        Engine::from_core(core, (), Box::new(log.reopen()), EngineConfig::default());
+    assert!(matches!(opened, Err(EngineError::Poisoned)));
 }
 
 /// Snapshots, with the position each was taken at.
