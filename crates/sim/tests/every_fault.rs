@@ -16,8 +16,9 @@
 //!
 //! Some faults are out of the set that is on by default, because a rule
 //! breaks or a start is refused under them today. Each test says which and
-//! why. `ZR_SIM_ALSO` turns such faults on as well, and `ZR_SIM_ONLY` runs
-//! with the named faults and no others; both take the names of the fields
+//! why. `ZR_SIM_ALSO` turns such faults on as well, `ZR_SIM_ONLY` runs
+//! with the named faults and no others, and `ZR_SIM_NOT` turns the named
+//! faults off; all three take the names of the fields
 //! of `Faults`, separated by commas, and four names more: `unpadded` (one
 //! node: the log does not pad its appends), `released` (one node:
 //! directory syncs and removals fail also where the log is released behind
@@ -38,6 +39,7 @@ use zero_rs_sim::{ClusterConfig, ClusterPlan, NetFaults, run_cluster};
 const SEEDS_OF_ONE: u64 = 240;
 const SEEDS_OF_THREE: u64 = 16;
 const SEEDS_OF_FIVE: u64 = 8;
+const SEEDS_OF_ONE_KIND_MORE: u64 = 60;
 /// The steps of each seed unless `ZR_SIM_STEPS` says otherwise.
 const STEPS_OF_ONE: u64 = 300;
 const STEPS_OF_A_GROUP: u64 = 3000;
@@ -52,13 +54,16 @@ fn names(var: &str, name: &str) -> Option<bool> {
 /// Whether the faults were chosen by hand: the counts of a run are not
 /// held to anything then.
 fn chosen() -> bool {
-    std::env::var("ZR_SIM_ONLY").is_ok()
+    std::env::var("ZR_SIM_ONLY").is_ok() || std::env::var("ZR_SIM_NOT").is_ok()
 }
 
-/// Whether the fault `name` is on: with `ZR_SIM_ONLY`, if it is named
-/// there, and without, if it is in the default set or `ZR_SIM_ALSO` names
-/// it.
+/// Whether the fault `name` is on: never if `ZR_SIM_NOT` names it; with
+/// `ZR_SIM_ONLY`, if it is named there; and without, if it is in the
+/// default set or `ZR_SIM_ALSO` names it.
 fn on(name: &str, by_default: bool) -> bool {
+    if names("ZR_SIM_NOT", name) == Some(true) {
+        return false;
+    }
     match names("ZR_SIM_ONLY", name) {
         Some(named) => named,
         None => by_default || names("ZR_SIM_ALSO", name) == Some(true),
@@ -298,9 +303,21 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 /// The faults of the disks of the replicas that may be damaged, at most f
 /// of them, on top of the group's: writes torn by blocks of 4 KiB, resizes
 /// that fail, and, where the logs are kept whole (`kept`), bits that rot.
+/// A replica whose disk refuses a call stops and starts again, and the
+/// group goes on without it meanwhile.
 ///
 /// Out of the default set (DX16023):
 ///
+/// - `create_fail`, `rename_fail`, `remove_fail`, `read_fail` and `full`:
+///   each alone breaks no rule in thousands of seeds, and with the five
+///   together one group of three in 10,000 does not settle: a replica is
+///   left a backup with damaged batches above the head of every other
+///   replica, which no one can repair for it and it does not drop.
+/// - `dir_sync_fail`: a replica whose directory sync failed and whose
+///   process then starts again with the cache as it was acts on changes to
+///   the directory that the failed sync left in doubt. A later crash of
+///   the machine keeps some of them and not others, and the replica finds
+///   batches that do not follow each other and does not start.
 /// - `released`: where logs are released behind snapshots, nothing rots.
 ///   Rot can take a snapshot, and a replica that released its log and
 ///   finds no snapshot whole has nothing to start from and does not ask a
@@ -309,10 +326,6 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 ///   replica whose disk lost a write it reported durable can find a log
 ///   that ends before the commit point its superblock records, or batches
 ///   that do not follow each other, and then does not start.
-/// - `dir_sync_fail`, `create_fail`, `rename_fail`, `remove_fail`,
-///   `read_fail` and `full`: what stands in for a standby beside each
-///   simulated replica takes a call of its snapshot store or a read of the
-///   log that fails for a rule that broke.
 fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
     let kept_or_asked = kept || on("released", false);
     Faults {
@@ -325,30 +338,60 @@ fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
         rot: when("rot", kept_or_asked, (1, 2000)),
         lost_write: when("lost_write", false, (1, 300)),
         misdirected_write: when("misdirected_write", false, (1, 300)),
-        dir_sync_fail: when("dir_sync_fail", false, (1, 200)),
         create_fail: when("create_fail", false, (1, 200)),
         rename_fail: when("rename_fail", false, (1, 100)),
         remove_fail: when("remove_fail", false, (1, 200)),
         read_fail: when("read_fail", false, (1, 400)),
         full: when("full", false, (1, 2000)),
+        dir_sync_fail: when("dir_sync_fail", false, (1, 200)),
         ..base
     }
 }
 
-/// Runs the groups of `replicas` and says what they met.
-fn groups(replicas: u16, base: u64, seeds: u64) {
+/// One kind of call more that the disk of a damaged replica refuses, a
+/// different kind on each seed: creations, renamings, removals, reads, or
+/// the disk fills up.
+fn refusing_one_kind_more(seed: u64, base: Faults) -> Faults {
+    match seed % 5 {
+        0 => Faults {
+            create_fail: (1, 200),
+            ..base
+        },
+        1 => Faults {
+            rename_fail: (1, 100),
+            ..base
+        },
+        2 => Faults {
+            remove_fail: (1, 200),
+            ..base
+        },
+        3 => Faults {
+            read_fail: (1, 400),
+            ..base
+        },
+        _ => Faults {
+            full: (1, 2000),
+            ..base
+        },
+    }
+}
+
+/// Runs the groups of `replicas` and says what they met. With `one_more`,
+/// the disks of the damaged replicas refuse one kind of call more.
+fn groups(replicas: u16, base: u64, seeds: u64, one_more: bool) {
     let all = soak_seeds(base, seeds);
     let count = all.len() as u64;
     let steps = soak_steps(STEPS_OF_A_GROUP);
     let runs = each(all, |seed| {
         let cfg = group(seed, replicas);
+        let mut damaged = faults_of_a_damaged_replica(keeps_its_logs(seed), cfg.disk.clone());
+        if one_more {
+            damaged = refusing_one_kind_more(seed, damaged);
+        }
         let plan = ClusterPlan {
             steps,
             damage_snapshot: when("damage_snapshot", false, (1, 300)),
-            damaged_disk: Some(faults_of_a_damaged_replica(
-                keeps_its_logs(seed),
-                cfg.disk.clone(),
-            )),
+            damaged_disk: Some(damaged),
             ..ClusterPlan::default()
         };
         match run_cluster(cfg, &plan) {
@@ -363,6 +406,7 @@ fn groups(replicas: u16, base: u64, seeds: u64) {
                 r.snapshots_damaged,
                 r.disk_damage,
                 r.disk_refusals,
+                r.keeper_stops,
                 r.installed,
                 r.repaired,
                 r.view_changes,
@@ -392,6 +436,7 @@ fn groups(replicas: u16, base: u64, seeds: u64) {
         snapshots_damaged,
         disk_damage,
         disk_refusals,
+        keeper_stops,
         installed,
         repaired,
         view_changes,
@@ -403,7 +448,7 @@ fn groups(replicas: u16, base: u64, seeds: u64) {
         "  {crashes} crashes, {kills} kills, {disks_lost} disks lost, {corruptions} bytes of batches flipped, {io_failures} writes and syncs failed, {snapshots_damaged} snapshot files damaged"
     );
     println!(
-        "  the disks damaged what they held {disk_damage} times and refused {disk_refusals} other calls; {repaired} batches repaired, {installed} snapshots installed"
+        "  the disks damaged what they held {disk_damage} times and refused {disk_refusals} other calls, {keeper_stops} of them stopped a replica beside its log; {repaired} batches repaired, {installed} snapshots installed"
     );
     if one_seed() || chosen() {
         return;
@@ -412,17 +457,33 @@ fn groups(replicas: u16, base: u64, seeds: u64) {
         ("writes acknowledged", writes),
         ("crashes", crashes),
         ("times a disk damaged what it held", disk_damage),
+        ("calls a disk refused", disk_refusals),
     ] {
         assert!(n > 0, "the groups met no {what}");
     }
+    assert!(
+        !one_more || keeper_stops > 0,
+        "no refused call stopped a replica beside its log"
+    );
 }
 
 #[test]
-fn a_group_of_three_keeps_every_rule_while_disks_tear_and_those_of_some_replicas_rot_and_lie() {
-    groups(3, 33_000_000, SEEDS_OF_THREE);
+fn a_group_of_three_keeps_every_rule_while_disks_tear_and_some_rot_and_refuse_calls() {
+    groups(3, 33_000_000, SEEDS_OF_THREE, false);
 }
 
 #[test]
-fn a_group_of_five_keeps_every_rule_while_disks_tear_and_those_of_some_replicas_rot_and_lie() {
-    groups(5, 35_000_000, SEEDS_OF_FIVE);
+fn a_group_of_five_keeps_every_rule_while_disks_tear_and_some_rot_and_refuse_calls() {
+    groups(5, 35_000_000, SEEDS_OF_FIVE, false);
+}
+
+/// Groups of three again, and on each seed the disks of the damaged
+/// replicas refuse one kind of call more: creations, renamings, removals,
+/// reads, or the disk fills up. One kind at a time breaks no rule; the
+/// five together are out of the default set, as said above. A replica
+/// whose disk refuses a call to what stands beside its log has to stop and
+/// start again with no rule broken (DX16024), and some here do.
+#[test]
+fn groups_of_three_keep_every_rule_when_a_disk_refuses_one_kind_of_call_more() {
+    groups(3, 33_000_000, SEEDS_OF_ONE_KIND_MORE, true);
 }

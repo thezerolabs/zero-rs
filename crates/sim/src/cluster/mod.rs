@@ -48,7 +48,7 @@ use crate::net::{NetFaults, NetStats, SimNet};
 use crate::snapshots::SnapshotFiles;
 use history::{Batch, History, Read, Write, payload};
 pub use history::{ClusterRule, ClusterViolation};
-use keeper::Keeper;
+use keeper::{Keeper, Stop};
 use served::Served;
 pub use served::ServedCounts;
 pub use store::{
@@ -376,6 +376,10 @@ pub struct ClusterReport {
     /// read, a directory sync, a creation, a rename, a removal or a resize
     /// that failed, and a call that found the disk full.
     pub disk_refusals: u64,
+    /// Keepers that stopped because the disk refused a call of theirs, in
+    /// a group that serves no application. The replica's machine starts
+    /// again each time, and no rule is broken.
+    pub keeper_stops: u64,
     /// Transfers started again or given up.
     pub transfers_restarted: u64,
     /// Disks lost whole.
@@ -900,13 +904,31 @@ impl ClusterWorld {
         let Some(keeper) = node.keeper.as_mut() else {
             return;
         };
-        if let Err(e) = keeper.turn(now, r, out) {
-            node.keeper = None;
-            history.broke(
-                ClusterRule::Recovery,
-                format!("the keeper of replica {i} cannot go on: {e}"),
-            );
+        match keeper.turn(now, r, out) {
+            Ok(()) => {}
+            Err(Stop::Broken(e)) => {
+                node.keeper = None;
+                history.broke(
+                    ClusterRule::Recovery,
+                    format!("the keeper of replica {i} cannot go on: {e}"),
+                );
+            }
+            Err(Stop::Refused(e)) => self.keeper_refused(i, t, e),
         }
+    }
+
+    /// The disk refused a call of replica `i`'s keeper at time `t`. The
+    /// keeper is gone, nothing more of the log is released, and the
+    /// machine starts again shortly, as after a start that failed on a
+    /// write: what the refused call left in doubt is settled by the crash
+    /// before anything is read back. No choice of the seed is made here.
+    fn keeper_refused(&mut self, i: usize, t: Nanos, e: String) {
+        let node = &mut self.nodes[i];
+        node.keeper = None;
+        node.crash_first = true;
+        node.restart_at = Some(t + 5 * MS);
+        self.report.keeper_stops += 1;
+        self.note(|| format!("replica {i}: its keeper stopped, the disk refused a call: {e}"));
     }
 
     /// Carries out what replica `i` asked for, in order.
@@ -1106,10 +1128,11 @@ impl ClusterWorld {
                             );
                             match keeper {
                                 Ok(keeper) => node.keeper = Some(keeper),
-                                Err(e) => self.history.broke(
+                                Err(Stop::Broken(e)) => self.history.broke(
                                     ClusterRule::Recovery,
                                     format!("replica {i} could not start its keeper: {e}"),
                                 ),
+                                Err(Stop::Refused(e)) => self.keeper_refused(i, self.now, e),
                             }
                         }
                         self.note(|| {
@@ -1170,15 +1193,20 @@ impl ClusterWorld {
     pub fn lose_disk(&mut self, i: usize) {
         self.crash(i);
         let disk = &self.nodes[i].disk;
-        for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
-            disk.fail_next_writes_in(dir, 0);
-            disk.fail_next_syncs_in(dir, 0);
-            let dir = disk.dir(dir);
-            for name in dir.list().unwrap_or_default() {
-                let _ = dir.remove(&name);
+        // Cleared with the disk's faults held off: a removal or a directory
+        // sync that failed here would leave half a disk, which is not what
+        // a replaced disk is.
+        disk.undisturbed(|| {
+            for dir in [CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR] {
+                disk.fail_next_writes_in(dir, 0);
+                disk.fail_next_syncs_in(dir, 0);
+                let dir = disk.dir(dir);
+                for name in dir.list().unwrap_or_default() {
+                    let _ = dir.remove(&name);
+                }
+                let _ = dir.sync();
             }
-            let _ = dir.sync();
-        }
+        });
         if let Some(s) = self.served.as_mut() {
             s.lost_disk(i);
         }

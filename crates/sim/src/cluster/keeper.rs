@@ -15,10 +15,16 @@
 //! and a keeper that starts from it checks every byte. Once the group has
 //! settled, every keeper and every snapshot on every disk must hold what the
 //! settled log gives.
+//!
+//! A keeper stops in one of two ways ([`Stop`]). A call the disk refused,
+//! a read, a creation or a directory sync that failed, breaks no rule: the
+//! keeper stops and its replica's machine starts again, as it does after a
+//! write of the replica's own that failed. What a keeper read or restored
+//! that does not hold together is a rule that broke.
 
 use zr_base::crc::crc32c;
 use zr_cluster::{Bounded, OpenReader, Output, ReadPoint, Replica};
-use zr_core::{LogError, LogReader, Lsn, Nanos, SnapshotStore};
+use zr_core::{LogError, LogReader, Lsn, Nanos, SnapshotStore, StoreError};
 
 use crate::snapshots::SnapshotFiles;
 
@@ -26,6 +32,44 @@ use crate::snapshots::SnapshotFiles;
 pub(crate) const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
 /// The most records a keeper reads at each turn.
 const TURN: usize = 256;
+
+/// Why a keeper cannot go on.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// The disk refused a call. Nothing the keeper holds is wrong.
+    Refused(String),
+    /// What it read or restored does not hold together.
+    Broken(String),
+}
+
+impl Stop {
+    /// A call of the snapshot store that failed while the keeper was doing
+    /// `what`, or at its start if `what` is empty.
+    fn store(what: &str, e: StoreError) -> Stop {
+        let said = said(what, &e);
+        match e {
+            StoreError::Io(_) => Stop::Refused(said),
+            _ => Stop::Broken(said),
+        }
+    }
+
+    /// A call of the log that failed, likewise.
+    fn log(what: &str, e: LogError) -> Stop {
+        let said = said(what, &e);
+        match e {
+            LogError::Io(_) => Stop::Refused(said),
+            _ => Stop::Broken(said),
+        }
+    }
+}
+
+fn said(what: &str, e: &dyn std::fmt::Display) -> String {
+    if what.is_empty() {
+        e.to_string()
+    } else {
+        format!("{what}: {e}")
+    }
+}
 
 /// The digest of the log up to `lsn`, whose record is `record`, from the
 /// digest of the log up to the position before it.
@@ -89,10 +133,10 @@ impl Keeper {
         files: SnapshotFiles,
         every: u64,
         pad: usize,
-    ) -> Result<Keeper, String> {
+    ) -> Result<Keeper, Stop> {
         let point = ReadPoint::new();
-        let reader = Bounded::new((open)().map_err(|e| e.to_string())?, point.clone());
-        let store = files.open().map_err(|e| e.to_string())?;
+        let reader = Bounded::new((open)().map_err(|e| Stop::log("", e))?, point.clone());
+        let store = files.open().map_err(|e| Stop::store("", e))?;
         let mut keeper = Keeper {
             point,
             open,
@@ -118,12 +162,14 @@ impl Keeper {
     /// Starts again from the newest snapshot on the disk, or from the start
     /// of the log if there is none. The store is opened again, so that it
     /// knows of a snapshot installed from a peer.
-    fn restore(&mut self) -> Result<(), String> {
-        let mut store = self.files.open().map_err(|e| e.to_string())?;
-        let (at, digest) = match store.latest().map_err(|e| e.to_string())? {
+    fn restore(&mut self) -> Result<(), Stop> {
+        let mut store = self.files.open().map_err(|e| Stop::store("", e))?;
+        let (at, digest) = match store.latest().map_err(|e| Stop::store("", e))? {
             Some((lsn, bytes)) => {
                 let digest = digest_of(lsn, &bytes, self.pad).ok_or_else(|| {
-                    format!("the snapshot at {lsn} does not hold what a keeper saves")
+                    Stop::Broken(format!(
+                        "the snapshot at {lsn} does not hold what a keeper saves"
+                    ))
                 })?;
                 (lsn, digest)
             }
@@ -131,7 +177,7 @@ impl Keeper {
         };
         self.store = store;
         self.reader = Bounded::new(
-            (self.open)().map_err(|e| e.to_string())?,
+            (self.open)().map_err(|e| Stop::log("", e))?,
             self.point.clone(),
         );
         self.at = at;
@@ -146,23 +192,24 @@ impl Keeper {
     /// a snapshot if the log now starts past it, folds what it can read,
     /// has a batch it found damaged read back, saves a snapshot when one is
     /// due, and has the log released behind its older snapshot. Fails if
-    /// what it read or restored does not hold together.
+    /// the disk refused a call, or if what it read or restored does not
+    /// hold together.
     pub(crate) fn turn(
         &mut self,
         now: Nanos,
         replica: &mut Replica,
         out: &mut Vec<Output>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stop> {
         self.point.set_first(replica.base().next());
         self.point.set(replica.readable());
         if self.at < replica.base() {
             self.restore()?;
             if self.at < replica.base() {
-                return Err(format!(
+                return Err(Stop::Broken(format!(
                     "the log starts after {}, and the newest snapshot on the disk is at {}",
                     replica.base(),
                     self.at
-                ));
+                )));
             }
         }
         let (mut at, mut digest, mut gap) = (self.at, self.digest, None);
@@ -176,10 +223,13 @@ impl Keeper {
             Ok(())
         });
         if let Some(lsn) = gap {
-            return Err(format!("it was given position {lsn} after {at}"));
+            return Err(Stop::Broken(format!(
+                "it was given position {lsn} after {at}"
+            )));
         }
         if let Err(e) = read {
-            return Err(format!("it could not read the log after {at}: {e}"));
+            let what = format!("it could not read the log after {at}");
+            return Err(Stop::log(&what, e));
         }
         self.at = at;
         self.digest = digest;
@@ -188,9 +238,10 @@ impl Keeper {
         }
         if self.at.0 >= self.newest.0.saturating_add(self.every) {
             let bytes = snapshot(self.digest, self.at, self.pad);
+            let what = format!("it could not save a snapshot at {}", self.at);
             self.store
                 .save(self.at, &bytes)
-                .map_err(|e| format!("it could not save a snapshot at {}: {e}", self.at))?;
+                .map_err(|e| Stop::store(&what, e))?;
             self.older = self.newest;
             self.newest = self.at;
         }
