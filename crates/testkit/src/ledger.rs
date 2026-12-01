@@ -394,10 +394,12 @@ impl App for Ledger {
         let mut state = State::default();
         let mut at = 8;
         for _ in 0..u64_at(bytes, 0)? {
-            let len = u64_at(bytes, at)? as usize;
+            // A length past the end, however large, is damage (DX0873).
+            let len = usize::try_from(u64_at(bytes, at)?).unwrap_or(usize::MAX);
             at += 8;
-            let account = bytes
-                .get(at..at + len)
+            let account = at
+                .checked_add(len)
+                .and_then(|end| bytes.get(at..end))
                 .ok_or_else(|| CodecError::new("ends early"))?
                 .to_vec();
             at += len;
@@ -558,6 +560,20 @@ mod tests {
         assert!(Ledger.snapshot(&state, &mut bytes));
         assert_eq!(Ledger.restore(0, &bytes).unwrap(), state);
         assert!(Ledger.restore(0, &bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn a_snapshot_with_an_account_longer_than_it_is_refused() {
+        // From a damaged snapshot found by fuzzing: an account whose length
+        // is 2^64 - 1, which ran the reader's position past the end of the
+        // address space.
+        let mut bytes = vec![4, 0, 0, 0, 0, 0, 0, 0xff];
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&[0xff; 99]);
+        assert!(Ledger.restore(0, &bytes).is_err());
+        let mut bytes = 1u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(u64::MAX - 7).to_le_bytes());
+        assert!(Ledger.restore(0, &bytes).is_err());
     }
 
     #[test]
