@@ -41,6 +41,14 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **Nothing waits without a bound.** Every queue has a limit. A request that
   does not fit is refused `Overloaded`, with a hint of when to try again
   (fixed rule 7).
+- **The counters answer at once, however full a partition's queue is.**
+  `Handle::stats`, `Handle::stats_snapshot`, `GET /metrics` and `zr-ctl
+  stats` read what each partition and each edge last published, and queue
+  nothing (D448, D452). Each figure is exact as of some turn of its
+  partition or edge, but the figures are not read together atomically.
+  Whoever has had an answer from a partition reads counters that count its
+  request. An edge publishes at the end of each turn, so a refusal it writes
+  can reach its client a moment before its counters show it.
 - **A refusal is not held back, nor is the repeat of a durable command.** A
   refusal says nothing about the state, and the stored reply to a repeat
   whose first command is durable reveals nothing that is not. Both come out
@@ -69,6 +77,44 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **Sinks get every record at least once,** in order within a partition
   (D74). A sink that remembers its position, like `JsonlSink`, sees each
   record once.
+
+## Resuming a subscription
+
+- **A subscription made with a position resumes after it, with no gap and
+  nothing twice.** With `Handle::subscribe_after`, `after` on a zr1 or
+  WebSocket subscribe, or `?after=<partition>:<lsn>` or `Last-Event-ID` on
+  an event stream, it gets `Subscribed` with that position first, then every
+  item published for its key after the position, in log order and once each,
+  then the live items (D270, D271).
+- **Positions are per record.** The items one record publishes share its
+  position, so a resume after it gets none of them again. Signals are not in
+  the log and are not caught up on.
+- **The history is read on a follower thread,** never on the partition's
+  thread, and only once it is durable, under either durability.
+- **A position the key cannot resume after is refused.** One from another
+  partition than the key's, or one the partition has not reached, is refused
+  `BadMessage`. Past 4,096 catch-ups at once on a partition, a resume is
+  refused `Overloaded`. A catch-up counts as a subscription against the
+  bound on subscriptions.
+- **A catch-up does not hold the log back.** A resume after a position whose
+  records the log has released gets `Subscribed` and then, at once, `Lagged`
+  at the first position the log holds. If its history is released while it
+  is read, it ends with `Lagged` at the later of the last position it was
+  sent and the first the log holds.
+- **What is published during a catch-up is held for it, within bounds:** at
+  most 4,096 items for one subscriber and 64 MiB over all catch-ups of a
+  partition. Past either bound, or if it is still more than 64 items behind
+  after its history and three more passes, it ends with `Lagged` at the last
+  position it was sent. Nothing comes after `Lagged`; the subscriber resumes
+  after the last position it got, or reads the state and subscribes from its
+  position.
+- **A catch-up ends as a subscription does.** An unsubscribe during a
+  catch-up is answered after the last item handed out, and nothing comes
+  after `Unsubscribed`. A subscriber that goes stops its catch-up at the
+  follower's next round, and its subscription is let go. When the runtime
+  shuts down, a catch-up ends with `Ended` like any subscription, and an
+  item the follower was handing over at that moment is dropped rather than
+  delivered after `Ended`.
 
 ## Idempotency
 
@@ -101,14 +147,47 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
   and checked with two CRC-32C checksums, one over its header and one over
   its body.
 - **Damage is reported, never skipped.** Opening the log cuts off a torn
-  last batch quietly: it was never acknowledged. Any other damage makes the
-  open fail with the position at which it was found.
+  last batch quietly: it was never acknowledged. Any other damage in the
+  last segment, or in the header of any segment, makes the open fail with
+  the position at which it was found. Damage to a batch of an older segment
+  makes the read that reaches it fail the same way.
+- **Each segment starts where the one before it ends** (D481). Opening the
+  log reports a segment before the last that runs past where the last starts
+  or ends short of it, whatever their format, and a reader reports a segment
+  that runs past where the next starts when it reads through into it, as it
+  reports one that ends short.
+- **No record takes the last position there is, 2^64 − 1** (D475, D478).
+  A batch header that says otherwise is damage, an append that would need
+  such a batch is refused, and a partition whose log has reached 2^64 − 2
+  refuses every command with `Internal` and writes nothing.
 - What a torn write looks like rests on what disks and file systems
   provide: after a crash, each 512-byte sector a write touched holds the new
   bytes or the old ones, never a mixture. Segments are filled with zeros
   before use, and at every open the rest of the last segment is written with
   zeros again and synced. If that sync fails, the open fails, and the next
   open writes the zeros again, whatever the cache shows (D133).
+- **Each batch is the one that belongs in its place.** Each batch names the
+  chain hash of the batch before it, a hash of that batch's own chain hash,
+  view, position, number of records and body checksum, and the first batch
+  of a segment names what the segment's header names, the chain hash of the
+  last batch of the segment before (D291, D292). A batch whose checksums
+  pass and that does not continue the chain is damage, and is reported like
+  any other: a batch or a segment copied in from another log or from another
+  history of this one, or a batch rewritten in another view or to follow
+  another batch. Opening the log checks the chain through the last segment
+  and its link to the segment before; a read checks each batch it reads and
+  each boundary it crosses (D296).
+- What the chain does not do: it does not protect the very last batch
+  against a rewrite that keeps its checksums whole, since no batch after it
+  names it and a log on its own keeps its chain hash nowhere else; it covers
+  a batch's body only through the body's CRC-32C, so a change to the body
+  that keeps the same CRC-32C is not seen; and its key is public, so it
+  finds accidents and mixed-up data, not someone who sets out to forge a
+  log.
+- **Logs that zero-rs 0.2 wrote** open and are read as they are, by the
+  rules they were written under, with no chain to check. The first append
+  starts a segment of the new format, and from then on zero-rs 0.2 cannot
+  open the log. Until then every segment stays in format 1 (D293, D294).
 
 Three cases cannot be told apart from a torn write:
 
@@ -128,7 +207,185 @@ Three cases cannot be told apart from a torn write:
 Snapshots and view stores carry checksums of their own. The log is kept from
 the snapshot before the newest one, and never released past the slowest view
 or sink. A damaged newest snapshot can still be rebuilt from the one before
-it (D48).
+it (D48). In a replication group, a view or a sink that a snapshot from a
+peer skipped past is the exception: see Replication.
+
+## Storage I/O options
+
+- **Direct writes (Linux, opt-in).** With `StdOptions::direct_io` and
+  io_uring, a log on a file system that reports an alignment for direct
+  writes (`STATX_DIOALIGN`) pads each batch with zeros to that alignment, at
+  least 512 bytes, and writes it past the page cache as one write that is
+  its own sync (`RWF_DSYNC`). No append writes into a sector that holds
+  bytes of an earlier batch, so a write torn or scrambled by a crash can
+  cost only the batch being written, never one acknowledged before it. Zeros
+  still end the log. Padding costs less than one alignment per batch. Where
+  the file system reports no alignment, as tmpfs does, the log writes
+  through the page cache, as without the option. A log that has padded opens
+  only in this version or later (D401, D404). A direct write that fails,
+  or comes back short, stops the partition and is never made again, as any
+  failed write or sync does (D41).
+- **Shared full flushes (macOS, opt-in).** With
+  `StdOptions::shared_full_flush` and full syncs, the partitions of one
+  device that write at the same time share full flushes (`F_FULLFSYNC`). The
+  partition about to make a flush first waits, a quarter of a flush at most,
+  for those still writing or syncing and for those the last flush served, so
+  that one flush serves them all. A write is acknowledged only once a full
+  flush that began after its own `fsync` has succeeded. If a shared flush
+  fails, every partition that was waiting for it, or writing or syncing
+  while it was made, stops, and nothing it was waiting for is acknowledged
+  (D407, D413). Checked over 10,000 simulated seeds of four partitions
+  with failed flushes and crashes: no acknowledged record lost, none
+  acknowledged before it was durable (D408, D416). A full flush that
+  fails in another process is not seen, as without sharing.
+- **Appends held back for more commands (macOS, with shared full flushes).**
+  A partition whose log waits for full flushes that other partitions share
+  holds its next append back, when none is on its way, until its batch holds
+  as many commands as the last append carried or is full, or for a sixteenth
+  of the time an append takes, smoothed, at most: about 290 µs on an M1, and
+  62.5 ms at the very most. Nothing waits before the partition has timed an
+  append, after its clock went back, or in a shutdown, which writes what was
+  held back at once. Only the beginning of an append moves later: a command
+  is still acknowledged only once it is durable (D38), a failed write or
+  sync still stops the partition and is never made again (D41), and a
+  partition still has one append on its way at most. Without shared full
+  flushes, and on Linux, nothing waits (D419, D420).
+- **Waking (Linux).** A partition asleep in its log while a write is on its
+  way is woken by the first request that comes for it, through an eventfd
+  its ring watches, not when its sleep runs out (D406).
+  `RuntimeConfig::bell` turns this off.
+
+## Replication
+
+`zero-rs-cluster` keeps a partition's log on a group of 2f + 1 replicas, 3
+or 5, by Viewstamped Replication with protocol-aware recovery. A runtime
+built with `Builder::group` is one replica of every partition's group, and
+its nodes talk over the links it is given (D351). A runtime built without
+it runs one node, as before, and nothing in this section applies to it.
+
+- **A batch is committed once f + 1 replicas hold it durably in one view.**
+  Written, synced and intact; the primary's own copy counts only once
+  synced. A committed batch is in the log of every later primary (D312,
+  D314).
+- **Under `Durability::Strict`, the default, a command is acknowledged only
+  once the batch that holds it is committed.** Only a partition's primary
+  decides commands. It builds its engine from a copy of the partition that
+  has applied only what the group committed, so snapshots, views and sinks
+  never see what was decided and not committed (D340, D353). Under
+  `Durability::Relaxed` a caller can be told of a command that a change of
+  primary then loses, as one node's crash can lose it.
+- **An acknowledged command survives while at most f replicas are lost.**
+  Any number of replicas may crash, restart, be cut off or stall at once:
+  they lose only what was not synced, and nothing acknowledged depends on
+  that (D321).
+- **No replica votes twice in a view.** A replica writes each view it takes
+  part in to its superblock, and syncs it, before it says anything in that
+  view (D309). A view has at most one primary.
+- **A replica that cannot trust its superblock takes no part until it has
+  recovered.** It learns the group's view from f + 1 others, with a nonce,
+  and takes no part in choosing a primary until its log has followed that
+  view's primary (D310, D311).
+- **By default, queries need no clock.** The primary answers a query only
+  once its commit point covers everything its log held when the query
+  arrived, and f backups have answered a heartbeat sent after it arrived
+  (D318, D342). Commands and queries are linearizable however the clocks
+  drift; clocks decide only how soon a lost primary is noticed. Each query
+  costs a round trip to f backups (D384).
+- **Under `QueryMode::Lease`, a primary answers queries from what it holds
+  while f backups' leases last.** Each backup promises, in every answer to
+  its primary, to take no part in a view change for `lease_duration` (100 ms
+  by default); the primary counts on that until the time it sent what the
+  backup answered, plus `lease_duration`, minus `max_clock_drift` (10 ms by
+  default). Queries are linearizable while, over any `lease_duration` of one
+  replica's clock, every other replica's clock runs at least `lease_duration
+  - max_clock_drift` (about 5% fast or slow at the defaults), and while no
+  process pauses longer than `max_clock_drift` between reading its clock and
+  answering. A replica that starts takes no part in a view change for
+  `lease_duration` (D381 to D383).
+- **A group's replicas keep time by the runtime's clock:** the operating
+  system's monotonic clock, unless `Builder::clock` replaces it. A clock
+  given there must be monotonic, and under `QueryMode::Lease` it must keep
+  within `max_clock_drift` as the operating system's must (D388).
+- **A replica that is not the primary refuses with `NotLeader`** (code 13),
+  naming the primary when it knows it (D302, D304). When a primary
+  leaves its view, whatever it took and had not reported committed is
+  refused `NotLeader`, naming the next primary when it is known, or
+  `Stopped`: its outcome is unknown, and a command sent again with its
+  idempotency key to the next primary is carried out at most once (D341,
+  D42). Its subscriptions end with the same refusal, and nothing reaches a
+  subscriber after it (D358).
+- **A client from before this version is never sent code 13.** It is sent
+  `Stopped` in its place, with the primary named in the detail (D360). A
+  client of this version says on every connection that it reads code 13,
+  with a ping that servers of 0.2 answer as any other (D391).
+- **A replica whose application panics leaves its group.** It refuses every
+  request `Stopped` until it is restarted, and the group goes on without it,
+  as without any lost replica (D356).
+- **`TcpLinks` are neither encrypted nor authenticated;** `zero-rs-server`'s
+  `TlsLinks` are. `TcpLinks` are for a network the group trusts: whoever can
+  reach a node's peer address can send it messages as a replica (D351).
+  `TlsLinks` are for a network it does not trust: each connection is TLS 1.3
+  on which both ends prove, with a certificate from the group's own
+  authority, which replica they are, and each message must name as its
+  sender the replica its connection proved (D392 to D394). They do not
+  shut out a replica whose key is stolen, since no revocation is checked
+  (D399), nor keep someone who can reach a node's peer address from tying
+  up its connection slots for two seconds each (D397).
+
+### Damage to a replica's disk
+
+- **The superblock keeps the last generation written.** It is two copies
+  written in turn. A crash, or a write or sync that fails, never loses the
+  last generation whose write was synced, nor one an open gave out; an open
+  takes the newer whole copy. Damage to the newer copy gives the older one,
+  which cannot be told from a write that never finished. Damage to both is
+  reported, never guessed at (D300).
+- **A damaged batch is faulty, never taken for absent** (D315). A replica
+  finds damage when it starts and while it runs, by reading its log back
+  (D319).
+- **A faulty batch is repaired with a copy from a peer,** kept only if its
+  chain hash matches the one known for it: from the batch after it, from the
+  superblock's commit point, or from the primary's headers (D316).
+- **Nothing is truncated without proof that it was never committed.** A
+  replica truncates its log only at a batch shown to differ from the
+  primary's, and never at or below its commit point. A committed batch
+  damaged on up to f replicas is repaired from the others, never truncated.
+- **A primary holding a damaged batch that no peer has steps down**
+  (D322). Such a batch was never committed, and the group goes on without
+  it.
+- **A write or a sync that fails is not tried again.** The replica stops, as
+  a single node does (D41), and the group goes on without it (D350).
+
+### Releasing the log, and snapshots between replicas
+
+- **A replica releases only committed batches, and only behind a durable
+  snapshot of its standby.** It keeps its log from the snapshot before its
+  newest, and its superblock names where its log starts, with the chain hash
+  there, before any file of what it released is removed (D366).
+- **A replica that lost its disk, or was away while its peers released what
+  it lacks, comes back through a snapshot.** A peer sends its newest
+  snapshot at or below its commit point in chunks, each checked by its
+  CRC-32C as it comes; the whole file is checked before it is installed, and
+  the replica's log then continues from the chain hash the snapshot names
+  (D367, D368). Its standby starts again from it (D379).
+- **A damaged batch that every peer released is replaced by a peer's
+  snapshot,** not counted as lost (D370).
+- **In a runtime, the standby's snapshots drive the release.** A standby
+  takes one every `snapshot_every` records (100,000 by default), and its
+  replica releases behind the one before its newest, or less while a view or
+  a sink still needs more (D48); snapshots travel over the same links as the
+  other messages, in chunks of `snapshot_chunk` bytes (1 MiB by default)
+  (D379).
+- **A log does not fill for want of a snapshot.** A standby saves a snapshot
+  at every `snapshot_every` records it passes, however far behind the log it
+  is (D486); a group refuses a `max_batches` below twice `snapshot_every`,
+  so that at one record a batch a log has room for the records of the next
+  snapshot (D487); and a replica started again may release its log up to the
+  snapshot it kept before the one it starts from (D488). A view or a sink
+  that is behind can still hold a log until it is full (D48).
+- **A replica that cannot trust its superblock keeps every batch it
+  acknowledged after where its log starts,** including a first batch that
+  lost its header (D369).
 
 ## The gateway
 
@@ -138,9 +395,11 @@ it (D48).
 - **Blob requests pass the checks too** (D151). A store is checked as a
   command named `zr.blob.store`, a load as a query named `zr.blob.load`,
   each with the credential it came with.
-- **A blob's name works as a capability.** Blobs are not kept apart by
-  tenant: whoever knows a blob's name and passes the checks for
-  `zr.blob.load` can read it (D153).
+- **A blob's name works as a capability, unless blobs are kept apart by
+  tenant.** In the shared space, the default, whoever knows a blob's name
+  and passes the checks for `zr.blob.load` can read it (D153). A store
+  opened with `BlobScope::TenantKeyed` keeps each tenant's blobs apart: see
+  Blobs.
 - **A subscription keeps the key the client sent.** A check may change the
   key a subscription is routed by, as the tenant check does. The client
   still ends it with the key it sent, and its pushes name that key (D149).
@@ -150,15 +409,199 @@ it (D48).
   (gateway fixed rule 4), blob stores among them: storing the same bytes
   again holds them once, but each replay would write and read them again
   (D241). Over TLS on TCP, early data is off altogether (D103).
+- **A batch is answered message by message.** The messages of a
+  `MESSAGE_BATCH` are taken in order, each as if it had come in a frame of
+  its own: every limit and check applies to each one, early data among them,
+  so a command that is not safe to repeat is refused `TooEarly` on its own.
+  A message that is refused gets its own `Refused`, and the rest of the
+  batch goes on (D263). Only the checks that decide from nothing but the
+  credential and the time, such as token verification, may run once for the
+  messages that share the batch's credential, and each of them gets what
+  those checks decided (D262).
+- **A batch that breaks the protocol is not taken in part.** It ends the
+  connection with a `GOAWAY`, and none of its messages is taken (D257).
 - **Every parser is bounded,** in size, depth and time (gateway fixed rule
   5). Each message is limited too (D96), and so is each connection (D97).
+  The fuzz targets in `fuzz/`, run with `scripts/fuzz.sh`, hold each codec
+  and carrier to bounds on its allocations, on how often it is driven beyond
+  once for each byte it moves, and on the bytes it sends, all growing with
+  its input, and check that a closed connection holds none of the server's
+  memory budget (D459, D462, D463).
 - **A client that stops reading is closed, not buffered for** (gateway fixed
   rule 6). Each protocol bounds the output it holds for one connection.
+- **The counters are served only where the operator says.** `GET /metrics`
+  answers only on the HTTP, HTTPS or HTTP/3 listeners named in
+  `ServerConfig::metrics_listeners`, and there are none by default (D454).
+
+## The native protocol
+
+- **zr1 is still version 1.** A client that never sends a `MESSAGE_BATCH`
+  sees the protocol of zero-rs 0.2 byte for byte, and is never sent an
+  `OUTBOUND_BATCH`. Once a client has sent one, its replies and pushes may
+  come gathered in `OUTBOUND_BATCH` frames, in the order they would have
+  come one by one. A 0.2 server answers a `MESSAGE_BATCH` with a `GOAWAY`
+  (D256).
+- **A goodbye with a code the client does not know is taken as one,**
+  `Unknown` with its code, not as a broken protocol; a goodbye with code 0
+  is a broken protocol (D302).
+
+## Blobs
+
+### Blobs kept apart by tenant
+
+A blob store opened with `BlobScope::TenantKeyed` names each tenant's blobs
+in a space of its own. The tenant is the one the gateway's checks give a
+request; whatever tenant a client writes is cleared before the checks run,
+and a request no check gives a tenant to is the empty tenant's. Keying keeps
+apart only the tenants the checks tell apart.
+
+- **A tenant cannot read another tenant's blob, nor learn whether another
+  tenant holds some content, by asking for it.** A load of another tenant's
+  name, of a name made up, or of the SHA-256 of some content is answered
+  `NotFound`, exactly as for a blob that does not exist: the same status,
+  header fields and body over HTTP, the same refusal over the native
+  protocol. The answer is decided from the name alone, by a keyed tag
+  compared in constant time, before the store looks at the disk, so it takes
+  the same path whether or not anyone holds the blob. A name cannot be
+  forged without the secret, so every load that reaches the disk is of a
+  name the tenant got by storing the content, or was given. The same content
+  stored by two tenants is stored twice; storing it says nothing about the
+  other tenant's copy.
+- What keying does not hide:
+  - Within one tenant's space, as D153 says for the shared space, a member
+    of the tenant can learn whether some content is held already, by how
+    long a store of it takes, or because at the bound on staged uploads a
+    store of content held already is not refused.
+  - A name carries the content's length.
+  - The blob workers' queue, the disk and its cache are shared, so a tenant
+    can see how busy they are, though not what with.
+  - The bound on staged uploads is shared by all tenants: one tenant's
+    uploads can fill it, and then every tenant's new uploads are refused
+    with `Overloaded` until facts name them or they are swept. The refusal
+    does not say how many uploads are staged.
+  - Keying is about names, not encryption. Content is stored in plain form,
+    and each file's header holds the content's SHA-256, so whoever can read
+    the store's directory can read every blob and confirm a guess.
+  - Whoever holds the secret can compute every tenant's names.
+  - A tenant that is given another tenant's name can name it in a fact and
+    so keep it from being swept, though not read it.
+- **The secret is at least 16 bytes** (32 random bytes are advised) and is
+  never shown by `Debug`. Changing it changes every name: the blobs stored
+  under the old one stay on the disk but no name reaches them, and loads of
+  old names are `NotFound`. There is no rotation.
+
+### Uploads kept only once a committed fact names them
+
+Staging applies only when the application reports the blobs its facts name
+(`App::TRACKS_BLOBS`, with `App::blob_refs`) and the blob store stages (both
+`FileBlobStore` and `MemBlobStore` do). Otherwise every upload is kept for
+good, as before, and nothing is ever swept: an application that does not
+report its blobs never loses one. When uploads are staged:
+
+- **An upload is answered only once it is durable,** staged until an expiry:
+  `blob_ttl` (default 300 s) after the later of the clock's time and the
+  latest time any partition has stamped records with. Until it is swept it
+  reads like any other blob.
+- **The contract.** A committed fact that names a staged blob keeps it for
+  good if the fact's record is stamped at or before the blob's expiry and
+  the command was decided after the upload was answered. In practice: decide
+  the command within `blob_ttl` of the upload's answer. A clock that jumps
+  forward shortens that. `blob_refs` must name every blob a fact names, the
+  same way every time it is asked.
+- **A follower thread pins the blobs each committed fact names,** never the
+  partition. Pins are durable and idempotent, and the follower keeps a
+  durable checkpoint, so the log is never released past a fact whose blobs
+  are not pinned, and a restart pins again from the checkpoint.
+- **Every `sweep_every` (default 60 s) a blob worker removes,** a bounded
+  number at a time, the staged blobs whose expiry is before the horizon: a
+  time before which every record of every partition has had its blobs
+  pinned. A staged blob no fact names is therefore removed once its expiry
+  has passed and the pin followers have caught up past it: typically within
+  `sweep_every` of its expiry.
+- **A partition that has stopped holds every sweep back** until the runtime
+  is started again; staged uploads then accumulate.
+- **Staging is bounded** (by default 65,536 blobs and 16 GiB). An upload
+  that would pass the bound is refused without waiting, with `Overloaded`
+  and a hint of when to retry: 503 over HTTP, a 452 reply over SMTP. An
+  upload of content held already takes no room.
+- **Sweeps record durably how far they have removed blobs.** After a restart
+  no record is stamped earlier than that, whatever the clock says.
+- **If records were released from the log while nothing pinned them** (the
+  application did not report its blobs for a while, the runtime ran without
+  a blob store, or 0.2 ran on the same data), the next start that stages
+  keeps every staged blob for good, since any of them may be named by one of
+  those records.
+- **A fact that breaks the contract may find its blob gone.** The fact
+  stands; the follower counts it in `Health::missing_blobs` (the count is in
+  `/healthz`) and keeps the latest 16 in `Health::last_missing`. A fact that
+  names a blob never stored is counted the same way. A load of a swept blob
+  is `NotFound`.
+- **Blobs kept for good stay for ever:** nothing removes a pinned blob.
+
+### Stores written by zero-rs 0.2
+
+A store written by 0.2 and opened with the default configuration (shared
+naming) reads every blob it held, under the same names, and keeps them for
+good; uploads made after the application starts to report its blobs are
+staged, and a fact naming an old blob leaves it as it is. A store opened
+with tenant keying no longer reaches the blobs it held under shared names;
+there is no migration.
+
+This version adds files to the store's directory only when uploads are
+staged: `staged-*.blob`, `pinned-*.lsn` and `swept.time`. Opened by 0.2
+again, such a store reads every blob kept for good under a shared name as
+before; 0.2 does not see the staged blobs and leaves their files alone; and
+it reads blobs kept under tenant-keyed names as damaged, since their headers
+hold the content's SHA-256 and not the name. 0.2 neither pins nor sweeps,
+and may release the log past facts whose staged blobs this version had not
+pinned yet; when this version runs on the data again, it keeps every staged
+blob for good, so none of those is lost.
 
 ## What is not promised
 
-- **Partitions are not replicated.** zero-rs 0.2 is one node: a disk that
-  is lost takes its partitions' history with it.
+- **A runtime built without `Builder::group` is one node:** a disk that is
+  lost takes its partitions' history with it.
+- **Queries under `QueryMode::Lease` once the clocks drift beyond its bound,
+  or a process pauses longer than its margin.** A primary whose clock runs
+  slow enough may answer from a state the group has moved past; the
+  simulator shows it (D385). Nor is changing the mode of a running group
+  promised, other than by stopping it whole or keeping each replica down for
+  `lease_duration` before it starts under `Quorum` (D382).
+- **Damage to more than f replicas.** A batch damaged on every replica that
+  held it cannot be repaired. If more than f replicas cannot trust their
+  superblocks at once, the group may wait for good: there is no way yet for
+  an operator to tell it what to trust (D311).
+- **A node whose disk is lost whole must be started without `new_group`.**
+  Started with it, the node cannot be told from a new one: it is formatted
+  afresh, and the group may lose what it acknowledged (D354).
+- **A group has no blob store.** Every node refuses uploads and downloads
+  (D357).
+- **A group's membership is fixed.** Replicas cannot be added, removed, or
+  moved to other addresses while it runs.
+- **A group without snapshots keeps its whole log.** With `snapshot_every`
+  0, or an application that takes no snapshots, a replica keeps every batch
+  its group committed, up to `max_batches` (2^20 batches by default); once
+  its log is full, a primary refuses appends with `Overloaded` for good.
+  Such a node also cannot take a snapshot from a peer: in a group whose
+  other nodes release, it cannot come back once it is behind the first batch
+  they keep (D355, D379).
+- **A view or a sink is not rebuilt from a peer.** One whose position a
+  replica's log no longer reaches, on a node that lost its disk or after a
+  snapshot from a peer was installed past it, holds nothing back and is
+  reported failing, and a later start refuses it with `RuntimeError::Behind`
+  until the operator rebuilds it or removes it (D380).
+- **What a partition held as a single node is not carried into a group**
+  (D359).
+- **A snapshot damaged on disk after the log was released behind it.** The
+  replica finds the damage and does not use the snapshot, but a log released
+  up to a snapshot installed from a peer keeps nothing before it, and the
+  replica does not ask a peer for another: its standby cannot start until it
+  is given one (D376).
+- **An application without snapshots, or a runtime with `snapshot_every` 0,
+  may not keep a primary once its log is long.** Each new primary then
+  replays the whole log on the partition's thread before it serves, without
+  ticking its replica meanwhile; a replay that outlasts the election timeout
+  lets the others choose another primary, which does the same (D353).
 - **There are no transactions across partitions.** A command touches one
   partition, the one that owns its routing key.
 - **Latency figures are measurements, not promises.** They depend on the

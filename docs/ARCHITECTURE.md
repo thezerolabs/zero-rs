@@ -127,6 +127,27 @@ answer (D82). Sleeping and waking use a flag and a fence on both sides, so
 no wake-up is lost (D83). A panic in the application stops only its
 partition (D84).
 
+## Replication: `zero-rs-cluster`
+
+A runtime started with `Builder::group` is one node of a group of 2f + 1.
+Each of its partitions drives a `Replica` of `zero-rs-cluster`: Viewstamped
+Replication with protocol-aware recovery, as a state machine that does no
+I/O. The primary of the current view orders the batches its engine writes,
+and a batch is committed once f + 1 replicas hold it durably. A replica that
+cannot trust its superblock takes no part until it has followed its primary
+(D311).
+
+- A replica's log is a file per batch (`zr_store::batches`, D350), kept apart
+  from the partition's log as a single node, which a replica never reads
+  (D359).
+- Every replica keeps a standby, a copy of the partition fed only by
+  committed batches, which snapshots, views and sinks follow (D340, D353).
+  Its snapshots let the log go (D366, D379, D486), and go to a replica that
+  needs what its peers released (D367, D368).
+- Replicas talk through `PeerLinks`: in memory in tests, `TcpLinks`, or
+  `TlsLinks` with mutual TLS in the server (D351, D392).
+- Queries are answered through a quorum by default (D384).
+
 ## The gateway: `zero-rs-gateway`
 
 Every protocol turns what arrives into the same `Message`: a command,
@@ -265,7 +286,13 @@ Each one plugs into an interface that is already there: a check slot, an
   snapshots a replica falls back on read back intact, and that a stopped
   engine only refuses. It takes no component's word for durability: it
   reads the log below the engine. It found nine faults while it was
-  written (D115 to D118, D132, D133), and one more since (D172).
+  written (D115 to D118, D132, D133), and one more since (D172). It also runs
+  groups of replicas over a simulated network, with partitions, crashes,
+  lost disks and damaged snapshot chunks, and holds every replica's log and
+  every snapshot to the log the group committed (D374).
+- **`fuzz/`** holds twelve fuzz targets, for the protocol parsers, the log's
+  records, and the files of snapshots, blobs and views, in a workspace of
+  its own (D459).
 - **`zero-rs-testkit`** holds the sample ledger application, a log in
   memory and checks that any `Log`, snapshot store or view store must pass.
 - **`zero-rs-bench`** measures latency and throughput, and runs a sample
@@ -274,11 +301,12 @@ Each one plugs into an interface that is already there: a check slot, an
 ## The repository
 
 ```
-crates/     core base io wal store blob engine runtime gateway transport
-            wire client server sim testkit zero-rs (the facade)
+crates/     core base io wal store blob engine cluster runtime gateway
+            transport wire client server sim testkit zero-rs (the facade)
 protocols/  http h1 web hcodec h2 h3 mqtt smtp jmap
 ext/        auth tenancy seal sinks
 bench/      benchmarks and the sample server
+fuzz/       fuzz targets, a workspace of its own
 docs/       this file, GUARANTEES.md, DECISIONS.md, BENCHMARKS.md
 ```
 
