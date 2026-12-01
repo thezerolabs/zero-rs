@@ -81,6 +81,8 @@ pub enum FramePeek {
         body_len: u32,
         /// The CRC-32C of its body.
         body_crc: u32,
+        /// The zero bytes that follow its body: 0 in format 1.
+        pad: u32,
     },
 }
 
@@ -99,6 +101,7 @@ pub fn peek_frame(h: &[u8], v2: bool) -> FramePeek {
             parent: h.parent,
             body_len: h.body_len,
             body_crc: h.body_crc,
+            pad: h.pad,
         },
     }
 }
@@ -143,15 +146,20 @@ pub fn torn_header(h: &[u8], offset: u64, v2: bool) -> Option<(Option<u64>, Opti
 }
 
 /// A batch of format 2 holding `records`, the first at `first`, written in
-/// `view` after the batch whose chain hash is `parent`, as the log writes
-/// it through the page cache, with no padding after the body; and its own
-/// chain hash.
-pub fn encode_frame(first: u64, view: u64, parent: u64, records: &[&[u8]]) -> (Vec<u8>, u64) {
+/// `view` after the batch whose chain hash is `parent`, with `pad` zero
+/// bytes after its body, as the log writes it; and its own chain hash.
+pub fn encode_frame(
+    first: u64,
+    view: u64,
+    parent: u64,
+    records: &[&[u8]],
+    pad: u16,
+) -> (Vec<u8>, u64) {
     let mut batch = Records::new();
     for record in records {
         batch.push(record);
     }
     let mut out = Vec::new();
-    let hash = format::encode_frame(&mut out, Lsn(first), view, parent, &batch, 0);
+    let hash = format::encode_frame(&mut out, Lsn(first), view, parent, &batch, usize::from(pad));
     (out, hash)
 }

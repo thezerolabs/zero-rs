@@ -273,7 +273,10 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
     let len = h.len();
     let sound =
         h[..4] == FRAME_MAGIC[usize::from(v2)] && crc32c(&h[..len - 4]) == u32_at(h, len - 4);
+    // The high half of the flags of format 2 is the length of the padding
+    // after the body; the low half has no meaning yet, and must be zero.
     let flags = if v2 { u32_at(h, 40) } else { 0 };
+    let unknown = flags & 0xffff;
     // No batch runs past the last position there is.
     let fits = u64_at(h, 8).checked_add(u64::from(u32_at(h, 4))).is_some();
     let peeked = fuzzing::peek_frame(h, v2);
@@ -287,7 +290,7 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
             "a sound batch header refused: {why}"
         ),
         FramePeek::Wrong(why) => assert!(
-            sound && (u32_at(h, 4) == 0 || flags != 0 || !fits),
+            sound && (u32_at(h, 4) == 0 || unknown != 0 || !fits),
             "a batch header that keeps the rules refused: {why}"
         ),
         FramePeek::Header {
@@ -297,9 +300,10 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
             parent,
             body_len,
             body_crc,
+            pad,
         } => {
             assert!(
-                sound && *count != 0 && flags == 0 && fits,
+                sound && *count != 0 && unknown == 0 && fits,
                 "a batch header taken that breaks the rules"
             );
             let fields = if v2 {
@@ -310,6 +314,7 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
                     u64_at(h, 24),
                     u32_at(h, 32),
                     u32_at(h, 36),
+                    flags >> 16,
                 )
             } else {
                 (
@@ -319,10 +324,11 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
                     0,
                     u32_at(h, 16),
                     u32_at(h, 20),
+                    0,
                 )
             };
             assert_eq!(
-                (*first, *count, *view, *parent, *body_len, *body_crc),
+                (*first, *count, *view, *parent, *body_len, *body_crc, *pad),
                 fields
             );
         }
@@ -371,13 +377,16 @@ fn batch(input: &mut Input<'_>) {
     let first = input.u64() >> 1;
     let view = if v2 { input.u64() } else { 0 };
     let parent = if v2 { input.u64() } else { 0 };
+    // Zeros after the body, as a log written past the page cache leaves to
+    // end the batch on the device's alignment.
+    let pad = if v2 { input.u16() } else { 0 };
     let records: Vec<&[u8]> = (0..1 + input.byte() % 4).map(|_| input.piece()).collect();
     let (frame, hash) = if v2 {
-        fuzzing::encode_frame(first, view, parent, &records)
+        fuzzing::encode_frame(first, view, parent, &records, pad)
     } else {
         (frame_v1(first, &records), 0)
     };
-    let (header, body) = frame.split_at(fuzzing::frame_header_len(v2));
+    let (header, rest) = frame.split_at(fuzzing::frame_header_len(v2));
     let FramePeek::Header {
         first: at,
         count,
@@ -385,14 +394,17 @@ fn batch(input: &mut Input<'_>) {
         parent: p,
         body_len,
         body_crc,
+        pad: padded,
     } = peek(header, v2)
     else {
         panic!("a batch header written as the format says does not read");
     };
     assert_eq!(
-        (at, count, v, p),
-        (first, records.len() as u32, view, parent)
+        (at, count, v, p, padded),
+        (first, records.len() as u32, view, parent, u32::from(pad))
     );
+    let (body, padding) = rest.split_at(rest.len() - usize::from(pad));
+    assert!(padding.iter().all(|b| *b == 0), "padding that is not zeros");
     assert_eq!((body_len as usize, body_crc), (body.len(), crc32c(body)));
     if v2 {
         assert_eq!(hash, batch_chain_hash(parent, view, first, count, body_crc));
@@ -1382,11 +1394,14 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .u32(0)
             .build(),
     );
-    // Batch headers as read: whole, torn at a sector boundary three bytes
-    // in, and of format 1.
-    let (frame, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"]);
+    // Batch headers as read: whole, padded, torn at a sector boundary three
+    // bytes in, and of format 1.
+    let (frame, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"], 0);
     let header = &frame[..fuzzing::frame_header_len(true)];
     seeds.push(Script::new().byte(3).byte(1).u64(64).raw(header).build());
+    let (padded, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"], 450);
+    let padded = &padded[..fuzzing::frame_header_len(true)];
+    seeds.push(Script::new().byte(3).byte(1).u64(64).raw(padded).build());
     let mut torn = header.to_vec();
     torn[..3].fill(0);
     seeds.push(Script::new().byte(3).byte(1).u64(509).raw(&torn).build());
@@ -1403,6 +1418,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
                 .u64(2)
                 .u64(0)
                 .u64(0)
+                .u16(0)
                 .byte(1)
                 .piece(b"one")
                 .piece(b"two")
@@ -1418,6 +1434,7 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .u64(4)
             .u64(3)
             .u64(0xfeed_f00d_dead_beef)
+            .u16(0)
             .byte(0)
             .piece(&[8u8; 584])
             .u64(512)
@@ -1425,6 +1442,25 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .byte(40)
             .build(),
     );
+    // A batch padded to end on a sector, as written past the page cache,
+    // and one with the most padding there can be.
+    for pad in [512 - 48 - 4 - 3, u16::MAX] {
+        seeds.push(
+            Script::new()
+                .byte(4)
+                .byte(1)
+                .u64(9)
+                .u64(2)
+                .u64(0x0dd_ba11)
+                .u16(pad)
+                .byte(0)
+                .piece(b"one")
+                .u64(1024)
+                .byte(0)
+                .byte(40)
+                .build(),
+        );
+    }
     seeds.push(
         Script::new()
             .byte(4)
