@@ -6,6 +6,8 @@
 //! crates' own encoders where there is one, so that they follow the formats
 //! when those change. `fuzz/corpus/` holds what this wrote last.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 fn main() {
