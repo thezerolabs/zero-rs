@@ -41,7 +41,7 @@
 //!
 //! Releasing the log behind a snapshot, sending a snapshot to a replica that
 //! is too far behind, and leases for reads that skip the round trip are not
-//! part of this version (DX0517, DX0519).
+//! part of this version (DX0526).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
