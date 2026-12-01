@@ -1077,6 +1077,29 @@ fn a_goaway_ends_the_connection_and_says_why() {
 }
 
 #[test]
+fn a_goaway_with_a_code_from_a_newer_server_ends_the_connection_as_unknown() {
+    let (mut client, server) = connect(|mut peer| {
+        peer.message();
+        peer.raw(&[4, 0, 0, 0, frame::GOAWAY, 200, b'b', b'y']);
+        peer.close();
+    });
+    let error = client.command("deposit", "account-7", "100").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(
+        error.to_string(),
+        "the server closed the connection: Unknown: by"
+    );
+    assert_eq!(
+        wire(&error),
+        Some(&ClientError::GoneAway {
+            code: RefusalCode::Unknown,
+            detail: "by".into(),
+        })
+    );
+    server.done(client);
+}
+
+#[test]
 fn what_the_server_sent_before_a_goaway_is_still_received() {
     let (mut client, server) = connect(|mut peer| {
         for _ in 0..3 {
@@ -1199,10 +1222,9 @@ fn a_server_that_breaks_the_protocol_is_reported() {
             vec![2, 0, 0, 0, frame::OUTBOUND, 0xff],
         ),
         ("a pong longer than a ping may be", long_pong),
-        (
-            "a goodbye with a code nobody knows",
-            vec![2, 0, 0, 0, frame::GOAWAY, 200],
-        ),
+        // A code this version does not know is a goodbye all the same
+        // (DX0502), but 0 is no code at all.
+        ("a goodbye with no code", vec![2, 0, 0, 0, frame::GOAWAY, 0]),
         (
             "a goodbye whose text is not text",
             vec![3, 0, 0, 0, frame::GOAWAY, 1, 0xff],
