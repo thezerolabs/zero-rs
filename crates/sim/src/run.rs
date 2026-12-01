@@ -25,9 +25,10 @@ const SOUND_AFTER: u32 = 4;
 
 /// The fault settings of a disk that has stopped failing: what a crash does
 /// to unsynced writes and how long things take stay as they are, and no
-/// call, and no read, fails or finds the disk full by chance any more. Only the faults
-/// that strike by chance are switched off, the ones a plan cannot aim. A
-/// world without them is left as it is (DX16008).
+/// call, and no read, fails or finds the disk full by chance any more, and
+/// no write-and-sync hangs. Only the faults that strike by chance are
+/// switched off, the ones a plan cannot aim. A world without them is left
+/// as it is (DX16008).
 fn sound(faults: Faults) -> Faults {
     Faults {
         dir_sync_fail: (0, 1),
@@ -37,6 +38,7 @@ fn sound(faults: Faults) -> Faults {
         set_len_fail: (0, 1),
         full: (0, 1),
         read_fail: (0, 1),
+        hang: (0, 1),
         ..faults
     }
 }
@@ -319,11 +321,16 @@ where
             for (token, outcome) in world.advance(nanos) {
                 workload.outcome(token, &outcome);
             }
-            if world.engine().is_stopped() {
+            // A write-and-sync that hangs holds up whoever began it for
+            // good. It is left to hang as long as a stopped engine is left
+            // stopped, and then the machine is started again, which is the
+            // one thing that ends it (DX16019).
+            let hung = world.disk().hung() > 0;
+            if world.engine().is_stopped() || hung {
                 stopped_for += 1;
                 if stopped_for > plan.stopped_steps {
                     stopped_for = 0;
-                    let crash = rng.chance(1, 2);
+                    let crash = rng.chance(1, 2) || hung;
                     recover(world, plan, workload, &mut rng, crash, &mut checked)?;
                 }
             } else if rng.chance(plan.crash.0, plan.crash.1) {
@@ -344,6 +351,10 @@ where
         // chance from here on, and has room.
         world.disk().set_faults(sound(world.disk().faults()));
         make_room(world);
+        if world.disk().hung() > 0 {
+            // Nothing settles while a write-and-sync hangs.
+            recover(world, plan, workload, &mut rng, true, &mut checked)?;
+        }
         for _ in 0..TRIES {
             for (token, outcome) in world.settle() {
                 workload.outcome(token, &outcome);

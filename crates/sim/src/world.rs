@@ -182,6 +182,8 @@ fn struck(stats: &SimStats) -> Vec<(&'static str, u64)> {
             "synced write(s) put in another place",
             stats.misdirected_writes,
         ),
+        ("call(s) stalled", stats.stalls),
+        ("write-and-sync(s) hang", stats.hung_write_syncs),
     ]
 }
 
@@ -812,12 +814,18 @@ where
     /// whose last step failed is not waited for. Returns the outcomes
     /// released on the way.
     ///
-    /// Timers that are not due yet are not waited for.
+    /// Timers that are not due yet are not waited for. Neither is a
+    /// write-and-sync that hangs ([`SimDisk::hung`]): nothing settles while
+    /// one does, and only a crash ends it.
     pub fn settle(&mut self) -> Vec<(u64, Outcome<A>)> {
         let mut released = Vec::new();
         for _ in 0..SETTLE_STEPS {
             released.extend(self.step(self.cfg.step, Follow::All));
             if self.is_settled() {
+                return released;
+            }
+            if self.disk.hung() > 0 {
+                self.note("settle stopped: a write-and-sync hangs");
                 return released;
             }
         }

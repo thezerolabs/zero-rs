@@ -49,6 +49,10 @@
 //!   from the medium, or lie at another place of its file
 //!   ([`Faults::lost_write`], [`Faults::misdirected_write`]). The cache
 //!   shows it where it belongs until the machine crashes.
+//! * A synchronous call can stall ([`Faults::stall`]): the clock is later
+//!   when it returns, by as long as it took.
+//! * A write-and-sync can hang ([`Faults::hang`]): its write is in the
+//!   cache and it never completes, until a crash ends it.
 //! * After a crash every handle from before it is dead.
 //! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
 //!   cache: they report an alignment for direct writes. The disk counts,
@@ -81,6 +85,9 @@ use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
 /// The unit in which a write can be torn.
 const SECTOR: usize = 512;
+
+/// When a write-and-sync that hangs ends.
+const NEVER: Nanos = Nanos::MAX;
 
 /// The physical block of a drive that has larger ones than its sectors.
 const BLOCK: usize = 4096;
@@ -252,6 +259,34 @@ pub struct Faults {
     /// it is where it belongs: a batch that passes its checksum at a
     /// position that is not its own (DX16016).
     pub misdirected_write: (u64, u64),
+    /// The chance that a synchronous call takes its time: a read, a write,
+    /// a sync or a resize of a file, and a sync, a creation, a rename or a
+    /// removal in a directory. The call does what it does, and the clock is
+    /// later by a time drawn from [`Faults::stall_for`] when it returns:
+    /// whoever called it did nothing else meanwhile.
+    ///
+    /// It models a device or a file system that answers after seconds: a
+    /// flush behind a full journal, a sector the drive reads again and
+    /// again, a network disk that is throttled. It is there to find what
+    /// counts on such a call to return at once: a timer that fires late or
+    /// many at a time, and a replica that goes on believing it leads when
+    /// its peers have long since moved on (DX16018).
+    pub stall: (u64, u64),
+    /// How long a call that stalls takes, in nanoseconds, least and most.
+    pub stall_for: (Nanos, Nanos),
+    /// The chance that an asynchronous write-and-sync never completes. Its
+    /// write is in the cache, where reads see it, and nothing ever comes
+    /// back from [`File::poll_write_sync`]. Dropping the handle gives the
+    /// file up, a crash of the process leaves the write in the cache,
+    /// unsynced, and a crash of the machine treats it as any write that
+    /// was never synced.
+    ///
+    /// It models a request the device never answers: a controller that
+    /// hangs, a completion that is lost, a network disk whose server is
+    /// gone. It is there to find a writer that waits without end for what
+    /// it began, with no deadline after which it stops and says so
+    /// (DX16019).
+    pub hang: (u64, u64),
 }
 
 impl Default for Faults {
@@ -278,6 +313,9 @@ impl Default for Faults {
             rot: (0, 1),
             lost_write: (0, 1),
             misdirected_write: (0, 1),
+            stall: (0, 1),
+            stall_for: (10_000_000, 5_000_000_000),
+            hang: (0, 1),
         }
     }
 }
@@ -350,6 +388,12 @@ pub struct SimStats {
     /// Writes a sync reported durable that reached the medium at another
     /// place ([`Faults::misdirected_write`]).
     pub misdirected_writes: u64,
+    /// Synchronous calls that stalled ([`Faults::stall`]).
+    pub stalls: u64,
+    /// For how long they stalled, in nanoseconds, all together.
+    pub stalled_nanos: u64,
+    /// Write-and-syncs that were begun and hang ([`Faults::hang`]).
+    pub hung_write_syncs: u64,
 }
 
 impl SimStats {
@@ -589,6 +633,8 @@ struct DirState {
     fail_calls: [u32; 5],
     /// Reads of the directory's files still to be made to fail.
     fail_reads: u32,
+    /// Write-and-syncs of the directory's files still to be made to hang.
+    hang_ops: u32,
     /// What was asked of the directory and its files.
     stats: SimStats,
     /// Whether the directory was made in another that has not been synced
@@ -1218,6 +1264,45 @@ impl Disk {
         fail
     }
 
+    /// A synchronous call is about to be answered. By the chance of the
+    /// fault settings it takes its time first: the clock is that much later
+    /// when the call returns.
+    fn stall(&mut self) {
+        let (n, d) = self.faults.stall;
+        if n == 0 || self.undisturbed > 0 || !self.rng.chance(n, d) {
+            return;
+        }
+        let (lo, hi) = self.faults.stall_for;
+        let nanos = self.rng.range(lo.min(hi), hi.max(lo));
+        self.clock.advance(nanos);
+        self.stats.stalls += 1;
+        self.stats.stalled_nanos += nanos;
+    }
+
+    /// Whether the write-and-sync about to begin on the file `id` hangs: by
+    /// one aimed at its directory, or by the fault settings.
+    fn hangs(&mut self, id: u64) -> bool {
+        if self.undisturbed > 0 {
+            return false;
+        }
+        let aimed = self.dir_of(id).is_some_and(|d| {
+            let armed = d.hang_ops > 0;
+            d.hang_ops -= u32::from(armed);
+            armed
+        });
+        let hangs = aimed || {
+            let (n, d) = self.faults.hang;
+            n > 0 && self.rng.chance(n, d)
+        };
+        if hangs {
+            self.stats.hung_write_syncs += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.hung_write_syncs += 1;
+            }
+        }
+        hangs
+    }
+
     /// Whether the next read of the file `id` fails: by a failure aimed at
     /// its directory, or by the fault settings.
     fn read_fails(&mut self, id: u64) -> bool {
@@ -1836,6 +1921,30 @@ impl SimDisk {
         self.aim(path, Call::SetLen, n);
     }
 
+    /// Makes the next `n` asynchronous write-and-syncs of files in the
+    /// directory at `path` hang ([`Faults::hang`]). Zero disarms it.
+    pub fn hang_next_write_syncs_in(&self, path: &str, n: u32) {
+        self.lock()
+            .dirs
+            .entry(path.to_string())
+            .or_default()
+            .hang_ops = n;
+    }
+
+    /// How many write-and-syncs hang at this moment: begun, never to
+    /// complete, and not yet ended by a crash or given up with their
+    /// handle.
+    pub fn hung(&self) -> usize {
+        let d = self.lock();
+        if d.stats.hung_write_syncs == 0 {
+            return 0;
+        }
+        d.files
+            .values()
+            .filter(|f| f.op.as_ref().is_some_and(|op| op.ready_at == NEVER))
+            .count()
+    }
+
     /// Makes the next `n` reads of files in the directory at `path` fail.
     /// Zero disarms it.
     pub fn fail_next_reads_in(&self, path: &str, n: u32) {
@@ -1880,8 +1989,9 @@ impl SimDisk {
     /// and a read do not fail, by chance or by a failure aimed at them,
     /// which is kept for later, and a disk with room is not found full. No
     /// bit flips under a read, and a write that a sync reports durable is
-    /// on the medium where it belongs. No random choice is made for any of
-    /// them. The failures of writes and file syncs strike as ever.
+    /// on the medium where it belongs. No call stalls, and no
+    /// write-and-sync begun here hangs. No random choice is made for any
+    /// of them. The failures of writes and file syncs strike as ever.
     ///
     /// A simulator looks at the disk this way, and changes it by hand this
     /// way, so that what it does is done, and the choices of the seed are
@@ -2034,6 +2144,7 @@ impl Dir for SimDir {
     fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
         check_name(name)?;
         let mut d = self.disk.lock();
+        d.stall();
         let id = d.next_file;
         let dir = d.dir_at(&self.path)?;
         if dir.current.contains_key(name) {
@@ -2060,6 +2171,7 @@ impl Dir for SimDir {
     fn remove(&self, name: &str) -> io::Result<()> {
         check_name(name)?;
         let mut d = self.disk.lock();
+        d.stall();
         let dir = d.dir_at(&self.path)?;
         if !dir.current.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
@@ -2080,6 +2192,7 @@ impl Dir for SimDir {
         check_name(from)?;
         check_name(to)?;
         let mut d = self.disk.lock();
+        d.stall();
         let dir = d.dir_at(&self.path)?;
         if !dir.current.contains_key(from) {
             return Err(io::ErrorKind::NotFound.into());
@@ -2132,6 +2245,7 @@ impl Dir for SimDir {
 
     fn sync(&self) -> io::Result<()> {
         let mut d = self.disk.lock();
+        d.stall();
         d.dir_at(&self.path)?.stats.dir_syncs += 1;
         d.stats.dir_syncs += 1;
         if d.call_fails(&self.path, Call::DirSync) {
@@ -2262,6 +2376,7 @@ impl File for SimFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut d = self.live()?;
+        d.stall();
         if d.read_fails(self.id) {
             return Err(injected("read"));
         }
@@ -2275,11 +2390,13 @@ impl File for SimFile {
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut d = self.live()?;
+        d.stall();
         d.write(self.id, offset, data).map_err(WriteError::into_io)
     }
 
     fn sync(&mut self) -> io::Result<()> {
         let mut d = self.live()?;
+        d.stall();
         if d.roll_sync_failure(self.id) {
             d.sync_failed(self.id);
             if d.flush.on {
@@ -2299,6 +2416,7 @@ impl File for SimFile {
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
         let mut d = self.live()?;
+        d.stall();
         let path = d.files[&self.id].dir.clone();
         if d.call_fails(&path, Call::SetLen) {
             return Err(injected(Call::SetLen.name()));
@@ -2321,7 +2439,10 @@ impl File for SimFile {
         if d.files[&self.id].op.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let shared = d.flush.on.then(|| SharedOp {
+        // One that hangs takes no part in a shared flush: nothing of it
+        // ever gets that far.
+        let hangs = d.hangs(self.id);
+        let shared = (d.flush.on && !hangs).then(|| SharedOp {
             ticket: d.flush.failed,
             stage: Stage::Syncing,
         });
@@ -2329,7 +2450,8 @@ impl File for SimFile {
         let written = d.write(self.id, offset, &buf);
         let sync_fails = written.is_ok() && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
-        let ready_at = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
+        let due = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
+        let ready_at = if hangs { NEVER } else { due };
         let error = written.err().map(|e| e.message().to_string());
         d.files.get_mut(&self.id).expect("checked by live").op = Some(AsyncOp {
             owner: self.handle,
@@ -4531,5 +4653,217 @@ mod tests {
         let left = disk.read_file("p", "a").unwrap();
         assert_eq!(left[..SECTOR], [7; SECTOR]);
         assert_eq!(left[SECTOR..2 * SECTOR], [8; SECTOR]);
+    }
+
+    #[test]
+    fn a_call_that_stalls_does_its_work_and_returns_with_the_clock_later() {
+        let (disk, clock) = disk(4);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 64]);
+        disk.set_faults(Faults {
+            stall: (1, 1),
+            stall_for: (2_000_000, 3_000_000),
+            ..Faults::default()
+        });
+        let mut f = dir.open("a").unwrap();
+        let mut buf = [0u8; 64];
+        let mut calls = 0;
+        let mut before = clock.now();
+        let mut later = |what: &str| {
+            let now = clock.now();
+            let took = now - before;
+            assert!(
+                (2_000_000..=3_000_000).contains(&took),
+                "{what} took {took}"
+            );
+            before = now;
+            calls += 1;
+        };
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 64);
+        later("a read");
+        f.write_at(0, &[8; 64]).unwrap();
+        later("a write");
+        f.sync().unwrap();
+        later("a sync");
+        f.set_len(128).unwrap();
+        later("a resize");
+        drop(dir.create("b").unwrap());
+        later("a creation");
+        dir.rename("b", "c").unwrap();
+        later("a rename");
+        dir.remove("c").unwrap();
+        later("a removal");
+        dir.sync().unwrap();
+        later("a directory sync");
+        let stats = disk.stats();
+        assert_eq!(stats.stalls, calls);
+        assert_eq!(stats.stalled_nanos, clock.now());
+        // What the calls did, they did.
+        assert_eq!(disk.read_file("p", "a").unwrap()[..64], [8; 64]);
+        assert_eq!(dir.list().unwrap(), ["a"]);
+
+        // Nothing stalls for a look that is made undisturbed.
+        let now = clock.now();
+        disk.undisturbed(|| {
+            f.read_at(0, &mut buf).unwrap();
+            dir.sync().unwrap();
+        });
+        assert_eq!(clock.now(), now);
+        assert_eq!(disk.stats().stalls, calls);
+    }
+
+    #[test]
+    fn calls_stall_by_chance_when_the_faults_say_so_and_a_write_and_sync_that_was_due_has_ended() {
+        let (disk, clock) = disk(12);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 64]);
+        durable_file(&dir, "b", &[7; 64]);
+        disk.set_faults(Faults {
+            stall: (1, 4),
+            stall_for: (1_000_000_000, 1_000_000_000),
+            latency: (500_000, 500_000),
+            ..Faults::default()
+        });
+        let a = dir.open("a").unwrap();
+        let mut b = dir.open("b").unwrap();
+        let mut buf = [0u8; 64];
+        let mut stalled = 0;
+        for _ in 0..200 {
+            let before = clock.now();
+            a.read_at(0, &mut buf).unwrap();
+            stalled += u64::from(clock.now() > before);
+        }
+        assert!(
+            stalled > 20 && stalled < 90,
+            "{stalled} of 200 reads stalled"
+        );
+        assert_eq!(disk.stats().stalls, stalled);
+        assert_eq!(disk.stats().stalled_nanos, stalled * 1_000_000_000);
+
+        // A write-and-sync begun before a call stalled is over when the
+        // call returns: its time came while the caller waited.
+        b.begin_write_sync(0, vec![8; 64]).unwrap();
+        assert!(b.poll_write_sync().is_none());
+        let before = clock.now();
+        while clock.now() == before {
+            a.read_at(0, &mut buf).unwrap();
+        }
+        let (_, result) = b.poll_write_sync().expect("its time has come");
+        result.unwrap();
+    }
+
+    #[test]
+    fn a_write_and_sync_that_hangs_never_completes_and_its_write_is_only_in_the_cache() {
+        let (disk, clock) = disk(3);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 1024]);
+        disk.hang_next_write_syncs_in("p", 1);
+        let mut f = dir.open("a").unwrap();
+        f.begin_write_sync(0, vec![8; 512]).unwrap();
+        assert_eq!(disk.hung(), 1);
+        assert_eq!(disk.stats().hung_write_syncs, 1);
+        assert_eq!(disk.stats_in("p").hung_write_syncs, 1);
+        for _ in 0..1_000 {
+            clock.advance(1_000_000_000);
+            assert!(f.poll_write_sync().is_none());
+        }
+        // The file is taken until the handle goes or the machine does.
+        assert_eq!(
+            f.begin_write_sync(512, vec![9; 16]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        // Reads see the write. The medium may never.
+        assert_eq!(disk.read_file("p", "a").unwrap()[..512], [8; 512]);
+        disk.set_faults(Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        });
+        disk.crash();
+        assert_eq!(disk.hung(), 0);
+        assert_eq!(disk.read_file("p", "a").unwrap(), [7; 1024]);
+
+        // Only the one that was aimed at hangs.
+        let mut f = dir.open("a").unwrap();
+        f.begin_write_sync(0, vec![8; 512]).unwrap();
+        let result = loop {
+            if let Some((_, result)) = f.poll_write_sync() {
+                break result;
+            }
+            clock.advance(1_000_000);
+        };
+        result.unwrap();
+        assert_eq!(disk.stats().hung_write_syncs, 1);
+    }
+
+    #[test]
+    fn a_hung_write_and_sync_ends_with_its_handle_or_with_the_process_and_leaves_its_write_unsynced()
+     {
+        for by_the_process in [false, true] {
+            let (disk, _) = disk(7);
+            let dir = disk.dir("p");
+            durable_file(&dir, "a", &[7; 1024]);
+            disk.set_faults(Faults {
+                hang: (1, 1),
+                crash_keep: (0, 1),
+                crash_tear: (0, 1),
+                ..Faults::default()
+            });
+            let mut f = dir.open("a").unwrap();
+            f.begin_write_sync(0, vec![8; 512]).unwrap();
+            assert_eq!(disk.hung(), 1);
+            if by_the_process {
+                disk.crash_process();
+            } else {
+                drop(f);
+            }
+            assert_eq!(disk.hung(), 0);
+            // The file is free again, and the write is where it was: in
+            // the cache.
+            let f = dir.open("a").unwrap();
+            let mut buf = [0u8; 512];
+            f.read_at(0, &mut buf).unwrap();
+            assert_eq!(buf, [8; 512]);
+            disk.crash();
+            assert_eq!(disk.read_file("p", "a").unwrap(), [7; 1024]);
+        }
+    }
+
+    #[test]
+    fn write_and_syncs_hang_by_chance_when_the_faults_say_so_also_where_flushes_are_shared() {
+        for shared in [false, true] {
+            let (disk, clock) = disk(21);
+            disk.set_shared_full_flush(shared);
+            let dir = disk.dir("p");
+            disk.set_faults(Faults {
+                hang: (1, 4),
+                ..Faults::default()
+            });
+            let (mut hung, mut done) = (0, 0);
+            for i in 0..120 {
+                let mut f = dir.create(&format!("f{i}")).unwrap();
+                f.begin_write_sync(0, vec![8; 64]).unwrap();
+                if disk.hung() == 1 {
+                    hung += 1;
+                    clock.advance(10_000_000_000);
+                    assert!(f.poll_write_sync().is_none());
+                } else {
+                    let result = loop {
+                        if let Some((_, result)) = f.poll_write_sync() {
+                            break result;
+                        }
+                        clock.advance(1_000_000);
+                    };
+                    result.unwrap();
+                    done += 1;
+                }
+            }
+            assert!(
+                hung > 10 && hung < 55,
+                "{hung} of 120 hang, {done} completed"
+            );
+            assert_eq!(disk.stats().hung_write_syncs, hung);
+            assert_eq!(disk.hung(), 0, "each went with its handle");
+        }
     }
 }
