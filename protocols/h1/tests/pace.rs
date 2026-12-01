@@ -2,16 +2,25 @@
 
 mod support;
 
-use support::{DATE, Harness, SECOND, ok};
+use support::{DATE, Harness, SECOND, Tail, ok};
 use zero_rs_h1::H1Config;
 use zr_core::Nanos;
 use zr_gateway::{Budget, Carrier, Connection, Read, StreamId};
 
-/// Plays a client that takes `bytes` of what the server has sent every
-/// `gap`, and a driver that calls the carrier whenever it asks to be called,
-/// as the server does. Stops when the carrier is finished or once `until`
-/// has passed, and leaves the time where it stopped.
-fn trickle(h: &mut Harness, bytes: usize, gap: Nanos, until: Nanos) {
+/// What the client does each time its turn comes.
+#[derive(Copy, Clone)]
+enum Step {
+    /// Reads this many bytes of what the server has sent.
+    Take(usize),
+    /// Sends this many bytes of a request body.
+    Send(usize),
+}
+
+/// Plays a client that moves some bytes every `gap`, and a driver that calls
+/// the carrier whenever it asks to be called, as the server does. Stops
+/// when the carrier is finished or once `until` has passed, and leaves the
+/// time where it stopped.
+fn trickle(h: &mut Harness, step: Step, gap: Nanos, until: Nanos) {
     let mut byte_at = h.now + gap;
     while !h.carrier.is_done() {
         let timer = h.carrier.next_timeout().unwrap_or(Nanos::MAX);
@@ -22,8 +31,15 @@ fn trickle(h: &mut Harness, bytes: usize, gap: Nanos, until: Nanos) {
         h.now = next;
         if next == byte_at {
             byte_at += gap;
-            let mut taken = vec![0u8; bytes];
-            let _ = h.client.read(StreamId::SINGLE, &mut taken);
+            match step {
+                Step::Take(bytes) => {
+                    let mut taken = vec![0u8; bytes];
+                    let _ = h.client.read(StreamId::SINGLE, &mut taken);
+                }
+                Step::Send(bytes) => {
+                    let _ = h.client.write(StreamId::SINGLE, &vec![b'x'; bytes]);
+                }
+            }
         }
         h.drive();
     }
@@ -47,7 +63,7 @@ fn a_byte_now_and_then_is_given_up(h: &mut Harness, before: usize) {
     assert!(h.gateway.budget.used() > before);
     let grace = H1Config::default().write_timeout;
     let started = h.now;
-    trickle(h, 1, grace - SECOND, started + 4 * grace);
+    trickle(h, Step::Take(1), grace - SECOND, started + 4 * grace);
     assert!(
         h.carrier.is_done(),
         "still connected {} seconds on",
@@ -187,7 +203,7 @@ fn a_client_that_takes_its_response_at_half_the_minimum_rate_is_given_up_after_a
     let grace = H1Config::default().write_timeout;
     let started = h.now;
     // Every two seconds it takes what is worth one.
-    trickle(&mut h, 16, 2 * SECOND, started + 4 * grace);
+    trickle(&mut h, Step::Take(16), 2 * SECOND, started + 4 * grace);
     assert!(h.carrier.is_done());
     assert!(h.now > started + 2 * grace - 5 * SECOND);
     assert!(h.now <= started + 2 * grace);
@@ -208,12 +224,109 @@ fn with_no_minimum_rate_any_byte_starts_the_time_for_stalled_output_again() {
     h.drive();
     let grace = H1Config::default().write_timeout;
     let started = h.now;
-    trickle(&mut h, 1, grace - SECOND, started + 4 * grace);
+    trickle(&mut h, Step::Take(1), grace - SECOND, started + 4 * grace);
     assert!(!h.carrier.is_done());
     // Once it takes nothing for the whole time, it is given up as before.
     let stalled = h.now;
-    trickle(&mut h, 1, 2 * grace, stalled + 4 * grace);
+    trickle(&mut h, Step::Take(1), 2 * grace, stalled + 4 * grace);
     assert!(h.carrier.is_done());
     assert!(h.now <= stalled + grace);
     assert!(h.abandoned_for("client is not reading"));
+}
+
+/// Checks that the client was answered 408, that the connection ended
+/// after it, and that the handler saw nothing of the request.
+fn assert_timed_out(h: &mut Harness) {
+    let (got, tail) = h.recv_tail();
+    let got = String::from_utf8(got).unwrap();
+    assert!(
+        got.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+        "{got:?}"
+    );
+    assert_eq!(tail, Tail::Finished);
+    assert!(h.carrier.is_done());
+    assert_eq!(h.carrier.next_timeout(), None);
+    assert!(h.script().requests.is_empty());
+}
+
+#[test]
+fn a_body_of_16_mib_sent_at_the_minimum_rate_is_accepted() {
+    let mut h = Harness::new();
+    let rate = H1Config::default().min_rate as usize;
+    let size = 16 << 20;
+    h.send(format!(
+        "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: {size}\r\n\r\n"
+    ));
+    let started = h.now;
+    let a_second = vec![b'x'; rate];
+    let mut sent = 0;
+    while sent < size {
+        h.now += SECOND;
+        h.send(&a_second);
+        sent += rate;
+        if h.carrier.is_done() {
+            let got = String::from_utf8(h.recv()).unwrap();
+            panic!(
+                "turned away {} seconds on, with {sent} bytes of the body sent: {:?}",
+                (h.now - started) / SECOND,
+                got.lines().next()
+            );
+        }
+    }
+    // It took four and a half hours, far longer than a body may stand
+    // still.
+    assert!(h.now - started > 16_000 * SECOND);
+    assert_eq!(String::from_utf8(h.recv()).unwrap(), ok("16777216"));
+    assert_eq!(h.paths(), vec!["/upload"]);
+    assert!(!h.carrier.is_done());
+}
+
+#[test]
+fn a_client_that_sends_a_byte_of_a_body_now_and_then_is_timed_out_within_twice_the_time_for_a_body()
+{
+    let mut h = budgeted(H1Config::default());
+    let before = h.gateway.budget.used();
+    h.send(
+        [
+            &b"POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 50000\r\n\r\n"[..],
+            &[b'x'; 40_000][..],
+        ]
+        .concat(),
+    );
+    assert!(!h.carrier.is_done());
+    // What has arrived of the body is held, and charged.
+    assert!(h.gateway.budget.used() > before);
+
+    // The client then sends one byte a second before it would be timed
+    // out, and never the end of the body.
+    let grace = H1Config::default().body_timeout;
+    let started = h.now;
+    trickle(&mut h, Step::Send(1), grace - SECOND, started + 4 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + 2 * grace);
+    assert_timed_out(&mut h);
+    // The body that was cut short is dropped, and nothing is held.
+    assert_eq!(h.gateway.budget.used(), before);
+}
+
+#[test]
+fn a_client_that_sends_a_byte_of_a_head_now_and_then_is_timed_out_within_twice_the_time_for_a_head()
+{
+    let mut h = Harness::new();
+    h.send("GET /hello HTTP/1.1\r\nHost: h\r\nX-Slow: ");
+    assert!(!h.carrier.is_done());
+    let grace = H1Config::default().head_timeout;
+    let started = h.now;
+    trickle(&mut h, Step::Send(1), grace - SECOND, started + 4 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + 2 * grace);
+    assert_timed_out(&mut h);
 }

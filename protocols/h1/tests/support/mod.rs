@@ -45,6 +45,8 @@ impl HttpHandler for Script {
     fn body_limit(&self, head: &HttpRequest) -> usize {
         if head.path_str().starts_with("/small") {
             8
+        } else if head.path_str().starts_with("/upload") {
+            32 << 20
         } else {
             1 << 20
         }
@@ -76,6 +78,11 @@ impl HttpHandler for Script {
             "/echo" | "/small" => out.push(HttpOut::Response {
                 stream,
                 response: text(200, body),
+            }),
+            // Takes a large body and answers with its length.
+            "/upload" => out.push(HttpOut::Response {
+                stream,
+                response: text(200, body.len().to_string()),
             }),
             "/big" => out.push(HttpOut::Response {
                 stream,
