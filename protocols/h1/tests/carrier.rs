@@ -790,6 +790,67 @@ fn a_tunnel_the_client_does_not_read_is_abandoned() {
 }
 
 #[test]
+fn a_streamed_body_that_ends_with_more_waiting_than_the_bound_is_abandoned() {
+    let config = H1Config {
+        max_pending_output: 4096,
+        ..H1Config::default()
+    };
+    let mut h = Harness::with(config);
+    // The handler sends the head, the whole body and the end in one call.
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /burst?n=100000 HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    h.client.set_window(1000);
+    h.drive();
+    assert!(h.carrier.is_done());
+    assert_eq!(h.carrier.next_timeout(), None);
+    assert!(abandoned_for(&mut h, "client is not reading"));
+    // The handler had ended the exchange itself.
+    assert!(h.script().closed.is_empty());
+}
+
+#[test]
+fn a_tunnel_that_ends_with_more_waiting_than_the_bound_is_abandoned() {
+    let config = H1Config {
+        max_pending_output: 4096,
+        ..H1Config::default()
+    };
+    let mut h = Harness::with(config);
+    h.send("GET /tunnel HTTP/1.1\r\nHost: h\r\n\r\n");
+    h.recv();
+    // The handler answers with its last bytes and the end of the tunnel.
+    h.client.write_all(StreamId::SINGLE, b"last 50000");
+    h.client.set_window(500);
+    h.drive();
+    assert!(h.carrier.is_done());
+    assert!(abandoned_for(&mut h, "client is not reading"));
+    assert!(h.script().closed.is_empty());
+}
+
+#[test]
+fn a_whole_response_is_not_counted_against_the_bound_on_pending_output() {
+    let config = H1Config {
+        max_pending_output: 4096,
+        ..H1Config::default()
+    };
+    let mut h = Harness::with(config);
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /big?n=100000 HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    h.client.set_window(1000);
+    h.drive();
+    // The handler chose its size, and nothing is added to it while it
+    // leaves.
+    assert!(!h.carrier.is_done());
+    let (got, tail) = h.recv_until_quiet();
+    assert_eq!(tail, Tail::Open);
+    assert!(got.len() > 100_000 && got.ends_with(&[b'x'; 1000]));
+    assert!(!h.carrier.is_done());
+}
+
+#[test]
 fn output_that_stalls_closes_the_connection() {
     let mut h = Harness::new();
     h.client.write_all(

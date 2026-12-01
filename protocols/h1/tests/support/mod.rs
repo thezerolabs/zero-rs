@@ -6,7 +6,9 @@ use bytes::Bytes;
 use zero_rs_h1::{H1Carrier, H1Config};
 use zr_core::{Nanos, Timestamp};
 use zr_gateway::testing::{MemConn, Recorder};
-use zr_gateway::{Carrier, Connection, Dispatch, Outbound, Read, Reply, StreamId};
+use zr_gateway::{
+    Carrier, CloseReason, ConnEvent, Connection, Dispatch, Outbound, Read, Reply, StreamId,
+};
 use zr_http::{HttpHandler, HttpOut, HttpRequest, HttpResponse};
 
 /// One second, in nanoseconds.
@@ -137,6 +139,19 @@ impl HttpHandler for Script {
                     data: Bytes::from(vec![b'f'; n]),
                 });
             }
+            // A streamed body that is whole at once: its head, all of it and
+            // its end in one call.
+            "/burst" => {
+                out.push(HttpOut::Head {
+                    stream,
+                    response: text(200, ""),
+                });
+                out.push(HttpOut::Data {
+                    stream,
+                    data: Bytes::from(vec![b'b'; n]),
+                });
+                out.push(HttpOut::End { stream });
+            }
             "/tunnel" => out.push(HttpOut::Tunnel {
                 stream,
                 response: HttpResponse::new(101)
@@ -175,6 +190,17 @@ impl HttpHandler for Script {
                 stream,
                 data: Bytes::from(vec![b't'; n]),
             });
+        } else if let Some(n) = data.strip_prefix(b"last ") {
+            // That many bytes and the end of the tunnel in one call.
+            let n = String::from_utf8_lossy(n)
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(0);
+            out.push(HttpOut::Data {
+                stream,
+                data: Bytes::from(vec![b't'; n]),
+            });
+            out.push(HttpOut::End { stream });
         } else {
             out.push(HttpOut::Data {
                 stream,
@@ -357,6 +383,18 @@ impl Harness {
         let out = Outbound { request: 1, reply };
         self.carrier
             .deliver(&mut self.server, &mut self.gateway, out, self.now);
+    }
+
+    /// Whether the connection was closed under the client, as the carrier
+    /// does when it gives up, for this reason.
+    pub fn abandoned_for(&mut self, why: &str) -> bool {
+        self.client.events().iter().any(|e| {
+            matches!(
+                e,
+                ConnEvent::Closed { reason: CloseReason::Peer { code, reason } }
+                    if *code != 0 && reason[..] == *why.as_bytes()
+            )
+        })
     }
 
     /// The scripted handler.
