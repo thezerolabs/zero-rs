@@ -1,46 +1,5 @@
 //! Pinning: keeping every blob a committed fact names, and knowing how far
-//! a sweep of staged blobs may go.
-//!
-//! When the application says which blobs its facts name
-//! ([`App::TRACKS_BLOBS`]) and the blob store stages, an upload is kept only
-//! until an expiry. A [`BlobPinFollower`] for each partition reads the
-//! committed records behind the partition core and pins the blobs their
-//! facts name, so they are kept for good. A sweep then removes the staged
-//! blobs that expired unpinned.
-//!
-//! # How far a sweep may go
-//!
-//! A sweep must never remove a blob a committed fact still needs. The rule:
-//! a fact may name a staged blob only if its record is stamped at or before
-//! the blob's expiry, and only if it is decided after the blob was stored.
-//! A sweep removes a staged blob only if its expiry is before the
-//! [horizon](BlobPins::horizon), a time such that, in every partition,
-//! every record stamped before it has had its blobs pinned.
-//!
-//! Each partition publishes a floor at every turn, once it has set its
-//! time: the position its next record gets, and the time it stamps records
-//! with, which never goes back. Every record from that position on is
-//! stamped at that time or later. Once the follower has pinned every record
-//! before the position, every record stamped before the time has been
-//! pinned, and the partition's horizon is raised to the time. The horizon
-//! of all of them is the lowest.
-//!
-//! A fact that keeps the rule and names a blob that expired before the
-//! horizon was decided before the floor's time, so it is in a record the
-//! follower pinned before the sweep. A record that may never become
-//! durable, as in a partition that has stopped, holds its partition's
-//! horizon, and so every sweep, where it is: after a restart it may be in
-//! the log.
-//!
-//! The horizon is kept in memory and starts again from zero at every
-//! start. The time a sweep removed blobs before is kept by the store
-//! ([`BlobStore::swept`]); a runtime stamps records no earlier than it after
-//! a start, so that a fact stamped at or before the expiry of a blob that
-//! was swept cannot be decided any more, whatever the clock says.
-//!
-//! A fact that names a blob the store does not hold, because it was swept
-//! or never stored, is counted and remembered as a [`MissingBlob`]; it does
-//! not stop the follower.
+//! a sweep of staged blobs may go. [`BlobPins`] sets out the rule.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -80,8 +39,50 @@ struct Floor {
     horizon: AtomicU64,
 }
 
-/// What the partitions, their pin followers and the sweep share. See the
-/// [module documentation](self).
+/// What the partitions, their pin followers and the sweep share: each
+/// partition's floor and horizon, and counts of the blobs pinned and found
+/// missing.
+///
+/// When the application says which blobs its facts name
+/// ([`App::TRACKS_BLOBS`]) and the blob store stages, an upload is kept only
+/// until an expiry. A [`BlobPinFollower`] for each partition reads the
+/// committed records behind the partition core and pins the blobs their
+/// facts name, so they are kept for good. A sweep then removes the staged
+/// blobs that expired unpinned.
+///
+/// # How far a sweep may go
+///
+/// A sweep must never remove a blob a committed fact still needs. The rule:
+/// a fact may name a staged blob only if its record is stamped at or before
+/// the blob's expiry, and only if it is decided after the blob was stored.
+/// A sweep removes a staged blob only if its expiry is before the
+/// [horizon](BlobPins::horizon), a time such that, in every partition,
+/// every record stamped before it has had its blobs pinned.
+///
+/// Each partition publishes a floor at every turn, once it has set its
+/// time: the position its next record gets, and the time it stamps records
+/// with, which never goes back. Every record from that position on is
+/// stamped at that time or later. Once the follower has pinned every record
+/// before the position, every record stamped before the time has been
+/// pinned, and the partition's horizon is raised to the time. The horizon
+/// of all of them is the lowest.
+///
+/// A fact that keeps the rule and names a blob that expired before the
+/// horizon was decided before the floor's time, so it is in a record the
+/// follower pinned before the sweep. A record that may never become
+/// durable, as in a partition that has stopped, holds its partition's
+/// horizon, and so every sweep, where it is: after a restart it may be in
+/// the log.
+///
+/// The horizon is kept in memory and starts again from zero at every
+/// start. The time a sweep removed blobs before is kept by the store
+/// ([`BlobStore::swept`]); a runtime stamps records no earlier than it after
+/// a start, so that a fact stamped at or before the expiry of a blob that
+/// was swept cannot be decided any more, whatever the clock says.
+///
+/// A fact that names a blob the store does not hold, because it was swept
+/// or never stored, is counted and remembered as a [`MissingBlob`]; it does
+/// not stop the follower.
 pub struct BlobPins {
     floors: Box<[CachePadded<Floor>]>,
     pinned: AtomicU64,
@@ -206,7 +207,8 @@ fn lock(store: &SharedBlobStore) -> MutexGuard<'_, Box<dyn BlobStore>> {
 }
 
 /// Pins the blobs the committed facts of one partition name, and raises the
-/// partition's horizon as it goes. See the [module documentation](self).
+/// partition's horizon as it goes. [`BlobPins`] says how far that lets a
+/// sweep go.
 ///
 /// Its checkpoint is the position up to which every named blob has been
 /// pinned, kept by the blob store ([`BlobStore::pinned`]). The log is
