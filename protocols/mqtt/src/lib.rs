@@ -48,10 +48,16 @@
 //!   ends one for any other reason of its own, the connection is closed: the
 //!   client reconnects and subscribes again.
 //! * The client is disconnected when nothing arrives for one and a half
-//!   times its keep-alive interval, when more than
+//!   times its keep-alive interval, or for [`MqttConfig::idle_timeout`] if
+//!   it asked for no keep-alive, and when more than
 //!   [`MqttConfig::max_pending_output`] bytes would have to wait for it to
-//!   read, and when waiting output makes no progress for
-//!   [`MqttConfig::write_timeout`].
+//!   read.
+//! * A client that owes bytes is held to a minimum rate. Output that waits
+//!   for it, and a packet of its own that has begun to arrive, may stand
+//!   still for [`MqttConfig::write_timeout`]. Bytes that move buy time only
+//!   at [`MqttConfig::min_rate`], so a client that moves a byte now and
+//!   then is disconnected as one that moves none is, while one that keeps
+//!   to the rate never is.
 //!
 //! # Choices worth knowing
 //!
@@ -68,7 +74,9 @@
 //! * A QoS 1 PUBLISH whose packet identifier is still waiting for its reply
 //!   is taken for a repeat and dropped; the one PUBACK answers both.
 //! * Any bytes arriving count for the keep-alive, not only whole packets.
-//!   The keep-alive does not run while reading is held back.
+//!   The keep-alive does not run while reading is held back. A packet that
+//!   has begun has a time of its own beside it, which starts again with
+//!   each packet.
 //! * A PUBACK from the client is ignored. CONNACK, SUBACK, UNSUBACK and
 //!   PINGRESP from the client close the connection.
 //! * On a transport with many streams the carrier uses the first stream the

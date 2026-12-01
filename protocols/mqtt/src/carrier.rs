@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use zr_core::{Nanos, RefusalCode};
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Read, Reply, RequestId,
-    StreamId, StreamKind,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
+    RequestId, StreamId, StreamKind,
 };
 
 use crate::binding::{self, Target};
@@ -31,6 +31,10 @@ const ABANDONED: u64 = 1;
 /// Why a connection is given up when the server's memory budget has no
 /// room for what it holds.
 const SHORT_OF_MEMORY: &[u8] = b"the server is short of memory";
+
+/// Why a connection is given up when a packet of the client's has begun
+/// and does not go on arriving fast enough.
+const TOO_SLOW: &[u8] = b"packet is arriving too slowly";
 
 /// The low bits of a request id say what kind of request it is, so a reply
 /// finds its handling without a lookup.
@@ -85,15 +89,15 @@ impl Outbox {
 
     /// Sends `parts` in order: straight to the connection for as long as it
     /// takes them, into the buffer after that. Nothing is buffered if that
-    /// would leave more than `limit` bytes waiting. Returns whether the
-    /// connection took anything.
+    /// would leave more than `limit` bytes waiting. Returns how many bytes
+    /// the connection took.
     fn send(
         &mut self,
         conn: &mut dyn Connection,
         parts: &[&[u8]],
         limit: usize,
-    ) -> Result<bool, SendError> {
-        let mut progress = false;
+    ) -> Result<usize, SendError> {
+        let mut moved = 0;
         let mut index = 0;
         let mut offset = 0;
         if self.pending() == 0 {
@@ -108,7 +112,7 @@ impl Outbox {
                     .write(StreamId::SINGLE, part)
                     .map_err(|_| SendError::Failed)?;
                 let taken = taken.min(part.len());
-                progress |= taken > 0;
+                moved += taken;
                 offset += taken;
                 self.blocked = taken < part.len();
             }
@@ -116,7 +120,7 @@ impl Outbox {
         let rest = &parts[index.min(parts.len())..];
         let waiting = rest.iter().map(|part| part.len()).sum::<usize>() - offset;
         if waiting == 0 {
-            return Ok(progress);
+            return Ok(moved);
         }
         if self.pending() + waiting > limit {
             return Err(SendError::Full);
@@ -129,20 +133,20 @@ impl Outbox {
             self.buf
                 .extend_from_slice(if i == 0 { &part[offset..] } else { part });
         }
-        Ok(progress)
+        Ok(moved)
     }
 
-    /// Writes as much of the buffer as the connection takes. Returns whether
-    /// it took anything.
-    fn flush(&mut self, conn: &mut dyn Connection) -> Result<bool, SendError> {
-        let mut progress = false;
+    /// Writes as much of the buffer as the connection takes. Returns how
+    /// many bytes it took.
+    fn flush(&mut self, conn: &mut dyn Connection) -> Result<usize, SendError> {
+        let mut moved = 0;
         while !self.blocked && self.written < self.buf.len() {
             let waiting = &self.buf[self.written..];
             let taken = conn
                 .write(StreamId::SINGLE, waiting)
                 .map_err(|_| SendError::Failed)?;
             let taken = taken.min(waiting.len());
-            progress |= taken > 0;
+            moved += taken;
             self.written += taken;
             self.blocked = self.written < self.buf.len();
         }
@@ -154,7 +158,7 @@ impl Outbox {
                 self.buf.clear();
             }
         }
-        Ok(progress)
+        Ok(moved)
     }
 }
 
@@ -238,8 +242,14 @@ pub struct MqttCarrier {
     last_heard: Nanos,
     /// When CONNECT must have arrived.
     connect_by: Nanos,
-    /// When unsent output is given up on.
-    stall: Option<Nanos>,
+    /// The pace of output the client has not taken, while there is any.
+    /// Only bytes it takes move it on, and only at the minimum rate
+    /// (DX11600).
+    stall: Option<Pace>,
+    /// The pace of a packet that has begun to arrive and has not ended,
+    /// held to the same rate. It runs beside the keep-alive, which any
+    /// byte satisfies (DX11602).
+    arriving: Option<Pace>,
     /// How many request ids have been handed out.
     requests: u64,
     /// QoS 1 publishes the gateway has not answered, with their packet
@@ -278,6 +288,7 @@ impl MqttCarrier {
             last_heard: 0,
             connect_by: 0,
             stall: None,
+            arriving: None,
             requests: 0,
             inflight: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
@@ -299,12 +310,32 @@ impl MqttCarrier {
             || self.subacks.len() >= self.config.max_pending_subscribes
     }
 
+    /// How long the client may say nothing: one and a half times the
+    /// keep-alive it asked for, or the server's own bound if it asked for
+    /// none (DX11603). Zero if there is no bound.
+    fn silence(&self) -> Nanos {
+        if self.keep_alive > 0 {
+            self.keep_alive
+        } else {
+            self.config.idle_timeout
+        }
+    }
+
     /// When the client has been silent for too long, if that is being
     /// counted. It is not while reading is held back: the client may well be
     /// sending.
     fn keep_alive_deadline(&self) -> Option<Nanos> {
-        let counting = self.phase == Phase::Connected && self.keep_alive > 0 && !self.paused();
-        counting.then(|| self.last_heard.saturating_add(self.keep_alive))
+        let silence = self.silence();
+        let counting = self.phase == Phase::Connected && silence > 0 && !self.paused();
+        counting.then(|| self.last_heard.saturating_add(silence))
+    }
+
+    /// When the packet that is arriving has run out of time, if one is
+    /// arriving.
+    fn arriving_deadline(&self) -> Option<Nanos> {
+        self.arriving
+            .filter(|_| self.reading())
+            .map(|pace| pace.deadline())
     }
 
     /// Does everything that can be done now: writes, reads, packets.
@@ -343,6 +374,12 @@ impl MqttCarrier {
         if self.paused() {
             return false;
         }
+        // Looked at before anything more is read: bytes that come once the
+        // packet's time has run out buy it no more.
+        if self.arriving_deadline().is_some_and(|at| at <= now) {
+            self.abandon(conn, TOO_SLOW);
+            return false;
+        }
         if !self.carry.is_empty() {
             let mut data = std::mem::take(&mut self.carry);
             let used = self.consume(&data, conn, gateway, now);
@@ -374,6 +411,7 @@ impl MqttCarrier {
             }
             Ok(Read::End) => {
                 self.readable = false;
+                self.arriving = None;
                 self.phase = Phase::Closing;
                 true
             }
@@ -394,11 +432,17 @@ impl MqttCarrier {
         now: Nanos,
     ) -> usize {
         let mut used = 0;
+        // How much of `data` belongs to a packet that has not ended.
+        let mut unfinished = 0;
         while used < data.len() && self.reading() && !self.paused() {
             match self.decoder.decode(&data[used..]) {
                 Ok((n, packet)) => {
                     used += n;
+                    unfinished += n;
                     if let Some(packet) = packet {
+                        // The next packet starts with a time of its own.
+                        unfinished = 0;
+                        self.arriving = None;
                         self.on_packet(packet, conn, gateway, now);
                     }
                 }
@@ -408,7 +452,22 @@ impl MqttCarrier {
                 Err(e) => self.abandon(conn, e.to_string().as_bytes()),
             }
         }
+        self.note_input(unfinished, now);
         used
+    }
+
+    /// Keeps the pace of the packet that is arriving in step with the
+    /// decoder, after `moved` bytes of it have come.
+    fn note_input(&mut self, moved: usize, now: Nanos) {
+        if !self.reading() || self.decoder.is_idle() {
+            self.arriving = None;
+            return;
+        }
+        let grace = self.config.write_timeout;
+        match &mut self.arriving {
+            Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+            None => self.arriving = Some(Pace::start(now, grace)),
+        }
     }
 
     fn on_packet(
@@ -814,7 +873,7 @@ impl MqttCarrier {
             return;
         }
         match self.out.send(conn, parts, self.config.max_pending_output) {
-            Ok(progress) => self.note_output(progress, now),
+            Ok(moved) => self.note_output(moved, now),
             Err(SendError::Full) => self.abandon(conn, b"client is not reading"),
             Err(SendError::Failed) => self.abandon(conn, b"write failed"),
         }
@@ -824,8 +883,8 @@ impl MqttCarrier {
     /// which case the carrier is finished.
     fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
         match self.out.flush(conn) {
-            Ok(progress) => {
-                self.note_output(progress, now);
+            Ok(moved) => {
+                self.note_output(moved, now);
                 true
             }
             Err(_) => {
@@ -835,12 +894,19 @@ impl MqttCarrier {
         }
     }
 
-    /// Keeps the deadline for stalled output in step with the queue.
-    fn note_output(&mut self, progress: bool, now: Nanos) {
+    /// Keeps the pace of waiting output in step with the queue, after the
+    /// connection took `moved` bytes.
+    fn note_output(&mut self, moved: usize, now: Nanos) {
         if self.out.pending() == 0 {
             self.stall = None;
-        } else if progress || self.stall.is_none() {
-            self.stall = Some(now.saturating_add(self.config.write_timeout));
+            return;
+        }
+        let grace = self.config.write_timeout;
+        match &mut self.stall {
+            // Bytes taken once the time has run out buy no more of it.
+            Some(pace) if pace.expired(now) => {}
+            Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+            None => self.stall = Some(Pace::start(now, grace)),
         }
     }
 
@@ -849,12 +915,19 @@ impl MqttCarrier {
         if self.phase == Phase::Done || !self.flush(conn, now) {
             return;
         }
-        if self.stall.is_some_and(|at| at <= now) {
+        if self.stall.is_some_and(|pace| pace.expired(now)) {
             self.abandon(conn, b"client is not reading");
         } else if self.phase == Phase::Connecting && self.connect_by <= now {
             self.abandon(conn, b"no CONNECT in time");
+        } else if self.arriving_deadline().is_some_and(|at| at <= now) {
+            self.abandon(conn, TOO_SLOW);
         } else if self.keep_alive_deadline().is_some_and(|at| at <= now) {
-            self.abandon(conn, b"keep-alive timeout");
+            let why: &[u8] = if self.keep_alive > 0 {
+                b"keep-alive timeout"
+            } else {
+                b"idle timeout"
+            };
+            self.abandon(conn, why);
         }
     }
 
@@ -905,6 +978,7 @@ impl MqttCarrier {
         self.scratch = Vec::new();
         self.credential = Bytes::new();
         self.stall = None;
+        self.arriving = None;
         self.inflight.clear();
         self.subscriptions.clear();
         self.by_key.clear();
@@ -999,11 +1073,15 @@ impl Carrier for MqttCarrier {
             // Ask to be driven at once, to learn the time.
             return Some(0);
         }
-        let deadline = match self.phase {
+        let silent = match self.phase {
             Phase::Connecting => Some(self.connect_by),
             _ => self.keep_alive_deadline(),
         };
-        [deadline, self.stall].into_iter().flatten().min()
+        let stall = self.stall.map(|pace| pace.deadline());
+        [silent, self.arriving_deadline(), stall]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn is_done(&self) -> bool {

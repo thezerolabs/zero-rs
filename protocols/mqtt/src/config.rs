@@ -30,15 +30,34 @@ pub struct MqttConfig {
     /// The most output, in bytes, that may wait for the client to read it.
     /// A client so slow that more would have to wait is disconnected.
     pub max_pending_output: usize,
-    /// How long output may wait without the connection taking any of it
-    /// before the connection is closed.
+    /// How long bytes the client owes may stand still before the connection
+    /// is closed: output waiting for the client to take it, and a packet
+    /// that has begun to arrive and has not ended. Bytes that move buy time
+    /// only at [`MqttConfig::min_rate`], and never more than this much
+    /// (DX11600).
     pub write_timeout: Nanos,
+    /// The fewest bytes a second a client may move while it owes bytes:
+    /// while output waits for it, and while a packet of its own is still
+    /// arriving. A client that keeps to it is never closed for being slow.
+    /// One below it is closed after about
+    /// `write_timeout / (1 - rate / min_rate)`, and one that moves a byte
+    /// now and then after about `write_timeout`. Zero asks for no rate: any
+    /// byte then starts `write_timeout` again (DX11601).
+    pub min_rate: u32,
+    /// How long a client that asked for no keep-alive may say nothing
+    /// between packets before the connection is closed. A client that asked
+    /// for a keep-alive is held to one and a half times that instead. Zero
+    /// sets no bound (DX11603).
+    pub idle_timeout: Nanos,
 }
 
 impl Default for MqttConfig {
     /// Packets of up to 1 MiB, 10 seconds to connect, 64 publishes in
     /// flight, 256 subscriptions, 16 unanswered SUBSCRIBE packets, 1 MiB of
-    /// pending output and 30 seconds for stalled output.
+    /// pending output, 30 seconds for owed bytes that stand still, 1 KiB a
+    /// second as the minimum rate, and for a client with no keep-alive the
+    /// silence the longest keep-alive allows: 65,535 seconds and half as
+    /// much again.
     fn default() -> MqttConfig {
         MqttConfig {
             max_packet: 1024 * 1024,
@@ -48,6 +67,8 @@ impl Default for MqttConfig {
             max_pending_subscribes: 16,
             max_pending_output: 1024 * 1024,
             write_timeout: 30 * SECOND,
+            min_rate: 1024,
+            idle_timeout: 65_535 * SECOND * 3 / 2,
         }
     }
 }

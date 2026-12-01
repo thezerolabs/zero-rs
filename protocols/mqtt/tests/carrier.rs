@@ -1003,7 +1003,12 @@ fn silence_for_one_and_a_half_keep_alives_closes_the_connection() {
 
 #[test]
 fn a_keep_alive_of_zero_means_no_limit() {
-    let mut h = Harness::new(MqttConfig::default());
+    // Where the server sets no bound of its own.
+    let config = MqttConfig {
+        idle_timeout: 0,
+        ..MqttConfig::default()
+    };
+    let mut h = Harness::new(config);
     h.send(&Packet::Connect(Connect {
         keep_alive: 0,
         ..connect()
@@ -1231,8 +1236,11 @@ fn output_the_connection_does_not_take_is_sent_when_there_is_room() {
 
 #[test]
 fn output_that_makes_no_progress_closes_the_connection() {
+    // With no minimum rate and no bound on a client with no keep-alive.
     let config = MqttConfig {
         write_timeout: 5 * SECOND,
+        min_rate: 0,
+        idle_timeout: 0,
         ..MqttConfig::default()
     };
     let mut h = Harness::new(config);

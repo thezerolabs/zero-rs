@@ -136,3 +136,175 @@ fn with_no_keep_alive_a_packet_one_byte_short_is_closed_all_the_same() {
     assert_eq!(h.gateway.budget.used(), before);
     assert!(h.gateway.messages.is_empty());
 }
+
+/// A carrier whose client has connected with no keep-alive and has read
+/// its CONNACK.
+fn connected_with_no_keep_alive(config: MqttConfig) -> Harness {
+    let mut h = Harness::new(config);
+    h.send(&Packet::Connect(Connect {
+        keep_alive: 0,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    h
+}
+
+#[test]
+fn a_client_that_keeps_to_the_minimum_rate_is_never_closed_for_being_slow() {
+    let config = MqttConfig::default();
+    let (grace, rate) = (config.write_timeout, config.min_rate as usize);
+
+    // A packet that takes more than three times as long to arrive as a
+    // packet may stall.
+    let mut h = Harness::connected(config.clone());
+    let packet = encoded(&publish("c/pay/acct", &"x".repeat(100_000)));
+    let start = h.now;
+    for piece in packet.chunks(rate) {
+        h.now += SECOND;
+        h.write(piece);
+        assert!(!h.carrier.is_done());
+    }
+    assert!(h.now - start > 3 * grace);
+    assert_eq!(h.gateway.take()[0].payload.len(), 100_000);
+    // Between packets only the keep-alive runs.
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + 45 * SECOND));
+
+    // Output that takes as long to be read.
+    let mut h = connected_with_no_keep_alive(config);
+    h.send(&subscribe(1, &[("t/room", 0)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, subscribed());
+    assert_eq!(h.packets(), [suback(1, &[0])]);
+    h.server.set_window(rate);
+    let body = "z".repeat(100_000);
+    h.deliver(request, push("room", &body));
+    let start = h.now;
+    let mut bytes = Vec::new();
+    loop {
+        let more = h.read();
+        if more.is_empty() {
+            break;
+        }
+        assert!(more.len() <= rate);
+        bytes.extend(more);
+        h.now += SECOND;
+        // The room the client made is reported to the carrier here.
+        h.drive();
+        assert!(!h.carrier.is_done());
+    }
+    assert!(h.now - start > 3 * grace);
+    assert_eq!(support::decode_all(&bytes), [publish("t/room", &body)]);
+    // Nothing is owed any more.
+    assert_eq!(
+        h.carrier.next_timeout(),
+        Some(MqttConfig::default().idle_timeout)
+    );
+}
+
+#[test]
+fn with_no_minimum_rate_any_byte_starts_the_time_again() {
+    let config = MqttConfig {
+        min_rate: 0,
+        idle_timeout: 0,
+        ..MqttConfig::default()
+    };
+    let grace = config.write_timeout;
+    let mut h = connected_with_no_keep_alive(config);
+    let packet = encoded(&publish("c/pay/acct", &"x".repeat(100_000)));
+    h.now = 100 * SECOND;
+    h.write(&packet[..1000]);
+    let start = h.now;
+    let mut sent = 1000;
+    drip(&mut h, grace - 1, start + 10 * grace, |h| {
+        h.client
+            .write_all(StreamId::SINGLE, &packet[sent..sent + 1]);
+        sent += 1;
+    });
+    assert!(!h.carrier.is_done());
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    // And is closed when no byte comes.
+    assert_eq!(h.follow_timer(), 1);
+    h.assert_closed("packet is arriving too slowly");
+}
+
+#[test]
+fn each_packet_starts_with_a_time_of_its_own() {
+    let config = MqttConfig {
+        idle_timeout: 0,
+        ..MqttConfig::default()
+    };
+    let grace = config.write_timeout;
+    let mut h = connected_with_no_keep_alive(config);
+    assert_eq!(h.carrier.next_timeout(), None);
+    let packet = encoded(&publish("c/pay/acct", &"x".repeat(500)));
+    let (head, tail) = packet.split_at(100);
+
+    // A whole packet and the start of the next.
+    h.now = 100 * SECOND;
+    h.write(&[&packet[..], head].concat());
+    assert_eq!(h.gateway.take().len(), 1);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    // The rest of that one, and the start of another, just before the
+    // time is up: the new packet has all of its own.
+    h.now += grace - 1;
+    h.write(&[tail, head].concat());
+    assert_eq!(h.gateway.take().len(), 1);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    // Once a packet has ended and no other has begun, nothing is owed.
+    h.now += grace - 1;
+    h.write(tail);
+    assert_eq!(h.gateway.take().len(), 1);
+    assert_eq!(h.carrier.next_timeout(), None);
+}
+
+#[test]
+fn bytes_that_come_once_the_time_is_up_buy_no_more_of_it() {
+    let config = MqttConfig {
+        idle_timeout: 0,
+        ..MqttConfig::default()
+    };
+    let grace = config.write_timeout;
+    let mut h = connected_with_no_keep_alive(config);
+    let packet = encoded(&publish("c/pay/acct", &"x".repeat(50_000)));
+    h.now = 100 * SECOND;
+    h.write(&packet[..100]);
+    // Far more bytes than the time is worth, in the turn in which it ends.
+    h.now += grace;
+    h.write(&packet[100..40_000]);
+    h.assert_closed("packet is arriving too slowly");
+}
+
+#[test]
+fn a_client_with_no_keep_alive_is_given_the_silence_of_the_longest_one() {
+    let longest = 65_535 * SECOND * 3 / 2;
+    assert_eq!(MqttConfig::default().idle_timeout, longest);
+    let mut h = Harness::new(MqttConfig::default());
+    h.now = SECOND;
+    h.send(&Packet::Connect(Connect {
+        keep_alive: 0,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
+    assert_eq!(h.carrier.next_timeout(), Some(SECOND + longest));
+    // A packet starts the count again.
+    h.now = 1000 * SECOND;
+    h.send(&Packet::Pingreq);
+    assert_eq!(h.packets(), [Packet::Pingresp]);
+    assert_eq!(h.carrier.next_timeout(), Some(1000 * SECOND + longest));
+    h.now = 1000 * SECOND + longest - 1;
+    h.drive();
+    assert!(!h.carrier.is_done());
+    h.now = 1000 * SECOND + longest;
+    h.drive();
+    h.assert_closed("idle timeout");
+
+    // A deployment sets its own bound.
+    let config = MqttConfig {
+        idle_timeout: 60 * SECOND,
+        ..MqttConfig::default()
+    };
+    let mut h = connected_with_no_keep_alive(config);
+    assert_eq!(h.carrier.next_timeout(), Some(60 * SECOND));
+    assert_eq!(h.follow_timer(), 1);
+    h.assert_closed("idle timeout");
+}

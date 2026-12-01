@@ -276,6 +276,7 @@ fn config(input: &mut Input<'_>, small: bool) -> MqttConfig {
         max_pending_subscribes: 1 + usize::from(input.byte() % 4),
         max_pending_output: 64 + usize::from(input.u16()),
         write_timeout: 3 * SECOND,
+        ..MqttConfig::default()
     }
 }
 

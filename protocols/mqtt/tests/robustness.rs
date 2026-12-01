@@ -133,7 +133,14 @@ fn every_truncation_of_a_session_runs_into_a_deadline() {
     let mut bytes = session();
     encode(&Packet::Disconnect, &mut bytes).unwrap();
     for cut in 0..bytes.len() {
-        let mut h = Harness::new(MqttConfig::default());
+        // A packet may stall for longer here than the keep-alive allows
+        // silence, so the keep-alive is what ends a session cut inside
+        // one.
+        let config = MqttConfig {
+            write_timeout: 60 * SECOND,
+            ..MqttConfig::default()
+        };
+        let mut h = Harness::new(config);
         h.write(&bytes[..cut]);
         h.answer_all();
         assert!(!h.carrier.is_done(), "cut at {cut}");
@@ -229,7 +236,13 @@ fn a_packet_may_be_exactly_as_long_as_the_limit() {
 
 #[test]
 fn a_header_that_promises_a_large_packet_is_waited_for_and_no_more() {
-    let mut h = Harness::connected(MqttConfig::default());
+    // A packet may stall for longer here than the keep-alive allows
+    // silence, so the keep-alive is what ends the wait.
+    let config = MqttConfig {
+        write_timeout: 60 * SECOND,
+        ..MqttConfig::default()
+    };
+    let mut h = Harness::connected(config);
     // A PUBLISH of just under a mebibyte, of which only the start arrives.
     h.write(&[0x30, 0xf0, 0xff, 0x3f, 0x00, 0x0a]);
     assert!(!h.carrier.is_done());
