@@ -8,7 +8,8 @@
 //!    if handling it twice has the same effect as handling it once;
 //! 3. the connection's own bookkeeping: how many requests it has open, how
 //!    many subscriptions it holds, whether the request id is that of one of
-//!    them, and whether an unsubscribe names one of them;
+//!    them, whether the id of a subscribe is above every id the connection
+//!    has sent, and whether an unsubscribe names one of them;
 //! 4. the check slots, after the principal and the tenant have been cleared,
 //!    so only a check can set them;
 //! 5. a position to read after, or to catch a subscription up from, must
@@ -187,6 +188,15 @@ fn id_in_use() -> Refusal {
     )
 }
 
+/// The refusal of a subscribe whose request id is not above every id the
+/// connection has sent.
+fn id_not_new() -> Refusal {
+    Refusal::new(
+        RefusalCode::BadMessage,
+        "the request id of a subscribe must be greater than every request id sent before it",
+    )
+}
+
 /// What the gateway keeps for one connection.
 ///
 /// The keys of the subscriptions it holds are charged to the budget the
@@ -196,6 +206,9 @@ fn id_in_use() -> Refusal {
 pub struct ConnState {
     info: ConnInfo,
     subs: BTreeMap<RequestId, Sub>,
+    /// The highest request id the connection has sent, whatever became of
+    /// the request: see [`ConnState::sent`].
+    highest: Option<RequestId>,
     in_flight: usize,
     closed: bool,
     /// What is taken from the server's budget for the keys of the
@@ -209,10 +222,29 @@ impl ConnState {
         ConnState {
             info,
             subs: BTreeMap::new(),
+            highest: None,
             in_flight: 0,
             closed: false,
             held: Charge::new(),
         }
+    }
+
+    /// Notes the id of a request the connection has sent, and says whether
+    /// it is above every id the connection sent before.
+    ///
+    /// A subscribe is taken only under such an id. A subscription is known
+    /// by its id alone, and the gateway keeps no list of the single requests
+    /// that wait. Under an id that has been used, the answer to the earlier
+    /// request, or a notice for an earlier subscription, may still be on its
+    /// way, and would be read as the end of the new subscription while the
+    /// backend holds it or goes on to make it. One number tells that no such
+    /// thing can be on its way (DX11013).
+    fn sent(&mut self, request: RequestId) -> bool {
+        let new = self.highest.is_none_or(|highest| request > highest);
+        if new {
+            self.highest = Some(request);
+        }
+        new
     }
 
     /// Ends a subscription, if the connection holds it, and gives back what
@@ -457,6 +489,9 @@ impl<B: Backend> Gateway<B> {
                 "the connection is closed",
             ));
         }
+        // Noted before anything can refuse the message: a request that was
+        // refused has used its id too.
+        let new_id = state.sent(message.request);
         let limits = &self.limits;
         let (max_name, max_key, max_payload, max_credential) = (
             limits.max_name,
@@ -513,6 +548,12 @@ impl<B: Backend> Gateway<B> {
                 if state.subs.contains_key(&message.request) {
                     self.stats.bookkeeping += 1;
                     return Err(id_in_use());
+                }
+                // And a subscription is given no id that anything sent
+                // before it could still be answered under (DX11013).
+                if kind == Kind::Subscribe && !new_id {
+                    self.stats.bookkeeping += 1;
+                    return Err(id_not_new());
                 }
                 if kind == Kind::Subscribe && state.subs.len() >= self.limits.max_subscriptions {
                     self.stats.bookkeeping += 1;
@@ -700,6 +741,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     }
 
     fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
+        self.state.sent(ask.request);
         let max = self.gateway.limits.max_blob;
         self.gateway.refuse_size("blob", data.len(), max)?;
         if ask.early {
@@ -726,6 +768,7 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     }
 
     fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
+        self.state.sent(ask.request);
         let max = self.gateway.limits.max_blob;
         self.gateway
             .refuse_size("blob", usize::try_from(blob.len).unwrap_or(usize::MAX), max)?;

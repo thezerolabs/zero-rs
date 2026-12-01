@@ -777,14 +777,14 @@ fn a_refusal_for_an_earlier_request_under_the_same_id_plants_no_subscription_the
 
     // The refusal comes first: a command to the stopped partition is
     // refused, and before the edge has passed that on the client subscribes
-    // under the same id, on the partition that runs.
+    // under the same id, on the partition that runs. A subscribe under an
+    // id that has been used is refused at once, so no engine answers it.
     let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
     wired.send(&Message::command(9, "deposit", stopped.clone(), "5"));
     let refused = wired.take(1).pop().unwrap();
-    wired.send(&Message::subscribe(9, healthy.clone()));
-    let subscribed = wired.take(1).pop().unwrap();
+    let subscribed = wired.subscribe(&Message::subscribe(9, healthy.clone()));
+    assert!(subscribed.is_none());
     wired.pass(refused);
-    wired.pass(subscribed);
     wired.settle();
     // Whatever the client was told, nobody holds a subscription that
     // another has forgotten, and none outlives the connection.
@@ -797,14 +797,15 @@ fn a_refusal_for_an_earlier_request_under_the_same_id_plants_no_subscription_the
     wired.close();
     wired.engines_come_to_hold(0);
 
-    // The subscription is in place first, and the refusal comes after.
+    // The refusal has been passed on before the client subscribes under
+    // the id. Nothing waits under it then, and it has been used all the
+    // same.
     let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
     wired.send(&Message::command(9, "deposit", stopped, "5"));
     let refused = wired.take(1).pop().unwrap();
-    wired.send(&Message::subscribe(9, healthy));
-    let subscribed = wired.take(1).pop().unwrap();
-    wired.pass(subscribed);
     wired.pass(refused);
+    let subscribed = wired.subscribe(&Message::subscribe(9, healthy));
+    assert!(subscribed.is_none());
     wired.settle();
     assert_eq!(
         wired.carrier_counts().subscriptions,

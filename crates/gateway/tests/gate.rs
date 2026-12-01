@@ -332,8 +332,16 @@ fn a_subscription_is_tracked_until_something_ends_it() {
     assert!(!g.outgoing(&mut c, &mut push(10, 4)));
     assert!(!g.outgoing(&mut c, &mut lagged));
     assert_eq!(g.stats().dropped, 2);
-    // The id can be used again.
-    g.conn(&mut c).submit(Message::subscribe(10, "k")).unwrap();
+    // The id can be used again, by any request but a subscribe: a
+    // subscription is given no id that has been used.
+    g.conn(&mut c)
+        .submit(Message::query(10, "n", "k", ""))
+        .unwrap();
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(10, "k"))),
+        RefusalCode::BadMessage
+    );
+    g.conn(&mut c).submit(Message::subscribe(11, "k")).unwrap();
 }
 
 #[test]
@@ -342,9 +350,10 @@ fn an_unsubscribe_must_name_a_subscription_the_connection_holds() {
     let mut g = gateway(checks, Limits::default());
     let mut c = ConnState::new(ConnInfo::memory(1));
     // The check refuses everything, so the subscription is put in place by
-    // hand, as if it had been allowed.
+    // hand, as if it had been allowed, under the next request id: the
+    // refused subscribe has used its own.
     assert_eq!(
-        code(g.conn(&mut c).submit(Message::subscribe(1, "k"))),
+        code(g.conn(&mut c).submit(Message::subscribe(0, "k"))),
         RefusalCode::Forbidden
     );
     let mut g = gateway(Checks::new(), Limits::default());
@@ -559,20 +568,24 @@ fn a_subscribe_and_its_unsubscribe_are_each_counted_until_answered() {
     assert_eq!(c.in_flight(), 1);
 
     // An unsubscribe sent before the subscribe is answered.
-    g.conn(&mut c).submit(Message::subscribe(3, "k")).unwrap();
-    g.conn(&mut c).submit(Message::unsubscribe(3, "k")).unwrap();
+    g.conn(&mut c).submit(Message::subscribe(110, "k")).unwrap();
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(110, "k"))
+        .unwrap();
     assert_eq!(c.in_flight(), 3);
-    assert!(g.outgoing(&mut c, &mut subscribed(3)));
-    assert!(g.outgoing(&mut c, &mut unsubscribed(3)));
+    assert!(g.outgoing(&mut c, &mut subscribed(110)));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(110)));
     assert_eq!(c.in_flight(), 1);
 
     // The subscription lags before the unsubscribe is answered. The answer
     // still comes, and still counts.
-    g.conn(&mut c).submit(Message::subscribe(4, "k")).unwrap();
-    assert!(g.outgoing(&mut c, &mut subscribed(4)));
-    g.conn(&mut c).submit(Message::unsubscribe(4, "k")).unwrap();
+    g.conn(&mut c).submit(Message::subscribe(111, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(111)));
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(111, "k"))
+        .unwrap();
     let mut lagged = Outbound {
-        request: 4,
+        request: 111,
         reply: Reply::Lagged {
             topic: Bytes::from_static(b"k"),
             position: Position {
@@ -583,7 +596,7 @@ fn a_subscribe_and_its_unsubscribe_are_each_counted_until_answered() {
     };
     assert!(g.outgoing(&mut c, &mut lagged));
     assert_eq!((c.subscriptions(), c.in_flight()), (0, 2));
-    assert!(g.outgoing(&mut c, &mut unsubscribed(4)));
+    assert!(g.outgoing(&mut c, &mut unsubscribed(111)));
     assert_eq!(c.in_flight(), 1);
 
     assert!(g.outgoing(&mut c, &mut answer(2)));
@@ -1220,9 +1233,13 @@ fn a_request_under_the_id_of_a_subscription_is_refused_until_the_subscription_en
 fn only_a_reply_that_ends_a_subscription_removes_it() {
     let mut g = gateway(Checks::new(), Limits::default());
     let mut c = ConnState::new(ConnInfo::memory(1));
-    // A query is still waiting when the client subscribes under its id.
+    // A query is still waiting when the client subscribes. The query has an
+    // id of its own: a subscribe under the id of a query is no longer
+    // taken, so nothing the client sent can be answered under the id of
+    // the subscription. What follows holds the gateway to its bookkeeping
+    // all the same, for a backend that answers under that id.
     g.conn(&mut c)
-        .submit(Message::query(1, "n", "j", ""))
+        .submit(Message::query(0, "n", "j", ""))
         .unwrap();
     g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
     assert_eq!((c.subscriptions(), c.in_flight()), (1, 2));
@@ -1234,8 +1251,8 @@ fn only_a_reply_that_ends_a_subscription_removes_it() {
         hash: [1; 32],
         len: 3,
     };
-    // The answer to the query is passed on and leaves the subscription
-    // alone, before the subscribe is answered and after.
+    // The answer to a query is passed on and leaves the subscription alone,
+    // before the subscribe is answered and after.
     let mut query_answered = Outbound {
         request: 1,
         reply: Reply::Answer {
@@ -1320,11 +1337,12 @@ fn a_refusal_that_ends_a_subscription_with_no_unsubscribe_waiting_has_the_backen
         Limits::default(),
     );
     let mut c = ConnState::new(ConnInfo::memory(7));
-    // A query is still waiting when the client subscribes under its id, and
-    // the query is refused. The gateway cannot tell that refusal from one
-    // of the subscribe, which the backend may yet put in place.
+    // A subscribe is refused while a query waits. A subscribe can no longer
+    // go under the id of a query that waits, so the refusal is the
+    // subscribe's own; the gateway tells the backend to drop all the same,
+    // since it cannot know what a backend that refuses has kept.
     g.conn(&mut c)
-        .submit(Message::query(9, "n", "j", ""))
+        .submit(Message::query(6, "n", "j", ""))
         .unwrap();
     g.conn(&mut c).submit(Message::subscribe(9, "k")).unwrap();
     assert!(g.outgoing(&mut c, &mut refused(9, RefusalCode::Stopped)));
@@ -1334,14 +1352,18 @@ fn a_refusal_that_ends_a_subscription_with_no_unsubscribe_waiting_has_the_backen
         vec![(7, 9, Bytes::from_static(b"t/k"))],
         "under the key the subscription was made with"
     );
-    // The subscribe is answered all the same, and nothing follows it.
+    // A backend that answers the subscribe all the same has that passed
+    // on, and nothing follows it.
     assert!(g.outgoing(&mut c, &mut subscribed(9)));
     assert_eq!(c.in_flight(), 0);
     assert!(!g.outgoing(&mut c, &mut push(9, 2)));
 
-    // The same when the subscription was already in place.
+    // The same when the subscription was already in place: on a connection
+    // of its own, with the same number, since an id below 9 is no longer
+    // one this connection can subscribe under.
+    let mut c = ConnState::new(ConnInfo::memory(7));
     g.conn(&mut c)
-        .submit(Message::query(8, "n", "j", ""))
+        .submit(Message::query(6, "n", "j", ""))
         .unwrap();
     g.conn(&mut c).submit(Message::subscribe(8, "k")).unwrap();
     assert!(g.outgoing(&mut c, &mut subscribed(8)));
@@ -1546,8 +1568,10 @@ fn a_subscribe_the_budget_has_no_room_for_is_refused_before_anything_is_queued()
         code(g.conn(&mut d).submit(Message::subscribe(1, "room-1"))),
         RefusalCode::Overloaded
     );
+    // A shorter key fits, under the next request id: the refused subscribe
+    // has used its own.
     g.conn(&mut d)
-        .submit(Message::subscribe(1, "room"))
+        .submit(Message::subscribe(2, "room"))
         .unwrap();
     assert_eq!(budget.used(), 10);
 
@@ -1562,17 +1586,209 @@ fn a_subscribe_the_budget_has_no_room_for_is_refused_before_anything_is_queued()
         .unwrap();
     assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
     assert_eq!(budget.used(), 4);
+    // The subscribe that had no room is sent again, under a new request id.
     g.conn(&mut c)
-        .submit(Message::subscribe(2, "room-2"))
+        .submit(Message::subscribe(4, "room-2"))
         .unwrap();
     assert_eq!(budget.used(), 10);
-    assert!(g.outgoing(&mut c, &mut lagged(2)));
+    assert!(g.outgoing(&mut c, &mut lagged(4)));
 
     // A subscribe the backend refuses holds nothing either.
     g.backend_mut().refuse = Some(Refusal::overloaded(5));
     assert_eq!(
-        code(g.conn(&mut c).submit(Message::subscribe(4, "room-4"))),
+        code(g.conn(&mut c).submit(Message::subscribe(5, "room-4"))),
         RefusalCode::Overloaded
     );
     assert_eq!((c.subscriptions(), budget.used()), (0, 4));
+}
+
+#[test]
+fn a_subscribe_is_taken_only_under_an_id_above_every_id_the_connection_has_sent() {
+    let limits = Limits {
+        max_key: 4,
+        ..Limits::default()
+    };
+    let mut g = gateway(Checks::new(), limits);
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    // Requests of every kind use their ids, answered or not: a query that
+    // has its answer, a command and a signal that wait, a blob to store and
+    // one to load, and a query that is refused for its size.
+    g.conn(&mut c)
+        .submit(Message::query(3, "n", "k", ""))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut answer(3)));
+    g.conn(&mut c)
+        .submit(Message::command(5, "n", "k", ""))
+        .unwrap();
+    g.conn(&mut c)
+        .submit(Message::signal(4, "n", "k", ""))
+        .unwrap();
+    g.conn(&mut c)
+        .store_blob(Message::store_blob(7), Bytes::from_static(b"abc"))
+        .unwrap();
+    g.conn(&mut c)
+        .load_blob(Message::load_blob(9), blob)
+        .unwrap();
+    assert_eq!(
+        code(
+            g.conn(&mut c)
+                .submit(Message::query(11, "n", "too-long", ""))
+        ),
+        RefusalCode::TooLarge
+    );
+    let routed = g.backend().routed.len();
+    let refused = g.stats().bookkeeping;
+    for request in [0, 3, 4, 5, 6, 7, 9, 10, 11] {
+        let refusal = g
+            .conn(&mut c)
+            .submit(Message::subscribe(request, "k"))
+            .expect_err("refused");
+        assert_eq!(refusal.code, RefusalCode::BadMessage, "{request}");
+        assert!(refusal.detail.contains("greater"), "{}", refusal.detail);
+    }
+    // In a batch too.
+    let mut shared = SharedCredential::new(Bytes::from_static(b"token"));
+    assert_eq!(
+        code(
+            g.conn(&mut c)
+                .submit_shared(Message::subscribe(8, "k"), &mut shared)
+        ),
+        RefusalCode::BadMessage
+    );
+    assert_eq!(g.backend().routed.len(), routed);
+    assert_eq!(g.stats().bookkeeping, refused + 10);
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 4));
+
+    // Above them all a subscribe is taken.
+    g.conn(&mut c).submit(Message::subscribe(12, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(12)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 4));
+    // Its unsubscribe carries its id, and once it has ended the id is free
+    // for any request but another subscribe.
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(12, "k"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut unsubscribed(12)));
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(12, "k"))),
+        RefusalCode::BadMessage
+    );
+    g.conn(&mut c)
+        .submit(Message::query(12, "n", "k", ""))
+        .unwrap();
+    // An id below the highest is as good as any for a request that is not
+    // a subscribe.
+    g.conn(&mut c)
+        .submit(Message::query(2, "n", "k", ""))
+        .unwrap();
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 6));
+
+    // A subscribe that was refused has used its id too, whoever refused it:
+    // here the backend.
+    g.backend_mut().refuse = Some(Refusal::overloaded(1));
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(20, "k"))),
+        RefusalCode::Overloaded
+    );
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(20, "k"))),
+        RefusalCode::BadMessage
+    );
+    g.conn(&mut c).submit(Message::subscribe(21, "k")).unwrap();
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 7));
+}
+
+#[test]
+fn the_highest_request_id_there_is_can_be_subscribed_once_and_ends_the_ids_for_subscribes() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    g.conn(&mut c)
+        .submit(Message::subscribe(u64::MAX, "k"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(u64::MAX)));
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(u64::MAX, "k"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut unsubscribed(u64::MAX)));
+    for request in [u64::MAX, u64::MAX - 1, 0] {
+        assert_eq!(
+            code(g.conn(&mut c).submit(Message::subscribe(request, "k"))),
+            RefusalCode::BadMessage,
+            "{request}"
+        );
+    }
+    // Other requests go on.
+    g.conn(&mut c)
+        .submit(Message::query(u64::MAX, "n", "k", ""))
+        .unwrap();
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 1));
+}
+
+#[test]
+fn a_subscription_that_lags_while_its_unsubscribe_waits_does_not_free_its_id_for_a_subscribe() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    g.conn(&mut c).submit(Message::unsubscribe(1, "k")).unwrap();
+    let mut lagged = Outbound {
+        request: 1,
+        reply: Reply::Lagged {
+            topic: Bytes::from_static(b"k"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(2),
+            },
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut lagged));
+    // The subscription is over and the answer to its unsubscribe is still
+    // to come. A subscribe under the id now would be ended by that answer,
+    // or by one after it, while the backend kept it.
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 1));
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(1, "k"))),
+        RefusalCode::BadMessage
+    );
+    assert_eq!(g.backend().routed.len(), 2);
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
+    assert!(g.backend().dropped.is_empty());
+}
+
+#[test]
+fn a_subscription_the_backend_was_told_to_drop_does_not_free_its_id_for_a_subscribe() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    // The carrier lets go of one subscription, and a refusal ends another.
+    // The backend is told to drop each, and may act on that late.
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    g.conn(&mut c).drop_subscription(1);
+    g.conn(&mut c).submit(Message::subscribe(2, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(2)));
+    assert!(g.outgoing(&mut c, &mut refused(2, RefusalCode::Stopped)));
+    let dropped = vec![
+        (1, 1, Bytes::from_static(b"k")),
+        (1, 2, Bytes::from_static(b"k")),
+    ];
+    assert_eq!(g.backend().dropped, dropped);
+    assert_eq!(c.subscriptions(), 0);
+    // A subscribe for the same connection, request id and key is what a
+    // late drop would end. There is none: the backend is asked for a
+    // subscription under one request id once in the life of a connection.
+    let routed = g.backend().routed.len();
+    for request in [1, 2] {
+        assert_eq!(
+            code(g.conn(&mut c).submit(Message::subscribe(request, "k"))),
+            RefusalCode::BadMessage,
+            "{request}"
+        );
+    }
+    assert_eq!(g.backend().routed.len(), routed);
+    assert_eq!(g.backend().dropped, dropped);
+    assert_eq!(c.subscriptions(), 0);
 }

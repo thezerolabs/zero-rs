@@ -147,6 +147,9 @@ pub struct WireCarrier {
     /// Requests that are with the gateway and have not been answered.
     in_flight: usize,
     subs: BTreeMap<RequestId, Sub>,
+    /// The highest request id the client has sent, whatever became of the
+    /// request: see [`WireCarrier::sent`].
+    highest: Option<RequestId>,
     preface_at: Option<Nanos>,
     idle_at: Option<Nanos>,
     stall_at: Option<Nanos>,
@@ -184,6 +187,7 @@ impl WireCarrier {
             write_blocked: false,
             in_flight: 0,
             subs: BTreeMap::new(),
+            highest: None,
             preface_at: None,
             idle_at: None,
             stall_at: None,
@@ -482,6 +486,7 @@ impl WireCarrier {
                 credential,
                 data,
             } => {
+                self.sent(request);
                 if self.refuse_id_in_use(request) {
                     return;
                 }
@@ -497,6 +502,7 @@ impl WireCarrier {
                 credential,
                 blob,
             } => {
+                self.sent(request);
                 if self.refuse_id_in_use(request) {
                     return;
                 }
@@ -531,7 +537,16 @@ impl WireCarrier {
         message.early = early;
         let request = message.request;
         let kind = message.kind;
+        let new_id = self.sent(request);
         if kind != Kind::Unsubscribe && self.refuse_id_in_use(request) {
+            return;
+        }
+        if kind == Kind::Subscribe && !new_id {
+            let refusal = Refusal::new(
+                RefusalCode::BadMessage,
+                "the request id of a subscribe must be greater than every request id sent before it",
+            );
+            self.refuse(request, refusal);
             return;
         }
         if kind == Kind::Subscribe && self.subs.len() >= self.config.max_subscriptions {
@@ -584,6 +599,21 @@ impl WireCarrier {
         );
         self.refuse(request, refusal);
         true
+    }
+
+    /// Notes the id of a request the client has sent, and says whether it is
+    /// above every id the client sent before. A subscribe is taken only
+    /// under such an id: under one that has been used, the answer to the
+    /// earlier request could still come and would be taken to be about the
+    /// subscription. The gateway holds the connection to the same rule, and
+    /// the carrier refuses first so that the two count the same requests
+    /// (DX11013).
+    fn sent(&mut self, request: RequestId) -> bool {
+        let new = self.highest.is_none_or(|highest| request > highest);
+        if new {
+            self.highest = Some(request);
+        }
+        new
     }
 
     /// Queues the answer to a request the gateway would not take.

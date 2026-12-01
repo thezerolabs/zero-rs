@@ -92,6 +92,17 @@
 //! not. Two requests that share an id and are not subscriptions are not
 //! told apart by the server, nor are their answers.
 //!
+//! The id of a subscribe must be greater than the id of every request the
+//! client has sent on the connection before it: requests of every kind,
+//! blobs among them, answered or not, taken or refused. A subscribe under
+//! any other id is refused with `BadMessage`, and one that was refused for
+//! whatever reason is sent again under a new id. So an id names at most one
+//! subscription for as long as the connection lasts, and nothing sent
+//! before a subscribe can be answered under its id. A client that numbers
+//! its requests upward, as [`ClientCodec`] does, keeps the rule without
+//! knowing it. A request that is not a subscribe may use any id that is not
+//! that of a subscription.
+//!
 //! The answer to a request is an `OUTBOUND` frame with the same id. A client
 //! may send any number of requests without waiting, and the answers come
 //! back as they are ready, in any order. A message the gateway will not take

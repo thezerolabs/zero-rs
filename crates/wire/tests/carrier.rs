@@ -3218,8 +3218,9 @@ fn a_step_down_that_ends_a_hundred_subscriptions_leaves_the_carrier_and_the_gate
     // A subscription the server ended is gone from the backend already, so
     // the backend is not asked to drop it.
     assert!(seam.gateway.backend().dropped.is_empty());
-    // Every id is free again.
-    seam.send(&Message::subscribe(1, "room-1"));
+    // Every id is free again for a request that is not a subscribe, and a
+    // new subscription takes a new id.
+    seam.send(&Message::subscribe(206, "room-1"));
     seam.send(&query(100));
     assert_eq!(seam.gateway(), (2, 1));
     assert_eq!(seam.carrier(), (2, 1));
@@ -3404,4 +3405,113 @@ fn the_carrier_is_open_from_the_preface_until_it_begins_to_close() {
     rig.deliver(1, refused(RefusalCode::Stopped, ""));
     assert_eq!(rig.counts(), counts);
     assert!(!rig.carrier.is_open());
+}
+
+/// The requests among `events` that were refused as breaking the protocol,
+/// in order.
+fn bad_messages(events: &[ClientEvent]) -> Vec<RequestId> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request,
+                reply: Reply::Refused(refusal),
+            }) if refusal.code == RefusalCode::BadMessage => Some(*request),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_subscribe_under_an_id_that_is_not_above_every_id_sent_is_refused_before_it_reaches_the_gateway()
+ {
+    let mut rig = Rig::open(WireConfig::default());
+    // Requests of every kind use their ids: one alone, those of a batch, a
+    // blob to store and one to load.
+    let mut bytes = message_frame(&query(3));
+    bytes.extend_from_slice(&batch_frame(b"", &[command(5), query(4)]));
+    frame::put_store_blob(&mut bytes, 7, b"", b"hello", usize::MAX).unwrap();
+    frame::put_load_blob(&mut bytes, 9, b"", &sample_blob()).unwrap();
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.take().len(), 3);
+    assert_eq!(rig.counts(), (5, 0));
+    // Answered or not.
+    rig.deliver(3, answer(1));
+    rig.read();
+
+    let mut bytes = Vec::new();
+    for request in [0, 3, 4, 5, 6, 7, 9] {
+        bytes.extend_from_slice(&message_frame(&Message::subscribe(request, "t")));
+    }
+    bytes.extend_from_slice(&batch_frame(b"", &[Message::subscribe(8, "t")]));
+    rig.send(&bytes);
+    assert_eq!(bad_messages(&rig.read()), vec![0, 3, 4, 5, 6, 7, 9, 8]);
+    assert!(rig.gateway.take().is_empty());
+    assert_eq!(rig.counts(), (4, 0));
+
+    // Above them all a subscribe is taken.
+    rig.send(&message_frame(&Message::subscribe(10, "t")));
+    assert_eq!(rig.gateway.take().len(), 1);
+    rig.deliver(10, subscribed());
+    assert_eq!(rig.counts(), (4, 1));
+    // Once it has ended, its id is free for any request but a subscribe,
+    // and so is an id below it.
+    rig.send(&message_frame(&Message::unsubscribe(10, "t")));
+    rig.deliver(10, Reply::Unsubscribed);
+    assert_eq!(rig.gateway.take().len(), 1);
+    assert_eq!(rig.counts(), (4, 0));
+    let mut bytes = message_frame(&Message::subscribe(10, "t"));
+    bytes.extend_from_slice(&message_frame(&query(10)));
+    bytes.extend_from_slice(&message_frame(&query(2)));
+    rig.send(&bytes);
+    assert_eq!(rig.gateway.take().len(), 2);
+    assert_eq!(rig.counts(), (6, 0));
+    rig.read();
+
+    // A subscribe the carrier refused itself has used its id too: here one
+    // past the most subscriptions the connection may hold.
+    let config = WireConfig {
+        max_subscriptions: 1,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    let mut bytes = message_frame(&Message::subscribe(1, "t"));
+    bytes.extend_from_slice(&message_frame(&Message::subscribe(2, "u")));
+    rig.send(&bytes);
+    rig.deliver(1, subscribed());
+    rig.send(&message_frame(&Message::unsubscribe(1, "t")));
+    rig.deliver(1, Reply::Unsubscribed);
+    assert_eq!(rig.counts(), (0, 0));
+    rig.read();
+    rig.send(&message_frame(&Message::subscribe(2, "u")));
+    assert_eq!(bad_messages(&rig.read()), vec![2]);
+    rig.send(&message_frame(&Message::subscribe(3, "u")));
+    assert_eq!(rig.gateway.take().len(), 3);
+    assert_eq!(rig.counts(), (1, 1));
+}
+
+#[test]
+fn a_subscription_that_ends_while_its_unsubscribe_waits_does_not_free_its_id_for_a_subscribe() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    rig.deliver(1, subscribed());
+    rig.send(&message_frame(&Message::unsubscribe(1, "t")));
+    assert_eq!(rig.gateway.take().len(), 2);
+    assert_eq!(rig.counts(), (1, 1));
+    // The client was too slow for the subscription. It is over, and the
+    // answer to its unsubscribe is still to come.
+    rig.deliver(
+        1,
+        Reply::Lagged {
+            topic: Bytes::from_static(b"t"),
+            position: position(2),
+        },
+    );
+    assert_eq!(rig.counts(), (1, 0));
+    rig.read();
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    assert_eq!(bad_messages(&rig.read()), vec![1]);
+    assert!(rig.gateway.take().is_empty());
+    rig.deliver(1, Reply::Unsubscribed);
+    assert_eq!(rig.counts(), (0, 0));
 }
