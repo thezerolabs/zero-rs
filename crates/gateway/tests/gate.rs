@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use zero_rs_gateway::testing::Recorder;
 use zero_rs_gateway::{
-    BLOB_LOAD, BLOB_STORE, Backend, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch,
+    BLOB_LOAD, BLOB_STORE, Backend, Budget, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch,
     Gateway, Kind, Limits, Message, Outbound, Reply, RequestId, SharedCredential, Slot, Verdict,
 };
 use zr_core::{BlobRef, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
@@ -1349,4 +1349,230 @@ fn a_refusal_that_ends_a_subscription_with_no_unsubscribe_waiting_has_the_backen
     assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
     assert_eq!(g.backend().dropped.len(), 2);
     assert_eq!(g.backend().dropped[1].1, 8);
+}
+
+fn lagged(request: RequestId) -> Outbound {
+    Outbound {
+        request,
+        reply: Reply::Lagged {
+            topic: Bytes::from_static(b"k"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(9),
+            },
+        },
+    }
+}
+
+/// A subscribe as it comes out of a frame: its key is a part of the buffer
+/// the whole frame arrived in, which is returned beside it.
+fn subscribe_in_a_frame(request: RequestId, key: &str) -> (Message, Bytes) {
+    let mut frame = key.as_bytes().to_vec();
+    frame.resize(key.len() + 4096, 0x5a);
+    let frame = Bytes::from(frame);
+    let mut message = Message::subscribe(request, frame.slice(..key.len()));
+    message.payload = frame.slice(key.len()..);
+    (message, frame)
+}
+
+/// Whether `part` lies in the buffer of `whole`.
+fn is_part_of(part: &Bytes, whole: &Bytes) -> bool {
+    whole.as_ptr_range().contains(&part.as_ptr())
+}
+
+#[test]
+fn the_key_of_a_subscription_is_charged_to_the_budget_until_the_subscription_ends() {
+    let budget = Budget::new(1 << 20);
+    let mut g = gateway(Checks::new(), Limits::default()).with_budget(budget.clone());
+    let mut c = ConnState::new(ConnInfo::memory(11));
+
+    // A request that is not a subscription is handed on and holds nothing.
+    g.conn(&mut c)
+        .submit(Message::query(1, "get", "account", "a payload"))
+        .unwrap();
+    assert_eq!(budget.used(), 0);
+    assert!(g.outgoing(&mut c, &mut answer(1)));
+
+    // A subscription holds its key, and nothing of the payload it came with.
+    let (subscribe, _frame) = subscribe_in_a_frame(2, "room-2");
+    g.conn(&mut c).submit(subscribe).unwrap();
+    assert_eq!(budget.used(), 6);
+    // Its subscribe is refused.
+    assert!(g.outgoing(&mut c, &mut refused(2, RefusalCode::Stopped)));
+    assert_eq!(budget.used(), 0);
+
+    // It lags.
+    g.conn(&mut c)
+        .submit(Message::subscribe(3, "room-03"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(3)));
+    assert_eq!(budget.used(), 7);
+    assert!(g.outgoing(&mut c, &mut lagged(3)));
+    assert_eq!(budget.used(), 0);
+
+    // The client ends it: the key is held until the unsubscribe is answered.
+    g.conn(&mut c)
+        .submit(Message::subscribe(4, "room-004"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(4)));
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(4, "room-004"))
+        .unwrap();
+    assert_eq!(budget.used(), 8);
+    assert!(g.outgoing(&mut c, &mut unsubscribed(4)));
+    assert_eq!(budget.used(), 0);
+
+    // The server ends it.
+    g.conn(&mut c)
+        .submit(Message::subscribe(5, "room-0005"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(5)));
+    assert_eq!(budget.used(), 9);
+    let stop = Refusal::new(RefusalCode::Stopped, "the partition stopped");
+    assert!(g.ended(&mut c, 5, stop).is_some());
+    assert_eq!(budget.used(), 0);
+
+    // The carrier lets go of it.
+    g.conn(&mut c)
+        .submit(Message::subscribe(6, "room-00006"))
+        .unwrap();
+    assert_eq!(budget.used(), 10);
+    g.conn(&mut c).drop_subscription(6);
+    assert_eq!(budget.used(), 0);
+
+    // The connection closes with several in place.
+    for request in 7..10 {
+        g.conn(&mut c)
+            .submit(Message::subscribe(request, format!("room-{request}")))
+            .unwrap();
+    }
+    assert_eq!((c.subscriptions(), budget.used()), (3, 18));
+    g.closed(&mut c);
+    assert_eq!((c.subscriptions(), budget.used()), (0, 0));
+
+    // A connection that is dropped without being closed gives back what it
+    // held all the same.
+    let mut d = ConnState::new(ConnInfo::memory(12));
+    g.conn(&mut d)
+        .submit(Message::subscribe(1, "room"))
+        .unwrap();
+    assert_eq!(budget.used(), 4);
+    drop(d);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn a_subscription_keeps_its_keys_in_buffers_of_their_own_and_is_charged_for_both() {
+    let budget = Budget::new(1 << 20);
+    let mut g = gateway(
+        Checks::new().with(Slot::Tenant, Box::new(Prefix)),
+        Limits::default(),
+    )
+    .with_budget(budget.clone());
+    let mut c = ConnState::new(ConnInfo::memory(13));
+    let (subscribe, frame) = subscribe_in_a_frame(1, "room");
+    assert!(is_part_of(&subscribe.key, &frame));
+    g.conn(&mut c).submit(subscribe).unwrap();
+    // The key the subscription was made with, `t/room`, and the key the
+    // client sent, which differs from it and is kept beside it.
+    assert_eq!(budget.used(), 6 + 4);
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+
+    // What a push is given as its topic is the key the client sent, as the
+    // subscription keeps it: not a part of the frame the subscribe came in,
+    // which would be kept whole for as long as the subscription lasts.
+    let mut out = Outbound {
+        request: 1,
+        reply: Reply::Push {
+            topic: Bytes::from_static(b"t/room"),
+            position: Position {
+                partition: 0,
+                lsn: Lsn(2),
+            },
+            body: Bytes::new(),
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut out));
+    let Reply::Push { topic, .. } = &out.reply else {
+        panic!("not a push: {out:?}");
+    };
+    assert_eq!(&topic[..], b"room");
+    assert!(!is_part_of(topic, &frame), "the key the client sent");
+
+    // A key no check changed is kept once, and so charged once.
+    let mut plain = gateway(Checks::new(), Limits::default()).with_budget(budget.clone());
+    let mut d = ConnState::new(ConnInfo::memory(14));
+    let (subscribe, plain_frame) = subscribe_in_a_frame(2, "hall");
+    plain.conn(&mut d).submit(subscribe).unwrap();
+    assert_eq!(budget.used(), 10 + 4);
+
+    // The backend is told to drop each under the key it was made with, as
+    // the subscription keeps it.
+    plain.closed(&mut d);
+    g.closed(&mut c);
+    assert_eq!(budget.used(), 0);
+    let (_, _, key) = &plain.backend().dropped[0];
+    assert_eq!(&key[..], b"hall");
+    assert!(!is_part_of(key, &plain_frame), "the key it was made with");
+    let (_, _, key) = &g.backend().dropped[0];
+    assert_eq!(&key[..], b"t/room");
+}
+
+#[test]
+fn a_subscribe_the_budget_has_no_room_for_is_refused_before_anything_is_queued() {
+    let budget = Budget::new(10);
+    let mut g = gateway(Checks::new(), Limits::default()).with_budget(budget.clone());
+    let mut c = ConnState::new(ConnInfo::memory(15));
+    g.conn(&mut c)
+        .submit(Message::subscribe(1, "room-1"))
+        .unwrap();
+    assert_eq!(budget.used(), 6);
+
+    // Four bytes are left, and the next key needs six.
+    let refusal = g
+        .conn(&mut c)
+        .submit(Message::subscribe(2, "room-2"))
+        .expect_err("refused");
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert!(refusal.retry_after_ms > 0);
+    assert_eq!(g.backend().routed.len(), 1, "nothing was queued");
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 1));
+    assert_eq!(budget.used(), 6);
+    assert_eq!(g.stats().bookkeeping, 1);
+
+    // Another connection of the server meets the same budget.
+    let mut d = ConnState::new(ConnInfo::memory(16));
+    assert_eq!(
+        code(g.conn(&mut d).submit(Message::subscribe(1, "room-1"))),
+        RefusalCode::Overloaded
+    );
+    g.conn(&mut d)
+        .submit(Message::subscribe(1, "room"))
+        .unwrap();
+    assert_eq!(budget.used(), 10);
+
+    // What holds nothing between calls is still taken.
+    g.conn(&mut c)
+        .submit(Message::query(3, "get", "account", ""))
+        .unwrap();
+    // So is an unsubscribe, which gives room back once it is answered.
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    g.conn(&mut c)
+        .submit(Message::unsubscribe(1, "room-1"))
+        .unwrap();
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
+    assert_eq!(budget.used(), 4);
+    g.conn(&mut c)
+        .submit(Message::subscribe(2, "room-2"))
+        .unwrap();
+    assert_eq!(budget.used(), 10);
+    assert!(g.outgoing(&mut c, &mut lagged(2)));
+
+    // A subscribe the backend refuses holds nothing either.
+    g.backend_mut().refuse = Some(Refusal::overloaded(5));
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::subscribe(4, "room-4"))),
+        RefusalCode::Overloaded
+    );
+    assert_eq!((c.subscriptions(), budget.used()), (0, 4));
 }
