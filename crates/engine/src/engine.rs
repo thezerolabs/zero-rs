@@ -13,6 +13,7 @@ use zr_core::{
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
+use crate::gather::Gather;
 use crate::part::Core;
 use crate::subs::Subs;
 
@@ -382,6 +383,11 @@ pub struct EngineStats {
     pub timers_fired: u64,
     /// Timers whose command was dropped because its record could never fit.
     pub timers_dropped: u64,
+    /// Appends held back for more commands before they began, as a log
+    /// whose appends wait for a shared full flush asks (DX0619).
+    pub gathers: u64,
+    /// Of those, the ones that began when the wait ran out.
+    pub gather_timeouts: u64,
     /// Outcomes of requests waiting for the disk, now.
     pub waiting: usize,
     /// Subscriptions held, now, those catching up from the log included.
@@ -449,6 +455,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
+    /// When the next append begins, if the log asks for a wait (DX0619).
+    gather: Gather,
     /// Outcomes that reveal nothing that is not durable: refusals, and the
     /// replies to repeats of durable commands. They come out ahead of
     /// `held`.
@@ -558,6 +566,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
         let hard = log.max_batch().min(FORMAT_LIMIT);
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
+        let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
         Ok(Engine {
             core,
@@ -570,6 +579,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             durable: last,
             building: Records::new(),
             flying: None,
+            gather,
             ready: VecDeque::new(),
             held: VecDeque::new(),
             waiting: 0,
@@ -713,6 +723,22 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.flying.is_some() && self.log.wait_ends_on_bell()
     }
 
+    /// Whether the batch being built is held back for more commands, as a
+    /// log whose appends wait for a shared full flush asks (DX0619). It is
+    /// written once it holds as many records as the last append carried,
+    /// once it is full, or at [`Engine::next_timer`] at the latest. Until
+    /// then the engine needs no ticks but for a new message.
+    pub fn is_gathering(&self) -> bool {
+        self.gather.until().is_some()
+    }
+
+    /// Has the engine write what it builds without waiting for more
+    /// commands, from now on: for a driver that takes no more messages, as
+    /// in a shutdown.
+    pub fn stop_gathering(&mut self) {
+        self.gather.end();
+    }
+
     /// Whether there is nothing in flight, nothing to write and nothing
     /// waiting to be released. An idle engine needs no ticks until the next
     /// message or [`Engine::next_timer`].
@@ -723,12 +749,17 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             && self.held.is_empty()
     }
 
-    /// When the earliest timer is due.
+    /// When the earliest timer is due, or when the batch held back for more
+    /// commands is to be written ([`Engine::is_gathering`]), whichever is
+    /// first.
     pub fn next_timer(&self) -> Option<Timestamp> {
         if self.stopped.is_some() {
             None
         } else {
-            self.core.timers.next_due()
+            [self.core.timers.next_due(), self.gather.until()]
+                .into_iter()
+                .flatten()
+                .min()
         }
     }
 
@@ -747,6 +778,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         s.assigned = self.assigned;
         s.durable = self.durable;
         s.stopped = self.stopped.is_some();
+        (s.gathers, s.gather_timeouts) = self.gather.counts();
         s
     }
 
@@ -755,6 +787,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Gives the engine the time. Time never goes backwards: an earlier time
     /// than the last is ignored, so the times on records only increase.
     pub fn set_time(&mut self, now: Timestamp) {
+        self.gather.clock_behind(now < self.now);
         if now > self.now {
             self.now = now;
         }
@@ -1170,10 +1203,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     // ---- progress
 
     /// Moves things along: collects the append in flight, fires due timers,
-    /// and starts the next append. Returns whether anything happened.
+    /// and starts the next append unless the batch is held back for more
+    /// commands. Returns whether anything happened.
     ///
     /// Never blocks. Call it after offering messages, and keep calling while
-    /// [`Engine::is_idle`] is false.
+    /// [`Engine::is_idle`] is false; while [`Engine::is_gathering`], only
+    /// after a new message or at [`Engine::next_timer`].
     pub fn tick(&mut self) -> bool {
         if self.stopped.is_some() {
             return false;
@@ -1186,6 +1221,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.flying = None;
                     self.durable = lsn;
                     self.stats.batches += 1;
+                    self.gather.ended(self.now);
                     self.run_after_commit();
                     progress = true;
                 }
@@ -1202,10 +1238,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
         }
         progress |= self.fire_timers();
-        if self.flying.is_none() && !self.building.is_empty() {
+        if self.flying.is_none() && !self.building.is_empty() && !self.hold_back() {
             match self.log.begin_append(&self.building) {
                 Ok(()) => {
                     self.flying = Some(self.assigned);
+                    self.gather.began(self.now, self.building.len());
                     self.building.clear();
                     progress = true;
                 }
@@ -1320,6 +1357,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     fn batch_has_room(&self) -> bool {
         self.building.len() < self.cfg.max_batch_records && self.building.framed_len() < self.soft
+    }
+
+    /// Whether the batch being built waits for more commands before it is
+    /// written (DX0619). A batch the engine can add nothing more to does
+    /// not.
+    fn hold_back(&mut self) -> bool {
+        let full = !self.can_accept();
+        self.gather.hold(self.now, self.building.len(), full)
     }
 
     /// The position that must be durable before something produced now may
@@ -1782,6 +1827,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.starting.clear();
         self.building.clear();
         self.flying = None;
+        self.gather.end();
         self.commits.clear();
         self.stopped = Some(refusal);
     }

@@ -64,7 +64,7 @@ use zero_rs_bench::{
 };
 use zr_base::alloc::Counting;
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
-use zr_runtime::{DirStorage, Runtime, Sleeps};
+use zr_runtime::{DirStorage, Handle, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
@@ -121,19 +121,19 @@ fn main() {
     if what == "closed" || what == "all" {
         let threads = args.num("threads", 4);
         let depth = args.num("depth", 64);
-        let before = stats(dir.as_deref());
+        let before = stats(dir.as_deref(), &handle);
         println!("{}", closed_loop(&handle, threads, depth, keys, duration));
-        storage_in_loop(dir.as_deref(), before);
-        let before = stats(dir.as_deref());
+        storage_in_loop(dir.as_deref(), &handle, before);
+        let before = stats(dir.as_deref(), &handle);
         println!("{}", closed_loop(&handle, 1, 1, keys, duration));
-        storage_in_loop(dir.as_deref(), before);
+        storage_in_loop(dir.as_deref(), &handle, before);
     }
     if what == "open" || what == "all" {
         let rate = args.num("rate", 100_000);
         let senders = args.num("senders", 2);
-        let before = stats(dir.as_deref());
+        let before = stats(dir.as_deref(), &handle);
         println!("{}", open_loop(&handle, rate, keys, duration, senders));
-        storage_in_loop(dir.as_deref(), before);
+        storage_in_loop(dir.as_deref(), &handle, before);
     }
     if what == "allocs" || what == "all" {
         let mut caller = Caller::new(&handle, 64, keys);
@@ -192,36 +192,55 @@ fn main() {
         sleeps.in_ring += s.in_ring;
         sleeps.rung += s.rung;
     }
+    let (waited, ran_out) = waits(&handle);
     println!(
-        "sleeps: {} parked, {} naps while a write was on its way, {} in the log, {} bells rung",
+        "sleeps: {} parked, {} naps while a write was on its way, {} in the log, {} bells rung; {waited} writes held back for more commands, {ran_out} of them until the wait ran out",
         sleeps.parked, sleeps.naps, sleeps.in_ring, sleeps.rung
     );
     drop(handle);
     runtime.shutdown();
 }
 
-/// What the storage has done so far, if the log is on disk.
-fn stats(dir: Option<&StdDir>) -> StdStats {
-    dir.map(StdDir::stats).unwrap_or_default()
+/// What the storage has done so far, if the log is on disk, and the writes
+/// the partitions held back for more commands ([`waits`]).
+fn stats(dir: Option<&StdDir>, handle: &Handle<Ledger>) -> (StdStats, (u64, u64)) {
+    (dir.map(StdDir::stats).unwrap_or_default(), waits(handle))
+}
+
+/// The writes the partitions have held back for more commands so far, and
+/// of those the ones whose wait ran out.
+fn waits(handle: &Handle<Ledger>) -> (u64, u64) {
+    (0..handle.partitions()).fold((0, 0), |(waited, ran_out), p| {
+        let engine = handle.stats_snapshot(p).unwrap_or_default().engine;
+        (waited + engine.gathers, ran_out + engine.gather_timeouts)
+    })
 }
 
 /// Prints what the storage did during one loop, from `before` on: its
-/// write-and-syncs, and the full flushes shared between them.
-fn storage_in_loop(dir: Option<&StdDir>, before: StdStats) {
+/// write-and-syncs, the full flushes shared between them, and the writes
+/// held back for more commands.
+fn storage_in_loop(dir: Option<&StdDir>, handle: &Handle<Ledger>, before: (StdStats, (u64, u64))) {
     let Some(dir) = dir else {
         return;
     };
+    let (before, held) = before;
     let after = dir.stats();
+    let now = waits(handle);
+    let held = format!(
+        "{} held back for more commands, {} of them until the wait ran out",
+        now.0 - held.0,
+        now.1 - held.1
+    );
     let writes = (after.direct_writes + after.paired_writes + after.thread_writes)
         - (before.direct_writes + before.paired_writes + before.thread_writes);
     let flushes = after.shared_flushes - before.shared_flushes;
     if flushes == 0 {
-        println!("  storage in this loop: {writes} write-and-syncs");
+        println!("  storage in this loop: {writes} write-and-syncs; {held}");
         return;
     }
     let waits = after.shared_flush_waits - before.shared_flush_waits;
     println!(
-        "  storage in this loop: {writes} write-and-syncs; {flushes} shared full flushes for {waits} of them, {:.2} each, {} after waiting for others, {} until the wait ran out",
+        "  storage in this loop: {writes} write-and-syncs; {flushes} shared full flushes for {waits} of them, {:.2} each, {} after waiting for others, {} until the wait ran out; {held}",
         waits as f64 / flushes as f64,
         after.shared_flush_gathers - before.shared_flush_gathers,
         after.shared_flush_gather_timeouts - before.shared_flush_gather_timeouts,

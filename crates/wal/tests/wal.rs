@@ -701,6 +701,15 @@ fn a_torn_first_write_of_a_segment_is_handled() {
 }
 
 #[test]
+fn the_log_says_its_appends_wait_for_a_shared_full_flush_when_its_directory_does() {
+    let (disk, _clock) = sim(1);
+    assert!(!open(&disk).unwrap().shares_full_flushes());
+    let (disk, _clock) = sim(2);
+    disk.set_shared_full_flush(true);
+    assert!(open(&disk).unwrap().shares_full_flushes());
+}
+
+#[test]
 fn a_wait_ends_once_the_append_is_durable() {
     let root = std::env::temp_dir().join(format!("zr-wal-wait-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

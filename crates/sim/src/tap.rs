@@ -78,6 +78,10 @@ impl Log for Tap {
         self.inner.wait_ends_on_bell()
     }
 
+    fn shares_full_flushes(&self) -> bool {
+        self.inner.shares_full_flushes()
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

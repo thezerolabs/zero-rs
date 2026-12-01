@@ -537,6 +537,12 @@ impl Dir for StdDir {
             Err(e) => Box::new(Ready(Some(Err(e)))),
         }
     }
+
+    fn shares_full_flushes(&self) -> bool {
+        // The files of a directory on io_uring sync on the ring, each on
+        // its own.
+        self.flush.is_some() && !self.uring
+    }
 }
 
 fn prepare(
@@ -1096,6 +1102,36 @@ mod tests {
         assert_eq!(stats.shared_flush_waits, 0);
         assert_eq!(stats.shared_flushes, 0);
         drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_directory_says_its_writes_wait_for_a_shared_full_flush_only_when_they_do() {
+        let root = temp_dir("shares");
+        let shared = StdDir::open(&root, shared_opts(SyncMode::Full)).unwrap();
+        assert!(shared.shares_full_flushes());
+        assert!(
+            shared.subdir("p0").unwrap().shares_full_flushes(),
+            "a partition's directory in it shares them too"
+        );
+        let plain = StdDir::open(&root, shared_opts(SyncMode::Os)).unwrap();
+        assert!(
+            !plain.shares_full_flushes(),
+            "a plain sync waits for no full flush"
+        );
+        let own = StdOptions {
+            shared_full_flush: false,
+            ..shared_opts(SyncMode::Full)
+        };
+        assert!(!StdDir::open(&root, own).unwrap().shares_full_flushes());
+        // The files of a directory on io_uring sync on their rings, each on
+        // its own.
+        let ring = StdOptions {
+            uring: true,
+            ..shared_opts(SyncMode::Full)
+        };
+        let ring = StdDir::open(&root, ring).unwrap();
+        assert_eq!(ring.shares_full_flushes(), !ring.uses_uring());
         fs::remove_dir_all(&root).unwrap();
     }
 

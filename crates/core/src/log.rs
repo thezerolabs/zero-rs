@@ -135,6 +135,15 @@ pub trait Log: Send + 'static {
         false
     }
 
+    /// Whether each append waits for a full flush of a device that other
+    /// logs share, which takes about as long however much the append
+    /// carries. Then a writer gains by holding its next append back a
+    /// little, for the commands its last one's acknowledgements bring back
+    /// (DX0619). False by default.
+    fn shares_full_flushes(&self) -> bool {
+        false
+    }
+
     /// Calls `visit` with each durable record from `from` onwards, in order.
     #[allow(
         clippy::type_complexity,

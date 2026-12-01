@@ -131,8 +131,9 @@ pub(crate) struct SleepCounts {
 /// ([`Handle::sleeps`](crate::Handle::sleeps)).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sleeps {
-    /// Sleeps parked, until a sender, a timer or the end of a write made by
-    /// a helper thread woke it.
+    /// Sleeps parked, until a sender, a timer, the end of a wait for more
+    /// commands (DX0619) or the end of a write made by a helper thread woke
+    /// it.
     pub parked: u64,
     /// Short sleeps while a write was on its way to the disk, that a sender
     /// could not cut short.

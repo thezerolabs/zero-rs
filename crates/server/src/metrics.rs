@@ -375,6 +375,8 @@ mod tests {
                 lagged: base + 11,
                 timers_fired: base + 12,
                 timers_dropped: base + 13,
+                gathers: base + 23,
+                gather_timeouts: base + 24,
                 waiting: base as usize + 14,
                 subscriptions: base as usize + 15,
                 remembered: base as usize + 16,

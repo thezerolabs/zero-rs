@@ -60,6 +60,15 @@ pub trait Dir: Send + Sync + 'static {
     /// happens away from the caller's thread where the backend can manage it.
     /// Fails if the name is taken.
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending>;
+
+    /// Whether each asynchronous write-and-sync of this directory's files
+    /// waits for a full flush of its device that the files of other
+    /// directories share (`StdOptions::shared_full_flush`, where it takes
+    /// effect), which takes about as long however much was written. A log
+    /// on such a directory says so to its writer (DX0619). False by default.
+    fn shares_full_flushes(&self) -> bool {
+        false
+    }
 }
 
 /// Work in progress on another thread.

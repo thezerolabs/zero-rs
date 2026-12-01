@@ -36,6 +36,7 @@ mod catchup;
 mod engine;
 mod error;
 mod follow;
+mod gather;
 mod idem;
 mod member;
 mod part;

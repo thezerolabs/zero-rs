@@ -25,6 +25,7 @@ struct Inner {
     hold: bool,
     fail_next: u32,
     appends: u64,
+    shares_full_flushes: bool,
 }
 
 /// A log held in memory.
@@ -59,6 +60,7 @@ impl MemLog {
                 hold: false,
                 fail_next: 0,
                 appends: 0,
+                shares_full_flushes: false,
             })),
             flying: None,
             stopped: false,
@@ -84,6 +86,13 @@ impl MemLog {
     /// While on, appends stay in flight: `poll_append` answers `None`.
     pub fn hold(&self, on: bool) {
         self.lock().hold = on;
+    }
+
+    /// While on, the log says that its appends wait for a full flush of a
+    /// device shared with other logs ([`Log::shares_full_flushes`]), for
+    /// every handle. An engine asks when it opens on the log. Off by default.
+    pub fn share_full_flushes(&self, on: bool) {
+        self.lock().shares_full_flushes = on;
     }
 
     /// Makes the next `n` appends fail, each stopping the handle it was
@@ -186,6 +195,10 @@ impl Log for MemLog {
             inner.last += 1;
         }
         Some(Ok(Lsn(inner.last)))
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.lock().shares_full_flushes
     }
 
     fn replay(

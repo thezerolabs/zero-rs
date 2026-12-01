@@ -1118,6 +1118,10 @@ impl Log for Wal {
         }
     }
 
+    fn shares_full_flushes(&self) -> bool {
+        self.shared.dir.shares_full_flushes()
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

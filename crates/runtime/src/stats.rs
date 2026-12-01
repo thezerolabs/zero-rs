@@ -56,6 +56,8 @@ pub(crate) struct AtomicEngineStats {
     lagged: AtomicU64,
     timers_fired: AtomicU64,
     timers_dropped: AtomicU64,
+    gathers: AtomicU64,
+    gather_timeouts: AtomicU64,
     waiting: AtomicUsize,
     subscriptions: AtomicUsize,
     remembered: AtomicUsize,
@@ -88,6 +90,8 @@ impl AtomicEngineStats {
             lagged,
             timers_fired,
             timers_dropped,
+            gathers,
+            gather_timeouts,
             waiting,
             subscriptions,
             remembered,
@@ -110,6 +114,8 @@ impl AtomicEngineStats {
         self.lagged.store(*lagged, relaxed);
         self.timers_fired.store(*timers_fired, relaxed);
         self.timers_dropped.store(*timers_dropped, relaxed);
+        self.gathers.store(*gathers, relaxed);
+        self.gather_timeouts.store(*gather_timeouts, relaxed);
         self.waiting.store(*waiting, relaxed);
         self.subscriptions.store(*subscriptions, relaxed);
         self.remembered.store(*remembered, relaxed);
@@ -136,6 +142,8 @@ impl AtomicEngineStats {
             lagged: self.lagged.load(relaxed),
             timers_fired: self.timers_fired.load(relaxed),
             timers_dropped: self.timers_dropped.load(relaxed),
+            gathers: self.gathers.load(relaxed),
+            gather_timeouts: self.gather_timeouts.load(relaxed),
             waiting: self.waiting.load(relaxed),
             subscriptions: self.subscriptions.load(relaxed),
             remembered: self.remembered.load(relaxed),
@@ -167,6 +175,8 @@ mod tests {
             lagged: 11,
             timers_fired: 12,
             timers_dropped: 13,
+            gathers: 20,
+            gather_timeouts: 21,
             waiting: 14,
             subscriptions: 15,
             remembered: 16,

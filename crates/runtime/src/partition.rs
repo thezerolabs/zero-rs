@@ -131,10 +131,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // it is done: as long as the thread has nothing else to do where
             // a sender can end the wait, for a moment at most where not.
             let at_rest = self.engine.is_idle();
+            // A batch held back for more commands waits for a sender, or
+            // for the time it may wait, which the timers include (DX0619).
+            let gathering = self.engine.is_gathering();
             // A log that waits where this thread's bell reaches it ends the
             // wait when its write is done or when a sender rings (DX0606).
             let in_ring = !at_rest && self.engine.wait_ends_on_bell();
-            let wait = if at_rest || in_ring {
+            let wait = if at_rest || in_ring || gathering {
                 self.until_timer().min(shared.cfg.max_sleep)
             } else {
                 FLIGHT_NAP
@@ -152,7 +155,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 if in_ring {
                     me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
                     self.engine.wait(wait);
-                } else if at_rest || self.arriving {
+                } else if at_rest || gathering || self.arriving {
                     me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
                     std::thread::park_timeout(wait);
                 } else {
@@ -467,6 +470,8 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         for request in left {
             self.refuse(request, shutting_down());
         }
+        // Nothing more comes in, so what is built is written as it is.
+        self.engine.stop_gathering();
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let deadline = Instant::now() + self.shared.cfg.shutdown_grace;
             while !self.engine.is_idle() && !self.engine.is_stopped() {

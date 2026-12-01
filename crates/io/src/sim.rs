@@ -1243,6 +1243,10 @@ impl Dir for SimDir {
         })();
         Box::new(Ready(Some(result)))
     }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.disk.lock().flush.on
+    }
 }
 
 struct SimFile {
