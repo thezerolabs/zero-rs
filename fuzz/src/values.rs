@@ -78,7 +78,7 @@ pub fn write_message(script: &mut Script, message: &Message) {
 }
 
 /// What a client that keeps to a few request ids and keys asks next: see
-/// [`narrow`].
+/// [`NarrowClient::ask`].
 #[derive(Clone, Debug)]
 pub enum Narrow {
     /// A message.
@@ -90,8 +90,11 @@ pub enum Narrow {
 }
 
 impl Narrow {
-    /// A subscription, as [`narrow_byte`] counts what is asked.
+    /// A subscription under a new request id, as [`narrow_byte`] counts
+    /// what is asked.
     pub const SUBSCRIBE: u8 = 0;
+    /// A subscription under the id the byte names, new or used.
+    pub const SUBSCRIBE_UNDER: u8 = 1;
     /// The end of a subscription.
     pub const UNSUBSCRIBE: u8 = 2;
     /// A query.
@@ -108,31 +111,84 @@ impl Narrow {
 /// of bytes shows which of them is kept.
 const NARROW_KEYS: [&str; 2] = ["k", "other"];
 
-/// A request read from one byte, from a client that keeps to four request
-/// ids and two keys, so that a short input uses an id again, asks under the
-/// id of a subscription, and ends a subscription that is ending already.
-///
-/// The two low bits give the request id, 1 to 4, the next bit the key, and
-/// the three after that what is asked: a subscription or its end, each
-/// twice as often as a query, a command, a blob to store or one to load.
-pub fn narrow(b: u8) -> Narrow {
-    let request = 1 + RequestId::from(b & 3);
-    let key = NARROW_KEYS[usize::from(b >> 2 & 1)];
-    let message = match b >> 3 & 7 {
-        0 | 1 => Message::subscribe(request, key),
-        2 | 3 => Message::unsubscribe(request, key),
-        4 => Message::query(request, "get", key, ""),
-        5 => Message::command(request, "set", key, "v"),
-        6 => return Narrow::Store(request),
-        _ => return Narrow::Load(request),
-    };
-    Narrow::Message(Box::new(message))
+/// A client that numbers its requests upward, as a client of the protocol
+/// does, and goes back to the ids of its last three subscribes, with two
+/// keys: so that a short input asks under the id of a subscription, ends a
+/// subscription that is ending already, and subscribes under an id it has
+/// used, which the server refuses.
+#[derive(Debug, Default)]
+pub struct NarrowClient {
+    /// The highest request id it has sent.
+    highest: RequestId,
+    /// The ids of its last three subscribes under a new id, the latest
+    /// first. Before there were three, 0, which is no id it numbers a
+    /// request with.
+    subscribed: [RequestId; 3],
 }
 
-/// The byte [`narrow`] reads as `what`, one of the constants of [`Narrow`],
-/// under request id `request`, 1 to 4, with the second key if `other`.
-pub fn narrow_byte(what: u8, request: RequestId, other: bool) -> u8 {
-    (what & 7) << 3 | u8::from(other) << 2 | (request.wrapping_sub(1) & 3) as u8
+impl NarrowClient {
+    /// A request read from one byte.
+    ///
+    /// The two low bits name the request id: 0 a new one, above every id
+    /// the client has sent, and 1 to 3 the id of its last subscribe, of the
+    /// one before, or of the one before that, or a new one while there was
+    /// no such subscribe. The next bit gives the key, and the three after
+    /// that what is asked: a subscription under a new id whatever the low
+    /// bits say, a subscription under the id they name, the end of a
+    /// subscription, twice as often as each of those, a query, a command, a
+    /// blob to store or one to load. So at least five subscribes in eight
+    /// go under an id the server takes a subscribe under, and the others
+    /// under one it does not.
+    pub fn ask(&mut self, b: u8) -> Narrow {
+        let what = b >> 3 & 7;
+        let used = match usize::from(b & 3) {
+            0 => 0,
+            slot => self.subscribed[slot - 1],
+        };
+        let request = if used == 0 || what == Narrow::SUBSCRIBE {
+            self.highest.saturating_add(1)
+        } else {
+            used
+        };
+        let new = request > self.highest;
+        self.highest = self.highest.max(request);
+        let key = NARROW_KEYS[usize::from(b >> 2 & 1)];
+        let message = match what {
+            Narrow::SUBSCRIBE | Narrow::SUBSCRIBE_UNDER => {
+                if new {
+                    self.subscribed.rotate_right(1);
+                    self.subscribed[0] = request;
+                }
+                Message::subscribe(request, key)
+            }
+            2 | 3 => Message::unsubscribe(request, key),
+            Narrow::QUERY => Message::query(request, "get", key, ""),
+            Narrow::COMMAND => Message::command(request, "set", key, "v"),
+            Narrow::STORE => return Narrow::Store(request),
+            _ => return Narrow::Load(request),
+        };
+        Narrow::Message(Box::new(message))
+    }
+
+    /// The id of one of the client's last three subscribes, as the two low
+    /// bits of `b` name it, with 0 for the last as 1 is: see
+    /// [`NarrowClient::ask`]. 0 while there was no such subscribe.
+    pub fn subscribed(&self, b: u8) -> RequestId {
+        self.subscribed[usize::from(b & 3).saturating_sub(1)]
+    }
+
+    /// Tells the client of a request id that went out on its connection by
+    /// another hand, so that the ids it calls new stay above it.
+    pub fn saw(&mut self, request: RequestId) {
+        self.highest = self.highest.max(request);
+    }
+}
+
+/// The byte [`NarrowClient::ask`] reads as `what`, one of the constants of
+/// [`Narrow`], under the request id that `id` names, 0 to 3, with the
+/// second key if `other`.
+pub fn narrow_byte(what: u8, id: u8, other: bool) -> u8 {
+    (what & 7) << 3 | u8::from(other) << 2 | (id & 3)
 }
 
 /// Writes a refusal with this code, detail and time to retry after, as

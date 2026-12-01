@@ -170,17 +170,13 @@ impl Ask {
 /// that subscription as soon as it is made.
 ///
 /// What it sends reaches the gateway at once. A notice that is still on its
-/// way when the client uses the subscription's id again is not something a
-/// run can show.
+/// way when something else arrives is not something a run can show.
 ///
-/// A client must not use a request id again while a request of its own
-/// under that id waits for its answer. The gateway refuses what it can see,
-/// a request under the id of a subscription it holds. It keeps no list of
-/// the single requests that wait, so a subscribe under the id of one of
-/// those is taken, and the answer to the earlier request is then read as
-/// being about the subscription. From there on the gateway's count and the
-/// backend's can part, and the backend notes that it happened
-/// ([`Waiting::reused_an_id`]).
+/// The gateway takes a subscribe only under a request id above every id
+/// the connection has sent (DX11013), so nothing the backend answers under
+/// the id of a subscription can be about anything but that subscription,
+/// whatever ids the client uses. What the gateway and the backend count is
+/// held to each other for every input.
 #[derive(Debug, Default)]
 pub struct Waiting {
     asks: Vec<Ask>,
@@ -188,10 +184,10 @@ pub struct Waiting {
     subs: Vec<(RequestId, Bytes)>,
     /// Whether every request is refused as it arrives.
     refusing: bool,
-    /// A subscribe was taken under the id of a request that waited.
-    reused: bool,
     /// The requests the backend took.
     pub taken: u64,
+    /// The subscribes among them.
+    pub subscribes: u64,
 }
 
 /// What a backend was told about subscriptions, as counts: see
@@ -224,19 +220,6 @@ impl Waiting {
     /// again.
     pub fn refuse_all(&mut self, refusing: bool) {
         self.refusing = refusing;
-    }
-
-    /// Whether a request under this id waits for its answer.
-    pub fn waits_under(&self, request: RequestId) -> bool {
-        self.asks.iter().any(|ask| ask.request() == request)
-    }
-
-    /// Whether the client has subscribed under the id of a request of its
-    /// own that waited for its answer, which it must not do and the gateway
-    /// cannot see. What the gateway and the backend count is held to each
-    /// other only until then.
-    pub fn reused_an_id(&self) -> bool {
-        self.reused
     }
 
     /// Answers one of the requests waiting, as the input says, and returns
@@ -400,14 +383,8 @@ impl Waiting {
     /// gateway counts the subscription until the answer, and the backend
     /// may have ended it already, or may still be asked for one that the
     /// unsubscribe behind it ends.
-    ///
-    /// Nothing is held to anything once the client has used an id again
-    /// that it was not free to use ([`Waiting::reused_an_id`]).
     pub fn agrees_with(&self, name: &str, counted: usize) -> Told {
         let told = self.told();
-        if self.reused {
-            return told;
-        }
         let backend = told.held + told.asked;
         assert!(
             backend <= counted + told.ending && counted <= backend + told.ending,
@@ -453,14 +430,14 @@ impl Backend for Waiting {
     }
 
     fn route(&mut self, _conn: u64, message: Message) -> Result<(), Refusal> {
-        let reused = message.kind == Kind::Subscribe && self.waits_under(message.request);
+        let subscribe = message.kind == Kind::Subscribe;
         self.take(Ask::Message {
             kind: message.kind,
             request: message.request,
             key: message.key,
             dropped: false,
         })?;
-        self.reused |= reused;
+        self.subscribes += u64::from(subscribe);
         Ok(())
     }
 
@@ -741,18 +718,15 @@ impl Edge {
     /// connection against what the backend was told
     /// ([`Waiting::agrees_with`]), and against what the carrier counts,
     /// whenever `tally` holds a count. When the connection has closed, the
-    /// backend must be left with no subscription. The carrier's count is
-    /// held to the gateway's whatever the client does; the backend's only
-    /// until the client uses an id again that it was not free to use
-    /// ([`Waiting::reused_an_id`]).
+    /// backend must be left with no subscription. All of it holds whatever
+    /// the client does.
     pub fn watch_subscriptions(&mut self, tally: Tally) {
         self.tally = Some(tally);
     }
 
-    /// Whether a request the client sent under this id waits for its answer
-    /// in the backend.
-    pub fn waits_under(&self, request: RequestId) -> bool {
-        self.gateway.backend().waits_under(request)
+    /// The subscribes the backend took.
+    pub fn subscribes(&self) -> u64 {
+        self.gateway.backend().subscribes
     }
 
     /// Lets the server turn the connection into TLS when its protocol asks
@@ -1121,7 +1095,7 @@ impl Edge {
         // The gateway gives back what the connection's subscriptions held,
         // which leaves what the carrier holds.
         self.gateway.closed(&mut self.state);
-        if self.tally.is_some() && !self.gateway.backend().reused_an_id() {
+        if self.tally.is_some() {
             let left = self.gateway.backend().left();
             assert_eq!(
                 left, 0,

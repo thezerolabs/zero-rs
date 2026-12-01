@@ -17,12 +17,11 @@ use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::codec::{decode_message, decode_outbound, encode_message, encode_outbound};
 use zr_gateway::{
     Budget, Checks, ConnInfo, ConnState, Dispatch, Gateway, Kind, Limits, Message, Outbound, Reply,
-    RequestId,
 };
 
 use crate::edge::{Waiting, write_answer as answer, write_push};
 use crate::input::{Input, Script};
-use crate::values::{self, Narrow, narrow_byte, write_refusal};
+use crate::values::{self, Narrow, NarrowClient, narrow_byte, write_refusal};
 use crate::work::{Linear, counted};
 
 /// The allocations one run may make, for each byte of input.
@@ -72,7 +71,7 @@ pub fn run(data: &[u8]) {
 const DROP: u8 = 5;
 /// The step that submits a message decoded from bytes of the input.
 const DECODED: u8 = 6;
-/// The step that submits a request of [`values::narrow`].
+/// The step that submits a request of [`NarrowClient::ask`].
 const ASK: u8 = 7;
 
 /// The gateway's bookkeeping of one connection's subscriptions, with the
@@ -92,10 +91,10 @@ const ASK: u8 = 7;
 /// When the connection closes the backend must be left with no
 /// subscription, and the budget with nothing charged.
 ///
-/// The backend's side of this holds only until a client subscribes under
-/// the id of a request of its own that still waits for its answer
-/// ([`Waiting::reused_an_id`]). The requests built here never do; a message
-/// decoded from the input can.
+/// All of it holds whatever request ids the connection uses, and it uses
+/// them every way: the requests built here go back to the ids of earlier
+/// subscribes ([`NarrowClient`]), and a message decoded from the input
+/// carries any id at all.
 fn bookkeeping(input: &mut Input<'_>) {
     let flags = input.byte();
     // Room for every key, or for a few bytes of them.
@@ -115,6 +114,7 @@ fn bookkeeping(input: &mut Input<'_>) {
     let mut gateway =
         Gateway::new(Waiting::default(), Checks::new(), limits).with_budget(budget.clone());
     let mut state = ConnState::new(ConnInfo::memory(1));
+    let mut client = NarrowClient::default();
     while !input.is_empty() {
         match input.byte() % 8 {
             0 | 1 => {
@@ -138,25 +138,17 @@ fn bookkeeping(input: &mut Input<'_>) {
             }
             4 => gateway.backend_mut().refuse_all(input.bool()),
             DROP => {
-                let request = 1 + RequestId::from(input.byte() & 3);
+                let request = client.subscribed(input.byte());
                 gateway.conn(&mut state).drop_subscription(request);
             }
             DECODED => {
                 if let Ok(message) = decode_message(&Bytes::copy_from_slice(input.piece())) {
+                    client.saw(message.request);
                     let _ = gateway.conn(&mut state).submit(message);
                 }
             }
             _ => {
-                let asked = values::narrow(input.byte());
-                // This client keeps to the one rule the gateway cannot hold
-                // it to: it subscribes under no id that a request of its own
-                // still waits under.
-                if let Narrow::Message(message) = &asked
-                    && message.kind == Kind::Subscribe
-                    && gateway.backend().waits_under(message.request)
-                {
-                    continue;
-                }
+                let asked = client.ask(input.byte());
                 let mut conn = gateway.conn(&mut state);
                 let _ = match asked {
                     Narrow::Message(message) => {
@@ -177,7 +169,7 @@ fn bookkeeping(input: &mut Input<'_>) {
         let told = gateway
             .backend()
             .agrees_with("gateway bookkeeping", state.subscriptions());
-        if told.ending == 0 && !gateway.backend().reused_an_id() {
+        if told.ending == 0 {
             assert_eq!(
                 budget.used(),
                 told.key_bytes,
@@ -189,13 +181,11 @@ fn bookkeeping(input: &mut Input<'_>) {
         }
     }
     gateway.closed(&mut state);
-    if !gateway.backend().reused_an_id() {
-        let left = gateway.backend().left();
-        assert_eq!(
-            left, 0,
-            "the backend is left with {left} subscriptions after the connection closed"
-        );
-    }
+    let left = gateway.backend().left();
+    assert_eq!(
+        left, 0,
+        "the backend is left with {left} subscriptions after the connection closed"
+    );
     assert_eq!(
         budget.used(),
         0,
@@ -371,9 +361,11 @@ pub fn seeds() -> Vec<Vec<u8>> {
 }
 
 /// Writes the step by which the connection of [`bookkeeping`] asks for
-/// `what`, one of the constants of [`Narrow`].
-fn ask(script: &mut Script, what: u8, request: RequestId, other: bool) {
-    script.byte(ASK).byte(narrow_byte(what, request, other));
+/// `what`, one of the constants of [`Narrow`], under a new request id if
+/// `id` is 0 and else under the id of its last subscribe, of the one before
+/// or of the one before that, as `id` is 1, 2 or 3.
+fn ask(script: &mut Script, what: u8, id: u8, other: bool) {
+    script.byte(ASK).byte(narrow_byte(what, id, other));
 }
 
 /// Writes the step by which the backend refuses the first request waiting.
@@ -389,16 +381,17 @@ fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
 
     // A subscription, and everything else asked under its id while it
-    // lasts; then its end, and the id used again with the other key, for a
-    // subscription that lags.
+    // lasts; then its end, and a subscribe under the id again, which is
+    // refused; then one under a new id with the other key, for a
+    // subscription that lags, and a query under the id it leaves.
     let mut script = Script::new();
     script.byte(4).byte(0);
-    ask(&mut script, Narrow::SUBSCRIBE, 1, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, false);
     answer(&mut script, Some(Kind::Subscribe), b"");
     for what in [
         Narrow::QUERY,
         Narrow::COMMAND,
-        Narrow::SUBSCRIBE,
+        Narrow::SUBSCRIBE_UNDER,
         Narrow::STORE,
         Narrow::LOAD,
     ] {
@@ -407,7 +400,8 @@ fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
     write_push(&mut script, b"pushed");
     ask(&mut script, Narrow::UNSUBSCRIBE, 1, false);
     answer(&mut script, Some(Kind::Unsubscribe), b"");
-    ask(&mut script, Narrow::SUBSCRIBE, 1, true);
+    ask(&mut script, Narrow::SUBSCRIBE_UNDER, 1, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
     answer(&mut script, Some(Kind::Subscribe), b"");
     script.byte(2).byte(0).byte(7).u16(3);
     ask(&mut script, Narrow::QUERY, 1, false);
@@ -419,43 +413,49 @@ fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
     // unsubscribe is refused though the server had not ended it.
     let mut script = Script::new();
     script.byte(4).byte(0);
-    for request in [1, 2] {
-        ask(&mut script, Narrow::SUBSCRIBE, request, false);
+    for _ in 0..2 {
+        ask(&mut script, Narrow::SUBSCRIBE, 0, false);
         answer(&mut script, Some(Kind::Subscribe), b"");
     }
     script.byte(3).byte(0);
     write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
-    ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 1, false);
     script.byte(3).byte(0);
     write_refusal(&mut script, RefusalCode::Stopped, "stopped", 0);
     refuse(&mut script, RefusalCode::Stopped);
-    ask(&mut script, Narrow::SUBSCRIBE, 2, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, false);
     answer(&mut script, Some(Kind::Subscribe), b"");
-    ask(&mut script, Narrow::UNSUBSCRIBE, 2, false);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 1, false);
     refuse(&mut script, RefusalCode::Stopped);
     seeds.push(script.build());
 
-    // A subscribe under the id of a request that has been answered, and
-    // one under the id of a request that has not, which this client leaves
-    // unsent; a subscription the carrier lets go of before it is answered;
-    // and one that is refused at once because the backend takes nothing.
+    // The two ways a client had of leaving the backend with a subscription
+    // the gateway had forgotten, both refused now: a subscribe under the id
+    // of a query that waits for its answer, and one under the id of a
+    // subscription that lagged while its unsubscribe waits. Then a
+    // subscription the carrier lets go of before it is answered, and one
+    // that is refused at once because the backend takes nothing.
     let mut script = Script::new();
     script.byte(4).byte(2);
-    ask(&mut script, Narrow::QUERY, 3, false);
-    answer(&mut script, Some(Kind::Query), b"42");
-    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, false);
     refuse(&mut script, RefusalCode::Stopped);
-    ask(&mut script, Narrow::QUERY, 3, false);
-    ask(&mut script, Narrow::SUBSCRIBE, 3, false);
+    ask(&mut script, Narrow::QUERY, 1, false);
+    ask(&mut script, Narrow::SUBSCRIBE_UNDER, 1, false);
     answer(&mut script, Some(Kind::Query), b"42");
-    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
-    script.byte(DROP).byte(3);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
+    answer(&mut script, Some(Kind::Subscribe), b"");
+    ask(&mut script, Narrow::UNSUBSCRIBE, 1, true);
+    script.byte(2).byte(0).byte(7).u16(3);
+    ask(&mut script, Narrow::SUBSCRIBE_UNDER, 1, true);
+    answer(&mut script, Some(Kind::Unsubscribe), b"");
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
+    script.byte(DROP).byte(1);
     answer(&mut script, Some(Kind::Subscribe), b"");
     script.byte(4).byte(1);
-    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
     script.byte(4).byte(0);
-    ask(&mut script, Narrow::SUBSCRIBE, 4, true);
-    ask(&mut script, Narrow::UNSUBSCRIBE, 4, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
+    ask(&mut script, Narrow::UNSUBSCRIBE, 1, true);
     answer(&mut script, Some(Kind::Subscribe), b"");
     answer(&mut script, Some(Kind::Unsubscribe), b"");
     seeds.push(script.build());
@@ -465,16 +465,77 @@ fn bookkeeping_seeds(subscribe: &Message) -> Vec<Vec<u8>> {
     // the bytes of a message once the first has gone.
     let mut script = Script::new();
     script.byte(4).byte(1).byte(6);
-    ask(&mut script, Narrow::SUBSCRIBE, 1, true);
-    ask(&mut script, Narrow::SUBSCRIBE, 2, true);
-    ask(&mut script, Narrow::SUBSCRIBE, 2, false);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, true);
+    ask(&mut script, Narrow::SUBSCRIBE, 0, false);
     answer(&mut script, Some(Kind::Subscribe), b"");
     answer(&mut script, Some(Kind::Subscribe), b"");
-    script.byte(DROP).byte(0);
+    script.byte(DROP).byte(3);
     let mut bytes = Vec::new();
     encode_message(subscribe, &mut bytes);
     script.byte(DECODED).piece(&bytes);
     answer(&mut script, Some(Kind::Subscribe), b"");
     seeds.push(script.build());
     seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client of [`bookkeeping`] is of use only while the gateway takes
+    /// a good share of its subscribes and refuses a share. Every byte it can
+    /// be given is asked once here, with everything answered as it comes.
+    #[test]
+    fn the_narrow_client_has_subscribes_taken_and_subscribes_refused() {
+        let mut gateway = Gateway::new(Waiting::default(), Checks::new(), Limits::default());
+        let mut state = ConnState::new(ConnInfo::memory(1));
+        let mut client = NarrowClient::default();
+        let (mut taken, mut not_new, mut refused) = (0u64, 0u64, 0u64);
+        for i in 0..=255u8 {
+            // Every byte once, in an order that mixes what is asked.
+            let asked = client.ask(i.wrapping_mul(91).wrapping_add(7));
+            let mut conn = gateway.conn(&mut state);
+            match asked {
+                Narrow::Message(message) if message.kind == Kind::Subscribe => {
+                    match conn.submit(*message) {
+                        Ok(()) => taken += 1,
+                        Err(refusal) => {
+                            assert_eq!(refusal.code, RefusalCode::BadMessage, "{refusal:?}");
+                            refused += 1;
+                            not_new += u64::from(refusal.detail.contains("greater than"));
+                        }
+                    }
+                }
+                Narrow::Message(message) => {
+                    let _ = conn.submit(*message);
+                }
+                Narrow::Store(request) => {
+                    let _ =
+                        conn.store_blob(Message::store_blob(request), Bytes::from_static(b"blob"));
+                }
+                Narrow::Load(request) => {
+                    let _ = conn.load_blob(Message::load_blob(request), BLOB);
+                }
+            }
+            while let Some(mut out) = gateway.backend_mut().answer(&mut Input::new(&[])) {
+                gateway.outgoing(&mut state, &mut out);
+            }
+            gateway
+                .backend()
+                .agrees_with("the narrow client", state.subscriptions());
+        }
+        // 64 of the 256 bytes ask for a subscription: 32 under a new id
+        // whatever else they say, and 32 under the id they name, which is a
+        // new one for 8 of them and for those that name a subscribe that
+        // has not been made yet.
+        assert_eq!(taken + refused, 64);
+        assert_eq!(gateway.backend().subscribes, taken);
+        assert!(taken >= 40, "{taken} subscribes taken");
+        assert!(refused >= 12, "{refused} subscribes refused");
+        assert!(
+            not_new >= 1,
+            "{not_new} subscribes refused for an id that was not new"
+        );
+    }
 }
