@@ -316,12 +316,14 @@ impl<A: App> StandbyStart<A> {
     pub(crate) fn start(&self) -> Result<Standby<A>, EngineError> {
         let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
         let latest = store.latest()?;
-        // The snapshot kept before the one restored lets the log go up to it
-        // at once. Without it, a log that was full when the replica stopped
-        // would have no room for the records its next snapshot needs.
-        let older = latest
-            .as_ref()
-            .and_then(|(lsn, _)| store.held().into_iter().rev().find(|h| h < lsn));
+        // The snapshots kept before the one restored, newest first.
+        let before: Vec<Lsn> = match &latest {
+            Some((lsn, _)) => {
+                let held = store.held().into_iter().rev();
+                held.filter(|h| h < lsn).collect()
+            }
+            None => Vec::new(),
+        };
         let core = match latest {
             Some((lsn, bytes)) => Core::restore(
                 self.app.clone(),
@@ -340,8 +342,16 @@ impl<A: App> StandbyStart<A> {
         };
         let reader = committed_reader(&self.open, &self.point)?;
         let mut standby = Standby::new(core, reader, Box::new(store), self.every);
-        if let Some(older) = older {
-            standby.set_older(older);
+        // The snapshot kept before the one restored lets the log go up to it
+        // at once. Without it, a log that was full when the replica stopped
+        // would have no room for the records its next snapshot needs. The
+        // store only listed that file, so the standby has it read back
+        // first, and passes over one that is no longer whole for the one
+        // before it (DX11704).
+        for older in before {
+            if standby.set_older(older)? {
+                break;
+            }
         }
         Ok(standby)
     }

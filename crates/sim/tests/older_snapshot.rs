@@ -169,3 +169,44 @@ fn the_log_is_not_released_up_to_an_older_snapshot_that_no_longer_reads_back() {
         assert_eq!(snapshot_of(from.core()), live, "seed {seed}");
     }
 }
+
+#[test]
+fn a_replica_that_starts_takes_the_newest_older_snapshot_that_reads_back() {
+    // A store that keeps three, so that two are left below the newest.
+    let keeping_three = |disk: &SimDisk| FileSnapshotStore::open(disk.dir(SNAPS), 3).unwrap();
+    for seed in SEEDS {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        let log = MemLog::new();
+        let mut e = open(&log, None);
+        let mut rng = Rng::new(seed);
+        let mut r = replica(&log, keeping_three(&disk));
+        let one = saved(&mut e, &mut rng, &mut r);
+        let two = saved(&mut e, &mut rng, &mut r);
+        let three = saved(&mut e, &mut rng, &mut r);
+        drop(r);
+        damage(&disk, two);
+
+        // A new process, which starts from the newest snapshot and is told
+        // of the ones its store lists below it, newest first, as the
+        // standby of a group is. The file at `two` is listed like the
+        // others.
+        let store = keeping_three(&disk);
+        assert_eq!(store.held(), vec![one, two, three], "seed {seed}");
+        let mut r = replica(&log, store);
+        assert_eq!((r.newest(), r.settled()), (three, Lsn::ZERO));
+        assert!(!r.set_older(two).unwrap(), "seed {seed}");
+        r.release(Lsn(u64::MAX)).unwrap();
+        assert_eq!(first(&log), Lsn(1), "seed {seed}: nothing is released");
+        assert!(r.set_older(one).unwrap(), "seed {seed}");
+        r.release(Lsn(u64::MAX)).unwrap();
+        assert_eq!(first(&log), one.next(), "seed {seed}");
+
+        // The damaged one no longer counts among the three kept: the next
+        // save does not remove the first to make room.
+        let four = saved(&mut e, &mut rng, &mut r);
+        assert_eq!(r.settled(), three, "seed {seed}");
+        drop(r);
+        let held = keeping_three(&disk).held();
+        assert_eq!(held, vec![one, two, three, four], "seed {seed}");
+    }
+}

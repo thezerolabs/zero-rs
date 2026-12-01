@@ -20,6 +20,37 @@ pub trait SnapshotStore: Send + 'static {
 
     /// The newest snapshot that reads back intact, if any.
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError>;
+
+    /// Reads the snapshot taken at `lsn` again and says whether it is still
+    /// whole.
+    ///
+    /// The log is kept from the snapshot before the newest one, so that it
+    /// can be brought up to date if the newest turns out to be damaged. A
+    /// snapshot that decayed where it lay would be found out only then, with
+    /// the log behind it gone. So whoever lets the log go asks this of a
+    /// snapshot first, once, and lets the log go up to it only when the
+    /// answer is `Ok(true)`.
+    ///
+    /// `Ok(true)` says that the store read every byte of the snapshot back
+    /// and found what was saved. `Ok(false)` says that the snapshot is
+    /// damaged, gone, or not one the store holds; the store no longer counts
+    /// a snapshot it found so among those it keeps, so that a later save
+    /// does not remove a better one to make room for it. An error says that
+    /// the store could not tell: nothing may be released on the strength of
+    /// it. Whoever asks may ask again each time it tries, so a store for
+    /// which the question is costly should not go through the same failure
+    /// each time.
+    ///
+    /// The default reads nothing and answers `Ok(true)`. With a store that
+    /// leaves it at that, the log is released behind a snapshot on the
+    /// strength of its save alone. That is right for a store whose snapshots
+    /// cannot decay, such as one in memory. For a store that keeps them
+    /// where they can, it means nothing was checked: implement this. A store
+    /// that wraps another must pass the call on, or the same holds for it.
+    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
+        let _ = lsn;
+        Ok(true)
+    }
 }
 
 /// Changes to a view, gathered while projecting facts.

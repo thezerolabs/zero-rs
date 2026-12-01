@@ -81,8 +81,14 @@ pub struct Replica<A: App> {
     max: usize,
     /// The position of the newest snapshot saved or restored from.
     newest: Lsn,
-    /// The position of the one before it.
+    /// The position the log is kept from: that of the last snapshot before
+    /// the newest one that the store read back whole when it was asked
+    /// ([`SnapshotStore::check`]).
     older: Lsn,
+    /// What the store answered when it was asked whether the snapshot at
+    /// `newest` reads back whole, once it has been asked. The next save
+    /// moves `older` up to `newest` only if it does.
+    whole: Option<bool>,
     /// Kept for the next snapshot while it holds at most [`KEEP_BUF`]
     /// bytes.
     buf: Vec<u8>,
@@ -115,6 +121,7 @@ impl<A: App> Replica<A> {
             // here, so nothing is released until this replica has saved a
             // snapshot of its own.
             older: Lsn::ZERO,
+            whole: None,
             buf: Vec::new(),
             unsupported: false,
         }
@@ -154,6 +161,7 @@ impl<A: App> Replica<A> {
         };
         self.core = core;
         self.newest = self.core.applied();
+        self.whole = None;
         if self.older >= self.newest {
             // The snapshot it starts from is not the one it knew as its
             // newest, so where the one before it was taken is not known
@@ -166,6 +174,15 @@ impl<A: App> Replica<A> {
     /// Saves a snapshot of the copy as it stands. Returns false if there is
     /// nothing new to save or the application does not support snapshots.
     /// A poisoned copy ([`Replica::is_poisoned`]) is never saved.
+    ///
+    /// The snapshot that was the newest until now becomes the one the log
+    /// is kept from, so the store reads it back first
+    /// ([`SnapshotStore::check`]), once for each snapshot, on the thread
+    /// that calls this. If it no longer reads back whole, the new snapshot
+    /// is saved all the same, and the log stays kept from where it was: from
+    /// the last snapshot that did read back. If the store cannot tell,
+    /// nothing is saved and that error is returned; the next call asks
+    /// again (DX11704).
     pub fn save(&mut self) -> Result<bool, EngineError> {
         if self.core.is_poisoned() {
             return Err(EngineError::Poisoned);
@@ -174,10 +191,16 @@ impl<A: App> Replica<A> {
             return Ok(false);
         }
         let taken = self.core.snapshot(&mut self.buf);
+        // The check comes before the save: a snapshot that fails it no
+        // longer counts in its store, which would otherwise remove the one
+        // before it to make room for the new one.
         let saved = if taken {
-            self.store.save(self.core.applied(), &self.buf)
+            self.newest_is_whole().and_then(|whole| {
+                let saved = self.store.save(self.core.applied(), &self.buf);
+                saved.map(|()| whole)
+            })
         } else {
-            Ok(())
+            Ok(false)
         };
         if self.buf.capacity() > KEEP_BUF {
             self.buf = Vec::new();
@@ -186,20 +209,45 @@ impl<A: App> Replica<A> {
             self.unsupported = true;
             return Ok(false);
         }
-        saved?;
-        self.older = self.newest;
+        // Only now, with the new snapshot durable, does the log's start
+        // move: until then the one at `older` is still the one to fall back
+        // on.
+        if saved? {
+            self.older = self.newest;
+        }
         self.newest = self.core.applied();
+        self.whole = None;
         Ok(true)
+    }
+
+    /// Whether the snapshot at `newest` reads back whole. The store is asked
+    /// once: a save that failed and is tried again does not read the
+    /// snapshot a second time.
+    fn newest_is_whole(&mut self) -> Result<bool, StoreError> {
+        if let Some(whole) = self.whole {
+            return Ok(whole);
+        }
+        // A copy that started from an empty partition has no snapshot yet,
+        // and nothing is released up to the start of the log.
+        let whole = self.newest == Lsn::ZERO || self.store.check(self.newest)?;
+        self.whole = Some(whole);
+        Ok(whole)
     }
 
     /// Tells the replica that the snapshot before the one it started from,
     /// taken at `older`, is kept too, so that the log up to it can be let go
-    /// before this replica has saved a snapshot of its own. A position at or
-    /// past the newest snapshot is ignored.
-    pub fn set_older(&mut self, older: Lsn) {
-        if older < self.newest {
-            self.older = older;
+    /// before this replica has saved a snapshot of its own.
+    ///
+    /// The store reads that snapshot back first ([`SnapshotStore::check`]).
+    /// Returns whether the replica took it: false for one that no longer
+    /// reads back whole, and for a position at or past the newest snapshot,
+    /// which is ignored and not read. On an error nothing has changed.
+    pub fn set_older(&mut self, older: Lsn) -> Result<bool, EngineError> {
+        if older >= self.newest || !self.store.check(older)? {
+            return Ok(false);
         }
+        self.older = older;
+        Ok(true)
     }
 
     /// Whether `every` records have been applied since the newest snapshot.
@@ -233,7 +281,8 @@ impl<A: App> Replica<A> {
     ///
     /// The log is kept from the snapshot before the newest one, so that if
     /// the newest turns out to be damaged the one before it can still be
-    /// brought up to date.
+    /// brought up to date. If that one did not read back whole when it was
+    /// checked, the log is kept from the last one that did.
     pub fn release(&mut self, others: Lsn) -> Result<(), EngineError> {
         let upto = self.older.min(others);
         if upto > Lsn::ZERO {

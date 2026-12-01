@@ -87,15 +87,30 @@
 //! carries a version this code does not know, and a payload longer than the
 //! store's size limit. For those `latest` returns [`StoreError::Corrupt`].
 //!
+//! # Checking
+//!
+//! `latest` stops at the first snapshot that reads back intact, so it never
+//! reads the ones below it, and a save only writes. A snapshot that decays
+//! where it lies would be found out only when it is needed, and the log is
+//! released up to the snapshot before the newest one on the strength of it.
+//! `check` reads one snapshot back, in pieces of at most a mebibyte, and
+//! says whether it is whole; a replica asks it of a snapshot before it lets
+//! the log go up to it (DX11704). One that fails is no longer held: it does
+//! not count among the snapshots kept, so the next save does not remove the
+//! snapshot before it to make room for it. Its file stays. When the store
+//! is opened again it is listed like any other, and goes once enough newer
+//! snapshots are held.
+//!
 //! # Failures
 //!
 //! When any storage operation of a `save` fails, the store stops: that call
-//! and every later `save` and `latest` return an error, and the store does
-//! not touch the disk again. `latest` stops the store in the same way when
-//! it cannot write a snapshot in doubt again. Opening the store again
-//! starts from what the directory shows and its marks say. Opening removes
-//! temporary files left behind and syncs the directory, so every snapshot
-//! `latest` can return is durable.
+//! and every later `save`, `latest` and `check` return an error, and the
+//! store does not touch the disk again. `latest` stops the store in the
+//! same way when it cannot write a snapshot in doubt again, and `check`
+//! when it cannot read the snapshot it was asked about. Opening the store
+//! again starts from what the directory shows and its marks say. Opening
+//! removes temporary files left behind and syncs the directory, so every
+//! snapshot `latest` can return is durable.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -197,9 +212,20 @@ pub(crate) fn check_file(file: &dyn zr_io::File, lsn: u64, len: u64) -> io::Resu
     Ok(crc == le_u32(&header, 24))
 }
 
-/// Reads the snapshot at `lsn` in `dir`. `None` means the file is damaged or
-/// gone.
-fn read(dir: &dyn Dir, lsn: u64, max_bytes: u64) -> Result<Option<Vec<u8>>, StoreError> {
+/// A snapshot file whose header has been read and found in order. Its
+/// payload has not been read yet.
+struct Opened {
+    file: Box<dyn zr_io::File>,
+    /// The length of the whole file.
+    len: u64,
+    /// The length of the payload, and the checksum the header gives for it.
+    payload_len: u64,
+    payload_crc: u32,
+}
+
+/// Opens the snapshot at `lsn` in `dir` and reads its header. `None` means
+/// the file is damaged or gone.
+fn open_at(dir: &dyn Dir, lsn: u64, max_bytes: u64) -> Result<Option<Opened>, StoreError> {
     let name = snapshot_name(lsn);
     let file = match dir.open(&name) {
         Ok(file) => file,
@@ -231,17 +257,32 @@ fn read(dir: &dyn Dir, lsn: u64, max_bytes: u64) -> Result<Option<Vec<u8>>, Stor
             max_bytes
         )));
     }
-    let Ok(size) = usize::try_from(payload_len) else {
+    Ok(Some(Opened {
+        file,
+        len,
+        payload_len,
+        payload_crc: le_u32(&header, 24),
+    }))
+}
+
+/// Reads the snapshot at `lsn` in `dir`. `None` means the file is damaged or
+/// gone.
+fn read(dir: &dyn Dir, lsn: u64, max_bytes: u64) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(opened) = open_at(dir, lsn, max_bytes)? else {
+        return Ok(None);
+    };
+    let Ok(size) = usize::try_from(opened.payload_len) else {
         return Err(StoreError::Corrupt(format!(
-            "snapshot file {name} holds {payload_len} bytes, more than this machine can \
-             address"
+            "snapshot file {} holds {} bytes, more than this machine can address",
+            snapshot_name(lsn),
+            opened.payload_len
         )));
     };
     let mut bytes = zeroed(size)?;
-    if !read_full(&*file, HEADER as u64, &mut bytes)? {
+    if !read_full(&*opened.file, HEADER as u64, &mut bytes)? {
         return Ok(None);
     }
-    if crc32c(&bytes) != le_u32(&header, 24) {
+    if crc32c(&bytes) != opened.payload_crc {
         return Ok(None);
     }
     Ok(Some(bytes))
@@ -338,8 +379,9 @@ impl FileSnapshotStore {
 
     /// The positions of the snapshots held, oldest first: the snapshot files
     /// in the directory whose names are not in doubt, less those `latest`
-    /// found damaged. A file that has not been read counts whether or not
-    /// it is intact.
+    /// or `check` found damaged. A file that has not been read counts
+    /// whether or not it is intact, so a position listed here says that a
+    /// file is there, not that it reads back: `check` says that.
     pub fn held(&self) -> Vec<Lsn> {
         self.held.iter().map(|&lsn| Lsn(lsn)).collect()
     }
@@ -549,6 +591,51 @@ impl SnapshotStore for FileSnapshotStore {
             }
         }
         Ok(found)
+    }
+
+    /// Reads the snapshot held at `lsn` back, a piece at a time, and says
+    /// whether it is whole.
+    ///
+    /// One that is damaged or gone is no longer held from then on: it does
+    /// not count among the snapshots kept, so the next save does not remove
+    /// the one before it to make room, and `latest` does not try it. Its
+    /// file stays where it is. A position at which no snapshot is held, one
+    /// whose name is in doubt among them, gets `Ok(false)` and nothing is
+    /// read.
+    ///
+    /// The two things `latest` reports and does not take for damage, a
+    /// version this code does not know and a payload over the size limit,
+    /// are [`StoreError::Corrupt`] here too, and the snapshot stays held. If
+    /// the file cannot be read, the store stops as after a failed save.
+    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
+        if self.failed {
+            return Err(stopped("snapshot"));
+        }
+        if !self.held.contains(&lsn.0) {
+            return Ok(false);
+        }
+        let whole = match open_at(&*self.dir, lsn.0, self.max_bytes) {
+            Ok(Some(opened)) => {
+                check_file(&*opened.file, lsn.0, opened.len).map_err(StoreError::from)
+            }
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match whole {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                self.held.remove(&lsn.0);
+                Ok(false)
+            }
+            // Told from the header alone, and the same at every asking.
+            Err(e @ StoreError::Corrupt(_)) => Err(e),
+            Err(e) => {
+                // Whoever asked asks again each time it tries to save. A
+                // store that went on would read the file again each time.
+                self.failed = true;
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1075,5 +1162,148 @@ mod tests {
         assert_eq!(store.in_doubt(), vec![]);
         assert_eq!(names(&dir), vec![snapshot_name(3)]);
         assert_eq!(disk.durable_names("s"), vec![snapshot_name(3)]);
+    }
+
+    #[test]
+    fn a_check_reads_a_snapshot_back_and_one_that_fails_is_no_longer_held() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        store.save(Lsn(20), b"twenty").unwrap();
+        assert!(store.check(Lsn(10)).unwrap());
+        assert!(store.check(Lsn(20)).unwrap());
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(20)]);
+
+        // The one at 20 decays where it lies.
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        let files = (names(&dir), disk.durable_names("s"));
+        assert!(!store.check(Lsn(20)).unwrap());
+        assert_eq!(store.held(), vec![Lsn(10)]);
+        assert_eq!(
+            (names(&dir), disk.durable_names("s")),
+            files,
+            "its file stays"
+        );
+        // Asked again, it is not one the store holds.
+        let before = disk.stats();
+        assert!(!store.check(Lsn(20)).unwrap());
+        assert_eq!(disk.stats(), before);
+        assert!(!store.is_failed());
+
+        // It does not count among the two kept: the next save leaves the
+        // one at 10, the last that read back, to fall back on.
+        store.save(Lsn(30), b"thirty").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(30)]);
+        assert!(names(&dir).contains(&snapshot_name(10)));
+        assert_eq!(store.latest().unwrap(), Some((Lsn(30), b"thirty".to_vec())));
+    }
+
+    #[test]
+    fn a_snapshot_damaged_in_any_way_fails_its_check() {
+        for damage in 0..5 {
+            let disk = disk();
+            let dir = disk.dir("s");
+            let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+            store.save(Lsn(10), b"ten").unwrap();
+            store.save(Lsn(20), b"twenty").unwrap();
+            let name = snapshot_name(10);
+            match damage {
+                // Its magic, the position in its header, its payload.
+                0 => assert!(disk.corrupt("s", &name, 3, 0x20)),
+                1 => assert!(disk.corrupt("s", &name, 9, 0x01)),
+                2 => assert!(disk.corrupt("s", &name, HEADER as u64 + 2, 0x40)),
+                // Cut short, and gone.
+                3 => {
+                    let mut file = dir.open(&name).unwrap();
+                    file.set_len(HEADER as u64 + 1).unwrap();
+                }
+                _ => dir.remove(&name).unwrap(),
+            }
+            assert!(!store.check(Lsn(10)).unwrap(), "damage {damage}");
+            assert_eq!(store.held(), vec![Lsn(20)], "damage {damage}");
+            assert!(store.check(Lsn(20)).unwrap(), "damage {damage}");
+            assert!(!store.is_failed(), "damage {damage}");
+        }
+    }
+
+    #[test]
+    fn a_check_reads_a_large_snapshot_in_pieces() {
+        let disk = disk();
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        let large = vec![7u8; (2 << 20) + 5];
+        store.save(Lsn(1), &large).unwrap();
+        assert!(store.check(Lsn(1)).unwrap());
+        // One bit in its last piece.
+        let at = (HEADER + large.len() - 2) as u64;
+        assert!(disk.corrupt("s", &snapshot_name(1), at, 0x01));
+        assert!(!store.check(Lsn(1)).unwrap());
+        assert_eq!(store.held(), vec![]);
+    }
+
+    #[test]
+    fn a_snapshot_that_is_not_held_does_not_pass_a_check() {
+        let (disk, mut store) = opened_again_after_a_failed_directory_sync(0);
+        let listed = (store.held(), store.in_doubt());
+        assert_eq!(listed, (vec![Lsn(10)], vec![Lsn(20)]));
+        let before = disk.stats();
+        assert!(!store.check(Lsn(20)).unwrap(), "its name is in doubt");
+        assert!(!store.check(Lsn(15)).unwrap(), "never saved");
+        assert_eq!(disk.stats(), before);
+        assert_eq!((store.held(), store.in_doubt()), listed);
+        assert!(store.check(Lsn(10)).unwrap());
+    }
+
+    #[test]
+    fn a_check_reports_what_latest_reports_and_the_snapshot_stays_held() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        store.save(Lsn(2), b"two").unwrap();
+        // A version this code does not know.
+        let mut newer = header(1, b"one");
+        newer[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let crc = crc32c(&newer[..28]);
+        newer[28..32].copy_from_slice(&crc.to_le_bytes());
+        dir.open(&snapshot_name(1))
+            .unwrap()
+            .write_at(0, &newer)
+            .unwrap();
+        assert!(matches!(store.check(Lsn(1)), Err(StoreError::Corrupt(_))));
+        // A payload over the limit.
+        store.set_max_bytes(2);
+        assert!(matches!(store.check(Lsn(2)), Err(StoreError::Corrupt(_))));
+        assert_eq!(store.held(), vec![Lsn(1), Lsn(2)]);
+        assert!(!store.is_failed());
+        store.set_max_bytes(DEFAULT_MAX_SNAPSHOT_BYTES);
+        assert!(store.check(Lsn(2)).unwrap());
+    }
+
+    #[test]
+    fn a_check_that_cannot_read_the_snapshot_stops_the_store() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::new(dir.clone()).unwrap();
+        store.save(Lsn(1), b"one").unwrap();
+        store.save(Lsn(2), b"two").unwrap();
+        disk.fail_next_reads_in("s", 1);
+        assert!(matches!(store.check(Lsn(1)), Err(StoreError::Io(_))));
+        assert!(store.is_failed());
+        assert_eq!(disk.stats().failed_reads, 1);
+        assert_eq!(store.held(), vec![Lsn(1), Lsn(2)]);
+        // Asked again, it does not read again.
+        let before = disk.stats();
+        assert!(matches!(store.check(Lsn(1)), Err(StoreError::Io(_))));
+        assert!(matches!(store.check(Lsn(2)), Err(StoreError::Io(_))));
+        assert_eq!(
+            disk.stats(),
+            before,
+            "a stopped store leaves the disk alone"
+        );
+        drop(store);
+        let mut store = FileSnapshotStore::new(dir).unwrap();
+        assert_eq!(store.held(), vec![Lsn(1), Lsn(2)]);
+        assert!(store.check(Lsn(1)).unwrap());
     }
 }

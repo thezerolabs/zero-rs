@@ -268,7 +268,7 @@ fn a_replica_told_of_the_snapshot_before_its_own_lets_the_log_go_up_to_it() {
     // the one before it, and keeps the whole log until it is told.
     let mut r = replica(&log, &snaps, 0);
     assert_eq!(r.settled(), Lsn::ZERO);
-    r.set_older(r.newest());
+    assert!(!r.set_older(r.newest()).unwrap());
     assert_eq!(
         r.settled(),
         Lsn::ZERO,
@@ -276,7 +276,245 @@ fn a_replica_told_of_the_snapshot_before_its_own_lets_the_log_go_up_to_it() {
     );
     r.release(Lsn(u64::MAX)).unwrap();
     assert_eq!(log.reopen().first(), Lsn(1));
-    r.set_older(one);
+    assert!(r.set_older(one).unwrap());
+    assert_eq!(r.settled(), one);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), one.next());
+}
+
+/// A store that can be asked whether a snapshot still reads back whole, and
+/// told what to answer.
+#[derive(Clone, Default)]
+struct Checked {
+    snaps: Snaps,
+    /// The positions of the snapshots that no longer read back whole.
+    damaged: Arc<Mutex<Vec<Lsn>>>,
+    /// Every position that was asked about, in the order of the asking.
+    asked: Arc<Mutex<Vec<Lsn>>>,
+    /// How many of the next saves fail.
+    failing_saves: Arc<AtomicU32>,
+    /// How many of the next askings end in an error.
+    failing_checks: Arc<AtomicU32>,
+}
+
+impl Checked {
+    fn asked(&self) -> Vec<Lsn> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    fn saved(&self) -> usize {
+        self.snaps.0.lock().unwrap().len()
+    }
+}
+
+/// Takes one from `left` if any is left.
+fn take_one(left: &AtomicU32) -> bool {
+    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+impl SnapshotStore for Checked {
+    fn save(&mut self, lsn: Lsn, bytes: &[u8]) -> Result<(), StoreError> {
+        if take_one(&self.failing_saves) {
+            return Err(StoreError::Full("told to fail".into()));
+        }
+        self.snaps.save(lsn, bytes)
+    }
+
+    fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        self.snaps.latest()
+    }
+
+    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
+        self.asked.lock().unwrap().push(lsn);
+        if take_one(&self.failing_checks) {
+            return Err(StoreError::Io(std::io::Error::other("told to fail")));
+        }
+        Ok(!self.damaged.lock().unwrap().contains(&lsn))
+    }
+}
+
+/// A replica that starts from the newest snapshot in `store` and saves only
+/// when it is told to.
+fn checking_replica(log: &MemLog, store: &Checked) -> Replica<Ledger> {
+    let reader = log.reopen().reader().unwrap();
+    let cfg = EngineConfig::default();
+    let core = match store.clone().latest().unwrap() {
+        Some((lsn, bytes)) => Core::restore(
+            Arc::new(Ledger),
+            0,
+            cfg.idem_entries,
+            cfg.idem_bytes,
+            lsn,
+            &bytes,
+        )
+        .unwrap(),
+        None => Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes),
+    };
+    Replica::new(core, reader, Box::new(store.clone()), 0)
+}
+
+/// More work, read by the replica.
+fn more(e: &mut E, rng: &mut Rng, r: &mut Replica<Ledger>) {
+    work(e, rng, 60);
+    catch_up(r);
+}
+
+/// More work, and a snapshot of it. Returns the position it was taken at.
+fn snapshot_after_more(e: &mut E, rng: &mut Rng, r: &mut Replica<Ledger>) -> Lsn {
+    more(e, rng, r);
+    assert!(r.save().unwrap());
+    r.newest()
+}
+
+#[test]
+fn each_snapshot_is_read_back_once_before_the_log_is_kept_from_it() {
+    let log = MemLog::new();
+    let store = Checked::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(21);
+    let mut r = checking_replica(&log, &store);
+
+    // Before the first save there is no snapshot to read back.
+    let one = snapshot_after_more(&mut e, &mut rng, &mut r);
+    assert_eq!(store.asked(), vec![]);
+    assert_eq!(r.settled(), Lsn::ZERO);
+
+    let two = snapshot_after_more(&mut e, &mut rng, &mut r);
+    assert_eq!(store.asked(), vec![one]);
+    assert_eq!(r.settled(), one);
+
+    let three = snapshot_after_more(&mut e, &mut rng, &mut r);
+    assert_eq!(store.asked(), vec![one, two]);
+    assert_eq!(r.settled(), two);
+    assert!(!r.save().unwrap(), "nothing new to save");
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(store.asked(), vec![one, two], "releasing reads nothing");
+    assert_eq!(log.reopen().first(), two.next());
+    assert_eq!(r.newest(), three);
+}
+
+#[test]
+fn the_log_is_kept_from_the_last_snapshot_that_read_back_whole() {
+    let log = MemLog::new();
+    let store = Checked::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(22);
+    let mut r = checking_replica(&log, &store);
+    let one = snapshot_after_more(&mut e, &mut rng, &mut r);
+    let two = snapshot_after_more(&mut e, &mut rng, &mut r);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), one.next());
+
+    // The second no longer reads back. The third is saved all the same, and
+    // the log stays where it was.
+    store.damaged.lock().unwrap().push(two);
+    let three = snapshot_after_more(&mut e, &mut rng, &mut r);
+    assert_eq!(store.saved(), 3);
+    assert_eq!(r.newest(), three);
+    assert_eq!(r.settled(), one);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), one.next());
+
+    // The third does read back, so the fourth moves the log on, past the
+    // damaged one.
+    snapshot_after_more(&mut e, &mut rng, &mut r);
+    assert_eq!(store.asked(), vec![one, two, three]);
+    assert_eq!(r.settled(), three);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), three.next());
+}
+
+#[test]
+fn a_save_that_is_tried_again_does_not_read_the_same_snapshot_back_twice() {
+    for damaged in [false, true] {
+        let log = MemLog::new();
+        let store = Checked::default();
+        let mut e = open(&log, None);
+        let mut rng = Rng::new(23);
+        let mut r = checking_replica(&log, &store);
+        let one = snapshot_after_more(&mut e, &mut rng, &mut r);
+        let two = snapshot_after_more(&mut e, &mut rng, &mut r);
+        if damaged {
+            store.damaged.lock().unwrap().push(two);
+        }
+
+        // The save fails after the second snapshot was read back. Nothing
+        // has moved: the second is still the newest, and the log is still
+        // kept from the first.
+        more(&mut e, &mut rng, &mut r);
+        store.failing_saves.store(2, Ordering::Relaxed);
+        assert!(r.save().is_err());
+        assert!(r.save().is_err());
+        assert_eq!(store.asked(), vec![one, two]);
+        assert_eq!((r.newest(), r.settled()), (two, one), "damaged: {damaged}");
+
+        // Tried again, it goes by the answer it has.
+        assert!(r.save().unwrap());
+        assert_eq!(store.asked(), vec![one, two]);
+        let kept_from = if damaged { one } else { two };
+        assert_eq!(r.settled(), kept_from, "damaged: {damaged}");
+    }
+}
+
+#[test]
+fn when_the_store_cannot_tell_nothing_is_saved_and_the_log_stays() {
+    let log = MemLog::new();
+    let store = Checked::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(24);
+    let mut r = checking_replica(&log, &store);
+    let one = snapshot_after_more(&mut e, &mut rng, &mut r);
+    let two = snapshot_after_more(&mut e, &mut rng, &mut r);
+
+    more(&mut e, &mut rng, &mut r);
+    store.failing_checks.store(1, Ordering::Relaxed);
+    assert!(r.save().is_err());
+    assert_eq!(store.saved(), 2, "no snapshot was saved");
+    assert_eq!((r.newest(), r.settled()), (two, one));
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), one.next());
+
+    // The next try asks again, and this time the store can tell.
+    assert!(r.save().unwrap());
+    assert_eq!(store.asked(), vec![one, two, two]);
+    assert_eq!(r.settled(), two);
+}
+
+#[test]
+fn a_replica_told_of_an_older_snapshot_has_it_read_back_before_it_takes_it() {
+    let log = MemLog::new();
+    let store = Checked::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(25);
+    let mut r = checking_replica(&log, &store);
+    let one = snapshot_after_more(&mut e, &mut rng, &mut r);
+    let two = snapshot_after_more(&mut e, &mut rng, &mut r);
+    let three = snapshot_after_more(&mut e, &mut rng, &mut r);
+    drop(r);
+
+    // Started again from the third, with the second no longer whole.
+    store.asked.lock().unwrap().clear();
+    store.damaged.lock().unwrap().push(two);
+    let mut r = checking_replica(&log, &store);
+    assert_eq!((r.newest(), r.settled()), (three, Lsn::ZERO));
+
+    assert!(!r.set_older(two).unwrap());
+    assert_eq!(r.settled(), Lsn::ZERO, "a damaged one is not taken");
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), Lsn(1));
+
+    store.failing_checks.store(1, Ordering::Relaxed);
+    assert!(r.set_older(one).is_err());
+    assert_eq!(r.settled(), Lsn::ZERO, "nor one the store cannot tell of");
+
+    assert!(r.set_older(one).unwrap());
+    assert_eq!(r.settled(), one);
+    assert_eq!(store.asked(), vec![two, one, one]);
+
+    // The newest is not the one before it, and is not read for the asking.
+    assert!(!r.set_older(three).unwrap());
+    assert_eq!(store.asked(), vec![two, one, one]);
     assert_eq!(r.settled(), one);
     r.release(Lsn(u64::MAX)).unwrap();
     assert_eq!(log.reopen().first(), one.next());
