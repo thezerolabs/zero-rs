@@ -197,6 +197,34 @@ struct InFlight {
     direct: bool,
 }
 
+impl InFlight {
+    /// Takes what the kernel reported of the write (`WRITE`) or of the sync
+    /// (`SYNC`) of the pair submitted last.
+    fn completed(&mut self, kind: u64, res: i32) {
+        match kind {
+            WRITE => {
+                self.write_done = true;
+                if res < 0 {
+                    self.error
+                        .get_or_insert_with(|| io::Error::from_raw_os_error(-res));
+                } else {
+                    self.last_write = res as usize;
+                }
+            }
+            SYNC => {
+                self.sync_done = true;
+                // A sync cancelled because the write before it came up
+                // short is not a failure of its own.
+                if res < 0 && res != -libc::ECANCELED {
+                    self.error
+                        .get_or_insert_with(|| io::Error::from_raw_os_error(-res));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A file whose asynchronous write-and-sync goes through its own io_uring.
 ///
 /// The ring is made at the first asynchronous write, so a file that is only
@@ -250,6 +278,12 @@ pub(crate) struct UringFile {
     /// for the kernel to refuse it.
     #[cfg(test)]
     misalign: bool,
+    /// Tests only: results to report in place of the kernel's own, each for
+    /// the next completion of its kind (`WRITE` or `SYNC`). The kernel still
+    /// does what it was asked, so it is done with the buffer as always; only
+    /// what it says of it is replaced.
+    #[cfg(test)]
+    fed: std::collections::VecDeque<(u64, i32)>,
 }
 
 impl UringFile {
@@ -284,6 +318,8 @@ impl UringFile {
             pushed: 0,
             #[cfg(test)]
             misalign: false,
+            #[cfg(test)]
+            fed: std::collections::VecDeque::new(),
         }
     }
 
@@ -659,27 +695,16 @@ impl UringFile {
             let Some(op) = op.as_deref_mut() else {
                 continue;
             };
-            match cqe.user_data() {
-                WRITE => {
-                    op.write_done = true;
-                    if res < 0 {
-                        op.error
-                            .get_or_insert_with(|| io::Error::from_raw_os_error(-res));
-                    } else {
-                        op.last_write = res as usize;
-                    }
-                }
-                SYNC => {
-                    op.sync_done = true;
-                    // A sync cancelled because the write before it came up
-                    // short is not a failure of its own.
-                    if res < 0 && res != -libc::ECANCELED {
-                        op.error
-                            .get_or_insert_with(|| io::Error::from_raw_os_error(-res));
-                    }
-                }
-                _ => {}
-            }
+            #[cfg(test)]
+            let res = match self
+                .fed
+                .iter()
+                .position(|(kind, _)| *kind == cqe.user_data())
+            {
+                Some(at) => self.fed.remove(at).map_or(res, |(_, fed)| fed),
+                None => res,
+            };
+            op.completed(cqe.user_data(), res);
         }
     }
 }
@@ -1560,6 +1585,75 @@ mod tests {
         assert_eq!(f.len().unwrap(), 0);
         drop(f);
         assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_sync_behind_a_write_that_was_whole_fails_the_write() {
+        let Some((dir, mut f)) = file("cancelled") else {
+            return;
+        };
+        f.fed.push_back((WRITE, 4096));
+        f.fed.push_back((SYNC, -libc::ECANCELED));
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        let result = finish(&mut f).expect("the write never came back");
+        assert!(
+            result.is_err(),
+            "a write whose sync was cancelled, and not on its account, is not durable"
+        );
+        assert!(f.fed.is_empty(), "both results were fed");
+        assert_eq!(f.pushed, 2, "nothing was written or synced again");
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_sync_behind_a_short_write_is_made_up_for_by_the_sync_of_the_rest() {
+        let Some((dir, mut f)) = file("short") else {
+            return;
+        };
+        f.fed.push_back((WRITE, 1000));
+        f.fed.push_back((SYNC, -libc::ECANCELED));
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        let result = finish(&mut f).expect("the write never came back");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(f.fed.is_empty(), "both results were fed");
+        assert_eq!(f.pushed, 4, "the rest went out with a sync of its own");
+        assert_reads(&f, &[7; 4096]);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_sync_behind_the_rest_of_a_short_write_fails_the_write() {
+        let Some((dir, mut f)) = file("short-twice") else {
+            return;
+        };
+        f.fed.push_back((WRITE, 1000));
+        f.fed.push_back((SYNC, -libc::ECANCELED));
+        f.fed.push_back((WRITE, 3096));
+        f.fed.push_back((SYNC, -libc::ECANCELED));
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        let result = finish(&mut f).expect("the write never came back");
+        assert!(result.is_err(), "no sync ran after the last of the bytes");
+        assert!(f.fed.is_empty(), "all four results were fed");
+        assert_eq!(f.pushed, 4, "nothing was written or synced a third time");
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_sync_behind_a_failed_write_reports_what_the_write_failed_with() {
+        let Some((dir, mut f)) = file("failed") else {
+            return;
+        };
+        f.fed.push_back((WRITE, -libc::EIO));
+        f.fed.push_back((SYNC, -libc::ECANCELED));
+        f.begin_write_sync(0, vec![7; 4096]).unwrap();
+        let result = finish(&mut f).expect("the write never came back");
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert_eq!(f.pushed, 2, "nothing was written or synced again");
+        drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
 
