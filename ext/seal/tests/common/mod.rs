@@ -4,7 +4,9 @@
 // Each test file uses its own part of this module.
 #![allow(dead_code)]
 
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer, TimerOps};
+use zr_core::{
+    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, Timer, TimerOps,
+};
 
 /// A request to the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +155,19 @@ impl App for Ledger {
             return None;
         }
         Some(Command::Mark(timer.id as u8))
+    }
+
+    const TRACKS_BLOBS: bool = true;
+
+    /// A mark names a blob made of the mark: every byte of its name is the
+    /// mark, and so is its length.
+    fn blob_refs(&self, fact: &Fact, out: &mut Vec<BlobRef>) {
+        if let Fact::Marked(mark) = fact {
+            out.push(BlobRef {
+                hash: [*mark; 32],
+                len: u64::from(*mark),
+            });
+        }
     }
 
     fn encode_fact(&self, fact: &Fact, out: &mut Vec<u8>) {

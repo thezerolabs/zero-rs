@@ -2,6 +2,7 @@
 
 use crate::error::CodecError;
 use crate::ids::{Lsn, PartitionId, Timestamp};
+use crate::store::BlobRef;
 
 /// An application built on the engine.
 ///
@@ -74,6 +75,29 @@ pub trait App: Send + Sync + Sized + 'static {
     fn on_timer(&self, _state: &Self::State, _timer: &Timer) -> Option<Self::Command> {
         None
     }
+
+    // ---- the blobs facts name
+
+    /// Whether [`App::blob_refs`] says which blobs the facts name.
+    ///
+    /// When it does and the blob store can stage, the runtime keeps an
+    /// upload only if a committed fact names it in time: an upload is staged
+    /// with an expiry, a follower pins every blob a committed fact names,
+    /// and a staged blob is removed once it has expired unpinned. A fact
+    /// must be decided no later than the expiry of every staged blob it
+    /// names; the runtime's documentation says how long that is.
+    ///
+    /// The default is `false`: every upload is kept for good, and
+    /// `blob_refs` is never called.
+    const TRACKS_BLOBS: bool = false;
+
+    /// Pushes onto `out` the name of every blob `fact` names.
+    ///
+    /// Called on a follower thread for each committed fact, and again for
+    /// the same fact after a restart, when [`App::TRACKS_BLOBS`] is `true`.
+    /// A blob that is named here and not stored is reported. The default
+    /// names none.
+    fn blob_refs(&self, _fact: &Self::Fact, _out: &mut Vec<BlobRef>) {}
 
     // ---- what the log and the snapshot store hold
 

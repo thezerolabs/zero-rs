@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
+use zr_core::{App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
 
 use crate::envelope::{self, Kind, OpenError, SealError};
 use crate::keys::KeyRing;
@@ -229,6 +229,12 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
 
     fn on_timer(&self, state: &Self::State, timer: &Timer) -> Option<Self::Command> {
         self.inner.on_timer(state, timer)
+    }
+
+    const TRACKS_BLOBS: bool = A::TRACKS_BLOBS;
+
+    fn blob_refs(&self, fact: &Self::Fact, out: &mut Vec<BlobRef>) {
+        self.inner.blob_refs(fact, out)
     }
 
     fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {

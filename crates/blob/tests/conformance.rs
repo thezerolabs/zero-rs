@@ -1,13 +1,15 @@
-//! The conformance suite of the testkit, run against both blob stores of
+//! The conformance suites of the testkit, run against both blob stores of
 //! this crate: the file-backed one on a simulated disk and on a real
 //! directory, and the in-memory one.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use zero_rs_blob::{BlobConfig, FileBlobStore, MemBlobStore};
+use zero_rs_blob::{BlobConfig, BlobScope, BlobSecret, FileBlobStore, MemBlobStore};
 use zr_io::{Dir, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
-use zr_testkit::stores::check_blob_store;
+use zr_testkit::stores::{
+    check_blob_store, check_staging_blob_store, check_tenant_keyed_blob_store,
+};
 
 /// The smallest limits the suite is written for: blobs of a megabyte and
 /// four writes at once.
@@ -15,6 +17,17 @@ fn small_limits() -> BlobConfig {
     BlobConfig {
         max_blob: 1 << 20,
         max_open_writes: 4,
+        ..BlobConfig::default()
+    }
+}
+
+/// Blobs kept apart by tenant.
+fn keyed() -> BlobConfig {
+    BlobConfig {
+        scope: BlobScope::TenantKeyed {
+            secret: BlobSecret::new(*b"a secret of thirty-two bytes ..."),
+        },
+        ..BlobConfig::default()
     }
 }
 
@@ -88,4 +101,82 @@ fn mem_blob_store() {
 
     let store = MemBlobStore::with_config(small_limits()).expect("limits");
     check_blob_store(&mut || Box::new(store.clone()));
+}
+
+#[test]
+fn file_blob_store_stages_on_a_simulated_disk() {
+    let disk = SimDisk::new(44, SimClock::new(0));
+    let dir = disk.dir("blobs");
+    check_staging_blob_store(&mut || Box::new(FileBlobStore::new(dir.clone()).expect("open")));
+    let leftovers: Vec<String> = dir
+        .list()
+        .expect("list")
+        .into_iter()
+        .filter(|name| !(name.starts_with("pinned-") && name.ends_with(".lsn")))
+        .filter(|name| name != "swept.time")
+        .collect();
+    assert_eq!(leftovers, Vec::<String>::new());
+}
+
+#[test]
+fn file_blob_store_stages_through_a_crash_before_every_reopening() {
+    let disk = SimDisk::new(45, SimClock::new(0));
+    check_staging_blob_store(&mut || {
+        disk.crash();
+        Box::new(FileBlobStore::new(disk.dir("blobs")).expect("open"))
+    });
+    assert!(disk.stats().crashes >= 3);
+}
+
+#[test]
+fn file_blob_store_stages_on_a_real_directory() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance-staged-blobs");
+    let options = StdOptions {
+        sync: SyncMode::Os,
+        uring: true,
+    };
+    let dir: Arc<dyn Dir> = StdDir::open(&path, options).expect("open the test directory");
+    clear(&*dir);
+    check_staging_blob_store(&mut || Box::new(FileBlobStore::new(dir.clone()).expect("open")));
+    assert!(clear(&*dir) > 0, "the suite pinned no blob");
+}
+
+#[test]
+fn mem_blob_store_stages() {
+    let store = MemBlobStore::new();
+    check_staging_blob_store(&mut || Box::new(store.clone()));
+}
+
+#[test]
+fn file_blob_store_keeps_tenants_apart() {
+    let disk = SimDisk::new(46, SimClock::new(0));
+    let dir = disk.dir("blobs");
+    check_tenant_keyed_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), keyed()).expect("open"))
+    });
+    // A store opened with the shared scope finds none of the names.
+    let shared = FileBlobStore::new(dir).expect("open");
+    let abc = zr_core::BlobRef::from_hex(zr_testkit::stores::SHA256_ABC, 3).expect("a name");
+    assert!(!zr_core::BlobStore::contains(&shared, &abc).expect("contains"));
+}
+
+#[test]
+fn file_blob_store_keeps_tenants_apart_on_a_real_directory() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance-keyed-blobs");
+    let options = StdOptions {
+        sync: SyncMode::Os,
+        uring: true,
+    };
+    let dir: Arc<dyn Dir> = StdDir::open(&path, options).expect("open the test directory");
+    clear(&*dir);
+    check_tenant_keyed_blob_store(&mut || {
+        Box::new(FileBlobStore::open(dir.clone(), keyed()).expect("open"))
+    });
+    assert!(clear(&*dir) > 0, "the suite stored no blob");
+}
+
+#[test]
+fn mem_blob_store_keeps_tenants_apart() {
+    let store = MemBlobStore::with_config(keyed()).expect("a keyed store");
+    check_tenant_keyed_blob_store(&mut || Box::new(store.clone()));
 }

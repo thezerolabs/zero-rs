@@ -286,6 +286,22 @@ fn a_reply_is_stored_sealed_and_sent_in_the_clear() {
 }
 
 #[test]
+fn the_blobs_a_fact_names_are_the_wrapped_applications_own() {
+    const { assert!(<Sealed<Ledger> as App>::TRACKS_BLOBS) };
+    const { assert!(!<Sealed<Bare> as App>::TRACKS_BLOBS) };
+    let app = app();
+    let mut out = Vec::new();
+    app.blob_refs(&Fact::Marked(7), &mut out);
+    app.blob_refs(&deposit(5, b"note"), &mut out);
+    app.blob_refs(&Fact::Marked(9), &mut out);
+    let named: Vec<([u8; 32], u64)> = out.iter().map(|blob| (blob.hash, blob.len)).collect();
+    assert_eq!(named, vec![([7; 32], 7), ([9; 32], 9)]);
+    let mut none = Vec::new();
+    bare().blob_refs(&5, &mut none);
+    assert!(none.is_empty());
+}
+
+#[test]
 fn defaults_of_the_wrapped_application_stay_defaults() {
     let app = bare();
     let timer = Timer {

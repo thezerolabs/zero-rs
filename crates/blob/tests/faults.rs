@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use zero_rs_blob::{BlobConfig, FileBlobStore, MAX_BLOB_BYTES};
+use zero_rs_blob::{BlobConfig, BlobScope, BlobSecret, FileBlobStore, MAX_BLOB_BYTES};
 use zr_base::{Rng, crc32c};
-use zr_core::{BlobRef, BlobStore, BlobWriteId, StoreError};
+use zr_core::{BlobRef, BlobStore, BlobWriteId, StoreError, Timestamp};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_testkit::stores::{IoSteps, StepKind};
 
@@ -31,6 +31,7 @@ fn config_of(seed: u64) -> BlobConfig {
         BlobConfig {
             max_blob: 1 << 20,
             max_open_writes: 2,
+            ..BlobConfig::default()
         }
     } else {
         BlobConfig::default()
@@ -967,6 +968,71 @@ fn a_finish_completes_and_syncs_the_file_before_it_gives_it_its_name() {
     assert_eq!(disk.dir(DIR).list().expect("list"), Vec::<String>::new());
 }
 
+fn stage_on(store: &mut FileBlobStore, content: &[u8], expires: u64) -> BlobRef {
+    let id = store.begin().expect("begin");
+    store.write(id, content).expect("write");
+    store
+        .finish_staged(id, Timestamp(expires))
+        .expect("finish staged")
+}
+
+#[test]
+fn a_sweep_records_its_time_durably_before_it_removes_a_blob() {
+    let disk = disk(10);
+    let steps = IoSteps::new();
+    let mut store = FileBlobStore::new(steps.wrap(disk.dir(DIR))).expect("open");
+    stage_on(&mut store, b"first", 100);
+    let second = stage_on(&mut store, b"second", 200);
+    assert_eq!(store.swept().expect("swept"), Timestamp(0));
+
+    // Nothing has expired: nothing is removed, and no time is recorded.
+    let before = steps.count() as usize;
+    assert_eq!(store.sweep(Timestamp(100), 10).expect("sweep"), 0);
+    assert!(steps.trace()[before..].is_empty());
+    assert_eq!(store.swept().expect("swept"), Timestamp(0));
+
+    // The time goes to a file of its own, which is synced and renamed into
+    // place, and the directory is synced, before a blob's name goes.
+    let before = steps.count() as usize;
+    assert_eq!(store.sweep(Timestamp(150), 10).expect("sweep"), 1);
+    assert_eq!(
+        steps.trace()[before..],
+        [
+            StepKind::Remove,
+            StepKind::Create,
+            StepKind::Write,
+            StepKind::FileSync,
+            StepKind::Rename,
+            StepKind::DirSync,
+            StepKind::Remove,
+        ]
+    );
+    assert_eq!(store.swept().expect("swept"), Timestamp(150));
+    assert!(disk.durable_names(DIR).contains(&"swept.time".to_string()));
+
+    // A sweep before an earlier time removes without recording it.
+    stage_on(&mut store, b"third", 50);
+    let before = steps.count() as usize;
+    assert_eq!(store.sweep(Timestamp(60), 10).expect("sweep"), 1);
+    assert_eq!(steps.trace()[before..], [StepKind::Remove]);
+    assert_eq!(store.swept().expect("swept"), Timestamp(150));
+
+    drop(store);
+    disk.crash();
+    let store = open_on(&disk);
+    assert_eq!(store.swept().expect("swept"), Timestamp(150));
+    assert!(matches!(store.contains(&second), Ok(true)));
+    drop(store);
+
+    // A damaged record cannot be read, and the time it held matters after
+    // a restart, so the store does not open.
+    assert!(disk.corrupt(DIR, "swept.time", 9, 0x01));
+    assert!(matches!(
+        FileBlobStore::new(disk.dir(DIR)),
+        Err(StoreError::Corrupt(_))
+    ));
+}
+
 /// Puts a file with exactly these bytes in `dir`, replacing any there.
 fn plant(dir: &dyn Dir, name: &str, bytes: &[u8]) {
     if dir.exists(name).expect("exists") {
@@ -1660,4 +1726,148 @@ fn temporary_files_are_removed_at_open_and_other_files_are_left_alone() {
     let mut expected = expected;
     expected.insert(path_of(&more));
     assert_eq!(files(&disk), expected);
+}
+
+/// The file of the blob `abc`, byte for byte, as zero-rs 0.2 writes it.
+const ABC_FILE_0_2: &str = "5a52424c010000000300000000000000ba7816bf8f01cfea414140de5dae2223b00361\
+                            a396177a9cb410ff61f20015adb0f6f5d8616263c7301a86";
+
+/// The file of the empty blob, byte for byte, as zero-rs 0.2 writes it.
+const EMPTY_FILE_0_2: &str = "5a52424c010000000000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41\
+                              e4649b934ca495991b7852b85514eaf3fe";
+
+fn unhex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16).expect("hex"))
+        .collect()
+}
+
+#[test]
+fn a_store_written_by_0_2_opens_and_reads_every_blob() {
+    let disk = disk(9);
+    let abc = ref_of(b"abc");
+    let empty = ref_of(b"");
+    assert!(
+        file_of(&abc, b"abc") == unhex(ABC_FILE_0_2),
+        "the format is the one 0.2 writes"
+    );
+    // The directory as 0.2 leaves it: 256 subdirectories, the blobs in them,
+    // and what a crash in the middle of a finish leaves behind.
+    let mut held = Held::new();
+    plant(
+        &*disk.dir(&shard_of(&abc)),
+        &name_of(&abc),
+        &unhex(ABC_FILE_0_2),
+    );
+    plant(
+        &*disk.dir(&shard_of(&empty)),
+        &name_of(&empty),
+        &unhex(EMPTY_FILE_0_2),
+    );
+    held.insert(
+        path_of(&abc),
+        Stored {
+            blob: abc,
+            content: b"abc".to_vec(),
+        },
+    );
+    held.insert(
+        path_of(&empty),
+        Stored {
+            blob: empty,
+            content: Vec::new(),
+        },
+    );
+    for content in [pattern(CHUNK, 5), pattern(150_000, 6)] {
+        let blob = ref_of(&content);
+        plant(
+            &*disk.dir(&shard_of(&blob)),
+            &name_of(&blob),
+            &file_of(&blob, &content),
+        );
+        held.insert(path_of(&blob), Stored { blob, content });
+    }
+    for shard in 0..256 {
+        disk.dir(&format!("{DIR}/{shard:02x}"));
+    }
+    plant(
+        &*disk.dir(DIR),
+        "write-00000000000000000003.tmp",
+        &pattern(100, 1),
+    );
+    plant(
+        &*disk.dir(&shard_of(&abc)),
+        "incoming.tmp",
+        &unhex(ABC_FILE_0_2),
+    );
+
+    // With the defaults it reads every blob, and goes on as 0.2 did.
+    let mut store = open_on(&disk);
+    check(&store, &disk, &held, "a store written by 0.2");
+    let more = put(&mut store, b"more");
+    held.insert(
+        path_of(&more),
+        Stored {
+            blob: more,
+            content: b"more".to_vec(),
+        },
+    );
+    check(
+        &store,
+        &disk,
+        &held,
+        "a store written by 0.2, with a new blob",
+    );
+    drop(store);
+
+    // Staging works beside its blobs.
+    let mut store = open_on(&disk);
+    let id = store.begin().expect("begin");
+    store.write(id, b"staged").expect("write");
+    let staged = store.finish_staged(id, Timestamp(10)).expect("stage");
+    assert!(matches!(store.contains(&staged), Ok(true)));
+    assert_eq!(store.sweep(Timestamp(11), 10).expect("sweep"), 1);
+    assert_eq!(store.swept().expect("swept"), Timestamp(11));
+    // The sweep recorded its time in a file of its own; otherwise the
+    // disk holds the blobs and nothing else.
+    disk.dir(DIR).remove("swept.time").expect("remove");
+    check(
+        &store,
+        &disk,
+        &held,
+        "a store written by 0.2, after a sweep",
+    );
+    drop(store);
+
+    // Under tenant keying its names reach nothing, for any tenant, and its
+    // files stay.
+    let keyed = BlobConfig {
+        scope: BlobScope::TenantKeyed {
+            secret: BlobSecret::new([1u8; 32]),
+        },
+        ..BlobConfig::default()
+    };
+    let store = FileBlobStore::open(disk.dir(DIR), keyed).expect("open");
+    for stored in held.values() {
+        for tenant in [&b""[..], b"tenant-a"] {
+            assert!(matches!(
+                store.contains_for(tenant, &stored.blob),
+                Ok(false)
+            ));
+            assert!(matches!(
+                store.read_for(tenant, &stored.blob, 0, &mut [0u8; 8]),
+                Err(StoreError::NotFound)
+            ));
+        }
+    }
+    drop(store);
+    let store = open_on(&disk);
+    check(
+        &store,
+        &disk,
+        &held,
+        "a store written by 0.2, opened with tenant keying and again without",
+    );
 }

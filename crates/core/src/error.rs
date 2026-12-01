@@ -180,6 +180,9 @@ pub enum StoreError {
     NotFound,
     /// The call was not valid in the store's current state.
     Invalid(String),
+    /// The store has no room for this now, by a limit it was given. Trying
+    /// again later may succeed.
+    Full(String),
 }
 
 impl fmt::Display for StoreError {
@@ -189,6 +192,7 @@ impl fmt::Display for StoreError {
             StoreError::Corrupt(d) => write!(f, "store corrupt: {d}"),
             StoreError::NotFound => f.write_str("not found"),
             StoreError::Invalid(d) => write!(f, "invalid store call: {d}"),
+            StoreError::Full(d) => write!(f, "store full: {d}"),
         }
     }
 }

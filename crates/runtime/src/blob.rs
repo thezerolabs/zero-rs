@@ -90,10 +90,18 @@ impl BlobShared {
     }
 }
 
-fn refusal(error: StoreError) -> Refusal {
+/// What the caller of a blob store call that failed is told. A store with
+/// no room is overloaded, with `retry_after_ms` as the hint.
+fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
     let code = match &error {
         StoreError::NotFound => RefusalCode::NotFound,
         StoreError::Invalid(_) => RefusalCode::TooLarge,
+        StoreError::Full(_) => {
+            return Refusal {
+                detail: error.to_string(),
+                ..Refusal::overloaded(retry_after_ms)
+            };
+        }
         StoreError::Io(_) | StoreError::Corrupt(_) => RefusalCode::Internal,
     };
     Refusal::new(code, error.to_string())
@@ -108,14 +116,14 @@ fn store(blobs: &mut dyn BlobStore, data: &[u8]) -> Result<BlobRef, StoreError> 
     blobs.finish(id)
 }
 
-fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64) -> Result<Bytes, Refusal> {
+fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64, retry: u32) -> Result<Bytes, Refusal> {
     if blob.len > max {
         return Err(Refusal::new(
             RefusalCode::TooLarge,
             "the blob is larger than the limit",
         ));
     }
-    if !blobs.contains(blob).map_err(refusal)? {
+    if !blobs.contains(blob).map_err(|e| refusal(e, retry))? {
         return Err(Refusal::new(RefusalCode::NotFound, "no such blob"));
     }
     let mut data = vec![0u8; blob.len as usize];
@@ -123,7 +131,7 @@ fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64) -> Result<Bytes, Refusa
     while at < data.len() {
         let n = blobs
             .read(blob, at as u64, &mut data[at..])
-            .map_err(refusal)?;
+            .map_err(|e| refusal(e, retry))?;
         if n == 0 {
             return Err(Refusal::new(
                 RefusalCode::Internal,
@@ -144,9 +152,10 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         .expect("the workers run only when there is a blob store");
     let me = &pool.workers[index];
     let _ = me.thread.set(std::thread::current());
+    let retry = shared.cfg.engine.retry_after_ms;
     let mut handle = |job: BlobJob| match job {
         BlobJob::Store { to, data } => {
-            let result = store(blobs.as_mut(), &data).map_err(refusal);
+            let result = store(blobs.as_mut(), &data).map_err(|e| refusal(e, retry));
             match to {
                 StoreTo::Slot(slot) => slot.fill(result),
                 StoreTo::Edge {
@@ -166,7 +175,7 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
             }
         }
         BlobJob::Load { to, blob } => {
-            let result = load(blobs.as_ref(), &blob, pool.max_blob);
+            let result = load(blobs.as_ref(), &blob, pool.max_blob, retry);
             match to {
                 LoadTo::Slot(slot) => slot.fill(result),
                 LoadTo::Edge {

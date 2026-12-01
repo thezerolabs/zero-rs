@@ -126,9 +126,13 @@ pub trait Projection<A: App>: Send + 'static {
 }
 
 /// The name of a stored blob: the SHA-256 of its content, and its length.
+///
+/// A store that keeps blobs apart by tenant puts in `hash` a name it
+/// derives from the SHA-256 with a key of the tenant's, instead of the
+/// SHA-256 itself; the length is the content's all the same.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlobRef {
-    /// SHA-256 of the content.
+    /// SHA-256 of the content, or the name a store derived from it.
     pub hash: [u8; 32],
     /// Length of the content in bytes.
     pub len: u64,
@@ -171,10 +175,30 @@ impl fmt::Display for BlobRef {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlobWriteId(pub u64);
 
+/// What pinning a blob found. See [`BlobStore::pin`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BlobPin {
+    /// The blob was staged, and is now kept for good.
+    Pinned,
+    /// The blob was kept for good already.
+    Kept,
+    /// The store holds no such blob, staged or kept.
+    Missing,
+}
+
 /// Stores bodies that are too large for the log, named by their content.
 ///
 /// `finish` returns only once the blob is durable under its final name, so a
 /// command that names a blob can always be written after it.
+///
+/// A store may also stage blobs: keep one only until an expiry unless it is
+/// pinned first. [`BlobStore::stages`] says whether it does. The runtime
+/// stages uploads when the application reports the blobs its facts name,
+/// and pins every blob a committed fact names.
+///
+/// A store may keep blobs apart by tenant. The `_for` methods carry the
+/// tenant a request came from; a store that does not keep blobs apart
+/// ignores it, and the methods without it act for the empty tenant.
 pub trait BlobStore: Send + 'static {
     /// Starts a new blob.
     fn begin(&mut self) -> Result<BlobWriteId, StoreError>;
@@ -198,6 +222,111 @@ pub trait BlobStore: Send + 'static {
     /// at once.
     fn share(&self) -> Option<Box<dyn BlobStore>> {
         None
+    }
+
+    /// Starts a new blob for `tenant`, to be named in the tenant's space.
+    /// The default ignores the tenant and calls [`BlobStore::begin`].
+    fn begin_for(&mut self, tenant: &[u8]) -> Result<BlobWriteId, StoreError> {
+        let _ = tenant;
+        self.begin()
+    }
+
+    /// Whether the store holds the blob for `tenant`. A name from another
+    /// tenant's space is not held. The default ignores the tenant and calls
+    /// [`BlobStore::contains`].
+    fn contains_for(&self, tenant: &[u8], blob: &BlobRef) -> Result<bool, StoreError> {
+        let _ = tenant;
+        self.contains(blob)
+    }
+
+    /// Reads from a blob the store holds for `tenant`, as
+    /// [`BlobStore::read`] does. A name from another tenant's space is
+    /// [`StoreError::NotFound`]. The default ignores the tenant.
+    fn read_for(
+        &self,
+        tenant: &[u8],
+        blob: &BlobRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StoreError> {
+        let _ = tenant;
+        self.read(blob, offset, buf)
+    }
+
+    /// Whether the store stages blobs: whether
+    /// [`BlobStore::finish_staged`], [`BlobStore::pin`] and
+    /// [`BlobStore::sweep`] do what they say. The default is `false`.
+    fn stages(&self) -> bool {
+        false
+    }
+
+    /// Makes the blob durable as a staged blob and returns its name. A
+    /// staged blob is read like any other, and is removed by a sweep after
+    /// `expires` unless it is pinned before.
+    ///
+    /// A blob that is kept for good already stays so. One that is staged
+    /// already keeps the later of the two expiries. A store with no room
+    /// left for staged blobs refuses with [`StoreError::Full`] and drops
+    /// the write.
+    ///
+    /// The default, for a store that does not stage, keeps the blob for
+    /// good: it calls [`BlobStore::finish`].
+    fn finish_staged(
+        &mut self,
+        id: BlobWriteId,
+        expires: Timestamp,
+    ) -> Result<BlobRef, StoreError> {
+        let _ = expires;
+        self.finish(id)
+    }
+
+    /// Keeps each blob of `blobs` for good, durably, and pushes what it
+    /// found for each onto `out`, in the same order. Pinning a blob that is
+    /// kept already changes nothing, so the same names can be pinned again.
+    ///
+    /// The default, for a store that does not stage, reports each blob it
+    /// holds as [`BlobPin::Kept`] and each other one as
+    /// [`BlobPin::Missing`].
+    fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
+        for blob in blobs {
+            out.push(match self.contains(blob)? {
+                true => BlobPin::Kept,
+                false => BlobPin::Missing,
+            });
+        }
+        Ok(())
+    }
+
+    /// Removes at most `max` staged blobs whose expiry is before `before`,
+    /// and returns how many it removed. Before it removes any, it records
+    /// `before` durably for [`BlobStore::swept`], unless a later time is
+    /// recorded already. The default removes none.
+    fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
+        let _ = (before, max);
+        Ok(0)
+    }
+
+    /// The latest time a sweep removed blobs before: every blob a sweep has
+    /// removed expired before it. It survives a restart, so that the
+    /// runtime can stamp the records it writes after one no earlier. Zero
+    /// if no sweep has removed a blob. The default is zero.
+    fn swept(&self) -> Result<Timestamp, StoreError> {
+        Ok(Timestamp(0))
+    }
+
+    /// How far the blobs named in `partition`'s log have been pinned: the
+    /// position last saved with [`BlobStore::save_pinned`], or zero. The
+    /// default is zero.
+    fn pinned(&self, partition: PartitionId) -> Result<Lsn, StoreError> {
+        let _ = partition;
+        Ok(Lsn::ZERO)
+    }
+
+    /// Records, durably, that every blob named in `partition`'s log up to
+    /// `upto` has been pinned. The default records nothing.
+    fn save_pinned(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
+        let _ = (partition, upto);
+        Ok(())
     }
 }
 

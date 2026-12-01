@@ -4,15 +4,53 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
-use zr_core::{BlobRef, BlobStore, BlobWriteId, StoreError};
+use zr_core::{BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, Timestamp};
 
 use crate::file::{BlobConfig, MAX_BLOB_BYTES};
+use crate::scope::Namer;
+
+/// A blob being written.
+struct Writing {
+    content: Vec<u8>,
+    /// Names the blob, in the space of the tenant it is written for.
+    namer: Namer,
+}
 
 struct Blobs {
     config: BlobConfig,
+    /// The blobs kept for good, by name.
     stored: HashMap<BlobRef, Vec<u8>>,
-    writes: BTreeMap<u64, Vec<u8>>,
+    /// The staged blobs, by name, each with its expiry.
+    staged: HashMap<BlobRef, (Vec<u8>, Timestamp)>,
+    /// The length of every staged blob, added up.
+    staged_bytes: u64,
+    writes: BTreeMap<u64, Writing>,
     next_id: u64,
+    /// How far each partition's blobs have been pinned.
+    pinned: HashMap<PartitionId, Lsn>,
+    /// The latest time blobs were swept before.
+    swept: Timestamp,
+}
+
+impl Blobs {
+    /// The content of the blob named `name`, kept for good or staged.
+    fn find(&self, name: &BlobRef) -> Option<&Vec<u8>> {
+        self.stored
+            .get(name)
+            .or_else(|| self.staged.get(name).map(|(content, _)| content))
+    }
+
+    /// Takes write `id`, with the name of its content.
+    fn take(&mut self, id: BlobWriteId) -> Result<(BlobRef, Vec<u8>), StoreError> {
+        let Some(writing) = self.writes.remove(&id.0) else {
+            return Err(unknown(id));
+        };
+        let content = BlobRef {
+            hash: Sha256::digest(&writing.content).into(),
+            len: writing.content.len() as u64,
+        };
+        Ok((writing.namer.name(&content), writing.content))
+    }
 }
 
 /// A [`BlobStore`] that keeps its blobs in memory.
@@ -23,8 +61,10 @@ struct Blobs {
 /// same store again. Writes in progress belong to the shared state too, so
 /// they are not abandoned when a clone is dropped.
 ///
-/// It follows the rules of the file-backed store: the same limits apply,
-/// and a write that would pass the size limit is refused and abandoned.
+/// It follows the rules of the file-backed store: the same limits apply, a
+/// write that would pass the size limit is refused and abandoned, blobs are
+/// named and kept apart by tenant as the configured scope says, and staged
+/// blobs are staged, pinned and swept in the same way.
 #[derive(Clone)]
 pub struct MemBlobStore {
     state: Arc<Mutex<Blobs>>,
@@ -42,7 +82,7 @@ impl MemBlobStore {
         MemBlobStore::build(BlobConfig::default())
     }
 
-    /// An empty store with the given limits. The limits must be ones
+    /// An empty store with the given limits and scope. They must be ones
     /// [`FileBlobStore::open`](crate::FileBlobStore::open) accepts, or this
     /// returns [`StoreError::Invalid`].
     pub fn with_config(config: BlobConfig) -> Result<MemBlobStore, StoreError> {
@@ -55,30 +95,51 @@ impl MemBlobStore {
             state: Arc::new(Mutex::new(Blobs {
                 config,
                 stored: HashMap::new(),
+                staged: HashMap::new(),
+                staged_bytes: 0,
                 writes: BTreeMap::new(),
                 next_id: 1,
+                pinned: HashMap::new(),
+                swept: Timestamp(0),
             })),
         }
     }
 
-    /// The number of blobs stored.
+    /// The number of blobs kept for good.
     pub fn len(&self) -> usize {
         self.lock().stored.len()
     }
 
-    /// Whether no blob is stored.
+    /// Whether no blob is kept for good.
     pub fn is_empty(&self) -> bool {
         self.lock().stored.is_empty()
     }
 
-    /// The names of the blobs stored, in no particular order.
+    /// The names of the blobs kept for good, in no particular order.
     pub fn refs(&self) -> Vec<BlobRef> {
         self.lock().stored.keys().copied().collect()
     }
 
-    /// The whole content of a stored blob.
+    /// The whole content of a blob, kept for good or staged.
     pub fn get(&self, blob: &BlobRef) -> Option<Vec<u8>> {
-        self.lock().stored.get(blob).cloned()
+        self.lock().find(blob).cloned()
+    }
+
+    /// The number of blobs staged, and the length of their content added
+    /// up.
+    pub fn staged(&self) -> (usize, u64) {
+        let state = self.lock();
+        (state.staged.len(), state.staged_bytes)
+    }
+
+    /// The staged blobs, each with its expiry, in no particular order.
+    pub fn staged_blobs(&self) -> Vec<(BlobRef, Timestamp)> {
+        let state = self.lock();
+        state
+            .staged
+            .iter()
+            .map(|(blob, (_, expires))| (*blob, *expires))
+            .collect()
     }
 
     /// The number of writes begun and neither finished nor aborted.
@@ -97,46 +158,30 @@ fn unknown(id: BlobWriteId) -> StoreError {
 
 impl BlobStore for MemBlobStore {
     fn begin(&mut self) -> Result<BlobWriteId, StoreError> {
-        let mut state = self.lock();
-        if state.writes.len() >= state.config.max_open_writes {
-            return Err(StoreError::Invalid(format!(
-                "{} blob writes are already in progress, the limit",
-                state.writes.len()
-            )));
-        }
-        let id = state.next_id;
-        state.next_id += 1;
-        state.writes.insert(id, Vec::new());
-        Ok(BlobWriteId(id))
+        self.begin_for(b"")
     }
 
     fn write(&mut self, id: BlobWriteId, data: &[u8]) -> Result<(), StoreError> {
         let mut state = self.lock();
         let max = state.config.max_blob.min(MAX_BLOB_BYTES);
-        let Some(content) = state.writes.get_mut(&id.0) else {
+        let Some(writing) = state.writes.get_mut(&id.0) else {
             return Err(unknown(id));
         };
-        if content.len() as u64 + data.len() as u64 > max {
+        if writing.content.len() as u64 + data.len() as u64 > max {
             state.writes.remove(&id.0);
             return Err(StoreError::Invalid(format!(
                 "the blob would pass the limit of {max} bytes; the write is abandoned"
             )));
         }
-        content.extend_from_slice(data);
+        writing.content.extend_from_slice(data);
         Ok(())
     }
 
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
         let mut state = self.lock();
-        let Some(content) = state.writes.remove(&id.0) else {
-            return Err(unknown(id));
-        };
-        let blob = BlobRef {
-            hash: Sha256::digest(&content).into(),
-            len: content.len() as u64,
-        };
-        state.stored.entry(blob).or_insert(content);
-        Ok(blob)
+        let (name, content) = state.take(id)?;
+        state.stored.entry(name).or_insert(content);
+        Ok(name)
     }
 
     fn abort(&mut self, id: BlobWriteId) {
@@ -144,18 +189,11 @@ impl BlobStore for MemBlobStore {
     }
 
     fn contains(&self, blob: &BlobRef) -> Result<bool, StoreError> {
-        Ok(self.lock().stored.contains_key(blob))
+        self.contains_for(b"", blob)
     }
 
     fn read(&self, blob: &BlobRef, offset: u64, buf: &mut [u8]) -> Result<usize, StoreError> {
-        let state = self.lock();
-        let Some(content) = state.stored.get(blob) else {
-            return Err(StoreError::NotFound);
-        };
-        let start = offset.min(content.len() as u64) as usize;
-        let n = buf.len().min(content.len() - start);
-        buf[..n].copy_from_slice(&content[start..start + n]);
-        Ok(n)
+        self.read_for(b"", blob, offset, buf)
     }
 
     /// A clone, unless the store has as many clones as it allows writes in
@@ -167,6 +205,143 @@ impl BlobStore for MemBlobStore {
             return None;
         }
         Some(Box::new(self.clone()))
+    }
+
+    fn begin_for(&mut self, tenant: &[u8]) -> Result<BlobWriteId, StoreError> {
+        let mut state = self.lock();
+        if state.writes.len() >= state.config.max_open_writes {
+            return Err(StoreError::Invalid(format!(
+                "{} blob writes are already in progress, the limit",
+                state.writes.len()
+            )));
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let namer = state.config.scope.namer(tenant);
+        state.writes.insert(
+            id,
+            Writing {
+                content: Vec::new(),
+                namer,
+            },
+        );
+        Ok(BlobWriteId(id))
+    }
+
+    fn contains_for(&self, tenant: &[u8], blob: &BlobRef) -> Result<bool, StoreError> {
+        let state = self.lock();
+        if !state.config.scope.namer(tenant).admits(blob) {
+            return Ok(false);
+        }
+        Ok(state.find(blob).is_some())
+    }
+
+    fn read_for(
+        &self,
+        tenant: &[u8],
+        blob: &BlobRef,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, StoreError> {
+        let state = self.lock();
+        if !state.config.scope.namer(tenant).admits(blob) {
+            return Err(StoreError::NotFound);
+        }
+        let Some(content) = state.find(blob) else {
+            return Err(StoreError::NotFound);
+        };
+        let start = offset.min(content.len() as u64) as usize;
+        let n = buf.len().min(content.len() - start);
+        buf[..n].copy_from_slice(&content[start..start + n]);
+        Ok(n)
+    }
+
+    fn stages(&self) -> bool {
+        true
+    }
+
+    fn finish_staged(
+        &mut self,
+        id: BlobWriteId,
+        expires: Timestamp,
+    ) -> Result<BlobRef, StoreError> {
+        let mut state = self.lock();
+        let (name, content) = state.take(id)?;
+        if state.stored.contains_key(&name) {
+            return Ok(name);
+        }
+        if let Some((_, until)) = state.staged.get_mut(&name) {
+            *until = (*until).max(expires);
+            return Ok(name);
+        }
+        let limits = &state.config;
+        let room = limits.max_staged_bytes - state.staged_bytes.min(limits.max_staged_bytes);
+        if state.staged.len() >= limits.max_staged || name.len > room {
+            return Err(StoreError::Full(format!(
+                "{} blobs of {} bytes are staged, and the limits are {} blobs and {} bytes",
+                state.staged.len(),
+                state.staged_bytes,
+                limits.max_staged,
+                limits.max_staged_bytes
+            )));
+        }
+        state.staged_bytes += name.len;
+        state.staged.insert(name, (content, expires));
+        Ok(name)
+    }
+
+    fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        for blob in blobs {
+            let found = if let Some((content, _)) = state.staged.remove(blob) {
+                state.staged_bytes -= blob.len;
+                state.stored.entry(*blob).or_insert(content);
+                BlobPin::Pinned
+            } else if state.stored.contains_key(blob) {
+                BlobPin::Kept
+            } else {
+                BlobPin::Missing
+            };
+            out.push(found);
+        }
+        Ok(())
+    }
+
+    fn sweep(&mut self, before: Timestamp, max: usize) -> Result<usize, StoreError> {
+        let mut state = self.lock();
+        let expired: Vec<BlobRef> = state
+            .staged
+            .iter()
+            .filter(|(_, (_, expires))| *expires < before)
+            .map(|(blob, _)| *blob)
+            .take(max)
+            .collect();
+        if !expired.is_empty() {
+            state.swept = state.swept.max(before);
+        }
+        for blob in &expired {
+            state.staged.remove(blob);
+            state.staged_bytes -= blob.len;
+        }
+        Ok(expired.len())
+    }
+
+    fn swept(&self) -> Result<Timestamp, StoreError> {
+        Ok(self.lock().swept)
+    }
+
+    fn pinned(&self, partition: PartitionId) -> Result<Lsn, StoreError> {
+        Ok(self
+            .lock()
+            .pinned
+            .get(&partition)
+            .copied()
+            .unwrap_or(Lsn::ZERO))
+    }
+
+    fn save_pinned(&mut self, partition: PartitionId, upto: Lsn) -> Result<(), StoreError> {
+        self.lock().pinned.insert(partition, upto);
+        Ok(())
     }
 }
 
@@ -202,6 +377,7 @@ mod tests {
         let config = BlobConfig {
             max_blob: 8,
             max_open_writes: 2,
+            ..BlobConfig::default()
         };
         let mut store = MemBlobStore::with_config(config).unwrap();
         let first = store.begin().unwrap();
@@ -219,6 +395,7 @@ mod tests {
             MemBlobStore::with_config(BlobConfig {
                 max_blob: 8,
                 max_open_writes: 0,
+                ..BlobConfig::default()
             })
             .is_err()
         );
@@ -229,6 +406,7 @@ mod tests {
         let config = BlobConfig {
             max_blob: 8,
             max_open_writes: 2,
+            ..BlobConfig::default()
         };
         let store = MemBlobStore::with_config(config).unwrap();
         let mut other = store.share().expect("a second handle");
@@ -259,5 +437,99 @@ mod tests {
             store.read(&blob, 0, &mut [0u8; 4]),
             Err(StoreError::NotFound)
         ));
+    }
+
+    fn stage(
+        store: &mut MemBlobStore,
+        tenant: &[u8],
+        content: &[u8],
+        expires: u64,
+    ) -> Result<BlobRef, StoreError> {
+        let id = store.begin_for(tenant)?;
+        store.write(id, content)?;
+        store.finish_staged(id, Timestamp(expires))
+    }
+
+    #[test]
+    fn staged_blobs_are_read_pinned_and_swept_as_in_the_file_store() {
+        let config = BlobConfig {
+            max_staged: 2,
+            max_staged_bytes: 10,
+            ..BlobConfig::default()
+        };
+        let mut store = MemBlobStore::with_config(config).unwrap();
+        assert!(store.stages());
+        let six = stage(&mut store, b"", b"123456", 1_000).unwrap();
+        assert_eq!(store.get(&six), Some(b"123456".to_vec()));
+        assert!(store.contains(&six).unwrap());
+        assert!(
+            store.refs().is_empty(),
+            "a staged blob is not kept for good"
+        );
+        assert!(matches!(
+            stage(&mut store, b"", b"12345", 1_000),
+            Err(StoreError::Full(_))
+        ));
+        let four = stage(&mut store, b"", b"1234", 1_000).unwrap();
+        assert!(matches!(
+            stage(&mut store, b"", b"", 1_000),
+            Err(StoreError::Full(_))
+        ));
+        assert_eq!(store.open_writes(), 0);
+        assert_eq!(stage(&mut store, b"", b"1234", 2_000).unwrap(), four);
+        assert_eq!(store.staged(), (2, 10));
+        let mut out = Vec::new();
+        let unknown = BlobRef {
+            hash: [1; 32],
+            len: 4,
+        };
+        store.pin(&[six, six, unknown], &mut out).unwrap();
+        assert_eq!(out, vec![BlobPin::Pinned, BlobPin::Kept, BlobPin::Missing]);
+        assert_eq!(store.refs(), vec![six]);
+        assert_eq!(stage(&mut store, b"", b"123456", 1).unwrap(), six);
+        assert_eq!(
+            store.staged(),
+            (1, 4),
+            "a blob kept for good is not staged again"
+        );
+        assert_eq!(store.sweep(Timestamp(2_000), 10).unwrap(), 0);
+        assert_eq!(store.sweep(Timestamp(2_001), 10).unwrap(), 1);
+        assert_eq!(store.get(&four), None);
+        assert_eq!(store.get(&six), Some(b"123456".to_vec()));
+        assert_eq!(store.pinned(3).unwrap(), Lsn::ZERO);
+        store.save_pinned(3, Lsn(8)).unwrap();
+        assert_eq!(store.clone().pinned(3).unwrap(), Lsn(8));
+    }
+
+    #[test]
+    fn tenant_keyed_names_keep_the_tenants_apart_as_in_the_file_store() {
+        let config = BlobConfig {
+            scope: crate::BlobScope::TenantKeyed {
+                secret: crate::BlobSecret::new([5u8; 32]),
+            },
+            ..BlobConfig::default()
+        };
+        let mut store = MemBlobStore::with_config(config).unwrap();
+        let shared = BlobRef {
+            hash: Sha256::digest(b"secret-contract").into(),
+            len: 15,
+        };
+        let id = store.begin_for(b"a").unwrap();
+        store.write(id, b"secret-contract").unwrap();
+        let a = store.finish(id).unwrap();
+        let b = stage(&mut store, b"b", b"secret-contract", 1_000).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, shared);
+        let mut buf = [0u8; 15];
+        assert_eq!(store.read_for(b"a", &a, 0, &mut buf).unwrap(), 15);
+        assert_eq!(&buf, b"secret-contract");
+        assert_eq!(store.read_for(b"b", &b, 0, &mut buf).unwrap(), 15);
+        for (tenant, name) in [(&b"b"[..], a), (b"a", b), (b"", a), (b"a", shared)] {
+            assert!(!store.contains_for(tenant, &name).unwrap());
+            assert!(matches!(
+                store.read_for(tenant, &name, 0, &mut buf),
+                Err(StoreError::NotFound)
+            ));
+        }
     }
 }

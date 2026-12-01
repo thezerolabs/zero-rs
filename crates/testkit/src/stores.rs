@@ -1,7 +1,8 @@
 //! Conformance suites for the storage interfaces beside the log.
 //!
-//! [`check_snapshot_store`], [`check_view_store`] and [`check_blob_store`]
-//! each take a function that opens the store under test, and panic with a
+//! [`check_snapshot_store`], [`check_view_store`], [`check_blob_store`],
+//! [`check_staging_blob_store`] and [`check_tenant_keyed_blob_store`] each
+//! take a function that opens the store under test, and panic with a
 //! message naming the rule that was broken. Every call to that function must
 //! open the same underlying store again, as a restart would. A suite drops
 //! the instance it holds before it asks for the next one, and expects the
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
 use zr_core::{
-    BlobRef, BlobStore, BlobWriteId, Lsn, SnapshotStore, StoreError, ViewBatch, ViewReader,
-    ViewStore,
+    BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, SnapshotStore, StoreError, Timestamp, ViewBatch,
+    ViewReader, ViewStore,
 };
 use zr_io::{Dir, File, IoBuf, Pending, Ready};
 
@@ -1085,6 +1086,400 @@ pub fn check_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
         b"abc",
         "a small blob survives a second reopening",
     );
+}
+
+/// Writes `content` for `tenant` in one piece and finishes it as a staged
+/// blob until `expires`.
+fn stage_blob(store: &mut dyn BlobStore, tenant: &[u8], content: &[u8], expires: u64) -> BlobRef {
+    let id = match store.begin_for(tenant) {
+        Ok(id) => id,
+        Err(e) => panic!("blob store: begin failed: {e}"),
+    };
+    if let Err(e) = store.write(id, content) {
+        panic!("blob store: writing {} bytes failed: {e}", content.len());
+    }
+    match store.finish_staged(id, Timestamp(expires)) {
+        Ok(blob) => blob,
+        Err(e) => panic!(
+            "blob store: staging a blob of {} bytes failed: {e}",
+            content.len()
+        ),
+    }
+}
+
+fn sweep_blobs(store: &mut dyn BlobStore, before: u64, max: usize) -> usize {
+    match store.sweep(Timestamp(before), max) {
+        Ok(removed) if removed <= max => removed,
+        Ok(removed) => panic!(
+            "blob store: a sweep removes no more than it is asked to: asked for {max}, it \
+             removed {removed}"
+        ),
+        Err(e) => panic!("blob store: a sweep failed: {e}"),
+    }
+}
+
+fn pin_blobs(store: &mut dyn BlobStore, blobs: &[BlobRef]) -> Vec<BlobPin> {
+    let mut out = vec![BlobPin::Missing];
+    if let Err(e) = store.pin(blobs, &mut out) {
+        panic!("blob store: pinning {} blobs failed: {e}", blobs.len());
+    }
+    if out.len() != blobs.len() + 1 || out[0] != BlobPin::Missing {
+        panic!(
+            "blob store: pinning pushes one outcome for each blob after what `out` held: \
+             {} blobs left {out:?}",
+            blobs.len()
+        );
+    }
+    out.remove(0);
+    out
+}
+
+fn expect_pinned(store: &dyn BlobStore, partition: u32, expected: u64, rule: &str) {
+    match store.pinned(partition) {
+        Ok(got) if got == Lsn(expected) => {}
+        Ok(got) => panic!(
+            "blob store: {rule}: the pinned position of partition {partition} is {got}, \
+             expected {expected}"
+        ),
+        Err(e) => panic!("blob store: {rule}: reading the pinned position failed: {e}"),
+    }
+}
+
+fn expect_swept(store: &dyn BlobStore, expected: u64, rule: &str) {
+    match store.swept() {
+        Ok(got) if got == Timestamp(expected) => {}
+        Ok(got) => panic!(
+            "blob store: {rule}: the time recorded for sweeps is {}, expected {expected}",
+            got.0
+        ),
+        Err(e) => panic!("blob store: {rule}: reading the time recorded for sweeps failed: {e}"),
+    }
+}
+
+/// Checks the staging of an implementation of [`BlobStore`] that stages.
+///
+/// Each call to `open` must open the same underlying store again, as after a
+/// restart, which may also be a crash. The store must be empty at the start
+/// and name blobs by their content, as without tenant keying.
+///
+/// Checked: the store says it stages; a staged blob gets the name a
+/// finished one would and reads back, also after reopening; staging a blob
+/// kept for good leaves it kept for good; staging a staged blob again keeps
+/// the later expiry; pinning reports a staged blob as pinned, one kept for
+/// good as kept and an unknown one as missing, in order, keeps a pinned
+/// blob for good, also after reopening, and reports kept when done again; a
+/// sweep removes the staged blobs whose expiry is before the time it is
+/// given and no other, and no more than it is asked to, and a sweep after
+/// reopening removes what an earlier one removed; a sweep that removes
+/// blobs records the latest time it was given, which never goes back and
+/// survives reopening; the pinned position is kept for each partition and
+/// survives reopening.
+pub fn check_staging_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
+    let abc = blob_ref(SHA256_ABC, 3);
+    let unknown = BlobRef {
+        hash: [0x5a; 32],
+        len: 9,
+    };
+    let mut store = open();
+    if !store.stages() {
+        panic!("blob store: a store checked for staging must say that it stages");
+    }
+    expect_pinned(&*store, 0, 0, "an empty store has pinned nothing");
+    expect_swept(&*store, 0, "a store that has swept nothing records no time");
+
+    let got = stage_blob(&mut *store, b"", b"abc", 1_000);
+    if got != abc {
+        panic!(
+            "blob store: a staged blob gets the name a finished one would: \"abc\" is named \
+             {got}, expected {abc}"
+        );
+    }
+    expect_content(&*store, &abc, b"abc", "a staged blob reads back");
+    let large = pattern(150_000, 0x57a6);
+    let large_ref = stage_blob(&mut *store, b"", &large, 2_000);
+    expect_content(
+        &*store,
+        &large_ref,
+        &large,
+        "a large staged blob reads back",
+    );
+    let kept = store_blob(&mut *store, b"kept for good", &[]);
+    let again = stage_blob(&mut *store, b"", b"kept for good", 10);
+    if again != kept {
+        panic!("blob store: staging a blob kept for good gives its name: got {again} and {kept}");
+    }
+    let pinned_content = pattern(1000, 0x9147);
+    let pinned = stage_blob(&mut *store, b"", &pinned_content, 500);
+    for expires in [3_000, 1_500] {
+        let again = stage_blob(&mut *store, b"", b"abc", expires);
+        if again != abc {
+            panic!("blob store: staging the same content again gives the same name: got {again}");
+        }
+    }
+
+    let got = pin_blobs(&mut *store, &[pinned, kept, unknown]);
+    if got != [BlobPin::Pinned, BlobPin::Kept, BlobPin::Missing] {
+        panic!(
+            "blob store: pinning a staged blob, one kept for good and an unknown one reports \
+             them pinned, kept and missing: got {got:?}"
+        );
+    }
+    let got = pin_blobs(&mut *store, &[pinned]);
+    if got != [BlobPin::Kept] {
+        panic!("blob store: pinning a pinned blob again reports it kept: got {got:?}");
+    }
+    expect_content(
+        &*store,
+        &pinned,
+        &pinned_content,
+        "a pinned blob reads back",
+    );
+
+    for (partition, lsn) in [(0, 5), (1, 7), (0, 6)] {
+        if let Err(e) = store.save_pinned(partition, Lsn(lsn)) {
+            panic!("blob store: saving the pinned position failed: {e}");
+        }
+    }
+    expect_pinned(&*store, 0, 6, "the last position saved is the one read");
+    expect_pinned(&*store, 1, 7, "each partition has a position of its own");
+    expect_pinned(&*store, 2, 0, "a partition never saved has pinned nothing");
+
+    drop(store);
+    let mut store = open();
+    expect_content(&*store, &abc, b"abc", "a staged blob survives reopening");
+    expect_content(
+        &*store,
+        &large_ref,
+        &large,
+        "a large staged blob survives reopening",
+    );
+    expect_content(
+        &*store,
+        &pinned,
+        &pinned_content,
+        "a pinned blob survives reopening",
+    );
+    expect_content(
+        &*store,
+        &kept,
+        b"kept for good",
+        "a blob kept for good survives reopening",
+    );
+    expect_pinned(&*store, 0, 6, "the pinned position survives reopening");
+    expect_pinned(&*store, 1, 7, "the pinned position survives reopening");
+
+    let removed = sweep_blobs(&mut *store, 2_000, 10);
+    if removed != 0 {
+        panic!(
+            "blob store: a sweep removes only blobs whose expiry is before the time it is \
+             given: a sweep before 2000 removed {removed}"
+        );
+    }
+    expect_content(
+        &*store,
+        &large_ref,
+        &large,
+        "a sweep leaves a blob that has not expired",
+    );
+    let removed = sweep_blobs(&mut *store, 2_001, 10);
+    if removed != 1 {
+        panic!("blob store: a sweep removes the one blob that expired: it removed {removed}");
+    }
+    expect_swept(
+        &*store,
+        2_001,
+        "a sweep that removes a blob records its time",
+    );
+    expect_contains(&*store, &large_ref, false, "a swept blob is gone");
+    let mut buf = [0u8; 16];
+    if let Ok(n) = store.read(&large_ref, 0, &mut buf) {
+        panic!("blob store: reading a swept blob must fail, it returned {n}");
+    }
+    expect_content(
+        &*store,
+        &abc,
+        b"abc",
+        "a blob staged again keeps the later expiry",
+    );
+    if sweep_blobs(&mut *store, 3_001, 10) != 1 {
+        panic!("blob store: a sweep removes the blob staged until the later expiry once it passes");
+    }
+    expect_swept(&*store, 3_001, "a later sweep records its later time");
+    expect_contains(&*store, &abc, false, "a swept blob is gone");
+    let mut small = Vec::new();
+    for at in 0..5u64 {
+        small.push(stage_blob(&mut *store, b"", &at.to_le_bytes(), 100 + at));
+    }
+    for expected in [2, 2, 1, 0] {
+        let removed = sweep_blobs(&mut *store, 200, 2);
+        if removed != expected {
+            panic!(
+                "blob store: sweeps of at most 2 blobs, of 5 expired, remove 2, 2, 1 and then \
+                 none: one removed {removed}, expected {expected}"
+            );
+        }
+    }
+    expect_swept(
+        &*store,
+        3_001,
+        "the time recorded for sweeps never goes back",
+    );
+    expect_content(
+        &*store,
+        &pinned,
+        &pinned_content,
+        "a sweep leaves a pinned blob",
+    );
+    expect_content(
+        &*store,
+        &kept,
+        b"kept for good",
+        "a sweep leaves a blob kept for good",
+    );
+
+    drop(store);
+    let mut store = open();
+    expect_swept(
+        &*store,
+        3_001,
+        "the time recorded for sweeps survives reopening",
+    );
+    // A crash may undo a removal; a later sweep does it again.
+    sweep_blobs(&mut *store, 3_001, 100);
+    for blob in small.iter().chain([&abc, &large_ref]) {
+        expect_contains(&*store, blob, false, "a swept blob stays gone");
+    }
+    expect_content(
+        &*store,
+        &pinned,
+        &pinned_content,
+        "a pinned blob survives reopening after sweeps",
+    );
+    expect_content(
+        &*store,
+        &kept,
+        b"kept for good",
+        "a blob kept for good survives reopening after sweeps",
+    );
+}
+
+/// Writes `content` for `tenant` in one piece and finishes it.
+fn put(store: &mut dyn BlobStore, tenant: &[u8], content: &[u8]) -> BlobRef {
+    let id = match store.begin_for(tenant) {
+        Ok(id) => id,
+        Err(e) => panic!("blob store: begin failed: {e}"),
+    };
+    if let Err(e) = store.write(id, content) {
+        panic!("blob store: writing {} bytes failed: {e}", content.len());
+    }
+    match store.finish(id) {
+        Ok(blob) => blob,
+        Err(e) => panic!("blob store: finish failed: {e}"),
+    }
+}
+
+/// Checks an implementation of [`BlobStore`] that keeps blobs apart by
+/// tenant.
+///
+/// Each call to `open` must open the same underlying store again, as after a
+/// restart. The store must be empty at the start.
+///
+/// Checked: the same content stored for two tenants gets two names, neither
+/// of them the SHA-256 of the content, and within one tenant it gets one;
+/// each tenant reads what it stored; a name of one tenant is not held for
+/// another, nor for the empty tenant, and reading it there fails as reading
+/// a name never stored does; the SHA-256 name of the content is held for no
+/// tenant; a staged blob, if the store stages, is kept apart in the same
+/// way; all of it survives reopening.
+pub fn check_tenant_keyed_blob_store(open: &mut dyn FnMut() -> Box<dyn BlobStore>) {
+    let abc = blob_ref(SHA256_ABC, 3);
+    let content = pattern(70_000, 0x7e4a);
+    let mut store = open();
+    let a = put(&mut *store, b"tenant-a", b"abc");
+    let b = put(&mut *store, b"tenant-b", b"abc");
+    let none = put(&mut *store, b"", b"abc");
+    let big = put(&mut *store, b"tenant-a", &content);
+    if a == b || a == none || b == none || [a, b, none].contains(&abc) {
+        panic!(
+            "blob store: the same content gets a name of its own in each tenant, and not its \
+             SHA-256: got {a}, {b} and {none}"
+        );
+    }
+    if a.len != 3 || big.len != content.len() as u64 {
+        panic!("blob store: a name carries the length of the content: got {a} and {big}");
+    }
+    let again = put(&mut *store, b"tenant-a", b"abc");
+    if again != a {
+        panic!("blob store: within a tenant the same content has one name: got {again} and {a}");
+    }
+    let staged = if store.stages() {
+        Some(stage_blob(&mut *store, b"tenant-a", b"staged", u64::MAX))
+    } else {
+        None
+    };
+    for round in 0..2 {
+        let rule = if round == 0 { "" } else { ", after reopening" };
+        let mut owned = vec![
+            (&b"tenant-a"[..], a, &b"abc"[..]),
+            (b"tenant-b", b, b"abc"),
+            (b"", none, b"abc"),
+            (b"tenant-a", big, &content),
+        ];
+        if let Some(staged) = staged {
+            owned.push((b"tenant-a", staged, b"staged"));
+        }
+        for (tenant, blob, bytes) in &owned {
+            match store.contains_for(tenant, blob) {
+                Ok(true) => {}
+                other => panic!(
+                    "blob store: a tenant holds what it stored{rule}: contains_for({blob}) \
+                     returned {other:?}"
+                ),
+            }
+            let mut buf = vec![0u8; bytes.len() + 10];
+            match store.read_for(tenant, blob, 0, &mut buf) {
+                Ok(n) if buf[..n] == **bytes => {}
+                Ok(n) => panic!(
+                    "blob store: a tenant reads what it stored{rule}: {blob} read back as {}",
+                    describe(&buf[..n])
+                ),
+                Err(e) => panic!("blob store: a tenant reads what it stored{rule}: {e}"),
+            }
+        }
+        let mut foreign = vec![
+            (&b"tenant-b"[..], a),
+            (b"", a),
+            (b"tenant-a", b),
+            (b"tenant-a", none),
+            (b"tenant-b", big),
+            (b"tenant-a", abc),
+            (b"tenant-b", abc),
+            (b"", abc),
+        ];
+        if let Some(staged) = staged {
+            foreign.push((b"tenant-b", staged));
+        }
+        for (tenant, blob) in foreign {
+            match store.contains_for(tenant, &blob) {
+                Ok(false) => {}
+                other => panic!(
+                    "blob store: a name is held only for its tenant{rule}: contains_for({:?}, \
+                     {blob}) returned {other:?}",
+                    String::from_utf8_lossy(tenant)
+                ),
+            }
+            match store.read_for(tenant, &blob, 0, &mut [0u8; 16]) {
+                Err(StoreError::NotFound) => {}
+                other => panic!(
+                    "blob store: reading another tenant's name is not found, as a name never \
+                     stored is{rule}: read_for({:?}, {blob}) returned {other:?}",
+                    String::from_utf8_lossy(tenant)
+                ),
+            }
+        }
+        drop(store);
+        store = open();
+    }
 }
 
 /// What kind of operation a step counted by [`IoSteps`] was.
