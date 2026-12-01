@@ -247,6 +247,23 @@ impl DirOp {
         };
         std::iter::once(first.as_str()).chain(second.map(String::as_str))
     }
+
+    /// Makes the change to `names`, as it was made to the names reads see.
+    fn apply(self, names: &mut BTreeMap<String, u64>) {
+        match self {
+            DirOp::Create(name, id) => {
+                names.insert(name, id);
+            }
+            DirOp::Remove(name) => {
+                names.remove(&name);
+            }
+            DirOp::Rename(from, to) => {
+                if let Some(id) = names.remove(&from) {
+                    names.insert(to, id);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -856,19 +873,7 @@ impl Disk {
             }
             let dir = self.dirs.get_mut(&name).expect("listed");
             for op in kept {
-                match op {
-                    DirOp::Create(n, id) => {
-                        dir.durable.insert(n, id);
-                    }
-                    DirOp::Remove(n) => {
-                        dir.durable.remove(&n);
-                    }
-                    DirOp::Rename(from, to) => {
-                        if let Some(id) = dir.durable.remove(&from) {
-                            dir.durable.insert(to, id);
-                        }
-                    }
-                }
+                op.apply(&mut dir.durable);
             }
             dir.current = dir.durable.clone();
         }
@@ -1216,8 +1221,14 @@ impl Dir for SimDir {
         d.stats.dir_syncs += 1;
         let dir = d.dirs.entry(self.path.clone()).or_default();
         dir.stats.dir_syncs += 1;
-        dir.durable = dir.current.clone();
-        dir.ops.clear();
+        // The changes since the last sync, made in order to what was durable
+        // then, which is what they were made to: the durable names become
+        // the current ones at a cost in what changed, not in how many names
+        // the directory holds. A log of a file per batch syncs its directory
+        // on every append.
+        for op in dir.ops.drain(..) {
+            op.apply(&mut dir.durable);
+        }
         Ok(())
     }
 

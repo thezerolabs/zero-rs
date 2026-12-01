@@ -27,6 +27,13 @@
 //! still needs (DX0565). A snapshot a peer sends travels over the same
 //! links, and once the replica has installed it the standby starts again
 //! from it (DX0578).
+//!
+//! The replica's time is the monotonic time of the runtime's [`Clock`], and
+//! nothing a command or a query needs on its way waits for a tick: a batch
+//! is written, sent, acknowledged and committed on what arrives from the
+//! peers and the disk alone, each of which wakes the partition. A tick only
+//! lets time pass, for heartbeats, timeouts and what is sent again
+//! (DX0587).
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -464,8 +471,6 @@ struct GroupPart<A: App, H: Hooks<A>> {
     links: Arc<dyn PeerLinks>,
     disk: Arc<DiskQueue>,
     out: Vec<Output>,
-    /// Where the replica's clock starts.
-    origin: Instant,
     tick_every: Nanos,
     next_tick: Nanos,
     /// Where the follower was last asked for a copy of the standby.
@@ -484,8 +489,9 @@ struct GroupPart<A: App, H: Hooks<A>> {
 }
 
 impl<A: App, H: Hooks<A>> GroupPart<A, H> {
+    /// The replica's time: the runtime clock's monotonic time.
     fn now(&self) -> Nanos {
-        self.origin.elapsed().as_nanos() as Nanos
+        self.shared.clock.now()
     }
 
     /// The thread's body. Returns when the runtime shuts down, or after the
@@ -1118,7 +1124,8 @@ pub(crate) struct Start<A: App, H: Hooks<A>> {
 struct Opened<A: App, H: Hooks<A>> {
     replica: Replica,
     out: Vec<Output>,
-    origin: Instant,
+    /// When the replica started, by the runtime's clock.
+    started: Nanos,
     tick_every: Nanos,
     member: Member<A, Token<A>, H>,
     hooks: H,
@@ -1182,9 +1189,9 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         }
         let rc = group.replica_config(partition, seed(group.me, partition));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
-        let origin = Instant::now();
+        let started = clock.now();
         let mut out = Vec::new();
-        let replica = Replica::new(rc, boot, 0, &mut out)
+        let replica = Replica::new(rc, boot, started, &mut out)
             .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
         let point = ReadPoint::new();
         let open = BatchReader::opener(dirs.log.clone());
@@ -1248,7 +1255,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         opened.push(Opened {
             replica,
             out,
-            origin,
+            started,
             tick_every,
             member,
             hooks: hooks(partition),
@@ -1323,9 +1330,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             links: links.clone(),
             disk,
             out: o.out,
-            origin: o.origin,
             tick_every: o.tick_every,
-            next_tick: 0,
+            // The replica did what its start asked for as it was made: its
+            // first tick is one interval later.
+            next_tick: o.started.saturating_add(o.tick_every),
             asked: None,
             retry_at: None,
             peers: VecDeque::new(),

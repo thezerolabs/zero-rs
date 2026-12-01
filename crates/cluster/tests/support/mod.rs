@@ -4,7 +4,8 @@
 //!
 //! Each step delivers every message in flight, carries out every disk
 //! operation given so far, moves the clock on by a millisecond and lets every
-//! replica's timers run. Every message goes through the codec.
+//! replica's timers run. An exchange does the first two while time stands
+//! still. Every message goes through the codec.
 
 #![allow(dead_code)]
 
@@ -332,6 +333,23 @@ impl Group {
     /// One step: every message in flight delivered, every disk operation
     /// carried out, a millisecond passes, and every replica's timers run.
     pub fn step(&mut self) {
+        self.exchange();
+        self.now += MS;
+        for i in 0..self.nodes.len() {
+            self.with(i, |r, now, out| r.tick(now, out));
+        }
+    }
+
+    /// Delivers every message in flight and carries out every disk
+    /// operation, as a step does, while time stands still: no replica's
+    /// timers run. Returns whether there was anything to deliver or carry
+    /// out.
+    pub fn exchange(&mut self) -> bool {
+        let busy = !self.net.is_empty()
+            || self
+                .nodes
+                .iter()
+                .any(|n| n.replica.is_some() && !n.store.paused && !n.store.pending.is_empty());
         let msgs: Vec<(u16, Bytes)> = self.net.drain(..).collect();
         for (to, bytes) in msgs {
             let m = Message::decode(&bytes).expect("a message reads back");
@@ -352,10 +370,7 @@ impl Group {
                 self.with(i, |r, now, out| r.disk_done(now, done, out));
             }
         }
-        self.now += MS;
-        for i in 0..self.nodes.len() {
-            self.with(i, |r, now, out| r.tick(now, out));
-        }
+        busy
     }
 
     /// Steps until `done` holds, at most `limit` times. Returns whether it

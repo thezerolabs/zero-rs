@@ -14,7 +14,7 @@ use zero_rs_runtime::{
     ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, IdemKey, PartitionId, QueryCtx, RefusalCode};
-use zr_io::{Faults, SimClock, SimDisk};
+use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 
 const MS: u64 = 1_000_000;
@@ -398,6 +398,41 @@ fn a_replica_asleep_is_woken_by_its_disk_and_its_peers_and_never_waits_for_a_tic
         "the shutdown took {:?}: something waited for a sleep to end",
         stopping.elapsed()
     );
+}
+
+#[test]
+fn a_new_group_whose_clock_stands_still_forms_and_commits_and_answers_without_a_tick() {
+    // The replicas run on the runtime's clock, which never moves here: no
+    // replica's tick ever falls due, and no engine's timer fires. Whatever
+    // needed one would wait for good, and the test would fail on its
+    // patience.
+    let clock = SimClock::new(1_000_000_000);
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            let runtime = Runtime::builder(Ledger)
+                .partitions(1)
+                .clock(Arc::new(clock.clone()))
+                .storage(DirStorage::new(disk().dir("node")))
+                .group(cfg, net.links(me))
+                .start()
+                .unwrap();
+            Some(runtime)
+        })
+        .collect();
+    let mut primary = 0;
+    for i in 1..=20u64 {
+        let (at, now) = deposit(&nodes, "dave", u128::from(i), i);
+        assert_eq!(now, i * (i + 1) / 2);
+        primary = at;
+    }
+    assert_eq!(balance(&nodes, "dave"), (primary, 210));
+    assert_eq!(clock.now(), 0, "the clock never moved");
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
 }
 
 #[test]

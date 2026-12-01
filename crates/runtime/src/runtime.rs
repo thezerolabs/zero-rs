@@ -202,7 +202,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         self
     }
 
-    /// Replaces the clock that stamps records and fires timers.
+    /// Replaces the clock that stamps records and fires timers. The
+    /// replicas of a group run on its monotonic time too: their timers, and
+    /// the leases of a group that answers queries under them, whose bound on
+    /// drift is a bound on this clock's.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
