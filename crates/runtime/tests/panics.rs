@@ -20,6 +20,8 @@ const LONG: Duration = Duration::from_secs(20);
 const WAIT: u64 = 99;
 /// The command whose fact [`Brittle`] cannot publish.
 const UNPUBLISHED: u64 = 19;
+/// The query [`Brittle`] cannot answer.
+const UNANSWERED: u64 = 17;
 
 /// Holds up whoever waits at it until it is opened.
 #[derive(Default)]
@@ -44,14 +46,14 @@ impl Gate {
 }
 
 /// An application that adds up what it is sent, and fails where its
-/// commands tell it to.
+/// commands and queries tell it to.
 struct Brittle {
     gate: Arc<Gate>,
 }
 
 impl App for Brittle {
     type Command = u64;
-    type Query = ();
+    type Query = u64;
     type Fact = u64;
     type Reply = u64;
     type Answer = u64;
@@ -80,8 +82,9 @@ impl App for Brittle {
         *state += fact;
     }
 
-    fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
-        *state
+    fn query(&self, state: &u64, query: &u64, _ctx: &QueryCtx<'_>) -> u64 {
+        assert!(*query != UNANSWERED, "seventeen cannot be answered");
+        state + query
     }
 
     fn publish(&self, fact: &u64, out: &mut Vec<u8>) -> bool {
@@ -323,4 +326,130 @@ fn a_panic_while_publishing_gives_the_request_one_answer_in_a_group() {
     let (doomed, fine) = (key_for(&handle, 0), key_for(&handle, 1));
     one_answer_after_a_panic_while_publishing(&runtime, &gate, &doomed, &fine);
     runtime.shutdown();
+}
+
+/// The network of a group in one process: each message is handed straight
+/// to the node it is for, once that node has started.
+struct Net {
+    nodes: Mutex<Vec<Option<Arc<dyn Inbound>>>>,
+}
+
+impl Net {
+    fn new(n: usize) -> Arc<Net> {
+        Arc::new(Net {
+            nodes: Mutex::new((0..n).map(|_| None).collect()),
+        })
+    }
+
+    fn links(self: &Arc<Net>, me: u16) -> Arc<dyn PeerLinks> {
+        Arc::new(NetLinks {
+            me,
+            net: self.clone(),
+        })
+    }
+}
+
+struct NetLinks {
+    me: u16,
+    net: Arc<Net>,
+}
+
+impl PeerLinks for NetLinks {
+    fn start(&self, inbound: Arc<dyn Inbound>) -> io::Result<()> {
+        self.net.nodes.lock().unwrap()[usize::from(self.me)] = Some(inbound);
+        Ok(())
+    }
+
+    fn send(&self, to: u16, message: Bytes) -> bool {
+        let inbound = self
+            .net
+            .nodes
+            .lock()
+            .unwrap()
+            .get(usize::from(to))
+            .cloned()
+            .flatten();
+        match inbound {
+            Some(inbound) => {
+                inbound.deliver(message);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn stop(&self) {
+        self.net.nodes.lock().unwrap()[usize::from(self.me)] = None;
+    }
+}
+
+#[test]
+fn a_query_whose_answer_panics_after_it_waited_for_its_group_gets_one_answer() {
+    let gate = Arc::new(Gate::default());
+    let net = Net::new(3);
+    let nodes: Vec<Runtime<Brittle>> = (0..3)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            Runtime::builder(Brittle { gate: gate.clone() })
+                .partitions(1)
+                .storage(DirStorage::new(disk().dir("node")))
+                .group(cfg, net.links(me))
+                .start()
+                .unwrap()
+        })
+        .collect();
+    // The primary is the node that takes a command.
+    let deadline = Instant::now() + LONG;
+    let primary = loop {
+        assert!(Instant::now() < deadline, "the group never took a command");
+        let took = nodes.iter().position(|node| {
+            let call = node.handle().command("k", 1);
+            matches!(call.wait_timeout(LONG), Ok(Outcome::Accepted { .. }))
+        });
+        match took {
+            Some(primary) => break primary,
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+
+    // The primary of a group of three asks its backups whether it still
+    // leads before it answers a query, so the application is asked on a
+    // later turn of the partition, when the query is no longer the request
+    // in hand.
+    let mut port = nodes[primary].edge(|| {}).unwrap();
+    let mut seen = Seen::new();
+    port.query(1, 1, Origin::key("k"), None, UNANSWERED)
+        .unwrap();
+    until_answered(&mut port, &mut seen, 1, 1);
+    // One more request: whatever else the partition had for the query has
+    // come out before its answer.
+    port.command(1, 2, Origin::key("k"), None, 1).unwrap();
+    until_answered(&mut port, &mut seen, 1, 2);
+
+    let given = answers(&seen, 1, 1);
+    assert_eq!(given.len(), 1, "one request, one answer: {seen:?}");
+    let Outcome::Refused(refusal) = given[0] else {
+        panic!("the application answered nothing: {seen:?}");
+    };
+    assert_eq!(refusal.code, RefusalCode::Stopped, "{refusal:?}");
+    assert!(
+        refusal.detail.contains("seventeen cannot be answered"),
+        "{}",
+        refusal.detail
+    );
+    let later = answers(&seen, 1, 2);
+    assert_eq!(later.len(), 1, "{seen:?}");
+    assert!(
+        later[0]
+            .refusal()
+            .is_some_and(|r| r.code == RefusalCode::Stopped),
+        "{seen:?}"
+    );
+    assert_eq!(port.outstanding(), 0);
+    assert_eq!(nodes[primary].health().stopped.len(), 1);
+    for node in nodes {
+        node.shutdown();
+    }
 }
