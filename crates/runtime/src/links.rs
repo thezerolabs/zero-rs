@@ -8,8 +8,11 @@
 //!
 //! [`PeerLinks`] is what the runtime asks of the links, so that a test or a
 //! simulator can carry the messages its own way. [`TcpLinks`] carries them
-//! over plain TCP, with a thread for each peer it sends to and one for each
-//! connection it reads from.
+//! over TCP, with a thread for each peer it sends to and one for each
+//! connection it reads from. As [`TcpLinks::new`] makes them they are plain
+//! TCP. Given a [`LinkSecurity`], they first set up each connection with it:
+//! `zero-rs-server`'s TLS links do so to encrypt every connection and prove
+//! which replica is at each end (DX0590).
 //!
 //! Nothing a link holds grows without limit. Each peer has a queue of a set
 //! number of messages, and a message that finds it full is dropped, as a
@@ -46,6 +49,47 @@ pub trait PeerLinks: Send + Sync + 'static {
 
     /// Stops carrying messages. The link threads end soon after.
     fn stop(&self);
+}
+
+/// A connection between two replicas once it is set up: what a link writes
+/// its messages to, or reads them from.
+///
+/// Its reads and writes time out as the TCP connection under it does, and
+/// the link waits a timeout out and tries again. Bytes from the peer that
+/// the stream cannot take, such as a TLS record that does not decrypt, are
+/// an error of kind [`io::ErrorKind::InvalidData`]: the link closes that
+/// connection and counts it as refused.
+pub trait LinkStream: Read + Write + Send {}
+
+impl<T: Read + Write + Send> LinkStream for T {}
+
+/// What sets up each connection between replicas before messages go over
+/// it, and proves which replica is at the other end. [`TcpLinks::secured`]
+/// runs the links over one.
+///
+/// Both calls get a TCP connection whose reads time out often, and
+/// `give_up`, which says when to stop waiting: the links are stopping, or
+/// the setup has taken too long. An error closes the connection and is
+/// counted; a node that was dialling tries again after a pause that
+/// doubles.
+pub trait LinkSecurity: Send + Sync + 'static {
+    /// Sets up a connection this node made to replica `to`. It fails unless
+    /// the other end proves it is `to` and has taken the connection.
+    fn dial(
+        &self,
+        to: u16,
+        tcp: TcpStream,
+        give_up: &dyn Fn() -> bool,
+    ) -> io::Result<Box<dyn LinkStream>>;
+
+    /// Sets up a connection a peer made to this node, and returns the
+    /// replica the peer proved it is. Each message read from the connection
+    /// must then name that replica as its sender (DX0592).
+    fn accept(
+        &self,
+        tcp: TcpStream,
+        give_up: &dyn Fn() -> bool,
+    ) -> io::Result<(Box<dyn LinkStream>, u16)>;
 }
 
 /// The limits of [`TcpLinks`].
@@ -85,10 +129,16 @@ pub struct LinkStats {
     /// Messages dropped: their peer's queue was full, or the peer could
     /// not be reached.
     pub dropped: u64,
-    /// Connections made to peers.
+    /// Connections made to peers and set up.
     pub connects: u64,
-    /// Connections from peers closed: too many at once, or a message too
-    /// long.
+    /// Connections to peers that could not be made or set up: the peer was
+    /// down, or could not prove it is the replica dialled. Each is tried
+    /// again after a pause.
+    pub failed: u64,
+    /// Connections from peers closed: too many at once, a setup that
+    /// failed, bytes the stream could not take, a message too long, or a
+    /// message that names another sender than the replica the peer proved
+    /// it is.
     pub refused: u64,
 }
 
@@ -102,6 +152,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_BACKOFF: Duration = Duration::from_millis(10);
 /// How many bytes a link gathers into one write.
 const GATHER: usize = 256 * 1024;
+/// How long a [`LinkSecurity`] may take to set up a connection.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where a message names its sender: the replica number in the header that
+/// every message of the cluster begins with (`zr_cluster::Message`), after
+/// a tag of one byte, the cluster of eight and the partition of four.
+const SENDER_AT: usize = 13;
 
 #[derive(Default)]
 struct State {
@@ -110,17 +167,31 @@ struct State {
     received: AtomicU64,
     dropped: AtomicU64,
     connects: AtomicU64,
+    failed: AtomicU64,
     refused: AtomicU64,
     /// Connections from peers being read.
     inbound: AtomicUsize,
 }
 
-/// Links over plain TCP: a listener for the peers, and a connection to each
-/// of them made by a thread of its own.
+/// What every thread of a node's links knows of the node.
+#[derive(Clone)]
+struct Node {
+    me: u16,
+    /// How many replicas the group has.
+    replicas: usize,
+    cfg: LinkConfig,
+    security: Option<Arc<dyn LinkSecurity>>,
+}
+
+/// Links over TCP: a listener for the peers, and a connection to each of
+/// them made by a thread of its own.
 ///
 /// A message goes on the wire as its length, four bytes little-endian, then
-/// the message. Nothing is encrypted or authenticated: the links are for a
-/// network the group trusts (DX0550).
+/// the message. As [`TcpLinks::bind`] and [`TcpLinks::new`] make them,
+/// nothing is encrypted or authenticated: the links are for a network the
+/// group trusts (DX0550). [`TcpLinks::secured`] runs them over a
+/// [`LinkSecurity`] instead, as `zero-rs-server`'s TLS links do for a
+/// network the group does not trust (DX0590).
 pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
@@ -129,6 +200,7 @@ pub struct TcpLinks {
     listener: Mutex<Option<TcpListener>>,
     queues: Vec<Option<SyncSender<Bytes>>>,
     receivers: Mutex<Vec<Option<Receiver<Bytes>>>>,
+    security: Option<Arc<dyn LinkSecurity>>,
     state: Arc<State>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -159,6 +231,12 @@ impl TcpLinks {
                 "the replica number is past the list of peers",
             ));
         }
+        if peers.len() > usize::from(u16::MAX) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "more peers than there are replica numbers",
+            ));
+        }
         let local = listener.local_addr()?;
         let mut queues = Vec::with_capacity(peers.len());
         let mut receivers = Vec::with_capacity(peers.len());
@@ -180,9 +258,20 @@ impl TcpLinks {
             listener: Mutex::new(Some(listener)),
             queues,
             receivers: Mutex::new(receivers),
+            security: None,
             state: Arc::new(State::default()),
             threads: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The same links, with each connection set up by `security` before a
+    /// message goes over it. A peer must prove which replica it is, and each
+    /// message it sends must name that replica as its sender (DX0592). It
+    /// takes the place of any security given before, and is for links that
+    /// have not started.
+    pub fn secured(mut self, security: Arc<dyn LinkSecurity>) -> TcpLinks {
+        self.security = Some(security);
+        self
     }
 
     /// The address this node listens at.
@@ -198,6 +287,7 @@ impl TcpLinks {
             received: s.received.load(Ordering::Relaxed),
             dropped: s.dropped.load(Ordering::Relaxed),
             connects: s.connects.load(Ordering::Relaxed),
+            failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
         }
     }
@@ -214,19 +304,26 @@ impl PeerLinks for TcpLinks {
         };
         listener.set_nonblocking(true)?;
         let mut threads = lock(&self.threads);
-        let state = self.state.clone();
-        let cfg = self.cfg;
         let me = self.me;
+        let node = Node {
+            me,
+            replicas: self.peers.len(),
+            cfg: self.cfg,
+            security: self.security.clone(),
+        };
+        let (state, accepting) = (self.state.clone(), node.clone());
         threads.push(spawn(format!("zr-links-{me}"), move || {
-            accept(&state, &listener, &inbound, cfg)
+            accept(&state, &listener, &inbound, &accepting)
         })?);
         let mut receivers = lock(&self.receivers);
         for (at, rx) in receivers.iter_mut().enumerate() {
             let Some(rx) = rx.take() else { continue };
-            let state = self.state.clone();
+            let (state, sending) = (self.state.clone(), node.clone());
             let addr = self.peers[at];
+            // `new` holds the peers to the replica numbers.
+            let to = at as u16;
             threads.push(spawn(format!("zr-link-{me}-{at}"), move || {
-                send(&state, addr, &rx, cfg)
+                send(&state, to, addr, &rx, &sending)
             })?);
         }
         Ok(())
@@ -270,13 +367,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The body of the thread that takes connections from peers.
-fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>, cfg: LinkConfig) {
+fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>, node: &Node) {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if state.inbound.load(Ordering::SeqCst) >= cfg.max_inbound
-                    || stream.set_nonblocking(false).is_err()
-                    || stream.set_read_timeout(Some(POLL)).is_err()
+                if state.inbound.load(Ordering::SeqCst) >= node.cfg.max_inbound
+                    || prepare(&stream).is_err()
                 {
                     state.refused.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -284,8 +380,9 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
                 state.inbound.fetch_add(1, Ordering::SeqCst);
                 let state2 = state.clone();
                 let inbound = inbound.clone();
+                let node = node.clone();
                 let started = spawn("zr-link-in".to_string(), move || {
-                    read(&state2, stream, &*inbound, cfg);
+                    take(&state2, stream, &*inbound, &node);
                     state2.inbound.fetch_sub(1, Ordering::SeqCst);
                 });
                 if started.is_err() {
@@ -299,9 +396,50 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
     }
 }
 
+/// Readies a connection from a peer: blocking, with reads that time out
+/// often enough for its thread to see the links stop, and writes, which
+/// only a setup makes, that time out as a link's do.
+fn prepare(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(POLL))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_nodelay(true)
+}
+
+/// The body of a thread that takes one connection from a peer: it sets the
+/// connection up as the node's security says, then reads its messages.
+fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node) {
+    let Some(security) = &node.security else {
+        return read(state, &mut tcp, None, inbound, node.cfg);
+    };
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
+    match security.accept(tcp, &give_up) {
+        // A peer that proves to be this node, or no replica of the group,
+        // is not one of its peers.
+        Ok((mut stream, peer)) if peer != node.me && usize::from(peer) < node.replicas => {
+            read(state, &mut *stream, Some(peer), inbound, node.cfg);
+        }
+        _ if state.stop.load(Ordering::Relaxed) => {}
+        _ => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Whether an error only says that a read or a write timed out or was
+/// interrupted, so that it is to be tried again.
+fn waits(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
+
 /// Fills `buf` from `stream`, waiting out read timeouts until the links
 /// stop. Returns false at the end of the stream, on an error or at a stop.
-fn fill(state: &State, stream: &mut TcpStream, buf: &mut [u8]) -> bool {
+/// Bytes the stream could not take count the connection as refused.
+fn fill<S: Read + ?Sized>(state: &State, stream: &mut S, buf: &mut [u8]) -> bool {
     let mut got = 0;
     while got < buf.len() {
         if state.stop.load(Ordering::Relaxed) {
@@ -310,30 +448,48 @@ fn fill(state: &State, stream: &mut TcpStream, buf: &mut [u8]) -> bool {
         match stream.read(&mut buf[got..]) {
             Ok(0) => return false,
             Ok(n) => got += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(_) => return false,
+            Err(e) if waits(&e) => {}
+            Err(e) => {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    state.refused.fetch_add(1, Ordering::Relaxed);
+                }
+                return false;
+            }
         }
     }
     true
 }
 
-/// The body of a thread that reads the messages of one connection.
-fn read(state: &State, mut stream: TcpStream, inbound: &dyn Inbound, cfg: LinkConfig) {
+/// The replica a message says it is from.
+fn sender(message: &[u8]) -> Option<u16> {
+    let at = message.get(SENDER_AT..SENDER_AT + 2)?;
+    Some(u16::from_le_bytes([at[0], at[1]]))
+}
+
+/// Reads the messages of one connection. With `peer`, the replica the
+/// connection proved it is, each message must name it as its sender: the
+/// connection is proven, but the runtime believes the sender a message
+/// names (DX0592).
+fn read<S: Read + ?Sized>(
+    state: &State,
+    stream: &mut S,
+    peer: Option<u16>,
+    inbound: &dyn Inbound,
+    cfg: LinkConfig,
+) {
     let mut head = [0u8; 4];
-    while fill(state, &mut stream, &mut head) {
+    while fill(state, stream, &mut head) {
         let len = u32::from_le_bytes(head) as usize;
         if len == 0 || len > cfg.max_message {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut body = vec![0u8; len];
-        if !fill(state, &mut stream, &mut body) {
+        if !fill(state, stream, &mut body) {
+            return;
+        }
+        if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
+            state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         state.received.fetch_add(1, Ordering::Relaxed);
@@ -341,9 +497,9 @@ fn read(state: &State, mut stream: TcpStream, inbound: &dyn Inbound, cfg: LinkCo
     }
 }
 
-/// The body of the thread that sends to one peer.
-fn send(state: &State, addr: SocketAddr, rx: &Receiver<Bytes>, cfg: LinkConfig) {
-    let mut conn: Option<TcpStream> = None;
+/// The body of the thread that sends to replica `to`, at `addr`.
+fn send(state: &State, to: u16, addr: SocketAddr, rx: &Receiver<Bytes>, node: &Node) {
+    let mut conn: Option<Box<dyn LinkStream>> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = Instant::now();
     let mut buf = Vec::new();
@@ -362,20 +518,24 @@ fn send(state: &State, addr: SocketAddr, rx: &Receiver<Bytes>, cfg: LinkConfig) 
             count += 1;
         }
         if conn.is_none() {
-            let now = Instant::now();
-            if now < retry_at {
+            if Instant::now() < retry_at {
                 state.dropped.fetch_add(count, Ordering::Relaxed);
                 continue;
             }
-            match connect(addr) {
+            match open(state, to, addr, node.security.as_deref()) {
                 Ok(stream) => {
                     state.connects.fetch_add(1, Ordering::Relaxed);
                     backoff = FIRST_BACKOFF;
                     conn = Some(stream);
                 }
                 Err(_) => {
-                    retry_at = now + backoff;
-                    backoff = (backoff * 2).min(cfg.max_backoff.max(FIRST_BACKOFF));
+                    if !state.stop.load(Ordering::Relaxed) {
+                        state.failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // The pause counts from the failure, which a setup can
+                    // be slow to reach.
+                    retry_at = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(node.cfg.max_backoff.max(FIRST_BACKOFF));
                     state.dropped.fetch_add(count, Ordering::Relaxed);
                     continue;
                 }
@@ -384,7 +544,7 @@ fn send(state: &State, addr: SocketAddr, rx: &Receiver<Bytes>, cfg: LinkConfig) 
         let Some(stream) = conn.as_mut() else {
             continue;
         };
-        if stream.write_all(&buf).is_ok() {
+        if stream.write_all(&buf).and_then(|()| stream.flush()).is_ok() {
             state.sent.fetch_add(count, Ordering::Relaxed);
         } else {
             conn = None;
@@ -394,11 +554,25 @@ fn send(state: &State, addr: SocketAddr, rx: &Receiver<Bytes>, cfg: LinkConfig) 
     }
 }
 
-fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+/// Makes a connection to replica `to`, at `addr`, and sets it up as the
+/// node's security says.
+fn open(
+    state: &State,
+    to: u16,
+    addr: SocketAddr,
+    security: Option<&dyn LinkSecurity>,
+) -> io::Result<Box<dyn LinkStream>> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    Ok(stream)
+    let Some(security) = security else {
+        return Ok(Box::new(stream));
+    };
+    stream.set_read_timeout(Some(POLL))?;
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    security.dial(to, stream, &|| {
+        state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline
+    })
 }
 
 fn put(buf: &mut Vec<u8>, message: &[u8]) {
@@ -508,5 +682,113 @@ mod tests {
         wait_for(|| lock(&cb.0).len() == 1);
         la.stop();
         lb.stop();
+    }
+
+    /// A message of the cluster from replica `from`.
+    fn message_from(from: u16) -> Bytes {
+        let mut out = Vec::new();
+        zr_cluster::Message {
+            cluster_id: 7,
+            partition: 3,
+            from,
+            view: 1,
+            body: zr_cluster::Body::StartViewChange,
+        }
+        .encode(&mut out);
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn the_sender_is_read_where_the_cluster_writes_it() {
+        assert_eq!(sender(&message_from(0x0201)), Some(0x0201));
+        assert_eq!(sender(&message_from(0)), Some(0));
+        assert_eq!(sender(&message_from(0)[..SENDER_AT + 1]), None);
+    }
+
+    /// A security that proves nothing: the dialler names itself in two
+    /// bytes, and the other end believes it. It shows what the links do with
+    /// what a security says.
+    struct Named(u16);
+
+    impl LinkSecurity for Named {
+        fn dial(
+            &self,
+            _to: u16,
+            mut tcp: TcpStream,
+            _give_up: &dyn Fn() -> bool,
+        ) -> io::Result<Box<dyn LinkStream>> {
+            tcp.write_all(&self.0.to_le_bytes())?;
+            Ok(Box::new(tcp))
+        }
+
+        fn accept(
+            &self,
+            mut tcp: TcpStream,
+            give_up: &dyn Fn() -> bool,
+        ) -> io::Result<(Box<dyn LinkStream>, u16)> {
+            let mut name = [0u8; 2];
+            let mut got = 0;
+            while got < name.len() {
+                if give_up() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                match tcp.read(&mut name[got..]) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => got += n,
+                    Err(e) if waits(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((Box::new(tcp), u16::from_le_bytes(name)))
+        }
+    }
+
+    #[test]
+    fn over_secured_links_a_peer_is_held_to_the_replica_it_proved() {
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers: Vec<SocketAddr> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let mut listeners = listeners.into_iter();
+        let cfg = LinkConfig {
+            queue: 8,
+            ..LinkConfig::default()
+        };
+        let la = TcpLinks::new(0, listeners.next().unwrap(), peers.clone(), cfg).unwrap();
+        let la = la.secured(Arc::new(Named(0)));
+        let lb = TcpLinks::new(1, listeners.next().unwrap(), peers, cfg).unwrap();
+        let lb = lb.secured(Arc::new(Named(1)));
+        let ca = Arc::new(Collect(Mutex::new(Vec::new())));
+        let cb = Arc::new(Collect(Mutex::new(Vec::new())));
+        la.start(ca).unwrap();
+        lb.start(cb.clone()).unwrap();
+        assert!(la.send(1, message_from(0)));
+        wait_for(|| lock(&cb.0).len() == 1);
+        assert_eq!(la.stats().connects, 1);
+
+        // A peer that proved it is replica 0 and sends a message from
+        // replica 2 is cut off.
+        let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
+        let mut bytes = 0u16.to_le_bytes().to_vec();
+        put(&mut bytes, &message_from(2));
+        raw.write_all(&bytes).unwrap();
+        wait_for(|| lb.stats().refused == 1);
+        // One that proves it is this node, or no replica of the group, is
+        // refused before anything it sends is read.
+        for (n, name) in [1u16, 3].into_iter().enumerate() {
+            let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
+            let mut bytes = name.to_le_bytes().to_vec();
+            put(&mut bytes, &message_from(name));
+            raw.write_all(&bytes).unwrap();
+            wait_for(|| lb.stats().refused == 2 + n as u64);
+        }
+        // What they sent was not taken; the peer is still heard.
+        assert!(la.send(1, message_from(0)));
+        wait_for(|| lock(&cb.0).len() == 2);
+        assert!(lock(&cb.0).iter().all(|m| sender(m) == Some(0)));
+        la.stop();
+        lb.stop();
+        assert_eq!(lb.stats().received, 2);
+        assert_eq!(lb.stats().refused, 3);
     }
 }

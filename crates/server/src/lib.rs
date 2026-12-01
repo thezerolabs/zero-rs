@@ -38,6 +38,13 @@
 //! it answers at once even while a partition's queue is full.
 //! [`Server::edge_stats`] gives the edges' figures to the program itself.
 //!
+//! The runtimes of a replication group talk to each other over links of
+//! their own, which each runtime is given when it starts. [`TlsLinks`] run
+//! them over TLS on which every connection proves both ends, for a group on
+//! a network it does not trust; [`PeerTls`] is what each node needs for
+//! that: its certificate from the group's own authority, which names its
+//! replica.
+//!
 //! ```no_run
 //! use zr_runtime::Runtime;
 //! use zero_rs_server::{Protocol, Server};
@@ -65,12 +72,14 @@ mod error;
 mod health;
 mod listen;
 mod metrics;
+mod peer;
 mod server;
 mod stats;
 mod steer;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;
+pub use peer::{PeerTls, TlsLinks};
 pub use server::{Server, ServerBuilder};
 pub use stats::{EdgeStats, ProtocolStats};
 pub use zr_gateway::{Check, CheckCtx, Checks, Limits, Slot, Verdict};

@@ -1035,6 +1035,7 @@ dependencies = [
  "zero-rs-base",
  "zero-rs-blob",
  "zero-rs-client",
+ "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-gateway",
  "zero-rs-h1",

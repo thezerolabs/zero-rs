@@ -1,0 +1,857 @@
+//! The links between the replicas of a group over TLS: what they carry, and
+//! the peers they refuse.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zero_rs_server::{PeerTls, ServerError, TlsLinks, TlsSettings};
+use zr_core::{IdemKey, RefusalCode};
+use zr_runtime::{
+    GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime, TcpLinks,
+};
+use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
+use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use zr_transport::rustls;
+
+const MS: u64 = 1_000_000;
+
+/// Far longer than anything here takes when it works.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The names of the replicas of the groups here, in the order of their
+/// numbers.
+const NAMES: [&str; 3] = [
+    "replica-0.group.test",
+    "replica-1.group.test",
+    "replica-2.group.test",
+];
+
+/// A certificate authority of its own, as a group has.
+struct Authority {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl Authority {
+    fn new(name: &str) -> Authority {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let cert = params.self_signed(&key).unwrap();
+        Authority { cert, key }
+    }
+
+    fn der(&self) -> Vec<CertificateDer<'static>> {
+        vec![self.cert.der().clone()]
+    }
+
+    /// A certificate for `names`, for server and client authentication
+    /// both, changed as `change` says, and its key.
+    fn make(
+        &self,
+        names: &[&str],
+        change: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let mut params = rcgen::CertificateParams::new(names).unwrap();
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        change(&mut params);
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        (cert, key)
+    }
+
+    fn issue_with(
+        &self,
+        names: &[&str],
+        change: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> TlsSettings {
+        let (cert, key) = self.make(names, change);
+        TlsSettings {
+            cert_chain: vec![cert.der().clone()],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        }
+    }
+
+    fn issue(&self, names: &[&str]) -> TlsSettings {
+        self.issue_with(names, |_| {})
+    }
+
+    /// What replica `me` of a group named [`NAMES`] needs, from this
+    /// authority.
+    fn peer(&self, me: u16) -> PeerTls {
+        let identity = self.issue(&[NAMES[usize::from(me)]]);
+        PeerTls::new(me, &NAMES, self.der(), identity).unwrap()
+    }
+}
+
+/// Where a node's links hand what arrives, for the test to look at.
+#[derive(Default)]
+struct Collect(Mutex<Vec<Bytes>>);
+
+impl Collect {
+    fn got(&self) -> Vec<Bytes> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+impl Inbound for Collect {
+    fn deliver(&self, message: Bytes) {
+        self.0.lock().unwrap().push(message);
+    }
+}
+
+/// The listeners of a group of three on the loopback interface, bound
+/// before any node starts so that each knows where the others are.
+struct Group {
+    peers: Vec<SocketAddr>,
+    listeners: Vec<Option<TcpListener>>,
+}
+
+impl Group {
+    fn new() -> Group {
+        let listeners: Vec<TcpListener> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let peers = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        Group {
+            peers,
+            listeners: listeners.into_iter().map(Some).collect(),
+        }
+    }
+
+    /// Links over `tls` on the listener at `at`: replica `at`'s, unless a
+    /// test puts another replica there.
+    fn links(&mut self, at: usize, tls: PeerTls, cfg: LinkConfig) -> TlsLinks {
+        let listener = self.listeners[at].take().unwrap();
+        TlsLinks::new(listener, self.peers.clone(), tls, cfg).unwrap()
+    }
+
+    /// The same links, started, and what they hand on.
+    fn node(&mut self, at: usize, tls: PeerTls, cfg: LinkConfig) -> (TlsLinks, Arc<Collect>) {
+        let links = self.links(at, tls, cfg);
+        let collect = Arc::new(Collect::default());
+        links.start(collect.clone()).unwrap();
+        (links, collect)
+    }
+
+    /// Closes the listener at `at`, so that nobody listens there.
+    fn close(&mut self, at: usize) {
+        self.listeners[at] = None;
+    }
+}
+
+/// A message of the cluster from replica `from`, which `view` tells apart
+/// from the others.
+fn message(from: u16, view: u64) -> Bytes {
+    let mut out = Vec::new();
+    zr_cluster::Message {
+        cluster_id: 7,
+        partition: 0,
+        from,
+        view,
+        body: zr_cluster::Body::StartViewChange,
+    }
+    .encode(&mut out);
+    Bytes::from(out)
+}
+
+fn sender(message: &Bytes) -> u16 {
+    zr_cluster::Message::decode(message).unwrap().from
+}
+
+fn view(message: &Bytes) -> u64 {
+    zr_cluster::Message::decode(message).unwrap().view
+}
+
+/// Messages as the links put them on the wire: each after its length.
+fn frame(messages: &[Bytes]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for message in messages {
+        out.extend_from_slice(&(message.len() as u32).to_le_bytes());
+        out.extend_from_slice(message);
+    }
+    out
+}
+
+fn wait_for(what: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !what() {
+        assert!(Instant::now() < deadline, "timed out");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The TLS of a client that dials a node: it trusts `trusts`, presents
+/// `identity` if it has one, and asks for the application protocols
+/// `alpn`.
+fn client_with(
+    trusts: &Authority,
+    identity: Option<TlsSettings>,
+    alpn: &[&[u8]],
+) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(trusts.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+    let mut config = match identity {
+        Some(identity) => builder
+            .with_client_auth_cert(identity.cert_chain, identity.key)
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(config)
+}
+
+/// The TLS of a client that dials a node as its peers do.
+fn client(trusts: &Authority, identity: Option<TlsSettings>) -> Arc<rustls::ClientConfig> {
+    client_with(trusts, identity, &[b"zr-peer"])
+}
+
+type Intruder = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+/// Dials the node at `at` over TLS as a client of `config` that asks for
+/// the replica named `server`, says it is replica `says`, and sends
+/// `bytes`. Returns the replica the node said it is, if it said so, and
+/// the connection, which the test keeps open as long as it likes.
+fn intrude(
+    at: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    server: &str,
+    says: u16,
+    bytes: &[u8],
+) -> (Option<u16>, Intruder) {
+    let tcp = TcpStream::connect(at).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let name = ServerName::try_from(server.to_string()).unwrap();
+    let conn = rustls::ClientConnection::new(config, name).unwrap();
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let mut out = says.to_le_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    // A node that refuses the peer may close the connection before all of
+    // this is written.
+    let _ = stream.write_all(&out).and_then(|()| stream.flush());
+    let mut said = [0u8; 2];
+    let said = stream
+        .read_exact(&mut said)
+        .ok()
+        .map(|()| u16::from_le_bytes(said));
+    (said, stream)
+}
+
+#[test]
+fn messages_go_both_ways_in_order_over_tls_links() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (la, ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    for v in 1..=50 {
+        assert!(la.send(1, message(0, v)));
+    }
+    for v in 1..=5 {
+        assert!(lb.send(0, message(1, v)));
+    }
+    wait_for(|| cb.count() == 50 && ca.count() == 5);
+    let there: Vec<(u16, u64)> = cb.got().iter().map(|m| (sender(m), view(m))).collect();
+    assert_eq!(there, (1..=50).map(|v| (0, v)).collect::<Vec<_>>());
+    let back: Vec<(u16, u64)> = ca.got().iter().map(|m| (sender(m), view(m))).collect();
+    assert_eq!(back, (1..=5).map(|v| (1, v)).collect::<Vec<_>>());
+    assert!(!la.send(0, message(0, 51)));
+    assert!(!la.send(3, message(0, 51)));
+    la.stop();
+    lb.stop();
+    let (a, b) = (la.stats(), lb.stats());
+    assert_eq!((a.sent, a.received, a.dropped), (50, 5, 0), "{a:?}");
+    assert_eq!((b.sent, b.received, b.dropped), (5, 50, 0), "{b:?}");
+    assert_eq!((a.connects, a.failed, a.refused), (1, 0, 0), "{a:?}");
+    assert_eq!((b.connects, b.failed, b.refused), (1, 0, 0), "{b:?}");
+}
+
+#[test]
+fn a_peer_without_a_certificate_from_the_group_is_refused_counted_and_carries_nothing() {
+    let ours = Authority::new("ours");
+    let theirs = Authority::new("theirs");
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let says_replica_0 = frame(&[message(0, 1)]);
+
+    // A client with no certificate at all.
+    let (said, _conn) = intrude(
+        lb.local_addr(),
+        client(&ours, None),
+        NAMES[1],
+        0,
+        &says_replica_0,
+    );
+    assert_eq!(said, None);
+    wait_for(|| lb.stats().refused == 1);
+
+    // One whose certificate names replica 0, from another authority.
+    let (said, _conn) = intrude(
+        lb.local_addr(),
+        client(&ours, Some(theirs.issue(&[NAMES[0]]))),
+        NAMES[1],
+        0,
+        &says_replica_0,
+    );
+    assert_eq!(said, None);
+    wait_for(|| lb.stats().refused == 2);
+
+    // A node of the group whose links are plain TCP.
+    let plain = TcpLinks::new(
+        0,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        group.peers.clone(),
+        LinkConfig::default(),
+    )
+    .unwrap();
+    plain.start(Arc::new(Collect::default())).unwrap();
+    assert!(plain.send(1, message(0, 1)));
+    wait_for(|| lb.stats().refused == 3);
+    plain.stop();
+
+    // None of it arrived, and the node's own peers are still heard.
+    assert_eq!(cb.count(), 0);
+    assert!(la.send(1, message(0, 2)));
+    wait_for(|| cb.count() == 1);
+    assert_eq!(view(&cb.got()[0]), 2);
+    assert_eq!(lb.stats().received, 1);
+}
+
+#[test]
+fn a_peer_whose_certificate_names_another_replica_is_refused_counted_and_carries_nothing() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let cases: [(&[&str], u16); 5] = [
+        // Replica 2's certificate, from a peer that says it is replica 0.
+        (&[NAMES[2]], 0),
+        // The node's own certificate.
+        (&[NAMES[1]], 1),
+        // One for a name that is no replica's.
+        (&["replica-9.group.test"], 0),
+        // One for two replicas.
+        (&[NAMES[0], NAMES[2]], 0),
+        // One for every name in the domain, which names them all.
+        (&["*.group.test"], 0),
+    ];
+    for (n, (names, says)) in cases.into_iter().enumerate() {
+        let (said, _conn) = intrude(
+            lb.local_addr(),
+            client(&ours, Some(ours.issue(names))),
+            NAMES[1],
+            says,
+            &frame(&[message(says, 1)]),
+        );
+        assert_eq!(said, None, "a certificate for {names:?}");
+        wait_for(|| lb.stats().refused == n as u64 + 1);
+    }
+    assert_eq!(cb.count(), 0);
+    assert!(la.send(1, message(0, 2)));
+    wait_for(|| cb.count() == 1);
+    assert_eq!(view(&cb.got()[0]), 2);
+    assert_eq!(lb.stats().received, 1);
+}
+
+#[test]
+fn a_peer_that_does_not_ask_for_the_protocol_of_the_links_is_refused() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    for (n, alpn) in [&[][..], &[&b"h2"[..]][..]].into_iter().enumerate() {
+        let (said, _conn) = intrude(
+            lb.local_addr(),
+            client_with(&ours, Some(ours.issue(&[NAMES[0]])), alpn),
+            NAMES[1],
+            0,
+            &frame(&[message(0, 1)]),
+        );
+        assert_eq!(said, None, "{alpn:?}");
+        wait_for(|| lb.stats().refused == n as u64 + 1);
+    }
+    assert_eq!(cb.count(), 0);
+    assert_eq!(lb.stats().received, 0);
+}
+
+#[test]
+fn a_peer_whose_messages_name_another_sender_is_cut_off() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let replica_0 = || client(&ours, Some(ours.issue(&[NAMES[0]])));
+    // Replica 0 proves who it is, then sends a message from replica 2.
+    let (said, _first) = intrude(
+        lb.local_addr(),
+        replica_0(),
+        NAMES[1],
+        0,
+        &frame(&[message(2, 1)]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| lb.stats().refused == 1);
+    // Or one too short to name a sender.
+    let (said, _second) = intrude(
+        lb.local_addr(),
+        replica_0(),
+        NAMES[1],
+        0,
+        &frame(&[Bytes::from_static(b"abc")]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| lb.stats().refused == 2);
+    assert_eq!(cb.count(), 0);
+    // Its own messages are taken.
+    let (said, _third) = intrude(
+        lb.local_addr(),
+        replica_0(),
+        NAMES[1],
+        0,
+        &frame(&[message(0, 2), message(0, 3)]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| cb.count() == 2);
+    assert_eq!(cb.got().iter().map(view).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(lb.stats().refused, 2);
+}
+
+#[test]
+fn a_node_will_not_send_to_a_peer_that_cannot_prove_it_is_the_replica_dialled() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        max_backoff: Duration::from_secs(60),
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    // Replica 2, with a certificate from the group's authority, listens
+    // where replica 0 looks for replica 1.
+    let (impostor, ci) = group.node(1, ours.peer(2), cfg);
+    let began = Instant::now();
+    let mut v = 0;
+    while began.elapsed() < Duration::from_millis(700) {
+        v += 1;
+        la.send(1, message(0, v));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let stats = la.stats();
+    let ms = began.elapsed().as_secs_f64() * 1000.0;
+    // Each failure is tried again after a pause that doubles from ten
+    // milliseconds, so in `ms` there are at most this many.
+    let most = 1 + (ms / 10.0 + 1.0).log2().floor() as u64;
+    assert!(
+        (4..=most).contains(&stats.failed),
+        "{} failures in {ms:.0} ms: {stats:?}",
+        stats.failed
+    );
+    // Every message was dropped; none went to the impostor.
+    wait_for(|| la.stats().dropped == v);
+    let stats = la.stats();
+    assert_eq!((stats.connects, stats.sent), (0, 0), "{stats:?}");
+    wait_for(|| impostor.stats().refused >= 1);
+    assert_eq!(impostor.stats().received, 0);
+    assert_eq!(ci.count(), 0);
+}
+
+#[test]
+fn a_bad_record_closes_that_connection_only_and_is_counted() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    assert!(la.send(1, message(0, 1)));
+    wait_for(|| cb.count() == 1);
+    // A second connection from replica 0 proves who it is and is heard...
+    let (said, mut conn) = intrude(
+        lb.local_addr(),
+        client(&ours, Some(ours.issue(&[NAMES[0]]))),
+        NAMES[1],
+        0,
+        &frame(&[message(0, 2)]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| cb.count() == 2);
+    // ...until a record on it does not decrypt.
+    let mut record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+    record.extend_from_slice(&[0xa5; 32]);
+    conn.sock.write_all(&record).unwrap();
+    wait_for(|| lb.stats().refused == 1);
+    // The node said why, and closed it.
+    assert!(!matches!(conn.read(&mut [0u8; 8]), Ok(n) if n > 0));
+    // The first connection carries on.
+    assert!(la.send(1, message(0, 3)));
+    wait_for(|| cb.count() == 3);
+    assert_eq!(cb.got().iter().map(view).collect::<Vec<_>>(), vec![1, 2, 3]);
+    let stats = la.stats();
+    assert_eq!((stats.connects, stats.failed), (1, 0), "{stats:?}");
+    assert_eq!(lb.stats().refused, 1);
+}
+
+#[test]
+fn a_peer_that_sends_a_message_too_long_over_tls_is_cut_off() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        max_message: 64,
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (lb, cb) = group.node(1, ours.peer(1), cfg);
+    assert!(la.send(1, message(0, 1)));
+    wait_for(|| cb.count() == 1);
+    // A peer of the group sends one longer than the node takes.
+    assert!(la.send(1, Bytes::from(vec![0u8; 65])));
+    wait_for(|| lb.stats().refused == 1);
+    // It is heard again once it has dialled anew.
+    let deadline = Instant::now() + PATIENCE;
+    let mut v = 1;
+    while cb.count() < 2 {
+        assert!(Instant::now() < deadline, "not heard again");
+        v += 1;
+        la.send(1, message(0, v));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(la.stats().connects, 2);
+    // A peer that says a message is longer than any is cut off before it
+    // sends it.
+    let (said, _conn) = intrude(
+        lb.local_addr(),
+        client(&ours, Some(ours.issue(&[NAMES[0]]))),
+        NAMES[1],
+        0,
+        &u32::MAX.to_le_bytes(),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| lb.stats().refused == 2);
+    assert!(cb.got().iter().all(|m| m.len() <= 64));
+}
+
+#[test]
+fn a_peer_that_cannot_be_reached_over_tls_costs_dropped_messages_and_nothing_more() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        queue: 4,
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    group.close(1);
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (_lc, cc) = group.node(2, ours.peer(2), cfg);
+    let mut taken = 0;
+    for _ in 0..1000 {
+        taken += u64::from(la.send(1, message(0, 1)));
+    }
+    // The queue holds four at most; the rest were dropped at once.
+    assert!(taken < 1000);
+    wait_for(|| la.stats().dropped == 1000);
+    // The rest of the group is reached as before.
+    assert!(la.send(2, message(0, 2)));
+    wait_for(|| cc.count() == 1);
+    let stats = la.stats();
+    assert_eq!(
+        (stats.sent, stats.connects, stats.refused),
+        (1, 1, 0),
+        "{stats:?}"
+    );
+    assert!(stats.failed >= 1, "{stats:?}");
+}
+
+/// Sends messages from replica 0 to replica 1 until one arrives, as the
+/// protocol sends again what matters.
+fn until_heard(la: &TlsLinks, cb: &Collect) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut v = 100;
+    while cb.count() == 0 {
+        assert!(Instant::now() < deadline, "never heard");
+        v += 1;
+        la.send(1, message(0, v));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn connections_that_say_nothing_hold_the_inbound_slots_only_until_their_setup_times_out() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        max_inbound: 2,
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (lb, cb) = group.node(1, ours.peer(1), cfg);
+    // Two connections that never begin a handshake take both slots...
+    let mut silent: Vec<TcpStream> = (0..2)
+        .map(|_| TcpStream::connect(lb.local_addr()).unwrap())
+        .collect();
+    let began = Instant::now();
+    // ...so a third is closed at once.
+    let mut third = TcpStream::connect(lb.local_addr()).unwrap();
+    wait_for(|| lb.stats().refused == 1);
+    third.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(!matches!(third.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    // The node closes them when their setup has taken two seconds.
+    for conn in &mut silent {
+        conn.set_read_timeout(Some(PATIENCE)).unwrap();
+        assert!(!matches!(conn.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    }
+    let held = began.elapsed();
+    assert!(
+        held >= Duration::from_millis(1900) && held < Duration::from_secs(10),
+        "{held:?}"
+    );
+    wait_for(|| lb.stats().refused >= 3);
+    // Then a peer of the group gets a slot.
+    until_heard(&la, &cb);
+    assert_eq!(la.stats().connects, 1);
+}
+
+#[test]
+fn stopping_tls_links_ends_their_threads_even_in_the_middle_of_a_setup() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    // Replica 1's address takes connections and never answers.
+    let mute = group.listeners[1].take().unwrap();
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lc, _cc) = group.node(2, ours.peer(2), LinkConfig::default());
+    // Replica 0 dials replica 1, which says nothing back...
+    assert!(la.send(1, message(0, 1)));
+    // ...and replica 2 takes a connection that says nothing.
+    let connected = Instant::now();
+    let mut quiet = TcpStream::connect(lc.local_addr()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    la.stop();
+    lc.stop();
+    // The setup on replica 2 ended with the stop, long before it would
+    // have timed out.
+    quiet.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(!matches!(quiet.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    let closed = connected.elapsed();
+    assert!(closed < Duration::from_millis(1500), "{closed:?}");
+    // A setup cut short by a stop is not counted against the peer.
+    let (a, c) = (la.stats(), lc.stats());
+    assert_eq!((a.connects, a.failed, a.sent), (0, 0, 0), "{a:?}");
+    assert_eq!(c.refused, 0, "{c:?}");
+    drop(mute);
+}
+
+/// Timers for a group that notices a lost primary quickly.
+fn quick(c: &mut ReplicaConfig) {
+    c.heartbeat = 20 * MS;
+    c.election_timeout = 300 * MS;
+    c.request_timeout = 50 * MS;
+}
+
+/// Sends a request to the group as a client that follows refusals would,
+/// until a node answers it.
+fn ask(
+    nodes: &[Runtime<Ledger>],
+    mut send: impl FnMut(&Runtime<Ledger>) -> Outcome<Ledger>,
+) -> Outcome<Ledger> {
+    let deadline = Instant::now() + PATIENCE;
+    let mut at = 0;
+    loop {
+        assert!(Instant::now() < deadline, "no node took the request");
+        let outcome = send(&nodes[at]);
+        let Outcome::Refused(refusal) = &outcome else {
+            return outcome;
+        };
+        match refusal.code {
+            RefusalCode::NotLeader => match refusal.leader.map(usize::from) {
+                Some(leader) if leader != at && leader < nodes.len() => at = leader,
+                _ => {
+                    at = (at + 1) % nodes.len();
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            },
+            RefusalCode::Overloaded | RefusalCode::Stopped | RefusalCode::ShuttingDown => {
+                at = (at + 1) % nodes.len();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => panic!("unexpected refusal {refusal:?}"),
+        }
+    }
+}
+
+fn deposit(nodes: &[Runtime<Ledger>], key: &str, idem: u128, amount: u64) -> u64 {
+    let outcome = ask(nodes, |node| {
+        node.handle()
+            .command_once(key, IdemKey(idem), Command::Deposit(amount))
+            .wait()
+    });
+    match outcome {
+        Outcome::Accepted {
+            reply: Balance(balance),
+            ..
+        } => balance,
+        other => panic!("expected the deposit to be accepted, got {other:?}"),
+    }
+}
+
+fn balance(nodes: &[Runtime<Ledger>], key: &str) -> u64 {
+    let outcome = ask(nodes, |node| {
+        node.handle().query(key, Query::Balance).wait()
+    });
+    match outcome {
+        Outcome::Answer {
+            answer: Answer(balance),
+            ..
+        } => balance,
+        other => panic!("expected an answer, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let mut links = Vec::new();
+    let nodes: Vec<Runtime<Ledger>> = (0..3u16)
+        .map(|me| {
+            let tls = Arc::new(group.links(usize::from(me), ours.peer(me), LinkConfig::default()));
+            links.push(tls.clone());
+            let mut cfg = GroupConfig::new(11, me, 3);
+            cfg.new_group = true;
+            cfg.tune = quick;
+            Runtime::builder(Ledger)
+                .partitions(4)
+                .memory()
+                .group(cfg, tls)
+                .start()
+                .unwrap()
+        })
+        .collect();
+    let keys = ["erin", "frank", "gina", "hal", "ida", "jon"];
+    let mut sums = [0u64; 6];
+    for i in 0..60u64 {
+        let at = (i % 6) as usize;
+        sums[at] += i;
+        assert_eq!(deposit(&nodes, keys[at], u128::from(i) + 1, i), sums[at]);
+    }
+    for (key, sum) in keys.iter().zip(sums) {
+        assert_eq!(balance(&nodes, key), sum);
+    }
+    drop(nodes);
+    for tls in links {
+        let stats = tls.stats();
+        assert!(stats.sent > 0 && stats.received > 0, "{stats:?}");
+    }
+}
+
+fn peer_tls(
+    ca: &Authority,
+    me: u16,
+    names: &[&str],
+    identity: TlsSettings,
+) -> Result<PeerTls, ServerError> {
+    PeerTls::new(me, names, ca.der(), identity)
+}
+
+#[test]
+fn peer_tls_refuses_what_its_peers_would_refuse() {
+    let ours = Authority::new("ours");
+    let theirs = Authority::new("theirs");
+    // What it takes: a certificate from the group's authority for this
+    // replica's name, which may be an address.
+    let tls = peer_tls(&ours, 1, &NAMES, ours.issue(&[NAMES[1]])).unwrap();
+    assert_eq!(tls.me(), 1);
+    let by_address = ["10.0.0.1", "10.0.0.2"];
+    assert!(peer_tls(&ours, 0, &by_address, ours.issue(&["10.0.0.1"])).is_ok());
+
+    use rcgen::ExtendedKeyUsagePurpose::{ClientAuth, ServerAuth};
+    let refused = [
+        (
+            "for servers only",
+            ours.issue_with(&[NAMES[1]], |p| p.extended_key_usages = vec![ServerAuth]),
+        ),
+        (
+            "for clients only",
+            ours.issue_with(&[NAMES[1]], |p| p.extended_key_usages = vec![ClientAuth]),
+        ),
+        (
+            "that has expired",
+            ours.issue_with(&[NAMES[1]], |p| {
+                p.not_after = rcgen::date_time_ymd(2000, 1, 1);
+            }),
+        ),
+        ("from another authority", theirs.issue(&[NAMES[1]])),
+        ("for another replica", ours.issue(&[NAMES[2]])),
+        ("for two replicas", ours.issue(&[NAMES[1], NAMES[2]])),
+        (
+            "for every name in the domain",
+            ours.issue(&["*.group.test"]),
+        ),
+    ];
+    for (what, identity) in refused {
+        match peer_tls(&ours, 1, &NAMES, identity) {
+            Err(ServerError::Tls(_)) => {}
+            other => panic!("a certificate {what} gave {other:?}"),
+        }
+    }
+    // A group without an authority.
+    let no_authority = PeerTls::new(1, &NAMES, Vec::new(), ours.issue(&[NAMES[1]]));
+    assert!(
+        matches!(no_authority, Err(ServerError::Tls(_))),
+        "{no_authority:?}"
+    );
+    // Names that cannot tell the replicas apart, or leave one out.
+    let wrong: [(u16, &[&str]); 3] = [
+        (3, &NAMES),
+        (0, &[NAMES[0], NAMES[0]]),
+        (0, &[NAMES[0], "not a name!"]),
+    ];
+    for (me, names) in wrong {
+        match peer_tls(&ours, me, names, ours.issue(&[NAMES[0]])) {
+            Err(ServerError::Config(_)) => {}
+            other => panic!("replica {me} of {names:?} gave {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn peer_tls_is_read_from_pem_files() {
+    let ours = Authority::new("ours");
+    let dir = std::env::temp_dir().join(format!("zr-peer-pem-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (ca, cert, key) = (
+        dir.join("ca.pem"),
+        dir.join("node.pem"),
+        dir.join("node-key.pem"),
+    );
+    let (node_cert, node_key) = ours.make(&[NAMES[2]], |_| {});
+    std::fs::write(&ca, ours.cert.pem()).unwrap();
+    std::fs::write(&cert, node_cert.pem()).unwrap();
+    std::fs::write(&key, node_key.serialize_pem()).unwrap();
+    let tls = PeerTls::from_pem_files(2, &NAMES, &ca, &cert, &key).unwrap();
+    assert_eq!(tls.me(), 2);
+    // A file of the authority with no certificate in it, and one that is
+    // not there.
+    let missing = dir.join("missing.pem");
+    for authority in [&key, &missing] {
+        let got = PeerTls::from_pem_files(2, &NAMES, authority, &cert, &key);
+        assert!(matches!(got, Err(ServerError::Tls(_))), "{got:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -103,10 +103,26 @@
 //! out, is started with a list of one address and `GroupConfig::new(7, 0,
 //! 1)`.
 //!
-//! [`TcpLinks`] are plain TCP, neither encrypted nor authenticated, for a
-//! network the group trusts (DX0550); another transport can be given as
-//! [`PeerLinks`]. A replica of a group cannot use a blob store yet
-//! (DX0556), and a group keeps its whole log (DX0554).
+//! [`TcpLinks`] as made here are plain TCP, neither encrypted nor
+//! authenticated, for a network the group trusts (DX0550). On a network it
+//! does not trust, run the group over `zero-rs-server`'s `TlsLinks`: the same
+//! links, each connection over TLS that proves both ends (DX0590). Every
+//! node then holds a certificate and key from the group's own certificate
+//! authority, and trusts that authority alone. The certificate names the
+//! node's replica, one name in a list of the replicas' names that every
+//! node is given, so a peer can only speak as the replica its certificate
+//! names (DX0591, DX0592). Only the links change:
+//!
+//! ```text
+//! let names = ["node-0.ledger.internal", "node-1.ledger.internal", "node-2.ledger.internal"];
+//! let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
+//! let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
+//! ```
+//!
+//! `zero-rs-server` documents them. Another transport can be given as
+//! [`PeerLinks`], or as a [`LinkSecurity`] that sets up the connections of
+//! [`TcpLinks`]. A replica of a group cannot use a blob store yet (DX0556),
+//! and a group keeps its whole log (DX0554).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -132,7 +148,7 @@ pub use config::RuntimeConfig;
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
 pub use group::GroupConfig;
-pub use links::{Inbound, LinkConfig, LinkStats, PeerLinks, TcpLinks};
+pub use links::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLinks, TcpLinks};
 pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use shared::Sleeps;
 pub use slot::Call;
