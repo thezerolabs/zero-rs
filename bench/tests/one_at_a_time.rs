@@ -10,7 +10,7 @@
 use std::process::Command;
 use std::time::Duration;
 
-use zero_rs_bench::{LocalGroup, closed_loop, group_loop};
+use zero_rs_bench::{Load, LocalGroup, closed_loop, group_loop};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
 
@@ -22,7 +22,8 @@ fn the_mean_latency_of_one_caller_at_a_time_times_its_rate_is_at_most_one() {
         .start()
         .expect("the runtime did not start");
     let handle = runtime.handle();
-    let report = closed_loop(&handle, 1, 1, 100, Duration::from_millis(500));
+    let load = Load::deposits(100);
+    let report = closed_loop(&handle, 1, 1, &load, Duration::from_millis(500));
     let product = report.on_their_way();
     println!("closed, 1 x 1: mean latency x rate = {product:.3}\n{report}");
     assert!(report.ops > 0 && report.failed == 0, "{report}");
@@ -33,7 +34,7 @@ fn the_mean_latency_of_one_caller_at_a_time_times_its_rate_is_at_most_one() {
 
     // Callers that keep more on their way show more, and never more than
     // they keep.
-    let report = closed_loop(&handle, 2, 4, 100, Duration::from_millis(200));
+    let report = closed_loop(&handle, 2, 4, &load, Duration::from_millis(200));
     let product = report.on_their_way();
     println!("closed, 2 x 4: mean latency x rate = {product:.3}\n{report}");
     assert_eq!(report.at_most, Some(8));
@@ -45,7 +46,7 @@ fn the_mean_latency_of_one_caller_at_a_time_times_its_rate_is_at_most_one() {
     group
         .wait_ready(Duration::from_secs(30))
         .expect("the group became ready");
-    let report = group_loop(&group, 1, 1, 100, Duration::from_millis(500));
+    let report = group_loop(&group, 1, 1, &load, Duration::from_millis(500));
     let product = report.on_their_way();
     println!("cluster, 1 x 1: mean latency x rate = {product:.3}\n{report}");
     assert!(report.ops > report.failed, "{report}");

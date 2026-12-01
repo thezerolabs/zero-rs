@@ -15,9 +15,9 @@ use zr_runtime::{
     DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, Runtime, TcpLinks,
 };
 use zr_testkit::Ledger;
-use zr_testkit::ledger::{Command, Query};
+use zr_testkit::ledger::Query;
 
-use crate::{KeyBuf, Report, keep_on_their_way, on_their_way_at_most};
+use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way, on_their_way_at_most};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -135,6 +135,29 @@ impl LocalGroup {
         Ok(primaries)
     }
 
+    /// The node the commands of `partition` go to now.
+    pub(crate) fn route(&self, partition: usize) -> usize {
+        self.routes[partition].load(Ordering::Relaxed)
+    }
+
+    /// The handle of the node that the commands for `key` go to now: the
+    /// primary of the key's partition, once [`LocalGroup::wait_ready`] has
+    /// found it. A subscription is made there.
+    pub fn handle_for(&self, key: &[u8]) -> &Handle<Ledger> {
+        let partition = self.handles[0].partition_of(key) as usize;
+        &self.handles[self.route(partition)]
+    }
+
+    /// What the engines of the group have counted so far: for each
+    /// partition, the engine of the node its commands go to now.
+    pub fn counted(&self) -> Counted {
+        let mut sum = Counted::default();
+        for partition in 0..self.routes.len() {
+            sum.add(&self.handles[self.route(partition)], partition as u32);
+        }
+        sum
+    }
+
     /// What the links of the three nodes did, added up.
     pub fn link_stats(&self) -> LinkStats {
         let mut sum = LinkStats::default();
@@ -170,11 +193,28 @@ fn next_node(node: usize, leader: Option<u16>) -> usize {
     }
 }
 
-/// Keeps `depth` commands on their way from each of `threads` threads for
-/// `duration`, as [`closed_loop`](crate::closed_loop) does, against a
-/// group: callers in this process send each command to the node that is
-/// the primary of its partition, which commits it once a majority of the
-/// group has it on its disk or, without directories, in its memory.
+/// After a `NotLeader` refusal from `node` for a command of `partition`,
+/// sends the partition's commands to the node the refusal names, or to the
+/// next when it names none. Only the first to hear it moves the partition
+/// on.
+fn hear(routes: &[AtomicUsize], partition: usize, node: usize, outcome: &Outcome<Ledger>) {
+    if let Outcome::Refused(refusal) = outcome
+        && refusal.code == RefusalCode::NotLeader
+    {
+        let _ = routes[partition].compare_exchange(
+            node,
+            next_node(node, refusal.leader),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+/// Keeps `depth` commands of `load` on their way from each of `threads`
+/// threads for `duration`, as [`closed_loop`](crate::closed_loop) does,
+/// against a group: callers in this process send each command to the node
+/// that is the primary of its partition, which commits it once a majority
+/// of the group has it on its disk or, without directories, in its memory.
 ///
 /// A command refused with `NotLeader` counts as failed, and sends the
 /// partition's next commands to the node the refusal names, or to the
@@ -185,9 +225,10 @@ pub fn group_loop(
     group: &LocalGroup,
     threads: usize,
     depth: usize,
-    keys: u64,
+    load: &Load,
     duration: Duration,
 ) -> Report {
+    let load = *load;
     let started = Instant::now();
     let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
@@ -196,31 +237,19 @@ pub fn group_loop(
             let routes = group.routes.clone();
             std::thread::spawn(move || {
                 let mut next = t as u64 * 1_000_003;
+                let mut idem = load.idem_keys();
                 keep_on_their_way(
                     depth,
                     deadline,
                     || {
                         next += 1;
-                        let key = KeyBuf::new(next, keys);
+                        let key = KeyBuf::new(next, load.keys);
                         let partition = handles[0].partition_of(key.as_bytes()) as usize;
                         let node = routes[partition].load(Ordering::Relaxed);
-                        let call = handles[node].command(key.as_bytes(), Command::Deposit(1));
+                        let call = load.send(&handles[node], &key, &mut idem);
                         ((partition, node), call)
                     },
-                    |(partition, node), outcome| {
-                        if let Outcome::Refused(refusal) = outcome
-                            && refusal.code == RefusalCode::NotLeader
-                        {
-                            // Only the first of the threads to hear it moves
-                            // the partition on.
-                            let _ = routes[partition].compare_exchange(
-                                node,
-                                next_node(node, refusal.leader),
-                                Ordering::Relaxed,
-                                Ordering::Relaxed,
-                            );
-                        }
-                    },
+                    |(partition, node), outcome| hear(&routes, partition, node, outcome),
                 )
             })
         })
@@ -228,7 +257,7 @@ pub fn group_loop(
     let mut report = Report {
         name: format!(
             "cluster: a group of {REPLICAS} on the loopback interface, {threads} threads x \
-             {depth} on their way, {keys} keys"
+             {depth} on their way, {load}"
         ),
         ops: 0,
         failed: 0,

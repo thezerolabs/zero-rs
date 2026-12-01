@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use zero_rs_bench::open_loop;
+use zero_rs_bench::{Load, open_loop};
 use zr_runtime::{Outcome, Runtime};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Answer, Query};
@@ -19,7 +19,8 @@ fn every_command_is_sent_once_however_many_threads_send() {
         let handle = runtime.handle();
         // 2,000 a second for half a second: commands 1 to 1,000, each a
         // deposit of 1 on account `k{n % 7}`.
-        let report = open_loop(&handle, 2_000, 7, Duration::from_millis(500), senders);
+        let load = Load::deposits(7);
+        let report = open_loop(&handle, 2_000, &load, Duration::from_millis(500), senders);
         assert_eq!(report.ops, 1_000, "{senders} threads");
         assert_eq!(report.failed, 0, "{senders} threads");
         for account in 0..7u64 {

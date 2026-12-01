@@ -6,6 +6,7 @@ use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
+use zr_core::IdemKey;
 use zr_gateway::{ConnEvent, Connection, Read, StreamId, StreamKind};
 use zr_h3::{frame, qpack, varint};
 use zr_transport::{QuicConfig, QuicEndpoint, QuicHandle, insecure_client_config};
@@ -172,22 +173,31 @@ impl H3Client {
     }
 
     /// Sends a POST to `path` with `body` and waits for the whole response.
-    /// Returns its status.
-    pub(crate) fn post(&mut self, path: &str, body: &[u8]) -> io::Result<u16> {
+    /// Returns its status. With `idem`, the request carries that
+    /// idempotency key in its `idempotency-key` field, as 32 hex digits,
+    /// which the server takes for the key itself.
+    pub(crate) fn post(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        idem: Option<IdemKey>,
+    ) -> io::Result<u16> {
         let stream = self
             .conn()?
             .open(StreamKind::Bi)
             .map_err(|_| failed("no stream"))?;
+        let idem = idem.map(|idem| format!("{:032x}", idem.0));
+        let mut lines: Vec<(&[u8], &[u8])> = vec![
+            (&b":method"[..], &b"POST"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost"),
+            (b":path", path.as_bytes()),
+        ];
+        if let Some(idem) = &idem {
+            lines.push((&b"idempotency-key"[..], idem.as_bytes()));
+        }
         let mut fields = Vec::new();
-        qpack::encode_field_section(
-            [
-                (&b":method"[..], &b"POST"[..]),
-                (b":scheme", b"https"),
-                (b":authority", b"localhost"),
-                (b":path", path.as_bytes()),
-            ],
-            &mut fields,
-        );
+        qpack::encode_field_section(lines, &mut fields);
         let mut out = Vec::new();
         frame::encode_frame(frame::HEADERS, &fields, &mut out);
         frame::encode_frame(frame::DATA, body, &mut out);

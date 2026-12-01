@@ -5,7 +5,7 @@
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use zero_rs_bench::{LocalGroup, group_loop};
+use zero_rs_bench::{Load, LocalGroup, group_loop};
 use zr_runtime::Outcome;
 use zr_testkit::ledger::{Answer, Query};
 
@@ -21,7 +21,8 @@ fn every_command_the_group_accepted_was_carried_out_once() {
     let (mut accepted, mut unknown) = (0, 0);
     for (threads, depth) in [(1, 1), (2, 8), (3, 64)] {
         let run = format!("{threads} x {depth}");
-        let report = group_loop(&group, threads, depth, KEYS, Duration::from_millis(200));
+        let load = Load::deposits(KEYS);
+        let report = group_loop(&group, threads, depth, &load, Duration::from_millis(200));
         assert!(report.ops > report.failed, "{run}: {report}");
         // A command refused because its primary stepped down may or may not
         // have been carried out; nothing else is refused.

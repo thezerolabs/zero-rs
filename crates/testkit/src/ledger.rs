@@ -6,10 +6,11 @@
 //! to subscribers, snapshots, and the text encodings a gateway needs.
 //!
 //! Over a gateway the commands are `deposit`, `withdraw`, `touch`, `remind`,
-//! `forget` and `pad`, and the queries are `balance`, `total` and `reminded`.
-//! Bodies are plain text: an amount for `deposit` and `withdraw`,
-//! `<id> <milliseconds> <note>` for `remind`, an id for `forget`, a size for
-//! `pad`. Replies and answers are a number in text.
+//! `forget`, `pad` and `memo`, and the queries are `balance`, `total` and
+//! `reminded`. Bodies are plain text: an amount for `deposit` and
+//! `withdraw`, `<id> <milliseconds> <note>` for `remind`, an id for
+//! `forget`, a size for `pad`. The body of `memo` is the bytes it carries,
+//! whatever they are. Replies and answers are a number in text.
 
 use std::collections::BTreeMap;
 
@@ -57,6 +58,10 @@ pub enum Command {
     },
     /// Records one fact of this many bytes. For testing size limits.
     Pad(usize),
+    /// Adds 1 to the account and records the bytes it carries beside the
+    /// deposit, as padding. For loads whose commands carry a payload from
+    /// the caller to the log.
+    Memo(Vec<u8>),
 }
 
 /// What happened in a [`Ledger`].
@@ -250,6 +255,14 @@ impl App for Ledger {
                 facts.push(Fact::Padded(vec![0xAB; *len]));
                 Ok(Balance(balance))
             }
+            Command::Memo(bytes) => {
+                let Some(after) = balance.checked_add(1) else {
+                    return Err(Rejection::Refused("the balance would overflow".into()));
+                };
+                facts.push(Fact::Deposited(1));
+                facts.push(Fact::Padded(bytes.clone()));
+                Ok(Balance(after))
+            }
         }
     }
 
@@ -421,6 +434,7 @@ impl App for Ledger {
                 id: number(payload)?,
             },
             "pad" => Command::Pad(number(payload)? as usize),
+            "memo" => Command::Memo(payload.to_vec()),
             "remind" => {
                 let mut parts = payload.splitn(3, |b| *b == b' ');
                 let id = number(parts.next().unwrap_or_default())?;
@@ -604,6 +618,53 @@ mod tests {
             3,
             "an account is opened by its first fact, even a withdrawal of nothing"
         );
+    }
+
+    #[test]
+    fn a_memo_is_a_deposit_of_one_that_records_the_bytes_it_carries() {
+        let mut state = Ledger.init(0);
+        let mut facts = Vec::new();
+        let memo = Ledger.decode_command("memo", &[7, 0, 0xAB]).unwrap();
+        assert_eq!(memo, Command::Memo(vec![7, 0, 0xAB]));
+        assert_eq!(
+            Ledger.decide(&state, &memo, &ctx(b"a"), &mut facts),
+            Ok(Balance(1))
+        );
+        assert_eq!(facts, [Fact::Deposited(1), Fact::Padded(vec![7, 0, 0xAB])]);
+        // A subscriber to the account is told of the deposit alone.
+        let published: Vec<Vec<u8>> = facts
+            .iter()
+            .filter_map(|fact| {
+                let mut out = Vec::new();
+                Ledger.publish(fact, &mut out).then_some(out)
+            })
+            .collect();
+        assert_eq!(published, [b"deposited 1".to_vec()]);
+        let mut timers = NoTimers;
+        for fact in facts.drain(..) {
+            let mut actx = ApplyCtx {
+                lsn: Lsn(1),
+                at: Timestamp(1000),
+                key: b"a",
+                replay: false,
+                timers: &mut timers,
+            };
+            Ledger.apply(&mut state, &fact, &mut actx);
+        }
+        assert_eq!((state.balance(b"a"), state.padded), (1, 3));
+        // A memo of nothing is still a deposit, and one that would overflow
+        // the balance is rejected as a deposit is.
+        assert_eq!(
+            Ledger.decode_command("memo", b"").unwrap(),
+            Command::Memo(vec![])
+        );
+        state.accounts.insert(b"full".to_vec(), u64::MAX);
+        assert!(
+            Ledger
+                .decide(&state, &memo, &ctx(b"full"), &mut facts)
+                .is_err()
+        );
+        assert!(facts.is_empty());
     }
 
     #[test]

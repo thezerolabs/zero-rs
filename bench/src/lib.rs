@@ -25,12 +25,17 @@
 //! whether the clock covers the whole of each call (DX10002).
 //!
 //! Every command is a deposit of 1 into the sample ledger, spread over
-//! `keys` keys.
+//! `keys` keys, unless the run's [`Load`] says otherwise: it can give each
+//! command a payload and an idempotency key, and [`Listeners`] subscribes
+//! to the keys. Left alone, the load is the one every figure from before
+//! there was a choice was measured with (DX10004).
 
 #![forbid(unsafe_code)]
 
 mod cluster;
 mod h3;
+mod load;
+mod options;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -40,12 +45,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
-use zr_client::{Client, Message, Reply, RequestId};
+use zr_client::{Client, Reply, RequestId};
 use zr_runtime::{Call, Handle, Outcome};
 use zr_testkit::Ledger;
-use zr_testkit::ledger::Command;
+
+use load::IdemKeys;
 
 pub use cluster::{LocalGroup, REPLICAS, group_loop};
+pub use load::{Counted, Listeners, Load};
+pub use options::Options;
 
 /// What one run measured.
 pub struct Report {
@@ -117,13 +125,14 @@ impl fmt::Display for Report {
         writeln!(f)?;
         writeln!(
             f,
-            "  latency µs: min {:.1}  p50 {:.1}  p90 {:.1}  p99 {:.1}  p99.9 {:.1}  max {:.1}  \
-             mean {:.1}  samples {}",
+            "  latency µs: min {:.1}  p50 {:.1}  p90 {:.1}  p99 {:.1}  p99.9 {:.1}  p99.99 {:.1}  \
+             max {:.1}  mean {:.1}  samples {}",
             micros(h.min()),
             micros(h.quantile(0.5)),
             micros(h.quantile(0.9)),
             micros(h.quantile(0.99)),
             micros(h.quantile(0.999)),
+            micros(h.quantile(0.9999)),
             micros(h.max()),
             h.mean() / 1000.0,
             h.count(),
@@ -244,15 +253,16 @@ fn on_their_way_at_most(callers: usize, depth: usize) -> u64 {
     callers.max(1) as u64 * depth.max(1) as u64
 }
 
-/// Keeps `depth` commands on their way from each of `threads` threads for
-/// `duration`.
+/// Keeps `depth` commands of `load` on their way from each of `threads`
+/// threads for `duration`.
 pub fn closed_loop(
     handle: &Handle<Ledger>,
     threads: usize,
     depth: usize,
-    keys: u64,
+    load: &Load,
     duration: Duration,
 ) -> Report {
+    let load = *load;
     let started = Instant::now();
     let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
@@ -260,13 +270,14 @@ pub fn closed_loop(
             let handle = handle.clone();
             std::thread::spawn(move || {
                 let mut next = t as u64 * 1_000_003;
+                let mut idem = load.idem_keys();
                 keep_on_their_way(
                     depth,
                     deadline,
                     || {
                         next += 1;
-                        let key = KeyBuf::new(next, keys);
-                        ((), handle.command(key.as_bytes(), Command::Deposit(1)))
+                        let key = KeyBuf::new(next, load.keys);
+                        ((), load.send(&handle, &key, &mut idem))
                     },
                     |(), _| {},
                 )
@@ -274,7 +285,7 @@ pub fn closed_loop(
         })
         .collect();
     let mut report = Report {
-        name: format!("closed loop: {threads} threads x {depth} on their way, {keys} keys"),
+        name: format!("closed loop: {threads} threads x {depth} on their way, {load}"),
         ops: 0,
         failed: 0,
         refused: BTreeMap::new(),
@@ -306,23 +317,26 @@ const WARM_AFTER_KEYS: Duration = Duration::from_millis(500);
 /// Once made, it allocates nothing of its own: its queue is made at once,
 /// its keys are written on the stack, and it keeps no latencies. So once
 /// [`Caller::warm_up`] has run on the thread that counts, a count taken
-/// around [`Caller::run`] is the runtime's alone.
+/// around [`Caller::run`] is the runtime's alone. A load with a payload is
+/// the exception: each command's payload is an allocation of the caller's.
 pub struct Caller {
     handle: Handle<Ledger>,
     depth: usize,
-    keys: u64,
+    load: Load,
+    idem: IdemKeys,
     next: u64,
     waiting: VecDeque<Call<Outcome<Ledger>>>,
 }
 
 impl Caller {
-    /// A caller of deposits spread over `keys` keys.
-    pub fn new(handle: &Handle<Ledger>, depth: usize, keys: u64) -> Caller {
+    /// A caller of the commands of `load`.
+    pub fn new(handle: &Handle<Ledger>, depth: usize, load: &Load) -> Caller {
         let depth = depth.max(1);
         Caller {
             handle: handle.clone(),
             depth,
-            keys,
+            load: *load,
+            idem: load.idem_keys(),
             next: 0,
             waiting: VecDeque::with_capacity(depth),
         }
@@ -334,7 +348,7 @@ impl Caller {
     /// buffer has grown to what the load needs. With many keys on a slow
     /// disk, this takes a while.
     pub fn warm_up(&mut self) {
-        self.send(self.keys, None);
+        self.send(self.load.keys, None);
         self.send(u64::MAX, Some(Instant::now() + WARM_AFTER_KEYS));
     }
 
@@ -355,8 +369,8 @@ impl Caller {
                 && until.is_none_or(|until| Instant::now() < until)
             {
                 self.next += 1;
-                let key = KeyBuf::new(self.next, self.keys);
-                let call = self.handle.command(key.as_bytes(), Command::Deposit(1));
+                let key = KeyBuf::new(self.next, self.load.keys);
+                let call = self.load.send(&self.handle, &key, &mut self.idem);
                 self.waiting.push_back(call);
                 sent += 1;
             }
@@ -370,8 +384,8 @@ impl Caller {
     }
 }
 
-/// Sends `rate` commands a second for `duration`, measuring each from when
-/// it was due.
+/// Sends `rate` commands of `load` a second for `duration`, measuring each
+/// from when it was due.
 ///
 /// The commands are dealt in turn to `senders` threads, each of which sends
 /// its share when it is due and takes the answers to it. One thread cannot
@@ -380,10 +394,11 @@ impl Caller {
 pub fn open_loop(
     handle: &Handle<Ledger>,
     rate: u64,
-    keys: u64,
+    load: &Load,
     duration: Duration,
     senders: usize,
 ) -> Report {
+    let load = *load;
     let senders = senders.max(1);
     let started = Instant::now();
     let shares: Vec<Share> = std::thread::scope(|scope| {
@@ -392,7 +407,7 @@ pub fn open_loop(
                 let handle = handle.clone();
                 let plan = Plan {
                     rate,
-                    keys,
+                    load,
                     started,
                     deadline: started + duration,
                     first: first as u64,
@@ -408,9 +423,9 @@ pub fn open_loop(
     });
     let mut report = Report {
         name: if senders == 1 {
-            format!("open loop: {rate}/s, {keys} keys")
+            format!("open loop: {rate}/s, {load}")
         } else {
-            format!("open loop: {rate}/s from {senders} threads, {keys} keys")
+            format!("open loop: {rate}/s from {senders} threads, {load}")
         },
         ops: 0,
         failed: 0,
@@ -437,7 +452,7 @@ pub fn open_loop(
 #[derive(Clone, Copy)]
 struct Plan {
     rate: u64,
-    keys: u64,
+    load: Load,
     started: Instant,
     deadline: Instant,
     first: u64,
@@ -482,15 +497,16 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
             tally(&outcome, &mut refused);
         }
     };
+    let mut idem = plan.load.idem_keys();
     let mut next = plan.first;
     let mut due = due_at(next);
     loop {
         let now = Instant::now();
         while due <= now && due < plan.deadline {
             // Numbered from 1, as the single sender numbered them.
-            let key = KeyBuf::new(next + 1, plan.keys);
+            let key = KeyBuf::new(next + 1, plan.load.keys);
             let partition = handle.partition_of(key.as_bytes()) as usize;
-            let call = handle.command(key.as_bytes(), Command::Deposit(1));
+            let call = plan.load.send(handle, &key, &mut idem);
             if call.is_ready() {
                 finish(due, call);
             } else {
@@ -522,8 +538,8 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 }
 
 /// Runs `clients` native-protocol connections against `addr` for
-/// `duration`, each keeping `depth` commands on their way, and never less
-/// than one.
+/// `duration`, each keeping `depth` commands of `load` on their way, and
+/// never less than one.
 ///
 /// With `batch` 0, each command goes in a frame of its own. Otherwise the
 /// commands go `batch` to a frame, as one batch, and a client sends a batch
@@ -542,11 +558,12 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 pub fn network(
     addr: SocketAddr,
     clients: usize,
-    keys: u64,
+    load: &Load,
     duration: Duration,
     depth: usize,
     batch: usize,
 ) -> Report {
+    let load = *load;
     let depth = depth.max(1);
     let batch = batch.min(depth);
     let started = Instant::now();
@@ -558,23 +575,21 @@ pub fn network(
             let first = c as u64 * 1_000_003;
             std::thread::spawn(move || {
                 if depth == 1 && batch == 0 {
-                    one_at_a_time(addr, first, keys, deadline, &stop)
+                    one_at_a_time(addr, first, load, deadline, &stop)
                 } else {
-                    pipelined(addr, first, keys, deadline, &stop, depth, batch)
+                    pipelined(addr, first, load, deadline, &stop, depth, batch)
                 }
             })
         })
         .collect();
     let name = if depth == 1 && batch == 0 {
-        format!("network: {clients} native clients, one command each on its way, {keys} keys")
+        format!("network: {clients} native clients, one command each on its way, {load}")
     } else if batch == 0 {
-        format!(
-            "network: {clients} native clients, {depth} commands each on their way, {keys} keys"
-        )
+        format!("network: {clients} native clients, {depth} commands each on their way, {load}")
     } else {
         format!(
             "network: {clients} native clients, {depth} commands each on their way \
-             in batches of {batch}, {keys} keys"
+             in batches of {batch}, {load}"
         )
     };
     let mut report = Report {
@@ -604,12 +619,13 @@ pub fn network(
 fn one_at_a_time(
     addr: SocketAddr,
     mut next: u64,
-    keys: u64,
+    load: Load,
     deadline: Instant,
     stop: &AtomicBool,
 ) -> ClientShare {
     let mut latency = Histogram::new();
     let (mut ops, mut failed) = (0u64, 0u64);
+    let mut idem = load.idem_keys();
     let mut client = Client::connect(addr).expect("could not connect");
     client
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -617,8 +633,8 @@ fn one_at_a_time(
     while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
         next += 1;
         let sent = Instant::now();
-        let key = KeyBuf::new(next, keys).as_str().to_owned();
-        let reply = client.command("deposit", key, "1");
+        let message = load.message(&KeyBuf::new(next, load.keys), &mut idem);
+        let reply = client.call(message);
         latency.record(sent.elapsed().as_nanos() as u64);
         ops += 1;
         match reply {
@@ -638,7 +654,7 @@ fn one_at_a_time(
 fn pipelined(
     addr: SocketAddr,
     mut next: u64,
-    keys: u64,
+    load: Load,
     deadline: Instant,
     stop: &AtomicBool,
     depth: usize,
@@ -655,10 +671,8 @@ fn pipelined(
     // a reply.
     client.set_autoflush(false);
     let mut pipeline = client.pipeline(depth);
-    let command = |n: u64| {
-        let key = KeyBuf::new(n, keys).as_str().to_owned();
-        Message::command(0, "deposit", key, "1")
-    };
+    let mut idem = load.idem_keys();
+    let mut command = |n: u64| load.message(&KeyBuf::new(n, load.keys), &mut idem);
     // When each command on its way was handed to the client.
     let mut sent: HashMap<RequestId, Instant> = HashMap::with_capacity(depth);
     let mut messages = Vec::with_capacity(batch);
@@ -720,10 +734,12 @@ fn pipelined(
 }
 
 /// Runs `clients` HTTP/3 connections against `addr`, each with one request
-/// on its way, for `duration`. Each request is a deposit, sent as a POST.
-/// The server must take the name `localhost`; its certificate is not
-/// checked.
-pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Report {
+/// on its way, for `duration`. Each request is a command of `load`, sent as
+/// a POST, with its idempotency key, where it has one, in the
+/// `idempotency-key` field. The server must take the name `localhost`; its
+/// certificate is not checked.
+pub fn h3(addr: SocketAddr, clients: usize, load: &Load, duration: Duration) -> Report {
+    let load = *load;
     let started = Instant::now();
     let deadline = started + duration;
     let workers: Vec<_> = (0..clients.max(1))
@@ -734,11 +750,17 @@ pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Re
                 let mut client =
                     h3::H3Client::connect(addr, c as u8).expect("could not connect over HTTP/3");
                 let mut next = c as u64 * 1_000_003;
+                let mut idem = load.idem_keys();
+                let body = load.body();
                 while Instant::now() < deadline {
                     next += 1;
-                    let path = format!("/c/deposit?key={}", KeyBuf::new(next, keys).as_str());
+                    let path = format!(
+                        "/c/{}?key={}",
+                        load.name(),
+                        KeyBuf::new(next, load.keys).as_str()
+                    );
                     let sent = Instant::now();
-                    let status = client.post(&path, b"1");
+                    let status = client.post(&path, &body, idem.next_key());
                     latency.record(sent.elapsed().as_nanos() as u64);
                     ops += 1;
                     match status {
@@ -755,7 +777,7 @@ pub fn h3(addr: SocketAddr, clients: usize, keys: u64, duration: Duration) -> Re
         })
         .collect();
     let mut report = Report {
-        name: format!("h3: {clients} HTTP/3 clients, one request each on its way, {keys} keys"),
+        name: format!("h3: {clients} HTTP/3 clients, one request each on its way, {load}"),
         ops: 0,
         failed: 0,
         refused: BTreeMap::new(),
@@ -821,6 +843,18 @@ impl Args {
         }
     }
 
+    /// Panics if an option was given that is not one of `known`, so that a
+    /// mistyped option is not taken for one left out.
+    pub fn only(&self, known: &[&str]) {
+        for (name, _) in &self.pairs {
+            assert!(
+                known.contains(&name.as_str()),
+                "--{name}: no such option; the options are --{}",
+                known.join(", --")
+            );
+        }
+    }
+
     /// Whether `--name` is `on`, or `default` when it is not given. Panics
     /// on any other value, so that a mistyped option does not run another
     /// benchmark than the one asked for.
@@ -838,7 +872,7 @@ impl Args {
 mod tests {
     use super::*;
     use zr_runtime::Runtime;
-    use zr_testkit::ledger::{Answer, Query};
+    use zr_testkit::ledger::{Answer, Command, Query};
 
     #[test]
     fn a_key_is_k_and_its_number_below_the_count_of_keys() {
@@ -887,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_prints_the_mean_and_the_number_of_latencies_beside_the_percentiles() {
+    fn a_report_prints_the_mean_and_the_number_of_latencies_beside_the_percentiles_up_to_p9999() {
         // Each value is the largest of its bucket, so that every percentile
         // is exact.
         let mut latency = Histogram::new();
@@ -915,8 +949,8 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "a run\n  100000 commands in 1.00 s: 100000/s, 0 failed\n  latency µs: min 1.0  p50 \
-             1.0  p90 2.0  p99 4.1  p99.9 8.2  max 32.8  mean 1.6  samples 100000\n  mean \
-             latency x rate: 0.156 commands on their way at a time, of at most 1"
+             1.0  p90 2.0  p99 4.1  p99.9 8.2  p99.99 16.4  max 32.8  mean 1.6  samples 100000\n  \
+             mean latency x rate: 0.156 commands on their way at a time, of at most 1"
         );
         // 100,000 commands a second that took 1,560.3952 ns each.
         assert!((report.on_their_way() - 0.156_039_52).abs() < 1e-9);
@@ -980,7 +1014,7 @@ mod tests {
             .start()
             .expect("the runtime starts");
         let handle = runtime.handle();
-        let mut caller = Caller::new(&handle, 8, 50);
+        let mut caller = Caller::new(&handle, 8, &Load::deposits(50));
         assert_eq!(caller.send(50, None), (50, 0));
         for k in 0..50 {
             assert_eq!(balance(&handle, &format!("k{k}")), 1, "k{k}");
