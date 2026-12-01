@@ -734,4 +734,49 @@ mod tests {
         assert_eq!(store.latest().unwrap(), Some((Lsn(1), b"one".to_vec())));
         assert_eq!(names(&dir), vec![snapshot_name(1)]);
     }
+
+    /// Saves at 10, then at 20 with the directory sync of that save
+    /// failing, and opens the store again in a new process on a machine
+    /// that stayed up: the cache still shows the file at 20, and nothing
+    /// says whether the disk has its name.
+    fn opened_again_after_a_failed_directory_sync(seed: u64) -> (SimDisk, FileSnapshotStore) {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        disk.fail_next_dir_syncs_in("s", 1);
+        assert!(matches!(
+            store.save(Lsn(20), b"twenty"),
+            Err(StoreError::Io(_))
+        ));
+        assert!(store.is_failed());
+        assert_eq!(disk.stats().failed_dir_syncs, 1);
+        drop(store);
+        disk.crash_process();
+        let store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+        (disk, store)
+    }
+
+    #[test]
+    fn a_snapshot_whose_directory_sync_failed_is_not_held_after_the_store_is_opened_again() {
+        for seed in 0..50 {
+            let (_, store) = opened_again_after_a_failed_directory_sync(seed);
+            assert_eq!(store.held(), vec![Lsn(10)], "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn what_latest_returns_after_a_failed_directory_sync_is_there_after_a_crash() {
+        for seed in 0..50 {
+            let (disk, mut store) = opened_again_after_a_failed_directory_sync(seed);
+            // The file reads back whole, so the store may start from it.
+            // Whoever starts from it lets the log go behind it later.
+            let found = store.latest().unwrap();
+            assert_eq!(found, Some((Lsn(20), b"twenty".to_vec())), "seed {seed}");
+            assert_eq!(store.held(), vec![Lsn(10), Lsn(20)], "seed {seed}");
+            drop(store);
+            disk.crash();
+            let mut store = FileSnapshotStore::new(disk.dir("s")).unwrap();
+            assert_eq!(store.latest().unwrap(), found, "seed {seed}");
+        }
+    }
 }
