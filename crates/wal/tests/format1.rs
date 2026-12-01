@@ -543,13 +543,13 @@ fn old_batch(first: u64, count: u32, body: &[u8], body_crc: u32) -> Vec<u8> {
 
 #[test]
 fn no_record_takes_the_last_position_there_is() {
-    // Found by fuzzing, from an input of 23 bytes: a segment holding only
-    // its header, then one that starts at the last position there is and
-    // holds a batch that a crash cut short. The log opened, took a batch at
-    // that position, and the next open overflowed adding up the position
-    // after it.
+    // Found by fuzzing, from an input of 23 bytes: a segment that starts at
+    // the last position there is and holds a batch that a crash cut short.
+    // The log opened, took a batch at that position, and the next open
+    // overflowed adding up the position after it. The input put a segment
+    // holding only its header before that one, which is damage of its own
+    // now (see the end).
     let (disk, clock) = sim(9);
-    put(&disk, &name(1), &old_segment(1, 1));
     let mut second = old_segment(2, u64::MAX);
     let body = body_of(&[Vec::new()]);
     let torn = old_batch(0x0001_0200_0030_6e05, 1, &body, crc32c(&body) ^ 1);
@@ -587,4 +587,107 @@ fn no_record_takes_the_last_position_there_is() {
             wal.last()
         ),
     }
+
+    // As the input had it, after a segment that starts at 1 and holds only
+    // its header, the log does not open: that segment ends before the next
+    // starts (DX0878).
+    let (disk, _) = sim(9);
+    put(&disk, &name(1), &old_segment(1, 1));
+    put(&disk, &name(2), &second);
+    match open(&disk) {
+        Err(LogError::Corrupt { detail, .. }) => assert!(detail.contains("segment 1"), "{detail}"),
+        Err(e) => panic!("{e}"),
+        Ok(wal) => panic!("a log with positions missing opened, up to {}", wal.last()),
+    }
+}
+
+/// A segment of format 1 with sequence number `seq` whose first record is
+/// at `first`, holding batches of the records given, each batch's records
+/// from the position after the batch before.
+fn old_segment_with(seq: u64, first: u64, batches: &[&[&[u8]]]) -> Vec<u8> {
+    let mut b = old_segment(seq, first);
+    let mut at = 64;
+    let mut next = first;
+    for records in batches {
+        let records: Vec<Vec<u8>> = records.iter().map(|r| r.to_vec()).collect();
+        let body = body_of(&records);
+        let batch = old_batch(next, records.len() as u32, &body, crc32c(&body));
+        b[at..at + batch.len()].copy_from_slice(&batch);
+        at += batch.len();
+        next += records.len() as u64;
+    }
+    b
+}
+
+#[test]
+fn a_segment_before_the_last_that_runs_past_where_the_last_starts_is_reported() {
+    // Found by fuzzing, from an input of 49 bytes: segment 2 holds records 1
+    // to 3, and segment 3, the last, says it starts at 3 and holds nothing
+    // but a batch that a crash cut short. The log opened ending at 2, and
+    // its replay went on to 3, past the end.
+    let (disk, _) = sim(10);
+    let second = old_segment_with(2, 1, &[&[b"olol="], &[b"", b""]]);
+    put(&disk, &name(2), &second);
+    let mut third = old_segment(3, 3);
+    let body = body_of(&[Vec::new(), b"o".to_vec()]);
+    let torn = old_batch(3, 2, &body, crc32c(&body) ^ 1);
+    third[64..64 + torn.len()].copy_from_slice(&torn);
+    put(&disk, &name(3), &third);
+    match open(&disk) {
+        Err(LogError::Corrupt { detail, .. }) => {
+            assert!(detail.contains("runs past position 3"), "{detail}")
+        }
+        Err(e) => panic!("{e}"),
+        Ok(mut wal) => panic!(
+            "segments that overlap were taken, up to {}, replaying {:?}",
+            wal.last(),
+            replayed(&mut wal)
+        ),
+    }
+
+    // Segment 3 starting at 4 goes on from segment 2.
+    set(&disk, &name(3), 0, &old_segment(3, 4));
+    let mut wal = open(&disk).unwrap();
+    assert_eq!(wal.last(), Lsn(3));
+    assert_eq!(
+        replayed(&mut wal),
+        vec![b"olol=".to_vec(), Vec::new(), Vec::new()]
+    );
+}
+
+#[test]
+fn a_segment_that_runs_past_where_the_next_starts_is_reported_when_read_through() {
+    // Segment 1 holds records 1 to 3 and segment 2 says it starts at 3, with
+    // checksums that pass. The last two segments agree, so the log opens,
+    // but no read goes on from segment 1 into segment 2.
+    let (disk, _) = sim(11);
+    put(
+        &disk,
+        &name(1),
+        &old_segment_with(1, 1, &[&[b"one"], &[b"two", b"three"]]),
+    );
+    put(
+        &disk,
+        &name(2),
+        &old_segment_with(2, 3, &[&[b"other three", b"four"]]),
+    );
+    put(&disk, &name(3), &old_segment_with(3, 5, &[&[b"five"]]));
+    let mut wal = open(&disk).unwrap();
+    assert_eq!((wal.first(), wal.last()), (Lsn(1), Lsn(5)));
+    let first = wal.first();
+    match wal.replay(first, &mut |_, _| Ok(())) {
+        Err(LogError::Corrupt { lsn, detail }) => {
+            assert_eq!(lsn, Lsn(3));
+            assert!(
+                detail.contains("segment 1 runs past position 3"),
+                "{detail}"
+            );
+        }
+        other => panic!("a replay through segments that overlap: {other:?}"),
+    }
+    assert!(matches!(read_all(&wal), Err(LogError::Corrupt { .. })));
+    assert!(matches!(
+        read_batches(&wal, Lsn(1)),
+        Err(LogError::Corrupt { .. })
+    ));
 }

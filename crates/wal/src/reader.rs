@@ -80,6 +80,20 @@ impl WalReader {
         {
             return Ok(());
         }
+        // The cursor read an earlier segment past where this one starts, so
+        // the two hold the same positions, which no log writes (DX0878).
+        if let Some(c) = self.cursor.as_ref()
+            && c.seq < info.seq
+            && c.next > info.first
+        {
+            return Err(LogError::Corrupt {
+                lsn: info.first,
+                detail: format!(
+                    "segment {} runs past position {}, where segment {} starts",
+                    c.seq, info.first, info.seq
+                ),
+            });
+        }
         // The cursor read the segment before to its end: the chain goes on
         // across the boundary, from that segment's last batch to the anchor
         // in this one's header.

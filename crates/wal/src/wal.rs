@@ -664,21 +664,24 @@ impl Wal {
         if valid.is_empty() && blank.iter().any(|s| *s > 2) {
             return Err(corrupt(Lsn::ZERO, "the segment written last is missing"));
         }
-        // The last segment goes on from the chain of the one before it. The
-        // links between older segments are checked when they are read
-        // (DX0406).
-        if let [.., prev, last] = valid.as_slice()
-            && prev.format == Format::V2
-            && last.format == Format::V2
-            && last_chain_of(&*dir, *prev, last.first)? != last.prev_chain_hash
-        {
-            return Err(corrupt(
-                last.first,
-                format!(
-                    "segment {} does not continue the chain of segment {}",
-                    last.seq, prev.seq
-                ),
-            ));
+        // The last segment starts where the one before it ends, and goes on
+        // from its chain. Segments of format 1 carry no chain, but where they
+        // end is checked all the same (DX0878). The links between older
+        // segments are checked when they are read (DX0406).
+        if let [.., prev, last] = valid.as_slice() {
+            let chain = last_chain_of(&*dir, *prev, last.first)?;
+            if prev.format == Format::V2
+                && last.format == Format::V2
+                && chain != last.prev_chain_hash
+            {
+                return Err(corrupt(
+                    last.first,
+                    format!(
+                        "segment {} does not continue the chain of segment {}",
+                        last.seq, prev.seq
+                    ),
+                ));
+            }
         }
 
         let end = match valid.last() {

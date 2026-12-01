@@ -97,10 +97,12 @@
 //!
 //! A batch whose checksums pass and that does not continue the chain is
 //! damage, and is reported like any other. Opening the log checks the chain
-//! through the last segment, and that the last segment continues the chain
-//! of the segment before it, whose batch headers it reads for that. A reader
-//! checks the chain of every batch it reads, and across every boundary
-//! between segments that it reads through (DX0406).
+//! through the last segment, and that the last segment starts where the
+//! segment before it ends and continues its chain, whose batch headers it
+//! reads for that; segments of format 1 carry no chain, but where they end is
+//! checked the same way. A reader checks the chain of every batch it reads,
+//! and across every boundary between segments that it reads through, where
+//! the segment it leaves must end where the next starts (DX0406, DX0878).
 //!
 //! The chain shows that each batch is the one that belongs in its place,
 //! not only that its bytes are whole. The body enters it only through its
