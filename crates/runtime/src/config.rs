@@ -62,6 +62,20 @@ pub struct RuntimeConfig {
     pub blob_workers: usize,
     /// The largest blob that may be stored or loaded through the runtime.
     pub max_blob: u64,
+    /// How long a staged upload is kept unless a committed fact names it.
+    ///
+    /// Uploads are staged only when the application says which blobs its
+    /// facts name ([`App::TRACKS_BLOBS`](zr_core::App::TRACKS_BLOBS)) and
+    /// the blob store stages. A staged upload expires this long after the
+    /// later of the clock's time and the latest time a partition has
+    /// stamped records with when it is stored. A fact may name it only if
+    /// its record is stamped no later than that: in practice, if its
+    /// command is decided within this long of the upload's answer. Default
+    /// five minutes.
+    pub blob_ttl: Duration,
+    /// How often a blob worker removes the staged uploads that expired with
+    /// no committed fact naming them. Default one minute.
+    pub sweep_every: Duration,
     /// How long shutdown waits for a write that is in flight before it gives
     /// up on it.
     pub shutdown_grace: Duration,
@@ -87,6 +101,8 @@ impl Default for RuntimeConfig {
             blob_queue: 1024,
             blob_workers: 4,
             max_blob: 64 << 20,
+            blob_ttl: Duration::from_secs(300),
+            sweep_every: Duration::from_secs(60),
             shutdown_grace: Duration::from_secs(5),
         }
     }

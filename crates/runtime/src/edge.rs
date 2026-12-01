@@ -456,8 +456,23 @@ impl<A: App> EdgePort<A> {
         }
     }
 
-    /// Stores `data` as a blob. Answered with [`EdgeEvent::BlobStored`].
+    /// Stores `data` as a blob for no tenant in particular, as
+    /// [`EdgePort::store_blob_for`] does with an empty tenant.
     pub fn store_blob(&mut self, conn: u64, request: u64, data: Bytes) -> Result<(), Refusal> {
+        self.store_blob_for(conn, request, Bytes::new(), data)
+    }
+
+    /// Stores `data` as a blob for `tenant`, the tenant the gateway's
+    /// checks gave the request. A store that keeps blobs apart by tenant
+    /// names it in the tenant's space. Answered with
+    /// [`EdgeEvent::BlobStored`].
+    pub fn store_blob_for(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = StoreTo::Edge {
             edge: self.id,
@@ -465,14 +480,28 @@ impl<A: App> EdgePort<A> {
             request,
         };
         self.shared
-            .blob(BlobJob::Store { to, data })
+            .blob(BlobJob::Store { to, tenant, data })
             .map_err(|(_, refusal)| refusal)?;
         self.outstanding += 1;
         Ok(())
     }
 
-    /// Loads a blob. Answered with [`EdgeEvent::Blob`].
+    /// Loads a blob for no tenant in particular, as
+    /// [`EdgePort::load_blob_for`] does with an empty tenant.
     pub fn load_blob(&mut self, conn: u64, request: u64, blob: BlobRef) -> Result<(), Refusal> {
+        self.load_blob_for(conn, request, Bytes::new(), blob)
+    }
+
+    /// Loads a blob for `tenant`. A store that keeps blobs apart by tenant
+    /// answers another tenant's blob as it answers one that does not
+    /// exist. Answered with [`EdgeEvent::Blob`].
+    pub fn load_blob_for(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = LoadTo::Edge {
             edge: self.id,
@@ -480,7 +509,7 @@ impl<A: App> EdgePort<A> {
             request,
         };
         self.shared
-            .blob(BlobJob::Load { to, blob })
+            .blob(BlobJob::Load { to, tenant, blob })
             .map_err(|(_, refusal)| refusal)?;
         self.outstanding += 1;
         Ok(())

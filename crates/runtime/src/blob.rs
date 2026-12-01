@@ -2,6 +2,11 @@
 //! that no core that must not wait ever touches a file. Each takes the next
 //! job when it is free, so a large blob being stored holds up only the
 //! worker storing it. Jobs may finish in any order.
+//!
+//! When uploads are staged, an upload is stored with an expiry, and the
+//! first worker also sweeps: every `sweep_every` it removes the staged
+//! blobs that expired before the pin followers' horizon, a bounded number
+//! at a time (see `zr_engine::BlobPins`).
 
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -10,7 +15,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use zr_base::mpsc;
-use zr_core::{App, BlobRef, BlobStore, Refusal, RefusalCode, StoreError};
+use zr_core::{App, BlobRef, BlobStore, Nanos, Refusal, RefusalCode, StoreError, Timestamp};
 
 use crate::edge::EdgeEvent;
 use crate::shared::Shared;
@@ -26,10 +31,24 @@ pub(crate) enum LoadTo {
     Edge { edge: u32, conn: u64, request: u64 },
 }
 
+/// A job for the workers. The tenant is the one the gateway's checks gave
+/// the request, or empty.
 pub(crate) enum BlobJob {
-    Store { to: StoreTo, data: Bytes },
-    Load { to: LoadTo, blob: BlobRef },
+    Store {
+        to: StoreTo,
+        tenant: Bytes,
+        data: Bytes,
+    },
+    Load {
+        to: LoadTo,
+        tenant: Bytes,
+        blob: BlobRef,
+    },
 }
+
+/// The most staged blobs one sweep removes. A sweep that removes this many
+/// is run again at once, between jobs.
+const SWEEP_BATCH: usize = 1024;
 
 /// Where one worker sleeps.
 #[derive(Default)]
@@ -90,11 +109,17 @@ impl BlobShared {
     }
 }
 
+/// The answer for a blob that is not there for the caller. It is the same
+/// whether the blob was never stored, was swept, or is another tenant's.
+fn not_found() -> Refusal {
+    Refusal::new(RefusalCode::NotFound, "no such blob")
+}
+
 /// What the caller of a blob store call that failed is told. A store with
 /// no room is overloaded, with `retry_after_ms` as the hint.
 fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
     let code = match &error {
-        StoreError::NotFound => RefusalCode::NotFound,
+        StoreError::NotFound => return not_found(),
         StoreError::Invalid(_) => RefusalCode::TooLarge,
         StoreError::Full(_) => {
             return Refusal {
@@ -107,30 +132,49 @@ fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
     Refusal::new(code, error.to_string())
 }
 
-fn store(blobs: &mut dyn BlobStore, data: &[u8]) -> Result<BlobRef, StoreError> {
-    let id = blobs.begin()?;
+/// Stores `data` for `tenant`. Once it is written, `expiry` says until when
+/// it is staged, or that it is kept for good.
+fn store(
+    blobs: &mut dyn BlobStore,
+    tenant: &[u8],
+    data: &[u8],
+    expiry: impl FnOnce() -> Option<Timestamp>,
+) -> Result<BlobRef, StoreError> {
+    let id = blobs.begin_for(tenant)?;
     if let Err(error) = blobs.write(id, data) {
         blobs.abort(id);
         return Err(error);
     }
-    blobs.finish(id)
+    match expiry() {
+        Some(expires) => blobs.finish_staged(id, expires),
+        None => blobs.finish(id),
+    }
 }
 
-fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64, retry: u32) -> Result<Bytes, Refusal> {
+fn load(
+    blobs: &dyn BlobStore,
+    tenant: &[u8],
+    blob: &BlobRef,
+    max: u64,
+    retry: u32,
+) -> Result<Bytes, Refusal> {
     if blob.len > max {
         return Err(Refusal::new(
             RefusalCode::TooLarge,
             "the blob is larger than the limit",
         ));
     }
-    if !blobs.contains(blob).map_err(|e| refusal(e, retry))? {
-        return Err(Refusal::new(RefusalCode::NotFound, "no such blob"));
+    if !blobs
+        .contains_for(tenant, blob)
+        .map_err(|e| refusal(e, retry))?
+    {
+        return Err(not_found());
     }
     let mut data = vec![0u8; blob.len as usize];
     let mut at = 0;
     while at < data.len() {
         let n = blobs
-            .read(blob, at as u64, &mut data[at..])
+            .read_for(tenant, blob, at as u64, &mut data[at..])
             .map_err(|e| refusal(e, retry))?;
         if n == 0 {
             return Err(Refusal::new(
@@ -143,8 +187,45 @@ fn load(blobs: &dyn BlobStore, blob: &BlobRef, max: u64, retry: u32) -> Result<B
     Ok(Bytes::from(data))
 }
 
+fn nanos(duration: Duration) -> Nanos {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// When a staged upload stored now expires: `blob_ttl` after the later of
+/// the clock's time and the latest time a partition has published. A
+/// partition stamps its records with the later of its own last time and
+/// the clock's, so a command decided within `blob_ttl` of the upload is
+/// stamped no later than the expiry, even when a partition's time is ahead
+/// of the clock.
+fn expiry<A: App>(shared: &Shared<A>) -> Option<Timestamp> {
+    let pins = shared.pins.as_ref()?;
+    let base = shared.clock.wall().max(pins.latest());
+    Some(Timestamp(base.0.saturating_add(nanos(shared.cfg.blob_ttl))))
+}
+
+/// Sweeps the staged blobs that expired before the horizon, if a sweep is
+/// due, and says when the next one is.
+fn sweep<A: App>(shared: &Shared<A>, blobs: &mut dyn BlobStore, due: &mut Nanos) {
+    let Some(pins) = &shared.pins else {
+        return;
+    };
+    let now = shared.clock.now();
+    if now < *due {
+        return;
+    }
+    let result = blobs.sweep(pins.horizon(), SWEEP_BATCH);
+    *due = match result {
+        Ok(removed) if removed >= SWEEP_BATCH => now,
+        _ => now.saturating_add(nanos(shared.cfg.sweep_every)),
+    };
+    *shared
+        .sweep_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.err().map(|e| e.to_string());
+}
+
 /// The loop of worker `index`, with its own handle onto the store. Ends
-/// when the runtime stops its workers.
+/// when the runtime stops its workers. The first worker also sweeps.
 pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<dyn BlobStore>) {
     let pool = shared
         .blobs
@@ -153,9 +234,15 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     let me = &pool.workers[index];
     let _ = me.thread.set(std::thread::current());
     let retry = shared.cfg.engine.retry_after_ms;
-    let mut handle = |job: BlobJob| match job {
-        BlobJob::Store { to, data } => {
-            let result = store(blobs.as_mut(), &data).map_err(|e| refusal(e, retry));
+    let sweeps = index == 0 && shared.pins.is_some();
+    let mut due = shared
+        .clock
+        .now()
+        .saturating_add(nanos(shared.cfg.sweep_every));
+    let handle = |blobs: &mut Box<dyn BlobStore>, job: BlobJob| match job {
+        BlobJob::Store { to, tenant, data } => {
+            let result = store(blobs.as_mut(), &tenant, &data, || expiry(&shared))
+                .map_err(|e| refusal(e, retry));
             match to {
                 StoreTo::Slot(slot) => slot.fill(result),
                 StoreTo::Edge {
@@ -174,8 +261,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
                 }
             }
         }
-        BlobJob::Load { to, blob } => {
-            let result = load(blobs.as_ref(), &blob, pool.max_blob, retry);
+        BlobJob::Load { to, tenant, blob } => {
+            let result = load(blobs.as_ref(), &tenant, &blob, pool.max_blob, retry);
             match to {
                 LoadTo::Slot(slot) => slot.fill(result),
                 LoadTo::Edge {
@@ -198,15 +285,25 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     };
     loop {
         while let Some(job) = pool.pop() {
-            handle(job);
+            handle(&mut blobs, job);
+            if sweeps {
+                sweep(&shared, blobs.as_mut(), &mut due);
+            }
         }
         if shared.workers_stop.load(Ordering::SeqCst) {
             break;
         }
+        if sweeps {
+            sweep(&shared, blobs.as_mut(), &mut due);
+        }
         me.sleeping.store(true, Ordering::SeqCst);
         fence(Ordering::SeqCst);
         if pool.receiver().is_empty() && !shared.workers_stop.load(Ordering::SeqCst) {
-            std::thread::park_timeout(Duration::from_millis(100));
+            let mut nap = Duration::from_millis(100);
+            if sweeps {
+                nap = nap.min(Duration::from_nanos(due.saturating_sub(shared.clock.now())));
+            }
+            std::thread::park_timeout(nap);
         }
         me.sleeping.store(false, Ordering::SeqCst);
     }

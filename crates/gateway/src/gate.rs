@@ -51,11 +51,26 @@ pub trait Backend {
     /// Ends a subscription without an answer, because its connection is gone.
     fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes);
 
-    /// Queues a blob to be stored.
-    fn store_blob(&mut self, conn: u64, request: RequestId, data: Bytes) -> Result<(), Refusal>;
+    /// Queues a blob to be stored for `tenant`, the tenant the checks gave
+    /// the request, which is empty if none did. A store that keeps blobs
+    /// apart by tenant names it in the tenant's space.
+    fn store_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal>;
 
-    /// Queues a blob to be loaded.
-    fn load_blob(&mut self, conn: u64, request: RequestId, blob: BlobRef) -> Result<(), Refusal>;
+    /// Queues a blob to be loaded for `tenant`, the tenant the checks gave
+    /// the request, which is empty if none did.
+    fn load_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal>;
 }
 
 /// The gateway's limits. A message over any of them is refused `TooLarge`,
@@ -480,13 +495,15 @@ impl<B: Backend> Gateway<B> {
     /// Takes a request to store or load a blob through the connection's
     /// bookkeeping and the check slots, as a message of `kind` named `name`
     /// with no key and no payload. Returns its request id.
+    /// Runs the checks for a blob request. Returns its request id and the
+    /// tenant the checks gave it.
     fn blob_admitted(
         &mut self,
         state: &mut ConnState,
         mut ask: Message,
         kind: Kind,
         name: &'static str,
-    ) -> Result<RequestId, Refusal> {
+    ) -> Result<(RequestId, Bytes), Refusal> {
         if state.closed {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -516,7 +533,7 @@ impl<B: Backend> Gateway<B> {
             self.stats.checks += 1;
             return Err(refusal);
         }
-        Ok(ask.request)
+        Ok((ask.request, ask.tenant))
     }
 }
 
@@ -549,13 +566,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
                 "a blob cannot be stored from early data; send it again after the handshake",
             ));
         }
-        let request = self
-            .gateway
-            .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE)?;
-        if let Err(refusal) = self
-            .gateway
-            .backend
-            .store_blob(self.state.info.id, request, data)
+        let (request, tenant) =
+            self.gateway
+                .blob_admitted(self.state, ask, Kind::Command, BLOB_STORE)?;
+        if let Err(refusal) =
+            self.gateway
+                .backend
+                .store_blob(self.state.info.id, request, tenant, data)
         {
             self.gateway.stats.backend += 1;
             return Err(refusal);
@@ -569,13 +586,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
         let max = self.gateway.limits.max_blob;
         self.gateway
             .refuse_size("blob", usize::try_from(blob.len).unwrap_or(usize::MAX), max)?;
-        let request = self
-            .gateway
-            .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD)?;
-        if let Err(refusal) = self
-            .gateway
-            .backend
-            .load_blob(self.state.info.id, request, blob)
+        let (request, tenant) =
+            self.gateway
+                .blob_admitted(self.state, ask, Kind::Query, BLOB_LOAD)?;
+        if let Err(refusal) =
+            self.gateway
+                .backend
+                .load_blob(self.state.info.id, request, tenant, blob)
         {
             self.gateway.stats.backend += 1;
             return Err(refusal);

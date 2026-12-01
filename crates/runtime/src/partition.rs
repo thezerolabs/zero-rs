@@ -163,6 +163,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     fn turn(&mut self, intake: bool) -> bool {
         let mut worked = false;
         self.engine.set_time(self.shared.clock.wall());
+        if let Some(pins) = &self.shared.pins {
+            // Every record decided from here on gets this position or a
+            // later one, and is stamped at this time or later.
+            pins.publish(self.id, self.engine.assigned().next(), self.engine.now());
+        }
         if intake {
             if self.engine.is_idle() {
                 self.arriving = false;

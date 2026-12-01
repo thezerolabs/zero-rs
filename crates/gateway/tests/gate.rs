@@ -14,6 +14,8 @@ struct Fake {
     dropped: Vec<(u64, RequestId, Bytes)>,
     stored: Vec<(u64, RequestId, usize)>,
     loaded: Vec<(u64, RequestId, BlobRef)>,
+    /// The tenant each blob request came with, stores and loads in order.
+    blob_tenants: Vec<Bytes>,
     refuse: Option<Refusal>,
 }
 
@@ -34,13 +36,27 @@ impl Backend for Fake {
         self.dropped.push((conn, request, key));
     }
 
-    fn store_blob(&mut self, conn: u64, request: RequestId, data: Bytes) -> Result<(), Refusal> {
+    fn store_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
         self.stored.push((conn, request, data.len()));
+        self.blob_tenants.push(tenant);
         Ok(())
     }
 
-    fn load_blob(&mut self, conn: u64, request: RequestId, blob: BlobRef) -> Result<(), Refusal> {
+    fn load_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
         self.loaded.push((conn, request, blob));
+        self.blob_tenants.push(tenant);
         Ok(())
     }
 }
@@ -749,6 +765,52 @@ fn blob_requests_pass_the_checks_like_any_message() {
         vec![
             (Kind::Command, BLOB_STORE.to_string(), true, true, true),
             (Kind::Query, BLOB_LOAD.to_string(), true, true, true),
+        ]
+    );
+}
+
+/// Gives each message the tenant its credential names, as an
+/// authentication check does.
+struct Tenants;
+
+impl Check for Tenants {
+    fn name(&self) -> &'static str {
+        "tenants"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        message.tenant = message.credential.clone();
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn a_blob_request_reaches_the_backend_with_the_tenant_the_checks_gave_it() {
+    let mut g = gateway(
+        Checks::new().with(Slot::Authenticate, Box::new(Tenants)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(8));
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    let mut d = g.conn(&mut c);
+    // Whatever tenant the client wrote is cleared before the checks run.
+    let mut forged = Message::store_blob(1).with_credential("acme");
+    forged.tenant = Bytes::from_static(b"globex");
+    d.store_blob(forged, Bytes::from_static(b"abc")).unwrap();
+    d.load_blob(Message::load_blob(2).with_credential("initech"), blob)
+        .unwrap();
+    let mut untold = Message::load_blob(3);
+    untold.tenant = Bytes::from_static(b"globex");
+    d.load_blob(untold, blob).unwrap();
+    assert_eq!(
+        g.backend().blob_tenants,
+        vec![
+            Bytes::from_static(b"acme"),
+            Bytes::from_static(b"initech"),
+            Bytes::new(),
         ]
     );
 }

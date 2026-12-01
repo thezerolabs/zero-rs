@@ -9,11 +9,12 @@ use bytes::Bytes;
 use zr_base::{SmallBytes, mpsc};
 use zr_core::{
     App, BlobRef, BlobStore, Hooks, IdemKey, Lsn, PartitionId, Position, Projection, Refusal,
-    RefusalCode, Sink, StoreError, ViewStore,
+    RefusalCode, Sink, StoreError, Timestamp, ViewStore,
 };
 use zr_engine::{
-    Core, Engine, EngineConfig, EngineStats, Outcome, Replica, SharedView, SinkFollower,
-    ViewFollower, view_checkpoint, view_get, view_scan,
+    BlobPinFollower, BlobPins, Core, Engine, EngineConfig, EngineStats, MissingBlob, Outcome,
+    Replica, SharedBlobStore, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get,
+    view_scan,
 };
 use zr_io::{Clock, StdOptions, SystemClock};
 
@@ -193,6 +194,37 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         };
         let mut storage = storage?;
         storage.check_partitions(cfg.partitions)?;
+        let threads = match cfg.follower_threads {
+            0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
+            threads => threads,
+        };
+        // Uploads are staged only for an application that says which blobs
+        // its facts name, and only in a store that stages. Otherwise every
+        // upload is kept for good, as it always was.
+        let staging = A::TRACKS_BLOBS && blobs.as_ref().is_some_and(|store| store.stages());
+        // No record is stamped earlier than the latest time a sweep removed
+        // blobs before, so that a fact stamped at or before the expiry of a
+        // blob that was swept can never be decided again, whatever the
+        // clock says after a restart (DX0712).
+        let swept = match &blobs {
+            Some(store) => store.swept().map_err(RuntimeError::Storage)?,
+            None => Timestamp(0),
+        };
+        let pins = staging.then(|| Arc::new(BlobPins::new(cfg.partitions)));
+        // The pin followers on one follower thread share a handle onto the
+        // store. They are taken before the blob workers take theirs.
+        let mut pin_stores: Vec<SharedBlobStore> = Vec::new();
+        if let Some(store) = blobs.as_ref().filter(|_| staging) {
+            for _ in 0..threads.min(cfg.partitions as usize) {
+                let Some(handle) = store.share() else {
+                    return bad(
+                        "the blob store stages, but gives no handle for pinning blobs: \
+                                that takes one for each follower thread besides the blob workers'",
+                    );
+                };
+                pin_stores.push(Arc::new(Mutex::new(handle)));
+            }
+        }
 
         let mut engines = Vec::new();
         let mut followers = Vec::new();
@@ -213,7 +245,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 partition,
                 ..cfg.engine.clone()
             };
-            let engine: Engine<A, Token<A>, H> = Engine::open(
+            let mut engine: Engine<A, Token<A>, H> = Engine::open(
                 app.clone(),
                 hooks(partition),
                 log,
@@ -221,6 +253,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 engine_cfg,
             )
             .map_err(failed)?;
+            engine.set_time(swept);
+            if let Some(pins) = &pins {
+                pins.publish(partition, engine.assigned().next(), engine.now());
+            }
             let reader = || engine.reader().map_err(|e| failed(e.into()));
 
             let mut part = PartFollowers::new(partition);
@@ -279,6 +315,20 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 part.others
                     .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
             }
+            if let Some(pins) = &pins {
+                // Before the partition writes anything: a checkpoint the
+                // log no longer reaches is saved where it does.
+                let follower = BlobPinFollower::new(
+                    app.clone(),
+                    partition,
+                    pin_stores[partition as usize % threads].clone(),
+                    reader()?,
+                    pins.clone(),
+                    first,
+                )
+                .map_err(failed)?;
+                part.others.push(Box::new(follower));
+            }
             engines.push(engine);
             followers.push(part);
         }
@@ -313,6 +363,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
             next_edge: AtomicU32::new(0),
             blobs: blob_shared,
+            pins,
+            sweep_error: Mutex::new(None),
             views: view_stores,
             shutdown: AtomicBool::new(false),
             workers_stop: AtomicBool::new(false),
@@ -335,10 +387,6 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                     .map_err(thread)?;
             runtime.partitions.push(handle);
         }
-        let threads = match shared.cfg.follower_threads {
-            0 => (shared.cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
-            threads => threads,
-        };
         let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
         for (at, part) in followers.into_iter().enumerate() {
             if !part.is_empty() {
@@ -502,10 +550,22 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let (missing_blobs, last_missing) = match &shared.pins {
+        Some(pins) => (pins.missing(), pins.recent_missing()),
+        None => (0, Vec::new()),
+    };
+    let sweep_error = shared
+        .sweep_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
         followers,
+        missing_blobs,
+        last_missing,
+        sweep_error,
     }
 }
 
@@ -520,12 +580,27 @@ pub struct Health {
     /// The followers that are failing: partition, follower, error. They are
     /// tried again; the partition itself is not affected.
     pub followers: Vec<(PartitionId, String, String)>,
+    /// How many times since the start a committed fact has named a blob
+    /// the blob store did not hold when the fact was pinned: one that was
+    /// swept, or never stored. Counted only when uploads are staged. A
+    /// fact read again after a restart counts again.
+    ///
+    /// It does not make the runtime unhealthy: any client can send a
+    /// command that names a blob that was never stored.
+    pub missing_blobs: u64,
+    /// The latest of those, oldest first, up to
+    /// [`RECENT_MISSING`](zr_engine::RECENT_MISSING).
+    pub last_missing: Vec<MissingBlob>,
+    /// The error of the last sweep of staged blobs, if it failed. Sweeps
+    /// are tried again.
+    pub sweep_error: Option<String>,
 }
 
 impl Health {
-    /// Whether every partition is running and no follower is failing.
+    /// Whether every partition is running, no follower is failing and the
+    /// last sweep of staged blobs did not fail.
     pub fn is_ok(&self) -> bool {
-        self.stopped.is_empty() && self.followers.is_empty()
+        self.stopped.is_empty() && self.followers.is_empty() && self.sweep_error.is_none()
     }
 }
 
@@ -694,12 +769,28 @@ impl<A: App> Handle<A> {
         Subscription::open(&self.shared, key.into())
     }
 
-    /// Stores `data` as a blob and resolves to its name.
+    /// Stores `data` as a blob and resolves to its name, for no tenant in
+    /// particular: [`Handle::store_blob_for`] with an empty tenant.
     pub fn store_blob(&self, data: impl Into<Bytes>) -> Call<Result<BlobRef, Refusal>> {
+        self.store_blob_for(Bytes::new(), data)
+    }
+
+    /// Stores `data` as a blob for `tenant` and resolves to its name. A
+    /// store that keeps blobs apart by tenant names it in the tenant's
+    /// space.
+    ///
+    /// When uploads are staged, the blob is kept only if a committed fact
+    /// names it in time: see [`RuntimeConfig::blob_ttl`].
+    pub fn store_blob_for(
+        &self,
+        tenant: impl Into<Bytes>,
+        data: impl Into<Bytes>,
+    ) -> Call<Result<BlobRef, Refusal>> {
         let (tx, call) = slot::pair();
         let data = data.into();
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Store {
             to: StoreTo::Slot(tx),
+            tenant: tenant.into(),
             data,
         }) && let BlobJob::Store {
             to: StoreTo::Slot(tx),
@@ -711,11 +802,24 @@ impl<A: App> Handle<A> {
         call
     }
 
-    /// Loads a blob.
+    /// Loads a blob for no tenant in particular: [`Handle::load_blob_for`]
+    /// with an empty tenant.
     pub fn load_blob(&self, blob: BlobRef) -> Call<Result<Bytes, Refusal>> {
+        self.load_blob_for(Bytes::new(), blob)
+    }
+
+    /// Loads a blob for `tenant`. A store that keeps blobs apart by tenant
+    /// refuses another tenant's blob with `NotFound`, as it refuses one
+    /// that does not exist.
+    pub fn load_blob_for(
+        &self,
+        tenant: impl Into<Bytes>,
+        blob: BlobRef,
+    ) -> Call<Result<Bytes, Refusal>> {
         let (tx, call) = slot::pair();
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Load {
             to: LoadTo::Slot(tx),
+            tenant: tenant.into(),
             blob,
         }) && let BlobJob::Load {
             to: LoadTo::Slot(tx),

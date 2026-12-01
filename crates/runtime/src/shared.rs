@@ -6,7 +6,7 @@ use std::thread::Thread;
 
 use zr_base::{CachePadded, mpsc};
 use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
-use zr_engine::SharedView;
+use zr_engine::{BlobPins, SharedView};
 use zr_io::Clock;
 
 use crate::blob::{BlobJob, BlobShared};
@@ -75,6 +75,11 @@ pub(crate) struct Shared<A: App> {
     pub(crate) edges: Box<[OnceLock<Arc<EdgeShared<A>>>]>,
     pub(crate) next_edge: AtomicU32,
     pub(crate) blobs: Option<BlobShared>,
+    /// Present when uploads are staged: the partitions' floors, the pin
+    /// followers' horizons and what they found missing.
+    pub(crate) pins: Option<Arc<BlobPins>>,
+    /// The last error of the sweep of staged blobs, if its last run failed.
+    pub(crate) sweep_error: Mutex<Option<String>>,
     pub(crate) views: Vec<(String, Vec<SharedView>)>,
     /// Partitions stop taking requests and wind down.
     pub(crate) shutdown: AtomicBool,
@@ -123,6 +128,10 @@ impl<A: App> Shared<A> {
     }
 
     /// Queues a job for the blob workers, or hands it back with the reason.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the job is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
     pub(crate) fn blob(&self, job: BlobJob) -> Result<(), (BlobJob, Refusal)> {
         let Some(blobs) = &self.blobs else {
             return Err((job, no_blobs()));

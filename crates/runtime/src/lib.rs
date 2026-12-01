@@ -72,4 +72,4 @@ pub use stats::PartitionStats;
 pub use storage::{DirStorage, Storage};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
-pub use zr_engine::{Durability, EngineConfig, EngineStats, Outcome};
+pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};

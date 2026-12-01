@@ -78,12 +78,24 @@ impl<A: App> Backend for EdgeBackend<A> {
         let _sent_now = self.port.drop_subscription(conn, request, key);
     }
 
-    fn store_blob(&mut self, conn: u64, request: RequestId, data: Bytes) -> Result<(), Refusal> {
-        self.port.store_blob(conn, request, data)
+    fn store_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
+        self.port.store_blob_for(conn, request, tenant, data)
     }
 
-    fn load_blob(&mut self, conn: u64, request: RequestId, blob: BlobRef) -> Result<(), Refusal> {
-        self.port.load_blob(conn, request, blob)
+    fn load_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
+        self.port.load_blob_for(conn, request, tenant, blob)
     }
 }
 

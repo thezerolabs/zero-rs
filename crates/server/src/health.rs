@@ -58,7 +58,16 @@ pub(crate) fn health_json(health: &Health) -> String {
         json_string(&mut out, error);
         out.push('}');
     }
-    out.push_str("]}");
+    // Only the count of missing blobs: under shared naming a blob's name is
+    // all it takes to read it, so the names are not shown.
+    out.push_str("],\"missing_blobs\":");
+    out.push_str(&health.missing_blobs.to_string());
+    out.push_str(",\"sweep_error\":");
+    match &health.sweep_error {
+        Some(error) => json_string(&mut out, error),
+        None => out.push_str("null"),
+    }
+    out.push('}');
     out
 }
 
