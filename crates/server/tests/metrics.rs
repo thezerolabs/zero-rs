@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{EdgeStats, Protocol, Server, ServerError, TlsSettings};
-use zr_client::Client;
+use zr_client::{BatchCmd, Client};
 use zr_core::{Log, PartitionId, RefusalCode, SnapshotStore, StoreError};
 use zr_gateway::{Message, Reply, codec};
 use zr_h2::hpack::{Decoder, Encoder};
@@ -649,6 +649,38 @@ fn every_protocol_is_counted_with_the_requests_it_routed() {
     let stats = edge_shows(&server, 0, &gone, 1);
     assert_eq!(stats.gateway.routed, 7);
 
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn each_message_of_a_native_batch_counts_as_a_request() {
+    let runtime = runtime();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+        .unwrap();
+    edge_shows(&server, 0, &[], 0);
+    let mut native = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+    native
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let replies = native
+        .command_batch(&[
+            BatchCmd::new("deposit", "mona", "1"),
+            BatchCmd::new("deposit", "nils", "2"),
+            BatchCmd::new("deposit", "mona", "3"),
+        ])
+        .unwrap();
+    let balances: Vec<String> = replies.into_iter().map(accepted).collect();
+    assert_eq!(balances, ["1", "2", "4"]);
+    // And a message alone counts as one, as it did before batches.
+    assert_eq!(
+        accepted(native.command("deposit", "nils", "1").unwrap()),
+        "3"
+    );
+    let stats = edge_shows(&server, 1, &[("zr1", 1, 4)], 0);
+    assert_eq!(stats.gateway.routed, 4);
     server.shutdown();
     runtime.shutdown();
 }

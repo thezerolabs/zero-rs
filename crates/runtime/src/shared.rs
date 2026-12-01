@@ -59,6 +59,13 @@ impl<A: App> PartShared<A> {
         // sender queues and then looks at `sleeping`. The fence makes sure
         // that at least one of the two sees the other.
         fence(Ordering::SeqCst);
+        self.wake_if_sleeping();
+    }
+
+    /// Wakes the partition if it says it sleeps. Only for a sender that has
+    /// queued and then made the fence of [`wake`](Self::wake) itself, once
+    /// for everything it queued: an edge port, at the end of a turn.
+    pub(crate) fn wake_if_sleeping(&self) {
         if self.sleeping.load(Ordering::Relaxed)
             && let Some(thread) = self.thread.get()
         {
@@ -105,12 +112,27 @@ impl<A: App> Shared<A> {
         partition: PartitionId,
         request: Request<A>,
     ) -> Result<(), (Request<A>, Refusal)> {
+        self.enqueue(partition, request)?;
+        self.parts[partition as usize].wake();
+        Ok(())
+    }
+
+    /// Queues a request for a partition without waking it, or hands it back
+    /// with the reason. The sender wakes the partition later, and must:
+    /// with a fence after its last request, then
+    /// [`PartShared::wake_if_sleeping`], before it waits for anything.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
+    pub(crate) fn enqueue(
+        &self,
+        partition: PartitionId,
+        request: Request<A>,
+    ) -> Result<(), (Request<A>, Refusal)> {
         let part = &self.parts[partition as usize];
         match part.tx.push(request) {
-            Ok(()) => {
-                part.wake();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(request) => {
                 let refusal = if part.tx.is_closed() {
                     shutting_down()

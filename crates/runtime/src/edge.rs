@@ -18,6 +18,26 @@
 //! subscriber is told it lagged. Those notices, which are bounded by the
 //! number of subscriptions, go to a small side list when the queue has no
 //! room for them.
+//!
+//! # Why a wake is never lost
+//!
+//! A partition with nothing to do sleeps. It says so, makes a fence and
+//! looks at its queue once more before it does. A sender that queues a
+//! request has to make a fence and then look at whether the partition
+//! sleeps, waking it if so: of two threads that each write and then read
+//! behind a fence, at least one sees what the other wrote, so either the
+//! partition sees the request or the sender sees it sleep.
+//!
+//! The fence costs as much as queueing the request, so a port does not make
+//! one for every request. It queues each at once and notes the partition,
+//! and when the port is flushed it makes one fence and looks at each
+//! partition it noted. The partition may fall asleep in between, which is
+//! why it is looked at after the fence; until then the request waits, and
+//! no longer. A port is flushed by [`EdgePort::flush`], by a poll that finds
+//! nothing waiting, by [`EdgePort::sleep`] and when it is dropped, so an
+//! edge that flushes at the end of each turn of its loop wakes each
+//! partition once a turn at most, and never waits with a request that has
+//! not been looked at.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
@@ -194,6 +214,10 @@ impl Origin {
 ///
 /// A request that returns `Err` was not queued and nothing will come back
 /// for it.
+///
+/// A request that is queued wakes its partition when the port is next
+/// flushed, which a poll that finds nothing waiting does too: see
+/// [`EdgePort::flush`].
 pub struct EdgePort<A: App> {
     id: u32,
     shared: Arc<Shared<A>>,
@@ -204,6 +228,10 @@ pub struct EdgePort<A: App> {
     /// Drops that found their partition's queue full, oldest first. They
     /// are sent again whenever `poll` finds nothing waiting.
     undropped: VecDeque<(PartitionId, Request<A>)>,
+    /// The partitions sent to since the port was last flushed, each once.
+    touched: Vec<PartitionId>,
+    /// Whether each partition is in `touched`.
+    in_touched: Box<[bool]>,
 }
 
 impl<A: App> EdgePort<A> {
@@ -218,7 +246,8 @@ impl<A: App> EdgePort<A> {
         // Several partitions may look at the length at once and each add an
         // item, so leave them room to overshoot without touching the half
         // that is kept for answers.
-        let slack = shared.parts.len() + 1;
+        let parts = shared.parts.len();
+        let slack = parts + 1;
         let me = Arc::new(EdgeShared {
             tx,
             spilled: Mutex::new(VecDeque::new()),
@@ -237,6 +266,8 @@ impl<A: App> EdgePort<A> {
                 outstanding: 0,
                 limit,
                 undropped: VecDeque::new(),
+                touched: Vec::with_capacity(parts),
+                in_touched: vec![false; parts].into_boxed_slice(),
             },
             me,
         )
@@ -296,12 +327,47 @@ impl<A: App> EdgePort<A> {
     }
 
     fn send(&mut self, partition: PartitionId, request: Request<A>) -> Result<(), Refusal> {
-        match self.shared.send(partition, request) {
+        match self.shared.enqueue(partition, request) {
             Ok(()) => {
+                self.touch(partition);
                 self.outstanding += 1;
                 Ok(())
             }
             Err((_, refusal)) => Err(refusal),
+        }
+    }
+
+    /// Notes that `partition` has been sent a request that it has to be
+    /// woken for when the port is flushed.
+    fn touch(&mut self, partition: PartitionId) {
+        let noted = &mut self.in_touched[partition as usize];
+        if !*noted {
+            *noted = true;
+            self.touched.push(partition);
+        }
+    }
+
+    /// Wakes each partition that this port has sent a request to since it
+    /// was last flushed, if it sleeps: one fence for all of the requests,
+    /// then a look at each of those partitions.
+    ///
+    /// A request is queued when it is sent, and a partition that is awake
+    /// takes it on its own, but one that sleeps is woken only here. The port
+    /// flushes itself when [`poll`](Self::poll) finds nothing waiting, in
+    /// [`sleep`](Self::sleep), and when it is dropped. An edge calls this at
+    /// the end of each turn of its loop, so that requests do not wait while
+    /// it works on, and before it waits for anything but its port.
+    pub fn flush(&mut self) {
+        if self.touched.is_empty() {
+            return;
+        }
+        // Pairs with the fence a partition makes between saying that it
+        // sleeps and looking at its queue: either it sees the requests, or
+        // this sees that it sleeps.
+        fence(Ordering::SeqCst);
+        for partition in self.touched.drain(..) {
+            self.in_touched[partition as usize] = false;
+            self.shared.parts[partition as usize].wake_if_sleeping();
         }
     }
 
@@ -435,8 +501,11 @@ impl<A: App> EdgePort<A> {
     /// partition whose queue has closed is let go, since the partition and
     /// its subscriptions are going away.
     fn send_drop(&mut self, partition: PartitionId, request: Request<A>) -> bool {
-        match self.shared.send(partition, request) {
-            Ok(()) => true,
+        match self.shared.enqueue(partition, request) {
+            Ok(()) => {
+                self.touch(partition);
+                true
+            }
             Err((request, _)) => {
                 if !self.shared.parts[partition as usize].tx.is_closed() {
                     self.undropped.push_back((partition, request));
@@ -516,11 +585,16 @@ impl<A: App> EdgePort<A> {
     }
 
     /// The next event, if one is waiting. When none is, the drops that
-    /// found their queue full are sent again.
+    /// found their queue full are sent again and the port is flushed: a
+    /// caller that polls until its answers come wakes the partitions it
+    /// sent to.
     pub fn poll(&mut self) -> Option<EdgeEvent<A>> {
         let event = self.next_event();
-        if event.is_none() && !self.undropped.is_empty() {
-            self.send_undropped();
+        if event.is_none() {
+            if !self.undropped.is_empty() {
+                self.send_undropped();
+            }
+            self.flush();
         }
         event
     }
@@ -550,13 +624,15 @@ impl<A: App> EdgePort<A> {
         Some(event)
     }
 
-    /// Says that the edge is about to sleep in its poller.
+    /// Says that the edge is about to sleep in its poller, after flushing
+    /// the port.
     ///
     /// Returns false if something arrived in the meantime, in which case the
     /// edge must not sleep. After a `true`, a partition that queues
     /// something calls the port's [`Notify`]. Call [`EdgePort::awake`] after
     /// the sleep.
-    pub fn sleep(&self) -> bool {
+    pub fn sleep(&mut self) -> bool {
+        self.flush();
         self.me.sleeping.store(true, Ordering::SeqCst);
         // Pairs with the fence in `EdgeShared::wake`.
         fence(Ordering::SeqCst);
@@ -575,6 +651,8 @@ impl<A: App> EdgePort<A> {
 
 impl<A: App> Drop for EdgePort<A> {
     fn drop(&mut self) {
+        // What was sent last is carried out, though nobody takes the answer.
+        self.flush();
         self.me.closed.store(true, Ordering::SeqCst);
     }
 }

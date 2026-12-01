@@ -867,6 +867,110 @@ fn an_edge_port_gets_one_answer_for_every_request_it_sends() {
     runtime.shutdown();
 }
 
+/// A runtime whose partitions sleep until they are woken, however long
+/// that is: a wake that was lost would leave requests untaken for an hour.
+fn sound_sleepers(partitions: u32) -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .partitions(partitions)
+        .memory()
+        .configure(|cfg| {
+            cfg.spin = 0;
+            cfg.max_sleep = Duration::from_secs(3600);
+        })
+        .start()
+        .unwrap()
+}
+
+/// Sends one turn's requests through `port`, three deposits of 1 for each
+/// of `keys`, numbering them on from `request`.
+fn send_turn(port: &mut EdgePort<Ledger>, keys: &[String], request: &mut u64) -> usize {
+    for key in keys {
+        for _ in 0..3 {
+            *request += 1;
+            port.command(
+                1,
+                *request,
+                Origin::key(key.clone()),
+                None,
+                Command::Deposit(1),
+            )
+            .unwrap();
+        }
+    }
+    keys.len() * 3
+}
+
+#[test]
+fn every_partition_a_turn_sent_to_is_woken_when_the_port_is_flushed() {
+    let runtime = sound_sleepers(4);
+    let handle = runtime.handle();
+    let keys: Vec<String> = (0..4).map(|p| key_for(&handle, p)).collect();
+    let mut port = runtime.edge(|| {}).unwrap();
+    let mut request = 0;
+    for round in 0..100 {
+        // Time for the partitions to fall asleep, as a rule; the test holds
+        // either way.
+        std::thread::sleep(Duration::from_millis(1));
+        let sent = send_turn(&mut port, &keys, &mut request);
+        port.flush();
+        // Each partition takes what it was sent. Reading the length of a
+        // queue wakes nobody.
+        wait_for(&format!("round {round}: the requests to be taken"), || {
+            (0..4).all(|p| handle.stats_snapshot(p).unwrap().queued == 0)
+        });
+        for event in poll_n(&mut port, sent) {
+            accepted(outcome_of(event).2);
+        }
+    }
+    assert_eq!(total(&handle), request);
+    runtime.shutdown();
+}
+
+#[test]
+fn an_edge_that_sleeps_after_a_turn_is_woken_with_every_answer_of_it() {
+    let runtime = sound_sleepers(4);
+    let handle = runtime.handle();
+    let keys: Vec<String> = (0..4).map(|p| key_for(&handle, p)).collect();
+    let woken = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let notify = woken.clone();
+    let mut port = runtime
+        .edge(move || {
+            let (count, changed) = &*notify;
+            *count.lock().unwrap() += 1;
+            changed.notify_all();
+        })
+        .unwrap();
+    let mut request = 0;
+    for round in 0..100 {
+        std::thread::sleep(Duration::from_millis(1));
+        let sent = send_turn(&mut port, &keys, &mut request);
+        // Nothing is polled before the edge sleeps, as at the end of a turn
+        // of an edge's loop: `sleep` alone has to wake the partitions.
+        let mut answered = 0;
+        while answered < sent {
+            let (count, changed) = &*woken;
+            let before = *count.lock().unwrap();
+            if port.sleep() {
+                let guard = count.lock().unwrap();
+                let (guard, _) = changed
+                    .wait_timeout_while(guard, LONG, |count| *count == before)
+                    .unwrap();
+                assert!(
+                    *guard > before,
+                    "round {round}: the edge was not woken, with {answered} of {sent} answered"
+                );
+            }
+            port.awake();
+            while let Some(event) = port.poll() {
+                accepted(outcome_of(event).2);
+                answered += 1;
+            }
+        }
+    }
+    assert_eq!(total(&handle), request);
+    runtime.shutdown();
+}
+
 #[test]
 fn an_edge_port_takes_no_more_requests_than_it_has_room_to_answer() {
     let storage = MemStorage::new(1);

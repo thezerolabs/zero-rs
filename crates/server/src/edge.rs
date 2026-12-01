@@ -342,7 +342,11 @@ impl<A: App> Edge<A> {
             } else {
                 Some(self.wait(now))
             };
-            let port = &self.gateway.backend().port;
+            // The requests of the turn that has ended wake their partitions
+            // now, with one fence for all of them, whether or not the edge
+            // goes on at once.
+            let port = &mut self.gateway.backend_mut().port;
+            port.flush();
             let slept = wait != Some(Duration::ZERO) && port.sleep();
             let wait = if slept { wait } else { Some(Duration::ZERO) };
             let polled = self.poll.poll(&mut events, wait);
