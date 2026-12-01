@@ -259,20 +259,33 @@ impl<A: App> Shared<A> {
         let Some(blobs) = &self.blobs else {
             return Err((job, no_blobs()));
         };
-        if let BlobJob::Store { data, .. } = &job
-            && data.len() as u64 > blobs.max_blob
-        {
+        let waits = job.waits();
+        if waits > blobs.max_blob {
             let refusal = Refusal::new(RefusalCode::TooLarge, "the blob is larger than the limit");
             return Err((job, refusal));
         }
-        match blobs.tx.push(job) {
-            Ok(()) => {
-                blobs.wake();
-                Ok(())
+        // The queue is bounded in jobs and, for the blobs to be stored, in
+        // bytes: a blob that waits is in memory that nothing else counts.
+        // It is counted before it is queued, so that the worker that takes
+        // it never takes off what was not yet added.
+        let refused = if blobs.admit(waits) {
+            match blobs.tx.push(job) {
+                Ok(()) => {
+                    blobs.wake();
+                    return Ok(());
+                }
+                Err(job) => {
+                    blobs.release(waits);
+                    job
+                }
             }
-            Err(job) if blobs.tx.is_closed() => Err((job, shutting_down())),
-            Err(job) => Err((job, Refusal::overloaded(self.cfg.engine.retry_after_ms))),
+        } else {
+            job
+        };
+        if blobs.tx.is_closed() {
+            return Err((refused, shutting_down()));
         }
+        Err((refused, Refusal::overloaded(self.cfg.engine.retry_after_ms)))
     }
 
     pub(crate) fn edge(&self, id: u32) -> Option<&Arc<EdgeShared<A>>> {

@@ -3,6 +3,11 @@
 //! job when it is free, so a large blob being stored holds up only the
 //! worker storing it. Jobs may finish in any order.
 //!
+//! The queue is bounded in jobs and, for the blobs that wait to be stored,
+//! in bytes: no more may wait than one blob of the largest size for each
+//! worker. A blob past either bound is refused at once as overloaded. A
+//! blob counts until a worker takes it (DX11657).
+//!
 //! When uploads are staged, an upload is stored with an expiry, and the
 //! first worker also sweeps: every `sweep_every` it removes the staged
 //! blobs that expired before the pin followers' horizon, a bounded number
@@ -15,7 +20,7 @@
 //! job, so that no caller waits (DX11214).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
@@ -54,6 +59,17 @@ pub(crate) enum BlobJob {
     },
 }
 
+impl BlobJob {
+    /// The bytes the job keeps in memory while it waits in the queue: a
+    /// blob to be stored. A load waits with a reference only.
+    pub(crate) fn waits(&self) -> u64 {
+        match self {
+            BlobJob::Store { data, .. } => data.len() as u64,
+            BlobJob::Load { .. } => 0,
+        }
+    }
+}
+
 /// The most staged blobs one sweep removes. A sweep that removes this many
 /// is run again at once, between jobs.
 const SWEEP_BATCH: usize = 1024;
@@ -76,6 +92,12 @@ pub(crate) struct BlobShared {
     /// The workers whose store panicked, and what the panic said.
     failures: Mutex<Vec<(usize, String)>>,
     pub(crate) max_blob: u64,
+    /// The bytes of the blobs that wait in the queue to be stored. A blob
+    /// counts from before it is queued until a worker takes it.
+    waiting: AtomicU64,
+    /// The most bytes that may wait so: one blob of the largest size for
+    /// each worker (DX11657).
+    may_wait: u64,
 }
 
 impl BlobShared {
@@ -92,7 +114,37 @@ impl BlobShared {
             working: AtomicUsize::new(workers),
             failures: Mutex::new(Vec::new()),
             max_blob,
+            waiting: AtomicU64::new(0),
+            may_wait: max_blob.saturating_mul(workers.max(1) as u64),
         }
+    }
+
+    /// Counts `bytes` as waiting in the queue, for a blob about to be
+    /// queued. Returns `false`, and counts nothing, if more bytes would
+    /// wait than may.
+    pub(crate) fn admit(&self, bytes: u64) -> bool {
+        let within = |waiting: u64| {
+            waiting
+                .checked_add(bytes)
+                .filter(|total| *total <= self.may_wait)
+        };
+        self.waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, within)
+            .is_ok()
+    }
+
+    /// Takes `bytes` off the count of what waits: a worker has taken the
+    /// blob, or it was not queued after all.
+    pub(crate) fn release(&self, bytes: u64) {
+        let less = |waiting: u64| Some(waiting.saturating_sub(bytes));
+        let _ = self
+            .waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+    }
+
+    /// A job has left the queue: what it counted for no longer waits.
+    fn taken(&self, job: &BlobJob) {
+        self.release(job.waits());
     }
 
     /// The workers whose store panicked, each with what the panic said, for
@@ -137,7 +189,9 @@ impl BlobShared {
     /// Takes the oldest job, if there is one. The queue is held only while
     /// the job is taken, not while it is done.
     fn pop(&self) -> Option<BlobJob> {
-        self.receiver().pop()
+        let job = self.receiver().pop()?;
+        self.taken(&job);
+        Some(job)
     }
 }
 
@@ -454,6 +508,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     // The first worker to stop closes the queue. Whatever is still queued is
     // answered, not dropped; the other workers finish the job in hand.
     let shutting_down = || Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
-    pool.receiver()
-        .close(|job| refuse(&shared, job, shutting_down()));
+    pool.receiver().close(|job| {
+        pool.taken(&job);
+        refuse(&shared, job, shutting_down())
+    });
 }

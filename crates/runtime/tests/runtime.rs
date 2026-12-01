@@ -1505,6 +1505,57 @@ fn one_byte_more_than_may_wait_for_the_blob_workers_is_refused_and_not_queued() 
     runtime.shutdown();
 }
 
+#[test]
+fn a_blob_that_finds_no_place_in_the_queue_is_not_counted_as_waiting() {
+    let gate = Arc::new(WriteGate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 1;
+            cfg.max_blob = 2 << 20;
+            cfg.blob_queue = 2;
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    let watchdog = gate.open_after(Duration::from_secs(10));
+    let first = handle.store_blob(vec![1u8; 2 << 20]);
+    let deadline = Instant::now() + LONG;
+    while gate.held.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first blob never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The queue has two places, and two small blobs take them.
+    let second = handle.store_blob(Bytes::from_static(b"2"));
+    let third = handle.store_blob(Bytes::from_static(b"3"));
+    // A blob that fits in the bytes that may wait, to the byte, finds no
+    // place.
+    let fourth = handle
+        .store_blob(vec![4u8; (2 << 20) - 2])
+        .wait_timeout(Duration::from_secs(2));
+    gate.open();
+    let Ok(fourth) = fourth else {
+        panic!("a third blob was queued where two may wait");
+    };
+    assert_eq!(fourth.unwrap_err().code, RefusalCode::Overloaded);
+    assert_eq!(first.wait().unwrap().len, 2 << 20);
+    assert_eq!(second.wait().unwrap().len, 1);
+    assert_eq!(third.wait().unwrap().len, 1);
+    // Had the blob that was refused stayed in the count, this one would be
+    // past the bound.
+    let fifth = handle.store_blob(vec![5u8; 2 << 20]);
+    assert_eq!(fifth.wait().unwrap().len, 2 << 20);
+    watchdog.join().unwrap();
+    runtime.shutdown();
+}
+
 /// A blob store that counts the handles onto it: those given, and those not
 /// yet dropped.
 struct Counted {
