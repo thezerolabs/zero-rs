@@ -57,6 +57,14 @@
 //! survives while a majority does, damage to at most f replicas heals, and
 //! appends and reads are linearizable ([`linear`]).
 //!
+//! [`run_served`] drives a group that serves an application through the same
+//! plan: each replica runs the engine's [`Member`](zr_engine::Member) beside
+//! its core, with a standby fed by the committed log and saving snapshots on
+//! the replica's disk, and clients follow the primary across failovers. The
+//! engine's rules are checked as [`ClusterRule::Engine`], each meaning for
+//! the group what it means for one engine on one disk, with durability on a
+//! majority of the disks.
+//!
 //! # Example
 //!
 //! ```
@@ -95,9 +103,10 @@ use zr_engine::{EngineConfig, EngineError};
 use zr_io::Faults;
 
 pub use cluster::{
-    BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, ClusterConfig, ClusterFailure,
-    ClusterPlan, ClusterReport, ClusterRule, ClusterViolation, ClusterWorld, ReplicaStore,
-    SIM_CLUSTER, StoreStats, batch_file, batch_of, run_cluster,
+    BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig,
+    ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterViolation, ClusterWorld,
+    ReplicaStore, SIM_CLUSTER, ServedCounts, StoreStats, batch_file, batch_of, run_cluster,
+    run_served,
 };
 pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};

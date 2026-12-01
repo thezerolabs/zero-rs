@@ -11,8 +11,13 @@
 //! writes and syncs that fail. Damage and failures strike only the f
 //! replicas the run marks as faulty (DX0520); crashes, partitions and
 //! stalls strike anyone. Every choice comes from the seed.
+//!
+//! [`ClusterWorld::served`] makes a group that serves an application, and
+//! [`run_served`] drives one: the engine runs on every replica, and the
+//! engine's rules are held across failovers as well (DX0544).
 
 mod history;
+mod served;
 mod store;
 
 use std::collections::VecDeque;
@@ -29,6 +34,8 @@ use zr_wal::batch::check_batch;
 use crate::net::{NetFaults, NetStats, SimNet};
 use history::{Batch, History, Read, Write, payload};
 pub use history::{ClusterRule, ClusterViolation};
+use served::Served;
+pub use served::{CLUSTER_SNAP_DIR, ServedCounts};
 pub use store::{
     BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, ReplicaStore, StoreStats, batch_file,
     batch_of,
@@ -66,6 +73,14 @@ pub struct ClusterConfig {
 }
 
 fn as_is(_: &mut Config) {}
+
+/// Why a group that serves an application takes no raw write or read.
+fn not_raw() -> Refusal {
+    Refusal::new(
+        RefusalCode::BadMessage,
+        "the group serves an application: only its engines write and read",
+    )
+}
 
 impl ClusterConfig {
     /// A group of `replicas` on the default network, disk and clocks.
@@ -249,6 +264,9 @@ pub struct ClusterReport {
     pub untrusted: u64,
     /// What the network did.
     pub net: NetStats,
+    /// What the engines of a group that serves an application did, and
+    /// what the checks of the engine's rules looked at.
+    pub served: ServedCounts,
     /// A digest of everything that happened, which two runs of one seed
     /// share.
     pub digest: u64,
@@ -340,11 +358,26 @@ pub struct ClusterWorld {
     report: ClusterReport,
     digest: u64,
     transcript: VecDeque<String>,
+    /// The engine side, in a group that serves an application.
+    served: Option<Box<Served>>,
 }
 
 impl ClusterWorld {
     /// A new group, its superblocks formatted and every replica started.
     pub fn new(cfg: ClusterConfig) -> ClusterWorld {
+        ClusterWorld::build(cfg, false)
+    }
+
+    /// A new group that serves the reference ledger: every replica runs a
+    /// member of the engine beside its core, with a standby that follows
+    /// the committed log and saves snapshots in [`CLUSTER_SNAP_DIR`], and
+    /// clients that send commands, queries and subscriptions take the
+    /// place of the group's writes and reads (DX0544).
+    pub fn served(cfg: ClusterConfig) -> ClusterWorld {
+        ClusterWorld::build(cfg, true)
+    }
+
+    fn build(cfg: ClusterConfig, serve: bool) -> ClusterWorld {
         let n = cfg.replicas as usize;
         let mut rng = Rng::new(cfg.seed);
         let nodes: Vec<Node> = (0..n)
@@ -371,6 +404,10 @@ impl ClusterWorld {
             })
             .collect();
         let net = SimNet::new(rng.next_u64(), n, cfg.net.clone());
+        let served = serve.then(|| {
+            let disks = nodes.iter().map(|node| node.disk.clone()).collect();
+            Box::new(Served::new(rng.next_u64(), disks))
+        });
         let mut world = ClusterWorld {
             n,
             rng,
@@ -389,6 +426,7 @@ impl ClusterWorld {
             },
             digest: 0xcbf2_9ce4_8422_2325,
             transcript: VecDeque::new(),
+            served,
             cfg,
         };
         for i in 0..n {
@@ -502,6 +540,7 @@ impl ClusterWorld {
             .values()
             .filter(|r| r.answered.is_some())
             .count() as u64;
+        r.served = self.served.as_ref().map(|s| s.counts()).unwrap_or_default();
         r
     }
 
@@ -647,7 +686,9 @@ impl ClusterWorld {
     }
 
     fn disk_step(&mut self, i: usize, t: Nanos) {
-        let Some(done) = self.nodes[i].store.as_mut().and_then(|s| s.advance(t)) else {
+        let done = self.nodes[i].store.as_mut().and_then(|s| s.advance(t));
+        self.held(i);
+        let Some(done) = done else {
             return;
         };
         self.mix(0xd15c ^ ((i as u64) << 8));
@@ -660,6 +701,7 @@ impl ClusterWorld {
 
     /// Carries out what replica `i` asked for at time `t`.
     fn handle(&mut self, i: usize, t: Nanos) {
+        self.serve(i, t);
         let mut out = std::mem::take(&mut self.out);
         for o in out.drain(..) {
             match o {
@@ -674,6 +716,7 @@ impl ClusterWorld {
                     if let Some(s) = self.nodes[i].store.as_mut() {
                         s.give(op, t);
                     }
+                    self.held(i);
                 }
                 Output::Committed { lsn } => {
                     self.mix((lsn.0 << 8) | i as u64);
@@ -716,6 +759,68 @@ impl ClusterWorld {
         self.out = out;
     }
 
+    /// Hands what replica `i`'s store made durable, or stopped holding, to
+    /// the engine side of a group that serves an application.
+    fn held(&mut self, i: usize) {
+        let Some(store) = self.nodes[i].store.as_mut() else {
+            return;
+        };
+        let held = store.take_held();
+        if let Some(s) = self.served.as_mut() {
+            for h in held {
+                s.held(i, h);
+            }
+        }
+    }
+
+    /// Runs the engine side of replica `i` after a call into the replica,
+    /// at time `t`, before what the replica asked for is carried out. Each
+    /// batch its engine hands the replica is a write of the history, known
+    /// by its records (DX0544).
+    fn serve(&mut self, i: usize, t: Nanos) {
+        let Some(mut s) = self.served.take() else {
+            return;
+        };
+        let now = self.local(i, t);
+        let ClusterWorld {
+            nodes,
+            out,
+            history,
+            next_op,
+            ..
+        } = self;
+        if let Some(r) = nodes[i].replica.as_mut() {
+            for (first, count, digest) in s.after(i, now, t, r, out, history) {
+                let last = first.0 + u64::from(count) - 1;
+                let op = *next_op;
+                *next_op += 1;
+                let invoked = history.next();
+                history.writes.push(Write {
+                    op,
+                    node: i,
+                    first: first.0,
+                    last,
+                    hash: r.hash_at(Lsn(last)).unwrap_or(0),
+                    count,
+                    digest,
+                    invoked,
+                    acked: None,
+                });
+                history.engine.insert((first.0, count, digest), op);
+                let w = history.writes.len() - 1;
+                history.pending[i].push(w);
+            }
+        }
+        for line in s.take_notes() {
+            self.note(move || line);
+        }
+        let x = s.mixed();
+        if x != 0 {
+            self.mix(x);
+        }
+        self.served = Some(s);
+    }
+
     // ----- Replicas going down and up -----
 
     /// Starts replica `i` from its disk, now. A start that fails on a
@@ -751,6 +856,10 @@ impl ClusterWorld {
                     Ok(r) => {
                         self.nodes[i].replica = Some(r);
                         self.nodes[i].store = Some(store);
+                        self.held(i);
+                        if let Some(s) = self.served.as_mut() {
+                            s.started(i, &mut self.history);
+                        }
                         self.note(|| {
                             format!(
                                 "replica {i}: started with {found} batches, {} faulty, {} dropped, superblock {}",
@@ -784,6 +893,9 @@ impl ClusterWorld {
         node.stalled_until = None;
         node.inbox.clear();
         self.history.left(i);
+        if let Some(s) = self.served.as_mut() {
+            s.down(i);
+        }
     }
 
     /// Crashes replica `i`'s machine: writes not synced are kept, lost or
@@ -918,8 +1030,12 @@ impl ClusterWorld {
     // ----- Clients -----
 
     /// Asks replica `i` to append a batch of one to three records. Returns
-    /// the position of its last record, or why it was refused.
+    /// the position of its last record, or why it was refused. A group that
+    /// serves an application refuses: its log is its engines'.
     pub fn write(&mut self, i: usize) -> Result<Lsn, Refusal> {
+        if self.served.is_some() {
+            return Err(not_raw());
+        }
         let op = self.next_op;
         self.next_op += 1;
         if !self.reachable(i) {
@@ -973,7 +1089,12 @@ impl ClusterWorld {
     }
 
     /// Asks replica `i` for a read. Returns its id, or why it was refused.
+    /// A group that serves an application refuses: its engines' queries
+    /// read through the replica themselves.
     pub fn read(&mut self, i: usize) -> Result<u64, Refusal> {
+        if self.served.is_some() {
+            return Err(not_raw());
+        }
         let id = self.next_read;
         self.next_read += 1;
         if !self.reachable(i) {
@@ -1246,6 +1367,10 @@ impl ClusterWorld {
                 self.report.batches = log.len() as u64;
                 self.report.view = self.nodes[0].replica.as_ref().map_or(0, |r| r.view());
                 self.history.check(&log);
+                if let Some(s) = self.served.as_mut() {
+                    s.last_copies();
+                    s.check(&log, &mut self.history);
+                }
             }
             Err(e) => self.history.broke(ClusterRule::Agreement, e),
         }
@@ -1324,15 +1449,19 @@ impl ClusterWorld {
             .range(plan.advance.0, plan.advance.1.max(plan.advance.0));
         self.advance(dt);
 
-        if self.rng.chance(plan.write.0, plan.write.1)
-            && let Some(i) = self.client_target()
-        {
-            let _ = self.write(i);
-        }
-        if self.rng.chance(plan.read.0, plan.read.1)
-            && let Some(i) = self.client_target()
-        {
-            let _ = self.read(i);
+        if self.served.is_some() {
+            self.serve_clients(plan);
+        } else {
+            if self.rng.chance(plan.write.0, plan.write.1)
+                && let Some(i) = self.client_target()
+            {
+                let _ = self.write(i);
+            }
+            if self.rng.chance(plan.read.0, plan.read.1)
+                && let Some(i) = self.client_target()
+            {
+                let _ = self.read(i);
+            }
         }
 
         let running: Vec<usize> = (0..self.n)
@@ -1431,6 +1560,77 @@ impl ClusterWorld {
         }
     }
 
+    /// Each client of a group that serves an application asks what it
+    /// asks, if anything, the plan's chances of a write and a read standing
+    /// for those of a command and a query.
+    fn serve_clients(&mut self, plan: &ClusterPlan) {
+        let reached: Vec<bool> = (0..self.n).map(|i| self.reachable(i)).collect();
+        let clients = self.served.as_ref().map_or(0, |s| s.clients());
+        for c in 0..clients {
+            let Some(mut s) = self.served.take() else {
+                return;
+            };
+            let mut asked = None;
+            if let Some((i, what)) = s.next_ask(c, plan, &reached, self.now) {
+                let now = self.local(i, self.now);
+                let ClusterWorld {
+                    nodes,
+                    out,
+                    history,
+                    ..
+                } = self;
+                if let Some(r) = nodes[i].replica.as_mut() {
+                    s.ask(c, i, what, r, now, out, history);
+                    asked = Some(i);
+                }
+            }
+            self.served = Some(s);
+            if let Some(i) = asked {
+                self.handle(i, self.now);
+            }
+        }
+    }
+
+    /// Makes every replica started from now on, in a group that serves an
+    /// application, run engines that release outcomes as soon as they are
+    /// decided ([`Durability::Relaxed`](zr_engine::Durability)), which
+    /// breaks `Engine(Early)` by design: the checks say so. A replica that
+    /// runs keeps the configuration it started with.
+    pub fn relax(&mut self) {
+        if let Some(s) = self.served.as_mut() {
+            s.relax();
+        }
+    }
+
+    /// Runs the steps of `plan` on the group as it stands: its load and its
+    /// faults. A partition the plan starts and that holds at the end is
+    /// healed.
+    pub fn drive(&mut self, plan: &ClusterPlan) {
+        let mut partition_until = None;
+        for _ in 0..plan.steps {
+            self.chaos_step(plan, &mut partition_until);
+        }
+        if partition_until.is_some() {
+            self.heal_links();
+        }
+    }
+
+    /// Lets a tenth of a second pass, a millisecond at a time, then holds
+    /// every replica that runs to having answered every request made of it,
+    /// in a group that serves an application. Call it once the group has
+    /// settled.
+    pub fn answer_all(&mut self) {
+        for _ in 0..100 {
+            self.advance(MS);
+        }
+        let up: Vec<bool> = (0..self.n)
+            .map(|i| self.nodes[i].replica.is_some())
+            .collect();
+        if let Some(s) = self.served.as_ref() {
+            s.unanswered(&up, &mut self.history);
+        }
+    }
+
     fn pick_u64(&mut self, among: &[u64]) -> Option<u64> {
         if among.is_empty() {
             return None;
@@ -1497,7 +1697,26 @@ pub fn run_cluster(
     cfg: ClusterConfig,
     plan: &ClusterPlan,
 ) -> Result<ClusterReport, Box<ClusterFailure>> {
-    let mut world = ClusterWorld::new(cfg);
+    run_group(ClusterWorld::new(cfg), plan)
+}
+
+/// Runs a group that serves the reference ledger through `plan`, as
+/// [`run_cluster`] runs one, and checks the engine's rules across every
+/// failover as well as the group's: once the group has settled, every
+/// request still open is answered ([`ClusterWorld::answer_all`]), and the
+/// standbys, engines and snapshots that come back after every machine
+/// crashed at once hold what the settled log gives.
+pub fn run_served(
+    cfg: ClusterConfig,
+    plan: &ClusterPlan,
+) -> Result<ClusterReport, Box<ClusterFailure>> {
+    run_group(ClusterWorld::served(cfg), plan)
+}
+
+fn run_group(
+    mut world: ClusterWorld,
+    plan: &ClusterPlan,
+) -> Result<ClusterReport, Box<ClusterFailure>> {
     let f = world.faults();
     let damaged = match plan.damaged {
         Some(k) => k,
@@ -1509,7 +1728,12 @@ pub fn run_cluster(
     for _ in 0..plan.steps {
         world.chaos_step(plan, &mut partition_until);
     }
-    let settled = match world.settle(plan.settle_within) {
+    let mut settled = world.settle(plan.settle_within);
+    if settled.is_ok() && world.served.is_some() {
+        world.answer_all();
+        settled = world.settle(plan.settle_within);
+    }
+    let settled = match settled {
         Ok(log) => log,
         Err(v) => {
             world.history.violations.push(v);

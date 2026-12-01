@@ -779,6 +779,17 @@ impl Replica {
         })
     }
 
+    /// The batch of its log that holds `lsn`, if one does.
+    pub fn batch_holding(&self, lsn: Lsn) -> Option<BatchState> {
+        let e = self.log.get(self.log.index_holding(lsn.0)?);
+        Some(BatchState {
+            first: Lsn(e.first),
+            last: Lsn(e.last),
+            hash: e.hash,
+            intact: e.intact,
+        })
+    }
+
     /// Whether it is in normal status with its log in line with its
     /// primary's: the primary itself, or a backup that has accepted the
     /// primary's log and holds all it has been shown of it.

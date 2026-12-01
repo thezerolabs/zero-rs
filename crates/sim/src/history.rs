@@ -16,7 +16,7 @@ use zr_engine::{Core, EngineConfig, Outcome};
 use crate::tap::{Written, lock};
 
 /// The rule a [`Violation`] breaks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rule {
     /// An outcome came out before the position it rests on was durable in
     /// the log. Seen at the moment of release, without waiting for a crash.

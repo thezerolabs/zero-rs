@@ -82,6 +82,42 @@ fn record_for(frame: &[u8]) -> [u8; SECTOR] {
     sector
 }
 
+/// A change in which batches a store holds durable, by chain hash, for the
+/// checks of a group that serves an application (DX0544). Damage done to a
+/// batch after it was made durable does not undo that it was: the store
+/// reports what its writes made durable, not what its disk shows since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// The batch that starts at `first`, with chain hash `hash`, is
+    /// durable: its write, its persist record and its name are synced.
+    Durable {
+        /// Where the batch starts.
+        first: u64,
+        /// Its chain hash.
+        hash: u64,
+    },
+    /// The batch that starts at `first` is being written over with the one
+    /// with chain hash `hash`: whatever else it held there is gone.
+    Writing {
+        /// Where the batch starts.
+        first: u64,
+        /// The chain hash of what is written.
+        hash: u64,
+    },
+    /// The batches that start after `after` are being removed.
+    Above {
+        /// The last position kept.
+        after: u64,
+    },
+}
+
+/// The chain hash of the batch in `frame`, if it has a header.
+fn hash_of(frame: &[u8]) -> Option<(u64, u64)> {
+    decode_batch_header(frame)
+        .ok()
+        .map(|h| (h.first.0, h.hash()))
+}
+
 fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     let len = file.len()? as usize;
     let mut bytes = vec![0u8; len];
@@ -171,6 +207,7 @@ pub struct ReplicaStore {
     work: Option<Work>,
     stopped: bool,
     stats: StoreStats,
+    held: Vec<Held>,
 }
 
 impl ReplicaStore {
@@ -224,6 +261,7 @@ impl ReplicaStore {
             .collect();
         names.sort_unstable();
         let mut batches = Vec::with_capacity(names.len());
+        let mut held = Vec::new();
         let last = names.len().checked_sub(1);
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
@@ -236,6 +274,10 @@ impl ReplicaStore {
                         file.write_at(0, &record_for(frame))?;
                         stats.recorded += 1;
                     }
+                    held.push(Held::Durable {
+                        first: *first,
+                        hash: h.hash(),
+                    });
                     batches.push(Found {
                         first: *first,
                         header: Some(h),
@@ -281,6 +323,7 @@ impl ReplicaStore {
             work: None,
             stopped: false,
             stats: StoreStats::default(),
+            held,
         };
         Ok((store, boot, stats))
     }
@@ -310,6 +353,12 @@ impl ReplicaStore {
     /// What the store has done.
     pub fn stats(&self) -> &StoreStats {
         &self.stats
+    }
+
+    /// The changes in which batches it holds durable since this was last
+    /// called.
+    pub(crate) fn take_held(&mut self) -> Vec<Held> {
+        std::mem::take(&mut self.held)
     }
 
     /// Takes the next step of the operation under way, which is due at or
@@ -368,6 +417,9 @@ impl ReplicaStore {
                 }
             }
             DiskOp::Replace { first, frame } => {
+                if let Some((_, hash)) = hash_of(&frame) {
+                    self.held.push(Held::Writing { first, hash });
+                }
                 let mut file = self.log.open(&batch_file(first))?;
                 file.write_at(BATCH_AT, &frame)?;
                 file.set_len(BATCH_AT + frame.len() as u64)?;
@@ -378,6 +430,7 @@ impl ReplicaStore {
                 }
             }
             DiskOp::Truncate { after } => {
+                self.held.push(Held::Above { after });
                 let mut left: Vec<(u64, String)> = self
                     .log
                     .list()?
@@ -413,6 +466,9 @@ impl ReplicaStore {
                     self.stats.appended += 1;
                 } else {
                     self.stats.replaced += 1;
+                }
+                if let Some((first, hash)) = hash_of(frame) {
+                    self.held.push(Held::Durable { first, hash });
                 }
                 Ok(Some(DiskDone::Done))
             }

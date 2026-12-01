@@ -1,0 +1,294 @@
+//! The replicated cluster serving an application in simulation: every
+//! replica runs the engine's member beside its core, with a standby fed by
+//! the committed log, and clients follow the primary across failovers. Every
+//! run is held to the rules of `ClusterRule`, the engine's among them:
+//! nothing is released before it is durable on a majority of the disks,
+//! nothing acknowledged is lost, nothing is decided twice, every request is
+//! answered once, an engine that steps down leaves nothing waiting, a
+//! subscriber that resumes on the next primary misses nothing and gets
+//! nothing twice, and every copy of the partition is what the settled log
+//! gives.
+//!
+//! `ZR_SIM_SEEDS` sets how many seeds each chaos scenario runs and
+//! `ZR_SIM_STEPS` how many steps each takes. `ZR_SIM_SEED` runs one seed
+//! alone.
+
+mod common;
+
+use common::{each, one_seed, soak_seeds, soak_steps, total};
+use zero_rs_sim::{
+    ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
+    NetFaults, Rule, ServedCounts, run_served,
+};
+use zr_core::Nanos;
+use zr_io::Faults;
+
+const MS: Nanos = 1_000_000;
+/// How long a group may take to settle in a scenario written by hand.
+const SETTLE: Nanos = 30_000 * MS;
+
+/// The seeds of each chaos scenario unless `ZR_SIM_SEEDS` says otherwise.
+const SEEDS_OF_THREE: u64 = 16;
+const SEEDS_OF_FIVE: u64 = 8;
+/// The steps of each seed unless `ZR_SIM_STEPS` says otherwise.
+const STEPS: u64 = 3000;
+
+/// The report of a run, or a failure that names the seed and shows the end
+/// of its transcript.
+#[track_caller]
+fn held(result: Result<ClusterReport, Box<ClusterFailure>>) -> ClusterReport {
+    match result {
+        Ok(report) => report,
+        Err(failure) => panic!(
+            "{failure}(ZR_SIM_SEED={} runs a scenario with this seed alone)",
+            failure.seed
+        ),
+    }
+}
+
+/// The group of a seed. The seeds differ in what a crash does to writes
+/// that were not synced, and in how badly the network behaves.
+fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
+    let mut cfg = ClusterConfig::new(seed, replicas);
+    cfg.disk = match seed % 3 {
+        // Every write that was not synced is lost.
+        0 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        },
+        // Every one is torn.
+        1 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            ..Faults::default()
+        },
+        _ => Faults::default(),
+    };
+    if (seed / 3).is_multiple_of(4) {
+        // A network that loses one message in eight and holds back one in
+        // five.
+        cfg.net = NetFaults {
+            drop: (1, 8),
+            duplicate: (1, 20),
+            hold: (1, 5),
+            ..NetFaults::default()
+        };
+    }
+    cfg
+}
+
+/// What a chaos run counts, by name.
+const COUNTS: [&str; 20] = [
+    "commands sent",
+    "commands accepted",
+    "commands rejected",
+    "requests refused",
+    "commands sent again",
+    "duplicates answered",
+    "queries answered",
+    "items delivered",
+    "items caught up",
+    "subscriptions resumed elsewhere",
+    "engines built",
+    "engines built from a snapshot",
+    "engines stopped",
+    "requests refused at a step-down",
+    "snapshots saved",
+    "outcomes checked against the log",
+    "copies of the partition compared",
+    "crashes",
+    "partitions",
+    "view changes",
+];
+
+fn counts(r: &ClusterReport) -> [u64; 20] {
+    let s: &ServedCounts = &r.served;
+    [
+        s.commands,
+        s.accepted,
+        s.rejected,
+        s.refused,
+        s.retries,
+        s.duplicates,
+        s.answers,
+        s.items,
+        s.caught_up,
+        s.resumed,
+        s.promotions,
+        s.from_snapshot,
+        s.step_downs,
+        s.refused_at_step_down,
+        s.snapshots,
+        s.records,
+        s.states,
+        r.crashes,
+        r.partitions,
+        r.view_changes,
+    ]
+}
+
+/// Runs the chaos scenario for served groups of `replicas`, says what it
+/// met over all its seeds, and checks that it met every kind of event.
+fn chaos(replicas: u16, base: u64, seeds: u64) {
+    let plan = ClusterPlan {
+        steps: soak_steps(STEPS),
+        ..ClusterPlan::default()
+    };
+    let seeds = soak_seeds(base, seeds);
+    let count = seeds.len();
+    let runs = each(seeds, |seed| {
+        counts(&held(run_served(cfg(seed, replicas), &plan)))
+    });
+    let sum = total(&runs);
+    let met: Vec<String> = COUNTS
+        .iter()
+        .zip(sum)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    eprintln!(
+        "served cluster of {replicas}: {count} seeds of {} steps, every rule kept; {}",
+        plan.steps,
+        met.join(", ")
+    );
+    if one_seed() {
+        return;
+    }
+    for (name, n) in COUNTS.iter().zip(sum) {
+        assert!(n > 0, "the chaos met no {name}");
+    }
+}
+
+#[test]
+fn a_served_cluster_of_three_keeps_the_engine_rules_across_failovers() {
+    chaos(3, 13_000_000, SEEDS_OF_THREE);
+}
+
+#[test]
+fn a_served_cluster_of_five_keeps_the_engine_rules_across_failovers() {
+    chaos(5, 15_000_000, SEEDS_OF_FIVE);
+}
+
+#[test]
+fn a_served_cluster_run_repeats_exactly_from_its_seed() {
+    let plan = ClusterPlan {
+        steps: 500,
+        ..ClusterPlan::default()
+    };
+    for replicas in [3, 5] {
+        let a = held(run_served(cfg(77, replicas), &plan));
+        let b = held(run_served(cfg(77, replicas), &plan));
+        assert_eq!(a, b, "two runs of one seed differ");
+        let c = held(run_served(cfg(78, replicas), &plan));
+        assert_ne!(a.digest, c.digest, "two seeds ran alike");
+    }
+}
+
+/// A served group on a network that loses nothing, settled.
+fn calm(seed: u64, replicas: u16) -> ClusterWorld {
+    let mut cfg = ClusterConfig::new(seed, replicas);
+    cfg.net = NetFaults::none();
+    let mut world = ClusterWorld::served(cfg);
+    if let Err(v) = world.settle(SETTLE) {
+        panic!(
+            "seed {seed}: a new group did not settle: {v}\n{}",
+            world.tail(60)
+        );
+    }
+    world
+}
+
+/// Settles the group, answers what is still open, settles it again and
+/// checks every rule.
+#[track_caller]
+fn finish(world: &mut ClusterWorld) -> ClusterReport {
+    let seed = world.config().seed;
+    if let Err(v) = world.settle(SETTLE) {
+        panic!(
+            "seed {seed}: the group did not settle: {v}\n{}",
+            world.tail(60)
+        );
+    }
+    world.answer_all();
+    if let Err(v) = world.settle(SETTLE) {
+        panic!(
+            "seed {seed}: the group did not settle: {v}\n{}",
+            world.tail(60)
+        );
+    }
+    held(world.check())
+}
+
+#[test]
+fn a_served_cluster_refuses_what_its_cut_off_primary_held_and_serves_it_on_the_next() {
+    let mut sum = ServedCounts::default();
+    for seed in 1..=4 {
+        let mut world = calm(seed, 3);
+        world.drive(&ClusterPlan::calm(400));
+        let old = world
+            .primary()
+            .unwrap_or_else(|| panic!("seed {seed}: no primary\n{}", world.tail(60)));
+        // Cut off, the primary holds what it took and cannot commit it, and
+        // the others elect another; clients give up on it and follow the
+        // refusals of the others to the new primary.
+        world.isolate(old, true);
+        world.drive(&ClusterPlan::calm(800));
+        assert!(
+            world.primary().is_some_and(|p| p != old),
+            "seed {seed}: the others elected no primary\n{}",
+            world.tail(60)
+        );
+        // Back in touch, it learns of the new view and steps down, refusing
+        // what it held.
+        world.heal_links();
+        world.drive(&ClusterPlan::calm(400));
+        let r = finish(&mut world);
+        let s = r.served;
+        sum.promotions += s.promotions;
+        sum.step_downs += s.step_downs;
+        sum.refused_at_step_down += s.refused_at_step_down;
+        sum.retries += s.retries;
+        sum.duplicates += s.duplicates;
+        sum.resumed += s.resumed;
+        sum.items += s.items;
+        sum.answers += s.answers;
+        sum.states += s.states;
+    }
+    assert!(sum.promotions >= 8, "{sum:?}");
+    assert!(sum.step_downs >= 4, "{sum:?}");
+    assert!(sum.refused_at_step_down > 0, "{sum:?}");
+    assert!(sum.retries > 0, "{sum:?}");
+    assert!(sum.resumed > 0, "{sum:?}");
+    assert!(sum.items > 0, "{sum:?}");
+    assert!(sum.answers > 0, "{sum:?}");
+    assert!(sum.states > 0, "{sum:?}");
+}
+
+#[test]
+fn a_served_cluster_whose_engines_release_before_the_group_commits_breaks_early() {
+    let mut world = calm(5, 3);
+    // Every replica starts again with engines that release what they
+    // decide at once, before the group has it on a majority of the disks.
+    world.relax();
+    world.crash_all();
+    let _ = world.settle(SETTLE);
+    world.drive(&ClusterPlan::calm(600));
+    let _ = world.settle(SETTLE);
+    world.answer_all();
+    let _ = world.settle(SETTLE);
+    match world.check() {
+        Ok(report) => panic!("the checks saw nothing wrong: {report:?}"),
+        Err(failure) => assert!(
+            failure.breaks(ClusterRule::Engine(Rule::Early)),
+            "{failure}"
+        ),
+    }
+}
+
+#[test]
+fn a_served_cluster_refuses_raw_writes_and_reads() {
+    let mut world = calm(9, 3);
+    let p = world.primary().unwrap_or(0);
+    assert!(world.write(p).is_err());
+    assert!(world.read(p).is_err());
+}

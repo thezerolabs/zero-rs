@@ -7,6 +7,7 @@ use std::fmt;
 use zr_base::crc::crc32c_append;
 use zr_wal::batch::{BatchHeader, batch_records};
 
+use crate::history::Rule;
 use crate::linear::{Op, OpKind, check_linearizable};
 
 /// A rule of the replicated cluster that a simulated run checks.
@@ -40,6 +41,11 @@ pub enum ClusterRule {
     Liveness,
     /// Every replica starts from what its store found.
     Boot,
+    /// A rule of the engine, held across failovers in a group that serves
+    /// an application: each means for the group what it means for one
+    /// engine on one disk, with the group's commit point for durability
+    /// (DX0544).
+    Engine(Rule),
 }
 
 /// One broken rule, and what broke it.
@@ -121,6 +127,10 @@ pub(crate) struct History {
     pub committed: BTreeMap<u64, u64>,
     /// The primary of each view, as replicas reported it.
     pub primaries: BTreeMap<u64, usize>,
+    /// The writes an engine made, by their first position, their number of
+    /// records and the CRC-32C of their records: an engine's records are
+    /// its own, not the payloads of [`payload`].
+    pub engine: BTreeMap<(u64, u32, u32), u64>,
     pub violations: Vec<ClusterViolation>,
 }
 
@@ -248,6 +258,16 @@ impl History {
                         digest = crc32c_append(digest, record);
                     }
                     _ => whole = false,
+                }
+            }
+            // A batch an engine wrote holds records of its own, known by
+            // where it starts and what it holds.
+            if (!whole || op.is_none()) && records.len() == b.header.count as usize {
+                let all = records.iter().fold(0, |d, r| crc32c_append(d, r));
+                if let Some(&o) = self.engine.get(&(first, b.header.count, all)) {
+                    op = Some(o);
+                    digest = all;
+                    whole = true;
                 }
             }
             let Some(op) = op.filter(|_| whole) else {
