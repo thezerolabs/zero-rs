@@ -20,6 +20,7 @@ use zero_rs_sim::{
     ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
     NetFaults, Rule, ServedCounts, run_served,
 };
+use zr_cluster::QueryMode;
 use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
 
@@ -79,7 +80,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 24] = [
+const COUNTS: [&str; 25] = [
     "commands sent",
     "commands accepted",
     "commands rejected",
@@ -104,9 +105,10 @@ const COUNTS: [&str; 24] = [
     "snapshots installed",
     "standbys started again from an installed snapshot",
     "disks lost",
+    "queries answered under a lease",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 24] {
+fn counts(r: &ClusterReport) -> [u64; 25] {
     let s: &ServedCounts = &r.served;
     [
         s.commands,
@@ -133,20 +135,35 @@ fn counts(r: &ClusterReport) -> [u64; 24] {
         r.installed,
         s.restored,
         r.disks_lost,
+        r.leased_reads,
     ]
 }
 
-/// Runs the chaos scenario for served groups of `replicas`, says what it
-/// met over all its seeds, and checks that it met every kind of event.
-fn chaos(replicas: u16, base: u64, seeds: u64) {
+/// The group of a seed whose primaries answer queries under their backups'
+/// leases, with every clock within the drift the lease allows for: 4.5%
+/// each way, at most 1.045/0.955 or 1.094 of one clock to another, where
+/// the default lease allows for 100/90.
+fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
+    let mut cfg = cfg(seed, replicas);
+    cfg.max_drift_ppm = 45_000;
+    cfg.tune = |c| c.query_mode = QueryMode::Lease;
+    cfg
+}
+
+/// Runs the chaos scenario for served groups of `replicas`, set up by
+/// `group`, says what it met over all its seeds, and checks that it met
+/// every kind of event, and queries under a lease exactly when the group
+/// uses leases.
+fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterConfig) {
     let plan = ClusterPlan {
         steps: soak_steps(STEPS),
         ..ClusterPlan::default()
     };
     let seeds = soak_seeds(base, seeds);
     let count = seeds.len();
+    let mode = group(base, replicas).replica(0).query_mode;
     let runs = each(seeds, |seed| {
-        counts(&held(run_served(cfg(seed, replicas), &plan)))
+        counts(&held(run_served(group(seed, replicas), &plan)))
     });
     let sum = total(&runs);
     let met: Vec<String> = COUNTS
@@ -155,7 +172,7 @@ fn chaos(replicas: u16, base: u64, seeds: u64) {
         .map(|(name, n)| format!("{name} {n}"))
         .collect();
     eprintln!(
-        "served cluster of {replicas}: {count} seeds of {} steps, every rule kept; {}",
+        "served cluster of {replicas} ({mode:?}): {count} seeds of {} steps, every rule kept; {}",
         plan.steps,
         met.join(", ")
     );
@@ -163,18 +180,32 @@ fn chaos(replicas: u16, base: u64, seeds: u64) {
         return;
     }
     for (name, n) in COUNTS.iter().zip(sum) {
+        if name.contains("under a lease") {
+            assert_eq!(n > 0, mode == QueryMode::Lease, "{name}: {n}");
+            continue;
+        }
         assert!(n > 0, "the chaos met no {name}");
     }
 }
 
 #[test]
 fn a_served_cluster_of_three_keeps_the_engine_rules_across_failovers() {
-    chaos(3, 13_000_000, SEEDS_OF_THREE);
+    chaos(3, 13_000_000, SEEDS_OF_THREE, cfg);
 }
 
 #[test]
 fn a_served_cluster_of_five_keeps_the_engine_rules_across_failovers() {
-    chaos(5, 15_000_000, SEEDS_OF_FIVE);
+    chaos(5, 15_000_000, SEEDS_OF_FIVE, cfg);
+}
+
+#[test]
+fn a_served_cluster_of_three_querying_under_leases_keeps_the_engine_rules_across_failovers() {
+    chaos(3, 33_000_000, SEEDS_OF_THREE, under_leases);
+}
+
+#[test]
+fn a_served_cluster_of_five_querying_under_leases_keeps_the_engine_rules_across_failovers() {
+    chaos(5, 35_000_000, SEEDS_OF_FIVE, under_leases);
 }
 
 #[test]

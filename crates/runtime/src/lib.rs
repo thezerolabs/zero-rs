@@ -64,7 +64,10 @@
 //! [`RefusalCode::NotLeader`](zr_core::RefusalCode::NotLeader), naming the
 //! node that is when it knows it; `zero-rs-client`'s `GroupClient` follows
 //! that in one hop. A primary answers a query once a round of heartbeats
-//! shows it is still the primary. Snapshots, views and sinks follow only
+//! shows it is still the primary, or, with the replicas' `query_mode` set
+//! to [`QueryMode::Lease`] through [`GroupConfig::tune`], at once while its
+//! backups' leases last, which is safe only while the nodes' clocks keep
+//! within the drift that allows for. Snapshots, views and sinks follow only
 //! what the group committed, on every node.
 //!
 //! To start a group of three, start a runtime on each of three machines,
@@ -156,5 +159,5 @@ pub use stats::PartitionStats;
 pub use storage::{DirStorage, ReplicaDirs, Storage};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
-pub use zr_cluster::Config as ReplicaConfig;
+pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};

@@ -35,18 +35,17 @@
 //!   copy from a peer whose chain hash matches the one known for it
 //!   (DX0514, DX0515).
 //! * A read is answered only from committed state that includes every write
-//!   committed before the read arrived (DX0517).
+//!   committed before the read arrived (DX0517). By default the primary
+//!   makes sure it still leads with a round of heartbeats, which needs no
+//!   clock; under [`QueryMode::Lease`] it relies on its backups' leases
+//!   instead, which holds only while the clocks keep within the drift
+//!   allowed for (DX0580, DX0581).
 //! * A replica releases only committed batches, behind a durable snapshot
 //!   of its standby, and its superblock says where its log starts before
 //!   any file of what it released is removed (DX0565). A replica that needs
 //!   what its peers released, having lost its disk or been away, takes a
 //!   snapshot from one of them, sent in chunks that are each checked, and
 //!   checked whole before it is installed (DX0566, DX0567).
-//!
-//! # Not here yet
-//!
-//! Leases for reads that skip the round trip are not part of this version
-//! (DX0526).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -58,7 +57,7 @@ mod message;
 mod replica;
 mod replicated;
 
-pub use config::{Config, MAX_REPLICAS};
+pub use config::{Config, MAX_REPLICAS, QueryMode};
 pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
 pub use message::{Body, DecodeError, Message};
 pub use replica::{BatchState, Counters, Output, Replica, Role};

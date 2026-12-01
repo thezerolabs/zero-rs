@@ -4,7 +4,9 @@
 //! run fast or slow. Every run is held to the rules of `ClusterRule`:
 //! committed batches agree everywhere, an acknowledged write survives while
 //! a majority does, damage to at most f replicas heals, and appends and
-//! reads are linearizable.
+//! reads are linearizable: with reads behind a round of heartbeats however
+//! the clocks drift, and with reads under leases while the clocks keep
+//! within the drift the lease allows for.
 //!
 //! `ZR_SIM_SEEDS` sets how many seeds each chaos scenario runs and
 //! `ZR_SIM_STEPS` how many steps each takes. `ZR_SIM_SEED` runs one seed
@@ -17,6 +19,7 @@ use zero_rs_sim::{
     BATCH_AT, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
     NetFaults, run_cluster,
 };
+use zr_cluster::QueryMode;
 use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
 
@@ -27,6 +30,11 @@ const SETTLE: Nanos = 30_000 * MS;
 /// The seeds of each chaos scenario unless `ZR_SIM_SEEDS` says otherwise.
 const SEEDS_OF_THREE: u64 = 24;
 const SEEDS_OF_FIVE: u64 = 12;
+/// How far each clock may run fast or slow, in millionths, when reads go
+/// under leases: within the bound of the default lease, which allows a
+/// backup's clock to run up to 100/90 times as fast as its primary's, so
+/// about 5.3% each way. 4.5% each way is at most 1.045/0.955, or 1.094.
+const DRIFT_WITHIN_LEASE: u64 = 45_000;
 /// The steps of each seed unless `ZR_SIM_STEPS` says otherwise.
 const STEPS: u64 = 3000;
 
@@ -76,7 +84,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 32] = [
+const COUNTS: [&str; 33] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -109,9 +117,10 @@ const COUNTS: [&str; 32] = [
     "transfers restarted",
     "disks lost",
     "replicas kept away",
+    "reads answered under a lease",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 32] {
+fn counts(r: &ClusterReport) -> [u64; 33] {
     [
         r.writes[0],
         r.writes[1],
@@ -145,20 +154,32 @@ fn counts(r: &ClusterReport) -> [u64; 32] {
         r.transfers_restarted,
         r.disks_lost,
         r.away,
+        r.leased_reads,
     ]
 }
 
-/// Runs the chaos scenario for groups of `replicas`, says what it met over
-/// all its seeds, and checks that it met every kind of fault.
-fn chaos(replicas: u16, base: u64, seeds: u64) {
+/// The group of a seed whose primaries answer reads under their backups'
+/// leases, with every clock within the drift the lease allows for.
+fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
+    let mut cfg = cfg(seed, replicas);
+    cfg.max_drift_ppm = DRIFT_WITHIN_LEASE;
+    cfg.tune = |c| c.query_mode = QueryMode::Lease;
+    cfg
+}
+
+/// Runs the chaos scenario for groups of `replicas`, set up by `group`, says
+/// what it met over all its seeds, and checks that it met every kind of
+/// fault, and reads under a lease exactly when the group uses leases.
+fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterConfig) {
     let plan = ClusterPlan {
         steps: soak_steps(STEPS),
         ..ClusterPlan::default()
     };
     let seeds = soak_seeds(base, seeds);
     let count = seeds.len();
+    let mode = group(base, replicas).replica(0).query_mode;
     let runs = each(seeds, |seed| {
-        counts(&held(run_cluster(cfg(seed, replicas), &plan)))
+        counts(&held(run_cluster(group(seed, replicas), &plan)))
     });
     let sum = total(&runs);
     let met: Vec<String> = COUNTS
@@ -167,7 +188,7 @@ fn chaos(replicas: u16, base: u64, seeds: u64) {
         .map(|(name, n)| format!("{name} {n}"))
         .collect();
     eprintln!(
-        "cluster of {replicas}: {count} seeds of {} steps, every rule kept; {}",
+        "cluster of {replicas} ({mode:?}): {count} seeds of {} steps, every rule kept; {}",
         plan.steps,
         met.join(", ")
     );
@@ -182,18 +203,32 @@ fn chaos(replicas: u16, base: u64, seeds: u64) {
             || name.contains("left by a crash")
             || name.contains("refused at their install")
             || name.contains("restarted");
+        if name.contains("under a lease") {
+            assert_eq!(n > 0, mode == QueryMode::Lease, "{name}: {n}");
+            continue;
+        }
         assert!(rare || n > 0, "the chaos met no {name}");
     }
 }
 
 #[test]
 fn a_cluster_of_three_keeps_every_rule_through_crashes_partitions_and_damage() {
-    chaos(3, 3_000_000, SEEDS_OF_THREE);
+    chaos(3, 3_000_000, SEEDS_OF_THREE, cfg);
 }
 
 #[test]
 fn a_cluster_of_five_keeps_every_rule_through_crashes_partitions_and_damage() {
-    chaos(5, 5_000_000, SEEDS_OF_FIVE);
+    chaos(5, 5_000_000, SEEDS_OF_FIVE, cfg);
+}
+
+#[test]
+fn a_cluster_of_three_reading_under_leases_keeps_every_rule_while_clocks_drift_within_the_bound() {
+    chaos(3, 23_000_000, SEEDS_OF_THREE, under_leases);
+}
+
+#[test]
+fn a_cluster_of_five_reading_under_leases_keeps_every_rule_while_clocks_drift_within_the_bound() {
+    chaos(5, 25_000_000, SEEDS_OF_FIVE, under_leases);
 }
 
 #[test]
@@ -231,9 +266,28 @@ fn a_cluster_run_repeats_exactly_from_its_seed() {
 /// whole: the scenarios that look at a log's files expect it, and those of
 /// released logs set up their own groups.
 fn calm(seed: u64, replicas: u16) -> ClusterWorld {
+    started(calm_config(seed, replicas))
+}
+
+fn calm_config(seed: u64, replicas: u16) -> ClusterConfig {
     let mut cfg = ClusterConfig::new(seed, replicas);
     cfg.net = NetFaults::none();
     cfg.snapshot_every = u64::MAX;
+    cfg
+}
+
+/// A calm group whose primaries answer reads under their backups' leases,
+/// with clocks that run fast or slow by up to `drift_ppm` millionths.
+fn calm_under_leases(seed: u64, replicas: u16, drift_ppm: u64) -> ClusterWorld {
+    let mut cfg = calm_config(seed, replicas);
+    cfg.max_drift_ppm = drift_ppm;
+    cfg.tune = |c| c.query_mode = QueryMode::Lease;
+    started(cfg)
+}
+
+/// The group of `cfg`, settled.
+fn started(cfg: ClusterConfig) -> ClusterWorld {
+    let seed = cfg.seed;
     let mut world = ClusterWorld::new(cfg);
     if let Err(v) = world.settle(SETTLE) {
         panic!(
@@ -566,6 +620,74 @@ fn a_read_at_a_cluster_primary_cut_off_with_a_slow_clock_is_never_answered() {
         if let Err(failure) = world.check() {
             panic!("{failure}");
         }
+    }
+}
+
+#[test]
+fn a_cluster_primary_cut_off_under_leases_within_the_drift_bound_answers_till_a_view_could_start() {
+    for replicas in [3u16, 5] {
+        let mut world = calm_under_leases(180 + u64::from(replicas), replicas, DRIFT_WITHIN_LEASE);
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 4);
+        settle(&mut world);
+        // The worst the bound allows for: the primary's clock slow, every
+        // other fast.
+        let fast = DRIFT_WITHIN_LEASE as i64;
+        for i in 0..replicas as usize {
+            world.set_drift(i, if i == p { -fast } else { fast });
+        }
+        world.isolate(p, true);
+        // At once its backups' leases last, and no other view can have
+        // started: it answers from what it holds, without a round.
+        let head = world.replica(p).map(|r| r.head());
+        let early = world.read(p).expect("the primary takes the read");
+        assert_eq!(world.read_answer(early), head);
+        assert!(world.counters(p).leased_reads > 0);
+        let q = new_primary(&mut world, p);
+        commit_writes(&mut world, q, 3);
+        // The backups' promises outlast its leases, by any of the clocks:
+        // by the time another view started, the leases had lapsed, and
+        // what it takes now waits for a round that no one answers.
+        let mut reads = Vec::new();
+        for _ in 0..3 {
+            if let Ok(id) = world.read(p) {
+                reads.push(id);
+            }
+            world.advance(5 * MS);
+        }
+        world.advance(500 * MS);
+        world.isolate(p, false);
+        settle(&mut world);
+        for id in &reads {
+            assert_eq!(world.read_answer(*id), None, "read {id} was answered");
+        }
+        if let Err(failure) = world.check() {
+            panic!("{failure}");
+        }
+    }
+}
+
+#[test]
+fn the_cluster_check_catches_a_stale_lease_read_from_a_primary_whose_clock_runs_too_slow() {
+    for replicas in [3u16, 5] {
+        let mut world = calm_under_leases(190 + u64::from(replicas), replicas, DRIFT_WITHIN_LEASE);
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 4);
+        settle(&mut world);
+        // The old primary's clock runs at a tenth of the true rate, far
+        // slower than the lease allows for, and it hears from no one.
+        world.set_drift(p, -900_000);
+        world.isolate(p, true);
+        let q = new_primary(&mut world, p);
+        commit_writes(&mut world, q, 3);
+        // By its own clock its backups' leases still last, though the
+        // group has moved on: it answers from what it holds.
+        let stale = world.read(p).expect("the old primary takes the read");
+        assert!(world.read_answer(stale).is_some(), "the read waits");
+        world.isolate(p, false);
+        settle(&mut world);
+        let failure = world.check().expect_err("a stale read is caught");
+        assert!(failure.breaks(ClusterRule::Linearizable), "{failure}");
     }
 }
 

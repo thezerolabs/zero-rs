@@ -282,6 +282,9 @@ pub struct ClusterReport {
     pub writes: [u64; 3],
     /// Reads asked for, taken by a primary, and answered.
     pub reads: [u64; 3],
+    /// Reads a primary answered under its backups' leases, without a round
+    /// of heartbeats.
+    pub leased_reads: u64,
     /// Batches in the settled log.
     pub batches: u64,
     /// The view the group settled in.
@@ -420,6 +423,7 @@ struct Node {
 }
 
 fn add(sum: &mut Counters, c: &Counters) {
+    sum.leased_reads += c.leased_reads;
     sum.view_changes += c.view_changes;
     sum.views_started += c.views_started;
     sum.recoveries += c.recoveries;
@@ -613,6 +617,7 @@ impl ClusterWorld {
         for i in 0..self.n {
             add(&mut c, &self.counters(i));
         }
+        r.leased_reads = c.leased_reads;
         r.view_changes = c.view_changes;
         r.views_started = c.views_started;
         r.recoveries = c.recoveries;

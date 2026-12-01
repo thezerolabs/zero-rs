@@ -605,16 +605,18 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
 
     /// One round of work. Returns whether there was any.
     fn turn(&mut self) -> bool {
+        std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
+        lock(&self.inbox.peer).take_into(&mut self.peers);
+        // Read once what arrived is taken: under leases, a backup's promise
+        // runs from a time after every message it answers arrived (DX0581).
         let now = self.now();
         self.member.set_time(self.shared.clock.wall());
         let mut worked = false;
-        std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
         while let Some(done) = self.dones.pop_front() {
             self.replica.disk_done(now, done, &mut self.out);
             self.after();
             worked = true;
         }
-        lock(&self.inbox.peer).take_into(&mut self.peers);
         while let Some(message) = self.peers.pop_front() {
             self.replica.receive(now, message, &mut self.out);
             self.after();
@@ -634,6 +636,10 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             self.after();
         }
         self.keep(now);
+        // Read again for the requests: a query that a primary answers under
+        // its backups' leases is answered as of this time, so the margin
+        // for drift need not cover the work above (DX0581).
+        let now = self.now();
         let mut taken = 0;
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
             let Some(request) = self.rx.pop() else { break };

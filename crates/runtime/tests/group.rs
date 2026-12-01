@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime,
-    RuntimeConfig, RuntimeError, TcpLinks,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, QueryMode,
+    ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, IdemKey, PartitionId, QueryCtx, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
@@ -27,6 +27,13 @@ fn quick(c: &mut ReplicaConfig) {
     c.heartbeat = 20 * MS;
     c.election_timeout = 300 * MS;
     c.request_timeout = 50 * MS;
+}
+
+/// The same, with primaries that answer queries under their backups'
+/// leases.
+fn quick_leases(c: &mut ReplicaConfig) {
+    quick(c);
+    c.query_mode = QueryMode::Lease;
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -276,6 +283,24 @@ fn a_group_of_three_keeps_what_it_acknowledged_when_its_primary_stops() {
     // A deposit sent again with its key is not decided twice.
     assert_eq!(deposit(&nodes, "alice", 11, 5).1, 60);
     assert_eq!(balance(&nodes, "alice").1, 60);
+}
+
+#[test]
+fn a_group_under_leases_answers_queries_and_keeps_what_it_acknowledged_when_its_primary_stops() {
+    let (_net, mut nodes) = group(3, quick_leases, |_| {});
+    let mut primary = 0;
+    for i in 1..=10u64 {
+        let (at, now) = deposit(&nodes, "alice", u128::from(i), i);
+        assert_eq!(now, i * (i + 1) / 2);
+        primary = at;
+        // Answered by the primary, with every deposit acknowledged so far.
+        assert_eq!(balance(&nodes, "alice"), (primary, now));
+    }
+    nodes[primary].take().unwrap().shutdown();
+    let (next, now) = deposit(&nodes, "alice", 11, 5);
+    assert_ne!(next, primary);
+    assert_eq!(now, 60, "the new primary has every acknowledged deposit");
+    assert_eq!(balance(&nodes, "alice"), (next, 60));
 }
 
 #[test]

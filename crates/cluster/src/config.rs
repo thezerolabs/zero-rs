@@ -7,6 +7,37 @@ use zr_core::Nanos;
 /// this gains nothing: every write waits for a majority.
 pub const MAX_REPLICAS: u16 = 15;
 
+/// How the primary makes sure it still leads before it answers a read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryMode {
+    /// The primary sends a round of heartbeats after the read arrives and
+    /// answers once f backups have answered it (DX0517). Safe however the
+    /// clocks drift, at the cost of a round trip per read.
+    #[default]
+    Quorum,
+    /// The primary answers from what it holds while f backups' leases last:
+    /// each backup promises, in every `PrepareOk`, to take no part in a
+    /// view change for `lease_duration`, and the primary counts on that
+    /// only until the time it sent the heartbeat round the backup answered,
+    /// plus `lease_duration`, minus `max_clock_drift`. Without a lease, a
+    /// read waits for a round as under `Quorum`.
+    ///
+    /// Safe only while, over any `lease_duration` of a backup's clock, the
+    /// primary's clock runs at least `lease_duration - max_clock_drift`:
+    /// at the defaults, while no clock runs more than about 5% fast or slow.
+    /// The time a replica is given must not be earlier than the moment the
+    /// messages it is given arrived, and the margin also covers the time
+    /// from reading the clock to answering a read.
+    ///
+    /// A replica that starts takes no part in a view change for
+    /// `lease_duration`, as it cannot know what it promised before it
+    /// stopped; a backup whose primary leaves the view is freed of what it
+    /// promised since. A group leaves this mode by stopping every replica,
+    /// or by keeping each one down for `lease_duration` before it starts
+    /// under `Quorum`, where a start promises nothing.
+    Lease,
+}
+
 /// How one replica of a group is set up. Every replica of a group must be
 /// given the same values, apart from `replica` and `seed`.
 #[derive(Clone, Debug)]
@@ -65,6 +96,14 @@ pub struct Config {
     /// reads and sends for one request, and what the receiver holds ahead
     /// of what it has written.
     pub snapshot_window: usize,
+    /// How the primary makes sure it still leads before it answers a read.
+    pub query_mode: QueryMode,
+    /// How long a backup promises, under [`QueryMode::Lease`], to take no
+    /// part in a view change after it answers its primary.
+    pub lease_duration: Nanos,
+    /// How much of `lease_duration` the primary gives up to the drift of
+    /// the clocks and to the time a turn takes, under [`QueryMode::Lease`].
+    pub max_clock_drift: Nanos,
 }
 
 impl Config {
@@ -90,6 +129,9 @@ impl Config {
             release_step: 4096,
             snapshot_chunk: 1 << 20,
             snapshot_window: 4,
+            query_mode: QueryMode::Quorum,
+            lease_duration: 100_000_000,
+            max_clock_drift: 10_000_000,
         }
     }
 
@@ -133,6 +175,15 @@ impl Config {
         if self.max_batch_bytes <= zr_wal::batch::BATCH_HEADER {
             return Err("the largest batch cannot hold a record");
         }
+        if self.max_clock_drift >= self.lease_duration {
+            return Err("the drift allowed for takes the whole lease");
+        }
+        if self.query_mode == QueryMode::Lease
+            && self.heartbeat.saturating_add(self.max_clock_drift) >= self.lease_duration
+        {
+            // The lease is renewed by the backups' answers to heartbeats.
+            return Err("the lease runs out between two heartbeats");
+        }
         Ok(())
     }
 }
@@ -151,5 +202,21 @@ mod tests {
         assert!(Config::new(1, 0, 0, 17, 0).check().is_err());
         assert!(Config::new(0, 0, 0, 3, 0).check().is_err());
         assert_eq!(Config::new(1, 0, 0, 5, 0).faults(), 2);
+    }
+
+    #[test]
+    fn a_lease_outlasts_the_drift_allowed_for_and_the_time_between_heartbeats() {
+        let mut c = Config::new(1, 0, 0, 3, 0);
+        assert_eq!(c.query_mode, QueryMode::Quorum);
+        c.query_mode = QueryMode::Lease;
+        assert!(c.check().is_ok());
+        c.max_clock_drift = c.lease_duration;
+        assert!(c.check().is_err());
+        c.max_clock_drift = 10_000_000;
+        c.heartbeat = c.lease_duration - c.max_clock_drift;
+        assert!(c.check().is_err());
+        // Under the round of heartbeats, the lease is never used.
+        c.query_mode = QueryMode::Quorum;
+        assert!(c.check().is_ok());
     }
 }

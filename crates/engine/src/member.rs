@@ -327,8 +327,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
     }
 
     /// Answers a query once a round of the replica's heartbeats shows it is
-    /// still the primary, so that a primary the group has left behind never
-    /// answers from what it holds (DX0541). `now` is the replica's clock.
+    /// still the primary, or under `QueryMode::Lease` once its backups'
+    /// leases do, so that a primary the group has left behind never answers
+    /// from what it holds (DX0541, DX0580). `now` is the replica's clock.
     #[allow(
         clippy::too_many_arguments,
         reason = "a query and the replica it waits on"

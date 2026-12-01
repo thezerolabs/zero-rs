@@ -50,6 +50,10 @@ pub enum Body {
         hash: u64,
         /// The latest heartbeat round the sender has seen.
         round: u64,
+        /// For how long, from when it sent this, the sender takes no part
+        /// in a view change, in nanoseconds of its clock: its lease to the
+        /// primary. 0 promises nothing.
+        lease: u64,
     },
     /// From the primary, every heartbeat and for each read: the commit
     /// point, how far the primary's log goes, and the heartbeat round.
@@ -248,10 +252,16 @@ impl Message {
                 put_u64(out, *commit);
                 put_frame(out, frame);
             }
-            Body::PrepareOk { head, hash, round } => {
+            Body::PrepareOk {
+                head,
+                hash,
+                round,
+                lease,
+            } => {
                 put_u64(out, *head);
                 put_u64(out, *hash);
                 put_u64(out, *round);
+                put_u64(out, *lease);
             }
             Body::Commit {
                 commit,
@@ -383,6 +393,7 @@ impl Message {
                 head: r.u64()?,
                 hash: r.u64()?,
                 round: r.u64()?,
+                lease: r.u64()?,
             },
             COMMIT => Body::Commit {
                 commit: r.u64()?,
@@ -597,6 +608,7 @@ mod tests {
                 head: 6,
                 hash: 99,
                 round: 4,
+                lease: 100_000_000,
             },
             Body::Commit {
                 commit: 4,

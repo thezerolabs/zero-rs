@@ -33,6 +33,12 @@
 //! * Reads (DX0517). A read waits until the commit point reaches the
 //!   primary's head as it was when the read came, and f backups have
 //!   answered a heartbeat sent after that.
+//! * Leases (DX0580 to DX0582). Under [`QueryMode::Lease`], a backup
+//!   promises in every PrepareOk to take no part in a view change for a
+//!   while, keeps the promise across a restart, and is freed of it only by
+//!   its primary leaving the view; while f backups' promises last, by the
+//!   primary's clock less a margin for drift, a read needs no round of
+//!   heartbeats.
 //! * Releasing the log (DX0565). The replica's driver says how far a
 //!   durable snapshot of its standby lets the log go; the replica releases
 //!   committed batches up to there in bounded steps, writing where its log
@@ -52,7 +58,7 @@ use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_wal::SuperblockState;
 use zr_wal::batch::{BatchHeader, batch_len, check_batch, decode_batch_header, encode_batch};
 
-use crate::config::Config;
+use crate::config::{Config, QueryMode};
 use crate::disk::{Boot, BootError, DiskDone, DiskOp, Found};
 use crate::log::{Entry, Log};
 use crate::message::{Body, Message};
@@ -130,6 +136,9 @@ pub enum Output {
 /// Counts of what a replica has done since it started.
 #[derive(Clone, Debug, Default)]
 pub struct Counters {
+    /// Reads answered under the backups' leases, without waiting for a
+    /// round of heartbeats.
+    pub leased_reads: u64,
     /// View changes it started or joined.
     pub view_changes: u64,
     /// Views it started as their primary.
@@ -305,12 +314,26 @@ struct Fetch {
     at: Nanos,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ReadWait {
     id: u64,
     lsn: u64,
+    /// The heartbeat round that f backups must answer for the read to pass
+    /// without a lease: one sent after the read came. A read that came
+    /// under a lease names the round after the last one sent, which goes
+    /// out only if the lease lapses first.
     round: u64,
 }
+
+/// How many of the times its heartbeat rounds were sent a primary keeps,
+/// under [`QueryMode::Lease`].
+const SENT_KEPT: usize = 64;
+/// It keeps one for every this much of `lease_duration`: a round's time is
+/// taken as that of the last round kept at or before it, which is never
+/// later, and the lease it gives is at most this much shorter. The rounds
+/// kept then reach back about two lease durations, beyond which a round's
+/// lease has lapsed anyway.
+const SENT_GRAIN: Nanos = 32;
 
 /// Where the log starts beside a superblock it cannot trust: the number of
 /// the batches the store found that it leaves out, the position before the
@@ -446,11 +469,26 @@ pub struct Replica {
     rounds: Vec<u64>,
     round: u64,
     reads: VecDeque<ReadWait>,
+    /// Until when, by this replica's clock, each backup's lease lasts:
+    /// the time the round it answered was sent, plus what it promised, at
+    /// most `lease_duration`, less `max_clock_drift` (DX0580).
+    leases: Vec<Nanos>,
+    /// Heartbeat rounds of this view and when they were sent, oldest first,
+    /// one every `lease_duration / SENT_GRAIN` at most.
+    sent: VecDeque<(u64, Nanos)>,
     next_heartbeat: Nanos,
     /// Since when a faulty batch above the commit point has stood with the
     /// commit point not moving (DX0521).
     blocked_since: Option<Nanos>,
     // As backup.
+    /// Until when, by this replica's clock, it has promised in this run to
+    /// take no part in a view change (DX0580). The primary of its view frees
+    /// it by leaving that view (DX0582).
+    promised_until: Nanos,
+    /// Until when it keeps the promises it may have made before it last
+    /// stopped, to primaries it may not know of: a start promises anew, and
+    /// nothing frees it of that (DX0581).
+    kept_until: Nanos,
     primary_commit: u64,
     seen_round: u64,
     sent_ack: u64,
@@ -544,8 +582,12 @@ impl Replica {
             rounds: vec![0; n],
             round: 0,
             reads: VecDeque::new(),
+            leases: vec![0; n],
+            sent: VecDeque::new(),
             next_heartbeat: now,
             blocked_since: None,
+            promised_until: 0,
+            kept_until: 0,
             primary_commit: 0,
             seen_round: 0,
             sent_ack: 0,
@@ -630,7 +672,14 @@ impl Replica {
                 r.commit = c;
                 r.sb = sb;
                 r.sb_durable = sb;
+                // It may have followed a later view than its superblock
+                // says, and promised that view's primary, before it stopped.
+                r.promise_at_start(now);
                 if r.primary_of(r.view) == r.cfg.replica {
+                    // It made no promise in the view it voted in, as that
+                    // view's primary: what it may have promised is to help
+                    // no view after a later one form, and the next view
+                    // cannot form once a later one has (DX0581).
                     r.start_view_change(now, r.view + 1, out);
                 } else {
                     r.deadline = now + r.spread();
@@ -641,6 +690,7 @@ impl Replica {
                 }
             }
             recovering => {
+                r.promise_at_start(now);
                 // In a group of one there is no other log to rank its own
                 // against.
                 r.anchored = r.cfg.replicas == 1;
@@ -679,7 +729,7 @@ impl Replica {
                 }
             }
             Status::ViewChange => {
-                if now >= self.deadline {
+                if now >= self.deadline && !self.promised(now) {
                     self.start_view_change(now, self.view + 1, out);
                 } else {
                     if self.svc_sent.is_some_and(|t| now >= t + self.cfg.heartbeat) {
@@ -699,14 +749,14 @@ impl Replica {
             Status::Normal => {
                 if self.is_primary() {
                     if self.snapshot_commit().is_some() {
-                        self.try_commit(out);
+                        self.try_commit(now, out);
                     }
                     if self.blocked(now) {
                         self.start_view_change(now, self.view + 1, out);
                     } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
-                } else if now >= self.last_heard + self.patience {
+                } else if now >= self.last_heard + self.patience && !self.promised(now) {
                     if self.anchored {
                         self.start_view_change(now, self.view + 1, out);
                     } else {
@@ -797,9 +847,12 @@ impl Replica {
                 self.on_start_view(now, from, view, commit, head, out)
             }
             Body::Prepare { commit, frame } => self.on_prepare(now, from, view, commit, frame, out),
-            Body::PrepareOk { head, hash, round } => {
-                self.on_prepare_ok(from, view, head, hash, round)
-            }
+            Body::PrepareOk {
+                head,
+                hash,
+                round,
+                lease,
+            } => self.on_prepare_ok(from, view, head, hash, round, lease),
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
         }
         self.progress(now, out);
@@ -971,14 +1024,20 @@ impl Replica {
         // cannot stand in for it, even at the same time by the clock: a
         // coarse clock gives two moments one time, and a backup may have
         // answered that round before the read came, then left the view
-        // (DX0517).
-        self.heartbeat(now, out);
+        // (DX0517). Under a lease the round waits: it goes out only if the
+        // lease lapses before the read is answered (DX0580).
+        let round = if self.leased(now) {
+            self.round + 1
+        } else {
+            self.heartbeat(now, out);
+            self.round
+        };
         self.reads.push_back(ReadWait {
             id,
             lsn: self.log.head(),
-            round: self.round,
+            round,
         });
-        self.check_reads(out);
+        self.check_reads(now, out);
         Ok(())
     }
 
@@ -1401,6 +1460,8 @@ impl Replica {
         self.acks.fill(0);
         self.rounds.fill(0);
         self.round = 0;
+        self.leases.fill(0);
+        self.sent.clear();
         self.blocked_since = None;
         self.primary_commit = 0;
         self.seen_round = 0;
@@ -1431,12 +1492,12 @@ impl Replica {
             }
             Status::Normal => {
                 if self.is_primary() {
-                    self.try_commit(out);
+                    self.try_commit(now, out);
                 } else {
                     self.sync_progress(now, out);
                     self.follow_commit(out);
                     self.declare(out);
-                    self.ack(out);
+                    self.ack(now, out);
                 }
             }
         }
@@ -1471,6 +1532,19 @@ impl Replica {
 
     fn heartbeat(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.round += 1;
+        if self.cfg.query_mode == QueryMode::Lease {
+            let grain = self.cfg.lease_duration / SENT_GRAIN;
+            if self
+                .sent
+                .back()
+                .is_none_or(|&(_, at)| now >= at.saturating_add(grain))
+            {
+                if self.sent.len() == SENT_KEPT {
+                    self.sent.pop_front();
+                }
+                self.sent.push_back((self.round, now));
+            }
+        }
         let body = Body::Commit {
             commit: self.commit,
             head: self.log.head(),
@@ -1480,7 +1554,7 @@ impl Replica {
         self.next_heartbeat = now + self.cfg.heartbeat;
     }
 
-    fn try_commit(&mut self, out: &mut Vec<Output>) {
+    fn try_commit(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let own = self.durable_point(self.log.head());
         let me = self.cfg.replica as usize;
         let mut points: Vec<u64> = (0..self.acks.len())
@@ -1491,7 +1565,7 @@ impl Replica {
         if c > self.commit {
             self.set_commit(c, out);
         }
-        self.check_reads(out);
+        self.check_reads(now, out);
     }
 
     /// The end of the batch that holds the newest snapshot of this
@@ -1510,17 +1584,31 @@ impl Replica {
         e.hash.map(|_| e.last)
     }
 
-    fn check_reads(&mut self, out: &mut Vec<Output>) {
+    /// Answers the reads whose barrier has passed, in the order they came:
+    /// the commit point covers the head as it was when the read came, and
+    /// either f backups' leases last at `now` or f backups have answered
+    /// the read's round (DX0517, DX0580).
+    fn check_reads(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let me = self.cfg.replica as usize;
-        while let Some(r) = self.reads.front() {
+        let leased = self.leased(now);
+        if !leased && self.reads.back().is_some_and(|r| r.round > self.round) {
+            // Reads came under a lease that has lapsed: their round goes
+            // out now, after they came. Rounds only grow along the queue.
+            self.heartbeat(now, out);
+        }
+        while let Some(&r) = self.reads.front() {
             if self.commit < r.lsn {
                 break;
             }
-            let answered = (0..self.rounds.len())
-                .filter(|&j| j != me && self.rounds[j] >= r.round)
-                .count();
-            if answered < self.f {
-                break;
+            if leased {
+                self.counters.leased_reads += 1;
+            } else {
+                let answered = (0..self.rounds.len())
+                    .filter(|&j| j != me && self.rounds[j] >= r.round)
+                    .count();
+                if answered < self.f {
+                    break;
+                }
             }
             out.push(Output::ReadReady {
                 id: r.id,
@@ -1530,7 +1618,38 @@ impl Replica {
         }
     }
 
-    fn on_prepare_ok(&mut self, from: u16, view: u64, head: u64, hash: u64, round: u64) {
+    /// Whether f backups' leases last at `now`, under
+    /// [`QueryMode::Lease`]: then no view after this one can have started,
+    /// since that needs f + 1 replicas to take part, and every backup but
+    /// those that promised would not be enough without this primary
+    /// (DX0580).
+    fn leased(&self, now: Nanos) -> bool {
+        if self.cfg.query_mode != QueryMode::Lease || !self.is_primary() {
+            return false;
+        }
+        let me = self.cfg.replica as usize;
+        let lasting = (0..self.leases.len())
+            .filter(|&j| j != me && self.leases[j] > now)
+            .count();
+        lasting >= self.f
+    }
+
+    /// When heartbeat round `round` of this view was sent, or a time
+    /// before that: the time of the last round kept at or before it.
+    fn sent_at(&self, round: u64) -> Option<Nanos> {
+        let i = self.sent.partition_point(|&(r, _)| r <= round);
+        i.checked_sub(1).map(|i| self.sent[i].1)
+    }
+
+    fn on_prepare_ok(
+        &mut self,
+        from: u16,
+        view: u64,
+        head: u64,
+        hash: u64,
+        round: u64,
+        lease: u64,
+    ) {
         if view != self.view || !self.is_primary() {
             return;
         }
@@ -1538,6 +1657,18 @@ impl Replica {
         self.rounds[j] = self.rounds[j].max(round);
         if head > self.acks[j] && self.log.hash_at(head) == Some(hash) {
             self.acks[j] = head;
+        }
+        // The backup promised after it saw `round`, so after the round was
+        // sent; counting from when it was sent, by this clock, and giving
+        // up the margin for drift, the lease ends before the promise does
+        // while the clocks keep within it (DX0580).
+        let drift = self.cfg.max_clock_drift;
+        if self.cfg.query_mode == QueryMode::Lease
+            && lease > drift
+            && let Some(sent) = self.sent_at(round)
+        {
+            let until = sent.saturating_add(lease.min(self.cfg.lease_duration) - drift);
+            self.leases[j] = self.leases[j].max(until);
         }
     }
 
@@ -1683,7 +1814,7 @@ impl Replica {
         self.write_superblock(out);
     }
 
-    fn ack(&mut self, out: &mut Vec<Output>) {
+    fn ack(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let Some(s) = &self.sync else {
             return;
         };
@@ -1695,14 +1826,63 @@ impl Replica {
         };
         if point > self.sent_ack || self.echo {
             let hash = self.log.hash_at(point).unwrap_or(0);
+            let lease = match self.cfg.query_mode {
+                QueryMode::Lease => {
+                    self.promise(now);
+                    self.cfg.lease_duration
+                }
+                QueryMode::Quorum => 0,
+            };
             let body = Body::PrepareOk {
                 head: point,
                 hash,
                 round: self.seen_round,
+                lease,
             };
             self.send(self.primary_of(self.view), body, out);
             self.sent_ack = self.sent_ack.max(point);
             self.echo = false;
+        }
+    }
+
+    // ----- Leases -----
+
+    /// Promises, under [`QueryMode::Lease`], to take no part in a view
+    /// change until `lease_duration` from `now` (DX0580).
+    fn promise(&mut self, now: Nanos) {
+        if self.cfg.query_mode == QueryMode::Lease {
+            self.promised_until = self
+                .promised_until
+                .max(now.saturating_add(self.cfg.lease_duration));
+        }
+    }
+
+    /// Promises, under [`QueryMode::Lease`], as a replica starts, what it
+    /// may have promised before it stopped: no part in a view change for
+    /// `lease_duration` (DX0581). It cannot know when it last promised, nor
+    /// to which primary, so the promise runs from now and nothing frees it.
+    fn promise_at_start(&mut self, now: Nanos) {
+        if self.cfg.query_mode == QueryMode::Lease {
+            self.kept_until = now.saturating_add(self.cfg.lease_duration);
+        }
+    }
+
+    /// Whether a promise holds at `now`: the replica neither starts nor
+    /// joins a view change, though it follows a view that has started
+    /// without it, and a primary of a later view that it hears from.
+    fn promised(&self, now: Nanos) -> bool {
+        now < self.promised_until.max(self.kept_until)
+    }
+
+    /// A message from `from` for a view later than this replica's: if it
+    /// came from the primary of the view this backup is in, that primary
+    /// has left the view, and answers no read in it any more. The backup is
+    /// free of what it promised in this run: to that primary, and to those
+    /// of earlier views, which answer none under a lease once a later view
+    /// has formed (DX0582).
+    fn freed_by(&mut self, from: u16) {
+        if self.status == Status::Normal && from == self.primary_of(self.view) {
+            self.promised_until = 0;
         }
     }
 
@@ -1734,6 +1914,10 @@ impl Replica {
             return;
         }
         if view > self.view {
+            self.freed_by(from);
+            if self.promised(now) {
+                return;
+            }
             self.start_view_change(now, view, out);
         }
         if view != self.view {
@@ -1760,6 +1944,10 @@ impl Replica {
             return;
         }
         if view > self.view {
+            self.freed_by(from);
+            if self.promised(now) {
+                return;
+            }
             self.start_view_change(now, view, out);
         }
         if view != self.view {
@@ -1907,6 +2095,8 @@ impl Replica {
         self.status = Status::Normal;
         self.acks.fill(0);
         self.rounds.fill(0);
+        self.leases.fill(0);
+        self.sent.clear();
         self.counters.views_started += 1;
         out.push(Output::Role {
             view: self.view,
@@ -1918,7 +2108,7 @@ impl Replica {
         };
         self.send_all(body, out);
         self.next_heartbeat = now + self.cfg.heartbeat;
-        self.try_commit(out);
+        self.try_commit(now, out);
     }
 
     // ----- Recovery -----
