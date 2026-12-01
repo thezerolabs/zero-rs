@@ -7,6 +7,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use support::*;
 use zero_rs_smtp::SmtpConfig;
+use zr_core::RefusalCode;
 use zr_gateway::Carrier;
 
 /// AUTH PLAIN with `passwd` as the initial response.
@@ -178,6 +179,19 @@ fn a_client_can_give_up_on_auth_and_try_again() {
         AUTH_TAKEN
     );
     assert_eq!(send(&mut h), ("token-2".into(), "token-2".into()));
+}
+
+#[test]
+fn a_password_the_checks_refuse_is_answered_535_and_is_not_kept() {
+    let mut h = Harness::secure_greeted(patient());
+    h.gateway
+        .refuse
+        .push_back(refusal(RefusalCode::Unauthorized));
+    assert_eq!(h.say(&auth("wrong")), AUTH_INVALID);
+    // Nothing was taken, so the client may try again, and the password the
+    // checks let through is the one that goes with the mail.
+    assert_eq!(h.say(&auth("token-1")), AUTH_TAKEN);
+    assert_eq!(send(&mut h), ("token-1".into(), "token-1".into()));
 }
 
 #[test]
