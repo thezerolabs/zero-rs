@@ -15,14 +15,20 @@ pub struct H1Config {
     /// The most header fields accepted in a request head, and in a trailer
     /// section. More are answered 431.
     pub max_headers: usize,
-    /// How long a client may take to send a complete request head, counted
-    /// from its first byte. A head that is still incomplete then is answered
-    /// 408. It is also how long a new connection may stay silent before it
-    /// is closed.
+    /// How long a client may take over a request head, counted from its
+    /// first byte. What arrives of the head buys only the time it is worth
+    /// at [`min_rate`](H1Config::min_rate), and never more than this long
+    /// from when it came; a head is small, so that is little. A head that
+    /// is still incomplete when the time is up is answered 408. It is also
+    /// how long a new connection may stay silent before it is closed.
     pub head_timeout: Nanos,
-    /// How long a client may take to send a complete request body, counted
-    /// from the end of the head. A body that is still incomplete then is
-    /// answered 408.
+    /// How long a request body may stand still, counted from the end of the
+    /// head. What arrives of the body buys the time it is worth at
+    /// [`min_rate`](H1Config::min_rate), and never more than this long from
+    /// when it came: a body that keeps to the rate is given the time it
+    /// needs, whatever its size, and one that falls behind is answered 408
+    /// (DX11753). With no minimum rate it is how long the whole body may
+    /// take.
     pub body_timeout: Nanos,
     /// How long a connection may sit between requests with nothing arriving
     /// before it is closed.
@@ -32,14 +38,20 @@ pub struct H1Config {
     /// the time it is worth at [`min_rate`](H1Config::min_rate), and never
     /// more than this long from when it was taken.
     pub write_timeout: Nanos,
-    /// The slowest a client may take what waits for it, in bytes a second,
-    /// once it has used up the [`write_timeout`](H1Config::write_timeout) it
-    /// starts with: a whole response, a streamed body and a tunnel alike.
-    /// Bytes that the connection takes push the deadline on by the time
-    /// they are worth at this rate, so a client that keeps to it is never
-    /// cut off, and one that takes a byte now and then is cut off about as
-    /// soon as one that takes none (DX11750). Zero asks for no rate: any
-    /// byte then starts the time again.
+    /// The slowest a client may be, in bytes a second, once it has used up
+    /// the time it starts with: [`write_timeout`](H1Config::write_timeout)
+    /// to take what waits for it, a whole response, a streamed body and a
+    /// tunnel alike; [`body_timeout`](H1Config::body_timeout) to send a
+    /// request body; [`head_timeout`](H1Config::head_timeout) to send a
+    /// request head. Bytes that move push the deadline on by the time they
+    /// are worth at this rate, so a client that keeps to it is never cut
+    /// off, and one that moves a byte now and then is cut off about as soon
+    /// as one that moves none (DX11750, DX11753). Of a chunked body only
+    /// its content counts, not its framing.
+    ///
+    /// Zero asks for no rate, and then the times are what they were before
+    /// there was one: any byte the connection takes starts the time for
+    /// output again, and a head and a body each have their time as a whole.
     pub min_rate: u32,
     /// The most output, in bytes, that may wait for a streamed body or a
     /// tunnel. When a client reads so slowly that more than this is waiting,
@@ -56,8 +68,9 @@ pub struct H1Config {
 
 impl Default for H1Config {
     /// A 16 KiB head, 64 header fields, 10 seconds for a head, 30 seconds for
-    /// a body, 60 seconds idle, 30 seconds for stalled output, 1 KiB a
-    /// second at the least, 1 MiB of pending output and no `alt-svc`.
+    /// a body that stands still, 60 seconds idle, 30 seconds for stalled
+    /// output, 1 KiB a second at the least, 1 MiB of pending output and no
+    /// `alt-svc`.
     fn default() -> H1Config {
         H1Config {
             max_head_bytes: 16 * 1024,

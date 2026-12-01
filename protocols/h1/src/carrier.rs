@@ -122,8 +122,10 @@ pub struct H1Carrier<H: HttpHandler> {
     started: bool,
     /// Part of a request head has arrived.
     head_started: bool,
-    /// When the head, the body or the idle wait runs out.
-    deadline: Option<Nanos>,
+    /// When the head, the body or the idle wait runs out. The bytes of a
+    /// head or a body that arrive move it on by the time they are worth at
+    /// the minimum rate; nothing moves the idle wait (DX11753).
+    deadline: Option<Pace>,
     /// When unsent output is given up on, kept while any waits: what the
     /// connection takes moves it on only by the time those bytes are worth
     /// at the minimum rate (DX11750).
@@ -271,7 +273,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         if !self.inbuf.is_empty() {
             if !self.head_started {
                 self.head_started = true;
-                self.deadline = Some(now.saturating_add(self.config.head_timeout));
+                self.deadline = Some(Pace::start(now, self.config.head_timeout));
             }
             // Parsing starts over each time, so it is tried only when a line
             // has been completed since the last try, or the limit is reached.
@@ -307,6 +309,9 @@ impl<H: HttpHandler> H1Carrier<H> {
         match self.read(conn, buf) {
             Fill::Data(n) => {
                 self.inbuf.extend_from_slice(&buf[..n]);
+                if self.head_started {
+                    self.note_input(n, self.config.head_timeout, now);
+                }
                 true
             }
             Fill::End => true,
@@ -315,6 +320,26 @@ impl<H: HttpHandler> H1Carrier<H> {
                 self.abandon(conn, gateway, b"read failed");
                 false
             }
+        }
+    }
+
+    /// Moves the deadline of the head or the body that is arriving on by
+    /// the time `moved` bytes of it are worth at the minimum rate, and never
+    /// past `grace` from now. A client that keeps to the rate is so given
+    /// the time it needs, and one that sends a byte now and then is not.
+    /// With no minimum rate nothing moves the deadline, which is then the
+    /// time the whole head or body may take, as it was before there was a
+    /// rate (DX11753).
+    fn note_input(&mut self, moved: usize, grace: Nanos, now: Nanos) {
+        if self.config.min_rate == 0 {
+            return;
+        }
+        match &mut self.deadline {
+            // Bytes that come once the time has run out buy no more of it.
+            Some(pace) if !pace.expired(now) => {
+                pace.moved(now, moved, self.config.min_rate, grace);
+            }
+            _ => {}
         }
     }
 
@@ -417,7 +442,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         if expect_continue {
             self.queue(Bytes::from_static(b"HTTP/1.1 100 Continue\r\n\r\n"));
         }
-        self.deadline = Some(now.saturating_add(self.config.body_timeout));
+        self.deadline = Some(Pace::start(now, self.config.body_timeout));
         self.incoming = Some(Incoming {
             request,
             body: BytesMut::new(),
@@ -441,6 +466,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.phase = Phase::Closing;
             return true;
         };
+        let had = incoming.body.len();
         let complete = match incoming.chunked.as_mut() {
             Some(chunked) => {
                 let (max_bytes, max_fields) = (self.config.max_head_bytes, self.config.max_headers);
@@ -506,7 +532,11 @@ impl<H: HttpHandler> H1Carrier<H> {
                 return false;
             }
         };
+        // Only what has become body counts: the framing of a chunked body
+        // and its trailers buy no time.
+        let arrived = incoming.body.len() - had;
         self.incoming = Some(incoming);
+        self.note_input(arrived, self.config.body_timeout, now);
         again
     }
 
@@ -668,7 +698,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.phase = Phase::Head;
         self.head_started = false;
         self.scanned = 0;
-        self.deadline = Some(now.saturating_add(self.config.idle_timeout));
+        self.deadline = Some(Pace::start(now, self.config.idle_timeout));
         if self.inbuf.is_empty() {
             // Do not keep a read buffer for a connection that sits idle.
             self.inbuf = BytesMut::new();
@@ -899,7 +929,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             if was_waiting && self.phase == Phase::Head && !self.head_started {
                 // The wait for the next request starts when the last
                 // response has left, however long the client took over it.
-                self.deadline = Some(now.saturating_add(self.config.idle_timeout));
+                self.deadline = Some(Pace::start(now, self.config.idle_timeout));
             }
             return;
         }
@@ -925,7 +955,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.abandon(conn, gateway, b"client is not reading");
             return;
         }
-        if self.deadline.is_some_and(|at| at <= now) {
+        if self.deadline.is_some_and(|pace| pace.expired(now)) {
             self.deadline = None;
             match self.phase {
                 // Nothing of a request has arrived: close without a word.
@@ -987,7 +1017,7 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
         }
         if !self.started {
             self.started = true;
-            self.deadline = Some(now.saturating_add(self.config.head_timeout));
+            self.deadline = Some(Pace::start(now, self.config.head_timeout));
         }
         while let Some(event) = conn.poll_event() {
             match event {
@@ -1044,8 +1074,9 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
             // Ask to be driven at once, to learn the time.
             return Some(0);
         }
+        let deadline = self.deadline.map(|pace| pace.deadline());
         let stall = self.stall.map(|pace| pace.deadline());
-        [self.deadline, stall, self.handler.next_timeout()]
+        [deadline, stall, self.handler.next_timeout()]
             .into_iter()
             .flatten()
             .min()

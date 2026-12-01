@@ -538,7 +538,11 @@ fn a_head_that_takes_too_long_gets_408() {
 
 #[test]
 fn a_body_that_takes_too_long_gets_408() {
-    let mut h = Harness::new();
+    // With no minimum rate, the time is for the whole body.
+    let mut h = Harness::with(H1Config {
+        min_rate: 0,
+        ..H1Config::default()
+    });
     h.send("POST /echo HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nabc");
     assert_eq!(h.carrier.next_timeout(), Some(h.now + 30 * SECOND));
     h.advance(29 * SECOND);

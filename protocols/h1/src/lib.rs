@@ -36,6 +36,12 @@
 //!   off; one that takes nothing, or a byte now and then, has its
 //!   connection closed. The wait for the next request starts only once the
 //!   last response has left.
+//! * A request that is arriving is held to the same rate. A body is given
+//!   [`H1Config::body_timeout`] and a head [`H1Config::head_timeout`], and
+//!   what arrives buys only the time it is worth at the rate: a body that
+//!   keeps to it is given the time it needs, whatever its size, and one
+//!   that falls behind is answered 408. Of a chunked body only the content
+//!   counts, so its framing and its trailers buy no time.
 //! * What a connection holds when the carrier returns, the part of a request
 //!   body that has arrived and output the client has not taken, is charged
 //!   to the server's budget that [`Dispatch`](zr_gateway::Dispatch) gives.

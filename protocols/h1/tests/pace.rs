@@ -9,18 +9,20 @@ use zr_gateway::{Budget, Carrier, Connection, Read, StreamId};
 
 /// What the client does each time its turn comes.
 #[derive(Copy, Clone)]
-enum Step {
+enum Step<'a> {
     /// Reads this many bytes of what the server has sent.
     Take(usize),
     /// Sends this many bytes of a request body.
     Send(usize),
+    /// Sends these bytes.
+    Write(&'a [u8]),
 }
 
 /// Plays a client that moves some bytes every `gap`, and a driver that calls
 /// the carrier whenever it asks to be called, as the server does. Stops
 /// when the carrier is finished or once `until` has passed, and leaves the
 /// time where it stopped.
-fn trickle(h: &mut Harness, step: Step, gap: Nanos, until: Nanos) {
+fn trickle(h: &mut Harness, step: Step<'_>, gap: Nanos, until: Nanos) {
     let mut byte_at = h.now + gap;
     while !h.carrier.is_done() {
         let timer = h.carrier.next_timeout().unwrap_or(Nanos::MAX);
@@ -38,6 +40,9 @@ fn trickle(h: &mut Harness, step: Step, gap: Nanos, until: Nanos) {
                 }
                 Step::Send(bytes) => {
                     let _ = h.client.write(StreamId::SINGLE, &vec![b'x'; bytes]);
+                }
+                Step::Write(bytes) => {
+                    let _ = h.client.write(StreamId::SINGLE, bytes);
                 }
             }
         }
@@ -328,5 +333,125 @@ fn a_client_that_sends_a_byte_of_a_head_now_and_then_is_timed_out_within_twice_t
         (h.now - started) / SECOND
     );
     assert!(h.now <= started + 2 * grace);
+    assert_timed_out(&mut h);
+}
+
+#[test]
+fn a_body_at_the_minimum_rate_is_always_the_whole_time_for_a_body_from_being_timed_out() {
+    let mut h = Harness::new();
+    let rate = H1Config::default().min_rate as usize;
+    let grace = H1Config::default().body_timeout;
+    h.send(format!(
+        "POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
+        100 * rate
+    ));
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    for _ in 0..99 {
+        h.now += SECOND;
+        h.send(vec![b'x'; rate]);
+        assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    }
+    h.now += SECOND;
+    h.send(vec![b'x'; rate]);
+    assert_eq!(String::from_utf8(h.recv()).unwrap(), ok("102400"));
+}
+
+#[test]
+fn a_body_sent_at_half_the_minimum_rate_is_timed_out_after_about_twice_the_time_for_a_body() {
+    let mut h = Harness::new();
+    let rate = H1Config::default().min_rate as usize;
+    let grace = H1Config::default().body_timeout;
+    h.send("POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 1000000\r\n\r\n");
+    let started = h.now;
+    // Each second it sends what is worth half a second.
+    trickle(&mut h, Step::Send(rate / 2), SECOND, started + 4 * grace);
+    assert!(h.carrier.is_done());
+    assert!(h.now > started + 2 * grace - 5 * SECOND);
+    assert!(h.now <= started + 2 * grace);
+    assert_timed_out(&mut h);
+}
+
+#[test]
+fn a_burst_of_a_body_buys_no_more_than_the_time_for_a_body() {
+    let mut h = Harness::new();
+    let grace = H1Config::default().body_timeout;
+    h.client.set_window(2 << 20);
+    h.send("POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 2000000\r\n\r\n");
+    h.now += 10 * SECOND;
+    // A mebibyte at once is worth a quarter of an hour at the rate.
+    h.send(vec![b'x'; 1 << 20]);
+    assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
+    h.advance(grace - 1);
+    assert!(!h.carrier.is_done());
+    h.advance(1);
+    assert_timed_out(&mut h);
+}
+
+#[test]
+fn the_framing_of_a_chunked_body_buys_it_no_time() {
+    let mut h = Harness::new();
+    let grace = H1Config::default().body_timeout;
+    h.send("POST /echo HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n");
+    // Each second a chunk of one byte under a thousand bytes of extension:
+    // about as many bytes as the rate asks for, and one of them content.
+    let chunk = [&b"1;pad="[..], &[b'p'; 1000][..], &b"\r\nx\r\n"[..]].concat();
+    let started = h.now;
+    trickle(&mut h, Step::Write(&chunk), SECOND, started + 4 * grace);
+    assert!(
+        h.carrier.is_done(),
+        "still connected {} seconds on",
+        (h.now - started) / SECOND
+    );
+    assert!(h.now <= started + grace + SECOND);
+    assert_timed_out(&mut h);
+}
+
+#[test]
+fn a_head_sent_at_the_minimum_rate_is_given_the_time_it_needs() {
+    let mut h = Harness::new();
+    let rate = H1Config::default().min_rate as usize;
+    let head = format!(
+        "GET /hello HTTP/1.1\r\nHost: h\r\nX-Long: {}\r\n\r\n",
+        "v".repeat(14 * 1024)
+    );
+    let started = h.now;
+    for (second, piece) in head.as_bytes().chunks(rate).enumerate() {
+        h.now = started + second as Nanos * SECOND;
+        h.send(piece);
+        assert!(!h.carrier.is_done(), "timed out {second} seconds on");
+    }
+    assert!(h.now > started + H1Config::default().head_timeout);
+    assert_eq!(String::from_utf8(h.recv()).unwrap(), ok("hello"));
+}
+
+#[test]
+fn with_no_minimum_rate_a_body_and_a_head_each_have_their_time_as_a_whole() {
+    let config = || H1Config {
+        min_rate: 0,
+        ..H1Config::default()
+    };
+    // A body that comes at sixty thousand bytes a second, all the same.
+    let mut h = Harness::with(config());
+    h.send("POST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: 4000000\r\n\r\n");
+    let started = h.now;
+    trickle(
+        &mut h,
+        Step::Send(60_000),
+        SECOND,
+        started + 4 * config().body_timeout,
+    );
+    assert_eq!(h.now, started + config().body_timeout);
+    assert_timed_out(&mut h);
+    // A head that comes at a kibibyte a second.
+    let mut h = Harness::with(config());
+    h.send("GET /hello HTTP/1.1\r\nHost: h\r\nX-Long: ");
+    let started = h.now;
+    trickle(
+        &mut h,
+        Step::Send(1024),
+        SECOND,
+        started + 4 * config().head_timeout,
+    );
+    assert_eq!(h.now, started + config().head_timeout);
     assert_timed_out(&mut h);
 }
