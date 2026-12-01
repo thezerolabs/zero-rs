@@ -291,6 +291,23 @@ pub struct Wal {
     keyed: bool,
 }
 
+impl Drop for Wal {
+    /// Waits for the segment that is being prepared, if one is.
+    ///
+    /// The preparation goes on away from this thread whether or not anyone
+    /// waits for it, and it creates, writes and syncs a file in the log's
+    /// directory, which whoever opened the log may hold on to. A log that
+    /// has been dropped has left its directory: the log can be opened
+    /// again, or the directory removed, at once, with no file appearing in
+    /// it afterwards. The wait is as long as what is left of preparing one
+    /// segment (DX11325).
+    fn drop(&mut self) {
+        if let Spare::Preparing(pending) = std::mem::replace(&mut self.spare, Spare::None) {
+            let _ = wait(pending);
+        }
+    }
+}
+
 fn corrupt(lsn: Lsn, detail: impl Into<String>) -> LogError {
     LogError::Corrupt {
         lsn,
