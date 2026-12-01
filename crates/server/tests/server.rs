@@ -7,10 +7,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use zero_rs_server::{Protocol, Server, TlsSettings};
-use zr_client::{Client, IdemKey, Reply};
+use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
+use zr_client::{BlobRef, Client, IdemKey, Reply};
+use zr_core::BlobStore;
 use zr_gateway::{BLOB_STORE, Check, CheckCtx, Checks, Slot, Verdict};
-use zr_runtime::Runtime;
+use zr_io::SimClock;
+use zr_runtime::{Outcome, Runtime};
 use zr_testkit::Ledger;
+use zr_testkit::inbox::{Count as Messages, Inbox, Query};
 use zr_transport::pki_types::ServerName;
 use zr_transport::rustls::{ClientConnection, StreamOwned};
 
@@ -1280,6 +1284,234 @@ fn uploads_past_the_memory_budget_are_refused_until_others_end() {
         assert_eq!(response.status, 201, "{response:?}");
     }
     wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// A check that takes the credential for the tenant.
+struct TenantFromCredential;
+
+impl Check for TenantFromCredential {
+    fn name(&self) -> &'static str {
+        "tenant from credential"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        message.tenant = message.credential.clone();
+        Verdict::Pass
+    }
+}
+
+/// Sends one request on a fresh connection, with `token` as its bearer
+/// token unless it is empty, and reads the response.
+fn http_as(addr: SocketAddr, token: &str, method: &str, target: &str, body: &str) -> Response {
+    let authorization = match token {
+        "" => String::new(),
+        token => format!("authorization: Bearer {token}\r\n"),
+    };
+    let mut stream = connect(addr);
+    let request = format!(
+        "{method} {target} HTTP/1.1\r\nhost: test\r\n{authorization}content-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    read_response(&mut BufReader::new(stream))
+}
+
+/// The id of a blob in a path: `<64 hex digits>-<length>`.
+fn blob_id(blob: &BlobRef) -> String {
+    format!("{}-{}", blob.hex(), blob.len)
+}
+
+#[test]
+fn a_tenant_is_told_another_tenants_blob_does_not_exist_over_http_and_native() {
+    const CONTRACT: &[u8] = b"secret-contract";
+    let store = MemBlobStore::with_config(BlobConfig {
+        scope: BlobScope::TenantKeyed {
+            secret: BlobSecret::new([7u8; 32]),
+        },
+        ..BlobConfig::default()
+    })
+    .unwrap();
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(store)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Native, local())
+        .checks(|_| Checks::new().with(Slot::Tenant, Box::new(TenantFromCredential)))
+        .start()
+        .unwrap();
+    let web = server.addr(Protocol::Http).unwrap();
+
+    // Tenant A stores the contract over HTTP, and reads it back.
+    let stored = http_as(web, "tenant-a", "POST", "/blobs", "secret-contract");
+    assert_eq!(stored.status, 201, "{stored:?}");
+    let json: serde_json::Value = serde_json::from_slice(&stored.body).unwrap();
+    let hex = json["blob"].as_str().unwrap();
+    let of_a = BlobRef::from_hex(hex, CONTRACT.len() as u64).unwrap();
+    assert_eq!(json["id"].as_str().unwrap(), blob_id(&of_a));
+    let read = http_as(
+        web,
+        "tenant-a",
+        "GET",
+        &format!("/blobs/{}", blob_id(&of_a)),
+        "",
+    );
+    assert_eq!((read.status, &read.body[..]), (200, CONTRACT), "{read:?}");
+
+    // The name the content has where blobs are not kept apart: its
+    // SHA-256 and its length.
+    let mut shared = MemBlobStore::new();
+    let id = shared.begin().unwrap();
+    shared.write(id, CONTRACT).unwrap();
+    let sha256 = shared.finish(id).unwrap();
+    assert_ne!(sha256, of_a);
+    let never = BlobRef {
+        hash: [5; 32],
+        len: CONTRACT.len() as u64,
+    };
+
+    // Tenant B, or a client with no tenant, asking for it by A's name or
+    // by its SHA-256 gets the answer a blob that does not exist gets.
+    let absent = http_as(
+        web,
+        "tenant-b",
+        "GET",
+        &format!("/blobs/{}", blob_id(&never)),
+        "",
+    );
+    assert_eq!(absent.status, 404, "{absent:?}");
+    for token in ["tenant-b", ""] {
+        for name in [of_a, sha256] {
+            let got = http_as(web, token, "GET", &format!("/blobs/{}", blob_id(&name)), "");
+            assert_eq!(
+                (got.status, got.text()),
+                (absent.status, absent.text()),
+                "{token:?} asking for {name:?}"
+            );
+        }
+    }
+
+    // The same over the native protocol.
+    let native = server.addr(Protocol::Native).unwrap();
+    let connect_as = |tenant: &str| {
+        let mut client = Client::connect(native).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client.set_credential(tenant.to_string());
+        client
+    };
+    let refusal = |reply: Reply| match reply {
+        Reply::Refused(refusal) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let mut b = connect_as("tenant-b");
+    let absent = refusal(b.load_blob(&never).unwrap());
+    assert_eq!(absent.code, zr_client::RefusalCode::NotFound);
+    for name in [of_a, sha256] {
+        assert_eq!(refusal(b.load_blob(&name).unwrap()), absent, "{name:?}");
+    }
+    // Tenant A gets the same name over either protocol, and the content.
+    let mut a = connect_as("tenant-a");
+    match a.store_blob(CONTRACT).unwrap() {
+        Reply::BlobStored { blob } => assert_eq!(blob, of_a),
+        other => panic!("{other:?}"),
+    }
+    match a.load_blob(&of_a).unwrap() {
+        Reply::Blob { body, .. } => assert_eq!(&body[..], CONTRACT),
+        other => panic!("{other:?}"),
+    }
+    // Tenant B storing the same content gets a name of its own.
+    match b.store_blob(CONTRACT).unwrap() {
+        Reply::BlobStored { blob } => {
+            assert_ne!(blob, of_a);
+            assert_ne!(blob, sha256);
+        }
+        other => panic!("{other:?}"),
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn the_content_of_a_refused_mail_is_swept_after_its_expiry_and_an_accepted_mails_is_kept() {
+    const SECOND: u64 = 1_000_000_000;
+    let clock = SimClock::new(1_700_000_000 * SECOND);
+    let store = MemBlobStore::new();
+    let runtime = Runtime::builder(Inbox)
+        .memory()
+        .blobs(store.clone())
+        .clock(Arc::new(clock.clone()))
+        .configure(|cfg| {
+            cfg.blob_ttl = Duration::from_secs(10);
+            cfg.sweep_every = Duration::from_secs(1);
+        })
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Smtp, local())
+        .start()
+        .unwrap();
+    let stream = connect(server.addr(Protocol::Smtp).unwrap());
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    assert_eq!(smtp_reply(&mut reader).0, 220);
+    writer.write_all(b"EHLO client.test\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut reader).0, 250);
+    let mut send = |to: &str, content: &str| {
+        for (line, code) in [
+            (String::from("MAIL FROM:<a@client.test>\r\n"), 250),
+            (format!("RCPT TO:<{to}>\r\n"), 250),
+            (String::from("DATA\r\n"), 354),
+        ] {
+            writer.write_all(line.as_bytes()).unwrap();
+            let (got, text) = smtp_reply(&mut reader);
+            assert_eq!(got, code, "{line:?} got {text:?}");
+        }
+        writer
+            .write_all(format!("{content}\r\n.\r\n").as_bytes())
+            .unwrap();
+        smtp_reply(&mut reader)
+    };
+    let (code, text) = send("ann@server.test", "Subject: hi\r\n\r\nkept");
+    assert_eq!(code, 250, "{text}");
+    // The inbox turns away mail for a mailbox whose name starts with
+    // `nobody`: the content was stored, and no fact names it.
+    let (code, text) = send("nobody@server.test", "Subject: hi\r\n\r\nturned away");
+    assert!((400..600).contains(&code), "{code} {text}");
+    writer.write_all(b"QUIT\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut reader).0, 221);
+
+    let content = |blob: &BlobRef| String::from_utf8(store.get(blob).unwrap()).unwrap();
+    wait_for("the accepted mail's content to be pinned", || {
+        store.len() == 1
+    });
+    let accepted = store.refs()[0];
+    assert!(content(&accepted).ends_with("kept\r\n"));
+    let staged = store.staged_blobs();
+    assert_eq!(staged.len(), 1);
+    let refused = staged[0].0;
+    assert!(content(&refused).ends_with("turned away\r\n"));
+
+    clock.advance(11 * SECOND);
+    wait_for("the refused mail's content to be swept", || {
+        clock.advance(SECOND / 10);
+        store.get(&refused).is_none()
+    });
+    assert!(content(&accepted).ends_with("kept\r\n"));
+    let handle = runtime.handle();
+    match handle.query("ann@server.test", Query::Count).wait() {
+        Outcome::Answer {
+            answer: Messages(n),
+            ..
+        } => assert_eq!(n, 1),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(runtime.health().missing_blobs, 0);
     server.shutdown();
     runtime.shutdown();
 }

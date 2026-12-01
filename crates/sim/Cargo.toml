@@ -16,4 +16,5 @@ zr-wal.workspace = true
 zr-store.workspace = true
 
 [dev-dependencies]
+zr-blob.workspace = true
 zr-testkit.workspace = true
