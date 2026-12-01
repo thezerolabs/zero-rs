@@ -248,9 +248,21 @@ pub struct ServerConfig {
     /// bytes back as they send them and when they end. What a connection
     /// holds only while its edge works on it is not counted, so each edge
     /// may go past the budget by what one connection takes in or is given
-    /// at a time. Nor are a TCP connection's buffers between its socket and
-    /// its carrier: those of its link, which [`ServerConfig::link`] bounds,
-    /// and up to 64 KiB on its way to the socket. The default is 1 GiB.
+    /// at a time.
+    ///
+    /// A TCP connection's buffers between its socket and its carrier are
+    /// counted as well: those of its link, which [`ServerConfig::link`]
+    /// bounds, and up to 64 KiB on its way to the socket. They are counted
+    /// from one turn of the edge's work on the connection to the next, as
+    /// far as the connection's share and the budget have room, and they
+    /// make way for what the connection's own carrier asks for. So a
+    /// client that does not read, or whose requests wait, takes from what
+    /// the other connections may hold. Nothing is refused or closed on
+    /// account of these buffers themselves. Where they find no room they
+    /// are held all the same, within the link's limits, and that part of
+    /// them is not counted (DX11112). What QUIC holds for an HTTP/3
+    /// connection is not counted either; the windows in
+    /// [`ServerConfig::quic`] bound it (DX11114). The default is 1 GiB.
     pub memory_budget: usize,
     /// The most of [`ServerConfig::memory_budget`] one connection may hold,
     /// in bytes: its share. Everything a connection is charged counts

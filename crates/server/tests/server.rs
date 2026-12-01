@@ -2108,11 +2108,109 @@ fn what_a_link_holds_for_a_client_that_does_not_read_is_counted_against_the_budg
         "the client took no answer until the send queue of its connection, {send} bytes, was \
          full, and the budget counts {held} bytes held"
     );
+    // Counting them refuses nothing.
+    assert_eq!(server.memory_refused(), Refused::default());
 
     // Once the client reads, every request it sent is answered, and the
     // bytes come back as the queues empty.
     let (sent, answered) = read_every_answer(stream, written);
     assert_eq!(answered, sent);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    assert_eq!(server.memory_refused(), Refused::default());
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_link_is_charged_what_is_left_of_a_share_and_nothing_is_closed_for_the_rest() {
+    // A quarter of what the send queue of a link may hold by itself.
+    const SHARE: usize = 64 * 1024;
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|c| c.connection_share = Some(SHARE))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    assert!(server.config().link.send > SHARE);
+
+    // The client reads nothing until every buffer is full, so its link
+    // holds several times its share. The share is charged whole, and no
+    // more than the share.
+    let (stream, written) = ask_and_read_nothing(addr, || false);
+    wait_for("the share to be charged whole", || {
+        server.memory_held() == SHARE
+    });
+    // The link asked for no more than there was, so nothing was refused.
+    assert_eq!(server.memory_refused(), Refused::default());
+
+    // And nothing was closed. Though the link's bytes fill the share, the
+    // carrier finds room in it for each answer: every request is answered
+    // once the client reads.
+    let (sent, answered) = read_every_answer(stream, written);
+    assert_eq!(answered, sent);
+    assert_eq!(server.memory_refused(), Refused::default());
+    wait_for("the budget to come back", || server.memory_held() == 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn what_the_links_hold_leaves_less_of_the_budget_for_the_other_connections() {
+    // Less than the send queue of one link may hold.
+    const BUDGET: usize = 200_000;
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|c| c.memory_budget = BUDGET)
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    assert!(server.config().link.send > BUDGET);
+    // An upload of 4,000 bytes, of which the first half is sent.
+    let upload = || {
+        let mut stream = connect(addr);
+        stream
+            .write_all(b"POST /blobs HTTP/1.1\r\nhost: test\r\ncontent-length: 4000\r\n\r\n")
+            .unwrap();
+        stream.write_all(&[b'x'; 2000]).unwrap();
+        stream
+    };
+
+    // One client reads nothing until every buffer is full. Its link holds
+    // more than the budget, and the budget is charged to its last byte.
+    let (stream, written) = ask_and_read_nothing(addr, || false);
+    wait_for("the whole budget to be charged", || {
+        server.memory_held() == BUDGET
+    });
+    assert_eq!(server.memory_refused(), Refused::default());
+
+    // An upload on another connection finds no room, and is refused as
+    // any upload past the budget is.
+    let turned_away = upload();
+    let refused = read_response(&mut BufReader::new(&turned_away));
+    assert_eq!(refused.status, 503, "{refused:?}");
+    let counted = server.memory_refused();
+    assert!(counted.full >= 1, "{counted:?}");
+    assert_eq!((counted.share, counted.replies), (0, 0), "{counted:?}");
+
+    // The first client reads. Every request of its own is answered, and
+    // what its link held comes back.
+    let (sent, answered) = read_every_answer(stream, written);
+    assert_eq!(answered, sent);
+    wait_for("the budget to come back", || server.memory_held() == 0);
+
+    // Now the same upload finds room.
+    let mut taken = upload();
+    taken.write_all(&[b'x'; 2000]).unwrap();
+    let stored = read_response(&mut BufReader::new(&taken));
+    assert_eq!(stored.status, 201, "{stored:?}");
+    assert_eq!(server.memory_refused(), counted);
+    drop((turned_away, taken));
     wait_for("the budget to come back", || server.memory_held() == 0);
     server.shutdown();
     runtime.shutdown();

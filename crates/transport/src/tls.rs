@@ -458,6 +458,10 @@ macro_rules! tls_link {
             fn read_paused(&self) -> bool {
                 self.tls.read_paused()
             }
+
+            fn buffered(&mut self) -> usize {
+                self.tls.buffered()
+            }
         }
 
         impl Connection for $link {
@@ -922,6 +926,26 @@ impl Tls {
         self.takes_input() && self.inbox.len() >= self.limits.recv
     }
 
+    /// The bytes held in both directions: those kept back from the engine,
+    /// early data taken out of it or waiting to go, and what the engine
+    /// says it holds, which is plaintext the carrier has not read and
+    /// records the socket has not taken.
+    ///
+    /// The engine counts nothing else. A record that has arrived in part,
+    /// and plaintext written before the handshake is through, are held by
+    /// it and are not in the number.
+    fn buffered(&mut self) -> usize {
+        // The engine gives its counts only as the result of this call.
+        // Everything it was given has been worked through by now, so the
+        // call does nothing else. An engine that has failed gives no
+        // counts, and its connection is about to end.
+        let engine = match self.conn.process_new_packets() {
+            Ok(state) => state.plaintext_bytes_to_read() + state.tls_bytes_to_write(),
+            Err(_) => 0,
+        };
+        self.inbox.len() + self.early.len() + self.early_out.len() + engine
+    }
+
     fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
         if stream != StreamId::SINGLE {
             return Err(StreamError::Unknown);
@@ -1131,5 +1155,99 @@ mod tests {
         let config = insecure_client_config(&[]);
         let err = TlsClientLink::new(config, "not a name", ConnInfo::memory(1)).unwrap_err();
         assert_eq!(err, TransportError::ServerName("not a name".to_string()));
+    }
+
+    /// Carries what each link has for the other across, until neither has
+    /// anything left.
+    fn carry(a: &mut dyn ByteLink, b: &mut dyn ByteLink) {
+        loop {
+            let mut wire = Vec::new();
+            let from_a = a.take_output(&mut wire, usize::MAX);
+            b.feed(&wire, 0);
+            wire.clear();
+            let from_b = b.take_output(&mut wire, usize::MAX);
+            a.feed(&wire, 0);
+            if from_a + from_b == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Reads everything the link has for its carrier and returns how many
+    /// bytes that was.
+    fn read_all(link: &mut dyn ByteLink) -> usize {
+        let mut buf = [0u8; 4096];
+        let mut total = 0;
+        while let Ok(Read::Data(n)) = link.read(StreamId::SINGLE, &mut buf) {
+            total += n;
+        }
+        total
+    }
+
+    #[test]
+    fn a_tls_link_counts_what_it_and_its_engine_hold() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let config = server_config(vec![cert.der().clone()], key, &[], false).unwrap();
+        let limits = LinkLimits {
+            recv: 64 * 1024,
+            send: 64 * 1024,
+        };
+        let mut server = TlsLink::with_limits(config, ConnInfo::memory(1), limits).unwrap();
+        let mut client = TlsClientLink::with_limits(
+            insecure_client_config(&[]),
+            "localhost",
+            ConnInfo::memory(2),
+            limits,
+        )
+        .unwrap();
+
+        // In the middle of the handshake the client's first message waits
+        // in its engine, and is counted.
+        assert!(client.buffered() > 0);
+        carry(&mut client, &mut server);
+        // With the handshake through and everything sent, neither holds a
+        // byte.
+        assert_eq!(server.buffered(), 0);
+        assert_eq!(client.buffered(), 0);
+
+        // What the carrier writes is held as records until the socket
+        // takes them: the bytes and a little around them.
+        assert_eq!(server.write(StreamId::SINGLE, &[7u8; 10_000]), Ok(10_000));
+        let held = server.buffered();
+        assert!((10_000..11_000).contains(&held), "{held}");
+        let mut wire = Vec::new();
+        assert_eq!(server.take_output(&mut wire, usize::MAX), held);
+        assert_eq!(server.buffered(), 0);
+
+        // The other end holds them, decrypted, until its carrier reads.
+        client.feed(&wire, 0);
+        assert_eq!(client.buffered(), 10_000);
+        let mut buf = [0u8; 4_000];
+        assert_eq!(
+            client.read(StreamId::SINGLE, &mut buf),
+            Ok(Read::Data(4_000))
+        );
+        assert_eq!(client.buffered(), 6_000);
+        assert_eq!(read_all(&mut client), 6_000);
+        assert_eq!(client.buffered(), 0);
+
+        // More than the engine decrypts at once: the rest is kept back
+        // from it, and counted where it is. All that the count can miss is
+        // a record that the engine has taken in part.
+        assert_eq!(server.write(StreamId::SINGLE, &[8u8; 60_000]), Ok(60_000));
+        wire.clear();
+        let sent = server.take_output(&mut wire, usize::MAX);
+        assert_eq!(server.buffered(), 0);
+        client.feed(&wire, 0);
+        let held = client.buffered();
+        assert!(held <= sent && held + 17_000 > sent, "{held} of {sent}");
+        assert_eq!(read_all(&mut client), 60_000);
+        assert_eq!(client.buffered(), 0);
+        assert_eq!(server.buffered(), 0);
     }
 }

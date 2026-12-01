@@ -122,6 +122,10 @@ impl ByteLink for TcpLink {
         !self.closed && !self.recv_eof && self.recv.len() >= self.limits.recv
     }
 
+    fn buffered(&mut self) -> usize {
+        self.recv.len() + self.send.len()
+    }
+
     fn wants_write_shutdown(&self) -> bool {
         self.send_fin && self.send.is_empty()
     }
@@ -425,5 +429,39 @@ mod tests {
         assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(3)));
         l.feed_eof();
         assert_eq!(l.read(StreamId::SINGLE, &mut []), Ok(Read::End));
+    }
+
+    #[test]
+    fn the_link_counts_the_bytes_it_holds_in_both_directions() {
+        let mut l = link(64, 8);
+        assert_eq!(l.buffered(), 0);
+        // What the socket gave waits for the carrier.
+        l.feed(b"hello", 0);
+        assert_eq!(l.buffered(), 5);
+        // What the carrier wrote waits for the socket, as far as the send
+        // limit let it in.
+        assert_eq!(l.write(StreamId::SINGLE, b"an answer of many bytes"), Ok(8));
+        assert_eq!(l.buffered(), 13);
+        // Each goes out of the count as it leaves the link.
+        let mut buf = [0u8; 3];
+        assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(3)));
+        assert_eq!(l.buffered(), 10);
+        let mut out = Vec::new();
+        assert_eq!(l.take_output(&mut out, 6), 6);
+        assert_eq!(l.buffered(), 4);
+        assert_eq!(l.take_output(&mut out, 6), 2);
+        assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(2)));
+        assert_eq!(l.buffered(), 0);
+
+        // A link that fails drops what it had for the socket. What it had
+        // for the carrier can still be read, so it is still counted.
+        l.feed(b"late", 0);
+        assert_eq!(l.write(StreamId::SINGLE, b"lost"), Ok(4));
+        assert_eq!(l.buffered(), 8);
+        l.fail("the socket broke");
+        assert_eq!(l.buffered(), 4);
+        assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(3)));
+        assert_eq!(l.read(StreamId::SINGLE, &mut buf), Ok(Read::Data(1)));
+        assert_eq!(l.buffered(), 0);
     }
 }

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use mio::net::TcpStream;
 use zr_core::Nanos;
 use zr_gateway::{
-    Budget, Carrier, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead, StreamError,
-    StreamId, StreamKind,
+    Budget, Carrier, Charge, ConnEvent, ConnInfo, ConnState, Connection, Read as StreamRead,
+    StreamError, StreamId, StreamKind,
 };
 use zr_transport::{ByteLink, LinkLimits, TlsLink, rustls};
 
@@ -155,6 +155,9 @@ pub(crate) struct Conn {
     /// Its share of the server's memory budget: what everything it is
     /// charged is counted against.
     pub(crate) share: Budget,
+    /// What it is charged for the bytes its link holds and those on their
+    /// way to the socket (DX11112).
+    buffers: Charge,
     /// What it is counted under among the connections of its address, where
     /// [`ServerConfig::max_connections_per_address`] is set.
     ///
@@ -200,6 +203,7 @@ impl Conn {
             upgrade: Upgrade::No,
             state,
             share,
+            buffers: Charge::new(),
             source: None,
             readable: true,
             writable: true,
@@ -355,6 +359,40 @@ impl Conn {
                 false
             }
         }
+    }
+
+    /// Lets go of what the connection is charged for its link's bytes, if
+    /// it has a carrier. The edge does it each time before it hands the
+    /// link to the carrier. The carrier is about to take what the link has
+    /// received and to give it new bytes, and it charges what it holds
+    /// itself: so no byte is counted twice, and what the link holds never
+    /// stands in the way of what its own carrier asks for (DX11112). The
+    /// connection is served after it, and charged again there.
+    pub(crate) fn uncharge_buffers(&mut self) {
+        if matches!(self.phase, Phase::Running(_)) {
+            self.buffers.shrink(0);
+        }
+    }
+
+    /// Charges the connection's share for what its link holds and for what
+    /// is on its way to the socket, as far as the share and the budget
+    /// have room. The edge does it when it has done with the connection
+    /// for a turn. What does not fit is not charged. The bytes are in the
+    /// server already and the link's limits bound them, so nothing is
+    /// refused and nothing is closed for them (DX11112).
+    pub(crate) fn charge_buffers(&mut self) {
+        let held = self.link.buffered() + (self.out.len() - self.out_at);
+        let charged = self.buffers.bytes();
+        if held <= charged {
+            self.buffers.shrink(held);
+            return;
+        }
+        // No more is asked for than there is, so the budget counts no
+        // refusal for a link. Only if another edge takes the room between
+        // the asking and the taking is this refused and counted; the
+        // charge then stays as it was until this connection's next turn.
+        let fits = held.min(charged.saturating_add(self.share.room()));
+        self.buffers.hold(&self.share, fits);
     }
 
     /// Whether everything handed to the socket has been written.

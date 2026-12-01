@@ -64,6 +64,16 @@ pub trait ByteLink: Connection {
     /// growing without limit.
     fn read_paused(&self) -> bool;
 
+    /// How many bytes the link holds: what the socket gave and the carrier
+    /// has not read, and what the carrier wrote and
+    /// [`take_output`](ByteLink::take_output) has not handed out. An event
+    /// loop that keeps a memory budget charges the connection for them.
+    ///
+    /// It is the count of the link's queues. A TLS link adds what its
+    /// engine says it holds, and has to ask the engine for it, which is why
+    /// this takes `&mut self`.
+    fn buffered(&mut self) -> usize;
+
     /// Whether the sending side of the socket should now be shut down while
     /// the receiving side stays open: this side finished its stream and
     /// everything written has been handed out.

@@ -805,6 +805,10 @@ impl<A: App> Edge<A> {
             let Some(out) = to_send(&mut self.gateway, &mut conn.state, delivery) else {
                 continue;
             };
+            // As before the carrier is driven: its link's bytes are not
+            // charged while it works. It is served after this, and they
+            // are charged again there.
+            conn.uncharge_buffers();
             if let Phase::Running(carrier) = &mut conn.phase {
                 let mut held = Held {
                     link: &mut *conn.link,
@@ -942,6 +946,11 @@ impl<A: App> Edge<A> {
                     }
                 }
             }
+            // The carrier charges what it takes from the link and what it
+            // holds for it. So that it finds the room it had before the
+            // link was charged, the charge for the link's bytes is let go
+            // while it works (DX11112).
+            conn.uncharge_buffers();
             if let Phase::Running(carrier) = &mut conn.phase {
                 let mut held = Held {
                     link: &mut *conn.link,
@@ -987,6 +996,9 @@ impl<A: App> Edge<A> {
             self.drop_conn(id, now);
             return;
         }
+        // What the link holds now, and what waits for the socket, is
+        // charged until the edge next works on the connection.
+        conn.charge_buffers();
         let due = conn.carrier_due.into_iter().chain(conn.hard_deadline).min();
         if (due.is_some_and(|at| at <= now) || again) && !conn.queued {
             conn.queued = true;
@@ -1067,6 +1079,9 @@ impl<A: App> Edge<A> {
                     return false;
                 }
                 conn.closing = true;
+                // Its link's bytes are not charged while its carrier works,
+                // here as where it is driven. It is served after this.
+                conn.uncharge_buffers();
                 // A protocol that can say it is shutting down says so;
                 // otherwise the connection is closed.
                 let told = match &mut conn.phase {
