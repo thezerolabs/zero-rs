@@ -139,4 +139,10 @@ impl SnapshotStore for Counted {
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         self.store.latest()
     }
+
+    // Passed on, so that a world's replica has a snapshot read back before
+    // the log is released up to it, as it does in production.
+    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
+        self.store.check(lsn)
+    }
 }
