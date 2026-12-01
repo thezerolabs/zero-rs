@@ -20,9 +20,8 @@
 //! with the named faults and no others, and `ZR_SIM_NOT` turns the named
 //! faults off; all three take the names of the fields
 //! of `Faults`, separated by commas, and four names more: `unpadded` (one
-//! node: the log does not pad its appends), `released` (one node:
-//! directory syncs and removals fail also where the log is released behind
-//! snapshots; groups: bits rot also where logs are released),
+//! node: the log does not pad its appends), `released` (groups: bits rot
+//! also where logs are released),
 //! `damage_snapshot` (groups: snapshot files of the damaged
 //! replicas are damaged) and `tear_block_everywhere` (groups: every disk
 //! tears by blocks, not only those of the damaged replicas).
@@ -102,24 +101,21 @@ fn node(seed: u64) -> SimConfig {
 ///   the log is taken for a torn write and cut off, and a last write that
 ///   was lost cannot be told from one never made, so acknowledged records
 ///   are lost unseen (DX16017).
-/// - `released`: where the log is released, its directory syncs and its
-///   removals do not fail. A release that stops at a removal that failed,
-///   or ends in a directory sync that failed, leaves the removals before
-///   it in doubt each on its own, and a crash can then leave a hole among
-///   the segments, or the log starting after the newest snapshot that is
-///   left. The next start is refused with nothing damaged by the disk
-///   (DX16020).
 /// - `unpadded`: a log that does not pad its appends rewrites sectors that
 ///   hold acknowledged batches, and a torn sector left as noise takes them
 ///   (DX16013). The node halts and says so: this one only makes the halts
 ///   many.
-fn faults_of_a_node(release: bool, base: Faults) -> Faults {
-    let kept_or_asked = !release || on("released", false);
+///
+/// Directory syncs and removals fail on every seed, also where the log is
+/// released behind snapshots: a snapshot whose directory sync failed is
+/// not held when the store is opened again, so no log is released behind
+/// one that a crash can take (DX11700, DX11701).
+fn faults_of_a_node(base: Faults) -> Faults {
     Faults {
-        dir_sync_fail: when("dir_sync_fail", kept_or_asked, (1, 25)),
+        dir_sync_fail: when("dir_sync_fail", true, (1, 25)),
         create_fail: when("create_fail", true, (1, 30)),
         rename_fail: when("rename_fail", true, (1, 12)),
-        remove_fail: when("remove_fail", kept_or_asked, (1, 30)),
+        remove_fail: when("remove_fail", true, (1, 30)),
         set_len_fail: when("set_len_fail", true, (1, 12)),
         full: when("full", true, (1, 150)),
         read_fail: when("read_fail", true, (1, 40)),
@@ -143,13 +139,11 @@ fn one_node_keeps_every_rule_or_halts_and_says_so_on_a_disk_that_fails_stalls_ha
     let count = all.len() as u64;
     let steps = soak_steps(STEPS_OF_ONE);
     let runs = each(all, |seed| {
-        let cfg = node(seed);
-        let release = cfg.release;
         // The world starts on a sound disk. The faults begin with the load.
-        let mut world = world(cfg);
+        let mut world = world(node(seed));
         world
             .disk()
-            .set_faults(faults_of_a_node(release, world.disk().faults()));
+            .set_faults(faults_of_a_node(world.disk().faults()));
         let mut load = Load::new(Mix::all());
         let plan = Plan {
             steps,
