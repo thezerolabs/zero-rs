@@ -82,7 +82,7 @@ mod stats;
 mod steer;
 mod udp;
 
-pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
+pub use config::{EdgeFailure, Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;
 pub use health::ServerHealth;
 pub use peer::{PeerTls, TlsLinks};

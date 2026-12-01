@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use mio::{Interest, Poll, Waker};
@@ -353,6 +353,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             Some(group) => Steer::all(group, &wakers).into_iter().map(Some).collect(),
             None => (0..edges).map(|_| None).collect(),
         };
+        // Every edge's thread holds the wakers of all of them: one that
+        // dies may have to stop the others.
+        let wakers: Arc<[Arc<Waker>]> = wakers.into();
 
         let mut server = Server {
             shared: shared.clone(),
@@ -430,9 +433,11 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 shared: shared.clone(),
             };
             let core = shared.config.pin_from.map(|first| first + index);
-            let thread =
-                zr_io::thread::spawn(&format!("zr-edge-{index}"), core, move || edge::run(parts))
-                    .map_err(|e| ServerError::io("could not start an edge thread", e))?;
+            let all = wakers.clone();
+            let thread = zr_io::thread::spawn(&format!("zr-edge-{index}"), core, move || {
+                edge::guarded(parts, all)
+            })
+            .map_err(|e| ServerError::io("could not start an edge thread", e))?;
             server.wakers.push(waker);
             server.threads.push(thread);
         }
@@ -494,8 +499,14 @@ impl Server {
         self.shared.budget.refused()
     }
 
-    /// How the server's own threads are doing. The runtime's health,
-    /// [`zr_runtime::Handle::health`], tells of the partitions.
+    /// How the server's own threads are doing: which edge threads have
+    /// died and why, and which UDP sockets keep failing. The runtime's
+    /// health, [`zr_runtime::Handle::health`], tells of the partitions.
+    ///
+    /// An edge that has died stays dead, and with one edge the server then
+    /// serves nothing, while the process runs on. A program that is to act
+    /// on that asks here now and then (see
+    /// [`ServerConfig::on_edge_failure`]).
     pub fn health(&self) -> ServerHealth {
         ServerHealth::read(&self.shared.health)
     }
@@ -532,8 +543,19 @@ impl Server {
         for waker in &self.wakers {
             let _ = waker.wake();
         }
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        for (index, thread) in self.threads.drain(..).enumerate() {
+            // An edge that panics says so itself, in the server's health,
+            // before its thread ends. A join that fails all the same means
+            // the thread died while it was saying so: it is written here
+            // for it, unless it got as far as writing it.
+            if thread.join().is_err() {
+                let mut health = self.shared.health[index]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if health.dead.is_none() {
+                    health.dead = Some("the edge's thread panicked as it ended".to_string());
+                }
+            }
         }
     }
 }

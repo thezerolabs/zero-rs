@@ -323,6 +323,12 @@ pub(crate) fn render(
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.udp_read_errors);
     }
+    let name = "zr_edge_died_total";
+    let help = "Times the edge's thread died, by a panic or because its poll failed. A dead edge is not started again, so 0 or 1.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", u64::from(edge.dead));
+    }
 
     let name = "zr_gateway_routed_total";
     let help = "Messages and blob requests the gateway handed to the partitions.";
@@ -434,6 +440,8 @@ mod tests {
             requests: std::array::from_fn(|i| base + 20 + i as u64),
             address_refused: base + 30,
             udp_read_errors: base + 31,
+            // An edge made from 200 or more is a dead one.
+            dead: base >= 200,
         }
     }
 
@@ -515,6 +523,7 @@ mod tests {
             assert_eq!(refused, base + 30);
             let failed = e("zr_edge_udp_read_errors_total{edge=\"EDGE\"}");
             assert_eq!(failed, base + 31);
+            assert_eq!(e("zr_edge_died_total{edge=\"EDGE\"}"), i);
         }
         assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
         assert_eq!(sample(&text, "zr_memory_budget_bytes"), 1 << 30);
@@ -564,6 +573,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 10);
+        assert_eq!(families.len(), PARTITION.len() + 11);
     }
 }

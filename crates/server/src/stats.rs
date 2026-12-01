@@ -5,7 +5,7 @@
 //! its loop it publishes what has changed into a block of atomics of its
 //! own, which readers load without asking the edge anything.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use zr_gateway::GatewayStats;
 
@@ -88,6 +88,9 @@ pub(crate) struct EdgeCounts {
     pub(crate) address_refused: u64,
     /// Reads of its UDP sockets that failed.
     pub(crate) udp_read_errors: u64,
+    /// Whether its thread has died. An edge at work never sets it: its
+    /// thread does, with [`EdgeBlock::died`], once the edge is over.
+    pub(crate) dead: bool,
 }
 
 impl EdgeCounts {
@@ -132,6 +135,7 @@ impl EdgeCounts {
             connections: self.connections,
             address_refused: self.address_refused,
             udp_read_errors: self.udp_read_errors,
+            dead: self.dead,
             protocols: Label::ALL
                 .iter()
                 .map(|label| ProtocolStats {
@@ -160,6 +164,7 @@ pub(crate) struct EdgeBlock {
     requests: [AtomicU64; LABELS],
     address_refused: AtomicU64,
     udp_read_errors: AtomicU64,
+    dead: AtomicBool,
 }
 
 impl EdgeBlock {
@@ -183,6 +188,7 @@ impl EdgeBlock {
             requests,
             address_refused,
             udp_read_errors,
+            dead,
         } = counts;
         let relaxed = Ordering::Relaxed;
         self.routed.store(*routed, relaxed);
@@ -201,6 +207,19 @@ impl EdgeBlock {
         }
         self.address_refused.store(*address_refused, relaxed);
         self.udp_read_errors.store(*udp_read_errors, relaxed);
+        self.dead.store(*dead, relaxed);
+    }
+
+    /// Marks the edge dead, once its thread has nothing more to publish.
+    /// The connections it counted as held and open are closed, so those
+    /// figures go to zero. What it counted since the server started stays.
+    pub(crate) fn died(&self) {
+        let relaxed = Ordering::Relaxed;
+        self.connections.store(0, relaxed);
+        for open in &self.open {
+            open.store(0, relaxed);
+        }
+        self.dead.store(true, relaxed);
     }
 
     /// Reads what was last published, one field at a time.
@@ -221,6 +240,7 @@ impl EdgeBlock {
             requests: std::array::from_fn(|i| self.requests[i].load(relaxed)),
             address_refused: self.address_refused.load(relaxed),
             udp_read_errors: self.udp_read_errors.load(relaxed),
+            dead: self.dead.load(relaxed),
         }
     }
 }
@@ -251,6 +271,12 @@ pub struct EdgeStats {
     /// sent earlier. A socket whose reads keep failing is in
     /// [`Server::health`](crate::Server::health) as well.
     pub udp_read_errors: u64,
+    /// Whether the edge's thread has died, by a panic or because its poll
+    /// failed. A dead edge is not started again. `connections` and every
+    /// protocol's `open` are then zero, since what it held is closed, and
+    /// the other figures stay as it last published them.
+    /// [`Server::health`](crate::Server::health) says why it died.
+    pub dead: bool,
     /// By protocol: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp` and
     /// `smtps`, in that order.
     pub protocols: Vec<ProtocolStats>,
@@ -306,11 +332,20 @@ mod tests {
             requests: std::array::from_fn(|i| 20 + i as u64),
             address_refused: 30,
             udp_read_errors: 31,
+            dead: false,
         };
         let block = EdgeBlock::default();
         assert_eq!(block.load(), EdgeCounts::default());
         block.store(&counts);
         assert_eq!(block.load(), counts);
+        let dead = EdgeCounts {
+            dead: true,
+            ..counts.clone()
+        };
+        block.store(&dead);
+        assert_eq!(block.load(), dead);
+        assert!(block.load().stats().dead);
+        block.store(&counts);
         let stats = counts.stats();
         let names: Vec<_> = stats.protocols.iter().map(|p| p.name).collect();
         assert_eq!(
@@ -345,5 +380,41 @@ mod tests {
         counts.opened(Label::Mqtt);
         counts.closed(Label::Mqtt);
         assert_eq!(counts.open[Label::Mqtt.at()], 1);
+    }
+
+    #[test]
+    fn a_dead_edge_holds_nothing_and_keeps_what_it_counted() {
+        let counts = EdgeCounts {
+            gateway: GatewayStats {
+                routed: 9,
+                ..GatewayStats::default()
+            },
+            connections: 8,
+            open: std::array::from_fn(|i| 10 + i as u64),
+            requests: std::array::from_fn(|i| 20 + i as u64),
+            address_refused: 30,
+            udp_read_errors: 31,
+            dead: false,
+        };
+        let block = EdgeBlock::default();
+        block.store(&counts);
+        assert!(!block.load().stats().dead);
+        block.died();
+        let after = block.load();
+        assert_eq!(
+            after,
+            EdgeCounts {
+                connections: 0,
+                open: [0; LABELS],
+                dead: true,
+                ..counts
+            }
+        );
+        let stats = after.stats();
+        assert!(stats.dead);
+        assert_eq!(stats.connections, 0);
+        assert!(stats.protocols.iter().all(|p| p.open == 0));
+        assert_eq!(stats.protocol("ws").unwrap().requests, 23);
+        assert_eq!(stats.gateway.routed, 9);
     }
 }

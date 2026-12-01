@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use zero_rs_server::{Protocol, Refused, Server, ServerHealth, TlsSettings};
+use zero_rs_server::{EdgeFailure, Protocol, Refused, Server, ServerHealth, TlsSettings};
 use zr_blob::{BlobConfig, BlobScope, BlobSecret, MemBlobStore};
 use zr_client::{BlobRef, Client, IdemKey, Reply};
 use zr_core::BlobStore;
@@ -1878,6 +1878,138 @@ fn an_edge_that_panics_is_named_in_the_servers_health() {
         reason.contains("the check cannot bear a message named boom"),
         "{reason}"
     );
+    assert_eq!(
+        reason,
+        "the edge panicked: the check cannot bear a message named boom"
+    );
+    // Its counts say so too, and that it holds nothing any more.
+    let stats = &server.edge_stats()[0];
+    assert!(stats.dead, "{stats:?}");
+    assert_eq!(stats.connections, 0);
+    assert!(stats.protocols.iter().all(|p| p.open == 0), "{stats:?}");
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn when_one_edge_of_two_dies_the_other_serves_on_and_names_the_dead_one() {
+    let runtime = runtime(1);
+    let died = Arc::new(AtomicUsize::new(0));
+    let shared = died.clone();
+    let server = Server::builder(&runtime)
+        .listen_with_metrics(Protocol::Http, local())
+        .configure(|cfg| cfg.edges = 2)
+        .checks(move |edge| {
+            Checks::new().with(Slot::Authenticate, Box::new(Boom(shared.clone(), edge)))
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    // Nothing was set: this is what a server does by default.
+    assert_eq!(server.config().on_edge_failure, EdgeFailure::Report);
+    assert_eq!(http(addr, "GET", "/healthz", "").status, 200);
+
+    send_boom(addr);
+    let dead = died.load(Ordering::SeqCst) - 1;
+    // Once the health names the edge, its listener is closed: no new
+    // connection waits for a thread that is gone.
+    let health = health_once_an_edge_is_dead(&server);
+    let reason = "the edge panicked: the check cannot bear a message named boom";
+    assert_eq!(health.dead, [(dead, reason.to_string())]);
+    assert!(health.udp.is_empty(), "{health:?}");
+
+    // The other edge serves every connection that comes.
+    for i in 0..16 {
+        let target = format!("/c/deposit?key=k{i}");
+        assert_eq!(http(addr, "POST", &target, "1").status, 200);
+    }
+    // It answers for the server's health: a part of the server has stopped
+    // for good, and which.
+    let answer = http(addr, "GET", "/healthz", "");
+    assert_eq!(answer.status, 503);
+    let body = answer.text();
+    assert!(body.starts_with("{\"status\":\"stopped\","), "{body}");
+    let named = format!(
+        "\"edges\":2,\"udp\":[],\"dead_edges\":[{{\"edge\":{dead},\"reason\":\"{reason}\"}}]}}"
+    );
+    assert!(body.ends_with(&named), "{body}");
+    // And the counters show which edge died.
+    let metrics = http(addr, "GET", "/metrics", "");
+    assert_eq!(metrics.status, 200);
+    for edge in 0..2 {
+        let line = format!(
+            "zr_edge_died_total{{edge=\"{edge}\"}} {}",
+            u8::from(edge == dead)
+        );
+        assert!(
+            metrics.text().lines().any(|l| l == line),
+            "{line} is not in:\n{}",
+            metrics.text()
+        );
+    }
+    let stats = server.edge_stats();
+    assert!(stats[dead].dead && !stats[1 - dead].dead, "{stats:?}");
+    assert_eq!(stats[dead].connections, 0);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_server_set_to_stop_when_an_edge_dies_stops_every_edge() {
+    const IDLE: u64 = 8;
+    let runtime = runtime(1);
+    let died = Arc::new(AtomicUsize::new(0));
+    let shared = died.clone();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|cfg| {
+            cfg.edges = 2;
+            cfg.on_edge_failure = EdgeFailure::Stop;
+        })
+        .checks(move |edge| {
+            Checks::new().with(Slot::Authenticate, Box::new(Boom(shared.clone(), edge)))
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    // Connections with nothing on their way, each held by the edge that
+    // took it in.
+    let idle: Vec<TcpStream> = (0..IDLE).map(|_| connect(addr)).collect();
+    wait_for("the edges to take the connections in", || {
+        let held: u64 = server.edge_stats().iter().map(|s| s.connections).sum();
+        held == IDLE
+    });
+
+    send_boom(addr);
+    let dead = died.load(Ordering::SeqCst) - 1;
+    // The other edge stops too. Every connection is closed, whichever edge
+    // held it.
+    for mut stream in idle {
+        let mut byte = [0u8; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => {}
+            Ok(_) => panic!("a connection that asked nothing was answered"),
+            Err(e) => assert!(
+                !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ),
+                "a connection was left open: {e}"
+            ),
+        }
+    }
+    // And with the listeners of both edges closed, the port takes no
+    // connection.
+    wait_for("the port to stop answering", || {
+        TcpStream::connect(addr).is_err()
+    });
+    // Only the edge that panicked has died. The other ended as an edge
+    // does when the server is shut down.
+    let health = health_once_an_edge_is_dead(&server);
+    assert_eq!(health.dead.len(), 1, "{health:?}");
+    assert_eq!(health.dead[0].0, dead);
+    let stats = server.edge_stats();
+    assert!(stats[dead].dead && !stats[1 - dead].dead, "{stats:?}");
     server.shutdown();
     runtime.shutdown();
 }

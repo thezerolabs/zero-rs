@@ -13,15 +13,17 @@
 //! edge that reads a datagram of another edge's connection passes it on
 //! (see [`Steer`]).
 
+use std::any::Any;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use mio::net::{TcpListener, UdpSocket};
-use mio::{Events, Interest, Poll, Token};
+use mio::{Events, Interest, Poll, Token, Waker};
 use quinn_udp::{EcnCodepoint, RecvMeta, UdpSockRef, UdpSocketState};
 use zr_base::Slab;
 use zr_base::slab::slot;
@@ -43,7 +45,7 @@ use zr_web::{GatewayHandler, WebTally};
 use zr_wire::WireCarrier;
 
 use crate::backend::{Delivery, EdgeBackend, delivery};
-use crate::config::Protocol;
+use crate::config::{EdgeFailure, Protocol};
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
 use crate::door::{Full, Source, Sources};
 use crate::server::Shared;
@@ -289,8 +291,63 @@ struct Edge<A: App> {
     published: EdgeCounts,
 }
 
-/// Runs an edge thread until the server stops.
-pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
+/// The body of an edge thread: runs the edge until the server stops, and
+/// speaks for an edge that ended in any other way (DX11109).
+///
+/// An edge runs the application's checks and bindings and the carriers of
+/// every protocol, so a panic in any of them unwinds its thread, and a poll
+/// that fails ends its loop. Either way the edge is over: what it held is
+/// dropped, so its connections are closed and its listeners with them. This
+/// writes why into the server's health, marks the edge dead in its counts,
+/// and then does what [`ServerConfig::on_edge_failure`] says. `wakers` are
+/// the wakers of every edge, for stopping them.
+///
+/// [`ServerConfig::on_edge_failure`]: crate::ServerConfig::on_edge_failure
+pub(crate) fn guarded<A: App>(parts: EdgeParts<A>, wakers: Arc<[Arc<Waker>]>) {
+    let index = parts.index;
+    let shared = parts.shared.clone();
+    // The edge and all it holds are dropped in there, whichever way it
+    // ends, before anything is said of it.
+    let reason = match catch_unwind(AssertUnwindSafe(|| run(parts))) {
+        Ok(Ok(())) => return,
+        Ok(Err(reason)) => reason,
+        Err(payload) => format!("the edge panicked: {}", panic_text(&*payload)),
+    };
+    // This is still the edge's own thread, the only one that stores into
+    // its block of counts.
+    shared.edge_stats[index].died();
+    {
+        // The panic may have come while the edge held this lock. What is
+        // written here replaces whatever it left.
+        let mut health = shared.health[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Its UDP sockets are closed, so none of them is failing any more.
+        health.udp.clear();
+        health.dead = Some(reason);
+    }
+    if shared.config.on_edge_failure == EdgeFailure::Stop {
+        shared.stop.store(true, Ordering::SeqCst);
+        for waker in wakers.iter() {
+            let _ = waker.wake();
+        }
+    }
+}
+
+/// The message a panic carried, if it carried one.
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
+/// Runs an edge until the server stops. It returns an error, with why, if
+/// the edge had to end before that.
+fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
     let EdgeParts {
         index,
         poll,
@@ -342,7 +399,7 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         counts: EdgeCounts::default(),
         published: EdgeCounts::default(),
     };
-    edge.run();
+    edge.run()
 }
 
 /// How much the gateway has routed so far, in all and for WebSockets. Each
@@ -359,8 +416,9 @@ impl<A: App> Edge<A> {
         self.shared.clock.now()
     }
 
-    fn run(&mut self) {
+    fn run(&mut self) -> Result<(), String> {
         let mut events = Events::with_capacity(1024);
+        let mut ended = Ok(());
         loop {
             let now = self.now();
             if self.shared.stop.load(Ordering::SeqCst) && self.draining.is_none() {
@@ -402,6 +460,9 @@ impl<A: App> Edge<A> {
             if let Err(e) = polled
                 && e.kind() != io::ErrorKind::Interrupted
             {
+                // Without its poll the edge learns of nothing any more. It
+                // closes what it holds and says why it ends.
+                ended = Err(format!("the edge's poll failed: {e}"));
                 break;
             }
             #[cfg(test)]
@@ -471,6 +532,7 @@ impl<A: App> Edge<A> {
         }
         self.send_quic(now);
         self.publish(now);
+        ended
     }
 
     /// Publishes the edge's counts for other threads, if they have changed

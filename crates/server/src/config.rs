@@ -125,6 +125,32 @@ impl fmt::Debug for TlsSettings {
     }
 }
 
+/// What a server does when one of its edge threads dies. See
+/// [`ServerConfig::on_edge_failure`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum EdgeFailure {
+    /// The other edges serve on: the connections they hold, and the new
+    /// ones. `/healthz` answers 503 from then on and names the dead edge.
+    ///
+    /// On Linux, where each edge listens on sockets of its own, the system
+    /// spreads new connections over the edges that are left. The HTTP/3
+    /// connections of the dead edge are lost, and their clients connect
+    /// again once they time out. Elsewhere the first edge alone serves
+    /// HTTP/3: if it is the one that died, HTTP/3 is over, and the other
+    /// edges serve TCP on.
+    #[default]
+    Report,
+    /// The whole server stops as [`Server::shutdown`] stops it: every other
+    /// edge stops taking connections, closes each one once it has nothing
+    /// on its way, within [`ServerConfig::shutdown_grace`], and ends. Every
+    /// port then refuses connections. The [`Server`] is still there to be
+    /// asked, and its health names the edge that died.
+    ///
+    /// [`Server`]: crate::Server
+    /// [`Server::shutdown`]: crate::Server::shutdown
+    Stop,
+}
+
 /// Everything a server is set up with.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -155,6 +181,25 @@ pub struct ServerConfig {
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
+    /// What the server does when one of its edge threads dies: by a panic
+    /// in what the edge runs, the application's checks and bindings among
+    /// it, or because the system's poll failed. The dead edge is over
+    /// either way. Its connections are closed and its listeners with them,
+    /// and it is not started again. [`Server::health`] and `/healthz` name
+    /// it and say why, and [`EdgeStats::dead`] and `/metrics` show it.
+    ///
+    /// [`EdgeFailure::Report`], the default, leaves the other edges
+    /// serving. [`EdgeFailure::Stop`] stops the whole server.
+    ///
+    /// With one edge, which is the default for [`ServerConfig::edges`], the
+    /// two come to the same: no thread is left to take connections, every
+    /// port refuses them, and the process runs on. Neither setting ends the
+    /// process. A program that is to end, or to start a new server, when an
+    /// edge dies asks [`Server::health`] now and then (DX11110).
+    ///
+    /// [`Server::health`]: crate::Server::health
+    /// [`EdgeStats::dead`]: crate::EdgeStats::dead
+    pub on_edge_failure: EdgeFailure,
     /// The certificate, for HTTPS, HTTP/3, SMTPS and STARTTLS.
     pub tls: Option<TlsSettings>,
     /// The gateway's limits.
@@ -313,6 +358,7 @@ impl Default for ServerConfig {
             metrics_listeners: Vec::new(),
             edges: 1,
             pin_from: None,
+            on_edge_failure: EdgeFailure::Report,
             tls: None,
             limits: Limits::default(),
             link: LinkLimits::default(),

@@ -170,6 +170,11 @@ fn an_edge_whose_poll_fails_is_named_in_the_servers_health() {
     let (edge, reason) = &health.dead[0];
     assert_eq!(*edge, 0);
     assert!(reason.contains("a fault the test set"), "{reason}");
+    assert_eq!(reason, "the edge's poll failed: a fault the test set");
+    // Its counts say so too.
+    let stats = &server.edge_stats()[0];
+    assert!(stats.dead, "{stats:?}");
+    assert_eq!(stats.connections, 0);
     server.shutdown();
     runtime.shutdown();
 }

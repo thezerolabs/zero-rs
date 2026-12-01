@@ -73,9 +73,14 @@ impl ServerHealth {
 }
 
 /// Answers `GET /healthz` from the runtime's health and the server's own:
-/// 200 while every partition is serving, 503 once one has stopped. The body
-/// lists what has stopped, which followers are failing, and the UDP sockets
-/// whose reads keep failing.
+/// 200 while every partition is serving and every edge thread is alive, 503
+/// once a partition has stopped or an edge has died, since neither starts
+/// again. The body lists what has stopped, which followers are failing, the
+/// UDP sockets whose reads keep failing, and the edges that have died
+/// (DX11111).
+///
+/// The answer comes from an edge that is alive, so a server whose every
+/// edge has died answers nothing: its ports refuse connections.
 pub(crate) struct HealthBinding {
     health: Box<dyn Fn() -> Health + Send + Sync>,
     edges: Arc<[Mutex<EdgeHealth>]>,
@@ -93,9 +98,15 @@ impl HealthBinding {
     }
 }
 
+/// Whether a part of the server has stopped for good: a partition, or an
+/// edge thread. Then the status is `stopped` and the answer is a 503.
+fn stopped(health: &Health, server: &ServerHealth) -> bool {
+    !health.stopped.is_empty() || !server.dead.is_empty()
+}
+
 /// The body for a health report.
 pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
-    let status = if !health.stopped.is_empty() {
+    let status = if stopped(health, server) {
         "stopped"
     } else if health.is_ok() && server.is_ok() {
         "ok"
@@ -155,6 +166,17 @@ pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
         json_string(&mut out, error);
         out.push('}');
     }
+    out.push_str("],\"dead_edges\":[");
+    for (i, (edge, reason)) in server.dead.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"edge\":");
+        out.push_str(&edge.to_string());
+        out.push_str(",\"reason\":");
+        json_string(&mut out, reason);
+        out.push('}');
+    }
     out.push_str("]}");
     out
 }
@@ -177,7 +199,7 @@ impl HttpBinding for HealthBinding {
         }
         let health = (self.health)();
         let server = ServerHealth::read(&self.edges);
-        let status = if health.stopped.is_empty() { 200 } else { 503 };
+        let status = if stopped(&health, &server) { 503 } else { 200 };
         Step::Respond(
             HttpResponse::json(status, health_json(&health, &server))
                 .header("cache-control", "no-store"),
@@ -217,8 +239,38 @@ mod tests {
         assert_eq!(
             health_json(&serving(), &server),
             "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
-             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":3,\"udp\":[]}"
+             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":3,\"udp\":[],\"dead_edges\":[]}"
         );
+    }
+
+    #[test]
+    fn an_edge_that_has_died_makes_the_server_stopped() {
+        let server = ServerHealth {
+            edges: 2,
+            udp: Vec::new(),
+            dead: vec![(1, "the edge panicked: \"oops\"".to_string())],
+        };
+        assert!(!server.is_ok());
+        assert!(stopped(&serving(), &server));
+        let body = health_json(&serving(), &server);
+        assert_eq!(
+            body,
+            "{\"status\":\"stopped\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
+             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":2,\"udp\":[],\
+             \"dead_edges\":[{\"edge\":1,\"reason\":\"the edge panicked: \\\"oops\\\"\"}]}"
+        );
+        // A UDP socket whose reads fail does not stop a server, and neither
+        // does a server with nothing to say.
+        let failing = ServerHealth {
+            edges: 2,
+            udp: vec![(0, 1, "gone".to_string())],
+            dead: Vec::new(),
+        };
+        assert!(!stopped(&serving(), &failing));
+        assert!(!stopped(&serving(), &ServerHealth::default()));
+        let mut health = serving();
+        health.stopped.push((1, "it panicked".to_string()));
+        assert!(stopped(&health, &ServerHealth::default()));
     }
 
     #[test]
@@ -237,7 +289,7 @@ mod tests {
         assert!(
             body.ends_with(
                 ",\"edges\":2,\"udp\":[{\"edge\":0,\"listener\":1,\"error\":\"no \\\"buffer\\\" \
-                 space\"},{\"edge\":1,\"listener\":1,\"error\":\"gone\"}]}"
+                 space\"},{\"edge\":1,\"listener\":1,\"error\":\"gone\"}],\"dead_edges\":[]}"
             ),
             "{body}"
         );
@@ -265,5 +317,10 @@ mod tests {
             health.udp,
             [(0, 4, "early".to_string()), (2, 4, "late".to_string())]
         );
+        assert!(health.dead.is_empty());
+        edges[1].lock().unwrap().dead = Some("its poll failed".to_string());
+        let health = ServerHealth::read(&edges);
+        assert_eq!(health.dead, [(1, "its poll failed".to_string())]);
+        assert!(!health.is_ok());
     }
 }
