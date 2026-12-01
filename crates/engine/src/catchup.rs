@@ -465,6 +465,41 @@ impl<T> CatchUpFollower<T> {
         self.done.pop_front()
     }
 
+    /// Gives up every part it is working on, for the driver to call after a
+    /// panic in [`CatchUpFollower::step`]: of the application, which
+    /// publishes the facts it reads, or of what delivers the items. What the
+    /// follower then holds for its parts cannot be trusted: a part may hold
+    /// the items of half a batch, and reading on would hand them out twice.
+    ///
+    /// Each part ends as [`CaughtUp::Released`] does, at the position after
+    /// which its subscriber was handed nothing, so the engine tells the
+    /// subscriber that it lagged and where to resume, and answers every
+    /// unsubscribe that waits on the part. Nothing more is handed out for
+    /// any of them. The follower itself stays usable for the parts it is
+    /// given later (DX11212).
+    pub fn abandon(&mut self) {
+        for job in self.jobs.drain(..) {
+            // A part that holds items the subscriber has not taken ends at
+            // the last one it took. An item whose delivery panicked counts
+            // as not taken: a subscriber that resumes may see it twice, and
+            // never misses it. For the same reason a record of which the
+            // subscriber took some items and not the rest ends the part
+            // before that record.
+            let through = match job.pending.front() {
+                Some(item) if item.lsn <= job.sent => Lsn(item.lsn.0 - 1),
+                _ => job.through(),
+            };
+            self.done.push_back((job.id, through, CaughtUp::Released));
+        }
+        for reader in &mut self.readers {
+            // Where each stopped is not known.
+            reader.at = Lsn::ZERO;
+        }
+        self.turn = 0;
+        self.body.clear();
+        self.items.clear();
+    }
+
     /// One bounded round of work: offers each subscriber what it has for it
     /// until the subscriber has no room, and reads one batch for the
     /// catch-ups whose turn it is. `deliver` offers one item, with the key

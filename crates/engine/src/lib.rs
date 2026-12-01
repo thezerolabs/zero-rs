@@ -48,7 +48,7 @@ pub use catchup::{
     CATCH_UP_BATCH, CatchUp, CatchUpFollower, CaughtUp, Delivery, MAX_PASSES, SPLICE_MAX,
 };
 pub use engine::{Caller, Durability, Engine, EngineConfig, EngineStats, Outcome};
-pub use error::EngineError;
+pub use error::{EngineError, POISONED};
 pub use follow::{
     Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
 };

@@ -176,6 +176,13 @@ pub(crate) struct GroupInbox<A: App> {
     /// peer, 0 for none: the standby starts again from the newest snapshot
     /// on the disk once it has not.
     installed: AtomicU64,
+    /// Whether `failure` says anything. The partition looks at it on every
+    /// turn.
+    failed: AtomicBool,
+    /// What the follower thread says became of the standby, once the
+    /// application has panicked in it. The replica then leaves its group
+    /// (DX11211).
+    failure: Mutex<Option<String>>,
     cap: usize,
     cap_bytes: usize,
 }
@@ -206,6 +213,8 @@ impl<A: App> GroupInbox<A> {
             }),
             newest: AtomicU64::new(0),
             installed: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            failure: Mutex::new(None),
             cap: cap.max(1),
             cap_bytes,
         }
@@ -227,9 +236,25 @@ impl<A: App> GroupInbox<A> {
 
     /// Whether anything waits for the partition.
     fn has_any(&self) -> bool {
-        !lock(&self.peer).messages.is_empty()
+        self.failed.load(Ordering::Acquire)
+            || !lock(&self.peer).messages.is_empty()
             || !lock(&self.disk).is_empty()
             || lock(&self.copying).answer.is_some()
+    }
+
+    /// The follower thread's side: the application panicked in the standby,
+    /// and `reason` says how. The caller wakes the partition.
+    pub(crate) fn standby_failed(&self, reason: String) {
+        *lock(&self.failure) = Some(reason);
+        self.failed.store(true, Ordering::Release);
+    }
+
+    /// What became of the standby, if the application panicked in it.
+    fn failure(&self) -> Option<String> {
+        if !self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.failure).clone()
     }
 
     /// Asks for a copy of the standby that has applied up to `at`.
@@ -524,6 +549,15 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             failed = true;
         }
         while !failed && !shared.shutdown.load(Ordering::Relaxed) {
+            if let Some(reason) = self.inbox.failure() {
+                // The application panicked in the standby, on the follower
+                // thread. The standby is what the next engine would be
+                // copied from, so this replica takes no further part in its
+                // group either (D356, DX11211).
+                self.fail(format!("the partition failed: {reason}"));
+                failed = true;
+                break;
+            }
             let worked = match catch_unwind(AssertUnwindSafe(|| self.turn())) {
                 Ok(worked) => worked,
                 Err(payload) => {
@@ -1055,7 +1089,13 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// read barrier. The request being decided is answered here if the
     /// member never took it.
     fn after_panic(&mut self, payload: &(dyn Any + Send)) {
-        let reason = format!("the partition failed: {}", panic_text(payload));
+        self.fail(format!("the partition failed: {}", panic_text(payload)));
+    }
+
+    /// The replica can no longer be trusted, for `reason`: halts the
+    /// engine, hands out what the member holds, and reports the partition
+    /// stopped.
+    fn fail(&mut self, reason: String) {
         // A request the member took has its answer there already, and the
         // halt below settles what it is. Only one whose token went with the
         // panic is answered from here: a second answer would be one too
@@ -1434,6 +1474,10 @@ pub(crate) fn answer_copy<A: App>(
             for _ in 0..COPY_STEPS {
                 if standby.core().applied() >= at {
                     break;
+                }
+                if standby.is_poisoned() {
+                    // Never copied. The follower's own round gives it up.
+                    return moved;
                 }
                 match standby.step() {
                     Ok(true) => moved = true,

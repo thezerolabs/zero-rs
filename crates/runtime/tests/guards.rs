@@ -77,12 +77,14 @@ fn deposited(outcome: Outcome<Ledger>) -> Position {
     }
 }
 
+/// The key and the position of every fact a projection was given, in order.
+type Given = Arc<Mutex<Vec<(Vec<u8>, Lsn)>>>;
+
 /// The last deposit of every account. It panics while it is shaken, if it is
 /// the one that can be.
 struct Shaky {
     shaken: Option<Arc<AtomicBool>>,
-    /// The key and the position of every fact it was given, in order.
-    given: Arc<Mutex<Vec<(Vec<u8>, Lsn)>>>,
+    given: Given,
 }
 
 impl Projection<Ledger> for Shaky {
@@ -340,7 +342,12 @@ fn a_blob_store_that_panics_answers_its_caller_and_shows_in_health() {
 
     let mut port = runtime.edge(|| {}).unwrap();
     store_what_cracks(&mut port, 1);
-    assert!(!runtime.health().is_ok(), "{:?}", runtime.health());
+    let health = runtime.health();
+    assert!(!health.is_ok(), "{health:?}");
+    assert_eq!(health.blob_workers.len(), 1, "{health:?}");
+    let (worker, said) = &health.blob_workers[0];
+    assert_eq!(*worker, 0);
+    assert!(said.contains("the blob store cracked"), "{health:?}");
 
     // The only worker's handle onto the store cannot be trusted any more.
     // Whoever comes now is told so, and does not wait.
@@ -374,7 +381,9 @@ fn a_blob_worker_whose_store_panics_leaves_the_others_to_serve() {
     let handle = runtime.handle();
     let mut port = runtime.edge(|| {}).unwrap();
     store_what_cracks(&mut port, 1);
-    assert!(!runtime.health().is_ok(), "{:?}", runtime.health());
+    let health = runtime.health();
+    assert!(!health.is_ok(), "{health:?}");
+    assert_eq!(health.blob_workers.len(), 1, "{health:?}");
 
     // The worker that is left has a handle of its own, and stores and loads
     // for everyone.
@@ -397,6 +406,10 @@ fn a_blob_worker_whose_store_panics_leaves_the_others_to_serve() {
         panic!("a store after the last worker's store panicked was left waiting");
     };
     assert_eq!(stored.unwrap_err().code, RefusalCode::Internal);
+    let health = runtime.health();
+    let mut workers: Vec<usize> = health.blob_workers.iter().map(|(w, _)| *w).collect();
+    workers.sort_unstable();
+    assert_eq!(workers, [0, 1], "{health:?}");
     runtime.shutdown();
 }
 

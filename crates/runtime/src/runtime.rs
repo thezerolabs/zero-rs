@@ -648,6 +648,11 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let blob_workers = shared
+        .blobs
+        .as_ref()
+        .map(|blobs| blobs.failures())
+        .unwrap_or_default();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -655,6 +660,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         missing_blobs,
         last_missing,
         sweep_error,
+        blob_workers,
     }
 }
 
@@ -668,6 +674,13 @@ pub struct Health {
     pub stopped: Vec<(PartitionId, String)>,
     /// The followers that are failing: partition, follower, error. They are
     /// tried again; the partition itself is not affected.
+    ///
+    /// A follower that panicked is listed with `panicked:` and what the
+    /// panic said. A view, a sink and the copy that snapshots are taken
+    /// from are tried again from where they were, and leave the list when
+    /// they get further. The entry named `catch-up` stays until the process
+    /// is restarted: the subscriptions it was catching up were ended as
+    /// lagged, and later ones are served.
     pub followers: Vec<(PartitionId, String, String)>,
     /// How many times since the start a committed fact has named a blob
     /// the blob store did not hold when the fact was pinned: one that was
@@ -683,13 +696,22 @@ pub struct Health {
     /// The error of the last sweep of staged blobs, if it failed. Sweeps
     /// are tried again.
     pub sweep_error: Option<String>,
+    /// The blob workers whose blob store panicked: the worker's number and
+    /// what the panic said. Such a worker does not use its store again
+    /// until the process is restarted; the others go on. With none left,
+    /// every blob request is refused.
+    pub blob_workers: Vec<(usize, String)>,
 }
 
 impl Health {
-    /// Whether every partition is running, no follower is failing and the
-    /// last sweep of staged blobs did not fail.
+    /// Whether every partition is running, no follower is failing, the last
+    /// sweep of staged blobs did not fail and no blob worker has lost its
+    /// store.
     pub fn is_ok(&self) -> bool {
-        self.stopped.is_empty() && self.followers.is_empty() && self.sweep_error.is_none()
+        self.stopped.is_empty()
+            && self.followers.is_empty()
+            && self.sweep_error.is_none()
+            && self.blob_workers.is_empty()
     }
 }
 

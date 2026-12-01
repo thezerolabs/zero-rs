@@ -7,8 +7,15 @@
 //! first worker also sweeps: every `sweep_every` it removes the staged
 //! blobs that expired before the pin followers' horizon, a bounded number
 //! at a time (see `zr_engine::BlobPins`).
+//!
+//! A worker's calls into the blob store are guarded. If the store panics,
+//! the caller is told so, and the worker does not use its handle onto the
+//! store again: what the panic left of it cannot be trusted. The other
+//! workers go on with theirs. Once none is left, the workers refuse every
+//! job, so that no caller waits (DX11214).
 
-use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 use std::time::Duration;
@@ -18,6 +25,7 @@ use zr_base::mpsc;
 use zr_core::{App, BlobRef, BlobStore, Nanos, Refusal, RefusalCode, StoreError, Timestamp};
 
 use crate::edge::EdgeEvent;
+use crate::partition::panic_text;
 use crate::shared::Shared;
 use crate::slot::SlotTx;
 
@@ -63,6 +71,10 @@ pub(crate) struct BlobShared {
     /// The workers take the jobs from here in turn.
     rx: Mutex<mpsc::Receiver<BlobJob>>,
     workers: Box<[Sleeper]>,
+    /// How many workers still use their handle onto the store.
+    working: AtomicUsize,
+    /// The workers whose store panicked, and what the panic said.
+    failures: Mutex<Vec<(usize, String)>>,
     pub(crate) max_blob: u64,
 }
 
@@ -77,8 +89,28 @@ impl BlobShared {
             tx,
             rx: Mutex::new(rx),
             workers: (0..workers).map(|_| Sleeper::default()).collect(),
+            working: AtomicUsize::new(workers),
+            failures: Mutex::new(Vec::new()),
             max_blob,
         }
+    }
+
+    /// The workers whose store panicked, each with what the panic said, for
+    /// health.
+    pub(crate) fn failures(&self) -> Vec<(usize, String)> {
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Worker `index` gives up its handle onto the store.
+    fn failed(&self, index: usize, text: String) {
+        self.failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((index, text));
+        self.working.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Wakes a sleeping worker, if there is one, for a job just queued. The
@@ -226,6 +258,121 @@ fn sweep<A: App>(shared: &Shared<A>, blobs: &mut dyn BlobStore, due: &mut Nanos)
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = result.err().map(|e| e.to_string());
 }
 
+/// What the caller of a job is told when the store panicked while the job
+/// was done, or before.
+fn panicked(text: &str) -> Refusal {
+    Refusal::new(
+        RefusalCode::Internal,
+        format!("the blob store panicked: {text}"),
+    )
+}
+
+/// Runs `work`, and returns what a panic in it said.
+fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(&*payload))
+}
+
+/// Tells whoever asked for a blob to be stored how it went.
+fn answer_store<A: App>(shared: &Shared<A>, to: StoreTo, result: Result<BlobRef, Refusal>) {
+    match to {
+        StoreTo::Slot(slot) => slot.fill(result),
+        StoreTo::Edge {
+            edge,
+            conn,
+            request,
+        } => {
+            if let Some(port) = shared.edge(edge) {
+                port.answer(EdgeEvent::BlobStored {
+                    conn,
+                    request,
+                    result,
+                });
+                port.wake();
+            }
+        }
+    }
+}
+
+/// Tells whoever asked for `blob` what was loaded.
+fn answer_load<A: App>(
+    shared: &Shared<A>,
+    to: LoadTo,
+    blob: BlobRef,
+    result: Result<Bytes, Refusal>,
+) {
+    match to {
+        LoadTo::Slot(slot) => slot.fill(result),
+        LoadTo::Edge {
+            edge,
+            conn,
+            request,
+        } => {
+            if let Some(port) = shared.edge(edge) {
+                let result = result.map(|data| (blob, data));
+                port.answer(EdgeEvent::Blob {
+                    conn,
+                    request,
+                    result,
+                });
+                port.wake();
+            }
+        }
+    }
+}
+
+/// Answers a job that is not done.
+fn refuse<A: App>(shared: &Shared<A>, job: BlobJob, refusal: Refusal) {
+    match job {
+        BlobJob::Store { to, .. } => answer_store(shared, to, Err(refusal)),
+        BlobJob::Load { to, blob, .. } => answer_load(shared, to, blob, Err(refusal)),
+    }
+}
+
+/// How a job went, for its caller, who is still to be told.
+enum Answer {
+    Stored(StoreTo, Result<BlobRef, Refusal>),
+    Loaded(LoadTo, BlobRef, Result<Bytes, Refusal>),
+}
+
+impl Answer {
+    fn give<A: App>(self, shared: &Shared<A>) {
+        match self {
+            Answer::Stored(to, result) => answer_store(shared, to, result),
+            Answer::Loaded(to, blob, result) => answer_load(shared, to, blob, result),
+        }
+    }
+}
+
+/// Does one job with the worker's handle onto the store. Returns the answer
+/// for its caller and, if the store panicked, what the panic said: the
+/// answer then says so too.
+fn work<A: App>(
+    shared: &Shared<A>,
+    pool: &BlobShared,
+    blobs: &mut dyn BlobStore,
+    job: BlobJob,
+) -> (Answer, Option<String>) {
+    let retry = shared.cfg.engine.retry_after_ms;
+    match job {
+        BlobJob::Store { to, tenant, data } => {
+            let stored = guarded(|| store(&mut *blobs, &tenant, &data, || expiry(shared)));
+            let (result, said) = match stored {
+                Ok(result) => (result.map_err(|e| refusal(e, retry)), None),
+                Err(text) => (Err(panicked(&text)), Some(text)),
+            };
+            (Answer::Stored(to, result), said)
+        }
+        BlobJob::Load { to, tenant, blob } => {
+            let loaded = guarded(|| load(&*blobs, &tenant, &blob, pool.max_blob, retry));
+            let (result, said) = match loaded {
+                Ok(result) => (result, None),
+                Err(text) => (Err(panicked(&text)), Some(text)),
+            };
+            (Answer::Loaded(to, blob, result), said)
+        }
+    }
+}
+
 /// The loop of worker `index`, with its own handle onto the store. Ends
 /// when the runtime stops its workers. The first worker also sweeps.
 pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<dyn BlobStore>) {
@@ -235,74 +382,69 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
         .expect("the workers run only when there is a blob store");
     let me = &pool.workers[index];
     let _ = me.thread.set(std::thread::current());
-    let retry = shared.cfg.engine.retry_after_ms;
     let sweeps = index == 0 && shared.pins.is_some();
     let mut due = shared
         .clock
         .now()
         .saturating_add(nanos(shared.cfg.sweep_every));
-    let handle = |blobs: &mut Box<dyn BlobStore>, job: BlobJob| match job {
-        BlobJob::Store { to, tenant, data } => {
-            let result = store(blobs.as_mut(), &tenant, &data, || expiry(&shared))
-                .map_err(|e| refusal(e, retry));
-            match to {
-                StoreTo::Slot(slot) => slot.fill(result),
-                StoreTo::Edge {
-                    edge,
-                    conn,
-                    request,
-                } => {
-                    if let Some(port) = shared.edge(edge) {
-                        port.answer(EdgeEvent::BlobStored {
-                            conn,
-                            request,
-                            result,
-                        });
-                        port.wake();
-                    }
-                }
-            }
-        }
-        BlobJob::Load { to, tenant, blob } => {
-            let result = load(blobs.as_ref(), &tenant, &blob, pool.max_blob, retry);
-            match to {
-                LoadTo::Slot(slot) => slot.fill(result),
-                LoadTo::Edge {
-                    edge,
-                    conn,
-                    request,
-                } => {
-                    if let Some(port) = shared.edge(edge) {
-                        let result = result.map(|data| (blob, data));
-                        port.answer(EdgeEvent::Blob {
-                            conn,
-                            request,
-                            result,
-                        });
-                        port.wake();
-                    }
-                }
-            }
-        }
+    // What the store's panic said, once this worker's handle onto the store
+    // is no longer used.
+    let mut failed: Option<String> = None;
+    let give_up = |failed: &mut Option<String>, text: String| {
+        let said = if sweeps {
+            format!("{text}; staged blobs are no longer swept")
+        } else {
+            text.clone()
+        };
+        pool.failed(index, said);
+        *failed = Some(text);
     };
     loop {
-        while let Some(job) = pool.pop() {
-            handle(&mut blobs, job);
-            if sweeps {
-                sweep(&shared, blobs.as_mut(), &mut due);
+        loop {
+            // A worker without a store leaves the jobs to those that have
+            // one. With none left it refuses them.
+            let serves = failed.is_none() || pool.working.load(Ordering::SeqCst) == 0;
+            if !serves {
+                break;
+            }
+            let Some(job) = pool.pop() else { break };
+            if let Some(text) = &failed {
+                refuse(&shared, job, panicked(text));
+                continue;
+            }
+            let (answer, said) = work(&shared, pool, blobs.as_mut(), job);
+            if let Some(text) = said {
+                // Written where health reads it before the caller hears of
+                // it: whoever looks once it has heard sees why.
+                give_up(&mut failed, text);
+                answer.give(&shared);
+                continue;
+            }
+            answer.give(&shared);
+            if sweeps && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due)) {
+                give_up(&mut failed, text);
             }
         }
         if shared.workers_stop.load(Ordering::SeqCst) {
             break;
         }
-        if sweeps {
-            sweep(&shared, blobs.as_mut(), &mut due);
+        if sweeps
+            && failed.is_none()
+            && let Err(text) = guarded(|| sweep(&shared, blobs.as_mut(), &mut due))
+        {
+            give_up(&mut failed, text);
         }
-        me.sleeping.store(true, Ordering::SeqCst);
+        let serves = failed.is_none() || pool.working.load(Ordering::SeqCst) == 0;
+        if serves {
+            me.sleeping.store(true, Ordering::SeqCst);
+        }
         fence(Ordering::SeqCst);
-        if pool.receiver().is_empty() && !shared.workers_stop.load(Ordering::SeqCst) {
+        // A worker that leaves the jobs to the others is not woken for one:
+        // it looks again after its nap, in case it is the others' turn to
+        // have none left.
+        if (!serves || pool.receiver().is_empty()) && !shared.workers_stop.load(Ordering::SeqCst) {
             let mut nap = Duration::from_millis(100);
-            if sweeps {
+            if sweeps && failed.is_none() {
                 nap = nap.min(Duration::from_nanos(due.saturating_sub(shared.clock.now())));
             }
             std::thread::park_timeout(nap);
@@ -312,50 +454,6 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, index: usize, mut blobs: Box<d
     // The first worker to stop closes the queue. Whatever is still queued is
     // answered, not dropped; the other workers finish the job in hand.
     let shutting_down = || Refusal::new(RefusalCode::ShuttingDown, "the runtime is shutting down");
-    pool.receiver().close(|job| match job {
-        BlobJob::Store {
-            to: StoreTo::Slot(slot),
-            ..
-        } => slot.fill(Err(shutting_down())),
-        BlobJob::Load {
-            to: LoadTo::Slot(slot),
-            ..
-        } => slot.fill(Err(shutting_down())),
-        BlobJob::Store {
-            to:
-                StoreTo::Edge {
-                    edge,
-                    conn,
-                    request,
-                },
-            ..
-        } => {
-            if let Some(port) = shared.edge(edge) {
-                port.answer(EdgeEvent::BlobStored {
-                    conn,
-                    request,
-                    result: Err(shutting_down()),
-                });
-                port.wake();
-            }
-        }
-        BlobJob::Load {
-            to:
-                LoadTo::Edge {
-                    edge,
-                    conn,
-                    request,
-                },
-            ..
-        } => {
-            if let Some(port) = shared.edge(edge) {
-                port.answer(EdgeEvent::Blob {
-                    conn,
-                    request,
-                    result: Err(shutting_down()),
-                });
-                port.wake();
-            }
-        }
-    });
+    pool.receiver()
+        .close(|job| refuse(&shared, job, shutting_down()));
 }

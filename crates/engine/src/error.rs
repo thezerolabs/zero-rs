@@ -4,6 +4,11 @@ use std::fmt;
 
 use zr_core::{CodecError, LogError, Lsn, StoreError};
 
+/// What [`EngineError::Poisoned`] says, and what an engine that was poisoned
+/// gives as the reason it stopped.
+pub const POISONED: &str =
+    "the application panicked in an earlier call, and what it left behind cannot be trusted";
+
 /// An error that stops an engine from starting, or a follower from
 /// following.
 #[derive(Debug)]
@@ -30,6 +35,10 @@ pub enum EngineError {
     Store(StoreError),
     /// A sink failed. Sinks are retried.
     Sink(String),
+    /// The application panicked in an earlier call, and what it left behind
+    /// cannot be trusted: a state that holds half of a record, for one.
+    /// Nothing more is applied to it, saved of it or copied from it.
+    Poisoned,
 }
 
 impl fmt::Display for EngineError {
@@ -46,6 +55,7 @@ impl fmt::Display for EngineError {
             }
             EngineError::Store(e) => write!(f, "{e}"),
             EngineError::Sink(why) => write!(f, "sink failed: {why}"),
+            EngineError::Poisoned => f.write_str(POISONED),
         }
     }
 }

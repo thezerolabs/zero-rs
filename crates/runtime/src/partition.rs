@@ -48,7 +48,8 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     published: EngineStats,
 }
 
-fn panic_text(payload: &(dyn Any + Send)) -> String {
+/// What a panic said, for whoever is told of it.
+pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(text) = payload.downcast_ref::<&str>() {
         (*text).to_string()
     } else if let Some(text) = payload.downcast_ref::<String>() {

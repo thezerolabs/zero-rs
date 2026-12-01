@@ -136,9 +136,40 @@ impl<A: App> Replica<A> {
         self.unsupported
     }
 
+    /// Whether the application panicked while it applied a record to the
+    /// copy ([`Core::is_poisoned`]). Such a copy is not stepped, saved or
+    /// copied from again: [`Replica::rebuild`] starts it afresh.
+    pub fn is_poisoned(&self) -> bool {
+        self.core.is_poisoned()
+    }
+
+    /// Starts the copy afresh from the newest snapshot in its store, or from
+    /// an empty partition if the store has none, and lets it read the log on
+    /// from there. For a copy that is poisoned: what a restart would do with
+    /// it, without the restart (DX11211). On an error the copy is as it was.
+    pub fn rebuild(&mut self) -> Result<(), EngineError> {
+        let core = match self.store.latest()? {
+            Some((lsn, bytes)) => self.core.restored(lsn, &bytes)?,
+            None => self.core.emptied(),
+        };
+        self.core = core;
+        self.newest = self.core.applied();
+        if self.older >= self.newest {
+            // The snapshot it starts from is not the one it knew as its
+            // newest, so where the one before it was taken is not known
+            // either. Nothing is released until it has saved one itself.
+            self.older = Lsn::ZERO;
+        }
+        Ok(())
+    }
+
     /// Saves a snapshot of the copy as it stands. Returns false if there is
     /// nothing new to save or the application does not support snapshots.
+    /// A poisoned copy ([`Replica::is_poisoned`]) is never saved.
     pub fn save(&mut self) -> Result<bool, EngineError> {
+        if self.core.is_poisoned() {
+            return Err(EngineError::Poisoned);
+        }
         if self.unsupported || self.core.applied() == self.newest {
             return Ok(false);
         }

@@ -39,6 +39,10 @@ pub struct Core<A: App> {
     idem_entries: usize,
     idem_bytes: usize,
     scratch: Vec<A::Fact>,
+    /// Set while the application applies a record's facts, and cleared once
+    /// it has applied them all. A panic of the application in between
+    /// leaves it set, with a state that holds half of the record (DX11210).
+    poisoned: bool,
 }
 
 impl<A: App> Core<A> {
@@ -62,7 +66,41 @@ impl<A: App> Core<A> {
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),
+            poisoned: false,
         }
+    }
+
+    /// An empty partition like this one: the same application, the same
+    /// partition and the same bounds.
+    pub(crate) fn emptied(&self) -> Core<A> {
+        Core::new(
+            self.app.clone(),
+            self.partition,
+            self.idem_entries,
+            self.idem_bytes,
+        )
+    }
+
+    /// A partition like this one, rebuilt from a snapshot taken at `lsn`.
+    pub(crate) fn restored(&self, lsn: Lsn, bytes: &[u8]) -> Result<Core<A>, EngineError> {
+        Core::restore(
+            self.app.clone(),
+            self.partition,
+            self.idem_entries,
+            self.idem_bytes,
+            lsn,
+            bytes,
+        )
+    }
+
+    /// Whether the application panicked while it applied a record to this
+    /// partition. Its state may then hold half of that record, while
+    /// [`Core::applied`] still says the record before it. Such a partition
+    /// is not applied to again ([`Core::apply_record`]), and neither saved
+    /// ([`Core::snapshot`]) nor copied ([`Core::duplicate`]): whoever holds
+    /// it drops it and starts from a snapshot taken before (DX11210).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// The application.
@@ -109,6 +147,9 @@ impl<A: App> Core<A> {
         replay: bool,
     ) {
         debug_assert_eq!(lsn, self.applied.next());
+        // Cleared below, once every fact is applied. If the application
+        // panics in between, the mark stays (DX11210).
+        self.poisoned = true;
         if let Some(id) = timer {
             // The timer fired. Its facts may set it again.
             self.timers.remove(id);
@@ -130,13 +171,21 @@ impl<A: App> Core<A> {
         if at > self.at {
             self.at = at;
         }
+        self.poisoned = false;
     }
 
     /// Applies one record read from the log. The record must be the one
     /// after the last applied. No record takes the last position there is,
     /// 2^64 - 1, so one said to be there is refused (D478). On an error
     /// nothing has changed.
+    ///
+    /// If the application panics while it applies the record, the partition
+    /// is poisoned ([`Core::is_poisoned`]), and every later call returns
+    /// [`EngineError::Poisoned`].
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
+        if self.poisoned {
+            return Err(EngineError::Poisoned);
+        }
         if lsn == LAST {
             return Err(EngineError::Record {
                 lsn,
@@ -173,13 +222,18 @@ impl<A: App> Core<A> {
 
     /// Writes a snapshot of the partition as of [`Core::applied`] into
     /// `out`, replacing what was there. Returns false, leaving `out` empty,
-    /// if the application does not support snapshots.
+    /// if the application does not support snapshots, or if the partition
+    /// is poisoned ([`Core::is_poisoned`]): there is no position its state
+    /// is the state of.
     ///
     /// The snapshot holds the application's own snapshot, the idempotency
     /// table and the timers, and ends with a checksum. The same partition
     /// always gives the same bytes, provided the application's snapshot does.
     pub fn snapshot(&self, out: &mut Vec<u8>) -> bool {
         out.clear();
+        if self.poisoned {
+            return false;
+        }
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&self.partition.to_le_bytes());
         out.extend_from_slice(&self.applied.0.to_le_bytes());
@@ -297,12 +351,17 @@ impl<A: App> Core<A> {
             idem_entries,
             idem_bytes,
             scratch: Vec::new(),
+            poisoned: false,
         })
     }
 
     /// A second copy of the partition, made by taking a snapshot and
     /// restoring it. `None` if the application does not support snapshots.
+    /// A poisoned partition ([`Core::is_poisoned`]) is not copied.
     pub fn duplicate(&self) -> Result<Option<Core<A>>, EngineError> {
+        if self.poisoned {
+            return Err(EngineError::Poisoned);
+        }
         let mut bytes = Vec::new();
         if !self.snapshot(&mut bytes) {
             return Ok(None);

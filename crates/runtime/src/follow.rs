@@ -1,6 +1,21 @@
 //! Follower threads: snapshots, views, sinks and subscriptions catching up,
 //! all reading the log behind the partition cores.
+//!
+//! Everything a follower thread runs for a partition is guarded: an
+//! application, a projection, a sink or a store that panics ends neither
+//! the thread nor the other followers it runs. What the panic said is
+//! written where `Runtime::health` reads it, and what follows depends on
+//! what panicked (DX11211 to DX11215):
+//!
+//! - a view, a sink or the blob pins kept their place, and are given the
+//!   same records again after a wait;
+//! - the copy that snapshots are taken from starts again from its newest
+//!   snapshot, on a single node, and takes its replica out of its group, in
+//!   a group;
+//! - subscriptions catching up are ended as lagged, and every unsubscribe
+//!   that waited on them is answered.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -10,11 +25,74 @@ use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
 use crate::group::{self, StandbyStart};
+use crate::partition::panic_text;
 use crate::request::Token;
 use crate::shared::Shared;
 
 /// How long a follower that failed waits before it tries again.
 const RETRY: Duration = Duration::from_millis(100);
+
+/// How long a follower that panicked waits before it is tried again. The
+/// wait doubles with every panic that follows before the follower has got
+/// past where it was, up to [`PANIC_RETRY_MAX`]: one that panics at the
+/// same record every time is then tried, and reported by the panic hook,
+/// once a minute and not ten times a second.
+const PANIC_RETRY: Duration = Duration::from_millis(100);
+
+/// The longest a follower that panicked waits before it is tried again.
+const PANIC_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// What health calls the copy that snapshots are taken from.
+const SNAPSHOTS: &str = "snapshots";
+
+/// What health calls the subscriptions of a partition that catch up.
+const CATCH_UP: &str = "catch-up";
+
+/// What health calls the follower thread's own work for a partition, as
+/// opposed to the step of one follower.
+const THREAD: &str = "follower thread";
+
+/// Runs `work`, and returns what a panic in it said.
+fn guarded<R>(work: impl FnOnce() -> R) -> Result<R, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_text(&*payload))
+}
+
+/// When a follower that panicked is tried again.
+#[derive(Clone, Copy, Default)]
+struct Backoff {
+    /// How many times it has panicked without getting past `mark` since.
+    panics: u32,
+    /// Where it was when it last panicked.
+    mark: Lsn,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    /// Whether it still waits at `now`.
+    fn waits(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// It panicked at `now`, having got to `at`.
+    fn panicked(&mut self, now: Instant, at: Lsn) {
+        let wait = PANIC_RETRY
+            .saturating_mul(1 << self.panics.min(16))
+            .min(PANIC_RETRY_MAX);
+        self.panics = self.panics.saturating_add(1);
+        self.mark = at;
+        self.until = Some(now + wait);
+    }
+
+    /// A step went well and left it at `at`. Only once it is past where it
+    /// last panicked does the next panic count as a first one again: a
+    /// follower that starts over, gets as far as before and panics there
+    /// again has not got anywhere.
+    fn got_to(&mut self, at: Lsn) {
+        if self.panics > 0 && at > self.mark {
+            *self = Backoff::default();
+        }
+    }
+}
 
 /// The followers of one partition.
 pub(crate) struct PartFollowers<A: App> {
@@ -36,6 +114,18 @@ pub(crate) struct PartFollowers<A: App> {
     catch_up: CatchUpFollower<Token<A>>,
     /// Edges given an item of a catch-up, to wake.
     touched: Vec<u32>,
+    /// When the copy that snapshots are taken from is tried again after a
+    /// panic.
+    replica_wait: Backoff,
+    /// The same for each of `others`.
+    waits: Vec<Backoff>,
+    /// When the partition's round is tried again after a panic that no
+    /// follower's own guard caught.
+    broken: Backoff,
+    /// Whether the standby of a partition of a group was given up after the
+    /// application panicked in it. Its replica leaves the group, and nobody
+    /// is handed a copy of it.
+    left: bool,
 }
 
 impl<A: App> PartFollowers<A> {
@@ -53,6 +143,10 @@ impl<A: App> PartFollowers<A> {
             retry_at: None,
             catch_up,
             touched: Vec::new(),
+            replica_wait: Backoff::default(),
+            waits: Vec::new(),
+            broken: Backoff::default(),
+            left: false,
         }
     }
 
@@ -76,37 +170,81 @@ impl<A: App> PartFollowers<A> {
             return progress;
         }
         let touched = &mut self.touched;
-        progress |= self
-            .catch_up
-            .step(&*shared.app, &mut |token, key, position, body| {
+        let catch_up = &mut self.catch_up;
+        let stepped = guarded(|| {
+            catch_up.step(&*shared.app, &mut |token, key, position, body| {
                 deliver(shared, token, key, position, body, touched)
-            });
+            })
+        });
+        match stepped {
+            Ok(moved) => progress |= moved,
+            Err(text) => {
+                // The application panicked while it published what was read,
+                // or an edge did while it took an item. What is held for the
+                // parts cannot be trusted, so every one of them ends here:
+                // its subscriber is told that it lagged, and an unsubscribe
+                // that waits on it is answered (DX11212). Nothing tries them
+                // again, so health keeps the entry.
+                self.catch_up.abandon();
+                self.set_note(shared, CATCH_UP, Some(format!("panicked: {text}")));
+                progress = true;
+            }
+        }
         for edge in self.touched.drain(..) {
             if let Some(port) = shared.edge(edge) {
                 port.wake();
             }
         }
-        let mut reported = false;
-        while let Some(report) = self.catch_up.take_done() {
-            link.report(report);
-            reported = true;
-        }
-        if reported {
-            shared.parts[self.partition as usize].wake();
-        }
+        self.report(shared);
         progress
     }
 
-    fn note(&self, shared: &Shared<A>, name: &str, result: &Result<bool, EngineError>) {
+    /// Reports the parts that are over to the partition, and wakes it.
+    fn report(&mut self, shared: &Shared<A>) {
+        let part = &shared.parts[self.partition as usize];
+        let mut reported = false;
+        while let Some(report) = self.catch_up.take_done() {
+            part.catch_up.report(report);
+            reported = true;
+        }
+        if reported {
+            part.wake();
+        }
+    }
+
+    /// Ends every part of a catch-up the partition has handed over, as
+    /// lagged, while its followers wait after a panic: nobody is left
+    /// waiting for a thread that does not read for it.
+    fn drop_catch_ups(&mut self, shared: &Shared<A>) {
+        let dropped = guarded(|| {
+            let link = &shared.parts[self.partition as usize].catch_up;
+            for part in link.take_parts() {
+                self.catch_up.add(part);
+            }
+            self.catch_up.abandon();
+            self.report(shared);
+        });
+        if let Err(text) = dropped {
+            self.set_note(shared, THREAD, Some(format!("panicked: {text}")));
+        }
+    }
+
+    /// Writes what is wrong with the follower `name` where health reads it,
+    /// in place of what was there for it, or clears it.
+    fn set_note(&self, shared: &Shared<A>, name: &str, error: Option<String>) {
         let mut errors = shared
             .follower_errors
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         errors
             .retain(|(partition, follower, _)| !(*partition == self.partition && follower == name));
-        if let Err(error) = result {
-            errors.push((self.partition, name.to_string(), error.to_string()));
+        if let Some(error) = error {
+            errors.push((self.partition, name.to_string(), error));
         }
+    }
+
+    fn note(&self, shared: &Shared<A>, name: &str, result: &Result<bool, EngineError>) {
+        self.set_note(shared, name, result.as_ref().err().map(|e| e.to_string()));
     }
 
     /// Starts the standby of a partition of a group again from the newest
@@ -127,33 +265,94 @@ impl<A: App> PartFollowers<A> {
         Ok(true)
     }
 
+    /// The application panicked in the copy that snapshots are taken from:
+    /// while it applied a record, took a snapshot or was restored from one.
+    fn replica_panicked(&mut self, shared: &Shared<A>, now: Instant, text: String) {
+        let part = &shared.parts[self.partition as usize];
+        if let Some(inbox) = part.group.get() {
+            // In a group the copy is the standby, which the next primary's
+            // engine is copied from. Nothing is built on what a panic left
+            // of it: the replica leaves its group, which goes on with the
+            // others, as it does when the application panics on the
+            // partition's own thread (D356, DX11211).
+            self.replica = None;
+            self.restart = None;
+            self.left = true;
+            inbox.standby_failed(format!("the application panicked in the standby: {text}"));
+            part.wake();
+            return;
+        }
+        // On a single node the copy is only ever saved. A copy that holds
+        // half a record is never saved (DX11210); it starts again from its
+        // newest snapshot at the next try, as it would after a restart
+        // (DX11211).
+        let at = self
+            .replica
+            .as_ref()
+            .map_or(Lsn::ZERO, |replica| replica.core().applied());
+        self.replica_wait.panicked(now, at);
+        self.set_note(shared, SNAPSHOTS, Some(format!("panicked: {text}")));
+    }
+
+    /// One bounded round of work for the copy that snapshots are taken
+    /// from. Returns whether it got further and whether it failed.
+    fn step_replica(&mut self, shared: &Shared<A>, now: Instant) -> (bool, bool) {
+        if self.replica_wait.waits(now) {
+            return (false, false);
+        }
+        let Some(replica) = &mut self.replica else {
+            return (false, false);
+        };
+        let stepped = guarded(|| {
+            if replica.is_poisoned() {
+                replica.rebuild()?;
+            }
+            replica.step()
+        });
+        let result = match stepped {
+            Ok(result) => result,
+            Err(text) => {
+                self.replica_panicked(shared, now, text);
+                return (false, false);
+            }
+        };
+        let unsupported = replica.is_unsupported();
+        let at = replica.core().applied();
+        self.note(shared, SNAPSHOTS, &result);
+        if unsupported {
+            // The application takes no snapshots. Its partitions replay
+            // their whole log when they open, and the log is kept.
+            self.replica = None;
+        }
+        match result {
+            Ok(moved) => {
+                self.replica_wait.got_to(at);
+                (moved, false)
+            }
+            Err(_) => (false, true),
+        }
+    }
+
     /// One bounded round of work for every follower of the partition.
     /// Returns whether any of them got further.
-    fn step(&mut self, shared: &Shared<A>) -> bool {
+    fn step(&mut self, shared: &Shared<A>, now: Instant) -> bool {
         let mut progress = false;
         let mut failed = false;
-        match self.restart(shared) {
-            Ok(started) => progress |= started,
-            Err(e) => {
-                self.note(shared, "snapshots", &Err(e));
+        match guarded(|| self.restart(shared)) {
+            Ok(Ok(started)) => progress |= started,
+            Ok(Err(e)) => {
+                self.note(shared, SNAPSHOTS, &Err(e));
                 self.retry_at = Some(Instant::now() + RETRY);
                 return false;
             }
-        }
-        if let Some(replica) = &mut self.replica {
-            let result = replica.step();
-            let unsupported = replica.is_unsupported();
-            self.note(shared, "snapshots", &result);
-            match result {
-                Ok(moved) => progress |= moved,
-                Err(_) => failed = true,
-            }
-            if unsupported {
-                // The application takes no snapshots. Its partitions replay
-                // their whole log when they open, and the log is kept.
-                self.replica = None;
+            Err(text) => {
+                self.replica_panicked(shared, now, text);
+                return false;
             }
         }
+        let (moved, erred) = self.step_replica(shared, now);
+        progress |= moved;
+        failed |= erred;
         if let (Some(replica), Some(inbox)) = (
             &self.replica,
             shared.parts[self.partition as usize].group.get(),
@@ -163,13 +362,35 @@ impl<A: App> PartFollowers<A> {
             // log go and which it can send a peer (D366).
             shared.parts[self.partition as usize].wake();
         }
+        if self.waits.len() != self.others.len() {
+            self.waits.resize(self.others.len(), Backoff::default());
+        }
         for at in 0..self.others.len() {
-            let result = self.others[at].step();
-            let name = self.others[at].name().to_string();
-            self.note(shared, &name, &result);
-            match result {
-                Ok(moved) => progress |= moved,
-                Err(_) => failed = true,
+            if self.waits[at].waits(now) {
+                continue;
+            }
+            let follower = &mut self.others[at];
+            let stepped = guarded(|| follower.step());
+            let name = follower.name().to_string();
+            let settled = follower.settled();
+            match stepped {
+                Ok(result) => {
+                    self.note(shared, &name, &result);
+                    match result {
+                        Ok(moved) => {
+                            progress |= moved;
+                            self.waits[at].got_to(settled);
+                        }
+                        Err(_) => failed = true,
+                    }
+                }
+                Err(text) => {
+                    // A view, a sink or the blob pins: it kept its place,
+                    // as after an error, and is given the same records
+                    // again once it has waited (DX11213).
+                    self.waits[at].panicked(now, settled);
+                    self.set_note(shared, &name, Some(format!("panicked: {text}")));
+                }
             }
         }
         self.release(shared);
@@ -204,15 +425,53 @@ impl<A: App> PartFollowers<A> {
         }
     }
 
+    /// Everything the thread does for the partition in one turn. Returns
+    /// whether anything got further.
+    fn round(&mut self, shared: &Shared<A>, now: Instant, stopping: bool) -> bool {
+        // A follower that failed and waits to try again holds up no
+        // subscriber.
+        let mut progress = self.catch_up(shared);
+        if !stopping && self.retry_at.is_some_and(|at| now < at) {
+            return progress;
+        }
+        if !self.left {
+            // A partition of a group that is to build its engine waits for
+            // a copy of the standby.
+            let partition = self.partition;
+            let standby = self.replica.as_mut();
+            match guarded(|| group::answer_copy(shared, partition, standby)) {
+                Ok(moved) => progress |= moved,
+                Err(text) => self.replica_panicked(shared, now, text),
+            }
+        }
+        progress |= self.step(shared, now);
+        progress
+    }
+
+    /// The round panicked where no follower's own guard caught it. The
+    /// partition's followers wait before they are tried again, and what the
+    /// thread held for subscriptions catching up is let go (DX11215).
+    fn broke(&mut self, shared: &Shared<A>, now: Instant, text: String) {
+        self.broken.panicked(now, Lsn::ZERO);
+        self.set_note(shared, THREAD, Some(format!("panicked: {text}")));
+        self.drop_catch_ups(shared);
+    }
+
     /// The last thing a follower does: a snapshot of where it has got to, so
     /// that the next start has little to replay.
     fn finish(&mut self, shared: &Shared<A>) {
         if !shared.cfg.snapshot_on_shutdown {
             return;
         }
-        if let Some(replica) = &mut self.replica {
-            let result = replica.save();
-            self.note(shared, "snapshots", &result);
+        // A copy that the application panicked in is not saved: the next
+        // start replays from the snapshot before.
+        if let Some(replica) = &mut self.replica
+            && !replica.is_poisoned()
+        {
+            match guarded(|| replica.save()) {
+                Ok(result) => self.note(shared, SNAPSHOTS, &result),
+                Err(text) => self.set_note(shared, SNAPSHOTS, Some(format!("panicked: {text}"))),
+            }
         }
         self.release(shared);
     }
@@ -232,16 +491,14 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
         let now = Instant::now();
         let mut progress = false;
         for part in &mut parts {
-            // A follower that failed and waits to try again holds up no
-            // subscriber.
-            progress |= part.catch_up(&shared);
-            if !stopping && part.retry_at.is_some_and(|at| now < at) {
+            if part.broken.waits(now) {
+                part.drop_catch_ups(&shared);
                 continue;
             }
-            // A partition of a group that is to build its engine waits for
-            // a copy of the standby.
-            progress |= group::answer_copy(&shared, part.partition, part.replica.as_mut());
-            progress |= part.step(&shared);
+            match guarded(|| part.round(&shared, now, stopping)) {
+                Ok(moved) => progress |= moved,
+                Err(text) => part.broke(&shared, now, text),
+            }
         }
         if stopping {
             // The partitions have left. Read what they wrote last, but do
@@ -266,6 +523,8 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
         }
     }
     for part in &mut parts {
-        part.finish(&shared);
+        if let Err(text) = guarded(|| part.finish(&shared)) {
+            part.set_note(&shared, THREAD, Some(format!("panicked: {text}")));
+        }
     }
 }
