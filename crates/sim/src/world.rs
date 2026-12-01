@@ -115,6 +115,8 @@ pub struct World<A: App> {
     cfg: SimConfig,
     clock: SimClock,
     disk: SimDisk,
+    /// The directory of the disk that holds the log.
+    log_dir: String,
     rng: Rng,
     snapshots: SnapshotFiles,
     wrap: Option<Wrap>,
@@ -233,6 +235,33 @@ where
         World::build(app.into(), cfg, None, followers)
     }
 
+    /// A world on a disk that it shares with other worlds: its partition
+    /// keeps its files in the directory `root` of `disk`, the log in
+    /// `root/`[`LOG_DIR`] and the snapshots in `root/`[`SNAP_DIR`], and
+    /// runs on the disk's clock.
+    ///
+    /// The partitions of one storage directory share the disk this way, and
+    /// can share its full flushes ([`SimDisk::set_shared_full_flush`]). The
+    /// disk's fault settings are the caller's, as is its clock:
+    /// [`SimConfig::faults`] and [`SimConfig::wall_base`] are not used. Each
+    /// world moves the clock in [`World::advance`], so one of them is
+    /// usually given the time and the others are advanced by none. A crash
+    /// of the machine is one [`World::crash`] and a [`World::crashed`] for
+    /// each of the others.
+    pub fn on_disk(
+        app: impl Into<Arc<A>>,
+        cfg: SimConfig,
+        disk: &SimDisk,
+        root: &str,
+    ) -> Result<World<A>, SimError> {
+        let mut rng = Rng::new(cfg.seed);
+        // What a world of its own would have seeded its disk with, so that
+        // the rest of its choices are the ones such a world would make.
+        rng.next_u64();
+        let followers = Followers::new();
+        World::assemble(app.into(), cfg, None, followers, rng, disk.clone(), root)
+    }
+
     fn build(
         app: Arc<A>,
         cfg: SimConfig,
@@ -241,15 +270,37 @@ where
     ) -> Result<World<A>, SimError> {
         let clock = SimClock::new(cfg.wall_base);
         let mut rng = Rng::new(cfg.seed);
-        let disk = SimDisk::new(rng.next_u64(), clock.clone());
+        let disk = SimDisk::new(rng.next_u64(), clock);
         disk.set_faults(cfg.faults.clone());
+        World::assemble(app, cfg, wrap, followers, rng, disk, "")
+    }
+
+    fn assemble(
+        app: Arc<A>,
+        cfg: SimConfig,
+        wrap: Option<Wrap>,
+        followers: Followers<A>,
+        rng: Rng,
+        disk: SimDisk,
+        root: &str,
+    ) -> Result<World<A>, SimError> {
+        let within = |dir: &str| match root {
+            "" => dir.to_string(),
+            root => format!("{root}/{dir}"),
+        };
+        let clock = disk.clock();
         let history = History::new(app.clone(), cfg.engine.clone());
-        let snapshots = SnapshotFiles::new(disk.clone());
+        let snapshots = SnapshotFiles::new(disk.clone(), within(SNAP_DIR));
+        let mut slots = followers.into_slots();
+        for slot in &mut slots {
+            slot.dir = within(&slot.dir);
+        }
         let mut world = World {
             app,
             cfg,
             clock,
             disk,
+            log_dir: within(LOG_DIR),
             rng,
             snapshots,
             wrap,
@@ -263,7 +314,7 @@ where
             replica_busy: false,
             first: Lsn(1),
             frozen: None,
-            slots: followers.into_slots(),
+            slots,
             released: Lsn::ZERO,
         };
         world.note(format!("world with seed {}", world.cfg.seed));
@@ -321,9 +372,15 @@ where
     }
 
     /// The disk. The log is in the directory [`LOG_DIR`] and the snapshots
-    /// are in [`SNAP_DIR`].
+    /// are in [`SNAP_DIR`], or in those under the world's own directory for
+    /// a world made with [`World::on_disk`].
     pub fn disk(&self) -> &SimDisk {
         &self.disk
+    }
+
+    /// The directory of the disk that holds the log.
+    pub fn log_dir(&self) -> &str {
+        &self.log_dir
     }
 
     /// The world's random number generator.
@@ -580,7 +637,7 @@ where
         if stopped {
             // Only the log: the replica may still save a snapshot of what
             // is durable.
-            let log = self.disk.stats_in(LOG_DIR);
+            let log = self.disk.stats_in(&self.log_dir);
             let counts = (log.syncs, log.writes);
             match self.frozen {
                 None => {
@@ -724,13 +781,13 @@ where
     /// those fail.
     pub fn fail_next_syncs(&mut self, n: u32) {
         self.note(format!("the next {n} sync(s) of the log will fail"));
-        self.disk.fail_next_syncs_in(LOG_DIR, n);
+        self.disk.fail_next_syncs_in(&self.log_dir, n);
     }
 
     /// Makes the next `n` writes to the log fail part of the way through.
     pub fn fail_next_writes(&mut self, n: u32) {
         self.note(format!("the next {n} write(s) to the log will fail"));
-        self.disk.fail_next_writes_in(LOG_DIR, n);
+        self.disk.fail_next_writes_in(&self.log_dir, n);
     }
 
     /// Makes the next `n` syncs of files in the directory `dir` fail. A
@@ -768,6 +825,20 @@ where
         self.stats.crashes += 1;
         self.go_down();
         look(&self.disk);
+        self.recover()
+    }
+
+    /// Recovers from a crash of the machine that has happened already: what
+    /// [`World::crash`] does after the crash itself. Of the worlds that
+    /// share a disk ([`World::on_disk`]), one crashes the machine and each
+    /// of the others is told with this.
+    ///
+    /// If the recovery fails the world is down, and [`World::restart`] can
+    /// try again.
+    pub fn crashed(&mut self) -> Result<Recovery, SimError> {
+        self.note("crash");
+        self.stats.crashes += 1;
+        self.go_down();
         self.recover()
     }
 
@@ -846,7 +917,7 @@ where
         let wal_cfg = WalConfig {
             segment_size: self.cfg.segment_size,
         };
-        let wal = Wal::open(self.disk.dir(LOG_DIR), wal_cfg).map_err(SimError::Log)?;
+        let wal = Wal::open(self.disk.dir(&self.log_dir), wal_cfg).map_err(SimError::Log)?;
         let (first, last) = (wal.first(), wal.last());
         // Not what it was before: a crash can bring back a segment whose
         // removal was not durable.

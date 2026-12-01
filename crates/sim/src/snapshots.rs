@@ -8,8 +8,6 @@ use zr_core::{Lsn, SnapshotStore, StoreError};
 use zr_io::SimDisk;
 use zr_store::FileSnapshotStore;
 
-use crate::world::SNAP_DIR;
-
 #[derive(Default)]
 struct Counts {
     saved: AtomicU64,
@@ -19,8 +17,10 @@ struct Counts {
 /// The snapshot files of a world, and what can be done to them.
 ///
 /// The replica saves its snapshots with the [`FileSnapshotStore`] that runs
-/// in production, in the directory [`SNAP_DIR`] of the world's disk, and
-/// each recovery opens the store there again. A crash does to those files
+/// in production, in the directory [`SNAP_DIR`](crate::SNAP_DIR) of the
+/// world's disk (under the world's own directory, for a world made with
+/// [`World::on_disk`](crate::World::on_disk)), and each recovery opens the
+/// store there again. A crash does to those files
 /// what it does to the log: a removal that was not synced can come back.
 ///
 /// What else can go wrong is switched on by hand: a save can be made to
@@ -31,13 +31,16 @@ struct Counts {
 #[derive(Clone)]
 pub struct SnapshotFiles {
     disk: SimDisk,
+    /// The directory of the disk the files are in.
+    dir: String,
     counts: Arc<Counts>,
 }
 
 impl SnapshotFiles {
-    pub(crate) fn new(disk: SimDisk) -> SnapshotFiles {
+    pub(crate) fn new(disk: SimDisk, dir: String) -> SnapshotFiles {
         SnapshotFiles {
             disk,
+            dir,
             counts: Arc::default(),
         }
     }
@@ -45,7 +48,7 @@ impl SnapshotFiles {
     /// Opens the store, as a process does when it starts, with its saves
     /// counted.
     pub(crate) fn open(&self) -> Result<Box<dyn SnapshotStore>, StoreError> {
-        let store = FileSnapshotStore::new(self.disk.dir(SNAP_DIR))?;
+        let store = FileSnapshotStore::new(self.disk.dir(&self.dir))?;
         Ok(Box::new(Counted {
             store,
             counts: self.counts.clone(),
@@ -56,7 +59,7 @@ impl SnapshotFiles {
     /// their file. The store stops after such a failure, as it does after
     /// any, and refuses every save until a recovery opens it again.
     pub fn fail_next_saves(&self, n: u32) {
-        self.disk.fail_next_syncs_in(SNAP_DIR, n);
+        self.disk.fail_next_syncs_in(&self.dir, n);
     }
 
     /// Removes the file of the newest snapshot that reads back intact, as
@@ -69,7 +72,7 @@ impl SnapshotFiles {
     /// a restart.
     pub fn lose_newest(&self) -> Option<Lsn> {
         let (lsn, _) = self.intact().ok()?.pop()?;
-        let dir = self.disk.dir(SNAP_DIR);
+        let dir = self.disk.dir(&self.dir);
         dir.remove(&FileSnapshotStore::file_name(lsn)).ok()?;
         dir.sync().ok()?;
         Some(lsn)
@@ -82,9 +85,9 @@ impl SnapshotFiles {
     pub fn damage_newest(&self) -> Option<Lsn> {
         let (lsn, _) = self.intact().ok()?.pop()?;
         let name = FileSnapshotStore::file_name(lsn);
-        let len = self.disk.read_file(SNAP_DIR, &name)?.len() as u64;
+        let len = self.disk.read_file(&self.dir, &name)?.len() as u64;
         self.disk
-            .corrupt(SNAP_DIR, &name, len / 2, 0x10)
+            .corrupt(&self.dir, &name, len / 2, 0x10)
             .then_some(lsn)
     }
 
@@ -92,7 +95,7 @@ impl SnapshotFiles {
     /// the position it was taken at. This includes an old one that a crash
     /// brought back. Nothing on the disk is changed.
     pub fn intact(&self) -> Result<Vec<(Lsn, Vec<u8>)>, StoreError> {
-        FileSnapshotStore::read_intact(&*self.disk.dir(SNAP_DIR))
+        FileSnapshotStore::read_intact(&*self.disk.dir(&self.dir))
     }
 
     /// The number of saves that succeeded.

@@ -22,6 +22,7 @@
 mod aligned;
 mod bell;
 mod clock;
+mod flush;
 mod fs;
 mod sim;
 mod std_fs;

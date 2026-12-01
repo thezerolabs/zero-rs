@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
+use crate::flush::FlushCoordinator;
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 
 /// How hard a sync pushes data towards the medium.
@@ -54,6 +55,7 @@ pub enum RingSetup {
 
 impl RingSetup {
     /// The level below this one.
+    #[cfg(target_os = "linux")]
     pub(crate) fn lower(self) -> Option<RingSetup> {
         match self {
             RingSetup::Plain => None,
@@ -84,6 +86,16 @@ pub struct StdOptions {
     /// tmpfs does, files write through the page cache as they do without
     /// this (DX0604). Off by default.
     pub direct_io: bool,
+    /// Share full flushes between the asynchronous write-and-syncs of the
+    /// files of this directory, and of the directories made from it, that
+    /// are on one device (macOS, with [`SyncMode::Full`]; ignored
+    /// otherwise). Each writes, syncs its own file with a plain `fsync`, and
+    /// waits for a full flush (`F_FULLFSYNC`) that began after that, which
+    /// the first of them to find none on its way makes for everyone
+    /// waiting. A flush that fails fails every write-and-sync it was made
+    /// for, and every one that was on its way while it was made; so does a
+    /// full sync of one of the files that fails (DX0607). Off by default.
+    pub shared_full_flush: bool,
 }
 
 impl Default for StdOptions {
@@ -93,6 +105,7 @@ impl Default for StdOptions {
             uring: true,
             ring: RingSetup::default(),
             direct_io: false,
+            shared_full_flush: false,
         }
     }
 }
@@ -113,6 +126,12 @@ pub struct StdStats {
     /// Files asked to write past the page cache whose file system says
     /// nothing of how, and that write through it instead.
     pub direct_refused: u64,
+    /// Full flushes made for asynchronous write-and-syncs that share them
+    /// ([`StdOptions::shared_full_flush`]).
+    pub shared_flushes: u64,
+    /// Asynchronous write-and-syncs that waited for a shared full flush.
+    /// Over `shared_flushes`, how many each flush served.
+    pub shared_flush_waits: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -124,6 +143,8 @@ pub(crate) struct Counters {
     pub(crate) thread_writes: AtomicU64,
     pub(crate) rings: [AtomicU64; 4],
     pub(crate) direct_refused: AtomicU64,
+    pub(crate) shared_flushes: AtomicU64,
+    pub(crate) shared_flush_waits: AtomicU64,
 }
 
 impl Counters {
@@ -134,8 +155,65 @@ impl Counters {
             thread_writes: self.thread_writes.load(Relaxed),
             rings: std::array::from_fn(|i| self.rings[i].load(Relaxed)),
             direct_refused: self.direct_refused.load(Relaxed),
+            shared_flushes: self.shared_flushes.load(Relaxed),
+            shared_flush_waits: self.shared_flush_waits.load(Relaxed),
         }
     }
+}
+
+/// The full flushes shared by the write-and-syncs of the files of one
+/// device (DX0607).
+#[derive(Debug)]
+pub(crate) struct DeviceFlush {
+    /// The device, as `stat` names it.
+    dev: u64,
+    coordinator: FlushCoordinator,
+    /// Flushes still to be made to fail, without being made.
+    #[cfg(test)]
+    fail_next: std::sync::atomic::AtomicU32,
+    /// How long each flush is made to take at least, in milliseconds.
+    #[cfg(test)]
+    slow_ms: AtomicU64,
+}
+
+impl DeviceFlush {
+    /// The shared flushes of the device that holds `path`.
+    fn of(path: &Path) -> io::Result<Arc<DeviceFlush>> {
+        Ok(Arc::new(DeviceFlush {
+            dev: fs::metadata(path)?.dev(),
+            coordinator: FlushCoordinator::default(),
+            #[cfg(test)]
+            fail_next: Default::default(),
+            #[cfg(test)]
+            slow_ms: AtomicU64::new(0),
+        }))
+    }
+
+    /// Makes a full flush of the device through `file`.
+    fn full_flush(&self, file: &fs::File) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            std::thread::sleep(Duration::from_millis(self.slow_ms.load(Relaxed)));
+            if self
+                .fail_next
+                .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(io::Error::other("an injected full flush failure"));
+            }
+        }
+        sync_file(file, SyncMode::Full)
+    }
+}
+
+/// Whether the files of a directory opened with `opts` share their full
+/// flushes. Only macOS has a full flush apart from a sync; this crate's own
+/// tests take the option elsewhere too, so that the path runs on Linux,
+/// where a full flush is an `fdatasync`.
+fn shares_full_flushes(opts: &StdOptions) -> bool {
+    (cfg!(target_os = "macos") || cfg!(test))
+        && opts.shared_full_flush
+        && opts.sync == SyncMode::Full
 }
 
 /// A directory of the operating system.
@@ -145,6 +223,9 @@ pub struct StdDir {
     opts: StdOptions,
     uring: bool,
     counters: Arc<Counters>,
+    /// The full flushes its files share with the others of their device,
+    /// when they do.
+    flush: Option<Arc<DeviceFlush>>,
     /// The thread that prepares files, started by the first prepare and
     /// ended when the directory is dropped (D202).
     preparer: Mutex<Option<Preparer>>,
@@ -170,17 +251,54 @@ impl StdDir {
         let path = path.as_ref().to_path_buf();
         fs::create_dir_all(&path)?;
         let uring = opts.uring && uring_available();
-        Ok(Arc::new(StdDir::new(path, opts, uring, Arc::default())))
+        let flush = match shares_full_flushes(&opts) {
+            true => Some(DeviceFlush::of(&path)?),
+            false => None,
+        };
+        Ok(Arc::new(StdDir::new(
+            path,
+            opts,
+            uring,
+            Arc::default(),
+            flush,
+        )))
     }
 
-    fn new(path: PathBuf, opts: StdOptions, uring: bool, counters: Arc<Counters>) -> StdDir {
+    fn new(
+        path: PathBuf,
+        opts: StdOptions,
+        uring: bool,
+        counters: Arc<Counters>,
+        flush: Option<Arc<DeviceFlush>>,
+    ) -> StdDir {
         StdDir {
             path,
             opts,
             uring,
             counters,
+            flush,
             preparer: Mutex::new(None),
         }
+    }
+
+    /// The directory `name` in this one, created if needed. Its files share
+    /// full flushes with this directory's if they are on the same device.
+    fn child(&self, name: &str) -> io::Result<StdDir> {
+        check_name(name)?;
+        let path = self.path.join(name);
+        fs::create_dir_all(&path)?;
+        let flush = match &self.flush {
+            Some(shared) if fs::metadata(&path)?.dev() == shared.dev => Some(shared.clone()),
+            Some(_) => Some(DeviceFlush::of(&path)?),
+            None => None,
+        };
+        Ok(StdDir::new(
+            path,
+            self.opts,
+            self.uring,
+            self.counters.clone(),
+            flush,
+        ))
     }
 
     /// Hands `job` to the preparing thread, starting one if there is none or
@@ -203,11 +321,13 @@ impl StdDir {
         let (jobs, queue) = mpsc::channel::<PrepareJob>();
         let dir = self.path.clone();
         let mode = self.opts.sync;
+        let flush = self.flush.clone();
         let thread = std::thread::Builder::new()
             .name("zr-prepare".into())
             .spawn(move || {
                 for job in queue {
-                    let _ = job.done.send(prepare(&job.path, &dir, job.len, mode));
+                    let prepared = prepare(&job.path, &dir, job.len, mode, flush.as_deref());
+                    let _ = job.done.send(prepared);
                 }
             })?;
         let sent = jobs.send(job);
@@ -249,6 +369,7 @@ impl StdDir {
             file,
             self.opts.sync,
             self.counters.clone(),
+            self.flush.clone(),
         )))
     }
 }
@@ -261,6 +382,19 @@ fn uring_available() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn uring_available() -> bool {
     false
+}
+
+/// Syncs a file as `mode` says. Where the device's full flushes are shared,
+/// a full sync that fails fails, too, every write-and-sync waiting for a
+/// shared flush or on its way to one: it flushes the drive's cache as a
+/// shared flush does, and what they handed to the drive may have gone with
+/// it (DX0607).
+fn sync_sharing(file: &fs::File, mode: SyncMode, flush: Option<&DeviceFlush>) -> io::Result<()> {
+    let result = sync_file(file, mode);
+    if let (Err(e), Some(device)) = (&result, flush) {
+        device.coordinator.fail(e);
+    }
+    result
 }
 
 /// Syncs a file's content according to `mode`.
@@ -366,15 +500,7 @@ impl Dir for StdDir {
     }
 
     fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
-        check_name(name)?;
-        let path = self.path.join(name);
-        fs::create_dir_all(&path)?;
-        Ok(Arc::new(StdDir::new(
-            path,
-            self.opts,
-            self.uring,
-            self.counters.clone(),
-        )))
+        Ok(Arc::new(self.child(name)?))
     }
 
     fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
@@ -398,7 +524,13 @@ impl Dir for StdDir {
     }
 }
 
-fn prepare(path: &Path, dir: &Path, len: u64, mode: SyncMode) -> io::Result<()> {
+fn prepare(
+    path: &Path,
+    dir: &Path,
+    len: u64,
+    mode: SyncMode,
+    flush: Option<&DeviceFlush>,
+) -> io::Result<()> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -416,7 +548,7 @@ fn prepare(path: &Path, dir: &Path, len: u64, mode: SyncMode) -> io::Result<()> 
             at += n as u64;
         }
         file.set_len(len)?;
-        sync_file(&file, mode)?;
+        sync_sharing(&file, mode, flush)?;
         sync_dir(dir, mode)
     })();
     if result.is_err() {
@@ -506,16 +638,24 @@ pub(crate) struct StdFile {
     worker: Option<Worker>,
     in_flight: bool,
     counters: Arc<Counters>,
+    /// The full flushes the file's write-and-syncs share, if they do.
+    flush: Option<Arc<DeviceFlush>>,
 }
 
 impl StdFile {
-    pub(crate) fn new(file: fs::File, mode: SyncMode, counters: Arc<Counters>) -> StdFile {
+    pub(crate) fn new(
+        file: fs::File,
+        mode: SyncMode,
+        counters: Arc<Counters>,
+        flush: Option<Arc<DeviceFlush>>,
+    ) -> StdFile {
         StdFile {
             file: Arc::new(file),
             mode,
             worker: None,
             in_flight: false,
             counters,
+            flush,
         }
     }
 
@@ -525,13 +665,20 @@ impl StdFile {
             let (done_tx, done) = mpsc::channel();
             let file = self.file.clone();
             let mode = self.mode;
+            let flush = self.flush.clone();
+            let counters = self.counters.clone();
             let handle = std::thread::Builder::new()
                 .name("zr-sync".into())
                 .spawn(move || {
                     while let Ok(job) = job_rx.recv() {
-                        let result = file
-                            .write_all_at(&job.buf, job.offset)
-                            .and_then(|()| sync_file(&file, mode));
+                        let result = match &flush {
+                            Some(device) => {
+                                write_and_share(&file, job.offset, &job.buf, device, &counters)
+                            }
+                            None => file
+                                .write_all_at(&job.buf, job.offset)
+                                .and_then(|()| sync_file(&file, mode)),
+                        };
                         if done_tx.send((job.buf, result)).is_err() {
                             break;
                         }
@@ -546,6 +693,29 @@ impl StdFile {
         }
         Ok(self.worker.as_ref().expect("just set"))
     }
+}
+
+/// Writes `data` at `offset`, hands it to the drive with a plain `fsync` of
+/// the file, and waits for a full flush of the device that began after
+/// that, made by this writer or another (DX0607).
+fn write_and_share(
+    file: &fs::File,
+    offset: u64,
+    data: &[u8],
+    device: &DeviceFlush,
+    counters: &Counters,
+) -> io::Result<()> {
+    // Taken before the write: a flush that fails from here on may have lost
+    // what this write hands to the drive.
+    let ticket = device.coordinator.ticket();
+    file.write_all_at(data, offset)?;
+    os_sync(file)?;
+    counters.shared_flush_waits.fetch_add(1, Relaxed);
+    let (made, result) = device.coordinator.flush(ticket, || device.full_flush(file));
+    if made {
+        counters.shared_flushes.fetch_add(1, Relaxed);
+    }
+    result
 }
 
 impl File for StdFile {
@@ -571,7 +741,7 @@ impl File for StdFile {
     }
 
     fn sync(&mut self) -> io::Result<()> {
-        sync_file(&self.file, self.mode)
+        sync_sharing(&self.file, self.mode, self.flush.as_deref())
     }
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
@@ -776,6 +946,105 @@ mod tests {
         let mut buf = vec![0u8; 3000];
         assert_eq!(f.read_at(19 * 3000, &mut buf).unwrap(), 3000);
         assert!(buf.iter().all(|b| *b == 19));
+        drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn shared_opts(sync: SyncMode) -> StdOptions {
+        StdOptions {
+            sync,
+            uring: false,
+            shared_full_flush: true,
+            ..StdOptions::default()
+        }
+    }
+
+    /// Writes `data` at `offset` and waits for the write and its sync.
+    fn write_sync(file: &mut dyn File, offset: u64, data: Vec<u8>) -> io::Result<()> {
+        file.begin_write_sync(offset, data).unwrap();
+        wait(file).1
+    }
+
+    #[test]
+    fn files_in_the_subdirectories_of_one_device_share_their_full_flushes() {
+        let root = temp_dir("shared");
+        let dir = StdDir::open(&root, shared_opts(SyncMode::Full)).unwrap();
+        let device = dir.flush.clone().expect("the directory shares its flushes");
+        // Each flush takes a while, so that the writers that come while one
+        // is on its way wait for the next.
+        device.slow_ms.store(20, Relaxed);
+        let rounds = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let writers: Vec<_> = (0..4u8)
+            .map(|p| {
+                let sub = dir.subdir(&format!("p{p}")).unwrap();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut f = sub.create("log").unwrap();
+                    for round in 0..rounds {
+                        barrier.wait();
+                        let data = vec![p * 16 + round as u8; 1000];
+                        write_sync(&mut *f, round * 1000, data).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        for p in 0..4u8 {
+            let f = dir.subdir(&format!("p{p}")).unwrap().open("log").unwrap();
+            let mut buf = vec![0u8; 1000];
+            for round in 0..rounds {
+                assert_eq!(f.read_at(round * 1000, &mut buf).unwrap(), 1000);
+                assert!(buf.iter().all(|b| *b == p * 16 + round as u8));
+            }
+        }
+        let stats = dir.stats();
+        assert_eq!(stats.shared_flush_waits, 4 * rounds);
+        assert!(
+            (1..4 * rounds).contains(&stats.shared_flushes),
+            "{} flushes for {} write-and-syncs",
+            stats.shared_flushes,
+            stats.shared_flush_waits
+        );
+        assert_eq!(stats.thread_writes, 4 * rounds);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_shared_full_flush_fails_the_write_and_sync_that_waited_for_it() {
+        let root = temp_dir("shared-fail");
+        let dir = StdDir::open(&root, shared_opts(SyncMode::Full)).unwrap();
+        let device = dir.flush.clone().unwrap();
+        let mut f = dir.create("log").unwrap();
+        write_sync(&mut *f, 0, vec![1; 100]).unwrap();
+        device.fail_next.store(1, Relaxed);
+        let error = write_sync(&mut *f, 100, vec![2; 100]).unwrap_err();
+        assert!(
+            error.to_string().contains("a shared full flush failed"),
+            "{error}"
+        );
+        // The failure belongs to the flush that failed: a write that begins
+        // after it gets a flush of its own.
+        write_sync(&mut *f, 200, vec![3; 100]).unwrap();
+        let stats = dir.stats();
+        assert_eq!(stats.shared_flush_waits, 3);
+        assert_eq!(stats.shared_flushes, 3);
+        drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_directory_that_syncs_with_the_plain_sync_shares_no_flushes() {
+        let root = temp_dir("shared-os");
+        let dir = StdDir::open(&root, shared_opts(SyncMode::Os)).unwrap();
+        assert!(dir.flush.is_none());
+        let mut f = dir.subdir("inner").unwrap().create("log").unwrap();
+        write_sync(&mut *f, 0, vec![7; 100]).unwrap();
+        let stats = dir.stats();
+        assert_eq!(stats.shared_flush_waits, 0);
+        assert_eq!(stats.shared_flushes, 0);
         drop(f);
         fs::remove_dir_all(&root).unwrap();
     }
