@@ -146,6 +146,68 @@ pub fn insecure_client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     Arc::new(tune_client(config, alpn))
 }
 
+/// Builds the TLS configuration of a server that takes only clients that
+/// prove who they are: each must present a certificate that chains to
+/// `client_roots`.
+///
+/// It is for links between the servers of one deployment, each of which
+/// holds a certificate from the deployment's own authority, and pairs with
+/// [`mutual_client_config`]. Only TLS 1.3 is spoken, no session is resumed
+/// and no early data is taken, so every connection checks both
+/// certificates in full. `alpn` lists the application protocols the server
+/// speaks, as for [`server_config`].
+///
+/// It is built with the provider the [crate documentation](crate) describes.
+pub fn mutual_server_config(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_roots: rustls::RootCertStore,
+    alpn: &[&[u8]],
+) -> Result<Arc<rustls::ServerConfig>, TransportError> {
+    let provider = provider();
+    let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        provider.clone(),
+    )
+    .build()
+    .map_err(|err| TransportError::Config(err.to_string()))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?
+        .with_client_cert_verifier(clients)
+        .with_single_cert(cert_chain, key)
+        .map_err(config_error)?;
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    Ok(Arc::new(config))
+}
+
+/// Builds the TLS configuration of a client that trusts the servers whose
+/// certificates chain to `roots`, and proves who it is with `cert_chain`
+/// and `key`: the other side of [`mutual_server_config`].
+///
+/// Only TLS 1.3 is spoken, no session is resumed and no early data is
+/// sent. `alpn` lists the application protocols to offer.
+///
+/// It is built with the provider the [crate documentation](crate) describes.
+pub fn mutual_client_config(
+    roots: rustls::RootCertStore,
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    alpn: &[&[u8]],
+) -> Result<Arc<rustls::ClientConfig>, TransportError> {
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(config_error)?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(cert_chain, key)
+        .map_err(config_error)?;
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}
+
 /// The provider the configurations are built with: rustls's process-wide
 /// default when the application has installed one, otherwise *ring*'s.
 fn provider() -> Arc<CryptoProvider> {

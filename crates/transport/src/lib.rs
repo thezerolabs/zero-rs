@@ -23,10 +23,13 @@
 //! connection.
 //!
 //! The TLS configurations for all of this come from [`server_config`],
-//! [`client_config`] and [`insecure_client_config`]. They are built with
-//! rustls's process-wide default provider when the application has
-//! installed one ([`rustls::crypto::CryptoProvider::install_default`]), and
-//! with *ring*'s otherwise. To run on aws-lc-rs, for example, an application
+//! [`client_config`] and [`insecure_client_config`], and for links on which
+//! both ends prove who they are, such as those between the replicas of a
+//! group, from [`mutual_server_config`] and [`mutual_client_config`]. They
+//! are built with rustls's process-wide default provider when the
+//! application has installed one
+//! ([`rustls::crypto::CryptoProvider::install_default`]), and with *ring*'s
+//! otherwise. To run on aws-lc-rs, for example, an application
 //! depends on rustls with its `aws_lc_rs` feature and installs
 //! `rustls::crypto::aws_lc_rs::default_provider()` before it builds a
 //! configuration. QUIC needs a provider that has `TLS13_AES_128_GCM_SHA256`.
@@ -51,4 +54,7 @@ pub use quic::{LONGEST_DATAGRAM, QuicConfig, QuicConn, QuicEndpoint, QuicHandle,
 pub use rustls;
 pub use rustls::pki_types;
 pub use tcp::TcpLink;
-pub use tls::{TlsClientLink, TlsLink, client_config, insecure_client_config, server_config};
+pub use tls::{
+    TlsClientLink, TlsLink, client_config, insecure_client_config, mutual_client_config,
+    mutual_server_config, server_config,
+};
