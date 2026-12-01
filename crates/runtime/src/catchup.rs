@@ -9,7 +9,7 @@
 //! releases what comes after the part, only then. Each step happens after
 //! the one before it, and the edge queues and subscription streams keep the
 //! order in which items are put in, so the subscriber gets them in order
-//! (DX0301).
+//! (D270).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};

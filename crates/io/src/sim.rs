@@ -122,7 +122,7 @@ pub struct SimStats {
     /// write either did not cover it or changed it. A drive writes whole
     /// sectors, so a crash in such a write could take that byte with it. A
     /// log that pads its batches to the alignment of direct writes puts
-    /// none at risk (DX0601).
+    /// none at risk (D401).
     pub rewritten_sectors: u64,
     /// Shared full flushes begun ([`SimDisk::set_shared_full_flush`]).
     /// Counted only for the whole disk, as crashes are.
@@ -133,7 +133,7 @@ pub struct SimStats {
     /// Over `full_flushes`, how many each flush served.
     pub flush_waits: u64,
     /// Shared full flushes that began after the write-and-sync about to
-    /// begin them waited for others (DX0613).
+    /// begin them waited for others (D413).
     pub flush_gathers: u64,
     /// Of `flush_gathers`, those that began when the wait ran out.
     pub flush_gather_timeouts: u64,
@@ -185,7 +185,7 @@ enum Stage {
 const FLUSH_FAILED: &str = "simulated full flush failure";
 
 /// The full flushes shared by the asynchronous write-and-syncs of every
-/// file of the disk (DX0608, DX0613).
+/// file of the disk (D408, D413).
 #[derive(Default)]
 struct SharedFlush {
     on: bool,
@@ -293,7 +293,7 @@ struct Disk {
     stats: SimStats,
     /// Buffers of synced writes, for later writes to copy into, so that a
     /// steady stream of writes and syncs allocates nothing, as on a real
-    /// disk (DX0105). At most [`SPARE_BUFFERS`], none larger than
+    /// disk (D250). At most [`SPARE_BUFFERS`], none larger than
     /// [`SPARE_BUFFER_BYTES`].
     spare: Vec<Vec<u8>>,
     /// What files report from [`File::direct_align`].
@@ -498,7 +498,7 @@ impl Disk {
     /// With no flush on its way, the first write-and-sync of `next` is about
     /// to begin the next one at `at`. It begins it at once if it has no one
     /// to wait for; if not, it waits until it has, or until a quarter of the
-    /// time a flush takes has passed, as the real one does (DX0613).
+    /// time a flush takes has passed, as the real one does (D413).
     fn gather(&mut self, at: Nanos) {
         let bound = gather_bound(self.flush.took);
         if bound == 0 || self.gathered() {

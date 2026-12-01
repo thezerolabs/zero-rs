@@ -42,7 +42,7 @@ pub enum RefusalCode {
     NotLeader = 13,
     /// A code this version does not know, as a decoder sees one from a newer
     /// peer: decoders take any code they do not know as this one rather than
-    /// fail (DX0502). Nothing in this version refuses with it. Treat it as a
+    /// fail (D303). Nothing in this version refuses with it. Treat it as a
     /// refusal that may pass later.
     Unknown = 255,
 }
@@ -72,7 +72,7 @@ impl RefusalCode {
 
     /// The code for a byte read from the wire: the code itself if this
     /// version knows it, [`RefusalCode::Unknown`] if not, and `None` for 0,
-    /// which is never a code (DX0502).
+    /// which is never a code (D303).
     pub fn from_wire(b: u8) -> Option<RefusalCode> {
         match b {
             0 => None,

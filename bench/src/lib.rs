@@ -103,7 +103,7 @@ impl fmt::Display for Report {
 
 /// A key of the benchmark, `k` and a number below `keys`, written on the
 /// stack: making one allocates nothing and does not go through `std::fmt`,
-/// so what is measured is the runtime (DX0108).
+/// so what is measured is the runtime (D253).
 struct KeyBuf {
     bytes: [u8; 21],
     start: usize,
@@ -222,7 +222,7 @@ pub fn closed_loop(
 const WARM_AFTER_KEYS: Duration = Duration::from_millis(500);
 
 /// One caller that keeps `depth` commands on their way from the thread that
-/// drives it, for counting allocations (DX0107).
+/// drives it, for counting allocations (D252).
 ///
 /// Once made, it allocates nothing of its own: its queue is made at once,
 /// its keys are written on the stack, and it keeps no latencies. So once
@@ -458,7 +458,7 @@ fn send_share(handle: &Handle<Ledger>, plan: Plan) -> Share {
 /// when its reply is taken, and the commands still on their way when the
 /// time is up are waited for. A command that gets no reply, because the
 /// connection failed, counts as failed, under `unanswered`, and not as
-/// answered (DX0212).
+/// answered (D267).
 pub fn network(
     addr: SocketAddr,
     clients: usize,

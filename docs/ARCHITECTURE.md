@@ -116,7 +116,7 @@ recorded on disk and cannot change (D86).
 Embedded callers use a `Handle`. Each request returns a `Call`, which is a
 future and also has a blocking `wait` (D80). Once a call is over, its reply
 slot is kept by the thread it ended on for that thread's next call, so a
-call allocates nothing once the thread is warm (DX0106). Subscriptions are
+call allocates nothing once the thread is warm (D251). Subscriptions are
 bounded buffers. A subscriber that falls behind is told `Lagged`, with the
 position to resume from (D71, D81).
 

@@ -13,7 +13,7 @@ use bytes::Bytes;
 /// null in the `Bytes`.
 const INLINE: usize = size_of::<Bytes>() - size_of::<usize>() - 1;
 
-/// A byte string for routing keys and other short values (DX0102).
+/// A byte string for routing keys and other short values (D247).
 ///
 /// A value of up to [`SmallBytes::MAX_INLINE`] bytes is held in the
 /// `SmallBytes` itself, so making, cloning and dropping one allocates

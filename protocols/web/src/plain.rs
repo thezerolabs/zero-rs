@@ -55,7 +55,7 @@
 //! [`SUBPROTOCOL`]; the server then confirms it, and sends that code as it
 //! is. A client that does not, as a client of zero-rs 0.2 does not, is sent
 //! `Stopped` in its place, as
-//! [`zr_gateway::codec::for_older_client`] says (DX0559).
+//! [`zr_gateway::codec::for_older_client`] says (D360).
 
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, hash64};
@@ -75,7 +75,7 @@ use crate::ws::close;
 pub const SUBPROTOCOL: &str = "zr.v1";
 
 /// [`SUBPROTOCOL`], and every refusal code this version sends: a client
-/// that offers it reads code 13, `NotLeader`, and its hint (DX0559).
+/// that offers it reads code 13, `NotLeader`, and its hint (D360).
 pub const SUBPROTOCOL_V2: &str = "zr.v2";
 
 /// Settings of the plain binding.

@@ -1,6 +1,6 @@
 //! One connection between a client the fuzz input speaks for and a carrier
 //! on the server side, joined to a real [`Gateway`] the way the server's
-//! edge joins them (DX0854).
+//! edge joins them (D463).
 //!
 //! The client is one half of a [`MemConn`] pair, and the carrier drives the
 //! other. Behind the gateway, a backend keeps every request it is given
@@ -449,7 +449,7 @@ impl Edge {
 
     /// Counts `units` more of input, for work the input asks for that its
     /// length does not show, such as the requests of a flood, each of which
-    /// the server answers in full (DX0864).
+    /// the server answers in full (D472).
     pub fn allow(&mut self, units: u64) {
         self.units = self.units.saturating_add(units);
     }

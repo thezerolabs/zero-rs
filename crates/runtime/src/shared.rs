@@ -21,7 +21,7 @@ use crate::stats::{AtomicEngineStats, PartitionStats};
 pub(crate) const AWAKE: u8 = 0;
 /// It sleeps where an unpark wakes it.
 pub(crate) const PARKED: u8 = 1;
-/// It sleeps in its log, where only its bell wakes it (DX0606).
+/// It sleeps in its log, where only its bell wakes it (D406).
 pub(crate) const IN_RING: u8 = 2;
 
 /// One partition, as other threads see it.
@@ -37,7 +37,7 @@ pub(crate) struct PartShared<A: App> {
     pub(crate) reason: Mutex<Option<String>>,
     pub(crate) sleeps: SleepCounts,
     /// The engine's counters as the partition last published them
-    /// (DX0801). Only the partition's thread writes them, and it does so
+    /// (D448). Only the partition's thread writes them, and it does so
     /// often, so they keep off the line senders read `sleeping` from.
     pub(crate) stats: CachePadded<AtomicEngineStats>,
     /// Requests refused because the queue was full. Senders write it, so it
@@ -132,14 +132,14 @@ pub(crate) struct SleepCounts {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sleeps {
     /// Sleeps parked, until a sender, a timer, the end of a wait for more
-    /// commands (DX0619) or the end of a write made by a helper thread woke
+    /// commands (D419) or the end of a write made by a helper thread woke
     /// it.
     pub parked: u64,
     /// Short sleeps while a write was on its way to the disk, that a sender
     /// could not cut short.
     pub naps: u64,
     /// Sleeps in the log while a write was on its way, ended by the write or
-    /// by a sender ringing the thread's bell, whichever came first (DX0606).
+    /// by a sender ringing the thread's bell, whichever came first (D406).
     pub in_ring: u64,
     /// The times a sender rang the bell.
     pub rung: u64,

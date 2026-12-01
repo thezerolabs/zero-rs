@@ -152,7 +152,7 @@ impl State {
 
 /// Changes the balance of `account`, which starts at zero. The key is looked
 /// up before it is copied, so a change to an account already known
-/// allocates nothing (DX0104).
+/// allocates nothing (D249).
 fn change(accounts: &mut BTreeMap<Vec<u8>, u64>, account: &[u8], f: impl FnOnce(&mut u64)) {
     match accounts.get_mut(account) {
         Some(balance) => f(balance),
@@ -394,7 +394,7 @@ impl App for Ledger {
         let mut state = State::default();
         let mut at = 8;
         for _ in 0..u64_at(bytes, 0)? {
-            // A length past the end, however large, is damage (DX0873).
+            // A length past the end, however large, is damage (D476).
             let len = usize::try_from(u64_at(bytes, at)?).unwrap_or(usize::MAX);
             at += 8;
             let account = at

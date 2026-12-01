@@ -34,14 +34,14 @@ pub struct WireConfig {
     /// Never taken to be less than 1024.
     ///
     /// It is also the most an `OUTBOUND_BATCH` from the carrier may be,
-    /// though the carrier gathers no more than 64 KiB in one (DX0203).
+    /// though the carrier gathers no more than 64 KiB in one (D258).
     pub max_batch_frame: usize,
     /// The most messages a `MESSAGE_BATCH` may carry. A batch with more, or
     /// with none, ends the connection with a `GOAWAY`. Never taken to be
     /// less than 1, or more than 65,535, the most a batch's count can say.
     ///
     /// It is also the most replies and pushes the carrier gathers in one
-    /// `OUTBOUND_BATCH`, up to 4096 (DX0203).
+    /// `OUTBOUND_BATCH`, up to 4096 (D258).
     pub max_batch_messages: usize,
     /// The most requests that may be with the gateway at once. When that
     /// many are waiting for their replies, the carrier stops reading the
@@ -51,7 +51,7 @@ pub struct WireConfig {
     /// The carrier looks between frames, and hands the gateway every message
     /// of a batch, so a batch can take the count past this by up to
     /// [`max_batch_messages`](Self::max_batch_messages) less one. The
-    /// gateway's own limit still holds for each message (DX0205).
+    /// gateway's own limit still holds for each message (D260).
     pub max_in_flight: usize,
     /// The most subscriptions the connection may have open or be asking for.
     /// A subscribe beyond that is refused with the code `RateLimited` and

@@ -1228,7 +1228,7 @@ fn a_server_that_breaks_the_protocol_is_reported() {
         ),
         ("a pong longer than a ping may be", long_pong),
         // A code this version does not know is a goodbye all the same
-        // (DX0502), but 0 is no code at all.
+        // (D303), but 0 is no code at all.
         ("a goodbye with no code", vec![2, 0, 0, 0, frame::GOAWAY, 0]),
         (
             "a goodbye whose text is not text",

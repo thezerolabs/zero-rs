@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds and runs the fuzz targets in fuzz/ with cargo-fuzz and libFuzzer (DX0850, DX0852).
+# Builds and runs the fuzz targets in fuzz/ with cargo-fuzz and libFuzzer (D459, D461).
 #
 #   scripts/fuzz.sh run [<target>[,<target>...]|all] [<seconds>] [<inputs>]
 #       Runs the targets named, or all of them, one after another. Each runs FUZZ_JOBS libFuzzer
@@ -9,7 +9,7 @@
 #       Runs a target once on each file given, to see a finding again.
 #   scripts/fuzz.sh stats [<target>[,<target>...]|all]
 #       Runs each target once over its corpus with ZR_FUZZ_STATS set, and prints the most work
-#       it measured for inputs of each size: what its bounds on work are set from (DX0853).
+#       it measured for inputs of each size: what its bounds on work are set from (D462).
 #   scripts/fuzz.sh seeds [<dir>]
 #       Writes every target's seed corpus into <dir> (default fuzz/corpus).
 #   scripts/fuzz.sh check

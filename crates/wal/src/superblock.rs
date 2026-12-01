@@ -176,7 +176,7 @@ fn make(dir: &dyn Dir) -> io::Result<()> {
 /// whose sync fails leaves that copy as it was. Opening takes the copy that
 /// is whole and has the higher generation: the last write whose sync
 /// succeeded, or a later one that reached the disk all the same. When
-/// neither copy is whole, opening reports it, and does not guess (DX0410).
+/// neither copy is whole, opening reports it, and does not guess (D300).
 ///
 /// Each copy, all integers little-endian:
 ///
@@ -273,8 +273,8 @@ impl Superblock {
     ///
     /// The copy that was not whole may be a write that a crash cut short, or
     /// a newer generation damaged since, and the two cannot be told apart
-    /// (DX0410). A replica of the replicated cluster does not trust a state
-    /// that may be older than the last it acted on (DX0509).
+    /// (D300). A replica of the replicated cluster does not trust a state
+    /// that may be older than the last it acted on (D310).
     pub fn damaged_copy(&self) -> bool {
         self.damaged_copy
     }
@@ -301,7 +301,7 @@ impl Superblock {
     /// A superblock opened at generation `u64::MAX` takes no write, and each
     /// fails with [`LogError::Corrupt`]: no number of writes reaches that
     /// generation, so the copy was not written by a superblock, and the next
-    /// generation would have been 0, which an open passes over (DX0870).
+    /// generation would have been 0, which an open passes over (D473).
     pub fn write(&mut self, state: &SuperblockState) -> Result<u64, LogError> {
         if self.stopped {
             return Err(LogError::Stopped);

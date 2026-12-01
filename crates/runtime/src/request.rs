@@ -14,7 +14,7 @@ use crate::stream::StreamTx;
 /// for the runtime.
 pub(crate) enum Token<A: App> {
     /// A call from the embedding program. The sender is held here itself,
-    /// so that sending a call allocates nothing (DX0106).
+    /// so that sending a call allocates nothing (D251).
     Slot(SlotTx<Outcome<A>>),
     /// A subscription held by the embedding program.
     Stream(Arc<StreamTx<A>>),

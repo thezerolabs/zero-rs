@@ -1,6 +1,6 @@
 //! A partition's thread asleep in its log while a write is on its way is
 //! woken by whoever has something for it: no request, and no shutdown,
-//! waits for the sleep to end on its own (DX0606).
+//! waits for the sleep to end on its own (D406).
 
 use std::collections::VecDeque;
 use std::io;

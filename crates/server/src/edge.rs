@@ -308,7 +308,7 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
 }
 
 /// How much the gateway has routed so far, in all and for WebSockets. Each
-/// message of a native batch is routed, and counted, on its own (DX0213).
+/// message of a native batch is routed, and counted, on its own (D268).
 fn mark<A: App>(gateway: &Gateway<EdgeBackend<A>>, web: &WebTally) -> Mark {
     Mark {
         routed: gateway.stats().routed,
@@ -345,7 +345,7 @@ impl<A: App> Edge<A> {
             };
             // The requests of the turn that has ended wake their partitions
             // now, with one fence for all of them, whether or not the edge
-            // goes on at once (DX0210).
+            // goes on at once (D265).
             let port = &mut self.gateway.backend_mut().port;
             port.flush();
             let slept = wait != Some(Duration::ZERO) && port.sleep();
@@ -421,7 +421,7 @@ impl<A: App> Edge<A> {
     }
 
     /// Publishes the edge's counts for other threads, if they have changed
-    /// since it last did (DX0805).
+    /// since it last did (D452).
     fn publish(&mut self) {
         let mut counts = self.counts.clone();
         counts.gateway = self.gateway.stats().clone();

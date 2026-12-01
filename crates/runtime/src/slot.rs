@@ -2,7 +2,7 @@
 //!
 //! A slot is used again once its call is over: each thread keeps a few idle
 //! slots for the calls it makes next, so that a call allocates nothing once
-//! the thread is warm (DX0106). Each use of a slot has a generation of its
+//! the thread is warm (D251). Each use of a slot has a generation of its
 //! own, and a sender holds the generation it was made for, so a sender that
 //! outlives its call can neither give a value to the call that uses the slot
 //! next nor wake it.

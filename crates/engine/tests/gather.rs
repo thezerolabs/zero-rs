@@ -1,5 +1,5 @@
 //! An engine on a log whose appends wait for a full flush of a device that
-//! other logs share holds its next append back for more commands (DX0619):
+//! other logs share holds its next append back for more commands (D419):
 //! until the batch holds as many records as the last append carried, until
 //! it is full, or until a sixteenth of the time an append takes has passed,
 //! whichever comes first. On any other log nothing waits.

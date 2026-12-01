@@ -20,7 +20,7 @@
 //! made. The gateway must be handed only commands and queries that the
 //! request asked for, in order, each for the account its arguments name.
 //! The response can be no larger than what the request and the answers
-//! hold and what the request's budget lets its references copy (DX0862),
+//! hold and what the request's budget lets its references copy (D470),
 //! and the allocations stay within a bound that grows with all of these.
 
 use std::io::Write as _;

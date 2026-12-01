@@ -1,5 +1,5 @@
 //! One full flush shared by the writers of many files on one device
-//! (DX0607, DX0613).
+//! (D407, D413).
 //!
 //! On macOS a full flush (`F_FULLFSYNC`) makes the drive write its whole
 //! cache to the medium, and Apple documents that it also makes durable what

@@ -3,7 +3,7 @@
 //! A thread that waits in an io_uring for its write to finish is not woken
 //! by being unparked. A thread that installs a bell, and then makes a ring,
 //! has the ring watch the bell: the wait ends when another thread rings it,
-//! as well as when the ring's own work is done (DX0606).
+//! as well as when the ring's own work is done (D406).
 
 use std::cell::RefCell;
 use std::fmt;

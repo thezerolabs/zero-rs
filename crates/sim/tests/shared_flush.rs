@@ -7,7 +7,7 @@
 //! A failed flush stops every partition that waited for it or was on its
 //! way to it, and none of the rules is broken: in particular nothing that
 //! was acknowledged is lost at a crash, and nothing is acknowledged before
-//! its log says it is durable (DX0608).
+//! its log says it is durable (D408).
 //!
 //! `ZR_SIM_SEEDS` sets how many seeds run and `ZR_SIM_STEPS` how many steps
 //! each takes. `ZR_SIM_SEED` runs one seed alone.

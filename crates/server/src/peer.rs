@@ -35,7 +35,7 @@ const ALPN: &[u8] = b"zr-peer";
 /// address, and every node is given the same list of them, in the order of
 /// the replicas' numbers. A node's certificate names its own replica among
 /// its subject alternative names, and no other replica of the group: that
-/// is how a peer proves which replica it is (DX0591). A certificate valid
+/// is how a peer proves which replica it is (D393). A certificate valid
 /// for several of the names, as a wildcard may be, proves none of them.
 /// Since every node both dials and takes connections, a certificate that
 /// lists extended key usages must allow both server and client
@@ -175,7 +175,7 @@ impl fmt::Debug for PeerTls {
 
 /// The links between the replicas of a group over TLS: the runtime's
 /// [`TcpLinks`], with every connection set up by [`PeerTls`], for a group on
-/// a network it does not trust (DX0590).
+/// a network it does not trust (D392).
 ///
 /// Each connection proves both ends. The node that dials asks for the
 /// replica it means to reach by name, and takes the connection only from a
@@ -187,8 +187,8 @@ impl fmt::Debug for PeerTls {
 /// closed unless that is the replica its certificate names. The dialler
 /// sends nothing until the other end has said so, since in TLS 1.3 a client
 /// finishes its handshake before the server has judged its certificate
-/// (DX0591). Then each message must name, as its sender, the replica its
-/// connection proved (DX0592). A message names the replica number of the
+/// (D393). Then each message must name, as its sender, the replica its
+/// connection proved (D394). A message names the replica number of the
 /// node's `GroupConfig`, so a node's [`PeerTls`] must be given that same
 /// number, as in the example below, or its peers refuse all it sends.
 ///

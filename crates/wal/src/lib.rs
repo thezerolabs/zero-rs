@@ -69,20 +69,20 @@
 //! the next batch starts after them. A log whose files take writes directly
 //! to the device pads each batch so that the next one starts on the
 //! device's alignment for such writes: then no write goes into a sector
-//! that holds a batch written before it (DX0601). Padding that is not zero
+//! that holds a batch written before it (D401). Padding that is not zero
 //! is damage. The first 48 zero bytes where a batch header would be mark
 //! the end of the data in a segment.
 //!
 //! A reader that predates padding reads its length as flags it does not
 //! know and refuses the batch as damage, so a log with padded batches opens
 //! only in a version that knows them. A batch with no padding is as it was
-//! before (DX0601).
+//! before (D401).
 //!
 //! Positions start at 1, and no record takes the last there is, 2^64 - 1: a
 //! batch's first position and its number of records add up to at most
 //! that, so that the position after its last record is one there is. A
 //! batch header whose checksum passes and that says otherwise is damage,
-//! and an append that would need such a batch is refused (DX0872).
+//! and an append that would need such a batch is refused (D475).
 //!
 //! # The chain
 //!
@@ -102,17 +102,17 @@
 //! reads for that; segments of format 1 carry no chain, but where they end is
 //! checked the same way. A reader checks the chain of every batch it reads,
 //! and across every boundary between segments that it reads through, where
-//! the segment it leaves must end where the next starts (DX0406, DX0878).
+//! the segment it leaves must end where the next starts (D296, D481).
 //!
 //! The chain shows that each batch is the one that belongs in its place,
 //! not only that its bytes are whole. The body enters it only through its
 //! CRC-32C, and the key of the hash is public, so it is no defence against
-//! someone who sets out to forge a log (DX0401).
+//! someone who sets out to forge a log (D291).
 //!
 //! A log on its own writes every batch in view 0.
 //! [`Wal::begin_append_in`] writes a batch in another view, and
 //! [`WalReader::read_batches`] tells each record's batch, with its view and
-//! chain hash, for the replicated cluster that keeps its views (DX0408).
+//! chain hash, for the replicated cluster that keeps its views (D298).
 //!
 //! # Logs that zero-rs 0.2 wrote
 //!
@@ -131,10 +131,10 @@
 //!
 //! Such a log opens and is read as it is, by the rules of format 1. Its
 //! batches carry no view and no chain, and the chain starts again from 0
-//! after them (DX0403). No segment is ever written in both formats: the
+//! after them (D293). No segment is ever written in both formats: the
 //! first append to a log whose last segment is of format 1 starts a new
 //! segment, of format 2. From then on zero-rs 0.2 cannot open the log
-//! (DX0404).
+//! (D294).
 //!
 //! A close in order ([`zr_core::Log::close`]) leaves a file named `closed`,
 //! synced with its directory, that says where the log ended (D201):
@@ -154,7 +154,7 @@
 //! synced, before the open returns, so that it can describe only a log that
 //! nothing was appended to since. A dropped log that was not closed is
 //! opened as after a crash. The file is the same whatever the format of the
-//! segments (DX0405).
+//! segments (D295).
 //!
 //! # The superblock
 //!
@@ -162,7 +162,7 @@
 //! replicated cluster has to remember besides its log: its view, the view
 //! it last voted in, and how far it knows the log to be committed. A log on
 //! its own does not write it, so its appends write nothing more than the
-//! batches (DX0409).
+//! batches (D299).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

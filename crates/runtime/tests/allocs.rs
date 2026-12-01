@@ -1,5 +1,5 @@
 //! A command allocates nothing once the runtime and the calling thread are
-//! warm (DX0101). The allocator counts for the whole process, so this binary
+//! warm (D246). The allocator counts for the whole process, so this binary
 //! holds this one test only.
 
 use std::collections::VecDeque;

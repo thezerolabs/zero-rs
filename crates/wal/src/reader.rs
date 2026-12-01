@@ -46,7 +46,7 @@ struct Cursor {
 ///
 /// Every batch it reads is checked against the chain: from the anchor in
 /// its segment's header on, and across the boundary from one segment to the
-/// next when it has read the first to its end (DX0406).
+/// next when it has read the first to its end (D296).
 pub struct WalReader {
     shared: Arc<Shared>,
     cursor: Option<Cursor>,
@@ -81,7 +81,7 @@ impl WalReader {
             return Ok(());
         }
         // The cursor read an earlier segment past where this one starts, so
-        // the two hold the same positions, which no log writes (DX0878).
+        // the two hold the same positions, which no log writes (D481).
         if let Some(c) = self.cursor.as_ref()
             && c.seq < info.seq
             && c.next > info.first

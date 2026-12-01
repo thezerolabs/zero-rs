@@ -12,7 +12,7 @@
 //! connection it reads from. As [`TcpLinks::new`] makes them they are plain
 //! TCP. Given a [`LinkSecurity`], they first set up each connection with it:
 //! `zero-rs-server`'s TLS links do so to encrypt every connection and prove
-//! which replica is at each end (DX0590).
+//! which replica is at each end (D392).
 //!
 //! Nothing a link holds grows without limit. Each peer has a queue of a set
 //! number of messages, and a message that finds it full is dropped, as a
@@ -84,7 +84,7 @@ pub trait LinkSecurity: Send + Sync + 'static {
 
     /// Sets up a connection a peer made to this node, and returns the
     /// replica the peer proved it is. Each message read from the connection
-    /// must then name that replica as its sender (DX0592).
+    /// must then name that replica as its sender (D394).
     fn accept(
         &self,
         tcp: TcpStream,
@@ -189,9 +189,9 @@ struct Node {
 /// A message goes on the wire as its length, four bytes little-endian, then
 /// the message. As [`TcpLinks::bind`] and [`TcpLinks::new`] make them,
 /// nothing is encrypted or authenticated: the links are for a network the
-/// group trusts (DX0550). [`TcpLinks::secured`] runs them over a
+/// group trusts (D351). [`TcpLinks::secured`] runs them over a
 /// [`LinkSecurity`] instead, as `zero-rs-server`'s TLS links do for a
-/// network the group does not trust (DX0590).
+/// network the group does not trust (D392).
 pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
@@ -266,7 +266,7 @@ impl TcpLinks {
 
     /// The same links, with each connection set up by `security` before a
     /// message goes over it. A peer must prove which replica it is, and each
-    /// message it sends must name that replica as its sender (DX0592). It
+    /// message it sends must name that replica as its sender (D394). It
     /// takes the place of any security given before, and is for links that
     /// have not started.
     pub fn secured(mut self, security: Arc<dyn LinkSecurity>) -> TcpLinks {
@@ -469,7 +469,7 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Reads the messages of one connection. With `peer`, the replica the
 /// connection proved it is, each message must name it as its sender: the
 /// connection is proven, but the runtime believes the sender a message
-/// names (DX0592).
+/// names (D394).
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,

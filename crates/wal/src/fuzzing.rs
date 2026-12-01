@@ -1,5 +1,5 @@
 //! The decoders of the segment format, opened to the fuzz targets by the
-//! `fuzzing` feature, which nothing else turns on (DX0860).
+//! `fuzzing` feature, which nothing else turns on (D469).
 //!
 //! Each function takes the bytes the log reads from disk and gives back
 //! what the log makes of them, in plain types, so that the format itself

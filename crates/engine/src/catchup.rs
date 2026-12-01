@@ -9,13 +9,13 @@
 //! subscriber. When the follower has done so it says so, and the engine
 //! either joins the subscription onto the live items, the parked ones first,
 //! or, if more were parked than may be joined at once, hands those out to
-//! the follower as well, a few times at most (DX0302, DX0303).
+//! the follower as well, a few times at most (D271, D272).
 //!
 //! The follower hands over every item of one part before it says it is
 //! done, and the engine releases the items after a part only once it has
 //! heard so, so the subscriber gets everything in order: no gap, nothing
 //! twice. Each part also starts only after what came before it has come
-//! out, the `Subscribed` included (DX0301).
+//! out, the `Subscribed` included (D270).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;

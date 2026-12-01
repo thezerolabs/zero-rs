@@ -1,5 +1,5 @@
 //! The store that keeps one replica's log and superblock on its simulated
-//! disk (DX0516): the cluster's batch store, the one a runtime runs, with
+//! disk (D317): the cluster's batch store, the one a runtime runs, with
 //! the phases of each operation spread over simulated time, so that a crash
 //! can fall between any two of them.
 
@@ -42,7 +42,7 @@ pub struct ReplicaStore {
 impl ReplicaStore {
     /// Formats the superblock of a new replica on `disk`: view 0 of the
     /// cluster and partition given, written once so that both copies are
-    /// whole (DX0509).
+    /// whole (D310).
     pub fn format(disk: &SimDisk, cluster_id: u64, partition: u32) -> io::Result<()> {
         BatchStore::format(
             &*disk.dir(CLUSTER_LOG_DIR),

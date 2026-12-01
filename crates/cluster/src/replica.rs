@@ -3,47 +3,47 @@
 //! The replica is driven by calls that pass the time in: [`Replica::tick`],
 //! [`Replica::receive`], [`Replica::disk_done`], and for clients
 //! [`Replica::submit`] and [`Replica::read`]. Each appends what it decided
-//! to an output list, for the caller to carry out in order (DX0506).
+//! to an output list, for the caller to carry out in order (D307).
 //!
 //! How it works, in short:
 //!
-//! * Normal operation (DX0511). The primary appends a batch, sends it to the
+//! * Normal operation (D312). The primary appends a batch, sends it to the
 //!   backups in a Prepare, and commits it once f + 1 replicas, itself among
 //!   them, hold it durably and intact in the view. Backups acknowledge with
 //!   a cumulative PrepareOk; the primary sends its commit point in every
 //!   Prepare and in a Commit every heartbeat.
-//! * View change (DX0512, DX0513, DX0514). A backup that hears nothing from
+//! * View change (D313, D314, D315). A backup that hears nothing from
 //!   its primary starts a view change. Each replica writes the view to its
-//!   superblock before it says anything in it (DX0508); the new primary
+//!   superblock before it says anything in it (D309); the new primary
 //!   chooses a log from f + 1 DoViewChange messages, fetches it, and starts
 //!   the view.
-//! * Following a log (DX0515). A backup brings its log into line with the
+//! * Following a log (D316). A backup brings its log into line with the
 //!   primary's by its headers, keeping what matches, truncating only at a
 //!   batch shown to differ, never at or below its commit point, and
 //!   fetching the rest by chain hash.
-//! * Protocol-aware recovery (DX0514, DX0515, DX0518). A damaged batch is
+//! * Protocol-aware recovery (D315, D316, D319). A damaged batch is
 //!   faulty, never absent: it is repaired in place with a copy from a peer
 //!   whose chain hash matches the known one.
-//! * Recovery (DX0510). A replica that cannot trust its superblock asks the
+//! * Recovery (D311). A replica that cannot trust its superblock asks the
 //!   others for the view with a nonce, and takes no part until it knows.
 //!   Until it has brought its log into line with a primary's, it takes no
 //!   part in view changes and writes no superblock.
-//! * Stepping down (DX0521). A primary held up by a damaged batch above its
+//! * Stepping down (D322). A primary held up by a damaged batch above its
 //!   commit point that no peer supplies starts a view change.
-//! * Reads (DX0517). A read waits until the commit point reaches the
+//! * Reads (D318). A read waits until the commit point reaches the
 //!   primary's head as it was when the read came, and f backups have
 //!   answered a heartbeat sent after that.
-//! * Leases (DX0580 to DX0582). Under [`QueryMode::Lease`], a backup
+//! * Leases (D381 to D383). Under [`QueryMode::Lease`], a backup
 //!   promises in every PrepareOk to take no part in a view change for a
 //!   while, keeps the promise across a restart, and is freed of it only by
 //!   its primary leaving the view; while f backups' promises last, by the
 //!   primary's clock less a margin for drift, a read needs no round of
 //!   heartbeats.
-//! * Releasing the log (DX0565). The replica's driver says how far a
+//! * Releasing the log (D366). The replica's driver says how far a
 //!   durable snapshot of its standby lets the log go; the replica releases
 //!   committed batches up to there in bounded steps, writing where its log
 //!   now starts to its superblock before it removes their files.
-//! * Snapshot transfer (DX0566, DX0567). A replica that needs what a peer
+//! * Snapshot transfer (D367, D368). A replica that needs what a peer
 //!   has released, to follow its primary, to take the log a view change
 //!   chose, or to replace a damaged batch, asks that peer for its newest
 //!   snapshot, a window of chunks at a time, writes it as it comes, has the
@@ -230,7 +230,7 @@ struct SnapId {
     base_hash: u64,
 }
 
-/// A snapshot being received from a peer (DX0566).
+/// A snapshot being received from a peer (D367).
 #[derive(Clone, Debug)]
 struct Transfer {
     /// The peer it comes from.
@@ -254,7 +254,7 @@ struct Transfer {
     wait_until: Nanos,
 }
 
-/// Bringing the log into line with a source's (DX0515).
+/// Bringing the log into line with a source's (D316).
 #[derive(Clone, Debug)]
 struct Sync {
     /// The replica whose log is followed.
@@ -350,7 +350,7 @@ const SENT_GRAIN: Nanos = 32;
 /// batch there whose header was lost is kept, faulty, like any other: left
 /// out, the log would start past the snapshot its standby restores from.
 /// The chain hash before it is then learned from the primary, or from the
-/// batch once it is repaired (DX0568). A log that starts at position 1 with
+/// batch once it is repaired (D369). A log that starts at position 1 with
 /// no gap is kept whole, and one in which no batch says what it follows
 /// goes whole.
 fn anchor(batches: &[Found]) -> (usize, u64, Option<u64>) {
@@ -449,7 +449,7 @@ pub struct Replica {
     /// no part in view changes, recovers again when it loses its primary,
     /// and writes only superblocks marked as recovering, which say where its
     /// log starts and nothing more, so that a restart finds it unanchored
-    /// still (DX0510, DX0568).
+    /// still (D311, D369).
     anchored: bool,
     /// The superblock last given to the store, and the last it wrote.
     sb: SuperblockState,
@@ -462,7 +462,7 @@ pub struct Replica {
     writes: usize,
     log: Log,
     commit: u64,
-    /// How far the log may be read from the store (DX0538).
+    /// How far the log may be read from the store (D339).
     readable: u64,
     // As primary.
     acks: Vec<u64>,
@@ -471,23 +471,23 @@ pub struct Replica {
     reads: VecDeque<ReadWait>,
     /// Until when, by this replica's clock, each backup's lease lasts:
     /// the time the round it answered was sent, plus what it promised, at
-    /// most `lease_duration`, less `max_clock_drift` (DX0580).
+    /// most `lease_duration`, less `max_clock_drift` (D381).
     leases: Vec<Nanos>,
     /// Heartbeat rounds of this view and when they were sent, oldest first,
     /// one every `lease_duration / SENT_GRAIN` at most.
     sent: VecDeque<(u64, Nanos)>,
     next_heartbeat: Nanos,
     /// Since when a faulty batch above the commit point has stood with the
-    /// commit point not moving (DX0521).
+    /// commit point not moving (D322).
     blocked_since: Option<Nanos>,
     // As backup.
     /// Until when, by this replica's clock, it has promised in this run to
-    /// take no part in a view change (DX0580). The primary of its view frees
-    /// it by leaving that view (DX0582).
+    /// take no part in a view change (D381). The primary of its view frees
+    /// it by leaving that view (D383).
     promised_until: Nanos,
     /// Until when it keeps the promises it may have made before it last
     /// stopped, to primaries it may not know of: a start promises anew, and
-    /// nothing frees it of that (DX0581).
+    /// nothing frees it of that (D382).
     kept_until: Nanos,
     primary_commit: u64,
     seen_round: u64,
@@ -539,8 +539,8 @@ impl Replica {
     ///
     /// With a superblock it trusts, the replica takes the view it last
     /// voted in and waits to hear from that view's primary; if it was that
-    /// primary, it starts a view change instead (DX0512). Without one, or
-    /// with one marked as recovering, it recovers first (DX0510).
+    /// primary, it starts a view change instead (D313). Without one, or
+    /// with one marked as recovering, it recovers first (D311).
     pub fn new(
         config: Config,
         boot: Boot,
@@ -551,7 +551,7 @@ impl Replica {
         let n = config.replicas as usize;
         // Beside a superblock it cannot trust, a log whose release a crash
         // cut short starts where what it kept of its files follows on; one
-        // marked as recovering still says where the log starts (DX0568).
+        // marked as recovering still says where the log starts (D369).
         let (skip, base, base_hash) = match boot.superblock {
             Some(sb) => (0, sb.base.0, Some(sb.base_chain_hash)),
             None => anchor(&boot.batches),
@@ -679,7 +679,7 @@ impl Replica {
                     // It made no promise in the view it voted in, as that
                     // view's primary: what it may have promised is to help
                     // no view after a later one form, and the next view
-                    // cannot form once a later one has (DX0581).
+                    // cannot form once a later one has (D382).
                     r.start_view_change(now, r.view + 1, out);
                 } else {
                     r.deadline = now + r.spread();
@@ -920,10 +920,10 @@ impl Replica {
     /// past a snapshot being sent to a peer, and never past a read waiting
     /// for its barrier, whose answer names the position it sees. The
     /// superblock that says where the log now starts is written before
-    /// their files are removed (DX0565). A replica that is not anchored
+    /// their files are removed (D366). A replica that is not anchored
     /// releases too, under a superblock marked as recovering: its log can
     /// fill before it has brought it into line with its primary's, which
-    /// it could then never do (DX0568, DX0585).
+    /// it could then never do (D369, D386).
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
         if self.status == Status::Stopped || self.releasing || !self.room() {
             return;
@@ -1014,7 +1014,7 @@ impl Replica {
     }
 
     /// Takes read `id`, if this replica is the primary. The read is
-    /// answered by [`Output::ReadReady`] once it is safe (DX0517), or
+    /// answered by [`Output::ReadReady`] once it is safe (D318), or
     /// refused by [`Output::ReadFailed`] if the replica leaves the view.
     pub fn read(&mut self, now: Nanos, id: u64, out: &mut Vec<Output>) -> Result<(), Refusal> {
         if !self.is_primary() {
@@ -1027,8 +1027,8 @@ impl Replica {
         // cannot stand in for it, even at the same time by the clock: a
         // coarse clock gives two moments one time, and a backup may have
         // answered that round before the read came, then left the view
-        // (DX0517). Under a lease the round waits: it goes out only if the
-        // lease lapses before the read is answered (DX0580).
+        // (D318). Under a lease the round waits: it goes out only if the
+        // lease lapses before the read is answered (D381).
         let round = if self.leased(now) {
             self.round + 1
         } else {
@@ -1047,7 +1047,7 @@ impl Replica {
     /// Reads back the batch that holds `lsn`, as the scrubber does, because
     /// something that reads the log from the store found it damaged there. A
     /// batch that reads back damaged is faulty, and is repaired from the
-    /// peers (DX0518). One such read is on its way at a time.
+    /// peers (D319). One such read is on its way at a time.
     pub fn suspect(&mut self, lsn: Lsn, out: &mut Vec<Output>) {
         if self.status == Status::Stopped || self.checking.is_some() || !self.room() {
             return;
@@ -1172,7 +1172,7 @@ impl Replica {
     /// found whole. The log can hold batches past the commit point that a
     /// view change truncates, and a batch at or below the commit point whose
     /// write is still on its way can hold what was there before, so whatever
-    /// reads the log on this replica stops here (DX0538).
+    /// reads the log on this replica stops here (D339).
     pub fn readable(&self) -> Lsn {
         Lsn(self.readable)
     }
@@ -1247,7 +1247,7 @@ impl Replica {
     }
 
     /// The most disk operations outstanding before appends, reads and
-    /// repairs wait (DX0519).
+    /// repairs wait (D320).
     fn room(&self) -> bool {
         self.ops.len() < 2 * self.cfg.pipeline + 4 * self.cfg.fetch_window + 64
     }
@@ -1269,8 +1269,8 @@ impl Replica {
         if !self.anchored {
             // Only the write that takes the view as the log view anchors
             // the replica. Until then, its superblock is marked as
-            // recovering, and says only where its log starts (DX0510,
-            // DX0568).
+            // recovering, and says only where its log starts (D311,
+            // D369).
             if self.log_view == 0 || self.log_view != self.view {
                 let Some(hash) = self.log.base_hash() else {
                     // Not known yet: a start finds where the log starts as
@@ -1348,7 +1348,7 @@ impl Replica {
         } else if i == 0 {
             // The batch the next one chains onto, by its chain hash: what it
             // follows is the chain hash at the base, if that was not known
-            // (DX0568).
+            // (D369).
             self.log.learn_base(h.parent);
         }
         self.counters.repaired += 1;
@@ -1356,7 +1356,7 @@ impl Replica {
     }
 
     /// Removes the batches after `after`. Never at or below the commit
-    /// point (DX0515).
+    /// point (D316).
     fn truncate(&mut self, after: u64, out: &mut Vec<Output>) {
         if after < self.commit {
             self.counters.anomalies += 1;
@@ -1404,7 +1404,7 @@ impl Replica {
     /// not moving. Either no peer holds the batch, and then it was never
     /// committed and only a new view, chosen from logs without it, can move
     /// on; or no peer can be reached, and then a new view is due anyway
-    /// (DX0521).
+    /// (D322).
     fn blocked(&mut self, now: Nanos) -> bool {
         let damaged = self.log.faulty().range(self.commit + 1..).next().is_some();
         if self.cfg.replicas < 2 || !damaged {
@@ -1429,7 +1429,7 @@ impl Replica {
         p
     }
 
-    /// Whether the log may be offered in a view change (DX0514): no write
+    /// Whether the log may be offered in a view change (D315): no write
     /// outstanding, every chain hash known, and nothing faulty above the
     /// commit point.
     fn clean(&self) -> bool {
@@ -1513,7 +1513,7 @@ impl Replica {
     /// committed, written in its committed form and whole. It never moves
     /// back: a batch it has passed is the committed one wherever its copy
     /// on disk is whole, and a copy that is not fails its checksum when it
-    /// is read (DX0538).
+    /// is read (D339).
     fn advance_readable(&mut self) {
         let mut i = self.log.index_after(self.readable);
         while i < self.log.len() {
@@ -1578,7 +1578,7 @@ impl Replica {
     /// and a primary's log holds every committed batch it reaches. After a
     /// restart the commit point the superblock gives can lag the standby's
     /// snapshot, and a backup that needs what this replica released can be
-    /// sent nothing above the commit point (DX0577).
+    /// sent nothing above the commit point (D378).
     fn snapshot_commit(&self) -> Option<u64> {
         if !self.is_primary() || self.snapshot <= self.commit {
             return None;
@@ -1590,7 +1590,7 @@ impl Replica {
     /// Answers the reads whose barrier has passed, in the order they came:
     /// the commit point covers the head as it was when the read came, and
     /// either f backups' leases last at `now` or f backups have answered
-    /// the read's round (DX0517, DX0580).
+    /// the read's round (D318, D381).
     fn check_reads(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let me = self.cfg.replica as usize;
         let leased = self.leased(now);
@@ -1625,7 +1625,7 @@ impl Replica {
     /// [`QueryMode::Lease`]: then no view after this one can have started,
     /// since that needs f + 1 replicas to take part, and every backup but
     /// those that promised would not be enough without this primary
-    /// (DX0580).
+    /// (D381).
     fn leased(&self, now: Nanos) -> bool {
         if self.cfg.query_mode != QueryMode::Lease || !self.is_primary() {
             return false;
@@ -1664,7 +1664,7 @@ impl Replica {
         // The backup promised after it saw `round`, so after the round was
         // sent; counting from when it was sent, by this clock, and giving
         // up the margin for drift, the lease ends before the promise does
-        // while the clocks keep within it (DX0580).
+        // while the clocks keep within it (D381).
         let drift = self.cfg.max_clock_drift;
         if self.cfg.query_mode == QueryMode::Lease
             && lease > drift
@@ -1792,7 +1792,7 @@ impl Replica {
 
     /// A backup accepts the primary's log as its view's once it holds all
     /// of it the primary had when it was last heard from, and drops
-    /// anything of its own beyond that (DX0508, DX0515).
+    /// anything of its own beyond that (D309, D316).
     fn declare(&mut self, out: &mut Vec<Output>) {
         if self.log_view == self.view {
             return;
@@ -1805,7 +1805,7 @@ impl Replica {
         }
         // The superblock that takes the view as the log view says where the
         // log starts and the chain hash there, which a log found beside no
-        // superblock it trusts may not know yet (DX0568).
+        // superblock it trusts may not know yet (D369).
         if self.log.base_hash().is_none() {
             return;
         }
@@ -1851,7 +1851,7 @@ impl Replica {
     // ----- Leases -----
 
     /// Promises, under [`QueryMode::Lease`], to take no part in a view
-    /// change until `lease_duration` from `now` (DX0580).
+    /// change until `lease_duration` from `now` (D381).
     fn promise(&mut self, now: Nanos) {
         if self.cfg.query_mode == QueryMode::Lease {
             self.promised_until = self
@@ -1862,7 +1862,7 @@ impl Replica {
 
     /// Promises, under [`QueryMode::Lease`], as a replica starts, what it
     /// may have promised before it stopped: no part in a view change for
-    /// `lease_duration` (DX0581). It cannot know when it last promised, nor
+    /// `lease_duration` (D382). It cannot know when it last promised, nor
     /// to which primary, so the promise runs from now and nothing frees it.
     fn promise_at_start(&mut self, now: Nanos) {
         if self.cfg.query_mode == QueryMode::Lease {
@@ -1882,7 +1882,7 @@ impl Replica {
     /// has left the view, and answers no read in it any more. The backup is
     /// free of what it promised in this run: to that primary, and to those
     /// of earlier views, which answer none under a lease once a later view
-    /// has formed (DX0582).
+    /// has formed (D383).
     fn freed_by(&mut self, from: u16) {
         if self.status == Status::Normal && from == self.primary_of(self.view) {
             self.promised_until = 0;
@@ -2179,7 +2179,7 @@ impl Replica {
             return;
         }
         // It writes no superblock yet: it is not anchored until it has
-        // brought its log into line with the primary's (DX0510).
+        // brought its log into line with the primary's (D311).
         self.view = top;
         self.clear_view_state(out);
         self.become_backup(now, out);
@@ -2193,7 +2193,7 @@ impl Replica {
 
     /// Where a sync starts: the commit point, or below the lowest batch at
     /// or below it whose chain hash is not known, so that the source's
-    /// headers can tell it (DX0515).
+    /// headers can tell it (D316).
     fn sync_floor(&self) -> (u64, u64) {
         let mut pos = self.commit;
         if let Some(&first) = self.log.unknown().iter().next()
@@ -2346,7 +2346,7 @@ impl Replica {
             }
             // It differs from the source's batch, or cannot be told from
             // it, so it is not committed: the source's log holds every
-            // committed batch (DX0515).
+            // committed batch (D316).
             self.truncate(matched, out);
         }
         let Some(s) = self.sync.as_mut() else {
@@ -2474,7 +2474,7 @@ impl Replica {
         if base > after {
             // The source released what follows `after`. A log that reaches
             // its base with the same chain hash equals the source's up to
-            // there; any other needs the source's snapshot (DX0566).
+            // there; any other needs the source's snapshot (D367).
             if s.want.is_empty() && self.log.hash_at(base) == Some(base_hash) {
                 s.matched = s.matched.max(base);
                 s.shown = base;
@@ -2488,7 +2488,7 @@ impl Replica {
             // The base is committed, and the source's log holds the
             // committed chain hash there: a log whose first batch lost its
             // header learns what that batch follows, here or from the batch
-            // once it is repaired (DX0568).
+            // once it is repaired (D369).
             self.log.learn_base(after_hash);
             if let Some(hash) = self.log.base_hash() {
                 s.shown_hash = hash;
@@ -2624,7 +2624,7 @@ impl Replica {
         // A peer without the batch: the request goes to the next peer when
         // it times out. One that released it holds it in its snapshots, and
         // a damaged batch here that a peer released is released, not lost:
-        // the peer's snapshot takes its place (DX0569).
+        // the peer's snapshot takes its place (D370).
         let Some(frame) = frame else {
             if base >= first && f.hash == hash {
                 let need = match f.kind {
@@ -2754,7 +2754,7 @@ impl Replica {
     }
 
     /// Reads back the next batch of the log, to find damage while running
-    /// (DX0518).
+    /// (D319).
     fn scrub(&mut self, now: Nanos, out: &mut Vec<Output>) {
         if self.cfg.scrub_interval == 0
             || now < self.next_scrub
@@ -2848,10 +2848,10 @@ impl Replica {
     }
 
     /// Starts receiving a snapshot from `source`, whose log no longer holds
-    /// what this one needs, up to `need` at least (DX0566). A primary takes
+    /// what this one needs, up to `need` at least (D367). A primary takes
     /// none past its commit point: its log there is its view's, which a
     /// peer's snapshot from a later view would change under writes it has
-    /// not yet answered (DX0576).
+    /// not yet answered (D377).
     fn want_snapshot(&mut self, now: Nanos, source: u16, need: u64) {
         if need <= self.log.base()
             || self.cfg.replicas < 2
@@ -2902,7 +2902,7 @@ impl Replica {
             && id.lsn > limit
         {
             // Begun as a backup by a replica that leads now: a primary takes
-            // no snapshot past its commit point (DX0576).
+            // no snapshot past its commit point (D377).
             self.counters.transfers_restarted += 1;
             self.transfer = None;
             return;
@@ -2997,7 +2997,7 @@ impl Replica {
             None => {
                 if id.base < t.need || id.base <= base || limit.is_some_and(|c| id.lsn > c) {
                     // It would not bring this log far enough, or a primary's
-                    // past its commit point (DX0576).
+                    // past its commit point (D377).
                     self.counters.transfers_restarted += 1;
                     self.transfer = None;
                     return;
@@ -3134,7 +3134,7 @@ impl Replica {
 
     /// The store installed a snapshot received from a peer: the log now
     /// starts after the base the peer named, keeping what follows it, if
-    /// anything does; everything up to there is committed (DX0567).
+    /// anything does; everything up to there is committed (D368).
     fn installed(&mut self, id: SnapId, out: &mut Vec<Output>) {
         self.transfer = None;
         self.snapshot = self.snapshot.max(id.lsn);
@@ -3189,7 +3189,7 @@ impl Replica {
         }
         // The superblock that says where the log now starts goes before the
         // files of what it no longer holds; an unanchored replica's is
-        // marked as recovering (DX0565, DX0568).
+        // marked as recovering (D366, D369).
         if self.write_superblock(out) {
             self.issue(DiskOp::Release { upto }, Pending::Release, out);
             self.releasing = true;

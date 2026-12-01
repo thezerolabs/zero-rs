@@ -3,7 +3,7 @@
 //! Segments are written in format 2, whose batches carry the view they were
 //! written in and the chain hash of the batch before them. Segments of
 //! format 1, which zero-rs 0.2 wrote, are still read, by the rules of that
-//! format: their batches carry no chain, and none is checked (DX0403).
+//! format: their batches carry no chain, and none is checked (D293).
 
 use std::io;
 
@@ -18,7 +18,7 @@ pub(crate) const FRAME_HEADER: usize = 48;
 const READ_AHEAD: usize = 256 * 1024;
 /// Where in the flags of a batch header of format 2 the length of its
 /// padding starts: the high 16 bits are the number of zero bytes that follow
-/// the body, and the low 16 bits are not defined (DX0601).
+/// the body, and the low 16 bits are not defined (D401).
 const PAD_SHIFT: u32 = 16;
 /// The most padding a batch can carry.
 pub(crate) const MAX_PAD: u64 = u16::MAX as u64;
@@ -162,7 +162,7 @@ pub(crate) const CLOSED_LEN: usize = 44;
 
 /// What a close in order found: where the log ended, and whether the
 /// segment after the last was prepared (D201). The same in both formats:
-/// what it says holds for either (DX0405).
+/// what it says holds for either (D295).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Closed {
     /// The last segment.
@@ -180,7 +180,7 @@ impl Closed {
     /// Whether segment `seq` was prepared and had nothing written to it
     /// when the log was closed: the one after the last, if it was ready,
     /// and the first of a log that was empty. A record that names the last
-    /// sequence number there is names no segment after it (DX0871).
+    /// sequence number there is names no segment after it (D474).
     pub(crate) fn left_unwritten(&self, seq: u64) -> bool {
         (self.spare != 0 && self.seq.checked_add(1) == Some(seq))
             || (self.last == Lsn::ZERO && seq == self.seq)
@@ -221,7 +221,7 @@ impl Closed {
 /// `pad` zero bytes follow the body, at most [`MAX_PAD`]: a log written
 /// past the page cache ends each batch on the device's alignment, so that
 /// the next one starts on it and no write touches a block that holds a
-/// batch already written (DX0601). The header says how many there are, so
+/// batch already written (D401). The header says how many there are, so
 /// the reader knows where the next batch starts, and zeros where a header
 /// would be still end the data.
 pub(crate) fn encode_frame(
@@ -286,7 +286,7 @@ pub(crate) enum Peek {
     /// Not a batch header. A write that a crash cut short may have left it.
     Bad(&'static str),
     /// A batch header whose checksum passes and that breaks a rule of the
-    /// format. It was written so, and no crash explains it (DX0402).
+    /// format. It was written so, and no crash explains it (D292).
     Wrong(&'static str),
     Header(FrameHeader),
 }
@@ -333,7 +333,7 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
         return Peek::Wrong("batch with no records");
     }
     // The position after a batch's last record is one there is: the log
-    // writes no batch that would run past it (DX0872).
+    // writes no batch that would run past it (D475).
     if header
         .first
         .0
@@ -682,7 +682,7 @@ impl SegReader {
         }
         // The padding was zeros before the batch was written and the batch
         // wrote zeros over it, so no crash leaves anything else there
-        // (DX0601).
+        // (D401).
         if !zero(&self.buf[start + body_len..start + whole]) {
             return Ok(Scan::Bad {
                 why: "batch padding is not zero",

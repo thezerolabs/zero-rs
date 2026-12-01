@@ -52,10 +52,10 @@
 //! own, as if it had come alone, and once it has had a batch it may gather
 //! its answers into batches too, which the client takes apart. Fewer frames
 //! each way is less work for both sides. A server from before batches does
-//! not know them, and closes a connection that sends one (DX0201).
+//! not know them, and closes a connection that sends one (D256).
 //!
 //! [`Client::pipeline`] keeps many requests in flight at once, up to a
-//! limit: it waits for an answer only when the limit is reached (DX0211).
+//! limit: it waits for an answer only when the limit is reached (D266).
 //!
 //! # Subscriptions
 //!

@@ -1,5 +1,5 @@
 //! The store that keeps one replica's log and superblock, for the
-//! replicated cluster (DX0516).
+//! replicated cluster (D317).
 //!
 //! The log is a file per batch, named by the batch's first position. The
 //! batch itself starts at byte 512. The sector before it holds the persist
@@ -31,7 +31,7 @@
 //! [`DiskOp::Replace`] writes a damaged batch again with the bytes of the
 //! one that was there, in its own file, so a write torn by a crash harms no
 //! other batch, and the persist record of the file still tells the batch as
-//! one that completed (DX0549).
+//! one that completed (D350).
 
 use std::io;
 use std::sync::Arc;
@@ -106,7 +106,7 @@ fn record_for(frame: &[u8]) -> [u8; SECTOR] {
 }
 
 /// A change in which batches a store holds durable, by chain hash, for
-/// whoever checks what a group holds, as the simulator does (DX0546). A
+/// whoever checks what a group holds, as the simulator does (D347). A
 /// store keeps them only once [`BatchStore::track_held`] is called. Damage
 /// done to a batch after it was made durable does not undo that it was: the
 /// store reports what its writes made durable, not what its disk shows
@@ -267,7 +267,7 @@ pub struct BatchStore {
     /// The file of the snapshot last read for a peer, checked whole when
     /// it was opened and kept open: a transfer then outlives the pruning
     /// of its snapshot, since a file removed stays readable through a
-    /// handle opened before (DX0571).
+    /// handle opened before (D372).
     sending: Option<(u64, Box<dyn File>)>,
     superblock: Superblock,
     stopped: bool,
@@ -279,7 +279,7 @@ pub struct BatchStore {
 impl BatchStore {
     /// Formats the superblock of a new replica: view 0 of the cluster and
     /// partition given, written once so that both copies are whole
-    /// (DX0509). `log` is the directory of its batches and `meta` that of
+    /// (D310). `log` is the directory of its batches and `meta` that of
     /// its superblock.
     pub fn format(
         log: &dyn Dir,

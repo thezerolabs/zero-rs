@@ -130,7 +130,7 @@ pub trait Log: Send + 'static {
     /// the thread's bell rings (`Doorbell` in `zr-io`), as well as when the
     /// append may have completed. Such a wait can last as long as the
     /// thread has nothing else to do: whoever has something for it rings
-    /// the bell (DX0606). False by default.
+    /// the bell (D406). False by default.
     fn wait_ends_on_bell(&self) -> bool {
         false
     }
@@ -139,7 +139,7 @@ pub trait Log: Send + 'static {
     /// logs share, which takes about as long however much the append
     /// carries. Then a writer gains by holding its next append back a
     /// little, for the commands its last one's acknowledgements bring back
-    /// (DX0619). False by default.
+    /// (D419). False by default.
     fn shares_full_flushes(&self) -> bool {
         false
     }

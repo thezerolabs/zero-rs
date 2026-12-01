@@ -1,5 +1,5 @@
 //! A partition's counters, published for other threads to read without
-//! asking the partition (DX0801).
+//! asking the partition (D448).
 //!
 //! At the end of each turn that changed them, a partition stores its
 //! engine's counters in a block of atomics of its own. A reader loads them

@@ -11,20 +11,20 @@
 //! is its own sync (`O_DIRECT` with `RWF_DSYNC`), made from memory aligned
 //! as the device asks and registered with the ring, to the file registered
 //! with it too. A write whose offset or length is off the alignment goes the
-//! first way (DX0604).
+//! first way (D404).
 //!
 //! A file's ring belongs to the thread that made it, which alone begins,
 //! collects and waits for the file's writes, as the log's one thread does.
 //! The ring is set up for that ([`RingSetup`]): the kernel is told that one
 //! thread uses it, and leaves the work of finishing completions until that
-//! thread asks for them instead of interrupting it (DX0605). A write begun on
+//! thread asks for them instead of interrupting it (D405). A write begun on
 //! another thread gets a ring of its own. A write collected on another
 //! thread fails: its completion may never come there.
 //!
 //! A ring made by a thread that has a [`Doorbell`] watches it. A wait in
 //! such a ring ends when the write is done or when another thread rings the
 //! bell, whichever comes first, so it can last as long as the thread has
-//! nothing else to do (DX0606). Without a bell, a wait lasts 10 µs at most,
+//! nothing else to do (D406). Without a bell, a wait lasts 10 µs at most,
 //! since nothing else would end it.
 
 use std::cell::OnceCell;
@@ -59,7 +59,7 @@ const ENTRIES: u32 = 8;
 const STAGING: usize = 256 << 10;
 
 /// The largest alignment written to. Padding to it must fit in a batch's
-/// header (DX0601).
+/// header (D401).
 const MAX_ALIGN: usize = 1 << 16;
 
 /// The longest direct write.
@@ -122,7 +122,7 @@ struct Direct {
 /// Opens the file at `path`, which `file` is open on, for writes past the
 /// page cache, if its file system says what they must be aligned to
 /// (`STATX_DIOALIGN`, Linux 6.1). `None` if it does not, or says they
-/// cannot be made, or `path` no longer names the same file (DX0604).
+/// cannot be made, or `path` no longer names the same file (D404).
 ///
 /// The alignment is at least 512, a sector: what the padding of the log
 /// protects is the sector, whatever less the file system would take.
@@ -776,7 +776,7 @@ impl File for UringFile {
                 Some(e) => Err(e),
                 None if op.last_write == op.buf.len() => Ok(()),
                 // A direct write is made whole or not at all: one cut short
-                // is not finished, and the log stops (DX0604).
+                // is not finished, and the log stops (D404).
                 None => Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "a direct write was cut short",

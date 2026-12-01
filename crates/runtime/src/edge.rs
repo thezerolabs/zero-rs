@@ -37,7 +37,7 @@
 //! nothing waiting, by [`EdgePort::sleep`] and when it is dropped, so an
 //! edge that flushes at the end of each turn of its loop wakes each
 //! partition once a turn at most, and never waits with a request that has
-//! not been looked at (DX0210).
+//! not been looked at (D265).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
@@ -163,7 +163,7 @@ impl<A: App> EdgeShared<A> {
     /// offered again later. It takes no more than half the room items have,
     /// so that live items still find room, and it waits while anything is
     /// on the side list: what is there was queued before it and has to come
-    /// out first (DX0305).
+    /// out first (D274).
     pub(crate) fn early_item(&self, event: EdgeEvent<A>) -> Result<(), EdgeEvent<A>> {
         if self.has_spilled.load(Ordering::SeqCst) || self.tx.len() >= (self.item_limit / 2).max(1)
         {
@@ -196,7 +196,7 @@ impl<A: App> EdgeShared<A> {
 /// Who a command or query is from and which key it is for.
 ///
 /// Each part of up to [`SmallBytes::MAX_INLINE`] bytes is carried without
-/// an allocation (DX0103).
+/// an allocation (D248).
 #[derive(Clone, Debug, Default)]
 pub struct Origin {
     /// The routing key.
@@ -369,7 +369,7 @@ impl<A: App> EdgePort<A> {
     /// flushes itself when [`poll`](Self::poll) finds nothing waiting, in
     /// [`sleep`](Self::sleep), and when it is dropped. An edge calls this at
     /// the end of each turn of its loop, so that requests do not wait while
-    /// it works on, and before it waits for anything but its port (DX0210).
+    /// it works on, and before it waits for anything but its port (D265).
     pub fn flush(&mut self) {
         if self.touched.is_empty() {
             return;

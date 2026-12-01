@@ -10,7 +10,7 @@ publish = false
 cargo-fuzz = true
 
 # A workspace of its own, so that the stable build of the main workspace
-# never sees libFuzzer (DX0850).
+# never sees libFuzzer (D459).
 [workspace]
 
 [lib]

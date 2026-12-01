@@ -3,7 +3,7 @@
 //! Each partition of such a runtime is a replica of its partition's group:
 //! the same partition on every node of the group. Its thread drives the
 //! replica's protocol (`zr_cluster::Replica`) and the engine's [`Member`]
-//! beside it, in the order the simulator checks (DX0544): after every call
+//! beside it, in the order the simulator checks (D345): after every call
 //! into the replica the member is brought in line, and then what the
 //! replica asked for is carried out. Messages for peers go to the
 //! [`PeerLinks`]; operations for the disk go to a thread of the partition's
@@ -11,12 +11,12 @@
 //! [`BatchStore`] and hands each report back in order. Whatever arrives
 //! from either is put in the partition's inbox before the partition is
 //! woken through `PartShared::wake`, so that a peer's acknowledgement
-//! reaches a primary that sleeps at once (DX0551).
+//! reaches a primary that sleeps at once (D352).
 //!
 //! A primary builds its engine from a copy of its standby: a second copy
 //! of the partition that the follower thread feeds with what the group
 //! committed, and that takes the snapshots. An application whose partition
-//! cannot be copied gets an engine that replays the whole log (DX0552).
+//! cannot be copied gets an engine that replays the whole log (D353).
 //! Whatever reads the log, the standby, views, sinks and subscriptions
 //! catching up, reads it behind the replica's read point, never past what
 //! the group committed.
@@ -24,16 +24,16 @@
 //! The standby's snapshots let the log go: the replica learns of each one
 //! the standby saves, which it can send a peer that needs it, and releases
 //! the batches that neither the snapshot before it nor a view or a sink
-//! still needs (DX0565). A snapshot a peer sends travels over the same
+//! still needs (D366). A snapshot a peer sends travels over the same
 //! links, and once the replica has installed it the standby starts again
-//! from it (DX0578).
+//! from it (D379).
 //!
 //! The replica's time is the monotonic time of the runtime's [`Clock`], and
 //! nothing a command or a query needs on its way waits for a tick: a batch
 //! is written, sent, acknowledged and committed on what arrives from the
 //! peers and the disk alone, each of which wakes the partition. A tick only
 //! lets time pass, for heartbeats, timeouts and what is sent again
-//! (DX0587).
+//! (D388).
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -85,9 +85,9 @@ pub struct GroupConfig {
     /// Whether this node may start a new group: a partition whose storage
     /// was never formatted is formatted, as view 0 with nothing in its log.
     /// Without it, such a partition learns the group's state from the
-    /// others (DX0510). Set it on every node for the first start of a new
+    /// others (D311). Set it on every node for the first start of a new
     /// group, and only then: a node whose disk was lost must recover from
-    /// the others, never start afresh (DX0553).
+    /// the others, never start afresh (D354).
     pub new_group: bool,
     /// How many messages from peers wait for each partition before more
     /// are dropped, as a network may drop them.
@@ -286,7 +286,7 @@ pub(crate) struct StandbyStart<A: App> {
 impl<A: App> StandbyStart<A> {
     /// A standby from the newest snapshot that reads back whole, or from an
     /// empty partition if there is none, fed what the group committed
-    /// (DX0539).
+    /// (D340).
     pub(crate) fn start(&self) -> Result<Standby<A>, EngineError> {
         let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
         let core = match store.latest()? {
@@ -465,7 +465,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// The engine's subscriptions catching up, while there is an engine.
     /// They are read here, not on the follower thread, so that they end
     /// with the engine: nothing reaches a subscriber after the notice that
-    /// its subscription ended (DX0557).
+    /// its subscription ended (D358).
     catch_up: Option<CatchUpFollower<Token<A>>>,
     rx: mpsc::Receiver<Request<A>>,
     links: Arc<dyn PeerLinks>,
@@ -515,7 +515,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     // What the application left behind cannot be trusted,
                     // and neither can the replica beside it. This replica
                     // takes no further part in its group, which goes on
-                    // with the others (DX0555).
+                    // with the others (D356).
                     self.after_panic(&*payload);
                     failed = true;
                     break;
@@ -614,7 +614,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
         lock(&self.inbox.peer).take_into(&mut self.peers);
         // Read once what arrived is taken: under leases, a backup's promise
-        // runs from a time after every message it answers arrived (DX0581).
+        // runs from a time after every message it answers arrived (D382).
         let now = self.now();
         self.member.set_time(self.shared.clock.wall());
         let mut worked = false;
@@ -644,7 +644,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.keep(now);
         // Read again for the requests: a query that a primary answers under
         // its backups' leases is answered as of this time, so the margin
-        // for drift need not cover the work above (DX0581).
+        // for drift need not cover the work above (D382).
         let now = self.now();
         let mut taken = 0;
         while taken < self.shared.cfg.intake_burst && self.can_accept() {
@@ -679,7 +679,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// Has the log released behind the standby's snapshots: the replica
     /// learns of the newest, durable, which it can send a peer, and releases
     /// what the one before it, the views and the sinks no longer need, as
-    /// they asked through their readers (DX0565).
+    /// they asked through their readers (D366).
     fn keep(&mut self, now: Nanos) {
         self.replica.snapshot_saved(self.inbox.newest());
         let wanted = self.member.point().release_wanted();
@@ -707,7 +707,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                 Output::Disk(op) => self.disk.give(op),
                 Output::Installed { lsn } => {
                     // The log may now start past the standby: it starts
-                    // again from the snapshot, on its own thread (DX0578).
+                    // again from the snapshot, on its own thread (D379).
                     self.inbox.installed.fetch_max(lsn.0, Ordering::AcqRel);
                     let me = &self.shared.parts[self.id as usize];
                     if let Some(follower) = me.catch_up.follower.get() {
@@ -877,7 +877,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             return false;
         };
         // Only now, with everything the engine released before them
-        // delivered (DX0301).
+        // delivered (D270).
         let mut worked = false;
         while let Some(part) = engine.take_catch_up() {
             follower.add(part);
@@ -1005,7 +1005,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     }
 
     /// Publishes the engine's counters for other threads, while there is
-    /// an engine, if they changed (DX0801).
+    /// an engine, if they changed (D448).
     fn publish(&mut self) {
         let Some(engine) = self.member.engine() else {
             return;
@@ -1221,7 +1221,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             part.restart = Some(begin);
         }
         // A view or a sink starts only where the log still reaches back
-        // to: its replica's log holds the batches after its base (DX0565).
+        // to: its replica's log holds the batches after its base (D366).
         let first = replica.base().next();
         for (at, make) in views.iter_mut().enumerate() {
             let (projection, store) = make(partition)?;

@@ -1,6 +1,6 @@
 //! Engines that hold their next append back for more commands, as they do
 //! on a log whose appends wait for a full flush of a device that other logs
-//! share (DX0619): the soak's mixture of requests, time, crashes, restarts
+//! share (D419): the soak's mixture of requests, time, crashes, restarts
 //! and failed syncs, writes and saves, on a log that says it shares its
 //! flushes. Appends wait, some until the batch is as large as the last one
 //! and some until the wait runs out, and none of the rules is broken.

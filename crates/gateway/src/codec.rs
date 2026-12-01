@@ -39,7 +39,7 @@
 //!
 //! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
 //! code 13 goes only to a client that has said it reads it, and any other
-//! is sent what [`for_older_client`] makes of it (DX0559).
+//! is sent what [`for_older_client`] makes of it (D360).
 
 use bytes::Bytes;
 use zr_core::record::{get_var, put_var};
@@ -91,7 +91,7 @@ pub fn encode_message(m: &Message, out: &mut Vec<u8>) {
 /// becomes one with code 2, `Stopped`: the one code it reads that, like
 /// `NotLeader`, leaves the outcome of a command that was waiting unknown.
 /// Its detail says what happened and names the primary, for a person to
-/// read (DX0559). Every other outbound is sent as it is: `None`.
+/// read (D360). Every other outbound is sent as it is: `None`.
 pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
     match &outbound.reply {
         Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => Some(Outbound {
@@ -145,7 +145,7 @@ pub fn encode_outbound(o: &Outbound, out: &mut Vec<u8>) {
             out.extend_from_slice(&r.retry_after_ms.to_le_bytes());
             put_bytes(out, r.detail.as_bytes());
             // Only the code that came after zero-rs 0.2 has a field more, so
-            // the other codes keep the bytes they had (DX0501).
+            // the other codes keep the bytes they had (D302).
             if r.code == RefusalCode::NotLeader {
                 put_var(out, r.leader.map_or(0, |n| u64::from(n) + 1));
             }
@@ -336,7 +336,7 @@ pub fn decode_outbound(src: &Bytes) -> Result<Outbound, CodecError> {
                 },
                 RefusalCode::Unknown => {
                     // A code from a newer peer may carry fields this version
-                    // cannot read. The refusal is still a refusal (DX0502).
+                    // cannot read. The refusal is still a refusal (D303).
                     r.at = r.src.len();
                     None
                 }

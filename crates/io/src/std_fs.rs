@@ -33,7 +33,7 @@ pub enum SyncMode {
 ///
 /// Each level asks the kernel for more than the one below it. A kernel that
 /// does not know what a level asks for refuses it, and the ring is made with
-/// the level below, and so on down to [`RingSetup::Plain`] (DX0605).
+/// the level below, and so on down to [`RingSetup::Plain`] (D405).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum RingSetup {
     /// Nothing asked for: the kernel interrupts the thread to finish the
@@ -84,7 +84,7 @@ pub struct StdOptions {
     /// to the device directly and is its own sync, and a log pads its
     /// batches to that alignment. Where the file system reports none, as
     /// tmpfs does, files write through the page cache as they do without
-    /// this (DX0604). Off by default.
+    /// this (D404). Off by default.
     pub direct_io: bool,
     /// Share full flushes between the asynchronous write-and-syncs of the
     /// files of this directory, and of the directories made from it, that
@@ -96,9 +96,9 @@ pub struct StdOptions {
     /// quarter of the time a flush takes at most, for the write-and-syncs
     /// still writing or syncing, and for those the last flush served to come
     /// back with their next write, so that one flush serves them all
-    /// (DX0613). A flush that fails fails every write-and-sync it was made
+    /// (D413). A flush that fails fails every write-and-sync it was made
     /// for, and every one that was on its way while it was made; so does a
-    /// full sync of one of the files that fails (DX0607). Off by default.
+    /// full sync of one of the files that fails (D407). Off by default.
     pub shared_full_flush: bool,
 }
 
@@ -138,7 +138,7 @@ pub struct StdStats {
     pub shared_flush_waits: u64,
     /// Shared full flushes whose maker first waited for other
     /// write-and-syncs: those still writing or syncing, and those the last
-    /// flush served, to come back with their next write (DX0613).
+    /// flush served, to come back with their next write (D413).
     pub shared_flush_gathers: u64,
     /// Of `shared_flush_gathers`, those begun when the wait ran out, before
     /// everyone it waited for had come.
@@ -177,7 +177,7 @@ impl Counters {
 }
 
 /// The full flushes shared by the write-and-syncs of the files of one
-/// device (DX0607).
+/// device (D407).
 #[derive(Debug)]
 pub(crate) struct DeviceFlush {
     /// The device, as `stat` names it.
@@ -403,7 +403,7 @@ fn uring_available() -> bool {
 /// a full sync that fails fails, too, every write-and-sync waiting for a
 /// shared flush or on its way to one: it flushes the drive's cache as a
 /// shared flush does, and what they handed to the drive may have gone with
-/// it (DX0607).
+/// it (D407).
 fn sync_sharing(file: &fs::File, mode: SyncMode, flush: Option<&DeviceFlush>) -> io::Result<()> {
     let result = sync_file(file, mode);
     if let (Err(e), Some(device)) = (&result, flush) {
@@ -718,7 +718,7 @@ impl StdFile {
 
 /// Writes `data` at `offset`, hands it to the drive with a plain `fsync` of
 /// the file, and waits for a full flush of the device that began after
-/// that, made by this writer or another (DX0607, DX0613).
+/// that, made by this writer or another (D407, D413).
 fn write_and_share(
     file: &fs::File,
     offset: u64,

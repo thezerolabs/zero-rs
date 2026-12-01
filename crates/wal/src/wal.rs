@@ -115,12 +115,12 @@ struct Active {
     /// is, it goes out with the first batch, in the same write.
     headed: bool,
     /// The format of the segment once it is headed. A segment of format 1
-    /// takes no more batches (DX0404).
+    /// takes no more batches (D294).
     format: Format,
     /// The chain hash its header names for the batch before its first.
     prev_chain_hash: u64,
     /// What its batches are padded to, so that each starts where the
-    /// device can take a write directly; 1 for no padding (DX0601).
+    /// device can take a write directly; 1 for no padding (D401).
     align: u64,
 }
 
@@ -193,10 +193,10 @@ pub struct Wal {
     closed: bool,
     /// The chain hash of the last batch, which the next batch names as its
     /// parent. Zero when there is none: in an empty log, and after a batch
-    /// of format 1 (DX0403).
+    /// of format 1 (D293).
     chain: u64,
     /// The cluster the log belongs to, written into the header of each new
-    /// segment: what its segments of format 2 carry, or 0 (DX0407).
+    /// segment: what its segments of format 2 carry, or 0 (D297).
     cluster_id: u64,
 }
 
@@ -270,7 +270,7 @@ fn holds_only_its_header(dir: &dyn Dir, info: SegInfo) -> Result<bool, LogError>
 /// The batch headers are read from the anchor in the segment's header on,
 /// each checked against the one before. The bodies are not read: damage to
 /// them is found when they are read, as in any segment before the last
-/// (DX0406).
+/// (D296).
 fn last_chain_of(dir: &dyn Dir, info: SegInfo, until: Lsn) -> Result<u64, LogError> {
     let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, info.format);
     let mut offset = SEG_HEADER as u64;
@@ -397,7 +397,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
         match reader.scan(offset, info.size)? {
             Scan::Frame(batch) => {
                 // A batch whose checksums pass is whole, so no crash left
-                // it: one that is out of place is damage (DX0406).
+                // it: one that is out of place is damage (D296).
                 if let Some(why) = batch.out_of_place(info.format, next, chain) {
                     return Err(corrupt(next, why));
                 }
@@ -412,7 +412,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
             }
             Scan::End => {
                 // A record naming the last position there is names no
-                // position after it (DX0872).
+                // position after it (D475).
                 trusted = closed.is_some_and(|c| {
                     c.seq == info.seq && c.tail == offset && c.last.0.checked_add(1) == Some(next.0)
                 });
@@ -482,7 +482,7 @@ impl Wal {
     /// the chain, or a last segment that does not continue the chain of the
     /// segment before it, whose batch headers are read for that. Damage
     /// inside older segments, and a chain broken between them, are found
-    /// when they are read (DX0406). The last batch found is written and
+    /// when they are read (D296). The last batch found is written and
     /// synced again, so that it is durable even if the sync that should have
     /// made it so had failed.
     ///
@@ -491,7 +491,7 @@ impl Wal {
     /// as the close left them (D201).
     ///
     /// A log that zero-rs 0.2 wrote opens as it is, and goes on in format 2
-    /// from its next batch on (DX0403, DX0404).
+    /// from its next batch on (D293, D294).
     pub fn open(dir: Arc<dyn Dir>, cfg: WalConfig) -> Result<Wal, LogError> {
         if !(MIN_SEGMENT..=MAX_SEGMENT).contains(&cfg.segment_size) {
             return Err(LogError::Io(io::Error::new(
@@ -596,7 +596,7 @@ impl Wal {
                     // format 2 even when the last segment, of format 1,
                     // holds no batch; then both start at the same position,
                     // and the older one holds nothing but its header
-                    // (DX0404).
+                    // (D294).
                     let after_empty = header.first == prev.first
                         && prev.format == Format::V1
                         && header.format == Format::V2
@@ -609,7 +609,7 @@ impl Wal {
                     }
                 }
                 // Format 2 only ever follows format 1, and then it has no
-                // chain hash to name for the segment before (DX0403).
+                // chain hash to name for the segment before (D293).
                 match (prev.format, header.format) {
                     (Format::V2, Format::V1) => {
                         return Err(corrupt(
@@ -666,8 +666,8 @@ impl Wal {
         }
         // The last segment starts where the one before it ends, and goes on
         // from its chain. Segments of format 1 carry no chain, but where they
-        // end is checked all the same (DX0878). The links between older
-        // segments are checked when they are read (DX0406).
+        // end is checked all the same (D481). The links between older
+        // segments are checked when they are read (D296).
         if let [.., prev, last] = valid.as_slice() {
             let chain = last_chain_of(&*dir, *prev, last.first)?;
             if prev.format == Format::V2
@@ -723,7 +723,7 @@ impl Wal {
 
         // The last segment, the last record and the chain hash of the last
         // batch. A last segment of format 1 takes no more batches: the next
-        // append starts a segment of format 2 (DX0404).
+        // append starts a segment of format 2 (D294).
         let (active, last, chain, found) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
@@ -735,7 +735,7 @@ impl Wal {
                 // first write. In a log that pads its batches, the header
                 // goes out again with the first batch, the same bytes in
                 // one write from the start of the segment, rather than the
-                // batch going into the sector the header is in (DX0602).
+                // batch going into the sector the header is in (D402).
                 let rewrite_header = align > 1 && end.offset == SEG_HEADER as u64;
                 let active = Active {
                     file,
@@ -831,7 +831,7 @@ impl Wal {
     /// A log on its own writes view 0. Which views a replicated log's
     /// batches carry, and in what order, is for its protocol to keep: the
     /// log writes the view into the batch and covers it with the chain hash,
-    /// and a reader is told it ([`WalReader::read_batches`]) (DX0408).
+    /// and a reader is told it ([`WalReader::read_batches`]) (D298).
     pub fn begin_append_in(&mut self, view: u64, records: &Records) -> Result<(), LogError> {
         self.append(view, records)
     }
@@ -841,7 +841,7 @@ impl Wal {
     ///
     /// Zero when there is no such batch: in an empty log, and when the last
     /// batch was written by zero-rs 0.2 (format 1), which carries no chain
-    /// (DX0403).
+    /// (D293).
     pub fn last_chain_hash(&self) -> u64 {
         self.chain
     }
@@ -956,7 +956,7 @@ impl Wal {
         // The last record is never past the last position but one, so the
         // next position is one there is. No batch runs past the last
         // position there is, so that the position after its last record is
-        // one too (DX0872).
+        // one too (D475).
         let first = self.last.next();
         let Some(after) = first.0.checked_add(records.len() as u64) else {
             return Err(LogError::Io(io::Error::new(
@@ -967,10 +967,10 @@ impl Wal {
         let last = Lsn(after - 1);
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        // A segment of format 1 takes no more batches (DX0404). Nor does
+        // A segment of format 1 takes no more batches (D294). Nor does
         // one whose batches end off the alignment the log pads to, as one
         // written before the log padded them: the next batch would go into
-        // the sector the last one ends in (DX0602).
+        // the sector the last one ends in (D402).
         if self.active.format == Format::V1
             || self.active.offset + frame > self.active.size
             || (self.active.headed && !self.active.offset.is_multiple_of(self.active.align))
@@ -1059,7 +1059,7 @@ impl Log for Wal {
         (self.cfg.segment_size - (SEG_HEADER + FRAME_HEADER) as u64).min(1 << 30) as usize
     }
 
-    /// Appends in view 0, the view of a log on its own (DX0408).
+    /// Appends in view 0, the view of a log on its own (D298).
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
         self.append(0, records)
     }

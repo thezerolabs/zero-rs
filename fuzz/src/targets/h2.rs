@@ -400,7 +400,7 @@ fn connection(input: &mut Input<'_>, mut units: u64) -> u64 {
             20 => {
                 // Over a small window the server answers each request in
                 // full before it reads the reset, as it would one sent on
-                // its own, which takes a byte of input at least (DX0864).
+                // its own, which takes a byte of input at least (D472).
                 let (bytes, requests) = flood(&mut client, input);
                 units += requests;
                 edge.allow(requests);
@@ -658,7 +658,7 @@ mod tests {
     /// eight bytes for a flood of 64 requests for the JMAP session, made the
     /// server send more than its bound for eight bytes, and the last, 32
     /// floods of 64 requests to open a command in 132 bytes, made it
-    /// allocate more than its bound for 132 (DX0864).
+    /// allocate more than its bound for 132 (D472).
     #[test]
     fn floods_of_requests_answered_in_full_stay_within_the_bounds() {
         run(&[0x04, 0x00, 0x00, 0x00, 0xec, 0x30, 0x3f, 0x0a]);

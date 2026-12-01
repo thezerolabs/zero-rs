@@ -862,7 +862,7 @@ fn a_node_that_lost_its_disk_rejoins_its_group_through_a_snapshot_from_a_peer() 
     }
 
     // Started again on an empty disk, and not as a new group, it recovers
-    // from its peers (DX0510), which hold the log only from well past its
+    // from its peers (D311), which hold the log only from well past its
     // start: it takes a snapshot from one of them. Recovery needs the
     // answers of f + 1 peers, so the others stay up until it follows the
     // primary again, which it shows by the batches it then writes after

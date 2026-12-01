@@ -138,7 +138,7 @@ pub struct ServerConfig {
     /// None does by default. The counters tell whoever reads them how busy
     /// the server is and how each partition fares, so they are served only
     /// where the operator puts them, such as on a listener bound to a
-    /// private address (DX0807). See also
+    /// private address (D454). See also
     /// [`ServerBuilder::listen_with_metrics`](crate::ServerBuilder::listen_with_metrics).
     pub metrics_listeners: Vec<usize>,
     /// How many edge threads serve connections. Each takes connections from

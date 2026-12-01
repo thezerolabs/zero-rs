@@ -2,7 +2,7 @@
 //! one, not the names the directory holds. A log of a file per batch syncs
 //! its directory on every append, on every replica of its group, so a sync
 //! that copied every name made each append cost as much as the log was
-//! long (DX0586).
+//! long (D387).
 //!
 //! The allocator counts every thread's allocations, so this file holds one
 //! test: another running beside it would be counted too.

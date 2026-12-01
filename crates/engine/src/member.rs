@@ -4,7 +4,7 @@
 //! The engine applies facts before its log append completes (D38), and an
 //! application cannot undo what it applied (D13), so the state of an engine
 //! whose batches a view change cuts off cannot be trusted. A member keeps
-//! the two apart (DX0539):
+//! the two apart (D340):
 //!
 //! - a standby copy of the partition, fed only by committed batches, which
 //!   its driver keeps beside it as it keeps the snapshot copy of a single
@@ -14,7 +14,7 @@
 //!   view and everything in its log is committed, which decides commands and
 //!   appends them through a [`ReplicatedLog`]. It lasts one view: when the
 //!   replica leaves the view, or stops, the member stops the engine, takes
-//!   what it still had to say and drops it (DX0540).
+//!   what it still had to say and drops it (D341).
 //!
 //! A [`Member`] does no I/O. Its driver calls the replica, then
 //! [`Member::after`] with what the replica asked for, then carries that
@@ -329,7 +329,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
     /// Answers a query once a round of the replica's heartbeats shows it is
     /// still the primary, or under `QueryMode::Lease` once its backups'
     /// leases do, so that a primary the group has left behind never answers
-    /// from what it holds (DX0541, DX0580). `now` is the replica's clock.
+    /// from what it holds (D342, D381). `now` is the replica's clock.
     #[allow(
         clippy::too_many_arguments,
         reason = "a query and the replica it waits on"

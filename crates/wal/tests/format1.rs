@@ -590,7 +590,7 @@ fn no_record_takes_the_last_position_there_is() {
 
     // As the input had it, after a segment that starts at 1 and holds only
     // its header, the log does not open: that segment ends before the next
-    // starts (DX0878).
+    // starts (D481).
     let (disk, _) = sim(9);
     put(&disk, &name(1), &old_segment(1, 1));
     put(&disk, &name(2), &second);

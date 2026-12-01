@@ -1,6 +1,6 @@
 //! A partition whose log says that its appends wait for a full flush of a
 //! device other logs share holds its next append back for more commands
-//! (DX0619). Its thread sleeps parked meanwhile, until a sender brings a
+//! (D419). Its thread sleeps parked meanwhile, until a sender brings a
 //! command or the wait runs out, and does not spin. A shutdown writes what
 //! was held back at once.
 //!

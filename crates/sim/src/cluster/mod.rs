@@ -9,12 +9,12 @@
 //! group through a [`ClusterPlan`] of load and faults: crashes, processes
 //! that die, partitions, stalls, damaged batches and superblocks, and
 //! writes and syncs that fail. Damage and failures strike only the f
-//! replicas the run marks as faulty (DX0520); crashes, partitions and
+//! replicas the run marks as faulty (D321); crashes, partitions and
 //! stalls strike anyone. Every choice comes from the seed.
 //!
 //! [`ClusterWorld::served`] makes a group that serves an application, and
 //! [`run_served`] drives one: the engine runs on every replica, and the
-//! engine's rules are held across failovers as well (DX0544).
+//! engine's rules are held across failovers as well (D345).
 //!
 //! Every replica releases its log behind durable snapshots: those of its
 //! standby in a group that serves an application, and those of a keeper
@@ -25,7 +25,7 @@
 //! way. Since logs no longer start at position 1, the audit rebuilds what
 //! the replicas released from the batches their stores were given, by
 //! chain hash, and holds every replica's log to the whole log from where
-//! its own starts (DX0573).
+//! its own starts (D374).
 
 mod history;
 mod keeper;
@@ -475,7 +475,7 @@ impl ClusterWorld {
     /// member of the engine beside its core, with a standby that follows
     /// the committed log and saves snapshots in [`CLUSTER_SNAP_DIR`], and
     /// clients that send commands, queries and subscriptions take the
-    /// place of the group's writes and reads (DX0544).
+    /// place of the group's writes and reads (D345).
     pub fn served(cfg: ClusterConfig) -> ClusterWorld {
         ClusterWorld::build(cfg, true)
     }
@@ -820,7 +820,7 @@ impl ClusterWorld {
     /// looks first, then everything the replica asked for is carried out,
     /// and only then does its keeper or standby have its log released, so
     /// that every commit the replica reported is checked against its log
-    /// before the log moves on (DX0573).
+    /// before the log moves on (D374).
     fn handle(&mut self, i: usize, t: Nanos) {
         self.serve(i, t);
         self.carry_out(i, t);
@@ -962,7 +962,7 @@ impl ClusterWorld {
     /// Runs the engine side of replica `i` after a call into the replica,
     /// at time `t`, before what the replica asked for is carried out. Each
     /// batch its engine hands the replica is a write of the history, known
-    /// by its records (DX0544).
+    /// by its records (D345).
     fn serve(&mut self, i: usize, t: Nanos) {
         let Some(mut s) = self.served.take() else {
             return;
@@ -1117,7 +1117,7 @@ impl ClusterWorld {
 
     /// Crashes replica `i`'s machine and loses its disk whole: the replica
     /// starts again on an empty disk, as a machine whose disk was replaced
-    /// does, and recovers from its peers (DX0510). It stays down until
+    /// does, and recovers from its peers (D311). It stays down until
     /// [`ClusterWorld::restart`].
     pub fn lose_disk(&mut self, i: usize) {
         self.crash(i);

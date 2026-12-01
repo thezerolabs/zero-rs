@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the tests of the code that uses `unsafe` under Miri (DX0890, DX0612), in four passes:
+# Runs the tests of the code that uses `unsafe` under Miri (D484, D412), in four passes:
 #   1. the whole of zero-rs-base;
 #   2. the CRC-32C tests through the SSE4.2 path;
 #   3. the same tests through the AArch64 path;

@@ -25,27 +25,27 @@
 //!   syncs it, before it says anything in that view. A replica that cannot
 //!   trust its superblock takes no part until the group has told it the
 //!   view, and no part in a view change until its log has followed that
-//!   view's primary (DX0510).
+//!   view's primary (D311).
 //! * A primary held up by a damaged batch that no peer supplies steps
 //!   down, so that the group goes on without the batch, which cannot have
-//!   been committed (DX0521).
+//!   been committed (D322).
 //! * A damaged batch is faulty, never taken for absent. A replica truncates
 //!   its log only at a batch shown to differ from the primary's log, and
 //!   never at or below its commit point. A faulty batch is repaired with a
 //!   copy from a peer whose chain hash matches the one known for it
-//!   (DX0514, DX0515).
+//!   (D315, D316).
 //! * A read is answered only from committed state that includes every write
-//!   committed before the read arrived (DX0517). By default the primary
+//!   committed before the read arrived (D318). By default the primary
 //!   makes sure it still leads with a round of heartbeats, which needs no
 //!   clock; under [`QueryMode::Lease`] it relies on its backups' leases
 //!   instead, which holds only while the clocks keep within the drift
-//!   allowed for (DX0580, DX0581).
+//!   allowed for (D381, D382).
 //! * A replica releases only committed batches, behind a durable snapshot
 //!   of its standby, and its superblock says where its log starts before
-//!   any file of what it released is removed (DX0565). A replica that needs
+//!   any file of what it released is removed (D366). A replica that needs
 //!   what its peers released, having lost its disk or been away, takes a
 //!   snapshot from one of them, sent in chunks that are each checked, and
-//!   checked whole before it is installed (DX0566, DX0567).
+//!   checked whole before it is installed (D367, D368).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

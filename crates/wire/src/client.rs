@@ -92,7 +92,7 @@ impl ClientEvent {
                     return Err(FrameError::bad_body("GOAWAY", "no refusal code"));
                 };
                 // A code this version does not know is taken as `Unknown`
-                // (DX0502); only 0 is not a code.
+                // (D303); only 0 is not a code.
                 let Some(code) = RefusalCode::from_wire(code) else {
                     return Err(FrameError::bad_body(
                         "GOAWAY",
@@ -921,7 +921,7 @@ mod tests {
             ("GOAWAY", "unknown refusal code 0".to_string())
         );
         // A code this version does not know is a refusal all the same: a
-        // newer server may send one (DX0502).
+        // newer server may send one (D303).
         let (events, error, _) = receive_pieces(&[&raw(frame::GOAWAY, b"\x63why")]);
         assert_eq!(
             events,

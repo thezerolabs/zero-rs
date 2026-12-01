@@ -10,7 +10,7 @@
 //! Everything that reads the log, the engine's replay and its followers,
 //! reads the replica's own store through a [`Bounded`] reader, which stops at
 //! the replica's [`ReadPoint`]: the log can hold batches past the commit
-//! point that a view change truncates, and nothing may read those (DX0538).
+//! point that a view change truncates, and nothing may read those (D339).
 //! A batch below the point that reads back damaged is being repaired, or is
 //! about to be: the reader reads nothing from it until it is whole again,
 //! and tells the replica's driver, which has the replica read it back
@@ -301,7 +301,7 @@ impl Log for ReplicatedLog {
 
     /// The wait is the default one, a park, which ends when the thread
     /// that drives the replica is woken: whoever rings its bell also
-    /// unparks it, a peer's acknowledgement among them (DX0606).
+    /// unparks it, a peer's acknowledgement among them (D406).
     fn wait_ends_on_bell(&self) -> bool {
         true
     }

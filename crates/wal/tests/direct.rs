@@ -1,7 +1,7 @@
 //! The log on a real directory asked to write past the page cache: where
 //! the file system says how, every append goes to the device as one write
 //! that is its own sync, and reads back; where it says nothing, the log
-//! writes through the page cache as it does when not asked (DX0604).
+//! writes through the page cache as it does when not asked (D404).
 
 #![cfg(target_os = "linux")]
 

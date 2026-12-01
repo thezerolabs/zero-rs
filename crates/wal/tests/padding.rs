@@ -1,7 +1,7 @@
 //! Batches padded to the alignment of direct writes: each append starts on
 //! it, so no write touches a sector that holds a batch already written, and
 //! a crash that scrambles a sector a write covered only in part can never
-//! reach an acknowledged record (DX0601).
+//! reach an acknowledged record (D401).
 
 use zr_base::Rng;
 use zr_core::{Log, LogError, Lsn, Records};

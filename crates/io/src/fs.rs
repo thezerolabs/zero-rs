@@ -65,7 +65,7 @@ pub trait Dir: Send + Sync + 'static {
     /// waits for a full flush of its device that the files of other
     /// directories share (`StdOptions::shared_full_flush`, where it takes
     /// effect), which takes about as long however much was written. A log
-    /// on such a directory says so to its writer (DX0619). False by default.
+    /// on such a directory says so to its writer (D419). False by default.
     fn shares_full_flushes(&self) -> bool {
         false
     }
@@ -145,7 +145,7 @@ pub trait File: Send {
     /// when the thread's [`Doorbell`](crate::Doorbell) rings, as well as
     /// when the operation in flight is done. Such a wait can last as long as
     /// the thread has nothing else to do: whoever has something for it rings
-    /// the bell (DX0606). False by default, where a wait ends at its timeout
+    /// the bell (D406). False by default, where a wait ends at its timeout
     /// or when the thread is unparked.
     fn wait_ends_on_bell(&self) -> bool {
         false
@@ -157,7 +157,7 @@ pub trait File: Send {
     /// is not aligned still works, through the cache.
     ///
     /// A log pads its batches to it, so that each starts on it and no write
-    /// touches a block that holds data written before (DX0601).
+    /// touches a block that holds data written before (D401).
     fn direct_align(&self) -> usize {
         1
     }

@@ -309,7 +309,7 @@ fn staged_name(expires: Timestamp, blob: &BlobRef) -> String {
 
 /// The expiry and the blob of a staged file, from its name. Only names
 /// [`staged_name`] gives are taken, and only for blobs no longer than
-/// [`MAX_BLOB_BYTES`], as every blob the store writes is (DX0877).
+/// [`MAX_BLOB_BYTES`], as every blob the store writes is (D480).
 fn parse_staged(name: &str) -> Option<(Timestamp, BlobRef)> {
     let rest = name.strip_prefix("staged-")?.strip_suffix(".blob")?;
     let (expires, rest) = rest.split_at_checked(20)?;
@@ -718,7 +718,7 @@ impl FileBlobStore {
                 remove_if_present(&*dir, name)?;
             } else if let Entry::Vacant(entry) = staged.blobs.entry(blob) {
                 // Each is at most MAX_BLOB_BYTES long, so only more than
-                // 2^24 of them can add up past what a count holds (DX0877).
+                // 2^24 of them can add up past what a count holds (D480).
                 staged.bytes = staged.bytes.checked_add(blob.len).ok_or_else(|| {
                     StoreError::Corrupt(
                         "the staged blobs add up to more bytes than can be counted".to_string(),
@@ -964,7 +964,7 @@ impl FileBlobStore {
         self.place(name, content, &write_name(id), found, given)?;
         if self.shared.staged().blobs.contains_key(name) {
             // A handle may hold the staged copy open, and it may be damaged:
-            // the new copy is the one to read from now on (DX0874).
+            // the new copy is the one to read from now on (D477).
             self.shared.replaced.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())

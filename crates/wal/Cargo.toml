@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 # Opens the decoders of the segment format to the fuzz targets in fuzz/.
-# Nothing else turns it on (DX0860).
+# Nothing else turns it on (D469).
 fuzzing = []
 
 [dependencies]

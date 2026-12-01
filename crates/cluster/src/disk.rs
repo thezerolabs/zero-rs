@@ -2,7 +2,7 @@
 //! what the store tells it.
 //!
 //! The store carries out operations one after another, in the order they
-//! were given, and reports each in that order (DX0507). An operation that
+//! were given, and reports each in that order (D308). An operation that
 //! completes is durable: a write is synced before it is reported. A write or
 //! sync that fails is never retried; the store reports the failure and the
 //! replica stops.
@@ -128,7 +128,7 @@ pub struct Found {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Boot {
     /// The superblock, if it can be trusted: both copies whole, and written
-    /// at least once (DX0509). `None` if it is missing, damaged or was never
+    /// at least once (D310). `None` if it is missing, damaged or was never
     /// written. One marked as recovering says only where the log starts.
     pub superblock: Option<SuperblockState>,
     /// Every batch of the log, in order of position.

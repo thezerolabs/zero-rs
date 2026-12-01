@@ -1,5 +1,5 @@
 //! `GET /metrics`: the counters of every partition and every edge, in the
-//! Prometheus text format (DX0807, DX0808).
+//! Prometheus text format (D454, D455).
 //!
 //! Nothing here asks a partition or an edge anything. The partitions' and
 //! the edges' counters are read from what each last published, and the

@@ -102,19 +102,19 @@
 //! identity, 7 here. A node restarted later is started the same way but
 //! without `new_group`, and catches up from the others. A node whose disk
 //! was lost is too: it learns the group's state from the others, and must
-//! never start a group afresh (DX0553). A group of one, for trying things
+//! never start a group afresh (D354). A group of one, for trying things
 //! out, is started with a list of one address and `GroupConfig::new(7, 0,
 //! 1)`.
 //!
 //! [`TcpLinks`] as made here are plain TCP, neither encrypted nor
-//! authenticated, for a network the group trusts (DX0550). On a network it
+//! authenticated, for a network the group trusts (D351). On a network it
 //! does not trust, run the group over `zero-rs-server`'s `TlsLinks`: the same
-//! links, each connection over TLS that proves both ends (DX0590). Every
+//! links, each connection over TLS that proves both ends (D392). Every
 //! node then holds a certificate and key from the group's own certificate
 //! authority, and trusts that authority alone. The certificate names the
 //! node's replica, one name in a list of the replicas' names that every
 //! node is given, so a peer can only speak as the replica its certificate
-//! names (DX0591, DX0592). Only the links change:
+//! names (D393, D394). Only the links change:
 //!
 //! ```text
 //! let names = ["node-0.ledger.internal", "node-1.ledger.internal", "node-2.ledger.internal"];
@@ -124,8 +124,8 @@
 //!
 //! `zero-rs-server` documents them. Another transport can be given as
 //! [`PeerLinks`], or as a [`LinkSecurity`] that sets up the connections of
-//! [`TcpLinks`]. A replica of a group cannot use a blob store yet (DX0556),
-//! and a group keeps its whole log (DX0554).
+//! [`TcpLinks`]. A replica of a group cannot use a blob store yet (D357),
+//! and a group keeps its whole log (D355).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

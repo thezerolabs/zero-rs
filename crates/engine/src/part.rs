@@ -18,7 +18,7 @@ use crate::timers::Timers;
 const MAGIC: &[u8; 8] = b"ZRSNAP\0\x02";
 
 /// The last position there is, which no record takes, so that the position
-/// after every record is one there is (DX0872, DX0875).
+/// after every record is one there is (D475, D478).
 const LAST: Lsn = Lsn(u64::MAX);
 
 /// One partition's state, together with the idempotency table and the
@@ -134,7 +134,7 @@ impl<A: App> Core<A> {
 
     /// Applies one record read from the log. The record must be the one
     /// after the last applied. No record takes the last position there is,
-    /// 2^64 - 1, so one said to be there is refused (DX0875). On an error
+    /// 2^64 - 1, so one said to be there is refused (D478). On an error
     /// nothing has changed.
     pub fn apply_record(&mut self, lsn: Lsn, payload: &[u8]) -> Result<(), EngineError> {
         if lsn == LAST {
@@ -219,7 +219,7 @@ impl<A: App> Core<A> {
     /// Rebuilds a partition from a snapshot taken at `lsn`.
     ///
     /// No record takes the last position there is, 2^64 - 1, so no snapshot
-    /// is taken there: one that says it was is refused (DX0875).
+    /// is taken there: one that says it was is refused (D478).
     pub fn restore(
         app: Arc<A>,
         partition: PartitionId,

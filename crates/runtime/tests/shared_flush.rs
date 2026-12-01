@@ -1,5 +1,5 @@
 //! The partitions of a runtime whose directory shares full flushes wait,
-//! on macOS, for flushes made for all of them, and lose nothing (DX0607).
+//! on macOS, for flushes made for all of them, and lose nothing (D407).
 //! Elsewhere the option is ignored, and every write syncs its own file.
 
 use std::collections::VecDeque;

@@ -154,7 +154,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Each engine a replica builds gets a clone of its partition's hooks,
     /// so call this after [`Builder::hooks`]. A replica keeps its log in
     /// the storage's [`Storage::replica`] directories, and cannot use a
-    /// blob store yet (DX0556).
+    /// blob store yet (D357).
     pub fn group(mut self, cfg: GroupConfig, links: Arc<dyn PeerLinks>) -> Self
     where
         H: Clone,
@@ -275,7 +275,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // No record is stamped earlier than the latest time a sweep removed
         // blobs before, so that a fact stamped at or before the expiry of a
         // blob that was swept can never be decided again, whatever the
-        // clock says after a restart (DX0712).
+        // clock says after a restart (D435).
         let swept = match &blobs {
             Some(store) => store.swept().map_err(RuntimeError::Storage)?,
             None => Timestamp(0),
@@ -330,7 +330,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let reader = || engine.reader().map_err(|e| failed(e.into()));
 
             // Subscriptions that catch up share a few readers of their own,
-            // so that they never wait on a snapshot or a view (DX0304).
+            // so that they never wait on a snapshot or a view (D273).
             let catch_up = (0..CATCH_UP_READERS)
                 .map(|_| reader())
                 .collect::<Result<Vec<_>, _>>()?;
@@ -700,7 +700,7 @@ impl Health {
 ///
 /// A routing key is taken as anything that becomes a [`SmallBytes`]: one of
 /// up to [`SmallBytes::MAX_INLINE`] bytes, given as a `&str`, a `&[u8]` or
-/// an owned string, travels to its partition without an allocation (DX0103).
+/// an owned string, travels to its partition without an allocation (D248).
 pub struct Handle<A: App> {
     shared: Arc<Shared<A>>,
 }
@@ -959,7 +959,7 @@ impl<A: App> Handle<A> {
     }
 
     /// One partition's counters, read at once from what the partition last
-    /// published, without asking it (DX0801). It answers while the
+    /// published, without asking it (D448). It answers while the
     /// partition's queue is full, while its engine is full, and after it has
     /// stopped or the runtime has shut down. `None` for a partition that
     /// does not exist.

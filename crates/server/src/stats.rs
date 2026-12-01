@@ -1,5 +1,5 @@
 //! What each edge thread counts, published for `/metrics` and
-//! [`Server::edge_stats`](crate::Server::edge_stats) (DX0805).
+//! [`Server::edge_stats`](crate::Server::edge_stats) (D452).
 //!
 //! An edge counts in plain integers as it works. At the end of each turn of
 //! its loop it publishes what has changed into a block of atomics of its
@@ -98,7 +98,7 @@ impl EdgeCounts {
 
     /// Counts what the gateway routed between `before` and `after`, both
     /// taken around one call into the carrier of a connection labelled
-    /// `label` (DX0806). What a WebSocket sent counts for `ws`, the rest for
+    /// `label` (D453). What a WebSocket sent counts for `ws`, the rest for
     /// the connection's own protocol, so the counts of every label add up
     /// to the gateway's `routed`.
     ///

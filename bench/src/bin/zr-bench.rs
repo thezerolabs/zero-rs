@@ -22,12 +22,12 @@
 //! options after it say how the log is written. By default: with io_uring
 //! on Linux (`--uring off`: a helper thread per file), on rings set up for
 //! one thread with deferred task running (`--ring plain`: set up as they
-//! were before there was a choice, DX0605), through the page cache
-//! (`--direct-io on`: past it, DX0604), and with a full flush of its own
+//! were before there was a choice, D405), through the page cache
+//! (`--direct-io on`: past it, D404), and with a full flush of its own
 //! for each write (`--shared-flush on`: flushes shared between the
-//! partitions, on macOS, DX0607). By default a partition whose write is on
+//! partitions, on macOS, D407). By default a partition whose write is on
 //! its way sleeps in its log until the write ends or a sender rings its
-//! bell; `--bell off` has it nap, as before there were bells (DX0606).
+//! bell; `--bell off` has it nap, as before there were bells (D406).
 //!
 //! Each run ends with what the storage did and how the partitions slept,
 //! counted from the start, so that a comparison can see that its options
@@ -51,7 +51,7 @@
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
 //! the caller has sent a command to every key and gone on for half a second
-//! more. The count includes the caller's own, and it makes none (DX0107).
+//! more. The count includes the caller's own, and it makes none (D252).
 
 #![forbid(unsafe_code)]
 

@@ -38,7 +38,7 @@ pub trait Storage: Send + 'static {
     /// ([`Builder::group`](crate::Builder::group)): the directory of its
     /// log, a file per batch, the directory of its superblock, and the
     /// directory of its snapshots. They are kept apart from the partition's
-    /// log as a single node, which a replica never reads (DX0558).
+    /// log as a single node, which a replica never reads (D359).
     ///
     /// The default refuses: a storage that does not say where to keep them
     /// cannot run a group.

@@ -117,7 +117,7 @@ pub struct WireCarrier {
     /// The client has sent a `MESSAGE_BATCH`, so it reads `OUTBOUND_BATCH`.
     batching: bool,
     /// The client has sent the [`HELLO`](frame::HELLO) ping, so it reads
-    /// the refusal code `NotLeader` (DX0559).
+    /// the refusal code `NotLeader` (D360).
     reads_not_leader: bool,
     /// The frame that what is queued next may be gathered into.
     joinable: Option<Joinable>,
@@ -447,7 +447,7 @@ impl WireCarrier {
         // A frame starts the idle clock afresh: see `settle`.
         self.idle_at = None;
         // A batch is decoded whole before any of it is taken, so a batch
-        // that breaks the protocol is not taken in part (DX0202).
+        // that breaks the protocol is not taken in part (D257).
         let frame = match ClientFrame::parse_with(frame, &self.limits) {
             Ok(frame) => frame,
             Err(error) => {
@@ -461,7 +461,7 @@ impl WireCarrier {
                 credential,
                 messages,
             } => {
-                // The client reads batches from now on (DX0201).
+                // The client reads batches from now on (D256).
                 self.batching = true;
                 let mut shared = SharedCredential::new(credential);
                 for message in messages {
@@ -504,7 +504,7 @@ impl WireCarrier {
 
     /// Hands one message to the gateway, with the shared credential of the
     /// batch it came in if it came in one, and answers it if it is refused:
-    /// a message of a batch is taken as if it had come alone (DX0208).
+    /// a message of a batch is taken as if it had come alone (D263).
     /// `early` says whether it may have arrived as early data.
     fn take_message(
         &mut self,
@@ -554,7 +554,7 @@ impl WireCarrier {
     /// a refusal that says so, since the client is waiting for an answer.
     fn queue(&mut self, outbound: &Outbound) {
         // A client that has not said it reads every refusal code this
-        // version sends is sent what a client from before reads (DX0559).
+        // version sends is sent what a client from before reads (D360).
         let older = match self.reads_not_leader {
             true => None,
             false => codec::for_older_client(outbound),
@@ -578,7 +578,7 @@ impl WireCarrier {
     /// For a client that reads batches: gathers the `OUTBOUND` frame just
     /// queued at `at` into the frame queued before it, if that is right
     /// before it, not offered to the connection yet, and has room. Otherwise
-    /// the new frame is the one the next may be gathered into (DX0209).
+    /// the new frame is the one the next may be gathered into (D264).
     fn join(&mut self, at: usize) {
         if !self.batching || at >= self.out.len() {
             return;
@@ -836,8 +836,8 @@ impl Carrier for WireCarrier {
         {
             // More may be delivered before the owner drives the carrier,
             // which `next_timeout` asks for at once, and it goes out with
-            // this. What is queued is held, so it is charged (DX0204,
-            // DX0209).
+            // this. What is queued is held, so it is charged (D259,
+            // D264).
             self.charge_held(conn, gateway, now);
             return;
         }

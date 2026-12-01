@@ -44,7 +44,7 @@ pub enum ClusterRule {
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one
     /// engine on one disk, with the group's commit point for durability
-    /// (DX0544).
+    /// (D345).
     Engine(Rule),
 }
 
@@ -132,7 +132,7 @@ pub(crate) struct History {
     /// [`payload`]. Two engines can write the same records at the same
     /// position, as when both decide a command sent to one and then, with
     /// its idempotency key, to the other; their batches differ in their
-    /// view, and so in their chain hash (DX0548).
+    /// view, and so in their chain hash (D349).
     pub engine: BTreeMap<(u64, u64), u64>,
     pub violations: Vec<ClusterViolation>,
 }

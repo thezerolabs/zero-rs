@@ -1,4 +1,4 @@
-//! A simulated group that serves an application (DX0544): every replica
+//! A simulated group that serves an application (D345): every replica
 //! runs a member of the engine beside its core, with a standby that follows
 //! the committed log, and clients follow the primary from refusal to
 //! refusal.
@@ -438,9 +438,9 @@ impl Served {
 
     /// Replica `i`'s disk was lost: its store holds nothing any more.
     /// What it made durable before still counts towards what was made
-    /// durable on f + 1 replicas, as damage does not undo it (DX0544):
+    /// durable on f + 1 replicas, as damage does not undo it (D345):
     /// losing a disk is one of the f failures the group bears, and the
-    /// replica comes back only through its peers (DX0510, DX0574).
+    /// replica comes back only through its peers (D311, D375).
     pub(crate) fn lost_disk(&mut self, i: usize) {
         let held = std::mem::take(&mut self.held[i]);
         self.lost[i].extend(held);
@@ -787,14 +787,14 @@ impl Served {
     /// ground truth: a batch is durable on a replica once its store has
     /// synced it, its persist record and its name, until the store writes
     /// another over it or removes it. Damage done since does not undo that
-    /// it was made durable (DX0544), nor does losing the disk (DX0574).
+    /// it was made durable (D345), nor does losing the disk (D375).
     fn early(&mut self, replica: &Replica, p: Lsn) -> Option<String> {
         let base = replica.base();
         if p <= base || (p == base.next() && p > replica.head()) {
             // Released behind a durable snapshot after the group committed
             // it, or the first position of a log that holds nothing after
             // its snapshot yet, which a subscription that lagged is told
-            // of: nothing it rests on is the replica's to lose (DX0574).
+            // of: nothing it rests on is the replica's to lose (D375).
             return None;
         }
         let Some(b) = replica.batch_holding(p) else {

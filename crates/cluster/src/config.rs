@@ -11,7 +11,7 @@ pub const MAX_REPLICAS: u16 = 15;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QueryMode {
     /// The primary sends a round of heartbeats after the read arrives and
-    /// answers once f backups have answered it (DX0517). Safe however the
+    /// answers once f backups have answered it (D318). Safe however the
     /// clocks drift, at the cost of a round trip per read.
     #[default]
     Quorum,
@@ -73,7 +73,7 @@ pub struct Config {
     /// The most batches the log may hold. The log is released behind the
     /// snapshots of the replica's standby, so a group that keeps snapshots
     /// stays below it; while the log is full, the primary refuses appends
-    /// (DX0519).
+    /// (D320).
     pub max_batches: usize,
     /// The largest batch, header included, that a replica accepts.
     pub max_batch_bytes: usize,

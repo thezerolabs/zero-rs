@@ -79,7 +79,7 @@ pub fn refusal_name(code: RefusalCode) -> &'static str {
 /// and at least one. `zr-retry-after-ms` is the hint itself. Any other
 /// refusal that carries a hint gets both fields too. `zr-leader` is the
 /// replica number of the primary, when a `NotLeader` refusal knows it
-/// (DX0504).
+/// (D305).
 pub fn refusal_response(refusal: &Refusal) -> HttpResponse {
     let mut response = error_response(
         refusal_status(refusal.code),

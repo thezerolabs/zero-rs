@@ -42,7 +42,7 @@ impl Entry {
 ///
 /// The queue of the oldest knows each entry by the insert that made it, not
 /// by its position in the log: a snapshot may hold one command twice at the
-/// same position, and then only the later insert is the entry (DX0876).
+/// same position, and then only the later insert is the entry (D479).
 pub(crate) struct IdemTable {
     map: HashMap<Scoped, Entry>,
     order: VecDeque<(u64, Scoped)>,

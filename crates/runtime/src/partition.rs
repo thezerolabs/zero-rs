@@ -40,7 +40,7 @@ pub(crate) struct Partition<A: App, H: Hooks<A>> {
     /// disk, since the engine was last idle. Then more are likely to come
     /// in, and the thread waits where their senders can wake it.
     arriving: bool,
-    /// The engine's counters as last published (DX0801).
+    /// The engine's counters as last published (D448).
     published: EngineStats,
 }
 
@@ -75,7 +75,7 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
     }
 
     /// Publishes the engine's counters for other threads, if they have
-    /// changed since they were last published (DX0801).
+    /// changed since they were last published (D448).
     fn publish(&mut self) {
         let stats = self.engine.stats();
         if stats != self.published {
@@ -132,10 +132,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // a sender can end the wait, for a moment at most where not.
             let at_rest = self.engine.is_idle();
             // A batch held back for more commands waits for a sender, or
-            // for the time it may wait, which the timers include (DX0619).
+            // for the time it may wait, which the timers include (D419).
             let gathering = self.engine.is_gathering();
             // A log that waits where this thread's bell reaches it ends the
-            // wait when its write is done or when a sender rings (DX0606).
+            // wait when its write is done or when a sender rings (D406).
             let in_ring = !at_rest && self.engine.wait_ends_on_bell();
             let wait = if at_rest || in_ring || gathering {
                 self.until_timer().min(shared.cfg.max_sleep)

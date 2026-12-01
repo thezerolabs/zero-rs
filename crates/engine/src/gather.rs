@@ -1,5 +1,5 @@
 //! Holding the next append back for more commands, when each append waits
-//! for a full flush of a device that other logs share (DX0619).
+//! for a full flush of a device that other logs share (D419).
 //!
 //! Such a flush takes about as long whatever an append carries, and most of
 //! the commands an append acknowledges come back as new ones a moment after
@@ -13,7 +13,7 @@
 use zr_core::Timestamp;
 
 /// The share of the time an append takes, smoothed, that the next one may
-/// be held back for, as a divisor: a sixteenth (DX0620).
+/// be held back for, as a divisor: a sixteenth (D420).
 const SHARE: u64 = 16;
 
 /// The longest time an append is taken to have lasted, in nanoseconds. One
@@ -35,7 +35,7 @@ pub(crate) struct Gather {
     /// How many records the last append carried.
     carried: usize,
     /// How long an append takes, in nanoseconds, smoothed as the time of a
-    /// shared full flush is (DX0613); zero until one has been timed.
+    /// shared full flush is (D413); zero until one has been timed.
     took: u64,
     /// When the wait for more commands ends, while there is one.
     until: Option<Timestamp>,

@@ -332,7 +332,7 @@ fn too_many() -> Refusal {
 }
 
 /// What the WebSockets of the handlers that share it have done, for
-/// whoever reports on them, such as a server's metrics (DX0806).
+/// whoever reports on them, such as a server's metrics (D453).
 ///
 /// A handler counts into a tally only once it has been given one, with
 /// [`GatewayHandler::with_tally`]. Each count is exact, but they are kept

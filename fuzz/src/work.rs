@@ -1,5 +1,5 @@
 //! Measuring the work one input causes, so that a target can hold it to a
-//! bound that grows with the input (DX0853).
+//! bound that grows with the input (D462).
 //!
 //! Time is no measure here: the server the targets run on is shared, and a
 //! slow moment would look like a slow input. What is counted instead does

@@ -384,7 +384,7 @@ pub struct EngineStats {
     /// Timers whose command was dropped because its record could never fit.
     pub timers_dropped: u64,
     /// Appends held back for more commands before they began, as a log
-    /// whose appends wait for a shared full flush asks (DX0619).
+    /// whose appends wait for a shared full flush asks (D419).
     pub gathers: u64,
     /// Of those, the ones that began when the wait ran out.
     pub gather_timeouts: u64,
@@ -455,7 +455,7 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     building: Records,
     /// The last position of the batch in flight.
     flying: Option<Lsn>,
-    /// When the next append begins, if the log asks for a wait (DX0619).
+    /// When the next append begins, if the log asks for a wait (D419).
     gather: Gather,
     /// Outcomes that reveal nothing that is not durable: refusals, and the
     /// replies to repeats of durable commands. They come out ahead of
@@ -724,7 +724,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Whether the batch being built is held back for more commands, as a
-    /// log whose appends wait for a shared full flush asks (DX0619). It is
+    /// log whose appends wait for a shared full flush asks (D419). It is
     /// written once it holds as many records as the last append carried,
     /// once it is full, or at [`Engine::next_timer`] at the latest. Until
     /// then the engine needs no ticks but for a new message.
@@ -1360,7 +1360,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Whether the batch being built waits for more commands before it is
-    /// written (DX0619). A batch the engine can add nothing more to does
+    /// written (D419). A batch the engine can add nothing more to does
     /// not.
     fn hold_back(&mut self) -> bool {
         let full = !self.can_accept();
@@ -1426,7 +1426,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ) -> Result<Lsn, Refusal> {
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is, and the log ends
-            // just before it (DX0875).
+            // just before it (D478).
             return Err(Refusal::new(
                 RefusalCode::Internal,
                 "the log has no position left for another record",
@@ -1572,7 +1572,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Ends a catch-up no follower has a part of, and tells its subscriber
     /// what it has to hear: nothing if it has gone, `Lagged` if it fell
     /// behind or its history is gone, and `Unsubscribed` for each
-    /// unsubscribe that waited (DX0307, DX0308).
+    /// unsubscribe that waited (D276, D277).
     fn end_catch_up(&mut self, id: u64, how: CaughtUp) {
         let Some(job) = self.jobs.remove(id) else {
             return;

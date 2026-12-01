@@ -40,7 +40,7 @@ pub struct RuntimeConfig {
     /// ends or a sender rings it. Off, the partition naps while the write
     /// is on its way and sees a sender, or the write's end, after the nap,
     /// as it did before there were bells. On by default; there are bells on
-    /// Linux only, and a log writes so only with io_uring (DX0606).
+    /// Linux only, and a log writes so only with io_uring (D406).
     pub bell: bool,
     /// Pin partition threads to processor cores, partition `i` to core
     /// `first + i`. Works on Linux only.

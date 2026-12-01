@@ -19,7 +19,7 @@ pub(crate) struct Entry {
     /// Its header, when known.
     pub header: Option<BatchHeader>,
     /// Whether the batch on disk is whole. A batch that is not is faulty:
-    /// never taken for absent (DX0514, DX0515).
+    /// never taken for absent (D315, D316).
     pub intact: bool,
     /// The number of the disk operation that last wrote it, 0 if it was
     /// found at start. It is durable once that operation has completed.

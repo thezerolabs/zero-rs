@@ -90,7 +90,7 @@ pub trait Dispatch {
     /// credential of its own is taken as [`Dispatch::submit`] takes it.
     ///
     /// The default gives the message the shared credential and calls
-    /// [`Dispatch::submit`] (DX0206).
+    /// [`Dispatch::submit`] (D261).
     fn submit_shared(
         &mut self,
         mut message: Message,

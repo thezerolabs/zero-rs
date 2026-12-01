@@ -32,7 +32,7 @@ pub(crate) struct PartFollowers<A: App> {
     restarted: Lsn,
     pub(crate) retry_at: Option<Instant>,
     /// Subscriptions catching up. They do not hold the log back: one whose
-    /// history is released before it is read lags (DX0306).
+    /// history is released before it is read lags (D275).
     catch_up: CatchUpFollower<Token<A>>,
     /// Edges given an item of a catch-up, to wake.
     touched: Vec<u32>,
@@ -111,7 +111,7 @@ impl<A: App> PartFollowers<A> {
 
     /// Starts the standby of a partition of a group again from the newest
     /// snapshot on its disk once its replica installed one from a peer: the
-    /// log may now start past where the standby got to (DX0578). Returns
+    /// log may now start past where the standby got to (D379). Returns
     /// whether it did.
     fn restart(&mut self, shared: &Shared<A>) -> Result<bool, EngineError> {
         let part = &shared.parts[self.partition as usize];
@@ -160,7 +160,7 @@ impl<A: App> PartFollowers<A> {
         ) && inbox.saved(replica.newest())
         {
             // A partition of a group learns of the snapshot, which lets its
-            // log go and which it can send a peer (DX0565).
+            // log go and which it can send a peer (D366).
             shared.parts[self.partition as usize].wake();
         }
         for at in 0..self.others.len() {
@@ -184,7 +184,7 @@ impl<A: App> PartFollowers<A> {
         };
         // In a group, a view or a sink that the log no longer reaches back
         // to, after a snapshot from a peer was installed past it, can never
-        // catch up: it holds nothing back (DX0579).
+        // catch up: it holds nothing back (D380).
         let first = self.restart.as_ref().map_or(Lsn::ZERO, |r| r.first());
         let others = self
             .others

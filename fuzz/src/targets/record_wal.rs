@@ -8,7 +8,7 @@
 //! not.
 //!
 //! The segment format, through the decoders that the log's `fuzzing`
-//! feature opens to this crate (DX0860): segment and batch headers must
+//! feature opens to this crate (D469): segment and batch headers must
 //! read as the format documents them, a segment header damaged in up to
 //! four bytes in a row must be refused, as its CRC-32C always shows such
 //! damage, and a batch the log writes must read back. A batch header that a

@@ -24,7 +24,7 @@
 //!   answer the same however their bytes are split.
 //!
 //! Every run counts its allocations and holds them to a bound that grows
-//! with the input (DX0853).
+//! with the input (D462).
 
 use bytes::Bytes;
 use zr_h2::hpack::{self, Decoder, Encoder};

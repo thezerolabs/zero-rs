@@ -1,7 +1,7 @@
 //! What a sync of a simulated directory makes durable: every change to its
 //! names since the last sync, in the order they were made, so that the
 //! durable names are the current ones, as when a sync copied them all
-//! (DX0586).
+//! (D387).
 
 use zero_rs_io::{SimClock, SimDisk};
 

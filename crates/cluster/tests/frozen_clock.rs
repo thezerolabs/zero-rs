@@ -2,7 +2,7 @@
 //! a timer. With time standing still, so that no replica's tick is ever
 //! called, a batch the primary takes is written, sent, acknowledged and
 //! committed on the messages and the disk reports alone, and a read is
-//! answered, under the quorum read barrier and under leases (DX0587).
+//! answered, under the quorum read barrier and under leases (D388).
 
 mod support;
 

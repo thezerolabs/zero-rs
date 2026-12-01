@@ -8,7 +8,7 @@
 //! writes, and writes one form for each value. Values built from the input
 //! must survive an encoding and a decoding unchanged. Every run counts its
 //! allocations and holds them to a bound that grows with the input
-//! (DX0853).
+//! (D462).
 
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal};

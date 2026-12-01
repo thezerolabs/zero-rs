@@ -25,7 +25,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`RefusalCode::NotLeader`], naming the primary when it knows it. A group
 /// client sends each request to the node that last answered, and when it is
 /// refused so, sends it once more, to the node named: one hop, never more
-/// (DX0560). Any other reply, and a `NotLeader` that names no other node, is
+/// (D361). Any other reply, and a `NotLeader` that names no other node, is
 /// returned as it came. The partitions of a group may have their primaries
 /// on different nodes; the client takes each request where the last one was
 /// decided, and lets the refusals steer it.
