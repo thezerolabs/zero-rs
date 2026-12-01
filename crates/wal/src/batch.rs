@@ -1,0 +1,203 @@
+//! Batches of format 2 on their own, outside any segment.
+//!
+//! The replicated cluster moves batches between replicas as the bytes the
+//! log stores, and checks each one against the chain before it keeps it. A
+//! batch here is exactly what a segment holds: the 48-byte header described
+//! in the crate's documentation, then the body.
+
+use std::fmt;
+
+use zr_base::batch_chain_hash;
+use zr_core::{Lsn, Records};
+
+use crate::format::{self, FRAME_HEADER, Format, Peek};
+
+/// The size of the header of a batch.
+pub const BATCH_HEADER: usize = FRAME_HEADER;
+
+/// What the header of a batch says.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BatchHeader {
+    /// The position of the first record.
+    pub first: Lsn,
+    /// How many records the batch holds, at least one.
+    pub count: u32,
+    /// The view the batch was written in.
+    pub view: u64,
+    /// The chain hash of the batch before it, or 0 for the first batch.
+    pub parent: u64,
+    /// The length of the body in bytes.
+    pub body_len: u32,
+    /// The CRC-32C of the body.
+    pub body_crc: u32,
+}
+
+impl BatchHeader {
+    /// The position of the last record.
+    pub fn last(&self) -> Lsn {
+        Lsn(self.first.0 + u64::from(self.count) - 1)
+    }
+
+    /// The chain hash of the batch: [`zr_base::batch_chain_hash`] of its
+    /// parent, view, first position, count and body checksum.
+    pub fn hash(&self) -> u64 {
+        batch_chain_hash(
+            self.parent,
+            self.view,
+            self.first.0,
+            self.count,
+            self.body_crc,
+        )
+    }
+
+    /// The size of the whole batch, header and body, in bytes.
+    pub fn len(&self) -> usize {
+        BATCH_HEADER + self.body_len as usize
+    }
+
+    /// Never true: a batch has a header. Here for the lint that wants it
+    /// beside [`BatchHeader::len`].
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+/// Why bytes are not a batch.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BatchError(pub &'static str);
+
+impl fmt::Display for BatchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for BatchError {}
+
+/// Appends one batch holding `records`, the first of which is at `first`,
+/// written in `view` after the batch whose chain hash is `parent`. Returns
+/// the chain hash of the new batch.
+pub fn encode_batch(
+    out: &mut Vec<u8>,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    records: &Records,
+) -> u64 {
+    format::encode_frame(out, first, view, parent, records)
+}
+
+/// The size of the batch that would hold `records`.
+pub fn batch_len(records: &Records) -> usize {
+    format::frame_len(records)
+}
+
+/// Reads the header at the start of `bytes`: its magic, its checksum and
+/// the rules of the format. The body is not looked at.
+pub fn decode_batch_header(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
+    if bytes.len() < BATCH_HEADER {
+        return Err(BatchError("shorter than a batch header"));
+    }
+    let h = match format::peek_frame(&bytes[..BATCH_HEADER], Format::V2) {
+        Peek::Header(h) => h,
+        Peek::End => return Err(BatchError("zeros where a batch header would be")),
+        Peek::Bad(why) | Peek::Wrong(why) => return Err(BatchError(why)),
+    };
+    if h.first.0 == 0 {
+        return Err(BatchError("batch at position 0"));
+    }
+    if h.first.0.checked_add(u64::from(h.count)).is_none() {
+        return Err(BatchError("batch runs past the last position"));
+    }
+    Ok(BatchHeader {
+        first: h.first,
+        count: h.count,
+        view: h.view,
+        parent: h.parent,
+        body_len: h.body_len,
+        body_crc: h.body_crc,
+    })
+}
+
+/// Checks a whole batch: its header, and that the body after it is exactly
+/// as long as the header says, passes its checksum and holds the number of
+/// records the header says. Returns the header.
+pub fn check_batch(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
+    let h = decode_batch_header(bytes)?;
+    if bytes.len() != h.len() {
+        return Err(BatchError("batch is not as long as its header says"));
+    }
+    let body = &bytes[BATCH_HEADER..];
+    if zr_base::crc32c(body) != h.body_crc {
+        return Err(BatchError("batch body fails its checksum"));
+    }
+    if !format::check_body(body, h.count) {
+        return Err(BatchError("batch body does not hold its records"));
+    }
+    Ok(h)
+}
+
+/// The records of a batch that passed [`check_batch`], in order.
+pub fn batch_records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut body = bytes.get(BATCH_HEADER..).unwrap_or(&[]);
+    std::iter::from_fn(move || {
+        if body.len() < 4 {
+            return None;
+        }
+        let len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        let record = body.get(4..4 + len)?;
+        body = &body[4 + len..];
+        Some(record)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn records(payloads: &[&[u8]]) -> Records {
+        let mut r = Records::new();
+        for p in payloads {
+            r.push(p);
+        }
+        r
+    }
+
+    #[test]
+    fn a_batch_reads_back_as_it_was_written() {
+        let r = records(&[b"one", b"", b"three"]);
+        let mut out = Vec::new();
+        let hash = encode_batch(&mut out, Lsn(7), 3, 0xabc, &r);
+        assert_eq!(out.len(), batch_len(&r));
+        let h = check_batch(&out).unwrap();
+        assert_eq!(h.first, Lsn(7));
+        assert_eq!(h.count, 3);
+        assert_eq!(h.last(), Lsn(9));
+        assert_eq!(h.view, 3);
+        assert_eq!(h.parent, 0xabc);
+        assert_eq!(h.hash(), hash);
+        assert_eq!(h.len(), out.len());
+        assert_eq!(decode_batch_header(&out).unwrap(), h);
+        let read: Vec<&[u8]> = batch_records(&out).collect();
+        assert_eq!(read, [b"one".as_slice(), b"", b"three"]);
+    }
+
+    #[test]
+    fn every_damaged_byte_and_every_cut_is_caught() {
+        let r = records(&[b"payload", b"more"]);
+        let mut out = Vec::new();
+        encode_batch(&mut out, Lsn(1), 0, 0, &r);
+        for at in 0..out.len() {
+            let mut bad = out.clone();
+            bad[at] ^= 0x10;
+            assert!(check_batch(&bad).is_err(), "byte {at}");
+        }
+        for cut in 0..out.len() {
+            assert!(check_batch(&out[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut long = out.clone();
+        long.push(0);
+        assert!(check_batch(&long).is_err());
+        assert!(check_batch(&[0; BATCH_HEADER]).is_err());
+    }
+}

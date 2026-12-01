@@ -369,3 +369,30 @@ fn no_crash_and_no_failed_write_or_sync_loses_the_last_generation_given_out() {
         assert!(total.went_back > 0, "no failed write was found lost");
     }
 }
+
+#[test]
+fn an_open_says_whether_a_copy_was_not_whole() {
+    let disk = sim(9);
+    let mut sb = open(&disk).unwrap();
+    // A new superblock's second copy is zeros.
+    assert!(sb.damaged_copy());
+    sb.write(&state(1)).unwrap();
+    drop(sb);
+    let mut sb = open(&disk).unwrap();
+    assert!(!sb.damaged_copy());
+    sb.write(&state(2)).unwrap();
+    drop(sb);
+    // Damage to the newer copy gives the older generation, and says so.
+    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 40, 0x04));
+    let mut sb = open(&disk).unwrap();
+    assert_eq!(held(&sb), (1, state(1)));
+    assert!(sb.damaged_copy());
+    // So does damage to the older copy, though the newer one is taken.
+    sb.write(&state(3)).unwrap();
+    drop(sb);
+    assert!(!open(&disk).unwrap().damaged_copy());
+    assert!(disk.corrupt(DIR, SUPERBLOCK_NAME, 512 + 40, 0x04));
+    let sb = open(&disk).unwrap();
+    assert_eq!(held(&sb), (2, state(3)));
+    assert!(sb.damaged_copy());
+}

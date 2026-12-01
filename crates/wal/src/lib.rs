@@ -159,11 +159,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod batch;
 mod format;
 mod reader;
 mod superblock;
 mod wal;
 
+pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{SUPERBLOCK_NAME, Superblock, SuperblockState};
 pub use wal::{Wal, WalConfig};

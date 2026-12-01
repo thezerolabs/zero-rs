@@ -147,6 +147,8 @@ pub struct Superblock {
     file: Box<dyn File>,
     generation: u64,
     state: SuperblockState,
+    /// One of the two copies was not whole when the superblock was opened.
+    damaged_copy: bool,
     /// A write or a sync failed: nothing more is written.
     stopped: bool,
 }
@@ -182,12 +184,16 @@ impl Superblock {
             }
             got += n;
         }
-        let (generation, state) = [0, 1]
+        let copies: Vec<(u64, SuperblockState)> = [0, 1]
             .into_iter()
             .filter_map(|slot| {
                 let at = slot as usize * COPY;
                 decode(&bytes[at..at + COPY], slot)
             })
+            .collect();
+        let damaged_copy = copies.len() < 2;
+        let (generation, state) = copies
+            .into_iter()
             .max_by_key(|(generation, _)| *generation)
             .ok_or_else(|| corrupt("both copies of the superblock are damaged"))?;
         let at = (generation % 2) as usize * COPY;
@@ -197,8 +203,20 @@ impl Superblock {
             file,
             generation,
             state,
+            damaged_copy,
             stopped: false,
         })
+    }
+
+    /// Whether one of the two copies was not whole when the superblock was
+    /// opened. A new superblock, whose second copy is zeros, says yes.
+    ///
+    /// The copy that was not whole may be a write that a crash cut short, or
+    /// a newer generation damaged since, and the two cannot be told apart
+    /// (DX0410). A replica of the replicated cluster does not trust a state
+    /// that may be older than the last it acted on (DX0509).
+    pub fn damaged_copy(&self) -> bool {
+        self.damaged_copy
     }
 
     /// The generation of the state held: 0 for a superblock that was never
