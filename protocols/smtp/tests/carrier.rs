@@ -1133,6 +1133,25 @@ fn the_content_that_has_arrived_is_charged_and_answered_452_past_the_budget() {
 }
 
 #[test]
+fn the_content_is_no_longer_charged_to_the_connection_once_the_gateway_has_it_to_store() {
+    let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+    h.gateway.budget = Budget::new(1 << 20);
+    let before = h.gateway.budget.used();
+    h.write(&[b'x'; 4096]);
+    h.write(b"\r\n");
+    assert!(h.gateway.budget.used() >= before + 4096);
+    h.write(b".\r\n");
+    // The gateway has the content and has not yet said that it is stored.
+    // From here it is the blob workers' queue that has to bound it.
+    assert_eq!(h.gateway.stored.len(), 1);
+    assert_eq!(h.read(), "");
+    assert_eq!(h.gateway.budget.used(), before);
+    h.settle(accepted());
+    assert_eq!(h.read(), ACCEPTED);
+    assert_eq!(h.gateway.budget.used(), before);
+}
+
+#[test]
 fn a_message_over_the_limit_is_answered_552() {
     let mut h = Harness::in_data(
         SmtpConfig {

@@ -1452,6 +1452,59 @@ fn a_large_blob_being_stored_does_not_hold_up_a_small_load() {
     load_while_a_large_blob_is_stored(Box::new(store), "in files");
 }
 
+#[test]
+fn one_byte_more_than_may_wait_for_the_blob_workers_is_refused_and_not_queued() {
+    let gate = Arc::new(WriteGate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 1;
+            cfg.max_blob = 2 << 20;
+        })
+        .start()
+        .unwrap();
+    let handle = runtime.handle();
+    // The watchdog opens the gate in the end, so that a blob that is queued
+    // where it should be refused fails this test instead of hanging.
+    let watchdog = gate.open_after(Duration::from_secs(10));
+    // The one worker takes the first blob and is held at the gate with it.
+    let first = handle.store_blob(vec![1u8; 2 << 20]);
+    let deadline = Instant::now() + LONG;
+    while gate.held.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the first blob never reached the store"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // With one worker and blobs of up to 2 MiB, 2 MiB may wait. What the
+    // worker has taken no longer waits, so these two fill the queue to the
+    // byte.
+    let second = handle.store_blob(vec![2u8; (2 << 20) - 1]);
+    let third = handle.store_blob(Bytes::from_static(b"3"));
+    // One byte more is refused at once.
+    let fourth = handle
+        .store_blob(Bytes::from_static(b"4"))
+        .wait_timeout(Duration::from_secs(2));
+    gate.open();
+    let Ok(fourth) = fourth else {
+        panic!("a blob of one byte was queued behind 2 MiB that waited, where 2 MiB may wait");
+    };
+    assert_eq!(fourth.unwrap_err().code, RefusalCode::Overloaded);
+    assert_eq!(first.wait().unwrap().len, 2 << 20);
+    assert_eq!(second.wait().unwrap().len, (2 << 20) - 1);
+    assert_eq!(third.wait().unwrap().len, 1);
+    // Once the worker has taken them, the queue has all its room again.
+    let fifth = handle.store_blob(vec![5u8; 2 << 20]);
+    assert_eq!(fifth.wait().unwrap().len, 2 << 20);
+    watchdog.join().unwrap();
+    runtime.shutdown();
+}
+
 /// A blob store that counts the handles onto it: those given, and those not
 /// yet dropped.
 struct Counted {
