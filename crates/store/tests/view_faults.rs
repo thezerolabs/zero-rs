@@ -147,6 +147,28 @@ struct Tally {
     generations: u64,
     kinds: BTreeSet<String>,
     kinds_in_later_rounds: BTreeSet<String>,
+    /// Compactions spread over several commits that began, and that ended.
+    spread_begun: u64,
+    spread_ended: u64,
+    /// Stores opened on a base file of version 2.
+    bases_of_parts_opened: u64,
+    /// Crashes in a commit that found such a compaction under way, and the
+    /// kinds of step they fell on.
+    crashes_while_compacting: u64,
+    kinds_while_compacting: BTreeSet<String>,
+    /// How often the store opened as the generation it was at after such a
+    /// crash, and how often as the next one.
+    opened_old_after: u64,
+    opened_new_after: u64,
+}
+
+/// The format version of the newest base file on `disk`, if it has one.
+fn newest_base_version(disk: &SimDisk) -> Option<u32> {
+    let names = disk.dir(DIR).list().expect("list");
+    let bases = names.into_iter().filter(|name| name.ends_with(".base"));
+    let newest = bases.max()?;
+    let bytes = disk.read_file(DIR, &newest).expect("read");
+    Some(le_u32(&bytes, 4))
 }
 
 /// Runs the scenario of `seed`: rounds of opening the store and committing
@@ -157,15 +179,29 @@ fn crash_run(
     seed: u64,
     crashes: &[u64],
     rounds: usize,
+    tally: Option<&mut Tally>,
+) -> Vec<StepKind> {
+    crash_run_with(seed, config_of(seed), crashes, rounds, tally)
+}
+
+/// [`crash_run`] with the settings given.
+fn crash_run_with(
+    seed: u64,
+    config: ViewConfig,
+    crashes: &[u64],
+    rounds: usize,
     mut tally: Option<&mut Tally>,
 ) -> Vec<StepKind> {
     let disk = disk(seed);
-    let config = config_of(seed);
+    // The generation of the store when a crash fell in a commit that found
+    // a compaction spread over commits under way, until it is opened again.
+    let mut compacting_at_crash: Option<u64> = None;
     let mut acked = Model::default();
     let mut in_doubt: Option<Model> = None;
     let mut trace = Vec::new();
     for round in 0..rounds {
         let what = format!("seed {seed}, round {round}");
+        let mut crashed_compacting = false;
         let mut rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(round as u64));
         let steps = match crashes.get(round) {
             Some(&at) => {
@@ -195,11 +231,35 @@ fn crash_run(
                     } else if had_doubt {
                         tally.in_doubt_lost += 1;
                     }
+                    if newest_base_version(&disk) == Some(2) {
+                        tally.bases_of_parts_opened += 1;
+                    }
+                    match compacting_at_crash {
+                        Some(then) if store.generation() > then => tally.opened_new_after += 1,
+                        Some(_) => tally.opened_old_after += 1,
+                        None => {}
+                    }
                 }
+                compacting_at_crash = None;
                 for _ in 0..COMMITS_PER_ROUND {
                     let (batch, checkpoint) = next_batch(&mut rng, &acked);
+                    let compacting = store.is_compacting();
+                    let generation = store.generation();
                     match store.commit(&batch, Lsn(checkpoint)) {
-                        Ok(()) => acked.apply(&batch, checkpoint),
+                        Ok(()) => {
+                            acked.apply(&batch, checkpoint);
+                            if compacting && !store.is_compacting() {
+                                assert_eq!(store.generation(), generation + 1, "{what}");
+                            }
+                            if let Some(tally) = tally.as_deref_mut() {
+                                if !compacting && store.is_compacting() {
+                                    tally.spread_begun += 1;
+                                }
+                                if compacting && !store.is_compacting() {
+                                    tally.spread_ended += 1;
+                                }
+                            }
+                        }
                         Err(e) => {
                             assert!(
                                 steps.crashed(),
@@ -208,6 +268,10 @@ fn crash_run(
                             let mut next = acked.clone();
                             next.apply(&batch, checkpoint);
                             in_doubt = Some(next);
+                            if compacting {
+                                compacting_at_crash = Some(generation);
+                                crashed_compacting = true;
+                            }
                             break;
                         }
                     }
@@ -230,6 +294,10 @@ fn crash_run(
                 tally.crashes += 1;
                 if round > 0 {
                     tally.kinds_in_later_rounds.insert(kind.clone());
+                }
+                if crashed_compacting {
+                    tally.crashes_while_compacting += 1;
+                    tally.kinds_while_compacting.insert(kind.clone());
                 }
                 tally.kinds.insert(kind);
             }
@@ -380,14 +448,27 @@ struct FaultRun {
     doubt_differs: bool,
     /// Whether the batch in doubt was there when the store was opened again.
     in_doubt_kept: bool,
+    /// Whether the commit that failed found a compaction spread over
+    /// commits under way.
+    failed_while_compacting: bool,
 }
 
 /// Commits a series of batches with `fault` injected at step `at`, or with
 /// no fault when `at` is `None`.
 fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> FaultRun {
+    fault_run_with(seed, config_of(seed), fault, at, aftermath)
+}
+
+/// [`fault_run`] with the settings given.
+fn fault_run_with(
+    seed: u64,
+    config: ViewConfig,
+    fault: Fault,
+    at: Option<u64>,
+    aftermath: Aftermath,
+) -> FaultRun {
     let what = format!("seed {seed}, {fault:?} at step {at:?}, then {aftermath:?}");
     let disk = disk(seed);
-    let config = config_of(seed);
     let mut rng = Rng::new(seed ^ 0xfa17);
     let mut acked = Model::default();
     let mut in_doubt: Option<Model> = None;
@@ -409,6 +490,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
     let reached = |steps: &IoSteps| at.is_some_and(|at| steps.count() >= at);
     let mut failed = false;
     let mut commit_failed = false;
+    let mut failed_while_compacting = false;
     let mut doubt_differs = false;
     let mut open_steps = 0;
     match FileViewStore::open(steps.wrap(disk.dir(DIR)), config.clone()) {
@@ -425,12 +507,14 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
             assert!(read_back(&store) == acked, "{what}: wrong state at open");
             for _ in 0..COMMITS_PER_ROUND {
                 let (batch, checkpoint) = next_batch(&mut rng, &acked);
+                let compacting = store.is_compacting();
                 match store.commit(&batch, Lsn(checkpoint)) {
                     Ok(()) => {
                         assert!(!store.is_failed(), "{what}");
                         acked.apply(&batch, checkpoint);
                     }
                     Err(e) => {
+                        failed_while_compacting = compacting;
                         assert!(
                             reached(&steps),
                             "{what}: a commit failed before the fault: {e}"
@@ -477,6 +561,7 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
         commit_failed,
         doubt_differs,
         in_doubt_kept: false,
+        failed_while_compacting,
     };
     if at.is_none() {
         return run;
@@ -1234,7 +1319,7 @@ fn base_files_that_check_out_but_lie_are_reported() {
     );
 
     let mut version = base_file(5, 40, 2, &two);
-    version[4..8].copy_from_slice(&2u32.to_le_bytes());
+    version[4..8].copy_from_slice(&3u32.to_le_bytes());
     let crc = crc32c(&version[..44]);
     version[44..48].copy_from_slice(&crc.to_le_bytes());
     expect(version, "a version this code does not know");
@@ -1612,4 +1697,403 @@ fn a_journal_created_at_open_waits_for_its_base_file_too() {
     let store = FileViewStore::open(second.dir(DIR), compacting()).expect("open");
     assert!(read_back(&store) == found);
     assert!(second.durable_names(DIR).contains(&journal));
+}
+
+/// Settings under which a store compacts every few commits and copies only
+/// a little with each, so that most compactions take several commits.
+fn spread_config_of(seed: u64) -> ViewConfig {
+    ViewConfig {
+        compact_step_bytes: [0, 200, 1500][((seed / 9) % 3) as usize],
+        ..config_of(seed)
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_compaction_spread_over_commits_loses_nothing_acknowledged() {
+    let mut tally = Tally::default();
+    for seed in 0..SEEDS {
+        let config = spread_config_of(seed);
+        let mut pick = Rng::new(seed ^ 0x5eed_cafe);
+        let mut crashes = Vec::new();
+        for round in 0..ROUNDS {
+            let trace = crash_run_with(seed, config.clone(), &crashes, round + 1, None);
+            assert!(!trace.is_empty(), "seed {seed}: round {round} took no step");
+            crashes.push(1 + pick.below(trace.len() as u64));
+        }
+        crash_run_with(seed, config, &crashes, ROUNDS, Some(&mut tally));
+    }
+    println!(
+        "tally of the crash runs: {} compactions begun, {} ended, {} bases of parts opened, {} \
+         crashes while compacting on {:?}, then {} opened as the old generation and {} as the \
+         new; {} in doubt survived, {} lost",
+        tally.spread_begun,
+        tally.spread_ended,
+        tally.bases_of_parts_opened,
+        tally.crashes_while_compacting,
+        tally.kinds_while_compacting,
+        tally.opened_old_after,
+        tally.opened_new_after,
+        tally.in_doubt_survived,
+        tally.in_doubt_lost
+    );
+    assert_eq!(tally.crashes, SEEDS * ROUNDS as u64);
+    assert!(
+        tally.in_doubt_survived > 0 && tally.in_doubt_lost > 0,
+        "batches cut short by a crash should sometimes survive ({}) and sometimes not ({})",
+        tally.in_doubt_survived,
+        tally.in_doubt_lost
+    );
+    // The runs are of no use unless compactions of this kind began, ended,
+    // left base files that were opened later, and were cut short by crashes
+    // at every kind of step they take.
+    assert!(
+        tally.spread_begun >= SEEDS && tally.spread_ended >= SEEDS / 3,
+        "{} compactions spread over commits began and {} ended",
+        tally.spread_begun,
+        tally.spread_ended
+    );
+    assert!(
+        tally.bases_of_parts_opened >= SEEDS / 3,
+        "only {} stores opened on a base file of parts",
+        tally.bases_of_parts_opened
+    );
+    assert!(
+        tally.crashes_while_compacting >= SEEDS / 3,
+        "only {} crashes fell in a compaction spread over commits",
+        tally.crashes_while_compacting
+    );
+    assert!(
+        tally.opened_old_after > 0 && tally.opened_new_after > 0,
+        "after a crash in such a compaction the store opened {} times as the generation it \
+         was at and {} times as the next",
+        tally.opened_old_after,
+        tally.opened_new_after
+    );
+    for kind in ["Write", "FileSync", "Rename", "DirSync"] {
+        assert!(
+            tally.kinds_while_compacting.contains(kind),
+            "no crash in such a compaction fell on a step of kind {kind}: {:?}",
+            tally.kinds_while_compacting
+        );
+    }
+}
+
+#[test]
+fn a_fault_in_a_compaction_spread_over_commits_stops_the_store_and_loses_nothing_acknowledged() {
+    for fault in [Fault::Sync, Fault::Write, Fault::Step] {
+        let mut failed_commits = 0;
+        let mut while_compacting = 0;
+        for seed in 0..SEEDS {
+            let config = spread_config_of(seed);
+            let dry = fault_run_with(seed, config.clone(), fault, None, Aftermath::Crash);
+            let in_commits = candidates(fault, &dry.trace, dry.open_steps);
+            assert!(
+                !in_commits.is_empty(),
+                "seed {seed}: nowhere to inject {fault:?}"
+            );
+            let mut pick = Rng::new(seed ^ 0x0bad_5eed);
+            for aftermath in [
+                Aftermath::Crash,
+                Aftermath::Reopen,
+                Aftermath::ReopenThenCrash,
+            ] {
+                let at = in_commits[pick.below(in_commits.len() as u64) as usize];
+                let run = fault_run_with(seed, config.clone(), fault, Some(at), aftermath);
+                if run.commit_failed {
+                    failed_commits += 1;
+                }
+                if run.failed_while_compacting {
+                    while_compacting += 1;
+                }
+            }
+        }
+        println!(
+            "tally of the fault runs: {fault:?}: {failed_commits} commits failed, \
+             {while_compacting} of them in a compaction spread over commits"
+        );
+        assert!(
+            while_compacting >= SEEDS / 3,
+            "{fault:?}: only {while_compacting} faults fell in a compaction spread over commits"
+        );
+    }
+}
+
+/// A part of a base file of version 2: a payload with its length before it.
+fn part(payload: &[u8]) -> Vec<u8> {
+    let mut part = (payload.len() as u32).to_le_bytes().to_vec();
+    part.extend_from_slice(payload);
+    part
+}
+
+/// The payload of a record with one delete.
+fn delete_payload(checkpoint: u64, key: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&checkpoint.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    payload.extend_from_slice(key);
+    payload
+}
+
+/// A base file of version 2 as the format describes it, for building one
+/// by hand: `count` is the number of parts the header claims.
+fn base_of_parts(generation: u64, checkpoint: u64, count: u64, body: &[u8]) -> Vec<u8> {
+    let mut file = base_file(generation, checkpoint, count, body);
+    file[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let crc = crc32c(&file[..44]);
+    file[44..48].copy_from_slice(&crc.to_le_bytes());
+    file
+}
+
+#[test]
+fn a_base_file_of_parts_built_by_hand_is_read_like_the_stores_own() {
+    // Entries copied, a batch that was committed meanwhile, more entries
+    // copied, and a batch that deletes one of the first.
+    let mut body = part(&payload(3, b"a", b"1"));
+    body.extend(part(&payload(3, b"b", b"2")));
+    body.extend(part(&payload(7, b"a", b"one")));
+    body.extend(part(&payload(7, b"c", b"3")));
+    body.extend(part(&delete_payload(8, b"b")));
+    body.extend(part(&payload(8, b"d", b"")));
+    let base = base_of_parts(5, 8, 6, &body);
+    let store = open_over(&[(BASE_5, &base), (JOURNAL_5, &empty_journal(5))]).expect("open");
+    assert_eq!(store.generation(), 5);
+    assert_eq!(store.checkpoint(), Lsn(8));
+    assert_eq!(store.get(b"a").expect("get"), Some(b"one".to_vec()));
+    assert_eq!(store.get(b"b").expect("get"), None);
+    assert_eq!(store.get(b"c").expect("get"), Some(b"3".to_vec()));
+    assert_eq!(store.get(b"d").expect("get"), Some(Vec::new()));
+    assert_eq!(store.len(), 3);
+    assert_eq!(store.live_bytes(), (8 + 1 + 3) + (8 + 1 + 1) + (8 + 1));
+
+    // The journal of the generation is replayed on top of the parts.
+    let mut journal = empty_journal(5);
+    journal.extend(record(5, 20, &payload(9, b"c", b"three")));
+    let store = open_over(&[(BASE_5, &base), (JOURNAL_5, &journal)]).expect("open");
+    assert_eq!(store.checkpoint(), Lsn(9));
+    assert_eq!(store.get(b"c").expect("get"), Some(b"three".to_vec()));
+
+    // No part at all is a view with nothing in it, at checkpoint zero.
+    let empty = base_of_parts(5, 0, 0, &[]);
+    let store = open_over(&[(BASE_5, &empty), (JOURNAL_5, &empty_journal(5))]).expect("open");
+    assert_eq!(store.checkpoint(), Lsn(0));
+    assert_eq!(store.len(), 0);
+}
+
+#[test]
+fn base_files_of_parts_that_check_out_but_lie_are_reported() {
+    let journal = empty_journal(5);
+    let expect =
+        |base: Vec<u8>, what: &str| match open_over(&[(BASE_5, &base), (JOURNAL_5, &journal)]) {
+            Err(StoreError::Corrupt(_)) => {}
+            Err(e) => panic!("{what}: expected corruption to be reported, got: {e}"),
+            Ok(_) => panic!("{what}: expected corruption to be reported, but the store opened"),
+        };
+    let mut two = part(&payload(40, b"a", b"1"));
+    two.extend(part(&payload(40, b"b", b"2")));
+
+    expect(
+        base_of_parts(5, 40, u64::MAX, &two),
+        "a count of parts beyond the file",
+    );
+    expect(base_of_parts(5, 40, 3, &two), "a count one too high");
+    expect(base_of_parts(5, 40, 1, &two), "a count one too low");
+    expect(
+        base_of_parts(5, 40, 0, &two),
+        "a count of zero over two parts",
+    );
+    expect(
+        base_of_parts(6, 40, 2, &two),
+        "a generation that is not the one in the name",
+    );
+    expect(
+        base_of_parts(5, 41, 2, &two),
+        "a checkpoint after the one the parts end at",
+    );
+    expect(
+        base_of_parts(5, 39, 2, &two),
+        "a checkpoint before the one the parts end at",
+    );
+    expect(
+        base_of_parts(5, 40, 0, &[]),
+        "a checkpoint and no part to end at it",
+    );
+
+    let mut back = part(&payload(40, b"a", b"1"));
+    back.extend(part(&payload(39, b"b", b"2")));
+    expect(
+        base_of_parts(5, 39, 2, &back),
+        "a part that moves the checkpoint back",
+    );
+
+    let mut long = part(&payload(40, b"a", b"1"));
+    long[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    expect(
+        base_of_parts(5, 40, 1, &long),
+        "a part longer than the file",
+    );
+    let mut longer = part(&payload(40, b"a", b"1"));
+    let claimed = le_u32(&longer, 0) + 1;
+    longer[0..4].copy_from_slice(&claimed.to_le_bytes());
+    expect(
+        base_of_parts(5, 40, 1, &longer),
+        "a part one byte longer than the file",
+    );
+    let mut shorter = part(&payload(40, b"a", b"1"));
+    let claimed = le_u32(&shorter, 0) - 1;
+    shorter[0..4].copy_from_slice(&claimed.to_le_bytes());
+    expect(
+        base_of_parts(5, 40, 1, &shorter),
+        "a part one byte shorter than its put",
+    );
+    expect(
+        base_of_parts(5, 40, 1, &part(&40u64.to_le_bytes())),
+        "a part too short for its counts",
+    );
+    expect(
+        base_of_parts(5, 40, 1, &[0, 0]),
+        "a part cut off inside its length",
+    );
+
+    let mut puts = payload(40, b"a", b"1");
+    puts[8..12].copy_from_slice(&2u32.to_le_bytes());
+    expect(
+        base_of_parts(5, 40, 1, &part(&puts)),
+        "a part that counts more puts than it holds",
+    );
+    let mut long_key = payload(40, b"a", b"1");
+    long_key[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+    expect(
+        base_of_parts(5, 40, 1, &part(&long_key)),
+        "a put with a key longer than its part",
+    );
+    let mut trailing = payload(40, b"a", b"1");
+    trailing.push(0);
+    expect(
+        base_of_parts(5, 40, 1, &part(&trailing)),
+        "a part with a byte after its last put",
+    );
+
+    // What a base file of version 1 holds, under version 2.
+    let mut entries = entry(b"a", b"1");
+    entries.extend(entry(b"b", b"2"));
+    expect(
+        base_of_parts(5, 40, 2, &entries),
+        "entries where parts should be, counted as entries",
+    );
+    expect(
+        base_of_parts(5, 40, 1, &entries),
+        "entries where parts should be, counted as one part",
+    );
+    // And parts under version 1.
+    expect(base_file(5, 40, 2, &two), "parts where entries should be");
+}
+
+/// The files of a small store whose base file a compaction spread over
+/// commits wrote, with a record in the journal after it, and what the store
+/// holds.
+fn template_of_parts() -> (Template, Model) {
+    let disk = disk(7);
+    let dir = disk.dir("template");
+    let mut model = Model::default();
+    let mut store = FileViewStore::open(dir.clone(), quiet()).expect("open");
+    let mut batch = ViewBatch::new();
+    batch.put("base/a", "first value");
+    batch.put("base/b", vec![b'b'; 70]);
+    batch.put("base/c", "");
+    batch.put("user/1", "to be replaced");
+    for n in 1..=4 {
+        batch.put(format!("item/{n}"), vec![b'i'; 30]);
+    }
+    store.commit(&batch, Lsn(3)).expect("commit");
+    model.apply(&batch, 3);
+    drop(store);
+
+    // A step of ten bytes: each commit copies about two entries.
+    let spread = ViewConfig {
+        compact_min_bytes: 1,
+        compact_ratio: 0,
+        compact_step_bytes: 10,
+        ..ViewConfig::default()
+    };
+    let mut store = FileViewStore::open(dir.clone(), spread).expect("open again");
+    let mut commits = 0;
+    while store.generation() == 0 {
+        commits += 1;
+        let mut batch = ViewBatch::new();
+        match commits {
+            1 => batch.put("user/1", "replaced"),
+            2 => batch.delete("base/c"),
+            _ => batch.put("user/2", vec![commits as u8; 9]),
+        }
+        let checkpoint = model.checkpoint + 3;
+        store.commit(&batch, Lsn(checkpoint)).expect("commit");
+        model.apply(&batch, checkpoint);
+    }
+    assert!(
+        commits >= 3,
+        "the compaction took {commits} commits, too few to hold a batch"
+    );
+    drop(store);
+
+    // One more record, from a store that does not begin the next compaction
+    // with it.
+    let mut store = FileViewStore::open(dir.clone(), quiet()).expect("open a third time");
+    let mut batch = ViewBatch::new();
+    batch.put("shared", "written after the compaction");
+    let checkpoint = model.checkpoint + 3;
+    store.commit(&batch, Lsn(checkpoint)).expect("commit");
+    model.apply(&batch, checkpoint);
+    assert_eq!(store.generation(), 1);
+    drop(store);
+
+    let mut files = Vec::new();
+    for name in dir.list().expect("list") {
+        let bytes = disk.read_file("template", &name).expect("read");
+        files.push((name, bytes));
+    }
+    assert_eq!(files.len(), 2);
+    let template = Template {
+        files,
+        journal: format!("view-{:020}.journal", 1),
+        base: Some(format!("view-{:020}.base", 1)),
+        states: Vec::new(),
+        records: Vec::new(),
+    };
+    (template, model)
+}
+
+#[test]
+fn damage_anywhere_in_a_base_file_of_parts_is_reported() {
+    let (template, model) = template_of_parts();
+    let name = template.base.clone().expect("a base file");
+    let base = template.bytes(&name);
+    assert_eq!(le_u32(base, 4), 2, "the base file is of version 2");
+    assert!(
+        u64::from_le_bytes(base[24..32].try_into().expect("eight bytes")) >= 5,
+        "the base file holds parts of entries and parts of batches"
+    );
+    let store = open(&planted(&template, &name, base)).expect("open");
+    assert!(read_back(&store) == model, "the files as they were written");
+
+    for offset in 0..base.len() {
+        expect_corrupt(
+            &template,
+            &name,
+            &flipped(base, offset),
+            &format!("a flipped bit in byte {offset} of the base file"),
+        );
+    }
+    for len in [0, 1, 47, 48, 49, base.len() - 1] {
+        expect_corrupt(
+            &template,
+            &name,
+            &base[..len],
+            &format!("the base file cut to {len} bytes"),
+        );
+    }
+    let mut grown = base.to_vec();
+    grown.push(0);
+    expect_corrupt(&template, &name, &grown, "a byte after the base file");
 }

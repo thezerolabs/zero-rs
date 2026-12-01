@@ -3,7 +3,9 @@
 //! The whole view lives in a sorted map. Every committed batch is first
 //! appended to a journal file and synced; only then does the map change.
 //! When the journal has grown large compared with the live data, the map is
-//! written out whole as a new base file and a new, empty journal is started.
+//! written out as a new base file and a new, empty journal is started: in
+//! one step when the view is small, and otherwise over the commits that
+//! follow, a bounded part with each of them.
 //!
 //! # Files
 //!
@@ -17,7 +19,9 @@
 //! * `view-<G>.journal` holds the batches committed during generation `G`,
 //!   in order.
 //! * `view-<G>.base.tmp` and `view-<G>.journal.tmp` are files being written.
-//!   Each gets its final name only after it has been synced.
+//!   Each gets its final name only after it has been synced. A base file
+//!   that is written over several commits keeps its temporary name through
+//!   all of them.
 //!
 //! The store touches no other file in its directory. All numbers in the
 //! files are little-endian.
@@ -63,22 +67,33 @@
 //!
 //! # Base format
 //!
-//! A base file is a 48-byte header followed by the entries.
+//! A base file is a 48-byte header followed by the entries, in one of two
+//! forms. Version 1 holds the entries themselves, and is what a compaction
+//! done in one step writes. Version 2 holds parts, and is what a compaction
+//! spread over several commits writes. Both are read.
 //!
-//! | Bytes  | Field                                           |
-//! |--------|-------------------------------------------------|
-//! | 0..4   | magic, the ASCII letters `ZRVB`                 |
-//! | 4..8   | format version, `1`                             |
-//! | 8..16  | generation                                      |
-//! | 16..24 | checkpoint                                      |
-//! | 24..32 | number of entries                               |
-//! | 32..40 | length in bytes of everything after the header  |
-//! | 40..44 | CRC-32C of everything after the header          |
-//! | 44..48 | CRC-32C of bytes 0..44                          |
+//! | Bytes  | Field                                                  |
+//! |--------|--------------------------------------------------------|
+//! | 0..4   | magic, the ASCII letters `ZRVB`                        |
+//! | 4..8   | format version, `1` or `2`                             |
+//! | 8..16  | generation                                             |
+//! | 16..24 | checkpoint                                             |
+//! | 24..32 | number of entries (version 1) or of parts (version 2)  |
+//! | 32..40 | length in bytes of everything after the header         |
+//! | 40..44 | CRC-32C of everything after the header                 |
+//! | 44..48 | CRC-32C of bytes 0..44                                 |
 //!
-//! Each entry is the key length (4 bytes), the value length (4 bytes), the
-//! key and the value. Entries are in strictly ascending order of their keys,
-//! compared byte by byte.
+//! In version 1, each entry is the key length (4 bytes), the value length
+//! (4 bytes), the key and the value. Entries are in strictly ascending order
+//! of their keys, compared byte by byte.
+//!
+//! In version 2, each part is a length (4 bytes) followed by that many
+//! bytes, laid out as the payload of a journal record. A part holds either
+//! entries copied from the map, as puts in ascending order of their keys,
+//! or a batch that was committed while the file was being written. The
+//! entries of the file are what an empty view holds after every part has
+//! been applied to it in order, as records are replayed, and the checkpoint
+//! of the last part is the one in the header.
 //!
 //! # Committing
 //!
@@ -114,10 +129,16 @@
 //!
 //! # Compaction
 //!
-//! Before a commit appends its record, it checks the journal. If the
-//! records in it take at least `compact_min_bytes`, and at least
-//! `compact_ratio` times the size of the live entries, the store first moves
-//! to the next generation:
+//! Before a commit appends its record, it checks the journal. The journal
+//! is due for compaction when the records in it take at least
+//! `compact_min_bytes`, and at least `compact_ratio` times the size of the
+//! live entries. What the commit then does depends on that size.
+//!
+//! ## In one step
+//!
+//! If the live entries take no more than
+//! [`ViewConfig::compact_step_bytes`], the store first moves to the next
+//! generation:
 //!
 //! 1. the base file of the new generation is written under its temporary
 //!    name, synced and renamed, and the directory is synced;
@@ -130,6 +151,44 @@
 //! that the journal of a generation never has its name before the base file
 //! of that generation is durable. Nothing then depends on the order in
 //! which a file system saves changes to a directory that were not synced.
+//!
+//! ## Over several commits
+//!
+//! If the live entries take more, the commit that finds the journal due
+//! creates the base file of the next generation under its temporary name.
+//! That commit, and each one after it until the file is whole, takes the
+//! compaction a step further before it appends its record:
+//!
+//! 1. It copies the entries that follow the last one copied, in key order,
+//!    into the file, in parts of about 1 MiB, until it has copied as much
+//!    as `compact_step_bytes` and the size of its own batch together, or
+//!    until no entry is left.
+//! 2. If entries are left, it writes its own batch into the file as one
+//!    more part and syncs the file. Then it appends its record to the
+//!    journal as every commit does: the journal of the old generation takes
+//!    every batch until the compaction has ended.
+//! 3. If no entry is left, the file holds the view as it is. Its header is
+//!    written, and the store moves to the next generation as in a
+//!    compaction of one step, from the sync of the base file on. The record
+//!    of this commit is the first in the new journal.
+//!
+//! Why the file is right: the copy goes through the keys once, in order,
+//! so every key is in one part of copied entries at most, with the value
+//! the map held for it when that part was copied. A batch committed after
+//! that is in the file as a later part. Applying the parts in order
+//! therefore gives, for every key up to the last one copied, what the map
+//! holds for it now, and once no key is left that is the whole map. Where a
+//! batch touches a key the copy has not reached, the copy finds the key as
+//! the batch left it.
+//!
+//! A commit copies the size of its own batch on top of the step, so that a
+//! compaction ends whatever the batches add ahead of it: with each commit,
+//! what is left to copy shrinks by the step at least. It costs this: while
+//! a compaction is under way a commit writes its batch twice and syncs two
+//! files, and the base file is larger than the entries by the batches
+//! committed meanwhile. A compaction is never done on another thread; the
+//! store does nothing between two calls. [`FileViewStore::compact`] takes a
+//! compaction that is under way to its end in one call.
 //!
 //! # Opening
 //!
@@ -144,6 +203,12 @@
 //! files of lower generations are removed. A crash at any step of a
 //! compaction therefore opens as the old generation or as the new one, and
 //! both hold the same entries.
+//!
+//! A compaction spread over several commits that had not come to its end
+//! leaves only a temporary file. It is removed like any other, the store
+//! opens as the old generation, whose journal holds every batch, and the
+//! compaction starts again from the first key when a commit next finds the
+//! journal due.
 //!
 //! Replaying the journal stops at the first record that is incomplete or
 //! fails a checksum. If the header of any record follows it, the damage is
@@ -201,6 +266,8 @@ const BASE_MAGIC: [u8; 4] = *b"ZRVB";
 const JOURNAL_MAGIC: [u8; 4] = *b"ZRVJ";
 const RECORD_MAGIC: [u8; 4] = *b"ZRVR";
 const VERSION: u32 = 1;
+/// The version of a base file that holds parts.
+const BASE_VERSION_PARTS: u32 = 2;
 const BASE_HEADER: usize = 48;
 const JOURNAL_HEADER: usize = 20;
 const RECORD_HEADER: usize = 16;
@@ -208,7 +275,8 @@ const RECORD_HEADER: usize = 16;
 const RECORD_FIXED: usize = 16;
 /// How much of a file is read at a time while opening.
 const READ_BUFFER: usize = 256 * 1024;
-/// How much of a base file is gathered before it is written out.
+/// How much of a base file is gathered before it is written out, and so
+/// the size of a part of copied entries.
 const WRITE_BUFFER: usize = 1024 * 1024;
 
 /// Limits and compaction settings of a [`FileViewStore`].
@@ -238,6 +306,17 @@ pub struct ViewConfig {
     /// page sees the view as it was at one moment: see the module
     /// documentation. Default 64 KiB. With 0, every page is one entry.
     pub scan_page_bytes: usize,
+    /// How much of the live entries a commit copies into the next base file
+    /// while a compaction is under way, on top of the size of its own
+    /// batch, where an entry counts as 8 bytes plus its key and value. A
+    /// view whose live entries take no more than this is compacted in one
+    /// step, by the commit that finds the journal due, into a base file of
+    /// format version 1. A larger view is compacted over the commits that
+    /// follow, into a base file of format version 2: see the module
+    /// documentation. Default 1 MiB. With 0, a commit copies little more
+    /// than the size of its batch. With `u64::MAX`, every compaction is done
+    /// in one step and no base file of version 2 is written.
+    pub compact_step_bytes: u64,
 }
 
 impl Default for ViewConfig {
@@ -249,6 +328,7 @@ impl Default for ViewConfig {
             compact_min_bytes: 1024 * 1024,
             compact_ratio: 2,
             scan_page_bytes: 64 * 1024,
+            compact_step_bytes: 1024 * 1024,
         }
     }
 }
@@ -686,6 +766,29 @@ fn open_journal(
     Ok((file, end))
 }
 
+/// The header of a base file. `count` is the number of entries or of
+/// parts, as `version` has it.
+fn base_header(
+    version: u32,
+    generation: u64,
+    checkpoint: u64,
+    count: u64,
+    body_len: u64,
+    body_crc: u32,
+) -> [u8; BASE_HEADER] {
+    let mut header = [0u8; BASE_HEADER];
+    header[0..4].copy_from_slice(&BASE_MAGIC);
+    header[4..8].copy_from_slice(&version.to_le_bytes());
+    header[8..16].copy_from_slice(&generation.to_le_bytes());
+    header[16..24].copy_from_slice(&checkpoint.to_le_bytes());
+    header[24..32].copy_from_slice(&count.to_le_bytes());
+    header[32..40].copy_from_slice(&body_len.to_le_bytes());
+    header[40..44].copy_from_slice(&body_crc.to_le_bytes());
+    let header_crc = crc32c(&header[..44]);
+    header[44..48].copy_from_slice(&header_crc.to_le_bytes());
+    header
+}
+
 /// Writes the base file of `generation` from `state`, synced, under its
 /// final name. The caller syncs the directory. `buf` is scratch space.
 fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -713,20 +816,123 @@ fn write_base(dir: &dyn Dir, generation: u64, state: &State, buf: &mut Vec<u8>) 
         offset += buf.len() as u64;
         buf.clear();
     }
-    let mut header = [0u8; BASE_HEADER];
-    header[0..4].copy_from_slice(&BASE_MAGIC);
-    header[4..8].copy_from_slice(&VERSION.to_le_bytes());
-    header[8..16].copy_from_slice(&generation.to_le_bytes());
-    header[16..24].copy_from_slice(&state.checkpoint.to_le_bytes());
-    header[24..32].copy_from_slice(&(state.entries.len() as u64).to_le_bytes());
-    header[32..40].copy_from_slice(&(offset - BASE_HEADER as u64).to_le_bytes());
-    header[40..44].copy_from_slice(&crc.to_le_bytes());
-    let header_crc = crc32c(&header[..44]);
-    header[44..48].copy_from_slice(&header_crc.to_le_bytes());
+    let header = base_header(
+        VERSION,
+        generation,
+        state.checkpoint,
+        state.entries.len() as u64,
+        offset - BASE_HEADER as u64,
+        crc,
+    );
     file.write_at(0, &header)?;
     file.sync()?;
     drop(file);
     dir.rename(&temp, &name)
+}
+
+/// A compaction spread over several commits: the base file of the next
+/// generation as far as it is written, under its temporary name.
+struct Compacting {
+    file: Box<dyn File>,
+    /// The length of the file, which is where the next part goes.
+    len: u64,
+    /// The CRC-32C of the parts written.
+    crc: u32,
+    /// How many parts are written.
+    parts: u64,
+    /// The checkpoint of the last part of copied entries.
+    checkpoint: u64,
+    /// The last key copied, once one has been.
+    last: Option<Vec<u8>>,
+    /// The part being written.
+    buf: Vec<u8>,
+}
+
+impl Compacting {
+    /// Replaces the content of `buf` with a part that holds the entries of
+    /// `state` after the last one copied, in key order: entries are taken
+    /// until they come to `want` bytes, counted by [`entry_size`], and one
+    /// in any case if there is one. Returns their size and whether an entry
+    /// follows them.
+    fn gather(&mut self, state: &State, want: u64) -> io::Result<(u64, bool)> {
+        let buf = &mut self.buf;
+        buf.clear();
+        // The length of the part, and of its payload the checkpoint and the
+        // counts of puts and deletes; the length and the puts are set below.
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.extend_from_slice(&state.checkpoint.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 8]);
+        let from = match &self.last {
+            Some(key) => Bound::Excluded(&key[..]),
+            None => Bound::Unbounded,
+        };
+        let mut puts = 0u64;
+        let mut size = 0u64;
+        let mut more = false;
+        let mut end = None;
+        for (key, value) in state.entries.range::<[u8], _>((from, Bound::Unbounded)) {
+            if puts > 0 && size >= want {
+                more = true;
+                break;
+            }
+            buf.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            buf.extend_from_slice(key);
+            buf.extend_from_slice(value);
+            puts += 1;
+            size += entry_size(key.len(), value.len());
+            end = Some(key);
+        }
+        let (Ok(payload), Ok(puts)) = (u32::try_from(buf.len() - 4), u32::try_from(puts)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an entry is too large for a part of a base file",
+            ));
+        };
+        buf[0..4].copy_from_slice(&payload.to_le_bytes());
+        buf[12..16].copy_from_slice(&puts.to_le_bytes());
+        if let Some(key) = end {
+            let last = self.last.get_or_insert_with(Vec::new);
+            last.clear();
+            last.extend_from_slice(key);
+        }
+        self.checkpoint = state.checkpoint;
+        Ok((size, more))
+    }
+
+    /// Writes the part in `buf` at the end of the file.
+    fn write_part(&mut self) -> io::Result<()> {
+        self.file.write_at(self.len, &self.buf)?;
+        self.crc = crc32c_append(self.crc, &self.buf);
+        self.len += self.buf.len() as u64;
+        self.parts += 1;
+        Ok(())
+    }
+
+    /// Copies the entries of `state` that follow the last one copied into
+    /// the file, part by part, until `limit` bytes of them are copied,
+    /// counted by [`entry_size`], or none is left. A part is written in any
+    /// case, so that the file ends with the checkpoint of the moment.
+    /// Returns whether none is left.
+    ///
+    /// The map is read under the read lock a part at a time. Only the store
+    /// changes it, and the store is here, so it is the same map for every
+    /// part of one call.
+    fn copy(&mut self, state: &RwLock<State>, limit: u64) -> io::Result<bool> {
+        let mut copied = 0u64;
+        loop {
+            let want = (limit - copied).min(WRITE_BUFFER as u64);
+            let (size, more) = self.gather(&read(state), want)?;
+            self.write_part()?;
+            copied = copied.saturating_add(size);
+            if !more {
+                return Ok(true);
+            }
+            if copied >= limit {
+                return Ok(false);
+            }
+        }
+    }
 }
 
 /// Reads the base file of `generation`. Any damage is an error.
@@ -743,9 +949,10 @@ fn load_base(dir: &dyn Dir, generation: u64) -> Result<State, StoreError> {
         return Err(corrupt("the header is damaged".into()));
     }
     let version = le_u32(&header, 4);
-    if version != VERSION {
+    if version != VERSION && version != BASE_VERSION_PARTS {
         return Err(corrupt(format!(
-            "format version {version}; this code reads version {VERSION}"
+            "format version {version}; this code reads versions {VERSION} and \
+             {BASE_VERSION_PARTS}"
         )));
     }
     if le_u64(&header, 8) != generation {
@@ -761,6 +968,9 @@ fn load_base(dir: &dyn Dir, generation: u64) -> Result<State, StoreError> {
             "the header says {body_len} bytes of entries, the file holds {}",
             len - BASE_HEADER as u64
         )));
+    }
+    if version == BASE_VERSION_PARTS {
+        return load_parts(&*file, len, &header, &corrupt);
     }
     if count > body_len / 8 {
         return Err(corrupt(format!(
@@ -812,6 +1022,69 @@ fn load_base(dir: &dyn Dir, generation: u64) -> Result<State, StoreError> {
     Ok(state)
 }
 
+/// Reads the parts of a base file of version 2, of `len` bytes, whose
+/// `header` has been checked. Any damage is an error, made by `corrupt`
+/// from what is wrong.
+fn load_parts(
+    file: &dyn File,
+    len: u64,
+    header: &[u8; BASE_HEADER],
+    corrupt: &dyn Fn(String) -> StoreError,
+) -> Result<State, StoreError> {
+    let count = le_u64(header, 24);
+    let body_len = len - BASE_HEADER as u64;
+    // A part is its length and at least a checkpoint and two counts.
+    if count > body_len / (4 + RECORD_FIXED as u64) {
+        return Err(corrupt(format!(
+            "the header says {count} parts, more than {body_len} bytes can hold"
+        )));
+    }
+    let mut state = State::default();
+    let mut reader = Reader::new(file, len, BASE_HEADER as u64, READ_BUFFER);
+    let mut crc = 0;
+    let mut payload = Vec::new();
+    for index in 0..count {
+        let mut prefix = [0u8; 4];
+        if !reader.read(&mut prefix)? {
+            return Err(corrupt(format!("the file ends before part {index}")));
+        }
+        let part_len = le_u32(&prefix, 0) as u64;
+        if part_len > reader.remaining() {
+            return Err(corrupt(format!("part {index} is longer than the file")));
+        }
+        let part_len = part_len as usize;
+        payload.clear();
+        payload
+            .try_reserve(part_len)
+            .map_err(|_| out_of_memory(part_len))?;
+        payload.resize(part_len, 0);
+        if !reader.read(&mut payload)? {
+            return Err(corrupt(format!("the file ends inside part {index}")));
+        }
+        crc = crc32c_append(crc, &prefix);
+        crc = crc32c_append(crc, &payload);
+        apply_record(&payload, &mut state)
+            .map_err(|what| corrupt(format!("part {index} {what}")))?;
+    }
+    if reader.remaining() != 0 {
+        return Err(corrupt(format!(
+            "{} bytes follow the last part",
+            reader.remaining()
+        )));
+    }
+    if crc != le_u32(header, 40) {
+        return Err(corrupt("the parts fail their checksum".into()));
+    }
+    if state.checkpoint != le_u64(header, 16) {
+        return Err(corrupt(format!(
+            "the header says checkpoint {}, the parts end at {}",
+            le_u64(header, 16),
+            state.checkpoint
+        )));
+    }
+    Ok(state)
+}
+
 /// A [`ViewStore`] that keeps the view in memory and makes it durable with
 /// a journal and base files in a directory.
 ///
@@ -828,6 +1101,8 @@ pub struct FileViewStore {
     journal_len: u64,
     /// Scratch space for the record or base file being written.
     buf: Vec<u8>,
+    /// The compaction under way, when one is spread over commits.
+    compaction: Option<Compacting>,
     failed: bool,
 }
 
@@ -906,6 +1181,7 @@ impl FileViewStore {
             journal,
             journal_len,
             buf: Vec::new(),
+            compaction: None,
             failed: false,
         })
     }
@@ -927,7 +1203,7 @@ impl FileViewStore {
     }
 
     /// The size of the live entries, where an entry counts as 8 bytes plus
-    /// its key and value. This is what a compaction writes.
+    /// its key and value. A compaction writes this much at least.
     pub fn live_bytes(&self) -> u64 {
         read(&self.state).live_bytes
     }
@@ -948,8 +1224,17 @@ impl FileViewStore {
         self.failed
     }
 
-    /// Compacts now, whatever the size of the journal: writes the entries
-    /// as the base file of the next generation and starts a new journal.
+    /// Whether a compaction spread over several commits is under way: the
+    /// base file of the next generation is being written, and each commit
+    /// adds to it.
+    pub fn is_compacting(&self) -> bool {
+        self.compaction.is_some()
+    }
+
+    /// Compacts now, whatever the size of the journal and of the view, and
+    /// in this one call. A compaction that is under way is taken to its
+    /// end. Otherwise the entries are written as the base file of the next
+    /// generation in one step, and a new journal is started.
     pub fn compact(&mut self) -> Result<(), StoreError> {
         if self.failed {
             return Err(stopped("view"));
@@ -959,7 +1244,12 @@ impl FileViewStore {
                 "the store is at its last generation and cannot be compacted".into(),
             ));
         }
-        if let Err(e) = self.next_generation() {
+        let compacted = if self.compaction.is_some() {
+            self.compaction_step(u64::MAX)
+        } else {
+            self.next_generation()
+        };
+        if let Err(e) = compacted {
             self.failed = true;
             return Err(e.into());
         }
@@ -977,12 +1267,68 @@ impl FileViewStore {
             && self.generation < u64::MAX
     }
 
-    /// Moves to the next generation. The caller has checked there is one.
+    /// Moves to the next generation in one step. The caller has checked
+    /// there is one.
     fn next_generation(&mut self) -> io::Result<()> {
         let next = self.generation + 1;
         // Readers share the read lock, so they go on while the base file is
         // written and synced.
         write_base(&*self.dir, next, &read(&self.state), &mut self.buf)?;
+        self.start_generation(next)
+    }
+
+    /// Begins a compaction spread over commits: creates the base file of
+    /// the next generation under its temporary name, with nothing in it
+    /// yet. The caller has checked there is a next generation.
+    fn begin_compaction(&mut self) -> io::Result<()> {
+        let temp = temp_name(&base_name(self.generation + 1));
+        let file = self.dir.create(&temp)?;
+        self.compaction = Some(Compacting {
+            file,
+            len: BASE_HEADER as u64,
+            crc: 0,
+            parts: 0,
+            checkpoint: 0,
+            last: None,
+            buf: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Takes the compaction under way a step further: copies entries into
+    /// its file until `limit` bytes of them are copied or none is left. If
+    /// none is left, the file gets its header and its name and the store
+    /// moves to the next generation. When this fails the compaction is
+    /// given up, and the caller stops the store.
+    fn compaction_step(&mut self, limit: u64) -> io::Result<()> {
+        let Some(mut compaction) = self.compaction.take() else {
+            return Ok(());
+        };
+        if !compaction.copy(&self.state, limit)? {
+            self.compaction = Some(compaction);
+            return Ok(());
+        }
+        let next = self.generation + 1;
+        let header = base_header(
+            BASE_VERSION_PARTS,
+            next,
+            compaction.checkpoint,
+            compaction.parts,
+            compaction.len - BASE_HEADER as u64,
+            compaction.crc,
+        );
+        compaction.file.write_at(0, &header)?;
+        compaction.file.sync()?;
+        drop(compaction);
+        let name = base_name(next);
+        self.dir.rename(&temp_name(&name), &name)?;
+        self.start_generation(next)
+    }
+
+    /// Moves to generation `next`, whose base file has just been synced and
+    /// given its name: makes the name durable, starts the journal and
+    /// removes the files of the generation before.
+    fn start_generation(&mut self, next: u64) -> io::Result<()> {
         // The base file is durable before the journal gets its name: a
         // journal is never found without the base file it builds on.
         self.dir.sync()?;
@@ -1066,11 +1412,28 @@ impl ViewStore for FileViewStore {
         if batch.is_empty() && checkpoint.0 == current {
             return Ok(());
         }
-        if self.compaction_due()
-            && let Err(e) = self.next_generation()
-        {
-            self.failed = true;
-            return Err(e.into());
+        if self.compaction.is_none() && self.compaction_due() {
+            // A view no larger than a step is written out here and now; a
+            // larger one a step at a time, by this commit and later ones.
+            let small = read(&self.state).live_bytes <= self.config.compact_step_bytes;
+            let begun = if small {
+                self.next_generation()
+            } else {
+                self.begin_compaction()
+            };
+            if let Err(e) = begun {
+                self.failed = true;
+                return Err(e.into());
+            }
+        }
+        if self.compaction.is_some() {
+            // The size of the batch on top of the step: whatever the batch
+            // adds ahead of the copy, less is left to copy after this.
+            let step = self.config.compact_step_bytes.max(1);
+            if let Err(e) = self.compaction_step(step.saturating_add(size as u64)) {
+                self.failed = true;
+                return Err(e.into());
+            }
         }
         self.buf.clear();
         self.buf
@@ -1083,6 +1446,26 @@ impl ViewStore for FileViewStore {
             batch,
             checkpoint.0,
         );
+        if let Some(compaction) = &mut self.compaction {
+            // Entries are left to copy. The batch goes into the base file as
+            // a part of its own, after the entries copied so far and before
+            // its record goes into the journal: the length of its payload,
+            // which the record's header holds, and the payload.
+            compaction.buf.clear();
+            compaction
+                .buf
+                .try_reserve(4 + size)
+                .map_err(|_| out_of_memory(4 + size))?;
+            compaction.buf.extend_from_slice(&self.buf[4..8]);
+            compaction.buf.extend_from_slice(&self.buf[RECORD_HEADER..]);
+            let written = compaction
+                .write_part()
+                .and_then(|()| compaction.file.sync());
+            if let Err(e) = written {
+                self.failed = true;
+                return Err(e.into());
+            }
+        }
         let written = self
             .journal
             .write_at(self.journal_len, &self.buf)
@@ -2031,5 +2414,284 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    /// Settings under which a journal is due for compaction as soon as it
+    /// holds a record, and a compaction copies `step` bytes with a commit.
+    fn stepping(step: u64) -> ViewConfig {
+        ViewConfig {
+            compact_min_bytes: 1,
+            compact_ratio: 0,
+            compact_step_bytes: step,
+            ..ViewConfig::default()
+        }
+    }
+
+    /// Fills a new store in `dir` with `count` entries that each count for
+    /// 100 bytes, under the keys `key-00`, `key-01` and so on, committed as
+    /// one batch at checkpoint 1 and not compacted. Returns the entries.
+    fn hundreds(dir: &Arc<dyn Dir>, count: usize) -> BTreeMap<String, String> {
+        let quiet = ViewConfig {
+            compact_min_bytes: u64::MAX,
+            ..ViewConfig::default()
+        };
+        let mut store = FileViewStore::open(dir.clone(), quiet).unwrap();
+        let mut batch = ViewBatch::new();
+        let mut held = BTreeMap::new();
+        for n in 0..count {
+            let key = format!("key-{n:02}");
+            let value = "v".repeat(86);
+            batch.put(key.clone(), value.clone());
+            held.insert(key, value);
+        }
+        store.commit(&batch, Lsn(1)).unwrap();
+        assert_eq!(store.live_bytes(), 100 * count as u64);
+        held
+    }
+
+    fn listed(held: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        held.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    fn bytes_of(dir: &Arc<dyn Dir>, name: &str) -> Vec<u8> {
+        let file = dir.open(name).unwrap();
+        let mut bytes = vec![0u8; file.len().unwrap() as usize];
+        assert!(read_full(&*file, 0, &mut bytes).unwrap());
+        bytes
+    }
+
+    #[test]
+    fn a_view_larger_than_a_step_is_compacted_over_several_commits() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut held = hundreds(&dir, 40);
+        let mut store = FileViewStore::open(dir.clone(), stepping(1000)).unwrap();
+        let value = |letter: &str| letter.repeat(86);
+
+        // A batch of one put takes 116 bytes, so a commit copies 1116 bytes
+        // of entries at least, which is twelve of them. The first batch
+        // puts a key that the commit has just copied.
+        store
+            .commit(&batch(&[("key-00", &value("a"))], &[]), Lsn(2))
+            .unwrap();
+        held.insert("key-00".into(), value("a"));
+        assert!(store.is_compacting());
+        assert_eq!(store.generation(), 0);
+        assert_eq!(names(&dir), vec![journal_name(0), temp_name(&base_name(1))]);
+        // The second puts a key the copy has not reached, and the third
+        // deletes one it has not reached.
+        store
+            .commit(&batch(&[("key-30", &value("b"))], &[]), Lsn(3))
+            .unwrap();
+        held.insert("key-30".into(), value("b"));
+        store
+            .commit(&batch(&[("key-05", &value("c"))], &["key-39"]), Lsn(4))
+            .unwrap();
+        held.insert("key-05".into(), value("c"));
+        held.remove("key-39");
+        assert!(store.is_compacting());
+        assert_eq!(store.generation(), 0);
+        assert_eq!(listed(&held), entries(&store));
+
+        // Thirty-six entries are copied and three are left. The fourth
+        // commit copies them and ends the compaction, and its own record is
+        // the first of the new journal.
+        store
+            .commit(&batch(&[("key-40", &value("d"))], &[]), Lsn(5))
+            .unwrap();
+        held.insert("key-40".into(), value("d"));
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 1);
+        assert_eq!(
+            store.journal_bytes(),
+            (RECORD_HEADER + RECORD_FIXED + 100) as u64
+        );
+        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        assert_eq!(listed(&held), entries(&store));
+
+        // The base file holds seven parts: the entries each of the four
+        // commits copied, and the batches of the first three.
+        let base = bytes_of(&dir, &base_name(1));
+        assert_eq!(le_u32(&base, 4), BASE_VERSION_PARTS);
+        assert_eq!(le_u64(&base, 16), 4, "the checkpoint the copy ended at");
+        assert_eq!(le_u64(&base, 24), 7);
+        let copied = 3 * (4 + RECORD_FIXED + 1200) + (4 + RECORD_FIXED + 300);
+        let batches = (4 + 116) + (4 + 116) + (4 + 126);
+        assert_eq!(base.len(), BASE_HEADER + copied + batches);
+
+        drop(store);
+        let store = FileViewStore::open(dir, stepping(1000)).unwrap();
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.checkpoint(), Lsn(5));
+        assert_eq!(listed(&held), entries(&store));
+        assert_eq!(store.live_bytes(), 4000);
+    }
+
+    #[test]
+    fn a_compaction_cut_short_starts_again_and_compact_takes_it_to_its_end() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut held = hundreds(&dir, 40);
+        let mut store = FileViewStore::open(dir.clone(), stepping(1000)).unwrap();
+        store
+            .commit(&batch(&[("key-07", "short")], &[]), Lsn(2))
+            .unwrap();
+        held.insert("key-07".into(), "short".into());
+        // A batch that only moves the checkpoint takes a step as well.
+        store.commit(&ViewBatch::new(), Lsn(3)).unwrap();
+        assert!(store.is_compacting());
+        drop(store);
+
+        // Only a temporary file is left of it, and opening removes that.
+        assert!(names(&dir).contains(&temp_name(&base_name(1))));
+        let mut store = FileViewStore::open(dir.clone(), stepping(1000)).unwrap();
+        assert_eq!(names(&dir), vec![journal_name(0)]);
+        assert_eq!(store.generation(), 0);
+        assert!(!store.is_compacting());
+        assert_eq!(store.checkpoint(), Lsn(3));
+        assert_eq!(listed(&held), entries(&store));
+
+        // The next commit begins it again, and `compact` ends it.
+        store.commit(&batch(&[], &["key-20"]), Lsn(4)).unwrap();
+        held.remove("key-20");
+        assert!(store.is_compacting());
+        store.compact().unwrap();
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.journal_bytes(), 0);
+        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        let base = bytes_of(&dir, &base_name(1));
+        assert_eq!(le_u32(&base, 4), BASE_VERSION_PARTS);
+        assert_eq!(le_u64(&base, 16), 4);
+        assert_eq!(listed(&held), entries(&store));
+
+        // With none under way, `compact` writes the entries in one step,
+        // whatever they take.
+        store.compact().unwrap();
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 2);
+        assert_eq!(le_u32(&bytes_of(&dir, &base_name(2)), 4), VERSION);
+        drop(store);
+        let store = FileViewStore::open(dir, stepping(1000)).unwrap();
+        assert_eq!(store.generation(), 2);
+        assert_eq!(store.checkpoint(), Lsn(4));
+        assert_eq!(listed(&held), entries(&store));
+    }
+
+    #[test]
+    fn a_view_no_larger_than_a_step_is_compacted_in_one_step() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let mut held = hundreds(&dir, 40);
+        // The live entries take 4000 bytes, which is exactly a step.
+        let mut store = FileViewStore::open(dir.clone(), stepping(4000)).unwrap();
+        store
+            .commit(&batch(&[("key-00", &"w".repeat(86))], &[]), Lsn(2))
+            .unwrap();
+        held.insert("key-00".into(), "w".repeat(86));
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 1);
+        assert_eq!(names(&dir), vec![base_name(1), journal_name(1)]);
+        let base = bytes_of(&dir, &base_name(1));
+        assert_eq!(le_u32(&base, 4), VERSION);
+        assert_eq!(le_u64(&base, 24), 40);
+        assert_eq!(base.len(), BASE_HEADER + 4000);
+
+        // This batch makes them one byte more, after its commit has
+        // compacted in one step once again.
+        store
+            .commit(&batch(&[("key-00", &"w".repeat(87))], &[]), Lsn(3))
+            .unwrap();
+        held.insert("key-00".into(), "w".repeat(87));
+        assert_eq!(store.generation(), 2);
+        assert_eq!(le_u32(&bytes_of(&dir, &base_name(2)), 4), VERSION);
+        assert_eq!(store.live_bytes(), 4001);
+
+        // The next compaction is therefore of the other kind, though a step
+        // and a batch together are enough to end it in the commit it begins
+        // in.
+        store
+            .commit(&batch(&[("key-01", &"x".repeat(86))], &[]), Lsn(4))
+            .unwrap();
+        held.insert("key-01".into(), "x".repeat(86));
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 3);
+        let base = bytes_of(&dir, &base_name(3));
+        assert_eq!(le_u32(&base, 4), BASE_VERSION_PARTS);
+        assert_eq!(le_u64(&base, 24), 1);
+        drop(store);
+        let store = FileViewStore::open(dir, stepping(4000)).unwrap();
+        assert_eq!(store.generation(), 3);
+        assert_eq!(store.checkpoint(), Lsn(4));
+        assert_eq!(listed(&held), entries(&store));
+    }
+
+    #[test]
+    fn a_compaction_ends_although_every_commit_puts_more_than_a_step_ahead_of_it() {
+        // Every batch puts three new entries of 100 bytes after every key
+        // there is, and takes 316 bytes. With a step of 100 a commit copies
+        // five entries, and with no step at all four: one more than its
+        // batch adds.
+        for (step, expected) in [(100, 14), (0, 27)] {
+            let disk = disk();
+            let dir = disk.dir("v");
+            let mut held = hundreds(&dir, 30);
+            let mut store = FileViewStore::open(dir.clone(), stepping(step)).unwrap();
+            let mut commits = 0u64;
+            while store.generation() == 0 {
+                assert!(commits < 60, "step {step}: no end after {commits} commits");
+                let mut batch = ViewBatch::new();
+                for n in 0..3 {
+                    let key = format!("zzz-{:02}", commits * 3 + n);
+                    batch.put(key.clone(), "n".repeat(86));
+                    held.insert(key, "n".repeat(86));
+                }
+                commits += 1;
+                store.commit(&batch, Lsn(1 + commits)).unwrap();
+                assert_eq!(store.is_compacting(), store.generation() == 0);
+            }
+            assert_eq!(commits, expected, "step {step}");
+            assert_eq!(store.generation(), 1);
+            assert_eq!(
+                le_u32(&bytes_of(&dir, &base_name(1)), 4),
+                BASE_VERSION_PARTS
+            );
+            assert_eq!(listed(&held), entries(&store));
+            drop(store);
+            let store = FileViewStore::open(dir, stepping(step)).unwrap();
+            assert_eq!(store.checkpoint(), Lsn(1 + commits));
+            assert_eq!(listed(&held), entries(&store));
+        }
+    }
+
+    #[test]
+    fn a_compaction_ends_with_a_part_of_no_entries_when_the_rest_is_deleted() {
+        let disk = disk();
+        let dir = disk.dir("v");
+        let held = hundreds(&dir, 40);
+        let mut store = FileViewStore::open(dir.clone(), stepping(1000)).unwrap();
+        // The first commit begins the compaction, and its batch deletes
+        // every entry, copied or not.
+        let mut all = ViewBatch::new();
+        for key in held.keys() {
+            all.delete(key.clone());
+        }
+        store.commit(&all, Lsn(2)).unwrap();
+        assert!(store.is_compacting());
+        assert!(store.is_empty());
+        // Nothing is left to copy, and the next commit ends the compaction.
+        store.commit(&ViewBatch::new(), Lsn(3)).unwrap();
+        assert!(!store.is_compacting());
+        assert_eq!(store.generation(), 1);
+        let base = bytes_of(&dir, &base_name(1));
+        assert_eq!(le_u32(&base, 4), BASE_VERSION_PARTS);
+        assert_eq!(le_u64(&base, 16), 2);
+        assert_eq!(le_u64(&base, 24), 3);
+        drop(store);
+        let store = FileViewStore::open(dir, stepping(1000)).unwrap();
+        assert_eq!(store.generation(), 1);
+        assert_eq!(store.checkpoint(), Lsn(3));
+        assert!(store.is_empty());
+        assert_eq!(store.live_bytes(), 0);
     }
 }
