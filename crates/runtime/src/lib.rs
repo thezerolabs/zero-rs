@@ -50,6 +50,63 @@
 //! * A partition's counters are read without asking it
 //!   ([`Handle::stats_snapshot`]), so a full queue, a full engine or a
 //!   stopped partition does not keep anyone from reading them.
+//!
+//! # A replication group
+//!
+//! A runtime started with [`Builder::group`] is one node of a replication
+//! group of three or five nodes. Every partition then has a replica on
+//! each node, and the replicas of a partition agree on its log: the one
+//! that is the partition's primary decides its commands, and answers a
+//! command only once a majority of the group holds it durably. So the
+//! group keeps every command it acknowledged while a majority of its
+//! nodes are up, whichever nodes those are. A node whose replica is not
+//! the primary refuses requests with
+//! [`RefusalCode::NotLeader`](zr_core::RefusalCode::NotLeader), naming the
+//! node that is when it knows it; `zero-rs-client`'s `GroupClient` follows
+//! that in one hop. A primary answers a query once a round of heartbeats
+//! shows it is still the primary. Snapshots, views and sinks follow only
+//! what the group committed, on every node.
+//!
+//! To start a group of three, start a runtime on each of three machines,
+//! each with its own number, from 0, and the same list of the addresses
+//! at which the nodes listen for each other:
+//!
+//! ```no_run
+//! # use zr_testkit::ledger::Ledger;
+//! use std::sync::Arc;
+//! use zero_rs_runtime::{GroupConfig, LinkConfig, Runtime, TcpLinks};
+//!
+//! let peers = vec![
+//!     "10.0.0.1:7071".parse()?,
+//!     "10.0.0.2:7071".parse()?,
+//!     "10.0.0.3:7071".parse()?,
+//! ];
+//! let me = 0; // 1 and 2 on the other machines.
+//! let links = TcpLinks::bind(me, peers, LinkConfig::default())?;
+//! let mut group = GroupConfig::new(7, me, 3);
+//! // On the first start of a new group only, and then on every node.
+//! group.new_group = true;
+//! let runtime = Runtime::builder(Ledger::default())
+//!     .partitions(4)
+//!     .dir("/var/lib/ledger")
+//!     .group(group, Arc::new(links))
+//!     .start()?;
+//! # runtime.shutdown();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Every node must have the same number of partitions and the same group
+//! identity, 7 here. A node restarted later is started the same way but
+//! without `new_group`, and catches up from the others. A node whose disk
+//! was lost is too: it learns the group's state from the others, and must
+//! never start a group afresh (DX0553). A group of one, for trying things
+//! out, is started with a list of one address and `GroupConfig::new(7, 0,
+//! 1)`.
+//!
+//! [`TcpLinks`] are plain TCP, neither encrypted nor authenticated, for a
+//! network the group trusts (DX0550); another transport can be given as
+//! [`PeerLinks`]. A replica of a group cannot use a blob store yet
+//! (DX0556), and a group keeps its whole log (DX0554).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -60,6 +117,8 @@ mod config;
 mod edge;
 mod error;
 mod follow;
+mod group;
+mod links;
 mod partition;
 mod request;
 mod runtime;
@@ -72,11 +131,14 @@ mod stream;
 pub use config::RuntimeConfig;
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
+pub use group::GroupConfig;
+pub use links::{Inbound, LinkConfig, LinkStats, PeerLinks, TcpLinks};
 pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use shared::Sleeps;
 pub use slot::Call;
 pub use stats::PartitionStats;
-pub use storage::{DirStorage, Storage};
+pub use storage::{DirStorage, ReplicaDirs, Storage};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
+pub use zr_cluster::Config as ReplicaConfig;
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};

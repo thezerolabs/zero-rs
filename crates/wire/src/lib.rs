@@ -130,6 +130,20 @@
 //! then answers a `MESSAGE_BATCH` with a `GOAWAY` that says its type is
 //! unknown (DX0201).
 //!
+//! ## A refusal a client from before cannot read
+//!
+//! A server whose partitions are replicas of replication groups refuses a
+//! request that reaches a replica that is not its group's primary with the
+//! refusal code 13, `NotLeader`, which names the primary when it is known.
+//! A zero-rs 0.2 client cannot read that code: its decoder fails on a code
+//! it does not know. So a client of this version sends a `PING` whose body
+//! is `zr1 reads 13` ([`frame::HELLO`]) right after the preface, and a
+//! server sends code 13 only on a connection on which that ping arrived. On
+//! any other it sends code 2, `Stopped`, whose detail names the primary:
+//! like `NotLeader`, it leaves the outcome of a command that was waiting
+//! unknown (DX0559). A server from before answers the ping with a `PONG`,
+//! as it answers any.
+//!
 //! ## Limits and what happens at them
 //!
 //! * When as many requests as the server allows are unanswered (1024 unless

@@ -123,6 +123,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ctl;
+mod group;
 mod inbox;
 
 use std::collections::HashMap;
@@ -136,6 +137,8 @@ use bytes::Bytes;
 use zr_wire::{ClientCodec, ClientEvent};
 
 use crate::inbox::Inbox;
+
+pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
 
 pub use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal, RefusalCode};
 pub use zr_gateway::{Kind, Message, Outbound, Reply, RequestId};
@@ -261,7 +264,9 @@ impl Client {
     }
 
     /// Makes a client of a connection that is already open, and sends the
-    /// protocol's opening bytes.
+    /// protocol's opening bytes: the preface, and the ping that tells the
+    /// server this client reads every refusal code this version sends
+    /// ([`HELLO`](zr_wire::frame::HELLO)).
     ///
     /// The frame limits in `config` should be the server's own. The client
     /// takes charge of the stream's settings: it turns `TCP_NODELAY` on and
@@ -291,6 +296,7 @@ impl Client {
             last_request: 0,
             pings: 0,
         };
+        client.codec.hello().map_err(wire_error)?;
         // A server gives a new connection only a short time to say what it
         // speaks.
         client.flush()?;

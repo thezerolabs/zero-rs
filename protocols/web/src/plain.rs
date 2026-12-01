@@ -49,6 +49,13 @@
 //! reply or push is sent as one binary message in the encoding of
 //! [`zr_gateway::codec::encode_outbound`]. A text message closes the
 //! WebSocket with code 1003, one that cannot be decoded with code 1007.
+//!
+//! A client that reads every refusal code this version sends, code 13,
+//! `NotLeader`, among them, offers [`SUBPROTOCOL_V2`] as well, before
+//! [`SUBPROTOCOL`]; the server then confirms it, and sends that code as it
+//! is. A client that does not, as a client of zero-rs 0.2 does not, is sent
+//! `Stopped` in its place, as
+//! [`zr_gateway::codec::for_older_client`] says (DX0559).
 
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, hash64};
@@ -66,6 +73,10 @@ use crate::ws::close;
 /// The WebSocket subprotocol of the plain binding: gateway messages in their
 /// binary form, one to a WebSocket message.
 pub const SUBPROTOCOL: &str = "zr.v1";
+
+/// [`SUBPROTOCOL`], and every refusal code this version sends: a client
+/// that offers it reads code 13, `NotLeader`, and its hint (DX0559).
+pub const SUBPROTOCOL_V2: &str = "zr.v2";
 
 /// Settings of the plain binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,8 +277,14 @@ impl HttpBinding for PlainBinding {
             Route::Socket => match method {
                 "GET" | "CONNECT" if request.wants_websocket() => {
                     let credential = bearer_token(&request.headers);
+                    let reads_not_leader = request
+                        .headers
+                        .has_token("sec-websocket-protocol", SUBPROTOCOL_V2);
                     Ok(Step::WebSocket {
-                        session: Box::new(PlainSession { credential }),
+                        session: Box::new(PlainSession {
+                            credential,
+                            reads_not_leader,
+                        }),
                     })
                 }
                 "GET" | "CONNECT" => Err(upgrade_required(request.version)),
@@ -490,11 +507,16 @@ struct PlainSession {
     /// The bearer token of the request that opened the WebSocket: the
     /// credential of every message that carries none of its own.
     credential: Bytes,
+    /// The client offered [`SUBPROTOCOL_V2`]: it reads every refusal code.
+    reads_not_leader: bool,
 }
 
 impl WsSession for PlainSession {
     fn subprotocol(&self) -> Option<&str> {
-        Some(SUBPROTOCOL)
+        Some(match self.reads_not_leader {
+            true => SUBPROTOCOL_V2,
+            false => SUBPROTOCOL,
+        })
     }
 
     fn on_message(&mut self, data: Bytes, binary: bool, out: &mut Vec<WsAction>) {
@@ -520,8 +542,12 @@ impl WsSession for PlainSession {
     }
 
     fn on_outbound(&mut self, outbound: Outbound, out: &mut Vec<WsAction>) {
+        let older = match self.reads_not_leader {
+            true => None,
+            false => codec::for_older_client(&outbound),
+        };
         let mut data = Vec::new();
-        codec::encode_outbound(&outbound, &mut data);
+        codec::encode_outbound(older.as_ref().unwrap_or(&outbound), &mut data);
         out.push(WsAction::Send {
             data: data.into(),
             binary: true,
@@ -970,6 +996,7 @@ mod tests {
     fn the_session_turns_binary_messages_into_gateway_messages() {
         let mut session = PlainSession {
             credential: Bytes::from_static(b"upgrade-token"),
+            reads_not_leader: false,
         };
         let mut out = Vec::new();
 
@@ -997,6 +1024,7 @@ mod tests {
     fn the_session_closes_on_text_and_on_what_it_cannot_decode() {
         let mut session = PlainSession {
             credential: Bytes::new(),
+            reads_not_leader: false,
         };
         let mut out = Vec::new();
         session.on_message(Bytes::from_static(b"hello"), false, &mut out);
@@ -1022,6 +1050,7 @@ mod tests {
     fn the_session_sends_replies_as_binary_messages() {
         let mut session = PlainSession {
             credential: Bytes::new(),
+            reads_not_leader: false,
         };
         let outbound = Outbound {
             request: 7,

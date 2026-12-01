@@ -33,6 +33,32 @@ pub trait Storage: Send + 'static {
         &mut self,
         partition: PartitionId,
     ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError>;
+
+    /// Opens what a partition keeps as a replica of a replication group
+    /// ([`Builder::group`](crate::Builder::group)): the directory of its
+    /// log, a file per batch, the directory of its superblock, and its
+    /// snapshot store. They are kept apart from the partition's log as a
+    /// single node, which a replica never reads (DX0558).
+    ///
+    /// The default refuses: a storage that does not say where to keep them
+    /// cannot run a group.
+    fn replica(&mut self, partition: PartitionId) -> Result<ReplicaDirs, RuntimeError> {
+        Err(RuntimeError::Storage(StoreError::Invalid(format!(
+            "this storage cannot keep partition {partition} as a replica of a group"
+        ))))
+    }
+}
+
+/// Where a partition keeps what it holds as a replica of a group
+/// ([`Storage::replica`]).
+pub struct ReplicaDirs {
+    /// The directory of its log: a file per batch.
+    pub log: Arc<dyn Dir>,
+    /// The directory of its superblock. Not the log's: the log's files are
+    /// listed as batches.
+    pub meta: Arc<dyn Dir>,
+    /// Its snapshot store. `None` means the replica takes no snapshots.
+    pub snapshots: Option<Box<dyn SnapshotStore>>,
 }
 
 /// Storage in a directory: one subdirectory per partition, holding the
@@ -154,5 +180,24 @@ impl Storage for DirStorage {
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         let store = FileSnapshotStore::open(dir, self.keep_snapshots)?;
         Ok(Some(Box::new(store)))
+    }
+
+    /// The partition's directory gets one called `replica`, holding
+    /// `batches`, `meta` and `snap`.
+    fn replica(&mut self, partition: PartitionId) -> Result<ReplicaDirs, RuntimeError> {
+        let io = |e| RuntimeError::Storage(StoreError::Io(e));
+        let dir = self
+            .partition_dir(partition)
+            .and_then(|dir| dir.subdir("replica"))
+            .map_err(io)?;
+        let log = dir.subdir("batches").map_err(io)?;
+        let meta = dir.subdir("meta").map_err(io)?;
+        let snap = dir.subdir("snap").map_err(io)?;
+        let store = FileSnapshotStore::open(snap, self.keep_snapshots)?;
+        Ok(ReplicaDirs {
+            log,
+            meta,
+            snapshots: Some(Box::new(store)),
+        })
     }
 }

@@ -1,7 +1,7 @@
 //! Runs the benchmarks.
 //!
 //! ```text
-//! zr-bench [closed|open|network|h3|allocs|all] [--partitions 4] [--seconds 5]
+//! zr-bench [closed|open|network|h3|allocs|cluster|all] [--partitions 4] [--seconds 5]
 //!          [--threads 4] [--depth 64] [--rate 100000] [--senders 2]
 //!          [--clients 16] [--edges 1] [--batch N] [--keys 10000]
 //!          [--dir PATH] [--sync full|os] [--uring on|off]
@@ -37,6 +37,16 @@
 //!
 //! `h3` is run only when it is asked for: `all` leaves it out.
 //!
+//! `cluster` is run only when it is asked for, too. It starts a new
+//! replication group of three nodes in this process, each with
+//! `--partitions` partitions, whose replicas talk over TCP on the loopback
+//! interface, and runs the closed loop against it: `--threads` callers in
+//! this process keep `--depth` commands each on their way, each sent to
+//! the primary of its partition, and an answer means a majority of the
+//! group has the command. With `--dir`, node `n` keeps its partitions in
+//! `PATH/node<n>`, written as the options after `--dir` say, and a
+//! directory a run left is taken up where that run ended.
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -45,9 +55,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use zero_rs_bench::{Args, Caller, closed_loop, h3, network, open_loop};
+use zero_rs_bench::{
+    Args, Caller, LocalGroup, REPLICAS, closed_loop, group_loop, h3, network, open_loop,
+};
 use zr_base::alloc::Counting;
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
 use zr_runtime::{DirStorage, Runtime, Sleeps};
@@ -67,6 +81,10 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("all")
         .to_string();
+    if what == "cluster" {
+        cluster(&args);
+        return;
+    }
     let partitions: u32 = args.num("partitions", 4);
     let seconds: f64 = args.num("seconds", 5.0);
     let duration = Duration::from_secs_f64(seconds);
@@ -78,31 +96,9 @@ fn main() {
         .configure(|cfg| cfg.bell = bell);
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
-            let options = StdOptions {
-                sync: match args.get("sync").unwrap_or("full") {
-                    "os" => SyncMode::Os,
-                    _ => SyncMode::Full,
-                },
-                uring: args.switch("uring", true),
-                ring: match args.get("ring").unwrap_or("deferred") {
-                    "deferred" => RingSetup::Deferred,
-                    "single" => RingSetup::SingleIssuer,
-                    "coop" => RingSetup::Cooperative,
-                    "plain" => RingSetup::Plain,
-                    other => panic!("--ring {other}: deferred, single, coop or plain"),
-                },
-                direct_io: args.switch("direct-io", false),
-                shared_full_flush: args.switch("shared-flush", false),
-            };
+            let options = std_options(&args);
             let dir = StdDir::open(path, options).expect("the directory did not open");
-            let storage = format!(
-                "{path}, sync {:?}, io_uring {}, ring {:?}, direct I/O {}, shared full flushes {}",
-                options.sync,
-                on(options.uring),
-                options.ring,
-                on(options.direct_io),
-                on(options.shared_full_flush),
-            );
+            let storage = describe(path, &options);
             (
                 builder.storage(DirStorage::new(dir.clone())),
                 storage,
@@ -186,22 +182,7 @@ fn main() {
         server.shutdown();
     }
     if let Some(dir) = &dir {
-        let s = dir.stats();
-        println!(
-            "storage: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out",
-            s.direct_writes,
-            s.paired_writes,
-            s.thread_writes,
-            s.direct_refused,
-            s.rings[RingSetup::Plain as usize],
-            s.rings[RingSetup::Cooperative as usize],
-            s.rings[RingSetup::SingleIssuer as usize],
-            s.rings[RingSetup::Deferred as usize],
-            s.shared_flushes,
-            s.shared_flush_waits,
-            s.shared_flush_gathers,
-            s.shared_flush_gather_timeouts,
-        );
+        print_storage("storage", dir);
     }
     let mut sleeps = Sleeps::default();
     for p in 0..partitions {
@@ -244,6 +225,105 @@ fn storage_in_loop(dir: Option<&StdDir>, before: StdStats) {
         waits as f64 / flushes as f64,
         after.shared_flush_gathers - before.shared_flush_gathers,
         after.shared_flush_gather_timeouts - before.shared_flush_gather_timeouts,
+    );
+}
+
+/// Runs a group of three nodes in this process, and the closed loop
+/// against it.
+fn cluster(args: &Args) {
+    let partitions: u32 = args.num("partitions", 4);
+    let duration = Duration::from_secs_f64(args.num("seconds", 5.0));
+    let keys: u64 = args.num("keys", 10_000);
+    let (dirs, storage) = match args.get("dir") {
+        Some(path) => {
+            let options = std_options(args);
+            let dirs: Vec<Arc<StdDir>> = (0..REPLICAS)
+                .map(|node| {
+                    StdDir::open(Path::new(path).join(format!("node{node}")), options)
+                        .expect("the directory did not open")
+                })
+                .collect();
+            (dirs, describe(&format!("{path}/node<n>"), &options))
+        }
+        None => (Vec::new(), "memory".to_string()),
+    };
+    let group = LocalGroup::start(partitions, &dirs).expect("the group did not start");
+    println!(
+        "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, storage {storage}",
+        env!("CARGO_PKG_VERSION"),
+    );
+    let primaries = group
+        .wait_ready(Duration::from_secs(30))
+        .expect("the group did not become ready");
+    println!("primaries of the partitions, by node: {primaries:?}");
+
+    // Warm up, as the other runs do.
+    let _ = group_loop(&group, 1, 16, keys, Duration::from_millis(300));
+    let threads = args.num("threads", 4);
+    let depth = args.num("depth", 64);
+    println!("{}", group_loop(&group, threads, depth, keys, duration));
+    println!("{}", group_loop(&group, 1, 1, keys, duration));
+    for (node, dir) in dirs.iter().enumerate() {
+        print_storage(&format!("storage of node {node}"), dir);
+    }
+    let s = group.link_stats();
+    println!(
+        "links: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
+        s.sent, s.received, s.dropped, s.connects, s.refused
+    );
+    group.shutdown();
+}
+
+/// How the files under `--dir` are written, from the options that follow
+/// it.
+fn std_options(args: &Args) -> StdOptions {
+    StdOptions {
+        sync: match args.get("sync").unwrap_or("full") {
+            "os" => SyncMode::Os,
+            _ => SyncMode::Full,
+        },
+        uring: args.switch("uring", true),
+        ring: match args.get("ring").unwrap_or("deferred") {
+            "deferred" => RingSetup::Deferred,
+            "single" => RingSetup::SingleIssuer,
+            "coop" => RingSetup::Cooperative,
+            "plain" => RingSetup::Plain,
+            other => panic!("--ring {other}: deferred, single, coop or plain"),
+        },
+        direct_io: args.switch("direct-io", false),
+        shared_full_flush: args.switch("shared-flush", false),
+    }
+}
+
+/// The storage at `path` with `options`, as a run's first line names it.
+fn describe(path: &str, options: &StdOptions) -> String {
+    format!(
+        "{path}, sync {:?}, io_uring {}, ring {:?}, direct I/O {}, shared full flushes {}",
+        options.sync,
+        on(options.uring),
+        options.ring,
+        on(options.direct_io),
+        on(options.shared_full_flush),
+    )
+}
+
+/// What the storage of `dir` did, on a line that starts with `what`.
+fn print_storage(what: &str, dir: &StdDir) {
+    let s = dir.stats();
+    println!(
+        "{what}: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out",
+        s.direct_writes,
+        s.paired_writes,
+        s.thread_writes,
+        s.direct_refused,
+        s.rings[RingSetup::Plain as usize],
+        s.rings[RingSetup::Cooperative as usize],
+        s.rings[RingSetup::SingleIssuer as usize],
+        s.rings[RingSetup::Deferred as usize],
+        s.shared_flushes,
+        s.shared_flush_waits,
+        s.shared_flush_gathers,
+        s.shared_flush_gather_timeouts,
     );
 }
 

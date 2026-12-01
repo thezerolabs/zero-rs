@@ -13,6 +13,7 @@ use crate::blob::{BlobJob, BlobShared};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
 use crate::edge::{EdgeShared, no_blobs};
+use crate::group::GroupInbox;
 use crate::request::Request;
 use crate::stats::{AtomicEngineStats, PartitionStats};
 
@@ -45,6 +46,9 @@ pub(crate) struct PartShared<A: App> {
     /// Subscriptions catching up from the log, on their way to the follower
     /// thread and back.
     pub(crate) catch_up: CatchUpLink<A>,
+    /// What reaches the partition from its peers, its disk and its
+    /// follower, when it is a replica of a group.
+    pub(crate) group: OnceLock<Arc<GroupInbox<A>>>,
 }
 
 impl<A: App> PartShared<A> {
@@ -60,6 +64,7 @@ impl<A: App> PartShared<A> {
             stats: CachePadded::default(),
             queue_refused: CachePadded::default(),
             catch_up: CatchUpLink::new(),
+            group: OnceLock::new(),
         }
     }
 

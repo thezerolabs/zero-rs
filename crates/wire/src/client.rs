@@ -326,6 +326,14 @@ impl ClientCodec {
         frame::put_ping(&mut self.out, body).map_err(ClientError::Request)
     }
 
+    /// Queues the [`HELLO`](frame::HELLO) ping, which tells the server that
+    /// this client reads every refusal code this version sends. Sent first,
+    /// right after the preface, it reaches the server before any request.
+    /// Its pong is answered like any other and means nothing more.
+    pub fn hello(&mut self) -> Result<(), ClientError> {
+        self.ping(frame::HELLO)
+    }
+
     /// The bytes waiting to be sent, oldest first.
     pub fn output(&self) -> &[u8] {
         &self.out[self.sent..]

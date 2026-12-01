@@ -23,6 +23,8 @@ use crate::config::RuntimeConfig;
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
+use crate::group::GroupConfig;
+use crate::links::PeerLinks;
 use crate::partition::Partition;
 use crate::request::{Request, Token};
 use crate::shared::{PartShared, Shared, Sleeps, shutting_down};
@@ -31,9 +33,9 @@ use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
 use crate::stream::Subscription;
 
-type MakeView<A> =
+pub(crate) type MakeView<A> =
     Box<dyn FnMut(PartitionId) -> Result<(Box<dyn Projection<A>>, Box<dyn ViewStore>), StoreError>>;
-type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
+pub(crate) type MakeSink = Box<dyn FnMut(PartitionId) -> Box<dyn Sink>>;
 
 /// Readers of each partition's log kept for subscriptions that catch up.
 const CATCH_UP_READERS: usize = 2;
@@ -53,6 +55,16 @@ pub struct Builder<A: App, H: Hooks<A> = ()> {
     sinks: Vec<MakeSink>,
     blobs: Option<Box<dyn BlobStore>>,
     clock: Arc<dyn Clock>,
+    group: Option<GroupSetup<H>>,
+}
+
+/// How a runtime joins its group, as [`Builder::group`] was given it.
+struct GroupSetup<H> {
+    cfg: GroupConfig,
+    links: Arc<dyn PeerLinks>,
+    /// How each engine gets its hooks. `None` once the hooks were replaced
+    /// after the group was set.
+    clone_hooks: Option<fn(&H) -> H>,
 }
 
 impl<A: App, H: Hooks<A>> Builder<A, H> {
@@ -122,7 +134,37 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             sinks: self.sinks,
             blobs: self.blobs,
             clock: self.clock,
+            group: self.group.map(|g| GroupSetup {
+                cfg: g.cfg,
+                links: g.links,
+                clone_hooks: None,
+            }),
         }
+    }
+
+    /// Runs the runtime as replica `cfg.me` of a replication group, whose
+    /// replicas talk over `links`. Each partition is then a replica of its
+    /// group: it decides commands only while it is the group's primary, and
+    /// acknowledges a command only once a majority of the group holds it
+    /// durably. Any other replica refuses with
+    /// [`RefusalCode::NotLeader`](zr_core::RefusalCode::NotLeader), naming
+    /// the primary when it knows it. See the crate's documentation for how
+    /// to start a group.
+    ///
+    /// Each engine a replica builds gets a clone of its partition's hooks,
+    /// so call this after [`Builder::hooks`]. A replica keeps its log in
+    /// the storage's [`Storage::replica`] directories, and cannot use a
+    /// blob store yet (DX0556).
+    pub fn group(mut self, cfg: GroupConfig, links: Arc<dyn PeerLinks>) -> Self
+    where
+        H: Clone,
+    {
+        self.group = Some(GroupSetup {
+            cfg,
+            links,
+            clone_hooks: Some(<H as Clone>::clone),
+        });
+        self
     }
 
     /// Adds a view: a projection of the facts into a store that can be read
@@ -178,6 +220,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             mut sinks,
             blobs,
             clock,
+            group,
         } = self;
         let bad = |why: &str| Err(RuntimeError::Config(why.to_string()));
         if cfg.partitions == 0 {
@@ -201,6 +244,27 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
             threads => threads,
         };
+        if let Some(setup) = group {
+            if blobs.is_some() {
+                return bad("a replica of a group cannot use a blob store yet");
+            }
+            let Some(clone_hooks) = setup.clone_hooks else {
+                return bad("the hooks were replaced after the group was set: call group() last");
+            };
+            return crate::group::start(crate::group::Start {
+                app,
+                cfg,
+                storage,
+                hooks,
+                clone_hooks,
+                views,
+                sinks,
+                clock,
+                group: setup.cfg,
+                links: setup.links,
+                threads,
+            });
+        }
         // Uploads are staged only for an application that says which blobs
         // its facts name, and only in a store that stages. Otherwise every
         // upload is kept for good, as it always was.
@@ -385,6 +449,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             shared: shared.clone(),
             partitions: Vec::new(),
             workers: Vec::new(),
+            links: None,
             down: false,
         };
         let thread = RuntimeError::Thread;
@@ -430,10 +495,12 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
 ///
 /// Dropping the runtime shuts it down.
 pub struct Runtime<A: App> {
-    shared: Arc<Shared<A>>,
-    partitions: Vec<JoinHandle<()>>,
-    workers: Vec<JoinHandle<()>>,
-    down: bool,
+    pub(crate) shared: Arc<Shared<A>>,
+    pub(crate) partitions: Vec<JoinHandle<()>>,
+    pub(crate) workers: Vec<JoinHandle<()>>,
+    /// The links to the rest of the group, for a replica of one.
+    pub(crate) links: Option<Arc<dyn PeerLinks>>,
+    pub(crate) down: bool,
 }
 
 impl<A: App> Runtime<A> {
@@ -448,6 +515,7 @@ impl<A: App> Runtime<A> {
             sinks: Vec::new(),
             blobs: None,
             clock: Arc::new(SystemClock::new()),
+            group: None,
         }
     }
 
@@ -515,6 +583,10 @@ impl<A: App> Runtime<A> {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+        // Last, so that a replica winding down could still reach its group.
+        if let Some(links) = &self.links {
+            links.stop();
+        }
     }
 }
 
@@ -526,7 +598,7 @@ impl<A: App> Drop for Runtime<A> {
 
 /// Refuses a view or sink that has got less far than `first`, the first
 /// record its partition's log still holds: what it needs next is gone.
-fn reaches(
+pub(crate) fn reaches(
     partition: PartitionId,
     kind: &'static str,
     name: &str,

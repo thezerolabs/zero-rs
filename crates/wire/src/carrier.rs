@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply,
-    RequestId, SharedCredential, StreamError, StreamId, StreamKind,
+    RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
 };
 
 use crate::PREFACE;
@@ -116,6 +116,9 @@ pub struct WireCarrier {
     batch_entries: usize,
     /// The client has sent a `MESSAGE_BATCH`, so it reads `OUTBOUND_BATCH`.
     batching: bool,
+    /// The client has sent the [`HELLO`](frame::HELLO) ping, so it reads
+    /// the refusal code `NotLeader` (DX0559).
+    reads_not_leader: bool,
     /// The frame that what is queued next may be gathered into.
     joinable: Option<Joinable>,
     phase: Phase,
@@ -163,6 +166,7 @@ impl WireCarrier {
             batch_bytes: BATCH_BYTES.min(limits.max_batch_frame),
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
+            reads_not_leader: false,
             joinable: None,
             config,
             phase: Phase::Preface,
@@ -489,6 +493,9 @@ impl WireCarrier {
                 }
             }
             ClientFrame::Ping(body) => {
+                if body[..] == *frame::HELLO {
+                    self.reads_not_leader = true;
+                }
                 // A ping's body is never longer than a pong's may be.
                 let _ = frame::put_pong(&mut self.out, &body);
             }
@@ -546,6 +553,13 @@ impl WireCarrier {
     /// Queues a reply as a frame. A reply too large for a frame goes out as
     /// a refusal that says so, since the client is waiting for an answer.
     fn queue(&mut self, outbound: &Outbound) {
+        // A client that has not said it reads every refusal code this
+        // version sends is sent what a client from before reads (DX0559).
+        let older = match self.reads_not_leader {
+            true => None,
+            false => codec::for_older_client(outbound),
+        };
+        let outbound = older.as_ref().unwrap_or(outbound);
         let max = self.limits.max_outbound();
         let at = self.out.len();
         if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {

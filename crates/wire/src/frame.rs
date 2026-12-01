@@ -88,6 +88,14 @@ pub const DEFAULT_MAX_BATCH_FRAME: usize = (4 << 20) + 64;
 /// The largest body of a `PING` and of a `PONG`.
 pub const MAX_PING: usize = 16;
 
+/// The body of the `PING` a client of this version sends right after the
+/// preface, to tell the server that it reads every refusal code this
+/// version sends: code 13, `NotLeader`, with its hint. A server sends that
+/// code only on a connection on which this ping arrived, and `Stopped` on
+/// any other, since a zero-rs 0.2 client cannot read it (DX0559). A server
+/// from before answers it with a `PONG`, as it answers any ping.
+pub const HELLO: &[u8] = b"zr1 reads 13";
+
 /// The largest detail text of a `GOAWAY`, in bytes.
 pub const MAX_GOAWAY_DETAIL: usize = 1024;
 

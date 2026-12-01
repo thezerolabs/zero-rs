@@ -36,6 +36,10 @@
 //! Integers are little-endian; `var` is an unsigned LEB128 integer. The
 //! principal, the tenant and the early-data mark are never read from the
 //! wire: the gateway sets them.
+//!
+//! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
+//! code 13 goes only to a client that has said it reads it, and any other
+//! is sent what [`for_older_client`] makes of it (DX0559).
 
 use bytes::Bytes;
 use zr_core::record::{get_var, put_var};
@@ -78,6 +82,24 @@ pub fn encode_message(m: &Message, out: &mut Vec<u8>) {
     put_bytes(out, &m.key);
     put_bytes(out, &m.credential);
     put_bytes(out, &m.payload);
+}
+
+/// What a client that reads only the refusal codes of zero-rs 0.2 is sent
+/// in place of `outbound`, if not `outbound` itself.
+///
+/// A refusal with code 13, `NotLeader`, which such a client cannot decode,
+/// becomes one with code 2, `Stopped`: the one code it reads that, like
+/// `NotLeader`, leaves the outcome of a command that was waiting unknown.
+/// Its detail says what happened and names the primary, for a person to
+/// read (DX0559). Every other outbound is sent as it is: `None`.
+pub fn for_older_client(outbound: &Outbound) -> Option<Outbound> {
+    match &outbound.reply {
+        Reply::Refused(refusal) if refusal.code == RefusalCode::NotLeader => Some(Outbound {
+            request: outbound.request,
+            reply: Reply::Refused(Refusal::new(RefusalCode::Stopped, refusal.to_string())),
+        }),
+        _ => None,
+    }
 }
 
 /// Appends the encoding of an outbound to `out`.

@@ -12,12 +12,16 @@
 //! - **network**: `clients` connections of the native protocol, each with
 //!   one command on its way, against a server on the loopback interface.
 //! - **h3**: the same over HTTP/3, each command a POST.
+//! - **cluster**: the closed loop against a replication group of three
+//!   nodes on this machine, whose replicas talk over TCP on the loopback
+//!   interface ([`LocalGroup`], [`group_loop`]).
 //!
 //! Every command is a deposit of 1 into the sample ledger, spread over
 //! `keys` keys.
 
 #![forbid(unsafe_code)]
 
+mod cluster;
 mod h3;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -32,6 +36,8 @@ use zr_client::{Client, Message, Reply, RequestId};
 use zr_runtime::{Call, Handle, Outcome};
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Command;
+
+pub use cluster::{LocalGroup, REPLICAS, group_loop};
 
 /// What one run measured.
 pub struct Report {

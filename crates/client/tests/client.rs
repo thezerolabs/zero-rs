@@ -61,6 +61,11 @@ impl Peer {
             .read_exact(&mut opening)
             .expect("the client opens the connection");
         assert_eq!(opening, PREFACE);
+        // Then it says that it reads every refusal code this version sends.
+        assert_eq!(
+            peer.frame(),
+            ClientFrame::Ping(Bytes::from_static(frame::HELLO))
+        );
         peer
     }
 

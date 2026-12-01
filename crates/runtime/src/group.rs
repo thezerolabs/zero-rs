@@ -1,0 +1,1294 @@
+//! A runtime that runs as one replica of a replication group.
+//!
+//! Each partition of such a runtime is a replica of its partition's group:
+//! the same partition on every node of the group. Its thread drives the
+//! replica's protocol (`zr_cluster::Replica`) and the engine's [`Member`]
+//! beside it, in the order the simulator checks (DX0544): after every call
+//! into the replica the member is brought in line, and then what the
+//! replica asked for is carried out. Messages for peers go to the
+//! [`PeerLinks`]; operations for the disk go to a thread of the partition's
+//! own, which runs them one after another on the partition's
+//! [`BatchStore`] and hands each report back in order. Whatever arrives
+//! from either is put in the partition's inbox before the partition is
+//! woken through `PartShared::wake`, so that a peer's acknowledgement
+//! reaches a primary that sleeps at once (DX0551).
+//!
+//! A primary builds its engine from a copy of its standby: a second copy
+//! of the partition that the follower thread feeds with what the group
+//! committed, and that takes the snapshots. An application whose partition
+//! cannot be copied gets an engine that replays the whole log (DX0552).
+//! Whatever reads the log, the standby, views, sinks and subscriptions
+//! catching up, reads it behind the replica's read point, never past what
+//! the group committed.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use zr_base::mpsc;
+use zr_cluster::{
+    Bounded, Config as ReplicaConfig, DiskDone, DiskOp, Message, OpenReader, Output, ReadPoint,
+    Replica, Role,
+};
+use zr_core::{App, Hooks, LogError, LogReader, Lsn, Nanos, PartitionId, Refusal, RefusalCode};
+use zr_engine::{
+    Caller, CatchUpFollower, Core, EngineConfig, EngineStats, Follower, Member, Outcome,
+    Replica as Standby, SharedView, SinkFollower, ViewFollower,
+};
+use zr_io::Clock;
+use zr_store::batches::{BatchReader, BatchStore};
+
+use crate::catchup::deliver as deliver_item;
+use crate::config::RuntimeConfig;
+use crate::edge::EdgeEvent;
+use crate::error::RuntimeError;
+use crate::follow::{self, PartFollowers};
+use crate::links::{Inbound, PeerLinks};
+use crate::request::{Request, Token};
+use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
+use crate::shared::{AWAKE, PARKED, PartShared, Shared, shutting_down};
+use crate::storage::Storage;
+use crate::stream::Offer;
+
+/// How a runtime joins a replication group. Given to
+/// [`Builder::group`](crate::Builder::group).
+#[derive(Clone, Debug)]
+pub struct GroupConfig {
+    /// The group's identity, which every message between its replicas
+    /// carries. Messages of another group are dropped. Not 0.
+    pub cluster_id: u64,
+    /// This node's number in the group, from 0.
+    pub me: u16,
+    /// How many replicas the group has: 3 or 5, or 1 for a group of one.
+    pub replicas: u16,
+    /// Whether this node may start a new group: a partition whose storage
+    /// was never formatted is formatted, as view 0 with nothing in its log.
+    /// Without it, such a partition learns the group's state from the
+    /// others (DX0510). Set it on every node for the first start of a new
+    /// group, and only then: a node whose disk was lost must recover from
+    /// the others, never start afresh (DX0553).
+    pub new_group: bool,
+    /// How many messages from peers wait for each partition before more
+    /// are dropped, as a network may drop them.
+    pub inbox: usize,
+    /// How many bytes of messages from peers wait for each partition
+    /// before more are dropped. A message longer than this is taken only
+    /// when none waits.
+    pub inbox_bytes: usize,
+    /// How many operations wait for each partition's disk. An operation
+    /// past that fails, and the replica stops as it does after a failed
+    /// write.
+    pub disk_queue: usize,
+    /// Changes the settings of the partitions' replicas: their timers and
+    /// their bounds. The default leaves them as [`ReplicaConfig::new`] made
+    /// them.
+    pub tune: fn(&mut ReplicaConfig),
+}
+
+fn as_is(_: &mut ReplicaConfig) {}
+
+impl GroupConfig {
+    /// Replica `me` of the group `cluster_id` of `replicas` replicas, with
+    /// the usual settings.
+    pub fn new(cluster_id: u64, me: u16, replicas: u16) -> GroupConfig {
+        GroupConfig {
+            cluster_id,
+            me,
+            replicas,
+            new_group: false,
+            inbox: 8192,
+            inbox_bytes: 64 << 20,
+            disk_queue: 1 << 14,
+            tune: as_is,
+        }
+    }
+
+    /// The settings of the replica of `partition`.
+    fn replica_config(&self, partition: PartitionId, seed: u64) -> ReplicaConfig {
+        let mut c = ReplicaConfig::new(self.cluster_id, partition, self.me, self.replicas, seed);
+        (self.tune)(&mut c);
+        c
+    }
+}
+
+/// How many readers a primary's subscriptions catching up share.
+const CATCH_UP_READERS: usize = 2;
+/// How long a primary waits before it asks again for an engine that could
+/// not be built, as while a batch it would replay is being repaired.
+const BUILD_RETRY: Duration = Duration::from_millis(10);
+/// The shortest time between two ticks of a replica.
+const MIN_TICK: Nanos = 1_000_000;
+/// How many steps the follower takes in one round to bring the standby up
+/// to where a copy was asked for.
+const COPY_STEPS: usize = 16;
+/// How long the disk thread waits before it looks whether it is to end.
+const DISK_POLL: Duration = Duration::from_millis(50);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A copy of the standby, for the primary to build its engine from.
+struct Copied<A: App> {
+    /// Where the primary asked for it.
+    at: Lsn,
+    /// The copy, if the standby could be copied there. Without one the
+    /// engine is built from an empty partition and the whole log.
+    core: Option<Core<A>>,
+}
+
+struct Copying<A: App> {
+    asked: Option<Lsn>,
+    answer: Option<Copied<A>>,
+}
+
+/// What reaches a partition of a group from other threads: messages from
+/// peers, reports from its disk, and the copy of its standby it asked for.
+pub(crate) struct GroupInbox<A: App> {
+    peer: Mutex<PeerQueue>,
+    disk: Mutex<VecDeque<DiskDone>>,
+    copying: Mutex<Copying<A>>,
+    cap: usize,
+    cap_bytes: usize,
+}
+
+/// Messages from peers, and how many bytes they took on the wire.
+#[derive(Default)]
+struct PeerQueue {
+    messages: VecDeque<Message>,
+    bytes: usize,
+}
+
+impl PeerQueue {
+    /// Hands over every message that waits.
+    fn take_into(&mut self, into: &mut VecDeque<Message>) {
+        std::mem::swap(&mut self.messages, into);
+        self.bytes = 0;
+    }
+}
+
+impl<A: App> GroupInbox<A> {
+    fn new(cap: usize, cap_bytes: usize) -> GroupInbox<A> {
+        GroupInbox {
+            peer: Mutex::new(PeerQueue::default()),
+            disk: Mutex::new(VecDeque::new()),
+            copying: Mutex::new(Copying {
+                asked: None,
+                answer: None,
+            }),
+            cap: cap.max(1),
+            cap_bytes,
+        }
+    }
+
+    /// Takes a message from a peer, `len` bytes on the wire. Returns false
+    /// if it was dropped.
+    fn push_peer(&self, message: Message, len: usize) -> bool {
+        let mut peer = lock(&self.peer);
+        let full = peer.messages.len() >= self.cap
+            || (!peer.messages.is_empty() && peer.bytes.saturating_add(len) > self.cap_bytes);
+        if full {
+            return false;
+        }
+        peer.messages.push_back(message);
+        peer.bytes = peer.bytes.saturating_add(len);
+        true
+    }
+
+    /// Whether anything waits for the partition.
+    fn has_any(&self) -> bool {
+        !lock(&self.peer).messages.is_empty()
+            || !lock(&self.disk).is_empty()
+            || lock(&self.copying).answer.is_some()
+    }
+
+    /// Asks for a copy of the standby that has applied up to `at`.
+    fn ask(&self, at: Lsn) {
+        lock(&self.copying).asked = Some(at);
+    }
+
+    /// Hands the partition the copy it asked for. A request made since,
+    /// for another position, stays asked.
+    fn answer(&self, copied: Copied<A>) {
+        let mut copying = lock(&self.copying);
+        if copying.asked == Some(copied.at) {
+            copying.asked = None;
+        }
+        copying.answer = Some(copied);
+    }
+
+    fn take_answer(&self) -> Option<Copied<A>> {
+        lock(&self.copying).answer.take()
+    }
+}
+
+/// A partition's operations for its disk, on their way to the thread that
+/// runs them.
+struct DiskQueue {
+    ops: Mutex<DiskOps>,
+    ready: Condvar,
+    cap: usize,
+}
+
+#[derive(Default)]
+struct DiskOps {
+    queue: VecDeque<DiskOp>,
+    /// An operation found the queue full. Once those before it are done it
+    /// fails, and nothing after it is run.
+    overflow: bool,
+    /// The partition has left: the thread ends once the queue is empty.
+    stop: bool,
+}
+
+impl DiskQueue {
+    fn new(cap: usize) -> DiskQueue {
+        DiskQueue {
+            ops: Mutex::new(DiskOps::default()),
+            ready: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn give(&self, op: DiskOp) {
+        let mut ops = lock(&self.ops);
+        if ops.overflow || ops.stop {
+            return;
+        }
+        if ops.queue.len() >= self.cap {
+            ops.overflow = true;
+        } else {
+            ops.queue.push_back(op);
+        }
+        drop(ops);
+        self.ready.notify_one();
+    }
+
+    /// Lets the disk thread end once it has run what it was given.
+    fn stop(&self) {
+        lock(&self.ops).stop = true;
+        self.ready.notify_one();
+    }
+
+    /// The next operation to run, `Some(None)` for one that fails because
+    /// the queue was full, or `None` once the thread is to end.
+    fn next(&self, workers_stop: &AtomicBool) -> Option<Option<DiskOp>> {
+        let mut ops = lock(&self.ops);
+        loop {
+            if let Some(op) = ops.queue.pop_front() {
+                return Some(Some(op));
+            }
+            if ops.overflow {
+                ops.overflow = false;
+                ops.stop = true;
+                return Some(None);
+            }
+            if ops.stop || workers_stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            ops = match self.ready.wait_timeout(ops, DISK_POLL) {
+                Ok((ops, _)) => ops,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+}
+
+/// The body of a partition's disk thread: runs the operations in the
+/// order given, and hands each report to the partition in that order. A
+/// write or a sync that fails is not retried: the store stops, and every
+/// operation after it fails (D41).
+fn disk_run<A: App>(
+    shared: Arc<Shared<A>>,
+    inbox: Arc<GroupInbox<A>>,
+    partition: PartitionId,
+    mut store: BatchStore,
+    queue: Arc<DiskQueue>,
+) {
+    let part = &shared.parts[partition as usize];
+    while let Some(next) = queue.next(&shared.workers_stop) {
+        let done = match next {
+            Some(op) => store.run(op),
+            None => DiskDone::Failed,
+        };
+        lock(&inbox.disk).push_back(done);
+        part.wake();
+    }
+}
+
+/// A reader of the committed log: one of `open`'s, behind `point`.
+fn committed_reader(open: &OpenReader, point: &ReadPoint) -> Result<Box<dyn LogReader>, LogError> {
+    Ok(Box::new(Bounded::new(open()?, point.clone())))
+}
+
+/// Takes what arrives over the links and hands it to its partition.
+struct GroupInbound<A: App> {
+    shared: Arc<Shared<A>>,
+    cluster_id: u64,
+}
+
+impl<A: App> Inbound for GroupInbound<A> {
+    fn deliver(&self, bytes: Bytes) {
+        // A message that cannot be read, or that is for another group or
+        // a partition this node does not have, is dropped as noise.
+        let Ok(message) = Message::decode(&bytes) else {
+            return;
+        };
+        if message.cluster_id != self.cluster_id {
+            return;
+        }
+        let Some(part) = self.shared.parts.get(message.partition as usize) else {
+            return;
+        };
+        let Some(inbox) = part.group.get() else {
+            return;
+        };
+        if inbox.push_peer(message, bytes.len()) {
+            part.wake();
+        }
+    }
+}
+
+fn panic_text(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "no message".to_string()
+    }
+}
+
+/// The thread of one partition that is a replica of its group.
+struct GroupPart<A: App, H: Hooks<A>> {
+    id: PartitionId,
+    shared: Arc<Shared<A>>,
+    inbox: Arc<GroupInbox<A>>,
+    replica: Replica,
+    member: Member<A, Token<A>, H>,
+    /// The hooks each engine is given a clone of.
+    hooks: H,
+    clone_hooks: fn(&H) -> H,
+    open: OpenReader,
+    /// The engine's subscriptions catching up, while there is an engine.
+    /// They are read here, not on the follower thread, so that they end
+    /// with the engine: nothing reaches a subscriber after the notice that
+    /// its subscription ended (DX0557).
+    catch_up: Option<CatchUpFollower<Token<A>>>,
+    rx: mpsc::Receiver<Request<A>>,
+    links: Arc<dyn PeerLinks>,
+    disk: Arc<DiskQueue>,
+    out: Vec<Output>,
+    /// Where the replica's clock starts.
+    origin: Instant,
+    tick_every: Nanos,
+    next_tick: Nanos,
+    /// Where the follower was last asked for a copy of the standby.
+    asked: Option<Lsn>,
+    /// When an engine that could not be built is asked for again.
+    retry_at: Option<Instant>,
+    peers: VecDeque<Message>,
+    dones: VecDeque<DiskDone>,
+    /// Edges that were given something this turn and must be woken.
+    touched: Vec<u32>,
+    /// The edge request being decided, so that it still gets an answer if
+    /// the application panics while deciding it.
+    current: Option<(u32, u64, u64)>,
+    reported_stop: bool,
+    published: EngineStats,
+}
+
+impl<A: App, H: Hooks<A>> GroupPart<A, H> {
+    fn now(&self) -> Nanos {
+        self.origin.elapsed().as_nanos() as Nanos
+    }
+
+    /// The thread's body. Returns when the runtime shuts down, or after the
+    /// application failed on this thread.
+    fn run(mut self) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        let _ = me.thread.set(std::thread::current());
+        let spin = shared.cfg.spin.max(1);
+        let mut idle: u32 = 0;
+        // What the replica asked for as it started.
+        let mut failed = false;
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.after())) {
+            self.after_panic(&*payload);
+            failed = true;
+        }
+        while !failed && !shared.shutdown.load(Ordering::Relaxed) {
+            let worked = match catch_unwind(AssertUnwindSafe(|| self.turn())) {
+                Ok(worked) => worked,
+                Err(payload) => {
+                    // What the application left behind cannot be trusted,
+                    // and neither can the replica beside it. This replica
+                    // takes no further part in its group, which goes on
+                    // with the others (DX0555).
+                    self.after_panic(&*payload);
+                    failed = true;
+                    break;
+                }
+            };
+            self.report_stop();
+            if worked {
+                idle = 0;
+                continue;
+            }
+            if idle < spin {
+                idle += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            let wait = self.until_due().min(shared.cfg.max_sleep);
+            me.sleeping.store(PARKED, Ordering::SeqCst);
+            // Pairs with the fence in `PartShared::wake`: either this thread
+            // sees what was handed to it, or whoever handed it sees that it
+            // sleeps and unparks it.
+            fence(Ordering::SeqCst);
+            let waiting = (self.can_accept() && !self.rx.is_empty()) || self.inbox.has_any();
+            if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
+                me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
+                std::thread::park_timeout(wait);
+            }
+            me.sleeping.store(AWAKE, Ordering::SeqCst);
+        }
+        if failed {
+            self.refuse_while_stopped();
+        }
+        self.wind_down();
+    }
+
+    /// After the application panicked: refuses every request with the
+    /// reason, as a single node whose partition stopped does, until the
+    /// runtime shuts down. The replica is not driven again, and what its
+    /// peers send is dropped unread.
+    fn refuse_while_stopped(&mut self) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        let reason = lock(&me.reason)
+            .clone()
+            .unwrap_or_else(|| "the partition failed".to_string());
+        self.disk.stop();
+        while !shared.shutdown.load(Ordering::Relaxed) {
+            lock(&self.inbox.peer).take_into(&mut self.peers);
+            self.peers.clear();
+            lock(&self.inbox.disk).clear();
+            let _ = self.inbox.take_answer();
+            let mut refused = false;
+            while let Some(request) = self.rx.pop() {
+                self.refuse(request, Refusal::new(RefusalCode::Stopped, reason.clone()));
+                refused = true;
+            }
+            self.wake_edges();
+            if refused {
+                continue;
+            }
+            me.sleeping.store(PARKED, Ordering::SeqCst);
+            // Pairs with the fence in `PartShared::wake`, as in `run`.
+            fence(Ordering::SeqCst);
+            if self.rx.is_empty() && !shared.shutdown.load(Ordering::SeqCst) {
+                std::thread::park_timeout(shared.cfg.max_sleep);
+            }
+            me.sleeping.store(AWAKE, Ordering::SeqCst);
+        }
+    }
+
+    /// How long until the replica's next tick, the engine's next timer, the
+    /// next try at building an engine, or the next look at subscriptions
+    /// catching up.
+    fn until_due(&self) -> Duration {
+        let mut wait = Duration::from_nanos(self.next_tick.saturating_sub(self.now()));
+        if let Some(at) = self.member.engine().and_then(|e| e.next_timer()) {
+            let now = self.shared.clock.wall();
+            wait = wait.min(Duration::from_nanos(at.0.saturating_sub(now.0)));
+        }
+        if let Some(at) = self.retry_at {
+            wait = wait.min(at.saturating_duration_since(Instant::now()));
+        }
+        if self.catch_up.as_ref().is_some_and(|f| !f.is_empty()) {
+            wait = wait.min(self.shared.cfg.follower_idle);
+        }
+        wait
+    }
+
+    /// Whether requests can be taken: always without an engine, since the
+    /// member then refuses them at once.
+    fn can_accept(&self) -> bool {
+        self.member.engine().is_none_or(|e| e.can_accept())
+    }
+
+    /// One round of work. Returns whether there was any.
+    fn turn(&mut self) -> bool {
+        let now = self.now();
+        self.member.set_time(self.shared.clock.wall());
+        let mut worked = false;
+        std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
+        while let Some(done) = self.dones.pop_front() {
+            self.replica.disk_done(now, done, &mut self.out);
+            self.after();
+            worked = true;
+        }
+        lock(&self.inbox.peer).take_into(&mut self.peers);
+        while let Some(message) = self.peers.pop_front() {
+            self.replica.receive(now, message, &mut self.out);
+            self.after();
+            worked = true;
+        }
+        if let Some(copied) = self.inbox.take_answer() {
+            self.copied(copied);
+            worked = true;
+        }
+        if now >= self.next_tick {
+            self.next_tick = now + self.tick_every;
+            self.replica.tick(now, &mut self.out);
+            self.after();
+        }
+        if self.retry_at.is_some_and(|at| Instant::now() >= at) {
+            self.retry_at = None;
+            self.after();
+        }
+        let mut taken = 0;
+        while taken < self.shared.cfg.intake_burst && self.can_accept() {
+            let Some(request) = self.rx.pop() else { break };
+            self.offer(request, now);
+            taken += 1;
+        }
+        if taken > 0 || self.member.engine().is_some() {
+            // The engine decides what it was given and what its timers
+            // asked for, and its batch goes to the replica.
+            self.after();
+        }
+        worked |= taken > 0;
+        if worked {
+            // Before anything is handed out, so that whoever has an answer
+            // reads counters that count its request.
+            self.publish();
+        }
+        if self.release() {
+            self.publish();
+            worked = true;
+        }
+        if self.catch_ups() {
+            // What a subscriber caught up on lets the engine release what
+            // it held for it.
+            self.release();
+            worked = true;
+        }
+        worked
+    }
+
+    /// Brings the member in line with the replica after a call into it,
+    /// then carries out what the replica asked for, in order.
+    fn after(&mut self) {
+        self.member
+            .after(&mut self.replica, &mut self.out, &mut |_, _| {});
+        for output in self.out.drain(..) {
+            match output {
+                Output::Send { to, message } => {
+                    let mut bytes = Vec::new();
+                    message.encode(&mut bytes);
+                    // A message the links drop is lost as on a network: the
+                    // protocol sends again what matters.
+                    let _ = self.links.send(to, Bytes::from(bytes));
+                }
+                Output::Disk(op) => self.disk.give(op),
+                Output::Committed { .. }
+                | Output::ReadReady { .. }
+                | Output::ReadFailed { .. }
+                | Output::Role { .. } => {}
+            }
+        }
+        if self.member.engine().is_none() {
+            self.catch_up = None;
+        }
+        if let Some(at) = self.member.wants_core(&self.replica) {
+            self.want_core(at);
+        }
+    }
+
+    /// The replica is the primary and ready for an engine built at `at`:
+    /// asks the follower thread for a copy of the standby there.
+    fn want_core(&mut self, at: Lsn) {
+        if self.asked == Some(at) || self.retry_at.is_some() {
+            return;
+        }
+        self.asked = Some(at);
+        self.inbox.ask(at);
+        if let Some(follower) = self.shared.parts[self.id as usize].catch_up.follower.get() {
+            follower.unpark();
+        }
+    }
+
+    /// The follower answered: builds the engine from the copy, if the
+    /// replica still wants one there.
+    fn copied(&mut self, copied: Copied<A>) {
+        if self.asked == Some(copied.at) {
+            self.asked = None;
+        }
+        if self.member.wants_core(&self.replica) != Some(copied.at) {
+            return;
+        }
+        let core = match copied.core {
+            Some(core) => core,
+            None => {
+                let cfg = &self.shared.cfg.engine;
+                Core::new(
+                    self.shared.app.clone(),
+                    self.id,
+                    cfg.idem_entries,
+                    cfg.idem_bytes,
+                )
+            }
+        };
+        let hooks = (self.clone_hooks)(&self.hooks);
+        match self.member.promote(&self.replica, core, hooks) {
+            Ok(true) => {
+                let point = self.member.point().clone();
+                let readers = (0..CATCH_UP_READERS)
+                    .filter_map(|_| committed_reader(&self.open, &point).ok())
+                    .collect();
+                self.catch_up = Some(CatchUpFollower::new(readers));
+                self.publish();
+            }
+            Ok(false) => {}
+            // A batch it replays is damaged and being repaired, for one.
+            Err(_) => self.retry_at = Some(Instant::now() + BUILD_RETRY),
+        }
+    }
+
+    fn offer(&mut self, request: Request<A>, now: Nanos) {
+        match request {
+            Request::Command {
+                to,
+                key,
+                principal,
+                tenant,
+                idem,
+                command,
+            } => {
+                self.mark(&to);
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
+                self.member.command(to, &caller, idem, command);
+            }
+            Request::Query {
+                to,
+                key,
+                principal,
+                tenant,
+                after,
+                query,
+            } => {
+                self.mark(&to);
+                let caller = Caller {
+                    key: &key,
+                    principal: &principal,
+                    tenant: &tenant,
+                };
+                self.member.query(
+                    &mut self.replica,
+                    now,
+                    to,
+                    &caller,
+                    after,
+                    query,
+                    &mut self.out,
+                );
+            }
+            Request::Signal { to, key, payload } => {
+                self.mark(&to);
+                self.member.signal(to, &key, payload);
+            }
+            Request::Subscribe { to, key, after } => match after {
+                Some(after) => self.member.subscribe_after(to, &key, after),
+                None => self.member.subscribe(to, &key),
+            },
+            Request::Unsubscribe { to, key } => self.member.unsubscribe(to, &key),
+            Request::Drop { to, key } => {
+                if let Some(engine) = self.member.engine_mut() {
+                    engine.drop_subscription(&to, &key);
+                }
+            }
+        }
+        self.current = None;
+    }
+
+    fn mark(&mut self, token: &Token<A>) {
+        if let Token::Edge {
+            edge,
+            conn,
+            request,
+        } = token
+        {
+            self.current = Some((*edge, *conn, *request));
+        }
+    }
+
+    /// Hands out everything the member releases, and wakes the edges that
+    /// got something.
+    fn release(&mut self) -> bool {
+        let mut any = false;
+        while let Some((token, outcome)) = self.member.next_outcome() {
+            any = true;
+            self.deliver(token, outcome);
+        }
+        self.wake_edges();
+        any
+    }
+
+    fn wake_edges(&mut self) {
+        for edge in self.touched.drain(..) {
+            if let Some(port) = self.shared.edge(edge) {
+                port.wake();
+            }
+        }
+    }
+
+    /// One bounded round of the engine's subscriptions that catch up.
+    /// Returns whether anything happened.
+    fn catch_ups(&mut self) -> bool {
+        let (Some(engine), Some(follower)) = (self.member.engine_mut(), self.catch_up.as_mut())
+        else {
+            return false;
+        };
+        // Only now, with everything the engine released before them
+        // delivered (DX0301).
+        let mut worked = false;
+        while let Some(part) = engine.take_catch_up() {
+            follower.add(part);
+            worked = true;
+        }
+        if follower.is_empty() {
+            return worked;
+        }
+        let shared = &*self.shared;
+        let touched = &mut self.touched;
+        worked |= follower.step(&*shared.app, &mut |token, key, position, body| {
+            deliver_item(shared, token, key, position, body, touched)
+        });
+        while let Some((id, through, how)) = follower.take_done() {
+            engine.caught_up(id, through, how);
+            worked = true;
+        }
+        self.wake_edges();
+        worked
+    }
+
+    fn touch(&mut self, edge: u32) {
+        if !self.touched.contains(&edge) {
+            self.touched.push(edge);
+        }
+    }
+
+    /// Hands one outcome to whoever waits for it, as a partition of a
+    /// single node does. A subscription whose subscriber has gone, or
+    /// cannot keep up, is ended in the engine, if there still is one.
+    fn deliver(&mut self, token: Token<A>, outcome: Outcome<A>) {
+        match token {
+            Token::Slot(slot) => slot.fill(outcome),
+            Token::Stream(tx) => match tx.stream.offer(outcome) {
+                Offer::Taken => {}
+                Offer::Full(Outcome::Push { key, position, .. }) => {
+                    if let Some(engine) = self.member.engine_mut() {
+                        engine.drop_subscription(&Token::Stream(tx.clone()), &key);
+                    }
+                    self.publish();
+                    tx.stream.end(Outcome::Lagged { key, position });
+                }
+                Offer::Gone(Outcome::Push { key, .. }) => {
+                    if let Some(engine) = self.member.engine_mut() {
+                        engine.drop_subscription(&Token::Stream(tx.clone()), &key);
+                    }
+                }
+                Offer::Full(_) | Offer::Gone(_) => {}
+            },
+            Token::Edge {
+                edge,
+                conn,
+                request,
+            } => {
+                let Some(port) = self.shared.edge(edge).cloned() else {
+                    return;
+                };
+                let token = Token::Edge {
+                    edge,
+                    conn,
+                    request,
+                };
+                if port.closed.load(Ordering::Relaxed) {
+                    if let (Outcome::Push { key, .. }, Some(engine)) =
+                        (&outcome, self.member.engine_mut())
+                    {
+                        engine.drop_subscription(&token, key);
+                    }
+                    return;
+                }
+                if outcome.is_answer() {
+                    port.answer(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    });
+                } else if matches!(outcome, Outcome::Push { .. }) {
+                    if let Err(event) = port.item(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    }) {
+                        let EdgeEvent::Outcome {
+                            outcome: Outcome::Push { key, position, .. },
+                            ..
+                        } = event
+                        else {
+                            return;
+                        };
+                        // The subscription ends here, and the items the
+                        // engine holds for it go, so that nothing follows
+                        // the one that was lost.
+                        if let Some(engine) = self.member.engine_mut() {
+                            engine.cut_subscription(&token, &key);
+                        }
+                        self.publish();
+                        port.spill(EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome: Outcome::Lagged { key, position },
+                        });
+                    }
+                } else {
+                    port.notice(EdgeEvent::Outcome {
+                        conn,
+                        request,
+                        outcome,
+                    });
+                }
+                self.touch(edge);
+            }
+        }
+    }
+
+    /// Answers a request without the member.
+    fn refuse(&mut self, request: Request<A>, refusal: Refusal) {
+        match request {
+            Request::Command { to, .. }
+            | Request::Query { to, .. }
+            | Request::Signal { to, .. }
+            | Request::Subscribe { to, .. }
+            | Request::Unsubscribe { to, .. } => self.deliver(to, Outcome::Refused(refusal)),
+            Request::Drop { .. } => {}
+        }
+    }
+
+    /// Publishes the engine's counters for other threads, while there is
+    /// an engine, if they changed (DX0801).
+    fn publish(&mut self) {
+        let Some(engine) = self.member.engine() else {
+            return;
+        };
+        let stats = engine.stats();
+        if stats != self.published {
+            self.shared.parts[self.id as usize].stats.store(&stats);
+            self.published = stats;
+        }
+    }
+
+    /// Reports the partition stopped once its replica has: a write or a
+    /// sync failed. The member refuses every request from then on.
+    fn report_stop(&mut self) {
+        if self.reported_stop || self.replica.role() != Role::Stopped {
+            return;
+        }
+        self.stopped("the replica stopped after a write or a sync failed".to_string());
+    }
+
+    fn stopped(&mut self, reason: String) {
+        self.reported_stop = true;
+        self.publish();
+        let me = &self.shared.parts[self.id as usize];
+        *lock(&me.reason) = Some(reason);
+        me.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// After the application panicked on this thread: the request being
+    /// decided is answered, the engine halts, and what it held is refused.
+    fn after_panic(&mut self, payload: &(dyn Any + Send)) {
+        let reason = format!("the partition failed: {}", panic_text(payload));
+        if let Some((edge, conn, request)) = self.current.take() {
+            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+            self.deliver(
+                Token::Edge {
+                    edge,
+                    conn,
+                    request,
+                },
+                Outcome::Refused(refusal),
+            );
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(engine) = self.member.engine_mut() {
+                engine.halt(reason.clone());
+            }
+            self.release();
+        }));
+        self.stopped(reason);
+    }
+
+    /// Leaves in order: requests still queued are refused, what the engine
+    /// appended is given the time of a shutdown to be committed by the
+    /// group, subscribers are told, and the disk thread ends once it has
+    /// run what it was given.
+    fn wind_down(&mut self) {
+        let mut left = Vec::new();
+        self.rx.close(|request| left.push(request));
+        for request in left {
+            self.refuse(request, shutting_down());
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let deadline = Instant::now() + self.shared.cfg.shutdown_grace;
+            while self
+                .member
+                .engine()
+                .is_some_and(|e| !e.is_idle() && !e.is_stopped())
+            {
+                if !self.turn() {
+                    if Instant::now() >= deadline {
+                        if let Some(engine) = self.member.engine_mut() {
+                            engine.halt("shutdown gave up waiting for the group to commit");
+                        }
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            }
+            if let Some(engine) = self.member.engine_mut() {
+                engine.end_subscriptions(shutting_down());
+            }
+            self.release();
+        }));
+        self.publish();
+        self.disk.stop();
+        self.wake_edges();
+    }
+}
+
+/// A seed for a replica's random choices, which differ between replicas
+/// and between starts.
+fn seed(me: u16, partition: PartitionId) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    now ^ (u64::from(me) << 48) ^ (u64::from(partition) << 16) ^ 0x5bd1_e995
+}
+
+/// What the builder hands over to start a runtime as a replica of a group.
+pub(crate) struct Start<A: App, H: Hooks<A>> {
+    pub(crate) app: Arc<A>,
+    pub(crate) cfg: RuntimeConfig,
+    pub(crate) storage: Box<dyn Storage>,
+    pub(crate) hooks: Box<dyn FnMut(PartitionId) -> H>,
+    pub(crate) clone_hooks: fn(&H) -> H,
+    pub(crate) views: Vec<MakeView<A>>,
+    pub(crate) sinks: Vec<MakeSink>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) group: GroupConfig,
+    pub(crate) links: Arc<dyn PeerLinks>,
+    pub(crate) threads: usize,
+}
+
+/// One partition, opened and ready for its threads.
+struct Opened<A: App, H: Hooks<A>> {
+    replica: Replica,
+    out: Vec<Output>,
+    origin: Instant,
+    tick_every: Nanos,
+    member: Member<A, Token<A>, H>,
+    hooks: H,
+    open: OpenReader,
+    store: BatchStore,
+    followers: PartFollowers<A>,
+}
+
+/// Opens every partition as a replica of its group and starts the threads.
+pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, RuntimeError> {
+    let Start {
+        app,
+        cfg,
+        mut storage,
+        mut hooks,
+        clone_hooks,
+        mut views,
+        mut sinks,
+        clock,
+        group,
+        links,
+        threads,
+    } = s;
+    if let Err(why) = group.replica_config(0, 0).check() {
+        return Err(RuntimeError::Config(format!("the group: {why}")));
+    }
+    let mut opened = Vec::new();
+    let mut view_stores: Vec<(String, Vec<SharedView>)> =
+        views.iter().map(|_| (String::new(), Vec::new())).collect();
+    for partition in 0..cfg.partitions {
+        let io = |e: std::io::Error| RuntimeError::Log {
+            partition,
+            error: LogError::Io(e),
+        };
+        let failed = |error| RuntimeError::Partition { partition, error };
+        let dirs = storage.replica(partition)?;
+        let mut snapshots = dirs.snapshots;
+        let snapshot = match &mut snapshots {
+            Some(store) => store.latest()?,
+            None => None,
+        };
+        if group.new_group && !BatchStore::formatted(&*dirs.meta).map_err(io)? {
+            if snapshot.is_some() || !dirs.log.list().map_err(io)?.is_empty() {
+                return Err(RuntimeError::Config(format!(
+                    "partition {partition} holds data, so it cannot start a new group"
+                )));
+            }
+            BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
+                .map_err(io)?;
+        }
+        let (store, boot, _) = BatchStore::boot(dirs.log.clone(), dirs.meta.clone()).map_err(io)?;
+        let rc = group.replica_config(partition, seed(group.me, partition));
+        let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
+        let origin = Instant::now();
+        let mut out = Vec::new();
+        let replica = Replica::new(rc, boot, 0, &mut out)
+            .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
+        let point = ReadPoint::new();
+        let open = BatchReader::opener(dirs.log.clone());
+        let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
+        let engine_cfg = EngineConfig {
+            partition,
+            ..cfg.engine.clone()
+        };
+        let member = Member::new(engine_cfg, point.clone(), open.clone());
+        let mut part = PartFollowers::new(partition, CatchUpFollower::new(Vec::new()));
+        if let Some(store) = snapshots.filter(|_| cfg.snapshot_every > 0) {
+            // The standby starts from what is on disk, and is fed only what
+            // the group committed (DX0539).
+            let core = match &snapshot {
+                Some((lsn, bytes)) => Core::restore(
+                    app.clone(),
+                    partition,
+                    cfg.engine.idem_entries,
+                    cfg.engine.idem_bytes,
+                    *lsn,
+                    bytes,
+                )
+                .map_err(failed)?,
+                None => Core::new(
+                    app.clone(),
+                    partition,
+                    cfg.engine.idem_entries,
+                    cfg.engine.idem_bytes,
+                ),
+            };
+            part.replica = Some(Standby::new(core, reader()?, store, cfg.snapshot_every));
+        }
+        drop(snapshot);
+        // A group keeps its whole log (DX0554), so every view and sink can
+        // start from its first position.
+        for (at, make) in views.iter_mut().enumerate() {
+            let (projection, store) = make(partition)?;
+            reaches(
+                partition,
+                "view",
+                projection.name(),
+                store.checkpoint(),
+                Lsn(1),
+            )?;
+            if partition == 0 {
+                view_stores[at].0 = projection.name().to_string();
+            }
+            let store = SharedView::new(store);
+            view_stores[at].1.push(store.clone());
+            part.others.push(Box::new(ViewFollower::new(
+                app.clone(),
+                projection,
+                store,
+                reader()?,
+            )));
+        }
+        for make in sinks.iter_mut() {
+            let mut sink = make(partition);
+            if let Ok(at) = sink.position(partition) {
+                reaches(partition, "sink", sink.name(), at, Lsn(1))?;
+            }
+            part.others
+                .push(Box::new(SinkFollower::new(partition, sink, reader()?)));
+        }
+        opened.push(Opened {
+            replica,
+            out,
+            origin,
+            tick_every,
+            member,
+            hooks: hooks(partition),
+            open,
+            store,
+            followers: part,
+        });
+    }
+
+    let mut parts = Vec::new();
+    let mut queues = Vec::new();
+    let mut inboxes = Vec::new();
+    for _ in 0..cfg.partitions {
+        let (tx, rx) = mpsc::channel(cfg.request_queue);
+        let part = PartShared::new(tx);
+        let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes));
+        let _ = part.group.set(inbox.clone());
+        parts.push(part);
+        queues.push(rx);
+        inboxes.push(inbox);
+    }
+    let shared = Arc::new(Shared {
+        app,
+        clock,
+        parts,
+        edges: (0..cfg.max_edges).map(|_| OnceLock::new()).collect(),
+        next_edge: AtomicU32::new(0),
+        blobs: None,
+        pins: None,
+        sweep_error: Mutex::new(None),
+        views: view_stores,
+        shutdown: AtomicBool::new(false),
+        workers_stop: AtomicBool::new(false),
+        follower_errors: Mutex::new(Vec::new()),
+        follower_threads: threads.min(cfg.partitions as usize),
+        cfg,
+    });
+    let mut runtime = Runtime {
+        shared: shared.clone(),
+        partitions: Vec::new(),
+        workers: Vec::new(),
+        links: Some(links.clone()),
+        down: false,
+    };
+    let thread = RuntimeError::Thread;
+    let mut followers = Vec::new();
+    for (partition, ((o, rx), inbox)) in opened.into_iter().zip(queues).zip(inboxes).enumerate() {
+        let id = partition as PartitionId;
+        let disk = Arc::new(DiskQueue::new(group.disk_queue));
+        let (shared2, inbox2, disk2, store) =
+            (shared.clone(), inbox.clone(), disk.clone(), o.store);
+        let handle = zr_io::thread::spawn(&format!("zr-disk-{partition}"), None, move || {
+            disk_run(shared2, inbox2, id, store, disk2)
+        })
+        .map_err(thread)?;
+        runtime.workers.push(handle);
+        let part = GroupPart {
+            id,
+            shared: shared.clone(),
+            inbox,
+            replica: o.replica,
+            member: o.member,
+            hooks: o.hooks,
+            clone_hooks,
+            open: o.open,
+            catch_up: None,
+            rx,
+            links: links.clone(),
+            disk,
+            out: o.out,
+            origin: o.origin,
+            tick_every: o.tick_every,
+            next_tick: 0,
+            asked: None,
+            retry_at: None,
+            peers: VecDeque::new(),
+            dones: VecDeque::new(),
+            touched: Vec::new(),
+            current: None,
+            reported_stop: false,
+            published: EngineStats::default(),
+        };
+        let core = shared.cfg.pin_from.map(|first| first + partition);
+        let handle =
+            zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
+                .map_err(thread)?;
+        runtime.partitions.push(handle);
+        followers.push(o.followers);
+    }
+    let mut groups: Vec<Vec<PartFollowers<A>>> = (0..threads).map(|_| Vec::new()).collect();
+    for (at, part) in followers.into_iter().enumerate() {
+        groups[at % threads].push(part);
+    }
+    for (at, parts) in groups.into_iter().enumerate() {
+        if parts.is_empty() {
+            continue;
+        }
+        let shared = shared.clone();
+        let handle = zr_io::thread::spawn(&format!("zr-follow-{at}"), None, move || {
+            follow::run(shared, parts)
+        })
+        .map_err(thread)?;
+        runtime.workers.push(handle);
+    }
+    let inbound = Arc::new(GroupInbound {
+        shared: shared.clone(),
+        cluster_id: group.cluster_id,
+    });
+    links.start(inbound).map_err(thread)?;
+    Ok(runtime)
+}
+
+/// The follower thread's side of the copy of the standby a partition of a
+/// group asks for when it is to build its engine: once the standby has
+/// applied up to where the partition asked, hands it a copy. Returns
+/// whether anything happened.
+pub(crate) fn answer_copy<A: App>(
+    shared: &Shared<A>,
+    partition: PartitionId,
+    standby: Option<&mut Standby<A>>,
+) -> bool {
+    let part = &shared.parts[partition as usize];
+    let Some(inbox) = part.group.get() else {
+        return false;
+    };
+    let Some(at) = lock(&inbox.copying).asked else {
+        return false;
+    };
+    let mut moved = false;
+    let core = match standby {
+        None => None,
+        Some(standby) => {
+            for _ in 0..COPY_STEPS {
+                if standby.core().applied() >= at {
+                    break;
+                }
+                match standby.step() {
+                    Ok(true) => moved = true,
+                    // A failure is noted, and tried again, by the
+                    // follower's own round.
+                    Ok(false) | Err(_) => break,
+                }
+            }
+            let applied = standby.core().applied();
+            if applied < at {
+                // The rest is read in the next round.
+                return moved;
+            }
+            if applied == at {
+                standby.core().duplicate().ok().flatten()
+            } else {
+                // Asked for before the standby got where it is: the
+                // partition has asked again since, or will not want it.
+                None
+            }
+        }
+    };
+    inbox.answer(Copied { at, core });
+    part.wake();
+    true
+}

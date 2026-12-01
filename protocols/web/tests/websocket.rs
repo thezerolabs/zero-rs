@@ -1522,3 +1522,46 @@ fn damaged_conversations_never_panic() {
         assert!(f.is_idle(), "round {round}");
     }
 }
+
+#[test]
+fn not_leader_crosses_the_websocket_only_to_a_client_that_offered_zr_v2() {
+    let not_leader = Refusal::not_leader(Some(2), "this replica is a backup");
+    let mut seen = Vec::new();
+    for offer in ["zr.v1", "zr.v2, zr.v1"] {
+        let mut f = Fixture::plain();
+        let mut request = upgrade();
+        request.headers.remove("sec-websocket-protocol");
+        request.headers.push("sec-websocket-protocol", offer);
+        let response = accepted(f.request(1, request), 1);
+        assert_eq!(response.status, 101);
+        let confirmed = field(&response, "sec-websocket-protocol").map(str::to_string);
+
+        assert!(say(&mut f, 1, &Message::command(7, "open", "acct-1", "")).is_empty());
+        assert_eq!(f.gateway.take().len(), 1);
+        let out = f.reply(1, Reply::Refused(not_leader.clone()));
+        seen.push((confirmed, heard(&out, 1)));
+    }
+    // A client from before is told the partition stopped, and the detail
+    // names the primary for a person.
+    let stopped = Refusal::new(RefusalCode::Stopped, not_leader.to_string());
+    assert!(stopped.detail.contains("replica 2"));
+    assert_eq!(
+        seen,
+        vec![
+            (
+                Some("zr.v1".to_string()),
+                vec![Outbound {
+                    request: 7,
+                    reply: Reply::Refused(stopped),
+                }]
+            ),
+            (
+                Some("zr.v2".to_string()),
+                vec![Outbound {
+                    request: 7,
+                    reply: Reply::Refused(not_leader),
+                }]
+            ),
+        ]
+    );
+}

@@ -2984,3 +2984,43 @@ fn garbage_in_and_around_batches_never_panics_and_always_ends() {
         assert_eq!(rig.carrier.next_timeout(), None);
     }
 }
+
+#[test]
+fn not_leader_goes_only_to_a_client_that_said_it_reads_it() {
+    let not_leader = Refusal::not_leader(Some(2), "this replica is a backup");
+    // A client from before says nothing: it is told the partition stopped,
+    // and the detail names the primary for a person.
+    let mut older = Rig::open(WireConfig::default());
+    older.send(&message_frame(&command(1)));
+    older.deliver(1, Reply::Refused(not_leader.clone()));
+    let stopped = Refusal::new(RefusalCode::Stopped, not_leader.to_string());
+    assert_eq!(older.read(), vec![reply_event(1, Reply::Refused(stopped))]);
+    assert!(not_leader.to_string().contains("replica 2"));
+
+    // A client of this version says so first, and gets the code and its
+    // hint, for requests and for subscriptions that end.
+    let mut newer = Rig::open(WireConfig::default());
+    let mut bytes = ping_frame(frame::HELLO);
+    bytes.extend_from_slice(&message_frame(&command(1)));
+    newer.send(&bytes);
+    newer.deliver(1, Reply::Refused(not_leader.clone()));
+    let codec_side = {
+        let mut codec = ClientCodec::new(ClientConfig::default());
+        codec.hello().unwrap();
+        codec.output()[PREFACE.len()..].to_vec()
+    };
+    assert_eq!(codec_side, ping_frame(frame::HELLO));
+    assert_eq!(
+        newer.read(),
+        vec![
+            pong(b"zr1 reads 13"),
+            reply_event(1, Reply::Refused(not_leader.clone())),
+        ]
+    );
+
+    // Any other refusal goes to both as it is.
+    let overloaded = Reply::Refused(Refusal::overloaded(5));
+    older.send(&message_frame(&command(2)));
+    older.deliver(2, overloaded.clone());
+    assert_eq!(older.read(), vec![reply_event(2, overloaded)]);
+}

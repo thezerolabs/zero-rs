@@ -9,6 +9,7 @@ use zr_core::{App, Lsn, PartitionId};
 use zr_engine::{CatchUpFollower, EngineError, Follower, Replica};
 
 use crate::catchup::deliver;
+use crate::group;
 use crate::request::Token;
 use crate::shared::Shared;
 
@@ -189,6 +190,9 @@ pub(crate) fn run<A: App>(shared: Arc<Shared<A>>, mut parts: Vec<PartFollowers<A
             if !stopping && part.retry_at.is_some_and(|at| now < at) {
                 continue;
             }
+            // A partition of a group that is to build its engine waits for
+            // a copy of the standby.
+            progress |= group::answer_copy(&shared, part.partition, part.replica.as_mut());
             progress |= part.step(&shared);
         }
         if stopping {
