@@ -38,7 +38,14 @@ fn drip(h: &mut Harness, every: Nanos, until: Nanos, mut step: impl FnMut(&mut H
 fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_all_the_same() {
     let config = MqttConfig::default();
     let grace = config.write_timeout;
-    let mut h = Harness::connected(config);
+    // The client asks for no keep-alive, so that only the time its output
+    // may wait can close it: it sends nothing while it reads.
+    let mut h = Harness::new(config);
+    h.send(&Packet::Connect(Connect {
+        keep_alive: 0,
+        ..connect()
+    }));
+    assert_eq!(h.read(), CONNACK_ACCEPTED);
     h.gateway.budget = Budget::new(1 << 20);
     h.send(&subscribe(1, &[("t/room", 0)]));
     let request = h.gateway.take()[0].request;
