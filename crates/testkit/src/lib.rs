@@ -12,4 +12,4 @@ pub mod stores;
 
 pub use inbox::Inbox;
 pub use ledger::Ledger;
-pub use log::{MemLog, check_log};
+pub use log::{MemLog, check_log, check_log_on_disk};

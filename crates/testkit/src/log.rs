@@ -7,13 +7,20 @@
 //! for testing code that sits on a log.
 //!
 //! [`check_log`] takes a function that opens the log under test and panics
-//! with a message naming the rule that was broken.
+//! with a message naming the rule that was broken. Its rules need no crash,
+//! so they cannot tell a log that syncs what it reports from one that does
+//! not. [`check_log_on_disk`] can: it opens the log under test on a
+//! simulated disk of its own, cuts the power and lets the process die at
+//! the moments that matter, and checks what the log holds when it is opened
+//! again.
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use zr_core::{Log, LogError, LogReader, Lsn, Records};
+use zr_base::Rng;
+use zr_core::{Log, LogError, LogReader, Lsn, Nanos, Records};
+use zr_io::{Dir, Faults, SimClock, SimDisk};
 
 struct Inner {
     records: VecDeque<Vec<u8>>,
@@ -317,23 +324,28 @@ impl Model {
     }
 }
 
-/// Polls until the append in flight completes. Panics if it never does.
-fn finish(log: &mut dyn Log, rule: &str) -> Result<Lsn, LogError> {
+/// The rule that an append in flight shows nowhere. Both halves of the
+/// suite check it.
+const UNSEEN: &str = "a reader does not see an append until it is reported durable";
+
+/// Polls until the append in flight completes, letting time pass with
+/// `tick` after every poll that finds it pending. Panics if it never does.
+fn finish(log: &mut dyn Log, tick: &mut dyn FnMut(), rule: &str) -> Result<Lsn, LogError> {
     for _ in 0..200_000 {
         if let Some(outcome) = log.poll_append() {
             return outcome;
         }
-        std::thread::sleep(std::time::Duration::from_micros(50));
+        tick();
     }
     panic!("{rule}: an append never completed");
 }
 
-fn append(log: &mut dyn Log, model: &mut Model, count: u64, rule: &str) {
+fn append(log: &mut dyn Log, model: &mut Model, count: u64, tick: &mut dyn FnMut(), rule: &str) {
     let records = model.next(count);
     if let Err(e) = log.begin_append(&records) {
         panic!("{rule}: an append of {count} records was turned down: {e}");
     }
-    match finish(log, rule) {
+    match finish(log, tick, rule) {
         Ok(lsn) => assert_eq!(lsn, Lsn(model.last()), "{rule}: the position reported"),
         Err(e) => panic!("{rule}: an append of {count} records failed: {e}"),
     }
@@ -372,7 +384,20 @@ fn read(
 /// Every call to `open` must open the same log again, as a restart would.
 /// The suite drops the instance it holds before it asks for the next one,
 /// and expects the log to be empty when it starts.
+///
+/// These are the rules that can be checked without a crash. They cannot
+/// tell a log that syncs what it reports from one that never does: a log
+/// that keeps its records in a directory has to pass [`check_log_on_disk`],
+/// which runs these rules too.
 pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
+    rules(open, &mut || {
+        std::thread::sleep(std::time::Duration::from_micros(50))
+    });
+}
+
+/// The rules that need no crash. `tick` lets time pass while the suite
+/// waits for an append.
+fn rules(open: &mut dyn FnMut() -> Box<dyn Log>, tick: &mut dyn FnMut()) {
     let mut log = open();
     let mut model = Model::default();
 
@@ -386,8 +411,8 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
     assert!(log.poll_append().is_none(), "{rule}");
 
     let rule = "records get consecutive positions starting at 1";
-    append(log.as_mut(), &mut model, 1, rule);
-    append(log.as_mut(), &mut model, 5, rule);
+    append(log.as_mut(), &mut model, 1, tick, rule);
+    append(log.as_mut(), &mut model, 5, tick, rule);
     assert_eq!(log.last(), Lsn(6), "{rule}");
     assert_eq!(log.first(), Lsn(1), "{rule}");
 
@@ -402,7 +427,7 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
         Err(e) => panic!("{rule}: the second append failed with {e} instead of Busy"),
         Ok(()) => panic!("{rule}: a second append was taken"),
     }
-    match finish(log.as_mut(), rule) {
+    match finish(log.as_mut(), tick, rule) {
         Ok(lsn) => assert_eq!(lsn, Lsn(8), "{rule}: the first append is not disturbed"),
         Err(e) => panic!("{rule}: the first append failed: {e}"),
     }
@@ -410,7 +435,7 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
     let rule = "an append of no records changes nothing and reports the last position";
     log.begin_append(&Records::new())
         .unwrap_or_else(|e| panic!("{rule}: {e}"));
-    match finish(log.as_mut(), rule) {
+    match finish(log.as_mut(), tick, rule) {
         Ok(lsn) => assert_eq!(lsn, Lsn(8), "{rule}"),
         Err(e) => panic!("{rule}: {e}"),
     }
@@ -456,12 +481,12 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
         model.payloads.push(most);
         log.begin_append(&records)
             .unwrap_or_else(|e| panic!("{rule}: a batch at the limit: {e}"));
-        match finish(log.as_mut(), rule) {
+        match finish(log.as_mut(), tick, rule) {
             Ok(lsn) => assert_eq!(lsn, Lsn(9), "{rule}"),
             Err(e) => panic!("{rule}: a batch at the limit failed: {e}"),
         }
     }
-    append(log.as_mut(), &mut model, 3, rule);
+    append(log.as_mut(), &mut model, 3, tick, rule);
     model.expect(&collect(log.as_mut(), Lsn(1), rule), 1, rule);
 
     let rule = "a reader sees durable records and nothing else";
@@ -480,15 +505,22 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
     );
     assert!(seen.is_empty(), "{rule}");
 
-    let rule = "a reader does not see an append until it is durable";
+    let rule = UNSEEN;
     log.begin_append(&model.next(4))
         .unwrap_or_else(|e| panic!("{rule}: {e}"));
-    // Whether or not the write has landed, the reader must never be past
-    // what the writer is about to report.
-    assert!(reader.last() <= Lsn(model.last()), "{rule}");
-    let (next, _) = read(reader.as_mut(), end + 1, 100, rule);
-    assert!(next <= Lsn(model.last() + 1), "{rule}");
-    match finish(log.as_mut(), rule) {
+    // The append is in flight until a poll reports it. Until then nothing
+    // shows it: no reader, and not the log's own last position. `end` is
+    // still the last record reported.
+    assert_eq!(reader.last(), Lsn(end), "{rule}");
+    let (next, seen) = read(reader.as_mut(), end + 1, 100, rule);
+    assert_eq!(
+        next,
+        Lsn(end + 1),
+        "{rule}: a read past the last record reported finds nothing"
+    );
+    assert!(seen.is_empty(), "{rule}");
+    assert_eq!(log.last(), Lsn(end), "{rule}: the log's own last position");
+    match finish(log.as_mut(), tick, rule) {
         Ok(lsn) => assert_eq!(lsn, Lsn(model.last()), "{rule}"),
         Err(e) => panic!("{rule}: {e}"),
     }
@@ -512,13 +544,14 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
         log.as_mut(),
         &mut model,
         2,
+        tick,
         "appends carry on after a log is opened again",
     );
 
     let rule = "releasing keeps every record from the position given";
     // Enough records that a log made of segments has whole ones to drop.
     while model.last() < 400 {
-        append(log.as_mut(), &mut model, 20, rule);
+        append(log.as_mut(), &mut model, 20, tick, rule);
     }
     let last = model.last();
     let keep_from = last - 50;
@@ -554,7 +587,7 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
     );
     let from = log.first();
     model.expect(&collect(log.as_mut(), from, rule), from.0, rule);
-    append(log.as_mut(), &mut model, 1, rule);
+    append(log.as_mut(), &mut model, 1, tick, rule);
 
     let rule = "a reader can release too";
     let mut reader = log.reader().unwrap_or_else(|e| panic!("{rule}: {e}"));
@@ -565,114 +598,804 @@ pub fn check_log(open: &mut dyn FnMut() -> Box<dyn Log>) {
     model.expect(&collect(log.as_mut(), Lsn(last), rule), last, rule);
 }
 
+// ---- the rules that take a power cut
+
+/// The directory, on the suite's disk, that the log under test is opened in.
+const DIR: &str = "log";
+
+/// The shortest and the longest time a write and its sync take on the
+/// suite's disk.
+const LATENCY: (Nanos, Nanos) = (200_000, 400_000);
+
+/// How far the clock moves between two polls for an append the suite waits
+/// for.
+const TICK: Nanos = 50_000;
+
+/// How far the clock moves between two polls for an append the suite means
+/// to leave in flight. Three of these are less than the shortest write.
+const STEP: Nanos = 40_000;
+
+/// The rounds [`check_log_on_disk`] runs, each on a disk of its own, with
+/// its number for a seed.
+const ROUNDS: u64 = 36;
+
+/// The events of one round, after the ones every round begins with.
+const EVENTS: u64 = 60;
+
+const EMPTY: &str = "a log opens empty in an empty directory";
+const CARRIES_ON: &str = "appends carry on from what a log holds when it is opened";
+const STAYS: &str = "records reported durable are still there after a power cut";
+const WHOLE: &str = "after a power cut during an append, the log holds the records reported \
+                     durable and all of the append or none of it";
+const RESTARTED: &str = "after its process died during an append, a log opens with the records \
+                         reported durable and all of the append or none of it";
+const SHOWN: &str = "what a log shows when it is opened survives a power cut";
+const RELEASED: &str = "after a release, the records from the position kept are still there";
+const FAILED: &str = "an append that failed stops the log, and is in the log whole or not at all";
+const CLOSED: &str = "a log that was closed holds every record reported durable";
+
+/// What a power cut does, in one round, to the writes that were not synced.
+#[derive(Copy, Clone, Debug)]
+enum Unsynced {
+    /// Every one of them is lost whole.
+    Lost,
+    /// Every one of them is torn: each sector it touches gets its new bytes
+    /// or keeps its old ones.
+    Torn,
+    /// Each of them is kept whole, lost whole or torn.
+    Mixed,
+}
+
+/// The faults of the suite's disk. No write and no sync fails by chance:
+/// the one sync the suite wants to fail, it fails by name.
+///
+/// A torn write leaves no sector scrambled. Whether a log lives through
+/// that depends on whether it pads its batches to the sectors of the device
+/// it is on, which is a matter of how it is set up and not of this
+/// interface.
+fn faults(unsynced: Unsynced) -> Faults {
+    let (crash_keep, crash_tear) = match unsynced {
+        Unsynced::Lost => ((0, 1), (0, 1)),
+        Unsynced::Torn => ((0, 1), (1, 1)),
+        Unsynced::Mixed => ((1, 3), (1, 2)),
+    };
+    Faults {
+        sync_fail: (0, 1),
+        write_fail: (0, 1),
+        latency: LATENCY,
+        crash_keep,
+        crash_tear,
+        crash_scramble: (0, 1),
+        flush_fail: (0, 1),
+        ..Faults::default()
+    }
+}
+
+/// Opens the log under test in a directory of the suite's disk.
+type Opener<'a> = &'a mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Log>, LogError>;
+
+/// Runs the conformance suite for [`Log`] against a log that keeps its
+/// records in a directory: the rules of [`check_log`], and then the rules
+/// that only a power cut can test.
+///
+/// `open` opens the log in the directory it is given, which is empty the
+/// first time, and must open the same log again when it is given the same
+/// directory again. The directory is on a simulated disk that the suite
+/// owns. Time on that disk passes only when the suite says so, so `open`
+/// must return the log itself and not something that moves a clock.
+///
+/// The suite cuts the power with the log at rest and with an append in
+/// flight, lets the process die with an append in flight, fails a sync,
+/// releases and closes, and after each opens the log again. It panics with
+/// the rule that was broken, the seed of the round and what that round's
+/// power cuts do to writes that were not synced:
+///
+/// * Records reported durable are still there after a power cut.
+/// * A reader does not see an append until it is reported durable, and
+///   neither does the log's own last position.
+/// * After a power cut or the death of the process during an append, the
+///   log holds the records reported durable and all of the append or none
+///   of it.
+/// * What a log shows when it is opened survives a power cut.
+/// * After a release, the records from the position kept are still there.
+/// * An append that failed stops the log, and is in the log whole or not
+///   at all.
+#[allow(
+    clippy::type_complexity,
+    reason = "the function that opens the log is spelled out for callers to copy"
+)]
+pub fn check_log_on_disk(open: &mut dyn FnMut(Arc<dyn Dir>) -> Result<Box<dyn Log>, LogError>) {
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(0, clock.clone());
+    disk.set_faults(faults(Unsynced::Mixed));
+    rules(
+        &mut || open(disk.dir(DIR)).unwrap_or_else(|e| panic!("the log did not open: {e}")),
+        &mut || clock.advance(TICK),
+    );
+    for seed in 1..=ROUNDS {
+        run_round(open, seed);
+    }
+}
+
+/// One round of events on a disk of its own.
+fn run_round(opener: Opener<'_>, seed: u64) {
+    // The first round loses every unsynced write, which is what a log that
+    // syncs too little can least afford.
+    let unsynced = match seed % 3 {
+        1 => Unsynced::Lost,
+        2 => Unsynced::Torn,
+        _ => Unsynced::Mixed,
+    };
+    let clock = SimClock::new(0);
+    let disk = SimDisk::new(seed, clock.clone());
+    disk.set_faults(faults(unsynced));
+    let mut round = Round {
+        opener,
+        disk,
+        clock,
+        // Not the sequence the disk draws from.
+        rng: Rng::new(!seed),
+        seed,
+        unsynced,
+        held: Vec::new(),
+        keep_from: 1,
+        made: 0,
+    };
+    let mut log = round.open(EMPTY);
+    round.recovered(log.as_mut(), None, EMPTY);
+
+    // Every round begins with the same three events, with no chance in
+    // them, so that a log with one of the plain faults fails in the first
+    // round and on the rule that names its fault.
+    round.append(log.as_mut());
+    log = round.power_cut(log, None, None, STAYS);
+    log = round.cut_in_flight(log, 3, 0);
+    log = round.death_in_flight(log, 0, true);
+
+    for _ in 0..EVENTS {
+        log = match round.rng.below(12) {
+            0..=4 => {
+                round.append(log.as_mut());
+                log
+            }
+            5 => round.power_cut(log, None, None, STAYS),
+            6 | 7 => {
+                let polls = round.rng.below(4);
+                round.cut_in_flight(log, 1, polls)
+            }
+            8 => {
+                let polls = round.rng.below(4);
+                let cut = round.rng.chance(1, 2);
+                round.death_in_flight(log, polls, cut)
+            }
+            9 => round.release(log),
+            10 => round.failed_sync(log),
+            _ => round.close(log),
+        };
+    }
+    drop(round.power_cut(log, None, None, STAYS));
+}
+
+/// A round under way: the disk, and what the log under test has been told
+/// to hold.
+struct Round<'a> {
+    opener: Opener<'a>,
+    disk: SimDisk,
+    clock: SimClock,
+    rng: Rng,
+    seed: u64,
+    unsynced: Unsynced,
+    /// The payloads of the records reported durable, by position.
+    held: Vec<Vec<u8>>,
+    /// The position the log was last asked to keep its records from.
+    keep_from: u64,
+    /// The payloads made so far, so that no two are alike.
+    made: u64,
+}
+
+impl Round<'_> {
+    /// Panics with the rule that was broken, what was seen, and what it
+    /// takes to see it again.
+    fn broke(&self, rule: &str, seen: &str) -> ! {
+        panic!(
+            "{rule}: {seen} (seed {}, unsynced writes: {:?})",
+            self.seed, self.unsynced
+        );
+    }
+
+    /// The position of the last record reported durable.
+    fn last(&self) -> u64 {
+        self.held.len() as u64
+    }
+
+    fn open(&mut self, rule: &str) -> Box<dyn Log> {
+        match (self.opener)(self.disk.dir(DIR)) {
+            Ok(log) => log,
+            Err(e) => self.broke(rule, &format!("the log did not open: {e}")),
+        }
+    }
+
+    fn reader(&self, log: &dyn Log, rule: &str) -> Box<dyn LogReader> {
+        match log.reader() {
+            Ok(reader) => reader,
+            Err(e) => self.broke(rule, &format!("the log gave no reader: {e}")),
+        }
+    }
+
+    /// The payloads of the next batch: `least` records or a few more, most
+    /// of them small and now and then one that spans sectors. Together they
+    /// are within the limit of the log.
+    fn payloads(&mut self, log: &dyn Log, least: u64) -> Vec<Vec<u8>> {
+        let mut room = log.max_batch();
+        let count = self.rng.range(least, least + 4);
+        let mut payloads = Vec::new();
+        for _ in 0..count {
+            if room < 4 {
+                break;
+            }
+            let len = if self.rng.chance(1, 6) {
+                self.rng.range(400, 1800)
+            } else {
+                self.rng.below(200)
+            };
+            let len = (len as usize).min(room - 4);
+            room -= len + 4;
+            self.made += 1;
+            let made = self.made;
+            let mut bytes: Vec<u8> = (0..len)
+                .map(|j| (made as usize * 131 + j * 7) as u8)
+                .collect();
+            let stamp = made.to_le_bytes();
+            let stamped = len.min(stamp.len());
+            bytes[..stamped].copy_from_slice(&stamp[..stamped]);
+            payloads.push(bytes);
+        }
+        payloads
+    }
+
+    fn begin(&self, log: &mut dyn Log, payloads: &[Vec<u8>]) -> Result<(), LogError> {
+        let mut records = Records::new();
+        for bytes in payloads {
+            records.push(bytes);
+        }
+        log.begin_append(&records)
+    }
+
+    /// Polls, with time passing, until the append in flight completes.
+    fn finish(&self, log: &mut dyn Log, rule: &str) -> Result<Lsn, LogError> {
+        for _ in 0..10_000 {
+            if let Some(outcome) = log.poll_append() {
+                return outcome;
+            }
+            self.clock.advance(TICK);
+        }
+        self.broke(rule, "an append never completed");
+    }
+
+    /// Takes a batch that the log reported durable, with `lsn` for its last
+    /// record, as held from now on.
+    fn reported(&mut self, log: &dyn Log, payloads: Vec<Vec<u8>>, lsn: Lsn, rule: &str) {
+        self.held.extend(payloads);
+        let last = self.last();
+        if lsn != Lsn(last) || log.last() != lsn {
+            self.broke(
+                rule,
+                &format!(
+                    "an append that ends at {last} was reported at {lsn}, and the log's last \
+                     position is then {}",
+                    log.last()
+                ),
+            );
+        }
+    }
+
+    /// One append, from its beginning to its report.
+    fn append(&mut self, log: &mut dyn Log) {
+        let rule = CARRIES_ON;
+        let payloads = self.payloads(log, 1);
+        if let Err(e) = self.begin(log, &payloads) {
+            self.broke(rule, &format!("an append was turned down: {e}"));
+        }
+        match self.finish(log, rule) {
+            Ok(lsn) => self.reported(log, payloads, lsn, rule),
+            Err(e) => self.broke(rule, &format!("an append failed: {e}")),
+        }
+    }
+
+    /// With an append in flight, nothing shows more than was reported
+    /// durable: no reader, and not the log's own last position.
+    fn unseen(&self, log: &dyn Log, reader: &mut dyn LogReader) {
+        let last = self.last();
+        if reader.last() != Lsn(last) || log.last() != Lsn(last) {
+            self.broke(
+                UNSEEN,
+                &format!(
+                    "{last} records were reported durable, a reader's last position is {} and \
+                     the log's is {}",
+                    reader.last(),
+                    log.last()
+                ),
+            );
+        }
+        let mut seen = 0u64;
+        let read = reader.read(Lsn(last + 1), usize::MAX, &mut |_, _| {
+            seen += 1;
+            Ok(())
+        });
+        match read {
+            Ok(next) if next == Lsn(last + 1) && seen == 0 => {}
+            Ok(next) => self.broke(
+                UNSEEN,
+                &format!(
+                    "{last} records were reported durable, and a read from the next position \
+                     visited {seen} records and returned {next}"
+                ),
+            ),
+            Err(e) => self.broke(UNSEEN, &format!("a read at the end failed: {e}")),
+        }
+    }
+
+    /// Begins an append of at least `least` records and leaves it in
+    /// flight, after `polls` polls that come too early for a write to have
+    /// ended. Returns the batch if it is still in flight. A log that
+    /// reports it durable that early is taken at its word.
+    fn fly(
+        &mut self,
+        log: &mut dyn Log,
+        reader: &mut dyn LogReader,
+        least: u64,
+        polls: u64,
+        rule: &str,
+    ) -> Option<Vec<Vec<u8>>> {
+        let payloads = self.payloads(log, least);
+        if let Err(e) = self.begin(log, &payloads) {
+            self.broke(rule, &format!("an append was turned down: {e}"));
+        }
+        self.unseen(log, reader);
+        for _ in 0..polls {
+            self.clock.advance(STEP);
+            match log.poll_append() {
+                None => self.unseen(log, reader),
+                Some(Ok(lsn)) => {
+                    self.reported(log, payloads, lsn, rule);
+                    return None;
+                }
+                Some(Err(e)) => self.broke(rule, &format!("an append failed: {e}")),
+            }
+        }
+        Some(payloads)
+    }
+
+    /// Checks a log that was just opened. It ends with the records reported
+    /// durable or, if `flying` was in flight when the log before it went
+    /// away, with all of that batch after them. Whatever it ends with, it
+    /// has now shown, and so that is what is held from here on.
+    fn recovered(&mut self, log: &mut dyn Log, flying: Option<Vec<Vec<u8>>>, rule: &str) {
+        let reported = self.last();
+        let last = log.last().0;
+        let flight = match &flying {
+            Some(batch) => format!("an append of {} records was in flight", batch.len()),
+            None => "no append was in flight".to_string(),
+        };
+        match flying {
+            _ if last == reported => {}
+            Some(batch) if last == reported + batch.len() as u64 => self.held.extend(batch),
+            _ => self.broke(
+                rule,
+                &format!(
+                    "{reported} records were reported durable, {flight}, and the log now ends \
+                     at {last}"
+                ),
+            ),
+        }
+        self.holds(log, rule);
+    }
+
+    /// Checks that the log, and a reader of it, hold the records reported
+    /// durable, from a first position that is no later than the log was
+    /// asked to keep.
+    fn holds(&self, log: &mut dyn Log, rule: &str) {
+        let last = self.last();
+        let first = log.first().0;
+        if log.last() != Lsn(last) {
+            self.broke(
+                rule,
+                &format!(
+                    "{last} records were reported durable and the log ends at {}",
+                    log.last()
+                ),
+            );
+        }
+        if !(1..=self.keep_from).contains(&first) {
+            self.broke(
+                rule,
+                &format!(
+                    "the log was asked to keep its records from {} and its first is {first}",
+                    self.keep_from
+                ),
+            );
+        }
+        let mut seen = Vec::new();
+        if let Err(e) = log.replay(Lsn(first), &mut |lsn, bytes| {
+            seen.push((lsn, bytes.to_vec()));
+            Ok(())
+        }) {
+            self.broke(rule, &format!("replay from {first} failed: {e}"));
+        }
+        self.same(&seen, first, "replay", rule);
+
+        let mut reader = self.reader(log, rule);
+        if reader.last() != Lsn(last) {
+            self.broke(
+                rule,
+                &format!(
+                    "{last} records were reported durable and a reader's last position is {}",
+                    reader.last()
+                ),
+            );
+        }
+        let mut seen = Vec::new();
+        match reader.read(Lsn(first), usize::MAX, &mut |lsn, bytes| {
+            seen.push((lsn, bytes.to_vec()));
+            Ok(())
+        }) {
+            Ok(next) if next == Lsn(last + 1) => {}
+            Ok(next) => self.broke(
+                rule,
+                &format!("a read of everything from {first} returned {next}"),
+            ),
+            Err(e) => self.broke(rule, &format!("a read from {first} failed: {e}")),
+        }
+        self.same(&seen, first, "a reader", rule);
+    }
+
+    /// Checks what `who` found from position `first` on against the records
+    /// reported durable.
+    fn same(&self, seen: &[(Lsn, Vec<u8>)], first: u64, who: &str, rule: &str) {
+        let held = &self.held[(first - 1) as usize..];
+        if seen.len() != held.len() {
+            self.broke(
+                rule,
+                &format!(
+                    "{who} found {} records from {first} on, and {} were reported durable",
+                    seen.len(),
+                    held.len()
+                ),
+            );
+        }
+        for (i, ((lsn, bytes), payload)) in seen.iter().zip(held).enumerate() {
+            let at = first + i as u64;
+            if *lsn != Lsn(at) {
+                self.broke(
+                    rule,
+                    &format!("{who} found record {lsn} in the place of {at}"),
+                );
+            }
+            if bytes != payload {
+                self.broke(
+                    rule,
+                    &format!("{who} found that record {at} does not hold what was appended"),
+                );
+            }
+        }
+    }
+
+    /// Cuts the power, opens the log again and checks it. The log and its
+    /// reader are alive when the power goes, as they would be.
+    fn power_cut(
+        &mut self,
+        log: Box<dyn Log>,
+        reader: Option<Box<dyn LogReader>>,
+        flying: Option<Vec<Vec<u8>>>,
+        rule: &str,
+    ) -> Box<dyn Log> {
+        self.disk.crash();
+        drop(reader);
+        drop(log);
+        let mut log = self.open(rule);
+        self.recovered(log.as_mut(), flying, rule);
+        log
+    }
+
+    /// Cuts the power with an append in flight.
+    fn cut_in_flight(&mut self, mut log: Box<dyn Log>, least: u64, polls: u64) -> Box<dyn Log> {
+        let mut reader = self.reader(log.as_ref(), WHOLE);
+        let flying = self.fly(log.as_mut(), reader.as_mut(), least, polls, WHOLE);
+        if flying.is_some() && self.rng.chance(1, 3) {
+            // The write and its sync end, and the power goes before anyone
+            // has looked.
+            self.clock.advance(2 * LATENCY.1);
+            self.unseen(log.as_ref(), reader.as_mut());
+        }
+        self.power_cut(log, Some(reader), flying, WHOLE)
+    }
+
+    /// Lets the process die with an append in flight: the log goes away,
+    /// and what it had written stays in the cache with nobody to sync it.
+    /// The log is opened again, and then, if `cut`, the power goes.
+    fn death_in_flight(&mut self, mut log: Box<dyn Log>, polls: u64, cut: bool) -> Box<dyn Log> {
+        let mut reader = self.reader(log.as_ref(), RESTARTED);
+        let flying = self.fly(log.as_mut(), reader.as_mut(), 1, polls, RESTARTED);
+        drop(reader);
+        drop(log);
+        let mut log = self.open(RESTARTED);
+        self.recovered(log.as_mut(), flying, RESTARTED);
+        if cut {
+            log = self.power_cut(log, None, None, SHOWN);
+        }
+        log
+    }
+
+    /// Releases the records before some position, through the log or
+    /// through a reader, and half of the time cuts the power after it.
+    fn release(&mut self, mut log: Box<dyn Log>) -> Box<dyn Log> {
+        let last = self.last();
+        if last < 2 {
+            return log;
+        }
+        let keep = self.rng.range(self.keep_from, last);
+        let released = if self.rng.chance(1, 2) {
+            log.release_before(Lsn(keep))
+        } else {
+            self.reader(log.as_ref(), RELEASED)
+                .release_before(Lsn(keep))
+        };
+        if let Err(e) = released {
+            self.broke(RELEASED, &format!("a release before {keep} failed: {e}"));
+        }
+        self.keep_from = keep;
+        self.holds(log.as_mut(), RELEASED);
+        if self.rng.chance(1, 2) {
+            log = self.power_cut(log, None, None, RELEASED);
+        }
+        log
+    }
+
+    /// Fails the next sync, appends, and then restarts the log or cuts the
+    /// power. If the append is reported durable all the same, its records
+    /// have to be there afterwards like any others. If it fails, the log is
+    /// stopped, and what the append left on the disk is all of it or none.
+    fn failed_sync(&mut self, mut log: Box<dyn Log>) -> Box<dyn Log> {
+        let payloads = self.payloads(log.as_ref(), 1);
+        self.disk.fail_next_syncs(1);
+        let outcome = match self.begin(log.as_mut(), &payloads) {
+            Ok(()) => self.finish(log.as_mut(), FAILED),
+            Err(e) => Err(e),
+        };
+        // The failure is not left for a later event to meet, if this
+        // append did not sync anything.
+        self.disk.fail_next_syncs(0);
+        let flying = match outcome {
+            Ok(lsn) => {
+                self.reported(log.as_ref(), payloads, lsn, FAILED);
+                None
+            }
+            Err(_) => {
+                let mut one = Records::new();
+                one.push(b"after a failure");
+                match log.begin_append(&one) {
+                    Err(LogError::Stopped) => {}
+                    Err(e) => self.broke(
+                        FAILED,
+                        &format!("the next append failed with {e} instead of Stopped"),
+                    ),
+                    Ok(()) => self.broke(FAILED, "the next append was taken"),
+                }
+                Some(payloads)
+            }
+        };
+        if self.rng.chance(1, 2) {
+            // The process is started again, on a machine that stayed up.
+            drop(log);
+            let mut log = self.open(FAILED);
+            self.recovered(log.as_mut(), flying, FAILED);
+            self.power_cut(log, None, None, SHOWN)
+        } else {
+            self.power_cut(log, None, flying, FAILED)
+        }
+    }
+
+    /// Closes the log, as a shutdown in order does, and then cuts the
+    /// power or opens the log again.
+    fn close(&mut self, mut log: Box<dyn Log>) -> Box<dyn Log> {
+        if let Err(e) = log.close() {
+            self.broke(
+                CLOSED,
+                &format!("closing the log with nothing in flight failed: {e}"),
+            );
+        }
+        if self.rng.chance(1, 2) {
+            return self.power_cut(log, None, None, CLOSED);
+        }
+        drop(log);
+        let mut log = self.open(CLOSED);
+        self.recovered(log.as_mut(), None, CLOSED);
+        log
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use zr_base::crc32c;
-    use zr_io::{Dir, Faults, File, SimClock, SimDisk};
+    use zr_io::File;
 
     use super::*;
 
-    /// The one file of a [`Flawed`] log.
+    /// The one file of a [`FileLog`].
     const FILE: &str = "records";
-    /// The bytes before each payload: its position, its length and the
-    /// checksum of the three together.
-    const HEADER: usize = 16;
 
-    /// The records of the file of a [`Flawed`] log, as far as they are whole
-    /// and in order, and the offset after the last of them.
-    fn whole_records(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
+    /// The bytes before the records of a batch: the position of its first
+    /// record, how many records it holds, how many bytes they take, and the
+    /// checksum of all of it.
+    const HEADER: usize = 20;
+
+    fn checksum(first: u64, count: u32, body: &[u8]) -> u32 {
+        let mut covered = Vec::with_capacity(16 + body.len());
+        covered.extend_from_slice(&first.to_le_bytes());
+        covered.extend_from_slice(&count.to_le_bytes());
+        covered.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        covered.extend_from_slice(body);
+        crc32c(&covered)
+    }
+
+    /// One batch as it goes into the file: its header, and each record with
+    /// its length in front.
+    fn frame<'a>(first: u64, payloads: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut count = 0u32;
+        for payload in payloads {
+            body.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            body.extend_from_slice(payload);
+            count += 1;
+        }
+        let mut bytes = Vec::with_capacity(HEADER + body.len());
+        bytes.extend_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&checksum(first, count, &body).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    /// The records of the batches of a file, as far as the batches are
+    /// whole and in order, and the offset after the last of those.
+    fn whole_batches(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
         let mut records = Vec::new();
         let mut at = 0;
-        while bytes.len() - at >= HEADER {
-            let lsn = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
-            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().expect("4 bytes"));
-            let sum = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().expect("4 bytes"));
-            let end = at + HEADER + len as usize;
-            if lsn != records.len() as u64 + 1 || end > bytes.len() {
+        'batches: while bytes.len() - at >= HEADER {
+            let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().expect("4 bytes"));
+            let first = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+            let count = word(at + 8);
+            let end = at + HEADER + word(at + 12) as usize;
+            if first != records.len() as u64 + 1 || end > bytes.len() {
                 break;
             }
-            let payload = &bytes[at + HEADER..end];
-            if sum != checksum(lsn, payload) {
+            let body = &bytes[at + HEADER..end];
+            if word(at + 16) != checksum(first, count, body) {
                 break;
             }
-            records.push(payload);
+            let mut batch = Vec::new();
+            let mut rest = body;
+            for _ in 0..count {
+                let Some((len, tail)) = rest.split_first_chunk::<4>() else {
+                    break 'batches;
+                };
+                let len = u32::from_le_bytes(*len) as usize;
+                if tail.len() < len {
+                    break 'batches;
+                }
+                batch.push(&tail[..len]);
+                rest = &tail[len..];
+            }
+            records.extend(batch);
             at = end;
         }
         (records, at)
     }
 
-    fn checksum(lsn: u64, payload: &[u8]) -> u32 {
-        let mut covered = Vec::with_capacity(12 + payload.len());
-        covered.extend_from_slice(&lsn.to_le_bytes());
-        covered.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        covered.extend_from_slice(payload);
-        crc32c(&covered)
-    }
-
-    fn content(file: &dyn File) -> Vec<u8> {
-        let mut bytes = vec![0; file.len().expect("the length of the file") as usize];
-        let n = file.read_at(0, &mut bytes).expect("reading the file");
+    fn content(file: &dyn File) -> Result<Vec<u8>, LogError> {
+        let mut bytes = vec![0; file.len().map_err(LogError::Io)? as usize];
+        let n = file.read_at(0, &mut bytes).map_err(LogError::Io)?;
         bytes.truncate(n);
-        bytes
+        Ok(bytes)
     }
 
-    /// The one thing a [`Flawed`] log gets wrong.
+    /// The one thing a [`FileLog`] gets wrong.
     #[derive(Copy, Clone, PartialEq, Eq, Debug)]
     enum Flaw {
         /// It never syncs: an append is reported durable as soon as its
         /// write has reached the cache.
         NeverSyncs,
-        /// It syncs its file after every write, but never its directory, so
-        /// nothing says that the file's name outlives a crash.
+        /// It syncs its file, but never its directory, so nothing says
+        /// that the file's name outlives a crash.
         NeverSyncsItsDirectory,
-        /// It syncs as it should, but it shows an append, to its readers
-        /// and in its own last position, as soon as the append has begun.
+        /// It shows an append, to its readers and in its own last position,
+        /// as soon as the append has begun.
         ShowsAnAppendEarly,
+        /// It writes and syncs the first record of a batch on its own,
+        /// before the rest.
+        SyncsABatchInTwoParts,
+        /// When it is opened it shows what its file holds without syncing
+        /// it first, though a process that died may have left that in the
+        /// cache only.
+        OpensWithoutSyncing,
     }
 
-    /// A log that does everything a log should but one thing, its [`Flaw`].
-    /// Each record goes into one file with its position, its length and a
-    /// checksum, in one write for a batch. Opening it cuts off whatever does
-    /// not read back whole.
-    struct Flawed {
-        flaw: Flaw,
+    /// A log in one file. Each batch goes into the file in one write, with
+    /// a header that holds its checksum, and is synced before it is
+    /// reported. Opening the log cuts off what does not read back as whole
+    /// batches. It does everything a log should, but for the flaw it is
+    /// given.
+    struct FileLog {
+        flaw: Option<Flaw>,
         dir: Arc<dyn Dir>,
         file: Box<dyn File>,
         /// Where the next batch is written.
         end: u64,
+        /// The last record shown, to the log's readers too.
         last: Arc<AtomicU64>,
         /// The records and the bytes of the batch in flight.
         flying: Option<(u64, u64)>,
+        stopped: bool,
     }
 
-    impl Flawed {
-        fn open(flaw: Flaw, dir: Arc<dyn Dir>) -> Flawed {
-            let mut file = if dir.exists(FILE).expect("looking for the file") {
-                dir.open(FILE).expect("opening the file")
+    impl FileLog {
+        fn open(flaw: Option<Flaw>, dir: Arc<dyn Dir>) -> Result<FileLog, LogError> {
+            let syncs = flaw != Some(Flaw::NeverSyncs);
+            let mut file = if dir.exists(FILE).map_err(LogError::Io)? {
+                dir.open(FILE).map_err(LogError::Io)?
             } else {
-                let file = dir.create(FILE).expect("creating the file");
-                if flaw == Flaw::ShowsAnAppendEarly {
-                    dir.sync().expect("syncing the directory");
-                }
-                file
+                dir.create(FILE).map_err(LogError::Io)?
             };
-            let bytes = content(file.as_ref());
-            let (records, end) = whole_records(&bytes);
-            let last = records.len() as u64;
-            file.set_len(end as u64).expect("cutting off the tail");
-            if flaw != Flaw::NeverSyncs {
-                file.sync().expect("syncing the file");
+            // Whether or not this open made the file: the process that did
+            // may have died before it synced the directory.
+            if syncs && flaw != Some(Flaw::NeverSyncsItsDirectory) {
+                dir.sync().map_err(LogError::Io)?;
             }
-            Flawed {
+            let bytes = content(file.as_ref())?;
+            let (records, end) = whole_batches(&bytes);
+            let last = records.len() as u64;
+            if syncs && flaw != Some(Flaw::OpensWithoutSyncing) {
+                // What the file holds may be in the cache only: left by a
+                // process that died before its sync, or by a sync that
+                // failed, after which a later sync says nothing about it.
+                // So it is written again and synced before it is shown.
+                file.write_at(0, &bytes[..end]).map_err(LogError::Io)?;
+                file.set_len(end as u64).map_err(LogError::Io)?;
+                file.sync().map_err(LogError::Io)?;
+            } else {
+                file.set_len(end as u64).map_err(LogError::Io)?;
+            }
+            Ok(FileLog {
                 flaw,
                 dir,
                 file,
                 end: end as u64,
                 last: Arc::new(AtomicU64::new(last)),
                 flying: None,
+                stopped: false,
+            })
+        }
+
+        /// Writes `bytes` at the end of what was written for the batch in
+        /// flight so far, `written` bytes in.
+        fn write(&mut self, written: u64, bytes: &[u8]) -> Result<(), LogError> {
+            self.file.write_at(self.end + written, bytes).map_err(|e| {
+                self.stopped = true;
+                LogError::Io(e)
+            })
+        }
+
+        fn sync(&mut self) -> Result<(), LogError> {
+            if self.flaw == Some(Flaw::NeverSyncs) {
+                return Ok(());
             }
+            self.file.sync().map_err(|e| {
+                self.stopped = true;
+                LogError::Io(e)
+            })
         }
     }
 
@@ -684,8 +1407,8 @@ mod tests {
         visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         let file = dir.open(FILE).map_err(LogError::Io)?;
-        let bytes = content(file.as_ref());
-        let (records, _) = whole_records(&bytes);
+        let bytes = content(file.as_ref())?;
+        let (records, _) = whole_batches(&bytes);
         let mut at = from.0;
         while at <= upto {
             let Some(payload) = at.checked_sub(1).and_then(|i| records.get(i as usize)) else {
@@ -700,7 +1423,7 @@ mod tests {
         Ok(Lsn(at))
     }
 
-    impl Log for Flawed {
+    impl Log for FileLog {
         fn last(&self) -> Lsn {
             Lsn(self.last.load(Ordering::Acquire))
         }
@@ -710,35 +1433,42 @@ mod tests {
         }
 
         fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+            if self.stopped {
+                return Err(LogError::Stopped);
+            }
             if self.flying.is_some() {
                 return Err(LogError::Busy);
             }
-            let mut bytes = Vec::new();
-            let mut lsn = self.last().0;
-            for payload in records.iter() {
-                lsn += 1;
-                bytes.extend_from_slice(&lsn.to_le_bytes());
-                bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(&checksum(lsn, payload).to_le_bytes());
-                bytes.extend_from_slice(payload);
+            let count = records.len() as u64;
+            let first = self.last().0 + 1;
+            let mut written = 0;
+            if count > 1 && self.flaw == Some(Flaw::SyncsABatchInTwoParts) {
+                let head = frame(first, records.iter().take(1));
+                self.write(0, &head)?;
+                self.sync()?;
+                written = head.len() as u64;
+                let rest = frame(first + 1, records.iter().skip(1));
+                self.write(written, &rest)?;
+                written += rest.len() as u64;
+            } else if count > 0 {
+                let bytes = frame(first, records.iter());
+                self.write(0, &bytes)?;
+                written = bytes.len() as u64;
             }
-            self.file.write_at(self.end, &bytes).map_err(LogError::Io)?;
-            self.flying = Some((records.len() as u64, bytes.len() as u64));
-            if self.flaw == Flaw::ShowsAnAppendEarly {
-                self.last.fetch_add(records.len() as u64, Ordering::AcqRel);
+            self.flying = Some((count, written));
+            if self.flaw == Some(Flaw::ShowsAnAppendEarly) {
+                self.last.fetch_add(count, Ordering::AcqRel);
             }
             Ok(())
         }
 
         fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
             let (records, bytes) = self.flying.take()?;
-            self.end += bytes;
-            if self.flaw != Flaw::NeverSyncs
-                && let Err(e) = self.file.sync()
-            {
-                return Some(Err(LogError::Io(e)));
+            if let Err(e) = self.sync() {
+                return Some(Err(e));
             }
-            if self.flaw != Flaw::ShowsAnAppendEarly {
+            self.end += bytes;
+            if self.flaw != Some(Flaw::ShowsAnAppendEarly) {
                 self.last.fetch_add(records, Ordering::AcqRel);
             }
             Some(Ok(self.last()))
@@ -761,19 +1491,19 @@ mod tests {
         }
 
         fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
-            Ok(Box::new(FlawedReader {
+            Ok(Box::new(FileReader {
                 dir: self.dir.clone(),
                 last: self.last.clone(),
             }))
         }
     }
 
-    struct FlawedReader {
+    struct FileReader {
         dir: Arc<dyn Dir>,
         last: Arc<AtomicU64>,
     }
 
-    impl LogReader for FlawedReader {
+    impl LogReader for FileReader {
         fn last(&self) -> Lsn {
             Lsn(self.last.load(Ordering::Acquire))
         }
@@ -797,59 +1527,58 @@ mod tests {
         }
     }
 
-    /// A disk on which nothing that was not synced survives a crash.
-    fn harsh_disk(seed: u64) -> SimDisk {
-        let disk = SimDisk::new(seed, SimClock::new(0));
-        disk.set_faults(Faults {
-            crash_keep: (0, 1),
-            crash_tear: (0, 1),
-            ..Faults::default()
-        });
-        disk
+    fn opened(flaw: Option<Flaw>, dir: Arc<dyn Dir>) -> Result<Box<dyn Log>, LogError> {
+        Ok(Box::new(FileLog::open(flaw, dir)?))
+    }
+
+    /// Runs the rules that need no crash against a log with `flaw`, on a
+    /// disk of its own.
+    fn check_without_a_crash(flaw: Flaw) {
+        let disk = SimDisk::new(3, SimClock::new(0));
+        check_log(&mut || opened(Some(flaw), disk.dir(DIR)).expect("the log opens"));
     }
 
     #[test]
-    fn a_log_that_never_syncs_passes_the_suite_and_loses_everything_in_a_crash() {
-        let disk = harsh_disk(3);
-        let open = || Flawed::open(Flaw::NeverSyncs, disk.dir("log"));
-        check_log(&mut || Box::new(open()));
-        let reported = open().last();
-        assert!(
-            reported >= Lsn(400),
-            "the suite was told that {reported} records are durable"
-        );
-        disk.crash();
-        assert_eq!(
-            open().last(),
-            Lsn::ZERO,
-            "none of them is left after a crash"
-        );
+    fn a_log_in_a_file_that_syncs_what_it_reports_passes_the_suite() {
+        check_log_on_disk(&mut |dir| opened(None, dir));
     }
 
     #[test]
-    fn a_log_that_never_syncs_its_directory_passes_the_suite() {
-        let disk = harsh_disk(4);
-        let open = || Flawed::open(Flaw::NeverSyncsItsDirectory, disk.dir("log"));
-        check_log(&mut || Box::new(open()));
-        assert_eq!(disk.stats().dir_syncs, 0);
-        assert!(
-            disk.durable_names("log").is_empty(),
-            "the file's name is not durable, so a crash may take the file with it"
-        );
+    fn the_rules_that_need_no_crash_pass_logs_that_lose_records_in_one() {
+        check_without_a_crash(Flaw::NeverSyncs);
+        check_without_a_crash(Flaw::NeverSyncsItsDirectory);
+        check_without_a_crash(Flaw::SyncsABatchInTwoParts);
+        check_without_a_crash(Flaw::OpensWithoutSyncing);
     }
 
     #[test]
-    fn a_log_that_shows_an_append_before_it_is_durable_passes_the_suite() {
-        let disk = harsh_disk(5);
-        let open = || Flawed::open(Flaw::ShowsAnAppendEarly, disk.dir("log"));
-        check_log(&mut || Box::new(open()));
-        // What the suite could not see: a reader is ahead of what the writer
-        // has reported for as long as the append is in flight.
-        let mut log = open();
-        let reported = log.last();
-        let reader = log.reader().unwrap();
-        log.begin_append(&batch(1, 3)).unwrap();
-        assert_eq!(reader.last(), Lsn(reported.0 + 3));
+    #[should_panic(expected = "records reported durable are still there after a power cut")]
+    fn the_suite_fails_a_log_that_never_syncs() {
+        check_log_on_disk(&mut |dir| opened(Some(Flaw::NeverSyncs), dir));
+    }
+
+    #[test]
+    #[should_panic(expected = "records reported durable are still there after a power cut")]
+    fn the_suite_fails_a_log_that_never_syncs_its_directory() {
+        check_log_on_disk(&mut |dir| opened(Some(Flaw::NeverSyncsItsDirectory), dir));
+    }
+
+    #[test]
+    #[should_panic(expected = "a reader does not see an append until it is reported durable")]
+    fn the_suite_fails_a_log_that_shows_an_append_before_it_is_durable() {
+        check_without_a_crash(Flaw::ShowsAnAppendEarly);
+    }
+
+    #[test]
+    #[should_panic(expected = "after a power cut during an append")]
+    fn the_suite_fails_a_log_that_makes_part_of_an_append_durable_before_the_rest() {
+        check_log_on_disk(&mut |dir| opened(Some(Flaw::SyncsABatchInTwoParts), dir));
+    }
+
+    #[test]
+    #[should_panic(expected = "what a log shows when it is opened survives a power cut")]
+    fn the_suite_fails_a_log_that_shows_what_it_has_not_synced_when_it_is_opened() {
+        check_log_on_disk(&mut |dir| opened(Some(Flaw::OpensWithoutSyncing), dir));
     }
 
     #[test]

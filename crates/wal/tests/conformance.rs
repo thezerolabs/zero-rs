@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{Dir, SimClock, SimDisk, StdDir, StdOptions, SyncMode};
-use zr_testkit::check_log;
+use zr_testkit::{check_log, check_log_on_disk};
 
 use zero_rs_wal::{Wal, WalConfig};
 
@@ -94,4 +94,16 @@ fn passes_the_suite_on_a_real_directory() {
         });
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Opens the log in a directory of the suite's own disk.
+fn opened(dir: Arc<dyn Dir>, segment_size: u64) -> Result<Box<dyn Log>, LogError> {
+    Ok(Box::new(Wal::open(dir, WalConfig { segment_size })?))
+}
+
+#[test]
+fn passes_the_suite_through_power_cuts_on_a_simulated_disk() {
+    for segment_size in [4096, 16 * 1024] {
+        check_log_on_disk(&mut |dir| opened(dir, segment_size));
+    }
 }
