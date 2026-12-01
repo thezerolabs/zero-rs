@@ -9,5 +9,6 @@ pub mod jmap;
 pub mod mqtt;
 pub mod record_wal;
 pub mod smtp;
+pub mod snapshot_blob;
 pub mod wire;
 pub mod ws;

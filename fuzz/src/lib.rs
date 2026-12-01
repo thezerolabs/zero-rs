@@ -90,4 +90,9 @@ pub const TARGETS: &[Target] = &[
         run: targets::record_wal::run,
         seeds: targets::record_wal::seeds,
     },
+    Target {
+        name: "fuzz_snapshot_blob",
+        run: targets::snapshot_blob::run,
+        seeds: targets::snapshot_blob::seeds,
+    },
 ];
