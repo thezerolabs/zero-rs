@@ -73,7 +73,8 @@ pub struct Config {
     /// The most batches the log may hold. The log is released behind the
     /// snapshots of the replica's standby, so a group that keeps snapshots
     /// stays below it; while the log is full, the primary refuses appends
-    /// (D320).
+    /// (D320). A runtime refuses a group whose log cannot hold twice its
+    /// `snapshot_every` (D487).
     pub max_batches: usize,
     /// The largest batch, header included, that a replica accepts.
     pub max_batch_bytes: usize,

@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,10 @@ use zero_rs_runtime::{
     Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, QueryMode,
     ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
-use zr_core::{App, ApplyCtx, CodecError, DecideCtx, IdemKey, PartitionId, QueryCtx, RefusalCode};
+use zr_core::{
+    App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, QueryCtx,
+    RefusalCode, Sink, SinkError,
+};
 use zr_io::{Clock, Faults, SimClock, SimDisk};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 
@@ -783,6 +787,143 @@ fn a_group_that_takes_snapshots_serves_many_times_more_batches_than_its_log_may_
     }
 }
 
+#[test]
+fn a_group_whose_log_cannot_hold_two_stretches_between_snapshots_is_refused() {
+    fn small(c: &mut ReplicaConfig) {
+        c.max_batches = 32;
+    }
+    let net = Net::new(1);
+    let config = || {
+        let mut cfg = GroupConfig::new(7, 0, 1);
+        cfg.new_group = true;
+        cfg.tune = small;
+        cfg
+    };
+    match start(&disk(), config(), net.links(0), |c| c.snapshot_every = 17) {
+        Err(RuntimeError::Config(why)) => assert!(why.contains("snapshot_every"), "{why}"),
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(_) => panic!("a log of 32 batches was taken with snapshots every 17 records"),
+    }
+    let node = start(&disk(), config(), net.links(0), |c| c.snapshot_every = 16).unwrap();
+    node.shutdown();
+}
+
+/// A sink that takes nothing until it is let go, refusing every delivery
+/// before then, and keeps the position of every record it took.
+#[derive(Clone, Default)]
+struct Held {
+    taken: Arc<Mutex<Vec<Lsn>>>,
+    open: Arc<AtomicBool>,
+}
+
+impl Sink for Held {
+    fn name(&self) -> &str {
+        "held"
+    }
+
+    fn position(&mut self, _partition: PartitionId) -> Result<Lsn, SinkError> {
+        Ok(lock(&self.taken).last().copied().unwrap_or(Lsn::ZERO))
+    }
+
+    fn deliver(&mut self, batch: &[Committed<'_>]) -> Result<(), SinkError> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(SinkError("not yet".to_string()));
+        }
+        lock(&self.taken).extend(batch.iter().map(|record| record.lsn));
+        Ok(())
+    }
+}
+
+/// The snapshots a node's replica holds, oldest first.
+fn snapshots(disk: &SimDisk) -> Vec<String> {
+    let mut names = replica_dir(disk, "snap").list().unwrap_or_default();
+    names.retain(|name| name.ends_with(".snap"));
+    names.sort();
+    names
+}
+
+/// Waits until `ready`, for [`PATIENCE`] at most.
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_replica_keeps_its_log_for_a_sink_that_is_behind_and_releases_it_once_the_sink_has_it() {
+    fn small(c: &mut ReplicaConfig) {
+        quick(c);
+        c.max_batches = 32;
+        c.release_step = 4;
+    }
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let sinks: Vec<Held> = (0..3).map(|_| Held::default()).collect();
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = small;
+            let sink = sinks[usize::from(me)].clone();
+            let node = Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(often)
+                .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                .sink(move |_| Box::new(sink.clone()) as Box<dyn Sink>)
+                .group(cfg, net.links(me))
+                .start()
+                .unwrap();
+            Some(node)
+        })
+        .collect();
+    // Snapshots every 8 records: with nothing else reading the log, each
+    // standby would let it go up to its older snapshot. While a sink fails,
+    // its partition's followers run a round every 100 ms, and a standby that
+    // is behind still saves a snapshot at each 8 records it passes.
+    for i in 1..=24u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    wait_until("two snapshots on every node", || {
+        disks.iter().all(|disk| snapshots(disk).len() >= 2)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    // No replica let go of what its sink has not taken.
+    for (node, disk) in disks.iter().enumerate() {
+        assert!(lock(&sinks[node].taken).is_empty());
+        assert_eq!(batches(disk).first(), Some(&1), "node {node}");
+    }
+    for sink in &sinks {
+        sink.open.store(true, Ordering::SeqCst);
+    }
+    for i in 25..=224u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    wait_until("every sink to take every deposit", || {
+        sinks.iter().all(|sink| lock(&sink.taken).len() >= 224)
+    });
+    for node in nodes.into_iter().flatten() {
+        wait_until("no follower failing", || node.health().followers.is_empty());
+        node.shutdown();
+    }
+    // Each sink took every record, once and in order, and each replica
+    // released its log once its sink had it, never past what it had taken.
+    for (node, disk) in disks.iter().enumerate() {
+        let taken = lock(&sinks[node].taken).clone();
+        assert!(
+            taken.iter().zip(1..).all(|(lsn, at)| lsn.0 == at),
+            "node {node} took {taken:?}"
+        );
+        let state = superblock(disk);
+        let last = taken.last().map_or(0, |lsn| lsn.0);
+        assert!(
+            state.base.0 > 0 && state.base.0 <= last,
+            "node {node}: {state:?}, took up to {last}"
+        );
+    }
+}
+
 /// Makes node `want` the primary: as long as another leads, that one is
 /// cut off until the rest have chosen another, and joined again.
 fn lead(nodes: &[Option<Runtime<Ledger>>], net: &Net, want: usize, key: &str) -> u64 {
@@ -923,5 +1064,85 @@ fn a_node_that_lost_its_disk_rejoins_its_group_through_a_snapshot_from_a_peer() 
     assert!(!batches(&fresh).contains(&1));
     for &peer in &[primary, other] {
         assert!(!batches(&disks[peer]).contains(&1));
+    }
+}
+
+#[test]
+fn a_replica_that_stopped_with_its_log_nearly_full_lets_it_go_once_started_again() {
+    fn small(c: &mut ReplicaConfig) {
+        quick(c);
+        c.max_batches = 32;
+        c.release_step = 4;
+    }
+    fn every_seven(cfg: &mut RuntimeConfig) {
+        cfg.snapshot_every = 7;
+    }
+    let disks: Vec<SimDisk> = (0..3).map(|_| disk()).collect();
+    let net = Net::new(3);
+    let start_all = |sinks: &[Held], new_group: bool| -> Vec<Option<Runtime<Ledger>>> {
+        (0..3u16)
+            .map(|me| {
+                let mut cfg = GroupConfig::new(7, me, 3);
+                cfg.new_group = new_group;
+                cfg.tune = small;
+                let sink = sinks[usize::from(me)].clone();
+                let node = Runtime::builder(Ledger)
+                    .partitions(1)
+                    .configure(every_seven)
+                    .storage(DirStorage::new(disks[usize::from(me)].dir("node")))
+                    .sink(move |_| Box::new(sink.clone()) as Box<dyn Sink>)
+                    .group(cfg, net.links(me))
+                    .start()
+                    .unwrap();
+                Some(node)
+            })
+            .collect()
+    };
+    let snap = |lsn: u64| format!("snap-{lsn:020}.snap");
+
+    // A sink that takes nothing holds every log whole while the group takes
+    // 28 deposits, 28 of the 32 batches a log may hold, and every standby
+    // saves snapshots at 7, 14, 21 and 28.
+    let held: Vec<Held> = (0..3).map(|_| Held::default()).collect();
+    let nodes = start_all(&held, true);
+    for i in 1..=28u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    wait_until("a snapshot at 28 on every node", || {
+        disks.iter().all(|disk| snapshots(disk).contains(&snap(28)))
+    });
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+    for disk in &disks {
+        assert_eq!(batches(disk).first(), Some(&1));
+        assert_eq!(snapshots(disk), [snap(21), snap(28)]);
+    }
+
+    // Started again, every standby starts from its snapshot at 28, and its
+    // log has room for 4 more batches: too few for the 7 records before its
+    // next snapshot. Once its sink has what the log holds, the log goes up
+    // to the snapshot at 21, kept from before the stop, and the group goes
+    // on.
+    for me in 0..3 {
+        net.restart(me);
+    }
+    let sinks: Vec<Held> = (0..3).map(|_| Held::default()).collect();
+    for sink in &sinks {
+        sink.open.store(true, Ordering::SeqCst);
+    }
+    let nodes = start_all(&sinks, false);
+    for i in 29..=96u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    wait_until("every sink to take every deposit", || {
+        sinks.iter().all(|sink| lock(&sink.taken).len() >= 96)
+    });
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+    for disk in &disks {
+        let state = superblock(disk);
+        assert!(state.base.0 > 28, "{state:?}");
     }
 }

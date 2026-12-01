@@ -289,7 +289,14 @@ impl<A: App> StandbyStart<A> {
     /// (D340).
     pub(crate) fn start(&self) -> Result<Standby<A>, EngineError> {
         let mut store = FileSnapshotStore::open(self.snapshots.clone(), self.keep)?;
-        let core = match store.latest()? {
+        let latest = store.latest()?;
+        // The snapshot kept before the one restored lets the log go up to it
+        // at once. Without it, a log that was full when the replica stopped
+        // would have no room for the records its next snapshot needs.
+        let older = latest
+            .as_ref()
+            .and_then(|(lsn, _)| store.held().into_iter().rev().find(|h| h < lsn));
+        let core = match latest {
             Some((lsn, bytes)) => Core::restore(
                 self.app.clone(),
                 self.partition,
@@ -306,7 +313,11 @@ impl<A: App> StandbyStart<A> {
             ),
         };
         let reader = committed_reader(&self.open, &self.point)?;
-        Ok(Standby::new(core, reader, Box::new(store), self.every))
+        let mut standby = Standby::new(core, reader, Box::new(store), self.every);
+        if let Some(older) = older {
+            standby.set_older(older);
+        }
+        Ok(standby)
     }
 
     /// The first position the replica's log holds.
@@ -1151,8 +1162,21 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         links,
         threads,
     } = s;
-    if let Err(why) = group.replica_config(0, 0).check() {
+    let rc = group.replica_config(0, 0);
+    if let Err(why) = rc.check() {
         return Err(RuntimeError::Config(format!("the group: {why}")));
+    }
+    // A replica's log is released behind the snapshot before its standby's
+    // newest. At one record a batch, a log that cannot hold two stretches of
+    // `snapshot_every` records fills before there is a second snapshot, and
+    // then stays full.
+    let max_batches = u64::try_from(rc.max_batches).unwrap_or(u64::MAX);
+    if cfg.snapshot_every > 0 && max_batches < cfg.snapshot_every.saturating_mul(2) {
+        return Err(RuntimeError::Config(format!(
+            "the group: a log of at most {} batches cannot hold two stretches of \
+             snapshot_every ({}) records, behind which it is released",
+            rc.max_batches, cfg.snapshot_every
+        )));
     }
     let mut opened = Vec::new();
     let mut view_stores: Vec<(String, Vec<SharedView>)> =

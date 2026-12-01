@@ -46,7 +46,9 @@ pub struct RuntimeConfig {
     /// `first + i`. Works on Linux only.
     pub pin_from: Option<usize>,
     /// Take a snapshot of a partition every this many records. Zero turns
-    /// snapshots off; then the log is never shortened.
+    /// snapshots off; then the log is never shortened. A replica of a group
+    /// must be able to hold twice this many batches in its log
+    /// (`max_batches`), or the group refuses to start (D487).
     pub snapshot_every: u64,
     /// Take a snapshot of every partition when the runtime shuts down, so
     /// that the next start has little to replay.

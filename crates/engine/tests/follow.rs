@@ -220,6 +220,68 @@ fn a_replica_resumes_from_the_newest_snapshot() {
     assert_eq!(snapshot_of(r.core()), snapshot_of(e.core()));
 }
 
+#[test]
+fn a_replica_that_is_behind_saves_a_snapshot_at_every_stretch_it_passes() {
+    let log = MemLog::new();
+    let snaps = Snaps::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(6);
+    work(&mut e, &mut rng, 200);
+    let end = e.durable().0;
+    assert!(end >= 100, "{end} records");
+
+    // The whole log is written before the replica reads any of it: it
+    // still saves a snapshot every 10 records, not one where it ends.
+    let mut r = replica(&log, &snaps, 10);
+    catch_up(&mut r);
+    assert_eq!(r.core().applied().0, end);
+    let saved: Vec<u64> = snaps
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(lsn, _)| lsn.0)
+        .collect();
+    let tens: Vec<u64> = (1..=end / 10).map(|k| 10 * k).collect();
+    assert_eq!(saved, tens);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), Lsn(tens[tens.len() - 2] + 1));
+}
+
+#[test]
+fn a_replica_told_of_the_snapshot_before_its_own_lets_the_log_go_up_to_it() {
+    let log = MemLog::new();
+    let snaps = Snaps::default();
+    let mut e = open(&log, None);
+    let mut rng = Rng::new(7);
+    let mut r = replica(&log, &snaps, 0);
+    work(&mut e, &mut rng, 100);
+    catch_up(&mut r);
+    assert!(r.save().unwrap());
+    let one = r.newest();
+    work(&mut e, &mut rng, 100);
+    catch_up(&mut r);
+    assert!(r.save().unwrap());
+    drop(r);
+
+    // Started again from the newest snapshot, the replica knows nothing of
+    // the one before it, and keeps the whole log until it is told.
+    let mut r = replica(&log, &snaps, 0);
+    assert_eq!(r.settled(), Lsn::ZERO);
+    r.set_older(r.newest());
+    assert_eq!(
+        r.settled(),
+        Lsn::ZERO,
+        "the newest is not the one before it"
+    );
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), Lsn(1));
+    r.set_older(one);
+    assert_eq!(r.settled(), one);
+    r.release(Lsn(u64::MAX)).unwrap();
+    assert_eq!(log.reopen().first(), one.next());
+}
+
 // ---- views
 
 #[derive(Default)]

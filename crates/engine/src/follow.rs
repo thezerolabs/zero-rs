@@ -94,7 +94,9 @@ impl<A: App> Replica<A> {
     /// was opened from: a restored snapshot, or an empty partition.
     ///
     /// A snapshot is saved once `every` records have been applied since the
-    /// last one. Zero means never, except through [`Replica::save`].
+    /// last one, and a replica that is behind does not read past that point
+    /// before it has tried to save it. Zero means never, except through
+    /// [`Replica::save`].
     pub fn new(
         core: Core<A>,
         reader: Box<dyn LogReader>,
@@ -159,6 +161,42 @@ impl<A: App> Replica<A> {
         Ok(true)
     }
 
+    /// Tells the replica that the snapshot before the one it started from,
+    /// taken at `older`, is kept too, so that the log up to it can be let go
+    /// before this replica has saved a snapshot of its own. A position at or
+    /// past the newest snapshot is ignored.
+    pub fn set_older(&mut self, older: Lsn) {
+        if older < self.newest {
+            self.older = older;
+        }
+    }
+
+    /// Whether `every` records have been applied since the newest snapshot.
+    fn due(&self) -> bool {
+        self.every > 0 && !self.unsupported && self.core.applied().0 - self.newest.0 >= self.every
+    }
+
+    /// The most records one step reads: no further than the position where
+    /// the next snapshot falls due. However far behind the log it is, the
+    /// replica saves a snapshot every `every` records, so the log it keeps
+    /// behind its newest two snapshots holds no more than two stretches of
+    /// `every` records. A replica whose save failed there reads on: it
+    /// follows the log whether or not its snapshots can be saved.
+    fn limit(&self) -> usize {
+        if self.every == 0 || self.unsupported {
+            return self.max;
+        }
+        let left = self
+            .newest
+            .0
+            .saturating_add(self.every)
+            .saturating_sub(self.core.applied().0);
+        match usize::try_from(left) {
+            Ok(0) | Err(_) => self.max,
+            Ok(left) => left.min(self.max),
+        }
+    }
+
     /// Lets the log drop what neither this replica nor a follower settled at
     /// `others` still needs.
     ///
@@ -181,12 +219,13 @@ impl<A: App> Follower for Replica<A> {
 
     fn step(&mut self) -> Result<bool, EngineError> {
         let from = self.core.applied().next();
+        let limit = self.limit();
         let core = &mut self.core;
-        let next = read_records(self.reader.as_mut(), from, self.max, |lsn, payload| {
+        let next = read_records(self.reader.as_mut(), from, limit, |lsn, payload| {
             core.apply_record(lsn, payload)
         })?;
         let mut progress = next != from;
-        if self.every > 0 && self.core.applied().0 - self.newest.0 >= self.every {
+        if self.due() {
             progress |= self.save()?;
         }
         Ok(progress)
