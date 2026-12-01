@@ -182,6 +182,10 @@ pub enum SimError {
     Down,
     /// Rules were broken. The list holds every violation seen so far.
     Broken(Vec<Violation>),
+    /// A check found a record that the log holds and refuses to read, on a
+    /// disk that has damaged what it held: damage that the log reports to
+    /// whoever reads there.
+    Unreadable(LogError),
 }
 
 impl SimError {
@@ -218,7 +222,8 @@ impl SimError {
             )
         };
         match self {
-            SimError::Log(LogError::Corrupt { .. }) => true,
+            SimError::Log(LogError::Corrupt { .. })
+            | SimError::Unreadable(LogError::Corrupt { .. }) => true,
             SimError::Engine(error) | SimError::Follower { error, .. } => damage(error),
             _ => false,
         }
@@ -245,6 +250,7 @@ impl fmt::Display for SimError {
             SimError::Engine(e) => write!(f, "the engine could not be started: {e}"),
             SimError::Follower { name, error } => write!(f, "{name} could not be opened: {error}"),
             SimError::Down => f.write_str("the world is down"),
+            SimError::Unreadable(e) => write!(f, "the log holds a record it cannot read: {e}"),
             SimError::Broken(list) => {
                 write!(f, "{} rule violation(s)", list.len())?;
                 for v in list {

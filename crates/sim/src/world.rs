@@ -175,6 +175,13 @@ fn struck(stats: &SimStats) -> Vec<(&'static str, u64)> {
         ("new directory(ies) lost", stats.lost_dirs),
         ("sector(s) scrambled", stats.scrambled_sectors),
         ("block(s) torn whole", stats.torn_blocks),
+        ("read(s) failed", stats.failed_reads),
+        ("bit(s) flipped", stats.rotted_bits),
+        ("synced write(s) lost", stats.lost_writes),
+        (
+            "synced write(s) put in another place",
+            stats.misdirected_writes,
+        ),
     ]
 }
 
@@ -454,13 +461,22 @@ where
     /// it holds none.
     pub fn first_held(&mut self) -> Result<Lsn, SimError> {
         let reader = self.reader.as_mut().ok_or(SimError::Down)?;
-        self.first = first_held(reader.as_mut(), self.first);
+        let from = self.first;
+        self.first = self.disk.undisturbed(|| first_held(reader.as_mut(), from));
         Ok(self.first)
     }
 
     /// The records the log holds, in order, each with its position. They are
     /// read from the log on the disk, below anything that wraps it.
+    ///
+    /// The disk's faults are held off for these reads, as for everything
+    /// the simulator itself reads ([`SimDisk::undisturbed`]).
     pub fn records(&mut self) -> Result<Vec<(Lsn, Vec<u8>)>, SimError> {
+        let disk = self.disk.clone();
+        disk.undisturbed(|| self.records_as_they_are())
+    }
+
+    fn records_as_they_are(&mut self) -> Result<Vec<(Lsn, Vec<u8>)>, SimError> {
         let reader = self.reader.as_mut().ok_or(SimError::Down)?;
         let last = reader.last();
         self.first = first_held(reader.as_mut(), self.first);
@@ -1091,13 +1107,42 @@ where
     /// whether this call found it or an outcome showed it when it was
     /// released. Violations are never forgotten: once one is seen, every
     /// later check fails.
+    ///
+    /// What the check reads, it reads with the disk's faults held off
+    /// ([`SimDisk::undisturbed`]): it looks at what is there. On a disk
+    /// that has damaged what it held ([`SimStats::damage`]), a record the
+    /// log refuses to read as corrupt is damage that was reported, not a
+    /// record lost unseen: the check ends with [`SimError::Unreadable`] and
+    /// records no violation for it (DX16017).
     pub fn check(&mut self) -> Result<Checked, SimError> {
+        let disk = self.disk.clone();
+        disk.undisturbed(|| self.check_what_is_there())
+    }
+
+    fn check_what_is_there(&mut self) -> Result<Checked, SimError> {
         self.stats.checks += 1;
         let (Some(engine), Some(reader)) = (self.engine.as_mut(), self.reader.as_mut()) else {
             return Err(SimError::Down);
         };
         self.first = first_held(reader.as_mut(), self.first);
         let first = self.first;
+        if self.disk.stats().damage() > 0 {
+            let (mut at, last) = (first, reader.last());
+            while at <= last {
+                match reader.read(at, 1024, &mut |_, _| Ok(())) {
+                    Ok(next) if next > at => at = next,
+                    Err(e @ LogError::Corrupt { .. }) => {
+                        let line = format!(
+                            "{:>12} check: the log reports damage where it is read: {e}",
+                            self.clock.now()
+                        );
+                        self.transcript.push(line);
+                        return Err(SimError::Unreadable(e));
+                    }
+                    _ => break,
+                }
+            }
+        }
         let quiet = !engine.is_stopped()
             && engine.assigned() == engine.durable()
             && engine.durable() == reader.last();

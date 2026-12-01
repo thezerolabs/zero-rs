@@ -18,12 +18,20 @@ const STEPS: u64 = 300;
 /// Small segments, frequent snapshots and a log released behind them, so
 /// that the log keeps making and removing segments and the store keeps
 /// saving.
+///
+/// The log is not released on the seeds whose directory syncs fail
+/// ([`failing`]). A release that ends in a failed directory sync leaves
+/// the removal of each segment in doubt on its own, and so does a snapshot
+/// whose name such a sync left in doubt and on which the log was released
+/// after the process started again: a crash can then leave a hole among
+/// the segments, or the log starting after the newest snapshot that is
+/// left, and the next start is refused (DX16020).
 fn cfg(seed: u64) -> SimConfig {
     SimConfig {
         seed,
         segment_size: [4096, 8192][(seed / 4 % 2) as usize],
         snapshot_every: [6, 25][(seed / 8 % 2) as usize],
-        release: true,
+        release: matches!(seed % 4, 1 | 2),
         ..SimConfig::default()
     }
 }

@@ -25,7 +25,7 @@ const SOUND_AFTER: u32 = 4;
 
 /// The fault settings of a disk that has stopped failing: what a crash does
 /// to unsynced writes and how long things take stay as they are, and no
-/// call fails or finds the disk full by chance any more. Only the faults
+/// call, and no read, fails or finds the disk full by chance any more. Only the faults
 /// that strike by chance are switched off, the ones a plan cannot aim. A
 /// world without them is left as it is (DX16008).
 fn sound(faults: Faults) -> Faults {
@@ -36,6 +36,7 @@ fn sound(faults: Faults) -> Faults {
         remove_fail: (0, 1),
         set_len_fail: (0, 1),
         full: (0, 1),
+        read_fail: (0, 1),
         ..faults
     }
 }

@@ -14,7 +14,9 @@
 //!   about them. That is how real kernels behave, and why a failed sync must
 //!   never be retried.
 //! * A write can fail part of the way through, leaving some first part of
-//!   its bytes, which need not end at a sector.
+//!   its bytes, which need not end at a sector. A write of whole blocks at
+//!   a block's start, on a disk whose files write past the cache, leaves
+//!   whole blocks.
 //! * Creating, removing and renaming files is durable only after the
 //!   directory is synced. At a crash, each directory change since then
 //!   survives or is forgotten on its own, except that a change to a name
@@ -40,6 +42,13 @@
 //! * With [`Faults::crash_tear_block`], a torn write is torn in physical
 //!   blocks of 4 KiB, and a block can be left as noise from end to end,
 //!   with whatever else it held.
+//! * A read can fail and change nothing ([`Faults::read_fail`]), and a
+//!   read can find a bit of what it reads flipped for good
+//!   ([`Faults::rot`]).
+//! * The disk can lie: a write that a sync reported durable can be missing
+//!   from the medium, or lie at another place of its file
+//!   ([`Faults::lost_write`], [`Faults::misdirected_write`]). The cache
+//!   shows it where it belongs until the machine crashes.
 //! * After a crash every handle from before it is dead.
 //! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
 //!   cache: they report an alignment for direct writes. The disk counts,
@@ -202,6 +211,47 @@ pub struct Faults {
     /// kilobyte of one file, and an append that goes into a block holding
     /// records already acknowledged (DX16012).
     pub crash_tear_block: (u64, u64),
+    /// The chance that a read fails with an error. Nothing changes: the
+    /// next read of the same bytes can succeed.
+    ///
+    /// It models a sector the drive cannot read this time, or an error on
+    /// the way from it. It is there to find a reader that takes a failed
+    /// read for the end of what there is: a log that cuts its tail off
+    /// where it could not read, or a store that takes a snapshot it could
+    /// not read for one that is not there (DX16014).
+    pub read_fail: (u64, u64),
+    /// The chance that a read finds one bit of what it reads flipped, in
+    /// the cache and on the medium, where it stays.
+    ///
+    /// It models data that decays where it lies and passes the drive's own
+    /// checks: [`SimDisk::corrupt`] by chance, wherever something reads. It
+    /// is there to find a reader that uses what it read unchecked, or that
+    /// takes damage for the torn end of a file and cuts off what was
+    /// acknowledged (DX16015).
+    pub rot: (u64, u64),
+    /// The chance that a write which a sync then reports durable never
+    /// reaches the medium. The cache holds it, so reads see it until a
+    /// crash of the machine, and after that what was there before.
+    ///
+    /// It models a drive that answers a flush and drops a write. One node
+    /// cannot tell its last write, lost this way, from one never made, so
+    /// this is first of all a fault for a group of replicas: it is there to
+    /// find a replica that vouches for what it no longer holds, and a
+    /// reader that steps over a hole in the middle of what it reads
+    /// (DX16016).
+    pub lost_write: (u64, u64),
+    /// The chance that a write which a sync then reports durable reaches
+    /// the medium at another place of its file, a whole number of sectors
+    /// from where it belongs. Where it belongs, the medium keeps what was
+    /// there before. The cache holds the write where it belongs, so the
+    /// damage shows only after a crash of the machine. A write with no
+    /// other place to go in its file is lost.
+    ///
+    /// It models a drive that writes to the wrong address. It is there to
+    /// find a reader that checks that what it reads is whole and not that
+    /// it is where it belongs: a batch that passes its checksum at a
+    /// position that is not its own (DX16016).
+    pub misdirected_write: (u64, u64),
 }
 
 impl Default for Faults {
@@ -224,6 +274,10 @@ impl Default for Faults {
             crash_lose_dir: (0, 1),
             crash_keep_cache: (0, 1),
             crash_tear_block: (0, 1),
+            read_fail: (0, 1),
+            rot: (0, 1),
+            lost_write: (0, 1),
+            misdirected_write: (0, 1),
         }
     }
 }
@@ -286,6 +340,32 @@ pub struct SimStats {
     /// Blocks of 4 KiB a crash left as noise
     /// ([`Faults::crash_tear_block`]).
     pub torn_blocks: u64,
+    /// Reads that failed.
+    pub failed_reads: u64,
+    /// Bits that flipped under a read ([`Faults::rot`]).
+    pub rotted_bits: u64,
+    /// Writes a sync reported durable that never reached the medium
+    /// ([`Faults::lost_write`]).
+    pub lost_writes: u64,
+    /// Writes a sync reported durable that reached the medium at another
+    /// place ([`Faults::misdirected_write`]).
+    pub misdirected_writes: u64,
+}
+
+impl SimStats {
+    /// How many times the disk has damaged what it holds: sectors and
+    /// blocks a crash left as noise, bits that flipped, and writes it
+    /// reported durable and lost or put elsewhere. Failed calls and
+    /// crashes that only lose or tear what was never synced do not count.
+    /// While this is zero, everything a sync reported durable is on the
+    /// disk as it was written.
+    pub fn damage(&self) -> u64 {
+        self.scrambled_sectors
+            + self.torn_blocks
+            + self.rotted_bits
+            + self.lost_writes
+            + self.misdirected_writes
+    }
 }
 
 /// The calls, besides the writes and syncs of files, that can fail.
@@ -507,6 +587,8 @@ struct DirState {
     /// For each [`Call`], how many in the directory are still to be made to
     /// fail.
     fail_calls: [u32; 5],
+    /// Reads of the directory's files still to be made to fail.
+    fail_reads: u32,
     /// What was asked of the directory and its files.
     stats: SimStats,
     /// Whether the directory was made in another that has not been synced
@@ -571,6 +653,41 @@ fn write_into(content: &mut Vec<u8>, offset: usize, data: &[u8]) {
         content.resize(end, 0);
     }
     content[offset..end].copy_from_slice(data);
+}
+
+/// What became of a write that a sync reported durable.
+enum Fate {
+    /// It is on the medium where it belongs.
+    Written,
+    /// It never reached the medium.
+    Lost,
+    /// It is on the medium at this offset, which is not its own.
+    Astray(usize),
+}
+
+/// Decides, on a disk that lies, the fate of a synced write of `len` bytes
+/// at `offset` of a file whose durable content is `durable` bytes long. A
+/// write that goes astray stays within the file as it would have been with
+/// the write in place, a whole number of sectors from where it belongs; one
+/// with no such place is lost.
+fn lie(rng: &mut Rng, faults: &Faults, offset: usize, len: usize, durable: usize) -> Fate {
+    let (n, d) = faults.lost_write;
+    if n > 0 && rng.chance(n, d) {
+        return Fate::Lost;
+    }
+    let (n, d) = faults.misdirected_write;
+    if n > 0 && rng.chance(n, d) {
+        let within = offset % SECTOR;
+        let own = offset / SECTOR;
+        let last = (durable.max(offset + len) - len - within) / SECTOR;
+        if last == 0 {
+            return Fate::Lost;
+        }
+        let pick = rng.below(last as u64) as usize;
+        let sector = if pick >= own { pick + 1 } else { pick };
+        return Fate::Astray(sector * SECTOR + within);
+    }
+    Fate::Written
 }
 
 fn dead() -> io::Error {
@@ -661,14 +778,49 @@ impl Disk {
 
     /// A successful sync: everything pending becomes durable, and so does
     /// what the drive held for the file, which came before it.
+    ///
+    /// Unless the disk lies: a write can then be lost on its way to the
+    /// medium, or reach it at another place ([`Faults::lost_write`],
+    /// [`Faults::misdirected_write`]). The sync succeeds all the same, and
+    /// the cache goes on showing the write where it belongs.
     fn sync_ok(&mut self, id: u64) {
+        let lies = self.undisturbed == 0
+            && (self.faults.lost_write.0 > 0 || self.faults.misdirected_write.0 > 0);
+        let (mut lost, mut astray) = (0, 0);
         if let Some(f) = self.files.get_mut(&id) {
             let handed = f.handed.drain(..).map(|(_, p)| p);
             for p in handed.chain(f.pending.drain(..)) {
-                apply(&mut f.durable, &p);
+                let fate = match &p {
+                    Pend::Write { offset, data } if lies && !data.is_empty() => lie(
+                        &mut self.rng,
+                        &self.faults,
+                        *offset as usize,
+                        data.len(),
+                        f.durable.len(),
+                    ),
+                    _ => Fate::Written,
+                };
+                match (fate, &p) {
+                    (Fate::Astray(to), Pend::Write { data, .. }) => {
+                        write_into(&mut f.durable, to, data);
+                        astray += 1;
+                    }
+                    (Fate::Written, _) | (Fate::Astray(_), Pend::SetLen(_)) => {
+                        apply(&mut f.durable, &p);
+                    }
+                    (Fate::Lost, _) => lost += 1,
+                }
                 if let Pend::Write { data, .. } = p {
                     keep_spare(&mut self.spare, data);
                 }
+            }
+        }
+        if lost + astray > 0 {
+            self.stats.lost_writes += lost;
+            self.stats.misdirected_writes += astray;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.lost_writes += lost;
+                d.stats.misdirected_writes += astray;
             }
         }
     }
@@ -1066,6 +1218,70 @@ impl Disk {
         fail
     }
 
+    /// Whether the next read of the file `id` fails: by a failure aimed at
+    /// its directory, or by the fault settings.
+    fn read_fails(&mut self, id: u64) -> bool {
+        if self.undisturbed > 0 {
+            return false;
+        }
+        let aimed = self.dir_of(id).is_some_and(|d| {
+            let armed = d.fail_reads > 0;
+            d.fail_reads -= u32::from(armed);
+            armed
+        });
+        let fail = aimed || {
+            let (n, d) = self.faults.read_fail;
+            n > 0 && self.rng.chance(n, d)
+        };
+        if fail {
+            self.stats.failed_reads += 1;
+            if let Some(d) = self.dir_of(id) {
+                d.stats.failed_reads += 1;
+            }
+        }
+        fail
+    }
+
+    /// A read of `len` bytes at `offset` of the file `id` is about to be
+    /// answered: by the chance of the fault settings, one bit of what it
+    /// reads flips first, for good. The bit flips in the cache, on the
+    /// medium, and in every write still on its way that covers it, so that
+    /// no sync or crash brings the old bit back.
+    fn rot(&mut self, id: u64, offset: u64, len: usize) {
+        let (n, d) = self.faults.rot;
+        if n == 0 || self.undisturbed > 0 {
+            return;
+        }
+        let Some(f) = self.files.get_mut(&id) else {
+            return;
+        };
+        let start = (offset as usize).min(f.current.len());
+        let read = len.min(f.current.len() - start);
+        if read == 0 || !self.rng.chance(n, d) {
+            return;
+        }
+        let at = start + self.rng.below(read as u64) as usize;
+        let mask = 1u8 << self.rng.below(8);
+        f.current[at] ^= mask;
+        if let Some(byte) = f.durable.get_mut(at) {
+            *byte ^= mask;
+        }
+        let on_their_way = f.handed.iter_mut().map(|(_, p)| p).chain(&mut f.pending);
+        for p in on_their_way {
+            if let Pend::Write { offset, data } = p
+                && let Some(byte) = at
+                    .checked_sub(*offset as usize)
+                    .and_then(|i| data.get_mut(i))
+            {
+                *byte ^= mask;
+            }
+        }
+        self.stats.rotted_bits += 1;
+        if let Some(d) = self.dir_of(id) {
+            d.stats.rotted_bits += 1;
+        }
+    }
+
     /// How many of the `grow` bytes a file with a name is to get longer by
     /// the disk has room for. A disk with room can turn out full here, if
     /// the fault settings say so: it then has room for fewer bytes than
@@ -1145,10 +1361,20 @@ impl Disk {
     /// if the disk had no room for all of it.
     fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), WriteError> {
         let fail = self.roll_write_failure(id);
+        // A write of whole blocks at the start of a block, to a file that
+        // writes past the cache, goes to the device block by block: the
+        // part of it that is taken is a whole number of blocks (DX16013).
+        let align = self.direct_align;
+        let block = if align > 1 && offset as usize % align == 0 && data.len() % align == 0 {
+            align
+        } else {
+            1
+        };
         let mut take = if fail {
             // Some first part made it before the failure. Like a short
             // write, it can stop at any byte, not only at a sector.
-            self.rng.below(data.len() as u64 + 1) as usize
+            let take = self.rng.below(data.len() as u64 + 1) as usize;
+            take - take % block
         } else {
             data.len()
         };
@@ -1163,6 +1389,7 @@ impl Disk {
         let full = fits < grow;
         if full {
             take = (was + fits).saturating_sub(offset as usize).min(take);
+            take -= take % block;
             self.found_full(id);
             if !fail {
                 self.stats.failed_writes += 1;
@@ -1612,6 +1839,16 @@ impl SimDisk {
         self.aim(path, Call::SetLen, n);
     }
 
+    /// Makes the next `n` reads of files in the directory at `path` fail.
+    /// Zero disarms it.
+    pub fn fail_next_reads_in(&self, path: &str, n: u32) {
+        self.lock()
+            .dirs
+            .entry(path.to_string())
+            .or_default()
+            .fail_reads = n;
+    }
+
     fn aim(&self, path: &str, call: Call, n: u32) {
         self.lock()
             .dirs
@@ -1642,11 +1879,12 @@ impl SimDisk {
     }
 
     /// Runs `look` with the disk's newer faults held off for the calls it
-    /// makes: a directory sync, a creation, a rename, a removal and a
-    /// resize do not fail, by chance or by a failure aimed at them, which
-    /// is kept for later, and a disk with room is not found full. No random
-    /// choice is made for any of them. The failures of writes and file
-    /// syncs strike as ever.
+    /// makes: a directory sync, a creation, a rename, a removal, a resize
+    /// and a read do not fail, by chance or by a failure aimed at them,
+    /// which is kept for later, and a disk with room is not found full. No
+    /// bit flips under a read, and a write that a sync reports durable is
+    /// on the medium where it belongs. No random choice is made for any of
+    /// them. The failures of writes and file syncs strike as ever.
     ///
     /// A simulator looks at the disk this way, and changes it by hand this
     /// way, so that what it does is done, and the choices of the seed are
@@ -2026,7 +2264,11 @@ impl File for SimFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let d = self.live()?;
+        let mut d = self.live()?;
+        if d.read_fails(self.id) {
+            return Err(injected("read"));
+        }
+        d.rot(self.id, offset, buf.len());
         let content = &d.files[&self.id].current;
         let start = (offset as usize).min(content.len());
         let n = buf.len().min(content.len() - start);
@@ -4034,5 +4276,263 @@ mod tests {
             assert_eq!(left[1024..], [7; 2 * BLOCK - 1024], "seed {seed}");
             assert_eq!(disk.stats().torn_blocks, 0);
         }
+    }
+
+    #[test]
+    fn a_read_made_to_fail_changes_nothing_and_the_next_one_reads_what_is_there() {
+        let (disk, _) = disk(2);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 1024]);
+        let f = dir.open("a").unwrap();
+        disk.fail_next_reads_in("p", 1);
+        let mut buf = [0u8; 1024];
+        assert!(f.read_at(0, &mut buf).is_err());
+        assert_eq!(f.read_at(0, &mut buf).unwrap(), 1024);
+        assert_eq!(buf, [7; 1024]);
+        assert_eq!(disk.stats().failed_reads, 1);
+        assert_eq!(disk.stats_in("p").failed_reads, 1);
+        assert_eq!(disk.stats().damage(), 0);
+        // A read in another directory is not struck by a failure aimed here.
+        let other = disk.dir("q");
+        durable_file(&other, "b", &[1; 16]);
+        disk.fail_next_reads_in("p", 1);
+        let mut small = [0u8; 16];
+        assert_eq!(other.open("b").unwrap().read_at(0, &mut small).unwrap(), 16);
+        assert!(f.read_at(0, &mut buf).is_err());
+    }
+
+    #[test]
+    fn reads_fail_by_chance_when_the_faults_say_so_and_never_undisturbed() {
+        let (disk, _) = disk(5);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 64]);
+        disk.set_faults(Faults {
+            read_fail: (1, 4),
+            ..Faults::default()
+        });
+        let f = dir.open("a").unwrap();
+        let mut buf = [0u8; 64];
+        let failed = (0..200).filter(|_| f.read_at(0, &mut buf).is_err()).count();
+        assert!(failed > 20 && failed < 90, "{failed} of 200 reads failed");
+        assert_eq!(disk.stats().failed_reads, failed as u64);
+        disk.undisturbed(|| {
+            for _ in 0..200 {
+                f.read_at(0, &mut buf).unwrap();
+            }
+        });
+        assert_eq!(disk.stats().failed_reads, failed as u64);
+        assert_eq!(buf, [7; 64]);
+    }
+
+    /// The bits in which `left` differs from `right`.
+    fn flipped(left: &[u8], right: &[u8]) -> u32 {
+        assert_eq!(left.len(), right.len());
+        left.iter()
+            .zip(right)
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum()
+    }
+
+    #[test]
+    fn a_bit_that_rots_under_a_read_stays_flipped_in_the_cache_on_the_medium_and_in_what_is_on_its_way()
+     {
+        let mut in_the_write = 0;
+        for seed in 0..40 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            durable_file(&dir, "a", &[7; 1024]);
+            let mut f = dir.open("a").unwrap();
+            // The first half is written again and not synced yet.
+            f.write_at(0, &[8; 512]).unwrap();
+            let mut meant = vec![7u8; 1024];
+            meant[..512].fill(8);
+
+            disk.set_faults(Faults {
+                rot: (1, 1),
+                ..Faults::default()
+            });
+            let mut read = [0u8; 1024];
+            assert_eq!(f.read_at(0, &mut read).unwrap(), 1024);
+            assert_eq!(flipped(&read, &meant), 1, "seed {seed}");
+            assert_eq!(disk.stats().rotted_bits, 1);
+            assert_eq!(disk.stats().damage(), 1);
+            // No bit flips under a read that is made undisturbed.
+            let mut again = [0u8; 1024];
+            disk.undisturbed(|| f.read_at(0, &mut again).unwrap());
+            assert_eq!(again, read, "seed {seed}");
+            disk.set_faults(Faults {
+                crash_keep: (1, 1),
+                crash_tear: (0, 1),
+                ..Faults::default()
+            });
+
+            // Neither the sync of the write nor a crash brings the bit back.
+            let at = read.iter().zip(&meant).position(|(a, b)| a != b).unwrap();
+            in_the_write += u32::from(at < 512);
+            f.sync().unwrap();
+            disk.crash();
+            let left = disk.read_file("p", "a").unwrap();
+            assert_eq!(left, read, "seed {seed}");
+        }
+        assert!(
+            (8..=32).contains(&in_the_write),
+            "the bit was in the write on its way in {in_the_write} of 40 seeds"
+        );
+    }
+
+    #[test]
+    fn a_bit_that_rots_where_nothing_was_written_since_is_flipped_on_the_medium_after_a_crash() {
+        let (disk, _) = disk(3);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 1024]);
+        disk.set_faults(Faults {
+            rot: (1, 1),
+            ..Faults::default()
+        });
+        let f = dir.open("a").unwrap();
+        let mut read = [0u8; 100];
+        // A read past the end of the file reads nothing, and nothing rots.
+        assert_eq!(f.read_at(1024, &mut read).unwrap(), 0);
+        assert_eq!(disk.stats().rotted_bits, 0);
+        assert_eq!(f.read_at(200, &mut read).unwrap(), 100);
+        assert_eq!(flipped(&read, &[7; 100]), 1);
+        disk.set_faults(Faults::default());
+        disk.crash();
+        let left = disk.read_file("p", "a").unwrap();
+        assert_eq!(left[200..300], read);
+        assert_eq!(flipped(&left, &[7; 1024]), 1);
+    }
+
+    #[test]
+    fn a_write_the_disk_loses_is_reported_durable_and_is_gone_after_a_crash_of_the_machine() {
+        let (disk, _) = disk(1);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 1024]);
+        disk.set_faults(Faults {
+            lost_write: (1, 1),
+            ..Faults::default()
+        });
+        let mut f = dir.open("a").unwrap();
+        f.write_at(0, &[8; 512]).unwrap();
+        f.sync().unwrap();
+        assert_eq!(disk.stats().lost_writes, 1);
+        assert_eq!(disk.stats_in("p").lost_writes, 1);
+        assert_eq!(disk.stats().damage(), 1);
+        // The cache shows the write, also to a process that starts again.
+        let mut read = [0u8; 512];
+        f.read_at(0, &mut read).unwrap();
+        assert_eq!(read, [8; 512]);
+        disk.crash_process();
+        assert_eq!(disk.read_file("p", "a").unwrap()[..512], [8; 512]);
+        // The medium never had it.
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), [7; 1024]);
+    }
+
+    #[test]
+    fn a_write_and_sync_the_disk_loses_completes_without_an_error() {
+        let (disk, clock) = disk(1);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; 1024]);
+        disk.set_faults(Faults {
+            lost_write: (1, 1),
+            ..Faults::default()
+        });
+        let mut f = dir.open("a").unwrap();
+        f.begin_write_sync(0, vec![8; 512]).unwrap();
+        let result = loop {
+            if let Some((_, result)) = f.poll_write_sync() {
+                break result;
+            }
+            clock.advance(1_000_000);
+        };
+        result.unwrap();
+        assert_eq!(disk.stats().lost_writes, 1);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), [7; 1024]);
+    }
+
+    #[test]
+    fn a_misdirected_write_lands_whole_sectors_away_and_leaves_its_own_place_as_it_was() {
+        let mut places = std::collections::HashSet::new();
+        for seed in 0..40 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            durable_file(&dir, "a", &[7; 8 * SECTOR]);
+            disk.set_faults(Faults {
+                misdirected_write: (1, 1),
+                ..Faults::default()
+            });
+            let mut f = dir.open("a").unwrap();
+            // A hundred bytes, ten bytes into the third sector.
+            let own = 2 * SECTOR + 10;
+            f.write_at(own as u64, &[8; 100]).unwrap();
+            f.sync().unwrap();
+            assert_eq!(disk.stats().misdirected_writes, 1);
+            assert_eq!(disk.stats().damage(), 1);
+            assert_eq!(
+                disk.read_file("p", "a").unwrap()[own..own + 100],
+                [8; 100],
+                "the cache shows the write where it belongs"
+            );
+            disk.crash();
+            let left = disk.read_file("p", "a").unwrap();
+            assert_eq!(left.len(), 8 * SECTOR);
+            let at = left.iter().position(|b| *b == 8).expect("it is somewhere");
+            assert_ne!(at, own, "seed {seed}");
+            assert_eq!(at % SECTOR, 10, "seed {seed}: at {at}");
+            let mut expect = vec![7u8; 8 * SECTOR];
+            expect[at..at + 100].fill(8);
+            assert_eq!(left, expect, "seed {seed}");
+            places.insert(at / SECTOR);
+        }
+        assert!(places.len() >= 5, "only at sectors {places:?}");
+    }
+
+    #[test]
+    fn a_misdirected_write_with_no_other_place_in_its_file_is_lost() {
+        let (disk, _) = disk(6);
+        let dir = disk.dir("p");
+        durable_file(&dir, "a", &[7; SECTOR]);
+        disk.set_faults(Faults {
+            misdirected_write: (1, 1),
+            ..Faults::default()
+        });
+        let mut f = dir.open("a").unwrap();
+        f.write_at(0, &[8; SECTOR]).unwrap();
+        f.sync().unwrap();
+        assert_eq!(disk.stats().misdirected_writes, 0);
+        assert_eq!(disk.stats().lost_writes, 1);
+        disk.crash();
+        assert_eq!(disk.read_file("p", "a").unwrap(), [7; SECTOR]);
+    }
+
+    #[test]
+    fn a_disk_that_lies_keeps_what_is_written_and_synced_undisturbed() {
+        let (disk, _) = disk(8);
+        let dir = disk.dir("p");
+        disk.set_faults(Faults {
+            lost_write: (1, 2),
+            misdirected_write: (1, 1),
+            rot: (1, 1),
+            read_fail: (1, 1),
+            ..Faults::default()
+        });
+        disk.undisturbed(|| {
+            durable_file(&dir, "a", &[7; 4 * SECTOR]);
+            let mut f = dir.open("a").unwrap();
+            f.write_at(SECTOR as u64, &[8; SECTOR]).unwrap();
+            f.sync().unwrap();
+            let mut read = [0u8; SECTOR];
+            assert_eq!(f.read_at(SECTOR as u64, &mut read).unwrap(), SECTOR);
+            assert_eq!(read, [8; SECTOR]);
+        });
+        assert_eq!(disk.stats().damage(), 0);
+        assert_eq!(disk.stats().failed_reads, 0);
+        disk.set_faults(Faults::default());
+        disk.crash();
+        let left = disk.read_file("p", "a").unwrap();
+        assert_eq!(left[..SECTOR], [7; SECTOR]);
+        assert_eq!(left[SECTOR..2 * SECTOR], [8; SECTOR]);
     }
 }
