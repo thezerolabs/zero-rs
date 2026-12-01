@@ -253,7 +253,6 @@ pub struct Replica {
     acks: Vec<u64>,
     rounds: Vec<u64>,
     round: u64,
-    round_sent_at: Option<Nanos>,
     reads: VecDeque<ReadWait>,
     next_heartbeat: Nanos,
     // As backup.
@@ -356,7 +355,6 @@ impl Replica {
             acks: vec![0; n],
             rounds: vec![0; n],
             round: 0,
-            round_sent_at: None,
             reads: VecDeque::new(),
             next_heartbeat: now,
             primary_commit: 0,
@@ -650,11 +648,12 @@ impl Replica {
         if self.reads.len() >= self.cfg.reads_waiting {
             return Err(Refusal::overloaded(1));
         }
-        // A round sent at this same moment came after the read: backups
-        // answer it later still.
-        if self.round_sent_at != Some(now) {
-            self.heartbeat(now, out);
-        }
+        // The read's own round, sent after it came. A round sent earlier
+        // cannot stand in for it, even at the same time by the clock: a
+        // coarse clock gives two moments one time, and a backup may have
+        // answered that round before the read came, then left the view
+        // (DX0517).
+        self.heartbeat(now, out);
         self.reads.push_back(ReadWait {
             id,
             lsn: self.log.head(),
@@ -965,7 +964,6 @@ impl Replica {
         self.acks.fill(0);
         self.rounds.fill(0);
         self.round = 0;
-        self.round_sent_at = None;
         self.primary_commit = 0;
         self.seen_round = 0;
         self.sent_ack = 0;
@@ -1018,7 +1016,6 @@ impl Replica {
         };
         self.send_all(body, out);
         self.next_heartbeat = now + self.cfg.heartbeat;
-        self.round_sent_at = Some(now);
     }
 
     fn try_commit(&mut self, out: &mut Vec<Output>) {
