@@ -65,8 +65,10 @@ pub trait Check: Send + 'static {
     /// A check that says so decides from the credential and the context
     /// alone, sets nothing but `principal` and `tenant`, reads them only as
     /// the checks before it in the same run set them, and keeps nothing
-    /// from one message for the next. Given the same credential and the same
-    /// context, it always decides the same way.
+    /// from one message for the next but what it counts about the
+    /// credential's source, so that a batch's shared credential is counted
+    /// once. Apart from such a count, it decides the same way whenever it is
+    /// given the same credential and the same context.
     ///
     /// When the checks at the front of the line all say so, the gateway
     /// runs them once for the messages of a batch that share a credential
