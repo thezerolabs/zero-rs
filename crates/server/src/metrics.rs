@@ -10,7 +10,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use zr_base::CachePadded;
-use zr_gateway::{Budget, ConnInfo, GatewayStats, Reply};
+use zr_gateway::{Budget, ConnInfo, GatewayStats, Refused, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
 use zr_runtime::PartitionStats;
 
@@ -61,6 +61,7 @@ impl HttpBinding for MetricsBinding {
         let memory = Memory {
             held: self.budget.used(),
             limit: self.budget.limit(),
+            refused: self.budget.refused(),
         };
         Step::Respond(
             HttpResponse::new(200)
@@ -83,6 +84,8 @@ impl HttpBinding for MetricsBinding {
 pub(crate) struct Memory {
     pub(crate) held: usize,
     pub(crate) limit: Option<usize>,
+    /// What the connections were refused for want of it.
+    pub(crate) refused: Refused,
 }
 
 /// A family of samples, one per partition or per edge.
@@ -308,6 +311,19 @@ pub(crate) fn render(
         }
     }
 
+    let name = "zr_edge_address_refused_total";
+    let help = "Connections closed as soon as they were taken in because their address already held as many as it may.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.address_refused);
+    }
+    let name = "zr_edge_udp_read_errors_total";
+    let help = "Reads of the edge's UDP sockets that failed.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.udp_read_errors);
+    }
+
     let name = "zr_gateway_routed_total";
     let help = "Messages and blob requests the gateway handed to the partitions.";
     header(&mut out, name, COUNTER, help);
@@ -339,6 +355,17 @@ pub(crate) fn render(
         let help = "The most bytes the connections may hold together for their clients.";
         header(&mut out, name, GAUGE, help);
         let _ = writeln!(out, "{name} {limit}");
+    }
+    let name = "zr_memory_refused_total";
+    let help = "What the connections were refused for want of memory, by why: budget, for growth past the memory budget; share, for growth past one connection's share of it; replies, for answers that were not queued because their connection had no room for them.";
+    header(&mut out, name, COUNTER, help);
+    let Refused {
+        full,
+        share,
+        replies,
+    } = memory.refused;
+    for (reason, value) in [("budget", full), ("share", share), ("replies", replies)] {
+        let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {value}");
     }
     out
 }
@@ -405,6 +432,8 @@ mod tests {
             connections: base + 8,
             open: std::array::from_fn(|i| base + 10 + i as u64),
             requests: std::array::from_fn(|i| base + 20 + i as u64),
+            address_refused: base + 30,
+            udp_read_errors: base + 31,
         }
     }
 
@@ -413,6 +442,11 @@ mod tests {
         let memory = Memory {
             held: 4096,
             limit: Some(1 << 30),
+            refused: Refused {
+                full: 40,
+                share: 41,
+                replies: 42,
+            },
         };
         let text = render(
             &[partition(0), partition(100)],
@@ -477,9 +511,17 @@ mod tests {
                 let requests = e(&format!("zr_edge_requests_total{labels}"));
                 assert_eq!(requests, base + 20 + at as u64);
             }
+            let refused = e("zr_edge_address_refused_total{edge=\"EDGE\"}");
+            assert_eq!(refused, base + 30);
+            let failed = e("zr_edge_udp_read_errors_total{edge=\"EDGE\"}");
+            assert_eq!(failed, base + 31);
         }
         assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
         assert_eq!(sample(&text, "zr_memory_budget_bytes"), 1 << 30);
+        for (reason, value) in [("budget", 40), ("share", 41), ("replies", 42)] {
+            let series = format!("zr_memory_refused_total{{reason=\"{reason}\"}}");
+            assert_eq!(sample(&text, &series), value, "{reason}");
+        }
     }
 
     #[test]
@@ -487,6 +529,7 @@ mod tests {
         let memory = Memory {
             held: 0,
             limit: None,
+            refused: Refused::default(),
         };
         let text = render(&[partition(0)], &[edge(0), edge(1)], memory);
         assert!(text.ends_with('\n'));
@@ -521,6 +564,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 7);
+        assert_eq!(families.len(), PARTITION.len() + 10);
     }
 }

@@ -608,6 +608,14 @@ impl QuicConn {
         self.streams.len()
     }
 
+    /// Whether the handshake is through. For a connection a client made to
+    /// this endpoint, the client has then proved that it receives what is
+    /// sent to the address its packets name. Before that, the address is
+    /// only what its packets say.
+    pub fn is_established(&self) -> bool {
+        self.connected
+    }
+
     /// Takes in what the protocol library has to report. Returns whether
     /// there was anything.
     fn absorb(&mut self) -> bool {

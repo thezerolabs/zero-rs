@@ -1171,7 +1171,7 @@ fn a_request_is_served_after_one_burst_of_new_connections_however_many_wait() {
     established[0].write_all(hold.as_bytes()).unwrap();
     Park::parked(&gate, 1);
     let mut queued: Vec<TcpStream> = Vec::new();
-    for round in 1..=ROUNDS {
+    for (round, held) in established.iter_mut().enumerate().skip(1) {
         // While the edge is parked, the listener's queue is filled again,
         // and a request is sent on a connection the edge already holds.
         while queued.len() < WAITING {
@@ -1179,7 +1179,7 @@ fn a_request_is_served_after_one_burst_of_new_connections_however_many_wait() {
             stream.set_nonblocking(true).unwrap();
             queued.push(stream);
         }
-        established[round].write_all(hold.as_bytes()).unwrap();
+        held.write_all(hold.as_bytes()).unwrap();
         // Let go, the edge finds both: connections to take, and the request.
         // The request parks it again when it is served.
         Park::let_go(&gate, 1);
@@ -1207,6 +1207,61 @@ fn a_request_is_served_after_one_burst_of_new_connections_however_many_wait() {
     Park::let_go(&gate, 1000);
     drop(queued);
     drop(established);
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn one_address_holds_no_more_connections_than_it_may() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .configure(|cfg| cfg.max_connections_per_address = Some(2))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Http).unwrap();
+    let healthz = request("GET", "/healthz", "");
+    let served = |stream: &mut TcpStream| {
+        stream.write_all(healthz.as_bytes()).unwrap();
+        read_response(&mut BufReader::new(stream.try_clone().unwrap())).status
+    };
+    let refused = || server.edge_stats()[0].address_refused;
+
+    // Every connection of this test comes from the loopback address.
+    let mut first = connect(addr);
+    let mut second = connect(addr);
+    assert_eq!((served(&mut first), served(&mut second)), (200, 200));
+    assert_eq!(refused(), 0);
+
+    // A third is closed as soon as it is taken in, with no answer.
+    let mut third = connect(addr);
+    let _ = third.write_all(healthz.as_bytes());
+    let mut answer = Vec::new();
+    let _ = third.read_to_end(&mut answer);
+    assert!(
+        answer.is_empty(),
+        "a third connection was served: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    wait_for("the refusal to be counted", || refused() == 1);
+    // The two that are held are not disturbed by it.
+    assert_eq!((served(&mut first), served(&mut second)), (200, 200));
+
+    // When one of them ends, the address may have one more, and no more
+    // than one.
+    drop(first);
+    wait_for("the edge to see the connection end", || {
+        server.edge_stats()[0].connections == 1
+    });
+    let mut again = connect(addr);
+    assert_eq!(served(&mut again), 200);
+    let mut fourth = connect(addr);
+    let _ = fourth.write_all(healthz.as_bytes());
+    let _ = fourth.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{}", String::from_utf8_lossy(&answer));
+    wait_for("the second refusal to be counted", || refused() == 2);
+    assert_eq!((served(&mut second), served(&mut again)), (200, 200));
+
     server.shutdown();
     runtime.shutdown();
 }

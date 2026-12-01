@@ -166,6 +166,29 @@ pub struct ServerConfig {
     /// Past it, a new TCP connection is closed as soon as it is accepted and
     /// a new HTTP/3 client is refused.
     pub max_connections: usize,
+    /// The most connections one client address may hold on one edge thread,
+    /// or `None`, the default, for no limit of its own. Past it, a new TCP
+    /// connection from that address is closed as soon as it is accepted,
+    /// and an HTTP/3 connection is closed, with `H3_EXCESSIVE_LOAD`, once
+    /// its handshake is through.
+    ///
+    /// An IPv4 client is counted by its address, and an IPv6 client by the
+    /// first 64 bits of its address: one IPv6 host commonly holds a whole
+    /// /64 network. Each edge counts on its own, as
+    /// [`ServerConfig::max_connections`] is counted, so with several edges
+    /// one address may hold this many on each of them. A TCP connection
+    /// counts from the moment it is accepted. An HTTP/3 connection counts
+    /// once its handshake is through, which proves the address it claims:
+    /// counted earlier, anyone could use up another address's connections
+    /// with packets that only name it. So that nothing is served before
+    /// then, a server with this limit takes no early data (0-RTT) over
+    /// HTTP/3: a client that comes back waits for its handshake as a new
+    /// one does.
+    ///
+    /// Clients that share an address, behind one proxy or one translator
+    /// of addresses, share the limit too. Leave it unset where the clients
+    /// are a few proxies (DX11106).
+    pub max_connections_per_address: Option<usize>,
     /// The most bytes the connections may hold together for their clients,
     /// across every edge: the bodies of requests still arriving, uploads
     /// among them, WebSocket messages and MQTT packets still arriving, the
@@ -294,6 +317,7 @@ impl Default for ServerConfig {
             limits: Limits::default(),
             link: LinkLimits::default(),
             max_connections: 100_000,
+            max_connections_per_address: None,
             memory_budget: 1 << 30,
             connection_share: None,
             handshake_timeout: Duration::from_secs(10),

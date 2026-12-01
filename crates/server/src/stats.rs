@@ -83,6 +83,11 @@ pub(crate) struct EdgeCounts {
     pub(crate) open: [u64; LABELS],
     /// What the gateway routed, by label.
     pub(crate) requests: [u64; LABELS],
+    /// Connections closed as soon as they were taken in because their
+    /// address already held as many as it may.
+    pub(crate) address_refused: u64,
+    /// Reads of its UDP sockets that failed.
+    pub(crate) udp_read_errors: u64,
 }
 
 impl EdgeCounts {
@@ -125,6 +130,8 @@ impl EdgeCounts {
         EdgeStats {
             gateway: self.gateway.clone(),
             connections: self.connections,
+            address_refused: self.address_refused,
+            udp_read_errors: self.udp_read_errors,
             protocols: Label::ALL
                 .iter()
                 .map(|label| ProtocolStats {
@@ -151,6 +158,8 @@ pub(crate) struct EdgeBlock {
     connections: AtomicU64,
     open: [AtomicU64; LABELS],
     requests: [AtomicU64; LABELS],
+    address_refused: AtomicU64,
+    udp_read_errors: AtomicU64,
 }
 
 impl EdgeBlock {
@@ -172,6 +181,8 @@ impl EdgeBlock {
             connections,
             open,
             requests,
+            address_refused,
+            udp_read_errors,
         } = counts;
         let relaxed = Ordering::Relaxed;
         self.routed.store(*routed, relaxed);
@@ -188,6 +199,8 @@ impl EdgeBlock {
         for (to, from) in self.requests.iter().zip(requests) {
             to.store(*from, relaxed);
         }
+        self.address_refused.store(*address_refused, relaxed);
+        self.udp_read_errors.store(*udp_read_errors, relaxed);
     }
 
     /// Reads what was last published, one field at a time.
@@ -206,6 +219,8 @@ impl EdgeBlock {
             connections: self.connections.load(relaxed),
             open: std::array::from_fn(|i| self.open[i].load(relaxed)),
             requests: std::array::from_fn(|i| self.requests[i].load(relaxed)),
+            address_refused: self.address_refused.load(relaxed),
+            udp_read_errors: self.udp_read_errors.load(relaxed),
         }
     }
 }
@@ -224,6 +239,18 @@ pub struct EdgeStats {
     ///
     /// [`ServerConfig::max_connections`]: crate::ServerConfig::max_connections
     pub connections: u64,
+    /// Connections the edge closed as soon as it had taken them in, because
+    /// their address already held as many as
+    /// [`ServerConfig::max_connections_per_address`] allows, since the
+    /// server started.
+    ///
+    /// [`ServerConfig::max_connections_per_address`]: crate::ServerConfig::max_connections_per_address
+    pub address_refused: u64,
+    /// Reads of the edge's UDP sockets that failed, since the server
+    /// started. One now and then is the network reporting on a datagram
+    /// sent earlier. A socket whose reads keep failing is in
+    /// [`Server::health`](crate::Server::health) as well.
+    pub udp_read_errors: u64,
     /// By protocol: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp` and
     /// `smtps`, in that order.
     pub protocols: Vec<ProtocolStats>,
@@ -277,6 +304,8 @@ mod tests {
             connections: 8,
             open: std::array::from_fn(|i| 10 + i as u64),
             requests: std::array::from_fn(|i| 20 + i as u64),
+            address_refused: 30,
+            udp_read_errors: 31,
         };
         let block = EdgeBlock::default();
         assert_eq!(block.load(), EdgeCounts::default());
@@ -297,6 +326,7 @@ mod tests {
             })
         );
         assert_eq!(stats.protocol("h4"), None);
+        assert_eq!((stats.address_refused, stats.udp_read_errors), (30, 31));
     }
 
     #[test]

@@ -16,8 +16,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use mio::net::{TcpListener, UdpSocket};
@@ -33,6 +33,7 @@ use zr_gateway::{
 use zr_h1::H1Carrier;
 use zr_h2::H2Carrier;
 use zr_h3::H3Carrier;
+use zr_h3::error::H3_EXCESSIVE_LOAD;
 use zr_io::Clock;
 use zr_mqtt::MqttCarrier;
 use zr_runtime::EdgePort;
@@ -44,10 +45,12 @@ use zr_wire::WireCarrier;
 use crate::backend::{Delivery, EdgeBackend, delivery};
 use crate::config::Protocol;
 use crate::conn::{Choice, Conn, Held, Phase, READ_CHUNK, Upgrade};
+use crate::door::{Full, Source, Sources};
 use crate::server::Shared;
 use crate::share::Sharing;
 use crate::stats::{EdgeCounts, Label, Mark};
 use crate::steer::{Arrival, Steer};
+use crate::udp::{Reads, Turn};
 
 /// The poll token of the waker.
 pub(crate) const WAKER: Token = Token(usize::MAX);
@@ -58,6 +61,15 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 const ROUNDS: usize = 4;
 /// How many outcomes are delivered before the sockets get a turn.
 const OUTCOME_BURST: usize = 4096;
+/// How many connections are taken from one listener before the rest of the
+/// loop gets a turn. A listener with more stays marked, and is gone back to
+/// in the next turn (DX11105).
+const ACCEPT_BURST: usize = 64;
+/// How many connections are taken from one listener when shutdown begins,
+/// to be told that the server is shutting down. It is several times what
+/// the system queues for a listener, so it takes every connection that
+/// waited at that moment (DX11105).
+const DRAIN_BURST: usize = 1024;
 /// How many datagrams are read from one UDP socket before the rest of the
 /// loop gets a turn.
 const DATAGRAM_BURST: usize = 1024;
@@ -134,6 +146,8 @@ pub(crate) struct QuicSide {
     unsent: VecDeque<Unsent>,
     /// The connection id of each handle.
     ids: HashMap<u64, u64>,
+    /// How the reads of the socket have gone.
+    reads: Reads,
 }
 
 /// A datagram the socket refused.
@@ -162,6 +176,7 @@ impl QuicSide {
             writable: true,
             unsent: VecDeque::new(),
             ids: HashMap::new(),
+            reads: Reads::default(),
         }
     }
 
@@ -202,6 +217,11 @@ struct QConn {
     state: ConnState,
     /// Its share of the server's memory budget.
     share: Budget,
+    /// Whether it has been counted among the connections of its address.
+    /// It is once its handshake is through, which proves the address.
+    counted: bool,
+    /// What it is counted under there, where there is a limit.
+    source: Option<Source>,
     closing: bool,
     /// When it is removed regardless, once shutdown has asked it to close.
     hard_deadline: Option<Nanos>,
@@ -249,6 +269,15 @@ struct Edge<A: App> {
     /// When accepting may be tried again after the system ran out of
     /// something, such as file descriptors.
     accept_again: Option<Nanos>,
+    /// The listeners that may hold more connections than were taken, by
+    /// their place in the configuration.
+    accepting: Vec<bool>,
+    /// The connections the edge holds, counted by the address they came
+    /// from.
+    sources: Sources,
+    /// The UDP sockets whose reads keep failing, as the edge last wrote
+    /// them into its health.
+    failing: Vec<(usize, String)>,
     /// The edge's place among the edges, which says where it publishes.
     index: usize,
     /// Where the WebSockets of its connections are counted.
@@ -281,6 +310,8 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
     } else {
         vec![0; RX_SLOTS * READ_CHUNK]
     };
+    let accepting = vec![false; listeners.len()];
+    let sources = Sources::new(shared.config.max_connections_per_address);
     let mut edge = Edge {
         poll,
         listeners,
@@ -303,6 +334,9 @@ pub(crate) fn run<A: App>(parts: EdgeParts<A>) {
         to_close: Vec::new(),
         more_outcomes: false,
         accept_again: None,
+        accepting,
+        sources,
+        failing: Vec::new(),
         index,
         web: Arc::new(WebTally::new()),
         counts: EdgeCounts::default(),
@@ -341,7 +375,8 @@ impl<A: App> Edge<A> {
             let busy = !self.ready.is_empty()
                 || self.more_outcomes
                 || !self.qready.is_empty()
-                || self.quic_more;
+                || self.quic_more
+                || self.accepting.contains(&true);
             let wait = if busy {
                 Some(Duration::ZERO)
             } else {
@@ -382,7 +417,7 @@ impl<A: App> Edge<A> {
                         }
                         continue;
                     }
-                    self.accept(i, now);
+                    self.accepting[i] = true;
                     continue;
                 }
                 // A token carries only a slot number. The slot's present
@@ -406,15 +441,21 @@ impl<A: App> Edge<A> {
             }
             if self.accept_again.is_some_and(|at| at <= now) {
                 self.accept_again = None;
-                for i in 0..self.listeners.len() {
-                    self.accept(i, now);
+                self.accepting.fill(true);
+            }
+            // One burst from each listener that has connections waiting,
+            // and then the connections the edge already holds get their
+            // turn, however many more wait (DX11105).
+            for i in 0..self.accepting.len() {
+                if self.accepting[i] {
+                    self.accepting[i] = self.accept(i, now, ACCEPT_BURST);
                 }
             }
             self.deliver_outcomes(now);
             self.fire_timers(now);
             self.serve_ready(now);
             self.serve_quic(now);
-            self.publish();
+            self.publish(now);
         }
         let now = self.now();
         // Each HTTP/3 peer is told once that its connection is closed.
@@ -423,19 +464,39 @@ impl<A: App> Edge<A> {
             self.remove_quic(id);
         }
         self.send_quic(now);
-        self.publish();
+        self.publish(now);
     }
 
     /// Publishes the edge's counts for other threads, if they have changed
-    /// since it last did (D452).
-    fn publish(&mut self) {
+    /// since it last did (D452), and what it has to say of its health.
+    fn publish(&mut self, now: Nanos) {
         let mut counts = self.counts.clone();
         counts.gateway = self.gateway.stats().clone();
         counts.connections = self.held() as u64;
         counts.open[Label::Ws.at()] = self.web.open();
+        counts.udp_read_errors = self.quic.iter().map(|side| side.reads.failed()).sum();
         if counts != self.published {
             self.shared.edge_stats[self.index].store(&counts);
             self.published = counts;
+        }
+        // The UDP sockets whose reads keep failing, written only when the
+        // list changes (DX11107).
+        let told = self.failing.iter().map(|(at, error)| (*at, error.as_str()));
+        let same = self
+            .quic
+            .iter()
+            .filter_map(|side| Some((side.index, side.reads.lasting(now)?)))
+            .eq(told);
+        if !same {
+            self.failing = self
+                .quic
+                .iter()
+                .filter_map(|side| Some((side.index, side.reads.lasting(now)?.to_string())))
+                .collect();
+            let mut health = self.shared.health[self.index]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            health.udp.clone_from(&self.failing);
         }
     }
 
@@ -450,6 +511,10 @@ impl<A: App> Edge<A> {
         }
         for side in &self.quic {
             if let Some(at) = side.endpoint.next_timeout() {
+                wait = wait.min(Duration::from_nanos(at.saturating_sub(now)));
+            }
+            // A socket that was left alone for failing is read again then.
+            if let Some(at) = side.reads.again() {
                 wait = wait.min(Duration::from_nanos(at.saturating_sub(now)));
             }
         }
@@ -484,113 +549,155 @@ impl<A: App> Edge<A> {
         (token.0 < usize::MAX && i < self.listeners.len()).then_some(i)
     }
 
-    fn accept(&mut self, i: usize, now: Nanos) {
-        loop {
+    /// Takes up to `most` connections from listener `i`. Returns whether
+    /// the listener may hold more: it had not run dry when that many had
+    /// been taken.
+    ///
+    /// Everything the listener gives counts toward `most`, a connection
+    /// that is closed at once and an accept that fails too, so the call
+    /// ends whatever arrives while it runs.
+    fn accept(&mut self, i: usize, now: Nanos, most: usize) -> bool {
+        for _ in 0..most {
             let Some((protocol, listener)) = &self.listeners[i] else {
-                return;
+                return false;
             };
             let protocol = *protocol;
             let (socket, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(_) => {
                     // Out of descriptors or memory: try again shortly rather
                     // than spin.
                     self.accept_again = Some(now + 10_000_000);
-                    return;
+                    return false;
                 }
             };
-            if self.held() >= self.shared.config.max_connections {
-                drop(socket);
-                continue;
-            }
-            let Some(id) = self.conns.vacant_key() else {
-                drop(socket);
-                continue;
-            };
-            let _ = socket.set_nodelay(true);
-            // Checks may trust the port a connection came in on, so a
-            // connection whose own address is not known is not taken.
-            let Ok(local) = socket.local_addr() else {
-                continue;
-            };
-            let tls = matches!(protocol, Protocol::Https | Protocol::Smtps);
-            let info = ConnInfo {
-                id,
-                peer,
-                local,
-                transport: if tls { Transport::Tls } else { Transport::Tcp },
-                alpn: bytes::Bytes::new(),
-                server_name: String::new(),
-            };
-            let limits = self.shared.config.link;
-            let link: Box<dyn ByteLink + Send> = if tls {
-                let config = if protocol == Protocol::Smtps {
-                    &self.shared.tls_smtp
-                } else {
-                    &self.shared.tls_tcp
-                };
-                let Some(config) = config.clone() else {
-                    continue;
-                };
-                match TlsLink::with_limits(config, info, limits) {
-                    Ok(link) => Box::new(link),
-                    Err(_) => continue,
-                }
-            } else {
-                Box::new(TcpLink::with_limits(info, limits))
-            };
-            let mut label = None;
-            let phase = match protocol {
-                Protocol::Http => Phase::Sniff(Vec::new()),
-                Protocol::Https => Phase::Handshake(None),
-                Protocol::Smtps => Phase::Handshake(Some(Choice::Smtp)),
-                _ => {
-                    let choice = choice_for(protocol);
-                    let (carrier, chosen) =
-                        make_carrier(&self.shared, &self.web, i, choice, link.info());
-                    label = Some(chosen);
-                    Phase::Running(carrier)
-                }
-            };
-            let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
-            let share = self.shared.budget.share(self.shared.share);
-            let mut conn = Conn::new(socket, link, phase, i, now + handshake, share);
-            conn.label = label;
-            if matches!(conn.phase, Phase::Running(_)) {
-                conn.hard_deadline = None;
-            }
-            // A plain SMTP connection can turn into TLS where the server has
-            // a certificate.
-            if protocol == Protocol::Smtp
-                && let Some(config) = &self.shared.tls_smtp
-            {
-                conn.upgrade = Upgrade::Offered(config.clone());
-            }
-            if self
-                .poll
-                .registry()
-                .register(
-                    &mut conn.socket,
-                    conn_token(id),
-                    Interest::READABLE | Interest::WRITABLE,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            conn.queued = true;
-            let taken = self.conns.insert(Entry::Tcp(conn)).ok();
-            debug_assert_eq!(taken, Some(id));
-            if taken.is_some()
-                && let Some(label) = label
-            {
-                self.counts.opened(label);
-            }
-            self.ready.push(id);
+            self.take_in(i, protocol, socket, peer, now);
         }
+        true
+    }
+
+    /// Makes a connection of a socket a listener gave, or closes the socket
+    /// if the edge has no room for it.
+    fn take_in(
+        &mut self,
+        i: usize,
+        protocol: Protocol,
+        socket: mio::net::TcpStream,
+        peer: SocketAddr,
+        now: Nanos,
+    ) {
+        if self.held() >= self.shared.config.max_connections {
+            return;
+        }
+        let Some(id) = self.conns.vacant_key() else {
+            return;
+        };
+        let source = match self.sources.admit(peer.ip()) {
+            Ok(source) => source,
+            Err(Full) => {
+                self.counts.address_refused += 1;
+                return;
+            }
+        };
+        let Some(mut conn) = self.open(i, protocol, socket, peer, id, now) else {
+            self.sources.leave(source);
+            return;
+        };
+        conn.source = source;
+        if self
+            .poll
+            .registry()
+            .register(
+                &mut conn.socket,
+                conn_token(id),
+                Interest::READABLE | Interest::WRITABLE,
+            )
+            .is_err()
+        {
+            self.sources.leave(source);
+            return;
+        }
+        conn.queued = true;
+        let label = conn.label;
+        let taken = self.conns.insert(Entry::Tcp(conn)).ok();
+        debug_assert_eq!(taken, Some(id));
+        if taken.is_none() {
+            self.sources.leave(source);
+            return;
+        }
+        if let Some(label) = label {
+            self.counts.opened(label);
+        }
+        self.ready.push(id);
+    }
+
+    /// The connection for a socket that listener `i` gave, which is to be
+    /// connection `id`. `None` if it cannot be made.
+    fn open(
+        &mut self,
+        i: usize,
+        protocol: Protocol,
+        socket: mio::net::TcpStream,
+        peer: SocketAddr,
+        id: u64,
+        now: Nanos,
+    ) -> Option<Conn> {
+        let _ = socket.set_nodelay(true);
+        // Checks may trust the port a connection came in on, so a
+        // connection whose own address is not known is not taken.
+        let local = socket.local_addr().ok()?;
+        let tls = matches!(protocol, Protocol::Https | Protocol::Smtps);
+        let info = ConnInfo {
+            id,
+            peer,
+            local,
+            transport: if tls { Transport::Tls } else { Transport::Tcp },
+            alpn: bytes::Bytes::new(),
+            server_name: String::new(),
+        };
+        let limits = self.shared.config.link;
+        let link: Box<dyn ByteLink + Send> = if tls {
+            let config = if protocol == Protocol::Smtps {
+                &self.shared.tls_smtp
+            } else {
+                &self.shared.tls_tcp
+            };
+            let config = config.clone()?;
+            Box::new(TlsLink::with_limits(config, info, limits).ok()?)
+        } else {
+            Box::new(TcpLink::with_limits(info, limits))
+        };
+        let mut label = None;
+        let phase = match protocol {
+            Protocol::Http => Phase::Sniff(Vec::new()),
+            Protocol::Https => Phase::Handshake(None),
+            Protocol::Smtps => Phase::Handshake(Some(Choice::Smtp)),
+            _ => {
+                let choice = choice_for(protocol);
+                let (carrier, chosen) =
+                    make_carrier(&self.shared, &self.web, i, choice, link.info());
+                label = Some(chosen);
+                Phase::Running(carrier)
+            }
+        };
+        let handshake = self.shared.config.handshake_timeout.as_nanos() as u64;
+        let share = self.shared.budget.share(self.shared.share);
+        let mut conn = Conn::new(socket, link, phase, i, now + handshake, share);
+        conn.label = label;
+        if matches!(conn.phase, Phase::Running(_)) {
+            conn.hard_deadline = None;
+        }
+        // A plain SMTP connection can turn into TLS where the server has
+        // a certificate.
+        if protocol == Protocol::Smtp
+            && let Some(config) = &self.shared.tls_smtp
+        {
+            conn.upgrade = Upgrade::Offered(config.clone());
+        }
+        Some(conn)
     }
 
     fn deliver_outcomes(&mut self, now: Nanos) {
@@ -841,6 +948,7 @@ impl<A: App> Edge<A> {
         if let Some(at) = conn.filed.take() {
             self.timers.remove(&(at, id));
         }
+        self.sources.leave(conn.source.take());
         self.gateway.closed(&mut conn.state);
         let _ = self.poll.registry().deregister(&mut conn.socket);
     }
@@ -851,10 +959,13 @@ impl<A: App> Edge<A> {
         // Closing a listener resets the connections still queued on it,
         // which the system has already taken in. They are taken here and
         // drained with the rest, so each hears that the server is shutting
-        // down where its protocol can say so.
+        // down where its protocol can say so. No more than a burst is
+        // taken from each, so that clients who keep connecting cannot keep
+        // the server from shutting down: those past it are reset (DX11105).
         for i in 0..self.listeners.len() {
-            self.accept(i, now);
+            self.accept(i, now, DRAIN_BURST);
         }
+        self.accepting.fill(false);
         self.draining = Some(now + grace);
         // The listeners stop here and new HTTP/3 clients are turned away,
         // so these are all the connections there will be.
@@ -983,62 +1094,67 @@ impl<A: App> Edge<A> {
             let side = &mut self.quic[s];
             let held = side.endpoint.connections();
             side.endpoint.set_max_connections(held.saturating_add(room));
-            // Datagrams taken, and reads that failed.
-            let mut taken = 0;
-            while side.readable {
-                if taken >= DATAGRAM_BURST {
-                    self.quic_more = true;
-                    break;
-                }
-                let read = {
-                    let mut slots = self.rx.chunks_mut(READ_CHUNK);
-                    let mut bufs: [IoSliceMut<'_>; RX_SLOTS] =
-                        std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap_or_default()));
-                    side.udp
-                        .recv(UdpSockRef::from(&side.socket), &mut bufs, &mut self.metas)
-                };
+            // The socket is read for one turn: until it is dry, until a
+            // burst of datagrams has been taken, or until a few of its
+            // reads have failed (DX11107).
+            if side.readable && side.reads.due(now) {
+                let (rx, metas, steer) = (&mut self.rx, &mut self.metas, &self.steer);
                 #[cfg(test)]
-                let read = if self.shared.faults.udp_reads_fail.load(Ordering::Relaxed) {
-                    let failed = &self.shared.faults.udp_reads_failed;
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    Err(io::Error::other("a fault the test set"))
-                } else {
-                    read
-                };
-                let n = match read {
-                    Ok(n) => n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        side.readable = false;
-                        break;
-                    }
-                    // An error the network reported for an earlier datagram,
-                    // or an interruption. QUIC finds out about losses itself.
-                    Err(_) => {
-                        taken += 1;
-                        continue;
-                    }
-                };
-                for (meta, slot) in self.metas[..n].iter().zip(self.rx.chunks(READ_CHUNK)) {
-                    let arrival = Arrival {
-                        listener: side.index,
-                        peer: meta.addr,
-                        local_ip: meta.dst_ip,
-                        ecn: meta.ecn.map(|ecn| ecn as u8),
+                let faults = &self.shared.faults;
+                let QuicSide {
+                    index,
+                    socket,
+                    udp,
+                    endpoint,
+                    reads,
+                    ..
+                } = &mut *side;
+                let turn = reads.turn(now, DATAGRAM_BURST, || {
+                    let read = {
+                        let mut slots = rx.chunks_mut(READ_CHUNK);
+                        let mut bufs: [IoSliceMut<'_>; RX_SLOTS] = std::array::from_fn(|_| {
+                            IoSliceMut::new(slots.next().unwrap_or_default())
+                        });
+                        udp.recv(UdpSockRef::from(&*socket), &mut bufs, &mut metas[..])
                     };
-                    let message = &slot[..meta.len.min(slot.len())];
-                    for data in message.chunks(meta.stride.max(1)) {
-                        taken += 1;
-                        match self.steer.as_ref().map(|s| (s, s.elsewhere(data))) {
-                            Some((steer, Some(to))) => steer.pass(to, arrival, data),
-                            _ => side.endpoint.handle_datagram(
-                                now,
-                                arrival.peer,
-                                arrival.local_ip,
-                                arrival.ecn,
-                                data,
-                            ),
+                    #[cfg(test)]
+                    let read = if faults.udp_reads_fail.load(Ordering::Relaxed) {
+                        faults.udp_reads_failed.fetch_add(1, Ordering::Relaxed);
+                        Err(io::Error::other("a fault the test set"))
+                    } else {
+                        read
+                    };
+                    let n = read?;
+                    let mut taken = 0;
+                    for (meta, slot) in metas[..n].iter().zip(rx.chunks(READ_CHUNK)) {
+                        let arrival = Arrival {
+                            listener: *index,
+                            peer: meta.addr,
+                            local_ip: meta.dst_ip,
+                            ecn: meta.ecn.map(|ecn| ecn as u8),
+                        };
+                        let message = &slot[..meta.len.min(slot.len())];
+                        for data in message.chunks(meta.stride.max(1)) {
+                            taken += 1;
+                            match steer.as_ref().map(|s| (s, s.elsewhere(data))) {
+                                Some((steer, Some(to))) => steer.pass(to, arrival, data),
+                                _ => endpoint.handle_datagram(
+                                    now,
+                                    arrival.peer,
+                                    arrival.local_ip,
+                                    arrival.ecn,
+                                    data,
+                                ),
+                            }
                         }
                     }
+                    Ok(taken)
+                });
+                match turn {
+                    Turn::Dry => side.readable = false,
+                    Turn::More => self.quic_more = true,
+                    // The socket is read again when its pause is over.
+                    Turn::Left => {}
                 }
             }
             if side.endpoint.next_timeout().is_some_and(|at| at <= now) {
@@ -1064,6 +1180,8 @@ impl<A: App> Edge<A> {
                         carrier: make_h3_carrier(shared, web, listener, &info),
                         state: ConnState::new(info),
                         share: shared.budget.share(shared.share),
+                        counted: false,
+                        source: None,
                         closing: false,
                         hard_deadline: None,
                         filed: None,
@@ -1107,15 +1225,39 @@ impl<A: App> Edge<A> {
             self.remove_quic(id);
             return;
         }
+        let mut refused = false;
         if let Some(conn) = self.quic[q.side].endpoint.conn(q.handle) {
-            let before = mark(&self.gateway, &self.web);
-            q.carrier.drive(
-                conn,
-                &mut gate(&mut self.gateway, &mut q.state, &q.share),
-                now,
-            );
-            let after = mark(&self.gateway, &self.web);
-            self.counts.routed(Some(Label::H3), before, after);
+            // Once its handshake is through, the client has proved the
+            // address its packets come from, and the connection is counted
+            // among those of that address. Counted earlier, packets that
+            // only name an address would use up its connections (DX11106).
+            if !q.counted && conn.is_established() {
+                q.counted = true;
+                match self.sources.admit(conn.info().peer.ip()) {
+                    Ok(source) => q.source = source,
+                    Err(Full) => {
+                        conn.close(H3_EXCESSIVE_LOAD, b"too many connections from this address");
+                        refused = true;
+                    }
+                }
+            }
+            if !refused {
+                let before = mark(&self.gateway, &self.web);
+                q.carrier.drive(
+                    conn,
+                    &mut gate(&mut self.gateway, &mut q.state, &q.share),
+                    now,
+                );
+                let after = mark(&self.gateway, &self.web);
+                self.counts.routed(Some(Label::H3), before, after);
+            }
+        }
+        if refused {
+            // Removing it tells the client once, with the code it was
+            // closed with.
+            self.counts.address_refused += 1;
+            self.remove_quic(id);
+            return;
         }
         let carrier_due = if q.carrier.is_done() {
             None
@@ -1217,6 +1359,7 @@ impl<A: App> Edge<A> {
         let side = &mut self.quic[q.side];
         side.ids.remove(&q.handle.raw());
         side.endpoint.remove(q.handle);
+        self.sources.leave(q.source.take());
         self.gateway.closed(&mut q.state);
         self.counts.closed(Label::H3);
     }

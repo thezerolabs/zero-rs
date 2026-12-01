@@ -211,12 +211,16 @@ impl<'r, A: App> ServerBuilder<'r, A> {
 
         // HTTP/3 has a TLS configuration of its own: its one protocol is h3,
         // and it takes early data, which the gateway lets through only for
-        // requests that are safe to repeat.
+        // requests that are safe to repeat. Where there is a limit for one
+        // address it takes none: early data is served before the client has
+        // proved its address, and so before its connection can be counted
+        // (DX11106).
+        let early_data = config.max_connections_per_address.is_none();
         let tls_quic = match (&config.tls, udp.is_empty()) {
             (Some(tls), false) => {
                 let tls = tls.clone();
                 Some(
-                    zr_transport::server_config(tls.cert_chain, tls.key, &[b"h3"], true)
+                    zr_transport::server_config(tls.cert_chain, tls.key, &[b"h3"], early_data)
                         .map_err(|e| ServerError::Tls(e.to_string()))?,
                 )
             }
@@ -273,8 +277,13 @@ impl<'r, A: App> ServerBuilder<'r, A> {
         let budget = Budget::new(config.memory_budget);
         let edge_stats: Arc<[CachePadded<EdgeBlock>]> =
             (0..config.edges).map(|_| CachePadded::default()).collect();
+        let edge_health: Arc<[Mutex<EdgeHealth>]> =
+            (0..config.edges).map(|_| Mutex::default()).collect();
         let handle = self.runtime.handle();
-        let health: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(move || handle.health()));
+        let health: Arc<dyn HttpBinding> = Arc::new(HealthBinding::new(
+            move || handle.health(),
+            edge_health.clone(),
+        ));
         let plain: Arc<dyn HttpBinding> = Arc::new(PlainBinding::new(config.plain.clone()));
         let router_with = |metrics: Option<Arc<dyn HttpBinding>>| {
             let mut router = Router::new().mount(health.clone());
@@ -304,7 +313,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             h2,
             budget,
             share: config.share(),
-            health: (0..config.edges).map(|_| Mutex::default()).collect(),
+            health: edge_health,
             #[cfg(test)]
             faults: Faults::default(),
             config,

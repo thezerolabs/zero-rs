@@ -15,6 +15,7 @@ use zr_gateway::{
 };
 use zr_transport::{ByteLink, LinkLimits, TlsLink, rustls};
 
+use crate::door::Source;
 use crate::stats::Label;
 
 /// How much is read from a socket at a time.
@@ -154,6 +155,11 @@ pub(crate) struct Conn {
     /// Its share of the server's memory budget: what everything it is
     /// charged is counted against.
     pub(crate) share: Budget,
+    /// What it is counted under among the connections of its address, where
+    /// [`ServerConfig::max_connections_per_address`] is set.
+    ///
+    /// [`ServerConfig::max_connections_per_address`]: crate::ServerConfig::max_connections_per_address
+    pub(crate) source: Option<Source>,
     pub(crate) readable: bool,
     pub(crate) writable: bool,
     read_eof: bool,
@@ -194,6 +200,7 @@ impl Conn {
             upgrade: Upgrade::No,
             state,
             share,
+            source: None,
             readable: true,
             writable: true,
             read_eof: false,

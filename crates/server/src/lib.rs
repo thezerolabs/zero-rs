@@ -67,6 +67,7 @@
 mod backend;
 mod config;
 mod conn;
+mod door;
 mod edge;
 mod error;
 #[cfg(test)]
@@ -79,6 +80,7 @@ mod server;
 mod share;
 mod stats;
 mod steer;
+mod udp;
 
 pub use config::{Listener, Protocol, ServerConfig, TlsSettings};
 pub use error::ServerError;

@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use zero_rs_server::{Check, CheckCtx, Checks, Protocol, Server, Slot, TlsSettings, Verdict};
 use zr_gateway::{CloseReason, ConnEvent, Connection, Read, StreamId, StreamKind};
-use zr_h3::error::H3_NO_ERROR;
+use zr_h3::error::{H3_EXCESSIVE_LOAD, H3_NO_ERROR};
 use zr_h3::{frame, qpack, varint};
 use zr_runtime::Runtime;
 use zr_testkit::Ledger;
+use zr_transport::rustls::ClientConfig;
 use zr_transport::{QuicConfig, QuicEndpoint, QuicHandle, insecure_client_config};
 
 fn runtime(partitions: u32) -> Runtime<Ledger> {
@@ -84,12 +85,18 @@ impl H3 {
     /// Connects, or says why the connection closed before the handshake
     /// was through.
     fn try_connect(server: SocketAddr) -> Result<H3, CloseReason> {
+        H3::begin(server, insecure_client_config(&[b"h3"])).established()
+    }
+
+    /// A client that has sent nothing yet. `client` is its TLS
+    /// configuration: one that was used for an earlier visit remembers the
+    /// ticket the server gave then.
+    fn begin(server: SocketAddr, client: Arc<ClientConfig>) -> H3 {
         let socket = UdpSocket::bind(local()).unwrap();
         let mut endpoint = QuicEndpoint::new(QuicConfig::default(), None, [7; 32]).unwrap();
         endpoint.set_local_addr(socket.local_addr().unwrap());
-        let client = insecure_client_config(&[b"h3"]);
         let handle = endpoint.connect(0, client, server, "localhost").unwrap();
-        let mut h3 = H3 {
+        H3 {
             socket,
             endpoint,
             handle,
@@ -99,7 +106,13 @@ impl H3 {
             raw: HashMap::new(),
             ended: HashSet::new(),
             buf: vec![0; 65_536],
-        };
+        }
+    }
+
+    /// Waits for the handshake and opens the control stream, or says why
+    /// the connection closed first.
+    fn established(self) -> Result<H3, CloseReason> {
+        let mut h3 = self;
         h3.until("the handshake", |h3| h3.connected || h3.closed.is_some());
         if let Some(reason) = h3.closed.take() {
             return Err(reason);
@@ -526,6 +539,139 @@ fn one_connection_limit_counts_tcp_and_http3_together() {
     h3.close();
     server.shutdown();
     runtime.shutdown();
+}
+
+#[test]
+fn the_limit_for_one_address_counts_tcp_and_http3_together() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Http3, local())
+        .configure(|config| config.max_connections_per_address = Some(1))
+        .start()
+        .unwrap();
+    let http = server.addr(Protocol::Http).unwrap();
+    let http3 = server.addr(Protocol::Http3).unwrap();
+    let stats = || server.edge_stats().remove(0);
+
+    // A TCP connection from the loopback address holds the one place.
+    let mut tcp = TcpStream::connect(http).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        .unwrap();
+    let mut head = [0u8; 12];
+    tcp.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200");
+
+    // An HTTP/3 connection from the same address gets through its
+    // handshake, which is what proves its address, and is then closed and
+    // told why.
+    let reason = match H3::try_connect(http3) {
+        Err(reason) => reason,
+        Ok(mut h3) => {
+            h3.until("the close", |h3| h3.closed.is_some());
+            h3.closed.take().unwrap()
+        }
+    };
+    match reason {
+        CloseReason::Peer { code, reason } => {
+            assert_eq!(code, H3_EXCESSIVE_LOAD);
+            assert_eq!(&reason[..], b"too many connections from this address");
+        }
+        other => panic!("closed with {other:?}"),
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stats().address_refused != 1 {
+        assert!(Instant::now() < deadline, "the refusal was never counted");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Once the TCP connection is gone, an HTTP/3 connection gets the place.
+    drop(tcp);
+    while stats().connections != 0 {
+        assert!(Instant::now() < deadline, "the place never came free");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut h3 = H3::connect(http3);
+    let response = h3.request("GET", "/healthz", "");
+    assert_eq!(response.status, 200, "{response:?}");
+
+    // And while it holds it, a new TCP connection is closed at once.
+    let response = tcp_turned_away(http);
+    assert!(
+        response.is_empty(),
+        "a TCP connection was served past the limit: {}",
+        String::from_utf8_lossy(&response)
+    );
+    while stats().address_refused != 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the second refusal was never counted"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The HTTP/3 connection is still served.
+    let response = h3.request("GET", "/healthz", "");
+    assert_eq!(response.status, 200, "{response:?}");
+
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn with_a_limit_for_one_address_a_client_that_comes_back_gets_no_early_data() {
+    for (limit, early) in [(None, true), (Some(8), false)] {
+        let runtime = runtime(1);
+        let server = Server::builder(&runtime)
+            .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+            .listen(Protocol::Http3, local())
+            .configure(move |config| config.max_connections_per_address = limit)
+            .start()
+            .unwrap();
+        let addr = server.addr(Protocol::Http3).unwrap();
+
+        // One TLS configuration for both visits: it remembers the ticket
+        // the server gives on the first.
+        let client = insecure_client_config(&[b"h3"]);
+        let mut first = match H3::begin(addr, client.clone()).established() {
+            Ok(h3) => h3,
+            Err(reason) => panic!("limit {limit:?}: closed with {reason:?}"),
+        };
+        let response = first.request("GET", "/healthz", "");
+        assert_eq!(response.status, 200, "limit {limit:?}: {response:?}");
+        // The ticket follows the handshake at once; a few more rounds make
+        // sure it is in.
+        for _ in 0..5 {
+            first.step();
+        }
+        first.close();
+
+        // A client that comes back can open a stream before its handshake,
+        // and so before it has proved its address, only where the server
+        // takes early data. With a limit for one address it takes none, so
+        // no request is served for a connection that is not yet counted.
+        let mut second = H3::begin(addr, client.clone());
+        let opened = second.conn().open(StreamKind::Bi).is_ok();
+        assert_eq!(
+            opened, early,
+            "limit {limit:?}: a stream before the handshake"
+        );
+        // That visit sent nothing. Either way a client that comes back is
+        // served once its handshake is through.
+        drop(second);
+        let mut again = match H3::begin(addr, client).established() {
+            Ok(h3) => h3,
+            Err(reason) => panic!("limit {limit:?}: closed with {reason:?}"),
+        };
+        let response = again.request("GET", "/healthz", "");
+        assert_eq!(response.status, 200, "limit {limit:?}: {response:?}");
+        again.close();
+
+        server.shutdown();
+        runtime.shutdown();
+    }
 }
 
 /// A check that counts the messages each edge sees.

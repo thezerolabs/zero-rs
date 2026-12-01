@@ -1,7 +1,7 @@
 //! `GET /healthz`: whether every partition is serving, and what the server's
 //! own threads say of themselves.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use zr_gateway::{ConnInfo, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, State, Step};
@@ -60,31 +60,37 @@ impl ServerHealth {
     }
 }
 
-/// Answers `GET /healthz` from the runtime's health: 200 while every
-/// partition is serving, 503 once one has stopped. The body lists what has
-/// stopped and which followers are failing.
+/// Answers `GET /healthz` from the runtime's health and the server's own:
+/// 200 while every partition is serving, 503 once one has stopped. The body
+/// lists what has stopped, which followers are failing, and the UDP sockets
+/// whose reads keep failing.
 pub(crate) struct HealthBinding {
     health: Box<dyn Fn() -> Health + Send + Sync>,
+    edges: Arc<[Mutex<EdgeHealth>]>,
 }
 
 impl HealthBinding {
-    pub(crate) fn new(health: impl Fn() -> Health + Send + Sync + 'static) -> HealthBinding {
+    pub(crate) fn new(
+        health: impl Fn() -> Health + Send + Sync + 'static,
+        edges: Arc<[Mutex<EdgeHealth>]>,
+    ) -> HealthBinding {
         HealthBinding {
             health: Box::new(health),
+            edges,
         }
     }
 }
 
 /// The body for a health report.
-pub(crate) fn health_json(health: &Health) -> String {
+pub(crate) fn health_json(health: &Health, server: &ServerHealth) -> String {
     let status = if !health.stopped.is_empty() {
         "stopped"
-    } else if health.is_ok() {
+    } else if health.is_ok() && server.is_ok() {
         "ok"
     } else {
         "degraded"
     };
-    let mut out = String::with_capacity(96);
+    let mut out = String::with_capacity(160);
     out.push_str("{\"status\":\"");
     out.push_str(status);
     out.push_str("\",\"partitions\":");
@@ -122,7 +128,22 @@ pub(crate) fn health_json(health: &Health) -> String {
         Some(error) => json_string(&mut out, error),
         None => out.push_str("null"),
     }
-    out.push('}');
+    out.push_str(",\"edges\":");
+    out.push_str(&server.edges.to_string());
+    out.push_str(",\"udp\":[");
+    for (i, (edge, listener, error)) in server.udp.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"edge\":");
+        out.push_str(&edge.to_string());
+        out.push_str(",\"listener\":");
+        out.push_str(&listener.to_string());
+        out.push_str(",\"error\":");
+        json_string(&mut out, error);
+        out.push('}');
+    }
+    out.push_str("]}");
     out
 }
 
@@ -143,9 +164,11 @@ impl HttpBinding for HealthBinding {
             );
         }
         let health = (self.health)();
+        let server = ServerHealth::read(&self.edges);
         let status = if health.stopped.is_empty() { 200 } else { 503 };
         Step::Respond(
-            HttpResponse::json(status, health_json(&health)).header("cache-control", "no-store"),
+            HttpResponse::json(status, health_json(&health, &server))
+                .header("cache-control", "no-store"),
         )
     }
 
@@ -154,5 +177,79 @@ impl HttpBinding for HealthBinding {
             500,
             "{\"error\":\"internal\",\"detail\":\"\"}",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serving() -> Health {
+        Health {
+            partitions: 2,
+            stopped: Vec::new(),
+            followers: Vec::new(),
+            missing_blobs: 0,
+            last_missing: Vec::new(),
+            sweep_error: None,
+        }
+    }
+
+    #[test]
+    fn the_body_tells_of_the_partitions_and_of_the_servers_own_threads() {
+        let server = ServerHealth {
+            edges: 3,
+            udp: Vec::new(),
+        };
+        assert_eq!(
+            health_json(&serving(), &server),
+            "{\"status\":\"ok\",\"partitions\":2,\"stopped\":[],\"followers\":[],\
+             \"missing_blobs\":0,\"sweep_error\":null,\"edges\":3,\"udp\":[]}"
+        );
+    }
+
+    #[test]
+    fn a_udp_socket_whose_reads_keep_failing_makes_the_server_degraded() {
+        let server = ServerHealth {
+            edges: 2,
+            udp: vec![
+                (0, 1, "no \"buffer\" space".to_string()),
+                (1, 1, "gone".to_string()),
+            ],
+        };
+        assert!(!server.is_ok());
+        let body = health_json(&serving(), &server);
+        assert!(body.starts_with("{\"status\":\"degraded\","), "{body}");
+        assert!(
+            body.ends_with(
+                ",\"edges\":2,\"udp\":[{\"edge\":0,\"listener\":1,\"error\":\"no \\\"buffer\\\" \
+                 space\"},{\"edge\":1,\"listener\":1,\"error\":\"gone\"}]}"
+            ),
+            "{body}"
+        );
+        // A partition that has stopped still says more.
+        let mut health = serving();
+        health.stopped.push((1, "it panicked".to_string()));
+        let body = health_json(&health, &server);
+        assert!(body.starts_with("{\"status\":\"stopped\","), "{body}");
+    }
+
+    #[test]
+    fn what_every_edge_wrote_is_read_in_the_order_of_the_edges() {
+        let edges: Arc<[Mutex<EdgeHealth>]> = (0..3).map(|_| Mutex::default()).collect();
+        assert_eq!(
+            ServerHealth::read(&edges),
+            ServerHealth {
+                edges: 3,
+                udp: Vec::new()
+            }
+        );
+        edges[2].lock().unwrap().udp.push((4, "late".to_string()));
+        edges[0].lock().unwrap().udp.push((4, "early".to_string()));
+        let health = ServerHealth::read(&edges);
+        assert_eq!(
+            health.udp,
+            [(0, 4, "early".to_string()), (2, 4, "late".to_string())]
+        );
     }
 }
