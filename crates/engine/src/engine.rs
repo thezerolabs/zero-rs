@@ -631,6 +631,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
+    /// Whether [`Engine::wait`], called now on this thread, ends when the
+    /// thread's bell rings, as well as when the append in flight may have
+    /// completed ([`Log::wait_ends_on_bell`]).
+    pub fn wait_ends_on_bell(&self) -> bool {
+        self.flying.is_some() && self.log.wait_ends_on_bell()
+    }
+
     /// Whether there is nothing in flight, nothing to write and nothing
     /// waiting to be released. An idle engine needs no ticks until the next
     /// message or [`Engine::next_timer`].

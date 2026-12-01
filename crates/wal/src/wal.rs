@@ -1107,6 +1107,17 @@ impl Log for Wal {
         }
     }
 
+    fn wait_ends_on_bell(&self) -> bool {
+        // Only a wait on the segment's write can; one for the next segment
+        // to be prepared, or with nothing written, cannot.
+        match &self.in_flight {
+            Some(flight) if flight.rolling.is_none() && !flight.empty => {
+                self.active.file.wait_ends_on_bell()
+            }
+            _ => false,
+        }
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

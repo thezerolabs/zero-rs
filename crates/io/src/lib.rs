@@ -20,6 +20,7 @@
 
 #[cfg(target_os = "linux")]
 mod aligned;
+mod bell;
 mod clock;
 mod fs;
 mod sim;
@@ -28,6 +29,7 @@ pub mod thread;
 #[cfg(target_os = "linux")]
 mod uring;
 
+pub use bell::Doorbell;
 pub use clock::{Clock, SimClock, SystemClock};
 pub use fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 pub use sim::{Faults, SimDisk, SimStats};

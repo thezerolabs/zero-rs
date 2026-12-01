@@ -17,11 +17,12 @@ use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
 use crate::edge::EdgeEvent;
 use crate::request::{Request, Token};
-use crate::shared::{Shared, shutting_down};
+use crate::shared::{AWAKE, IN_RING, PARKED, Shared, shutting_down};
 use crate::stream::Offer;
 
 /// How long the thread sleeps at a time while a write is on its way to the
-/// disk and nothing else is happening.
+/// disk, in a log whose wait the thread's bell cannot end, and nothing else
+/// is happening.
 const FLIGHT_NAP: Duration = Duration::from_micros(50);
 
 pub(crate) struct Partition<A: App, H: Hooks<A>> {
@@ -88,6 +89,11 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
+        // Before the log makes its ring on this thread, so that the ring
+        // watches the bell.
+        if let Some(bell) = zr_io::Doorbell::install() {
+            let _ = me.bell.set(bell);
+        }
         // What the engine recovered shows before the first request.
         self.publish();
         let spin = shared.cfg.spin.max(1);
@@ -120,9 +126,13 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             }
             // Nothing to do. Sleep until a sender wakes this thread, until a
             // timer is due, or, when a write is on its way to the disk, until
-            // it is done or for a moment at most.
+            // it is done: as long as the thread has nothing else to do where
+            // a sender can end the wait, for a moment at most where not.
             let at_rest = self.engine.is_idle();
-            let wait = if at_rest {
+            // A log that waits where this thread's bell reaches it ends the
+            // wait when its write is done or when a sender rings (DX0606).
+            let in_ring = !at_rest && self.engine.wait_ends_on_bell();
+            let wait = if at_rest || in_ring {
                 self.until_timer().min(shared.cfg.max_sleep)
             } else {
                 FLIGHT_NAP
@@ -130,24 +140,31 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             // A full engine takes nothing from the queue, so a waiting
             // request is no reason to stay awake.
             let can_take = self.engine.can_accept();
-            me.sleeping.store(true, Ordering::SeqCst);
+            let how = if in_ring { IN_RING } else { PARKED };
+            me.sleeping.store(how, Ordering::SeqCst);
             // Pairs with the fence in `PartShared::wake`: either this thread
-            // sees the request, or the sender sees that it sleeps.
+            // sees the request, or the sender sees that it sleeps, and how.
             fence(Ordering::SeqCst);
             let waiting = can_take && !self.rx.is_empty();
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
-                if at_rest || self.arriving {
+                if in_ring {
+                    me.sleeps.in_ring.fetch_add(1, Ordering::Relaxed);
+                    self.engine.wait(wait);
+                } else if at_rest || self.arriving {
+                    me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
                     std::thread::park_timeout(wait);
                 } else {
                     // Nothing has come in during a write since the engine
                     // was last idle, as when a client waits for each reply.
-                    // A log on io_uring wakes nothing when its write is done,
-                    // so the wait is made on the log. A sender that comes
-                    // meanwhile is seen when it ends, a few microseconds on.
+                    // A log on io_uring without a bell wakes nothing when its
+                    // write is done, so the wait is made on the log. A sender
+                    // that comes meanwhile is seen when it ends, a few
+                    // microseconds on.
+                    me.sleeps.naps.fetch_add(1, Ordering::Relaxed);
                     self.engine.wait(wait);
                 }
             }
-            me.sleeping.store(false, Ordering::SeqCst);
+            me.sleeping.store(AWAKE, Ordering::SeqCst);
         }
         self.wind_down();
     }

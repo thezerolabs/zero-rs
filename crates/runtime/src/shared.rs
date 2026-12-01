@@ -1,13 +1,13 @@
 //! What every thread of a runtime can see.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
 
 use zr_base::{CachePadded, mpsc};
 use zr_core::{App, PartitionId, Refusal, RefusalCode, partition_of};
 use zr_engine::{BlobPins, SharedView};
-use zr_io::Clock;
+use zr_io::{Clock, Doorbell};
 
 use crate::blob::{BlobJob, BlobShared};
 use crate::config::RuntimeConfig;
@@ -15,13 +15,25 @@ use crate::edge::{EdgeShared, no_blobs};
 use crate::request::Request;
 use crate::stats::{AtomicEngineStats, PartitionStats};
 
+/// A partition's thread is awake, or about to look at its queue.
+pub(crate) const AWAKE: u8 = 0;
+/// It sleeps where an unpark wakes it.
+pub(crate) const PARKED: u8 = 1;
+/// It sleeps in its log, where only its bell wakes it (DX0606).
+pub(crate) const IN_RING: u8 = 2;
+
 /// One partition, as other threads see it.
 pub(crate) struct PartShared<A: App> {
     pub(crate) tx: mpsc::Sender<Request<A>>,
-    pub(crate) sleeping: AtomicBool,
+    /// How the thread sleeps, if it does: [`AWAKE`], [`PARKED`] or
+    /// [`IN_RING`].
+    pub(crate) sleeping: AtomicU8,
     pub(crate) thread: OnceLock<Thread>,
+    /// The thread's bell, where there are bells.
+    pub(crate) bell: OnceLock<Arc<Doorbell>>,
     pub(crate) stopped: AtomicBool,
     pub(crate) reason: Mutex<Option<String>>,
+    pub(crate) sleeps: SleepCounts,
     /// The engine's counters as the partition last published them
     /// (DX0801). Only the partition's thread writes them, and it does so
     /// often, so they keep off the line senders read `sleeping` from.
@@ -35,10 +47,12 @@ impl<A: App> PartShared<A> {
     pub(crate) fn new(tx: mpsc::Sender<Request<A>>) -> PartShared<A> {
         PartShared {
             tx,
-            sleeping: AtomicBool::new(false),
+            sleeping: AtomicU8::new(AWAKE),
             thread: OnceLock::new(),
+            bell: OnceLock::new(),
             stopped: AtomicBool::new(false),
             reason: Mutex::new(None),
+            sleeps: SleepCounts::default(),
             stats: CachePadded::default(),
             queue_refused: CachePadded::default(),
         }
@@ -54,6 +68,7 @@ impl<A: App> PartShared<A> {
         }
     }
 
+    /// Wakes the thread if it sleeps, for something just given to it.
     pub(crate) fn wake(&self) {
         // The partition sets `sleeping` and then looks at its queue; a
         // sender queues and then looks at `sleeping`. The fence makes sure
@@ -66,10 +81,66 @@ impl<A: App> PartShared<A> {
     /// queued and then made the fence of [`wake`](Self::wake) itself, once
     /// for everything it queued: an edge port, at the end of a turn.
     pub(crate) fn wake_if_sleeping(&self) {
-        if self.sleeping.load(Ordering::Relaxed)
-            && let Some(thread) = self.thread.get()
-        {
-            thread.unpark();
+        match self.sleeping.load(Ordering::Relaxed) {
+            PARKED => {
+                if let Some(thread) = self.thread.get() {
+                    thread.unpark();
+                }
+            }
+            // The bell is rung once for each such sleep, by the sender that
+            // takes the thread out of it; the others see it awake.
+            IN_RING
+                if self
+                    .sleeping
+                    .compare_exchange(IN_RING, AWAKE, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok() =>
+            {
+                if let Some(bell) = self.bell.get() {
+                    bell.ring();
+                    self.sleeps.rung.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(thread) = self.thread.get() {
+                    thread.unpark();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// How often a partition's thread has slept, and how.
+#[derive(Debug, Default)]
+pub(crate) struct SleepCounts {
+    pub(crate) parked: AtomicU64,
+    pub(crate) naps: AtomicU64,
+    pub(crate) in_ring: AtomicU64,
+    pub(crate) rung: AtomicU64,
+}
+
+/// How often a partition's thread has slept so far, and how
+/// ([`Handle::sleeps`](crate::Handle::sleeps)).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sleeps {
+    /// Sleeps parked, until a sender, a timer or the end of a write made by
+    /// a helper thread woke it.
+    pub parked: u64,
+    /// Short sleeps while a write was on its way to the disk, that a sender
+    /// could not cut short.
+    pub naps: u64,
+    /// Sleeps in the log while a write was on its way, ended by the write or
+    /// by a sender ringing the thread's bell, whichever came first (DX0606).
+    pub in_ring: u64,
+    /// The times a sender rang the bell.
+    pub rung: u64,
+}
+
+impl SleepCounts {
+    pub(crate) fn snapshot(&self) -> Sleeps {
+        Sleeps {
+            parked: self.parked.load(Ordering::Relaxed),
+            naps: self.naps.load(Ordering::Relaxed),
+            in_ring: self.in_ring.load(Ordering::Relaxed),
+            rung: self.rung.load(Ordering::Relaxed),
         }
     }
 }

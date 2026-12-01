@@ -132,6 +132,16 @@ pub trait File: Send {
         std::thread::park_timeout(timeout);
     }
 
+    /// Whether [`File::wait_write_sync`], called now on this thread, ends
+    /// when the thread's [`Doorbell`](crate::Doorbell) rings, as well as
+    /// when the operation in flight is done. Such a wait can last as long as
+    /// the thread has nothing else to do: whoever has something for it rings
+    /// the bell (DX0606). False by default, where a wait ends at its timeout
+    /// or when the thread is unparked.
+    fn wait_ends_on_bell(&self) -> bool {
+        false
+    }
+
     /// The alignment, in bytes, that an asynchronous write's offset and
     /// length must both have for the write to go to the device directly,
     /// past the page cache; 1 for a file that never writes so. A write that

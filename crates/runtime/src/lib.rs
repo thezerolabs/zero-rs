@@ -67,6 +67,7 @@ pub use config::RuntimeConfig;
 pub use edge::{EdgeEvent, EdgePort, Notify, Origin};
 pub use error::RuntimeError;
 pub use runtime::{Builder, Handle, Health, Runtime, View};
+pub use shared::Sleeps;
 pub use slot::Call;
 pub use stats::PartitionStats;
 pub use storage::{DirStorage, Storage};

@@ -126,6 +126,15 @@ pub trait Log: Send + 'static {
         std::thread::park_timeout(timeout);
     }
 
+    /// Whether [`Log::wait_append`], called now on this thread, ends when
+    /// the thread's bell rings (`Doorbell` in `zr-io`), as well as when the
+    /// append may have completed. Such a wait can last as long as the
+    /// thread has nothing else to do: whoever has something for it rings
+    /// the bell (DX0606). False by default.
+    fn wait_ends_on_bell(&self) -> bool {
+        false
+    }
+
     /// Calls `visit` with each durable record from `from` onwards, in order.
     #[allow(
         clippy::type_complexity,

@@ -74,6 +74,10 @@ impl Log for Tap {
         self.inner.wait_append(timeout);
     }
 
+    fn wait_ends_on_bell(&self) -> bool {
+        self.inner.wait_ends_on_bell()
+    }
+
     fn replay(
         &mut self,
         from: Lsn,

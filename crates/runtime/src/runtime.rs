@@ -25,7 +25,7 @@ use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::partition::Partition;
 use crate::request::{Request, Token};
-use crate::shared::{PartShared, Shared, shutting_down};
+use crate::shared::{PartShared, Shared, Sleeps, shutting_down};
 use crate::slot::{self, Call};
 use crate::stats::PartitionStats;
 use crate::storage::{DirStorage, Storage};
@@ -488,6 +488,10 @@ impl<A: App> Runtime<A> {
             return;
         }
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        // A thread asleep in its log is woken by its bell, not by an unpark.
+        for part in &self.shared.parts {
+            part.wake();
+        }
         for handle in &self.partitions {
             handle.thread().unpark();
         }
@@ -854,6 +858,16 @@ impl<A: App> Handle<A> {
             .parts
             .get(partition as usize)
             .map(PartShared::snapshot)
+    }
+
+    /// How often one partition's thread has slept so far, and how. Read
+    /// without asking the partition. All zero for a partition that does not
+    /// exist.
+    pub fn sleeps(&self, partition: PartitionId) -> Sleeps {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map_or_else(Sleeps::default, |part| part.sleeps.snapshot())
     }
 
     /// The counters of one partition's engine, from

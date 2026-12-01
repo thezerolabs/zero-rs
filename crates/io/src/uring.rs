@@ -20,6 +20,12 @@
 //! thread asks for them instead of interrupting it (DX0605). A write begun on
 //! another thread gets a ring of its own. A write collected on another
 //! thread fails: its completion may never come there.
+//!
+//! A ring made by a thread that has a [`Doorbell`] watches it. A wait in
+//! such a ring ends when the write is done or when another thread rings the
+//! bell, whichever comes first, so it can last as long as the thread has
+//! nothing else to do (DX0606). Without a bell, a wait lasts 10 µs at most,
+//! since nothing else would end it.
 
 use std::cell::OnceCell;
 use std::fs;
@@ -33,14 +39,17 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread::ThreadId;
 use std::time::Duration;
 
-use io_uring::{EnterFlags, IoUring, opcode, squeue, types};
+use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue, types};
 
 use crate::aligned::AlignedBuf;
+use crate::bell::Doorbell;
 use crate::fs::{File, IoBuf};
 use crate::std_fs::{Counters, RingSetup};
 
 const WRITE: u64 = 1;
 const SYNC: u64 = 2;
+/// The completion of the poll that watches the thread's bell.
+const BELL: u64 = 3;
 
 /// The size of a ring's submission queue: a write and its sync, with room
 /// to spare.
@@ -204,6 +213,13 @@ pub(crate) struct UringFile {
     /// The thread that made the ring, the only one that may use it. `None`
     /// for a ring a test put in place, which any thread may use.
     owner: Option<ThreadId>,
+    /// The bell of the thread that made the ring, if the ring watches it.
+    /// Declared after the ring, which polls it.
+    bell: Option<Arc<Doorbell>>,
+    /// Whether the poll on the bell is still armed.
+    bell_armed: bool,
+    /// Whether the bell rang since the last wait ended.
+    bell_rang: bool,
     /// Whether the file opened for direct writes is registered with the
     /// ring, at index 0.
     fixed_file: bool,
@@ -251,6 +267,9 @@ impl UringFile {
             ring: None,
             got: None,
             owner: None,
+            bell: None,
+            bell_armed: false,
+            bell_rang: false,
             fixed_file: false,
             fixed_buf: false,
             staging: None,
@@ -310,6 +329,7 @@ impl UringFile {
             self.ring = None;
             self.got = None;
             self.owner = None;
+            self.bell = None;
             self.fixed_file = false;
             self.fixed_buf = false;
         }
@@ -317,10 +337,26 @@ impl UringFile {
             return Ok(());
         }
         let (ring, got) = build_ring(self.setup, &|_| false)?;
-        self.counters.rings[got as usize].fetch_add(1, Relaxed);
         self.ring = Some(ring);
         self.got = Some(got);
         self.owner = Some(me);
+        self.bell_armed = false;
+        self.bell_rang = false;
+        if let Some(bell) = Doorbell::current() {
+            if self.watch(&bell) {
+                self.bell = Some(bell);
+                self.bell_armed = true;
+            } else {
+                // Whatever the kernel did not take must never run: the
+                // ring is made again, without the bell.
+                let (ring, got) = build_ring(self.setup, &|_| false)?;
+                self.ring = Some(ring);
+                self.got = Some(got);
+            }
+        }
+        if let Some(got) = self.got {
+            self.counters.rings[got as usize].fetch_add(1, Relaxed);
+        }
         if let Some(fd) = self.direct().map(|d| d.file.as_raw_fd()) {
             // A registered file saves the kernel looking it up for each
             // write. Without it, each write names the descriptor.
@@ -328,6 +364,21 @@ impl UringFile {
         }
         self.fixed_buf = self.register_staging();
         Ok(())
+    }
+
+    /// Has the ring watch `bell`, with a poll that stays armed and posts a
+    /// completion each time the bell rings. Returns whether the kernel took
+    /// it.
+    fn watch(&mut self, bell: &Doorbell) -> bool {
+        let poll = opcode::PollAdd::new(types::Fd(bell.fd()), libc::POLLIN as u32)
+            .multi(true)
+            .build()
+            .user_data(BELL);
+        // SAFETY: a poll reads and writes no memory of ours, and the bell's
+        // descriptor stays open for as long as the ring: the file keeps the
+        // bell, and drops the ring first.
+        let queued = unsafe { self.ring().submission().push(&poll).is_ok() };
+        queued && matches!(self.ring().submit(), Ok(1))
     }
 
     /// Registers the staging memory with the ring, if there is any. Returns
@@ -596,6 +647,15 @@ impl UringFile {
         let mut op = self.in_flight.as_mut();
         for cqe in ring.completion() {
             let res = cqe.result();
+            if cqe.user_data() == BELL {
+                // The bell rang, or its poll ended; either way the thread
+                // has something to look at.
+                self.bell_rang = true;
+                if !cqueue::more(cqe.flags()) {
+                    self.bell_armed = false;
+                }
+                continue;
+            }
             let Some(op) = op.as_deref_mut() else {
                 continue;
             };
@@ -752,22 +812,52 @@ impl File for UringFile {
         self.wait_in_ring(timeout);
     }
 
+    fn wait_ends_on_bell(&self) -> bool {
+        self.in_flight.is_some() && self.bell_armed && self.can_wait_in_ring()
+    }
+
     fn direct_align(&self) -> usize {
         self.direct().map_or(1, |direct| direct.align)
     }
 }
 
-/// The longest a wait in the ring lasts. Unparking the thread does not end
-/// it, so whatever else the thread is waiting for, such as a request to take,
-/// waits this long at most.
+/// The longest a wait in a ring without a bell lasts. Unparking the thread
+/// does not end it, so whatever else the thread is waiting for, such as a
+/// request to take, waits this long at most.
 const RING_WAIT: Duration = Duration::from_micros(10);
 
+/// The longest a wait in a ring with a bell lasts, whatever it is asked:
+/// the kernel takes no timeout beyond what a `timespec` holds.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
 impl UringFile {
+    /// Whether the calling thread can wait in the ring: it made the ring,
+    /// the ring took no failed submission, and its kernel takes a timeout.
+    /// A wait through the ring hands the kernel whatever is queued, and
+    /// after a failed submission something the kernel never took may be,
+    /// which must never run.
+    fn can_wait_in_ring(&self) -> bool {
+        !self.spoiled
+            && self.on_owner()
+            && self
+                .ring
+                .as_ref()
+                .is_some_and(|ring| ring.params().is_feature_ext_arg())
+    }
+
     /// Waits in the kernel for the completions still owed, for at most
-    /// `timeout` and at most [`RING_WAIT`]. Nothing else wakes the thread
-    /// when they come, so parking would sleep the whole timeout every time.
+    /// `timeout`. A ring that watches the thread's bell waits until the
+    /// next completion or the bell; one that does not, for at most
+    /// [`RING_WAIT`]. Nothing but the kernel wakes the thread when the
+    /// completions come, so parking would sleep the whole timeout every
+    /// time.
     fn wait_in_ring(&mut self, timeout: Duration) {
         self.collect();
+        // The bell rang since the last wait: whoever rang it has something
+        // for this thread, which looks at once.
+        if std::mem::take(&mut self.bell_rang) {
+            return;
+        }
         let Some(op) = self.in_flight.as_ref() else {
             return;
         };
@@ -775,22 +865,30 @@ impl UringFile {
         if owed == 0 {
             return;
         }
-        // A wait through the ring hands the kernel whatever is queued. After
-        // a failed submission something the kernel never took may be, and it
-        // must never run, so such a ring is not waited on. Nor is one whose
-        // kernel cannot take a timeout, nor one of another thread.
-        let usable = !self.spoiled && self.on_owner();
-        let ring = self.ring();
-        if !usable || !ring.params().is_feature_ext_arg() || !ring.submission().is_empty() {
+        if !self.can_wait_in_ring() || !self.ring().submission().is_empty() {
             std::thread::park_timeout(timeout);
             return;
         }
-        let ts = types::Timespec::from(timeout.min(RING_WAIT));
+        let with_bell = self.bell_armed;
+        let (want, timeout) = if with_bell {
+            // The bell's completion counts as one, so the wait is for one:
+            // the next completion of the write, or the bell.
+            (1, timeout.min(LONGEST_WAIT))
+        } else {
+            (owed, timeout.min(RING_WAIT))
+        };
+        let ts = types::Timespec::from(timeout);
         let args = types::SubmitArgs::new().timespec(&ts);
         // Returns once the completions are in, at the timeout (ETIME), or on
         // a signal. Whatever it returns, `poll_write_sync` says how things
         // stand.
-        let _ = ring.submitter().submit_with_args(owed, &args);
+        let _ = self.ring().submitter().submit_with_args(want, &args);
+        if with_bell {
+            // A ring that ended this wait is taken by it; one that comes
+            // later ends the next wait at once.
+            self.collect();
+            self.bell_rang = false;
+        }
     }
 
     /// Blocks until the kernel holds no reference to the buffer in flight.
@@ -1284,6 +1382,97 @@ mod tests {
         assert_reads(&f, &vec![1; align]);
         drop(f);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file whose writes go into a pipe that is full, so that the next
+    /// write waits until the pipe is read, and the pipe's read end with the
+    /// number of bytes to read to make room.
+    fn stuck_pipe(setup: RingSetup) -> (UringFile, fs::File, usize) {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: `pipe2` fills the two descriptors it is given.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        // SAFETY: both descriptors are new, and nothing else owns them.
+        let (read, mut write) =
+            unsafe { (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1])) };
+        // SAFETY: asks for the pipe's size, and touches no memory.
+        let size = unsafe { libc::fcntl(fds[1], libc::F_GETPIPE_SZ) };
+        assert!(size > 0);
+        let size = size as usize;
+        write.write_all(&vec![0u8; size]).unwrap();
+        let file = UringFile::new(write, setup, None, Arc::default());
+        (file, read, size)
+    }
+
+    #[test]
+    fn a_wait_in_a_ring_that_watches_the_bell_ends_when_another_thread_rings_it() {
+        if file("bell").is_none() {
+            return;
+        }
+        let bell = Doorbell::install().expect("a bell");
+        for setup in SETUPS {
+            // Rings left over from the last round would end the first wait.
+            bell.wait(Duration::ZERO);
+            let (mut f, mut read, full) = stuck_pipe(setup);
+            f.begin_write_sync(0, vec![1; 4096]).unwrap();
+            assert!(f.wait_ends_on_bell(), "{setup:?}");
+            // Nobody rings: the wait lasts its time.
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_millis(100));
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(50), "{setup:?}: {waited:?}");
+            // Rung from another thread while it waits: it ends.
+            let ringer = bell.clone();
+            let thread = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ringer.ring();
+            });
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_secs(30));
+            let waited = start.elapsed();
+            thread.join().unwrap();
+            assert!(waited < Duration::from_secs(10), "{setup:?}: {waited:?}");
+            // Rung before the wait: it ends at once.
+            bell.ring();
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_secs(30));
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_secs(10), "{setup:?}: {waited:?}");
+            // And then a wait lasts its time again.
+            let start = Instant::now();
+            f.wait_write_sync(Duration::from_millis(100));
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(50), "{setup:?}: {waited:?}");
+            // Room in the pipe: the write ends, and its sync fails, as a
+            // pipe has none to give.
+            let mut room = vec![0u8; full];
+            std::io::Read::read_exact(&mut read, &mut room).unwrap();
+            assert!(wait_done(&mut f).is_err());
+            assert!(!f.wait_ends_on_bell(), "nothing is in flight");
+            drop(f);
+        }
+    }
+
+    #[test]
+    fn a_ring_made_without_a_bell_waits_a_moment_at_most() {
+        let Some((dir, f)) = file("no-bell") else {
+            return;
+        };
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+        // This test's thread has no bell.
+        assert!(Doorbell::current().is_none());
+        let (mut f, mut read, full) = stuck_pipe(RingSetup::default());
+        f.begin_write_sync(0, vec![1; 4096]).unwrap();
+        assert!(!f.wait_ends_on_bell());
+        let start = Instant::now();
+        f.wait_write_sync(Duration::from_secs(30));
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+        let mut room = vec![0u8; full];
+        std::io::Read::read_exact(&mut read, &mut room).unwrap();
+        assert!(wait_done(&mut f).is_err());
     }
 
     #[test]
