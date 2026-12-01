@@ -550,12 +550,22 @@ fn a_group_of_three_over_tcp_on_one_machine_decides_for_every_partition() {
             Some(start(&disk(), cfg, tcp, |c| c.partitions = 4).unwrap())
         })
         .collect();
-    let keys = ["erin", "frank", "gina", "hal", "ida", "jon"];
-    let mut sums = [0u64; 6];
-    for i in 0..60u64 {
-        let at = (i % 6) as usize;
+    // Two accounts in each of the four partitions.
+    let handle = nodes[0].as_ref().unwrap().handle();
+    let keys: Vec<String> = (0..4)
+        .flat_map(|partition| {
+            (0..)
+                .map(|i| format!("account-{i}"))
+                .filter(|key| handle.partition_of(key.as_bytes()) == partition)
+                .take(2)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut sums = vec![0u64; keys.len()];
+    for i in 0..64u64 {
+        let at = (i % keys.len() as u64) as usize;
         sums[at] += i;
-        assert_eq!(deposit(&nodes, keys[at], u128::from(i) + 1, i).1, sums[at]);
+        assert_eq!(deposit(&nodes, &keys[at], u128::from(i) + 1, i).1, sums[at]);
     }
     for (key, sum) in keys.iter().zip(sums) {
         assert_eq!(balance(&nodes, key).1, sum);
