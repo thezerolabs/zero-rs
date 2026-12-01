@@ -78,6 +78,23 @@ impl<A: App> PartShared<A> {
         }
     }
 
+    /// What a sender is told who finds the queue closed. A runtime that is
+    /// shutting down closes it, and so does a partition whose thread
+    /// failed while the runtime goes on: then the sender is told that the
+    /// partition stopped, and why, as health is (DX11221).
+    pub(crate) fn closed(&self, shutting_down_now: bool) -> Refusal {
+        if shutting_down_now || !self.stopped.load(Ordering::SeqCst) {
+            return shutting_down();
+        }
+        let reason = self
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| "the partition stopped".to_string());
+        Refusal::new(RefusalCode::Stopped, reason)
+    }
+
     /// Wakes the thread if it sleeps, for something just given to it.
     pub(crate) fn wake(&self) {
         // The partition sets `sleeping` and then looks at its queue; a
@@ -219,7 +236,7 @@ impl<A: App> Shared<A> {
             Ok(()) => Ok(()),
             Err(request) => {
                 let refusal = if part.tx.is_closed() {
-                    shutting_down()
+                    part.closed(self.shutdown.load(Ordering::SeqCst))
                 } else {
                     // A drop is not answered, so it is not counted: its
                     // sender keeps it, or lets it go, and nobody is refused.

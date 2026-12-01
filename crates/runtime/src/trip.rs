@@ -361,6 +361,8 @@ mod tests {
         let reason = stopped(&shared).expect("health says that the partition stopped");
         assert!(reason.contains("tripped at AfterPanic"), "{reason}");
         assert_eq!(runtime.health().stopped.len(), 1);
+        // Its counters are still there to read, as they were when it failed.
+        assert!(runtime.handle().stats(0).wait().is_ok());
 
         // Whoever comes later is told the same at the door.
         let refusal = port

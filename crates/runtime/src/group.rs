@@ -37,7 +37,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -65,6 +65,7 @@ use crate::edge::EdgeEvent;
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
 use crate::links::{Inbound, PeerLinks};
+use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
 use crate::shared::{AWAKE, PARKED, PartShared, Shared, shutting_down};
@@ -534,9 +535,21 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.shared.clock.now()
     }
 
-    /// The thread's body. Returns when the runtime shuts down, or after the
-    /// application failed on this thread.
+    /// The thread's body. Returns when the runtime shuts down, or once the
+    /// thread has failed outside its turns.
     fn run(mut self) {
+        // Each turn is guarded where it is made. This guard is for what is
+        // done around the turns: after a panic, on the way to sleep, while
+        // refusing for a replica that failed, and while winding down
+        // (DX11220).
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.serve())) {
+            self.give_up(&*payload);
+        }
+    }
+
+    /// Serves the partition until the runtime shuts down, also after the
+    /// application failed on this thread, then winds down.
+    fn serve(&mut self) {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
@@ -1126,6 +1139,83 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         self.stopped(reason);
     }
 
+    /// The thread failed outside its turns, and does not go on. Health is
+    /// told why, the engine halts, and nobody is left waiting: what the
+    /// member holds is handed out, the queue is closed, and whoever is in
+    /// it is told that the partition stopped. The replica takes no further
+    /// part in its group, as after a panic of the application (D356). Each
+    /// step has a guard of its own, so that one that fails does not keep
+    /// the next from being made (DX11220).
+    fn give_up(&mut self, payload: &(dyn Any + Send)) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        let mut reason = format!("the partition's thread failed: {}", panic_text(payload));
+        // First of all where health reads it, so that nothing below can
+        // keep it from there. A reason given before stays in front: it is
+        // where the trouble began.
+        {
+            let mut told = lock(&me.reason);
+            let earlier = told.clone().or_else(|| {
+                let engine = self.member.engine()?;
+                engine.stop_reason().map(str::to_string)
+            });
+            if let Some(earlier) = earlier {
+                reason = format!("{earlier}; then {reason}");
+            }
+            *told = Some(reason.clone());
+        }
+        me.stopped.store(true, Ordering::SeqCst);
+        self.reported_stop = true;
+        // Nothing that the group has not committed is acknowledged: the
+        // engine refuses it.
+        guarded(|| self.member.halt(reason.clone()));
+        // The request in hand, if its token went with a panic and its
+        // caller has been told nothing (DX11202).
+        let lost = self
+            .current
+            .take()
+            .filter(|_| self.member.taken() == self.taken);
+        if let Some((edge, conn, request)) = lost {
+            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+            guarded(|| {
+                self.deliver(
+                    Token::Edge {
+                        edge,
+                        conn,
+                        request,
+                    },
+                    Outcome::Refused(refusal),
+                );
+            });
+        }
+        // What the member holds: the one answer of every request it took,
+        // and the notice that ends every subscription.
+        loop {
+            let next = catch_unwind(AssertUnwindSafe(|| self.member.next_outcome()));
+            let Ok(Some((token, outcome))) = next else {
+                break;
+            };
+            guarded(|| self.deliver(token, outcome));
+        }
+        // The disk thread ends once it has run what it was given.
+        guarded(|| self.disk.stop());
+        // From here on senders are told at the door that the partition
+        // stopped, and whoever is in the queue is told so here.
+        let mut left = Vec::new();
+        self.rx.close(|request| left.push(request));
+        for request in left {
+            let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+            guarded(|| self.refuse(request, refusal));
+        }
+        guarded(|| self.publish());
+        for edge in std::mem::take(&mut self.touched) {
+            if let Some(port) = shared.edge(edge) {
+                guarded(|| port.wake());
+            }
+        }
+        me.sleeping.store(AWAKE, Ordering::SeqCst);
+    }
+
     /// Leaves in order: requests still queued are refused, what the engine
     /// appended is given the time of a shutdown to be committed by the
     /// group, subscribers are told, and the disk thread ends once it has
@@ -1135,8 +1225,22 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         crate::trip::at(&self.shared, self.id, crate::trip::Place::WindDown);
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
+        // Each under a guard of its own: a request that cannot be answered
+        // does not take the answers of the rest with it. What failed is
+        // passed on once they are given (DX11220).
+        let mut failed = None;
         for request in left {
-            self.refuse(request, shutting_down());
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                self.refuse(request, shutting_down());
+            }));
+            if let Err(payload) = refused
+                && failed.is_none()
+            {
+                failed = Some(payload);
+            }
+        }
+        if let Some(payload) = failed {
+            resume_unwind(payload);
         }
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let deadline = Instant::now() + self.shared.cfg.shutdown_grace;

@@ -1007,11 +1007,15 @@ impl<A: App> Handle<A> {
     /// The counters of one partition's engine, from
     /// [`Handle::stats_snapshot`]: the answer is there at once. A partition
     /// that does not exist is refused as `NotFound`, and every partition as
-    /// `ShuttingDown` once the runtime has shut down.
+    /// `ShuttingDown` once the runtime has shut down. A partition whose
+    /// thread failed answers with its counters as they were then.
     pub fn stats(&self, partition: PartitionId) -> Call<Result<EngineStats, Refusal>> {
+        let down = self.shared.shutdown.load(Ordering::SeqCst);
         let answer = match self.shared.parts.get(partition as usize) {
             None => Err(Refusal::new(RefusalCode::NotFound, "no such partition")),
-            Some(part) if part.tx.is_closed() => Err(shutting_down()),
+            Some(part) if part.tx.is_closed() && (down || !part.stopped.load(Ordering::SeqCst)) => {
+                Err(shutting_down())
+            }
             Some(part) => Ok(part.stats.load()),
         };
         slot::done(answer)

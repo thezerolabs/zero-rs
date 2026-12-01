@@ -6,7 +6,7 @@
 //! for a while and then sleeps until a sender wakes it.
 
 use std::any::Any;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
@@ -59,6 +59,12 @@ pub(crate) fn panic_text(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+/// Makes one step of what is done for a thread that failed. A step that
+/// panics is left where it failed, and the next one is still made.
+pub(crate) fn guarded(step: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(step));
+}
+
 impl<A: App, H: Hooks<A>> Partition<A, H> {
     pub(crate) fn new(
         id: PartitionId,
@@ -90,8 +96,19 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         }
     }
 
-    /// The thread's body. Returns when the runtime shuts down.
+    /// The thread's body. Returns when the runtime shuts down, or once the
+    /// thread has failed outside its turns.
     pub(crate) fn run(mut self) {
+        // Each turn is guarded where it is made. This guard is for what is
+        // done around the turns: after a panic, on the way to sleep, and
+        // while winding down (DX11220).
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.serve())) {
+            self.give_up(&*payload);
+        }
+    }
+
+    /// Serves the partition until the runtime shuts down, then winds down.
+    fn serve(&mut self) {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
@@ -445,14 +462,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // already, as when the application panics while it publishes what
         // was just decided, and the halt below settles what that answer is.
         // A second one from here would be one too many (DX11201).
-        let lost = self
-            .current
-            .take()
-            .filter(|_| self.engine.taken() == self.taken);
+        let lost = self.current.filter(|_| self.engine.taken() == self.taken);
         // What the application left behind cannot be trusted. Nothing more
         // is decided on it; the log has what was durable.
         self.engine.halt(reason.clone());
         if let Some((edge, conn, request)) = lost {
+            // No longer in hand from here on: whatever becomes of this
+            // answer, nobody gives the request another (DX11220).
+            self.current = None;
             let refusal = Refusal::new(RefusalCode::Internal, reason);
             self.deliver(
                 Token::Edge {
@@ -463,6 +480,84 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
                 Outcome::Refused(refusal),
             );
         }
+        self.current = None;
+    }
+
+    /// The thread failed outside its turns, and does not go on. Health is
+    /// told why, nothing more is decided, and nobody is left waiting: what
+    /// the engine holds is handed out, the queue is closed, and whoever is
+    /// in it is told that the partition stopped. Each step has a guard of
+    /// its own, so that one that fails does not keep the next from being
+    /// made (DX11220).
+    fn give_up(&mut self, payload: &(dyn Any + Send)) {
+        let shared = self.shared.clone();
+        let me = &shared.parts[self.id as usize];
+        let mut reason = format!("the partition's thread failed: {}", panic_text(payload));
+        // First of all where health reads it, so that nothing below can
+        // keep it from there. A reason given before stays in front: it is
+        // where the trouble began.
+        {
+            let mut told = me
+                .reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let earlier = told
+                .clone()
+                .or_else(|| self.engine.stop_reason().map(str::to_string));
+            if let Some(earlier) = earlier {
+                reason = format!("{earlier}; then {reason}");
+            }
+            *told = Some(reason.clone());
+        }
+        me.stopped.store(true, Ordering::SeqCst);
+        self.reported_stop = true;
+        // Whatever the thread was doing cannot be trusted either. Nothing
+        // that was not durable is acknowledged: the engine refuses it.
+        guarded(|| self.engine.halt(reason.clone()));
+        // The request in hand, if its token went with a panic and its
+        // caller has been told nothing (DX11201).
+        let lost = self
+            .current
+            .take()
+            .filter(|_| self.engine.taken() == self.taken);
+        if let Some((edge, conn, request)) = lost {
+            let refusal = Refusal::new(RefusalCode::Internal, reason.clone());
+            guarded(|| {
+                self.deliver(
+                    Token::Edge {
+                        edge,
+                        conn,
+                        request,
+                    },
+                    Outcome::Refused(refusal),
+                );
+            });
+        }
+        // What the engine holds: the one answer of every request it took,
+        // and the notice that ends every subscription.
+        loop {
+            let next = catch_unwind(AssertUnwindSafe(|| self.engine.next_outcome()));
+            let Ok(Some((token, outcome))) = next else {
+                break;
+            };
+            guarded(|| self.deliver(token, outcome));
+        }
+        // From here on senders are told at the door that the partition
+        // stopped, and whoever is in the queue is told so here.
+        let mut left = Vec::new();
+        self.rx.close(|request| left.push(request));
+        for request in left {
+            let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+            guarded(|| self.refuse(request, refusal));
+        }
+        guarded(|| self.publish());
+        for edge in std::mem::take(&mut self.touched) {
+            if let Some(port) = shared.edge(edge) {
+                guarded(|| port.wake());
+            }
+        }
+        // Nobody rings for a thread that is gone.
+        me.sleeping.store(AWAKE, Ordering::SeqCst);
     }
 
     fn report_stop(&mut self) {
@@ -490,8 +585,22 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // the queue is refused here.
         let mut left = Vec::new();
         self.rx.close(|request| left.push(request));
+        // Each under a guard of its own: a request that cannot be answered
+        // does not take the answers of the rest with it. What failed is
+        // passed on once they are given (DX11220).
+        let mut failed = None;
         for request in left {
-            self.refuse(request, shutting_down());
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                self.refuse(request, shutting_down());
+            }));
+            if let Err(payload) = refused
+                && failed.is_none()
+            {
+                failed = Some(payload);
+            }
+        }
+        if let Some(payload) = failed {
+            resume_unwind(payload);
         }
         // Nothing more comes in, so what is built is written as it is.
         self.engine.stop_gathering();
