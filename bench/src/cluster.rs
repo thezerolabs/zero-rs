@@ -1,7 +1,7 @@
 //! A replication group of three nodes on one machine, and the closed loop
 //! that measures it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -12,12 +12,12 @@ use zr_base::Histogram;
 use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
-    Call, DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, Runtime, TcpLinks,
+    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, Runtime, TcpLinks,
 };
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Command, Query};
 
-use crate::{KeyBuf, Report, accepted, tally};
+use crate::{KeyBuf, Report, keep_on_their_way};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -195,52 +195,33 @@ pub fn group_loop(
             let handles = group.handles.clone();
             let routes = group.routes.clone();
             std::thread::spawn(move || {
-                let mut latency = Histogram::new();
-                let (mut ops, mut failed) = (0u64, 0u64);
-                let mut refused = BTreeMap::new();
                 let mut next = t as u64 * 1_000_003;
-                let mut waiting: VecDeque<Waiting> = VecDeque::new();
-                loop {
-                    let now = Instant::now();
-                    if now < deadline {
-                        while waiting.len() < depth.max(1) {
-                            next += 1;
-                            let key = KeyBuf::new(next, keys);
-                            let partition = handles[0].partition_of(key.as_bytes()) as usize;
-                            let node = routes[partition].load(Ordering::Relaxed);
-                            let call = handles[node].command(key.as_bytes(), Command::Deposit(1));
-                            waiting.push_back(Waiting {
-                                sent: Instant::now(),
-                                partition,
-                                node,
-                                call,
-                            });
-                        }
-                    }
-                    let Some(w) = waiting.pop_front() else {
-                        break;
-                    };
-                    let outcome = w.call.wait();
-                    latency.record(w.sent.elapsed().as_nanos() as u64);
-                    ops += 1;
-                    if !accepted(&outcome) {
-                        failed += 1;
-                        tally(&outcome, &mut refused);
-                        if let Outcome::Refused(refusal) = &outcome
+                keep_on_their_way(
+                    depth,
+                    deadline,
+                    || {
+                        next += 1;
+                        let key = KeyBuf::new(next, keys);
+                        let partition = handles[0].partition_of(key.as_bytes()) as usize;
+                        let node = routes[partition].load(Ordering::Relaxed);
+                        let call = handles[node].command(key.as_bytes(), Command::Deposit(1));
+                        ((partition, node), call)
+                    },
+                    |(partition, node), outcome| {
+                        if let Outcome::Refused(refusal) = outcome
                             && refusal.code == RefusalCode::NotLeader
                         {
                             // Only the first of the threads to hear it moves
                             // the partition on.
-                            let _ = routes[w.partition].compare_exchange(
-                                w.node,
-                                next_node(w.node, refusal.leader),
+                            let _ = routes[partition].compare_exchange(
+                                node,
+                                next_node(node, refusal.leader),
                                 Ordering::Relaxed,
                                 Ordering::Relaxed,
                             );
                         }
-                    }
-                }
-                (ops, failed, latency, refused)
+                    },
+                )
             })
         })
         .collect();
@@ -266,13 +247,4 @@ pub fn group_loop(
     }
     report.elapsed = started.elapsed();
     report
-}
-
-/// A command of [`group_loop`] on its way.
-struct Waiting {
-    sent: Instant,
-    partition: usize,
-    /// The node it was sent to.
-    node: usize,
-    call: Call<Outcome<Ledger>>,
 }

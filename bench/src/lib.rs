@@ -150,6 +150,49 @@ fn tally(outcome: &Outcome<Ledger>, refused: &mut BTreeMap<String, u64>) {
     *refused.entry(why).or_default() += 1;
 }
 
+/// What one caller or client of a run measured: commands answered, commands
+/// that failed, latencies, and why commands failed where that is known.
+type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
+
+/// One caller of a closed loop: keeps `depth` commands on their way, and
+/// never less than one, until `deadline`, and then waits for the last of
+/// them.
+///
+/// `submit` sends the next command, and returns the call with whatever
+/// `answered` is to be told of the command when its outcome is taken.
+fn keep_on_their_way<S>(
+    depth: usize,
+    deadline: Instant,
+    mut submit: impl FnMut() -> (S, Call<Outcome<Ledger>>),
+    mut answered: impl FnMut(S, &Outcome<Ledger>),
+) -> ClientShare {
+    let mut latency = Histogram::new();
+    let (mut ops, mut failed) = (0u64, 0u64);
+    let mut refused = BTreeMap::new();
+    let mut waiting: VecDeque<(Instant, S, Call<Outcome<Ledger>>)> = VecDeque::new();
+    loop {
+        let now = Instant::now();
+        if now < deadline {
+            while waiting.len() < depth.max(1) {
+                let (about, call) = submit();
+                waiting.push_back((Instant::now(), about, call));
+            }
+        }
+        let Some((sent, about, call)) = waiting.pop_front() else {
+            break;
+        };
+        let outcome = call.wait();
+        latency.record(sent.elapsed().as_nanos() as u64);
+        ops += 1;
+        if !accepted(&outcome) {
+            failed += 1;
+            tally(&outcome, &mut refused);
+        }
+        answered(about, &outcome);
+    }
+    (ops, failed, latency, refused)
+}
+
 /// Keeps `depth` commands on their way from each of `threads` threads for
 /// `duration`.
 pub fn closed_loop(
@@ -165,33 +208,17 @@ pub fn closed_loop(
         .map(|t| {
             let handle = handle.clone();
             std::thread::spawn(move || {
-                let mut latency = Histogram::new();
-                let (mut ops, mut failed) = (0u64, 0u64);
-                let mut refused = BTreeMap::new();
                 let mut next = t as u64 * 1_000_003;
-                let mut waiting: VecDeque<(Instant, Call<Outcome<Ledger>>)> = VecDeque::new();
-                loop {
-                    let now = Instant::now();
-                    if now < deadline {
-                        while waiting.len() < depth.max(1) {
-                            next += 1;
-                            let key = KeyBuf::new(next, keys);
-                            let call = handle.command(key.as_bytes(), Command::Deposit(1));
-                            waiting.push_back((Instant::now(), call));
-                        }
-                    }
-                    let Some((sent, call)) = waiting.pop_front() else {
-                        break;
-                    };
-                    let outcome = call.wait();
-                    latency.record(sent.elapsed().as_nanos() as u64);
-                    ops += 1;
-                    if !accepted(&outcome) {
-                        failed += 1;
-                        tally(&outcome, &mut refused);
-                    }
-                }
-                (ops, failed, latency, refused)
+                keep_on_their_way(
+                    depth,
+                    deadline,
+                    || {
+                        next += 1;
+                        let key = KeyBuf::new(next, keys);
+                        ((), handle.command(key.as_bytes(), Command::Deposit(1)))
+                    },
+                    |(), _| {},
+                )
             })
         })
         .collect();
@@ -519,10 +546,6 @@ pub fn network(
     report
 }
 
-/// What one client of [`network`] measured: commands answered, commands
-/// that failed, latencies, and why commands failed where that is known.
-type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
-
 /// One client of [`network`] with one command at a time on its way.
 fn one_at_a_time(
     addr: SocketAddr,
@@ -815,6 +838,41 @@ mod tests {
             } => n,
             other => panic!("expected an answer, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_command_is_timed_from_before_it_is_submitted() {
+        // A submit that takes a while: whatever a caller does to hand a
+        // command over is part of what the command took.
+        const SUBMIT: Duration = Duration::from_millis(5);
+        let runtime = Runtime::builder(Ledger)
+            .partitions(1)
+            .memory()
+            .start()
+            .expect("the runtime starts");
+        let handle = runtime.handle();
+        for depth in [1, 3] {
+            let (ops, failed, latency, refused) = keep_on_their_way(
+                depth,
+                Instant::now() + Duration::from_millis(60),
+                || {
+                    std::thread::sleep(SUBMIT);
+                    ((), handle.command("k", Command::Deposit(1)))
+                },
+                |(), _| {},
+            );
+            assert!(ops >= depth as u64, "depth {depth}: {ops} answered");
+            assert_eq!(failed, 0, "depth {depth}: {refused:?}");
+            assert_eq!(latency.count(), ops, "depth {depth}");
+            assert!(
+                latency.min() >= SUBMIT.as_nanos() as u64,
+                "depth {depth}: a command was timed at {} ns, less than the {SUBMIT:?} its \
+                 submit took",
+                latency.min()
+            );
+        }
+        drop(handle);
+        runtime.shutdown();
     }
 
     #[test]
