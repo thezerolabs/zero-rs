@@ -36,6 +36,16 @@ const SHORT_OF_MEMORY: &[u8] = b"the server is short of memory";
 /// and does not go on arriving fast enough.
 const TOO_SLOW: &[u8] = b"packet is arriving too slowly";
 
+/// Why a connection is given up when its client starts with anything but
+/// a CONNECT.
+const NOT_CONNECT: &[u8] = b"first packet is not CONNECT";
+
+/// The name of the message a CONNECT is judged as, on a listener that
+/// requires a credential: a query with no key and no payload, whose
+/// credential is the client's password. The gateway's checks see it under
+/// this name; it is judged and never sent on (DX11606).
+pub const CONNECT_NAME: &str = "zr.mqtt.connect";
+
 /// The low bits of a request id say what kind of request it is, so a reply
 /// finds its handling without a lookup.
 const KIND_BITS: u32 = 2;
@@ -435,6 +445,21 @@ impl MqttCarrier {
         // How much of `data` belongs to a packet that has not ended.
         let mut unfinished = 0;
         while used < data.len() && self.reading() && !self.paused() {
+            // A client's first packet is CONNECT. One that starts with
+            // anything else is turned away at that packet's first byte,
+            // before any of it is kept (DX11605).
+            if self.phase == Phase::Connecting
+                && self.decoder.is_idle()
+                && data[used] >> 4 != codec::CONNECT
+            {
+                match self.decoder.decode(&data[used..=used]) {
+                    // A byte that starts no packet at all is refused as
+                    // that.
+                    Err(e) => self.abandon(conn, e.to_string().as_bytes()),
+                    Ok(_) => self.abandon(conn, NOT_CONNECT),
+                }
+                break;
+            }
             match self.decoder.decode(&data[used..]) {
                 Ok((n, packet)) => {
                     used += n;
@@ -478,8 +503,10 @@ impl MqttCarrier {
         now: Nanos,
     ) {
         match (self.phase, packet) {
-            (Phase::Connecting, Packet::Connect(connect)) => self.on_connect(connect, conn, now),
-            (Phase::Connecting, _) => self.abandon(conn, b"first packet is not CONNECT"),
+            (Phase::Connecting, Packet::Connect(connect)) => {
+                self.on_connect(connect, conn, gateway, now)
+            }
+            (Phase::Connecting, _) => self.abandon(conn, NOT_CONNECT),
             (_, Packet::Connect(_)) => self.abandon(conn, b"second CONNECT"),
             (_, Packet::Publish(publish)) => self.on_publish(publish, conn, gateway),
             (_, Packet::Subscribe(subscribe)) => self.on_subscribe(subscribe, conn, gateway, now),
@@ -498,7 +525,13 @@ impl MqttCarrier {
         }
     }
 
-    fn on_connect(&mut self, connect: Connect, conn: &mut dyn Connection, now: Nanos) {
+    fn on_connect(
+        &mut self,
+        connect: Connect,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         if connect.will.is_some() {
             return self.refuse(ReturnCode::NotAuthorized, conn, now);
         }
@@ -506,11 +539,32 @@ impl MqttCarrier {
         if connect.client_id.is_empty() && !connect.clean_session {
             return self.refuse(ReturnCode::IdentifierRejected, conn, now);
         }
+        let password = connect.password.unwrap_or_default();
+        // The password is kept for as long as the connection lives, to be
+        // the credential of every message, so it is counted with what the
+        // carrier holds. With no room for it the client is told so, and
+        // may come back (DX11608).
+        let held = self.holds().saturating_add(password.len());
+        if !self.charge.hold(gateway.budget(), held) {
+            return self.refuse(ReturnCode::ServerUnavailable, conn, now);
+        }
+        if self.config.require_credential {
+            // A client with no password has presented nothing to judge.
+            if password.is_empty() {
+                return self.refuse(ReturnCode::BadUserNameOrPassword, conn, now);
+            }
+            // Judged before any copy of it is made: one the gateway finds
+            // too long is never kept. The checks see it as they will see
+            // it on every message that follows (DX11606).
+            let mut ask = Message::query(0, CONNECT_NAME, Bytes::new(), Bytes::new())
+                .with_credential(password.clone());
+            ask.early = conn.in_early_data();
+            if let Err(refusal) = gateway.judge(ask) {
+                return self.refuse(connack_for(refusal.code), conn, now);
+            }
+        }
         // Copied, so that it does not keep the whole CONNECT packet alive.
-        self.credential = connect
-            .password
-            .map(|p| Bytes::copy_from_slice(&p))
-            .unwrap_or_default();
+        self.credential = Bytes::copy_from_slice(&password);
         self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
         self.last_heard = now;
         self.phase = Phase::Connected;
@@ -946,10 +1000,10 @@ impl MqttCarrier {
     }
 
     /// The bytes the carrier holds for the client: the part of a packet
-    /// that has arrived, input kept while reading is held back, and output
-    /// the connection has not taken.
+    /// that has arrived, input kept while reading is held back, output
+    /// the connection has not taken, and the password it connected with.
     fn holds(&self) -> usize {
-        self.decoder.held() + self.carry.len() + self.out.pending()
+        self.decoder.held() + self.carry.len() + self.out.pending() + self.credential.len()
     }
 
     /// Charges what the carrier holds to the server's memory budget, at the
@@ -1086,6 +1140,24 @@ impl Carrier for MqttCarrier {
 
     fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+}
+
+/// The CONNACK return code for a CONNECT the gateway refused with `code`.
+///
+/// MQTT 3.1.1 has three to choose from. A credential that was not accepted
+/// as it stands is a bad user name or password; a client that may not
+/// connect whatever it presents is not authorized; and any refusal that
+/// may pass, a rate limit or a server that is stopping among them, is the
+/// server being unavailable, which a client takes as leave to try again
+/// (DX11607).
+fn connack_for(code: RefusalCode) -> ReturnCode {
+    match code {
+        RefusalCode::Unauthorized | RefusalCode::TooLarge | RefusalCode::BadMessage => {
+            ReturnCode::BadUserNameOrPassword
+        }
+        code if never_succeeds(code) => ReturnCode::NotAuthorized,
+        _ => ReturnCode::ServerUnavailable,
     }
 }
 

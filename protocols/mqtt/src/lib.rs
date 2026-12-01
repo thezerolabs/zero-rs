@@ -23,13 +23,26 @@
 //! # How it behaves
 //!
 //! * CONNECT must be the first packet and must arrive within
-//!   [`MqttConfig::connect_timeout`]. Another protocol level is answered
+//!   [`MqttConfig::connect_timeout`]. A client that starts with any other
+//!   packet is closed at that packet's first byte: nothing of it is kept.
+//!   Another protocol level is answered
 //!   with return code 1, a will with return code 5, and an empty client
 //!   identifier without the clean-session flag with return code 2; the
 //!   connection is closed after each. An accepted CONNECT is answered with
 //!   session present = 0: no session state is kept.
 //! * The password, if there is one, is the credential stamped on every
-//!   message from the connection. The user name is not used.
+//!   message from the connection, and is judged with each. It is counted
+//!   with what the carrier holds for the client; a CONNECT whose password
+//!   the server's memory budget has no room for is answered with return
+//!   code 3. The user name is not used.
+//! * With [`MqttConfig::require_credential`] set, the password is judged
+//!   at CONNECT as well: the gateway is asked to judge a query named
+//!   [`CONNECT_NAME`] that carries it, and sends it nowhere. A CONNECT with
+//!   no password, or with one the gateway refuses as unauthorized, too
+//!   large or malformed, is answered with return code 4; one refused for
+//!   good on other grounds with return code 5; and one refused for now (a
+//!   rate limit, a server that is stopping) with return code 3. The
+//!   connection is closed after each.
 //! * A QoS 1 PUBLISH is acknowledged when its reply arrives: `Accepted` or
 //!   `Rejected` for a command, `Signalled` for a signal. MQTT 3.1.1 has no
 //!   way to report a rejection, so a rejected command is acknowledged too.
@@ -95,5 +108,5 @@ pub mod codec;
 mod config;
 
 pub use binding::idem_key;
-pub use carrier::MqttCarrier;
+pub use carrier::{CONNECT_NAME, MqttCarrier};
 pub use config::MqttConfig;

@@ -42,7 +42,7 @@ const MAX_FIELD: usize = 65_535;
 /// are really sent.
 const INITIAL_BODY: usize = 1024;
 
-const CONNECT: u8 = 1;
+pub(crate) const CONNECT: u8 = 1;
 const CONNACK: u8 = 2;
 const PUBLISH: u8 = 3;
 const PUBACK: u8 = 4;

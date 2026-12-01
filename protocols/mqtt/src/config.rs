@@ -49,6 +49,18 @@ pub struct MqttConfig {
     /// for a keep-alive is held to one and a half times that instead. Zero
     /// sets no bound (DX11603).
     pub idle_timeout: Nanos,
+    /// Whether a client must connect with a password the gateway's checks
+    /// accept. When set, a CONNECT with no password is answered with
+    /// CONNACK return code 4, and one with a password is judged by the
+    /// gateway under the name [`CONNECT_NAME`](crate::CONNECT_NAME) before
+    /// it is answered: a refusal becomes a refusing CONNACK and the
+    /// connection ends. When not set, as by default, any CONNECT is
+    /// accepted and its password is judged with each message, which is
+    /// right for a server whose checks let some messages pass with no
+    /// credential. Set it where every client must sign in; it means
+    /// something only if a check that judges credentials is installed
+    /// (DX11606).
+    pub require_credential: bool,
 }
 
 impl Default for MqttConfig {
@@ -57,7 +69,7 @@ impl Default for MqttConfig {
     /// pending output, 30 seconds for owed bytes that stand still, 1 KiB a
     /// second as the minimum rate, and for a client with no keep-alive the
     /// silence the longest keep-alive allows: 65,535 seconds and half as
-    /// much again.
+    /// much again. No credential is required to connect.
     fn default() -> MqttConfig {
         MqttConfig {
             max_packet: 1024 * 1024,
@@ -69,6 +81,7 @@ impl Default for MqttConfig {
             write_timeout: 30 * SECOND,
             min_rate: 1024,
             idle_timeout: 65_535 * SECOND * 3 / 2,
+            require_credential: false,
         }
     }
 }

@@ -540,6 +540,94 @@ fn mqtt_publishes_commands_and_follows_keys() {
     runtime.shutdown();
 }
 
+/// A check that lets through what comes with the credential `open sesame`
+/// and refuses everything else as unauthorized.
+struct Sesame;
+
+impl Check for Sesame {
+    fn name(&self) -> &'static str {
+        "sesame"
+    }
+
+    fn check(&mut self, message: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        if &message.credential[..] == b"open sesame" {
+            return Verdict::Pass;
+        }
+        Verdict::Refuse(zr_core::Refusal::new(
+            zr_core::RefusalCode::Unauthorized,
+            "unknown credential",
+        ))
+    }
+}
+
+/// An MQTT CONNECT from `test-client` with a clean session, and with the
+/// password given, if one is.
+fn mqtt_connect(password: Option<&str>) -> Vec<u8> {
+    let mut body = Vec::new();
+    mqtt_string(&mut body, "MQTT");
+    // A password comes with a user name, and each has its flag.
+    let flags = if password.is_some() { 0xc2 } else { 0x02 };
+    body.extend_from_slice(&[4, flags, 0, 60]);
+    mqtt_string(&mut body, "test-client");
+    if let Some(password) = password {
+        mqtt_string(&mut body, "device-7");
+        mqtt_string(&mut body, password);
+    }
+    mqtt_packet(0x10, &body)
+}
+
+#[test]
+fn mqtt_refuses_a_bad_credential_at_connect_where_one_is_required() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Mqtt, local())
+        .configure(|config| config.mqtt.require_credential = true)
+        .checks(|_| Checks::new().with(Slot::Authenticate, Box::new(Sesame)))
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Mqtt).unwrap();
+
+    for password in [Some("open says me"), None] {
+        let mut stream = connect(addr);
+        stream.write_all(&mqtt_connect(password)).unwrap();
+        assert_eq!(
+            mqtt_read(&mut stream),
+            (0x20, vec![0, 4]),
+            "CONNACK, bad user name or password: {password:?}"
+        );
+        // The server ends the connection after it.
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+            other => panic!("the connection is still open: {other:?}"),
+        }
+    }
+
+    // The credential the check accepts connects, and its messages pass.
+    let mut stream = connect(addr);
+    stream
+        .write_all(&mqtt_connect(Some("open sesame")))
+        .unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x20, vec![0, 0]),
+        "CONNACK, accepted"
+    );
+    let mut publish = Vec::new();
+    mqtt_string(&mut publish, "c/deposit/frank");
+    publish.extend_from_slice(&[0, 2]);
+    publish.extend_from_slice(b"4");
+    stream.write_all(&mqtt_packet(0x32, &publish)).unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x40, vec![0, 2]),
+        "PUBACK for packet 2"
+    );
+    stream.write_all(&[0xe0, 0]).unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// Reads SMTP reply lines until one without a continuation.
 fn smtp_reply(reader: &mut impl BufRead) -> (u16, String) {
     let mut all = String::new();
