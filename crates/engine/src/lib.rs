@@ -32,6 +32,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod catchup;
 mod engine;
 mod error;
 mod follow;
@@ -41,6 +42,9 @@ mod pins;
 mod subs;
 mod timers;
 
+pub use catchup::{
+    CATCH_UP_BATCH, CatchUp, CatchUpFollower, CaughtUp, Delivery, MAX_PASSES, SPLICE_MAX,
+};
 pub use engine::{Caller, Durability, Engine, EngineConfig, EngineStats, Outcome};
 pub use error::EngineError;
 pub use follow::{

@@ -11,6 +11,7 @@ use zr_core::{
     Records, Refusal, RefusalCode, Timestamp,
 };
 
+use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::part::Core;
 use crate::subs::Subs;
@@ -52,8 +53,21 @@ pub struct EngineConfig {
     pub max_batch_bytes: usize,
     /// The most records in one batch.
     pub max_batch_records: usize,
-    /// The most subscriptions held.
+    /// The most subscriptions held, those catching up from the log
+    /// included.
     pub max_subscriptions: usize,
+    /// The most subscriptions that may be catching up from the log at once.
+    /// A subscribe from a position past this is refused as overloaded.
+    pub max_catching_up: usize,
+    /// The most items held for one subscription while it catches up from
+    /// the log: what is published for its key meanwhile. Past this it is
+    /// told it lagged.
+    pub max_parked: usize,
+    /// The most bytes held in items for subscriptions catching up from the
+    /// log, all of them together, each item charged its body and a little
+    /// more. Past this the subscription an item does not fit for is told it
+    /// lagged.
+    pub max_parked_bytes: usize,
     /// The most commands remembered for idempotency.
     pub idem_entries: usize,
     /// The most bytes remembered for idempotency: the replies and the routing
@@ -78,6 +92,9 @@ impl Default for EngineConfig {
             max_batch_bytes: 4 << 20,
             max_batch_records: 16_384,
             max_subscriptions: 1 << 20,
+            max_catching_up: 4096,
+            max_parked: 4096,
+            max_parked_bytes: 64 << 20,
             idem_entries: 1 << 20,
             idem_bytes: 256 << 20,
             timer_burst: 256,
@@ -151,8 +168,9 @@ pub enum Outcome<A: App> {
         /// The item: what `App::publish` wrote, or a signal's payload.
         body: Bytes,
     },
-    /// The subscription was dropped because items for it could not be held.
-    /// The subscriber should read the state again and subscribe again.
+    /// The subscription was dropped because items for it could not be held,
+    /// or because the log no longer holds the records it was to catch up
+    /// from. The subscriber should read the state again and subscribe again.
     Lagged {
         /// The key subscribed to.
         key: Bytes,
@@ -364,7 +382,7 @@ pub struct EngineStats {
     pub timers_dropped: u64,
     /// Outcomes of requests waiting for the disk, now.
     pub waiting: usize,
-    /// Subscriptions held, now.
+    /// Subscriptions held, now, those catching up from the log included.
     pub subscriptions: usize,
     /// Commands remembered for idempotency, now.
     pub remembered: usize,
@@ -387,6 +405,9 @@ enum Class {
     /// A notice to a subscriber that it was dropped. At most one per
     /// subscription, so bounded by the subscriptions.
     Notice,
+    /// The `Subscribed` of the catch-up this numbers. Counted against
+    /// `max_waiting`. Once it comes out, the catch-up starts.
+    CatchUp(u64),
 }
 
 struct Held<A: App, T> {
@@ -435,6 +456,12 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     pushes: usize,
     commits: VecDeque<Commit<A>>,
     subs: Subs<T>,
+    /// Subscriptions catching up from the log.
+    jobs: Jobs<T>,
+    /// Catch-ups with a part to hand out, in the order they got it.
+    starting: VecDeque<u64>,
+    /// Catch-ups that could not park an item, while one is being parked.
+    over: Vec<u64>,
     stopped: Option<String>,
     facts: Vec<A::Fact>,
     record: Vec<u8>,
@@ -522,6 +549,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             subs: Subs::new(),
+            jobs: Jobs::new(),
+            starting: VecDeque::new(),
+            over: Vec::new(),
             stopped: None,
             facts: Vec::new(),
             record: Vec::new(),
@@ -666,7 +696,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     pub fn stats(&self) -> EngineStats {
         let mut s = self.stats.clone();
         s.waiting = self.waiting;
-        s.subscriptions = self.subs.len();
+        s.subscriptions = self.subs.len() + self.jobs.len();
         s.remembered = self.core.idem.len();
         s.timers = self.core.timers.len();
         s.assigned = self.assigned;
@@ -845,12 +875,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        let already = self
-            .subs
-            .get(key)
-            .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| *t == token));
+        let already = self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some();
         if !already {
-            if self.subs.len() >= self.cfg.max_subscriptions {
+            if self.subs.len() + self.jobs.len() >= self.cfg.max_subscriptions {
                 return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
             }
             self.subs.add(key, token.clone(), self.gate());
@@ -859,13 +886,113 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.hold(token, Outcome::Subscribed { position });
     }
 
+    /// Subscribes `token` to what is published for `key` after `after`, a
+    /// position of this partition: everything published for the key since,
+    /// in the order it was decided and once each, then everything published
+    /// from now on, as `Push` outcomes for the same token.
+    ///
+    /// What came before now is read from the log, but not here: once the
+    /// `Subscribed` comes out, [`Engine::take_catch_up`] hands the reading
+    /// out for a [`CatchUpFollower`](crate::CatchUpFollower) on another
+    /// thread, and the items published meanwhile wait for it to report with
+    /// [`Engine::caught_up`]. Only records that are durable are read.
+    ///
+    /// A position the log no longer holds the records after (D48) gets a
+    /// `Subscribed` and then at once `Lagged`, at the first position the log
+    /// holds. A position the partition has not reached is refused, and so is
+    /// a token already subscribed to the key. Over `max_catching_up`
+    /// catch-ups at once, the subscribe is refused as overloaded.
+    ///
+    /// A record that publishes several items gives each its position, so a
+    /// subscriber that resumes after a position gets none of that record's
+    /// items again. Signals are not in the log and are not caught up on.
+    pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
+        if let Some(refusal) = self.no_room() {
+            return self.refuse(token, refusal);
+        }
+        if after > self.assigned {
+            return self.refuse(
+                token,
+                Refusal::new(
+                    RefusalCode::BadMessage,
+                    "the position asked for has not been reached",
+                ),
+            );
+        }
+        if after == self.assigned {
+            return self.subscribe(token, key);
+        }
+        if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
+            return self.refuse(
+                token,
+                Refusal::new(RefusalCode::BadMessage, "already subscribed to the key"),
+            );
+        }
+        let partition = self.cfg.partition;
+        let position = Position {
+            partition,
+            lsn: after,
+        };
+        let gate = self.gate();
+        let first = self.log.first();
+        if after.next() < first {
+            // The records after it are gone (D48).
+            self.hold(token.clone(), Outcome::Subscribed { position });
+            self.stats.lagged += 1;
+            self.held.push_back(Held {
+                gate,
+                class: Class::Notice,
+                token,
+                outcome: Outcome::Lagged {
+                    key: Bytes::copy_from_slice(key),
+                    position: Position {
+                        partition,
+                        lsn: first,
+                    },
+                },
+            });
+            return;
+        }
+        if self.subs.len() + self.jobs.len() >= self.cfg.max_subscriptions
+            || self.jobs.len() >= self.cfg.max_catching_up
+        {
+            return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+        }
+        let key = Bytes::copy_from_slice(key);
+        let id = self
+            .jobs
+            .add(Job::new(token.clone(), key, after, self.assigned, gate));
+        self.waiting += 1;
+        self.held.push_back(Held {
+            gate,
+            class: Class::CatchUp(id),
+            token,
+            outcome: Outcome::Subscribed { position },
+        });
+    }
+
     /// Ends the subscription of `token` to `key`. The token must equal the
     /// one that subscribed. Answers `Unsubscribed` whether or not there was
     /// such a subscription.
+    ///
+    /// A subscription catching up is answered once its follower has
+    /// stopped, so that nothing comes for it after the answer.
     pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
         if let Some(reason) = &self.stopped {
             let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
             return self.refuse(token, refusal);
+        }
+        if let Some(id) = self.jobs.find(&token, key) {
+            if let Some(job) = self.jobs.get_mut(id)
+                && job.running
+            {
+                job.unsubscribes += 1;
+                job.halt();
+                // Answered when the follower reports.
+                self.waiting += 1;
+                return;
+            }
+            self.jobs.remove(id);
         }
         self.subs.remove(key, &token);
         self.hold(token, Outcome::Unsubscribed);
@@ -874,8 +1001,103 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Removes the subscription of `token` to `key` without saying anything
     /// to it. For a subscriber that has gone away, or one the driver has
     /// already told that it lagged. Returns whether there was one.
+    ///
+    /// A subscription catching up is told to stop, and is gone once its
+    /// follower has reported.
     pub fn drop_subscription(&mut self, token: &T, key: &[u8]) -> bool {
+        if let Some(id) = self.jobs.find(token, key) {
+            if let Some(job) = self.jobs.get_mut(id)
+                && job.running
+            {
+                job.dropped = true;
+                job.halt();
+            } else {
+                self.jobs.remove(id);
+            }
+            return true;
+        }
         self.subs.remove(key, token)
+    }
+
+    /// The next part of a catch-up to hand to a
+    /// [`CatchUpFollower`](crate::CatchUpFollower), if there is one. Call
+    /// after [`Engine::next_outcome`] has nothing more, and hand each part
+    /// over only after everything that came out before it has been
+    /// delivered: the `Subscribed` of a catch-up comes out before its first
+    /// part, and the subscriber must get it first.
+    pub fn take_catch_up(&mut self) -> Option<CatchUp<T>> {
+        while let Some(id) = self.starting.pop_front() {
+            let assigned = self.assigned;
+            let Some(job) = self.jobs.get_mut(id) else {
+                continue;
+            };
+            if job.running {
+                continue;
+            }
+            if job.is_ending() {
+                self.end_catch_up(id, CaughtUp::Stopped);
+                continue;
+            }
+            job.running = true;
+            job.parts += 1;
+            let history = job.parts == 1;
+            job.part_mark = if history { job.mark } else { assigned };
+            let token = job.token.clone();
+            let key = job.key.clone();
+            let stop = job.stop.clone();
+            let (after, mark) = (job.after, job.part_mark);
+            let part = if history {
+                Part::Log { after, mark }
+            } else {
+                Part::Items {
+                    mark,
+                    items: self.jobs.unpark(id).into(),
+                }
+            };
+            return Some(CatchUp {
+                id,
+                token,
+                key,
+                partition: self.cfg.partition,
+                stop,
+                part,
+            });
+        }
+        None
+    }
+
+    /// Takes the report of a [`CatchUpFollower`](crate::CatchUpFollower) on
+    /// a part of a catch-up: its number, the position after which nothing
+    /// published for the key was handed to the subscriber, and how the part
+    /// ended. Everything the follower handed to the subscriber must have
+    /// been delivered before this is called.
+    ///
+    /// After a part that was done, the subscription joins the live items,
+    /// the ones parked meanwhile first. If more than a few were parked,
+    /// they are handed out as another part first, a few times at most;
+    /// past that the subscriber is told it lagged. A report on a catch-up
+    /// that has ended is ignored.
+    pub fn caught_up(&mut self, id: u64, through: Lsn, how: CaughtUp) {
+        let Some(job) = self.jobs.get_mut(id) else {
+            return;
+        };
+        if !job.running {
+            return;
+        }
+        job.running = false;
+        job.sent = job.sent.max(through);
+        if how != CaughtUp::Done || job.is_ending() {
+            return self.end_catch_up(id, how);
+        }
+        job.sent = job.part_mark;
+        if job.parked.len() <= SPLICE_MAX {
+            return self.splice(id);
+        }
+        if job.parts > MAX_PASSES {
+            job.lagged = true;
+            return self.end_catch_up(id, how);
+        }
+        self.starting.push_back(id);
     }
 
     /// Ends a subscription as [`Engine::drop_subscription`] does, and also
@@ -961,6 +1183,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// [`Outcome::Ended`] and `refusal`. The notices come out in order with
     /// everything else, after what was produced before them. For a driver
     /// that is shutting down.
+    ///
+    /// Subscriptions catching up end too, and their followers are told to
+    /// stop. A follower may still hand its subscriber an item or two before
+    /// it sees that. Those that land after the notice are the driver's to
+    /// drop, as it drops anything for a subscription that has ended.
     pub fn end_subscriptions(&mut self, refusal: Refusal) {
         let gate = self.gate();
         for (key, token, _) in self.subs.drain() {
@@ -974,6 +1201,34 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 },
             });
         }
+        for id in self.jobs.ids() {
+            let Some(job) = self.jobs.remove(id) else {
+                continue;
+            };
+            job.halt();
+            // Counted in `waiting` when they came.
+            for _ in 0..job.unsubscribes {
+                self.held.push_back(Held {
+                    gate,
+                    class: Class::Request,
+                    token: job.token.clone(),
+                    outcome: Outcome::Unsubscribed,
+                });
+            }
+            if job.dropped || job.unsubscribes > 0 {
+                continue;
+            }
+            self.held.push_back(Held {
+                gate,
+                class: Class::Notice,
+                token: job.token,
+                outcome: Outcome::Ended {
+                    key: job.key,
+                    refusal: refusal.clone(),
+                },
+            });
+        }
+        self.starting.clear();
     }
 
     /// The next outcome that may be released, with the token it is for.
@@ -998,6 +1253,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             Class::Request => self.waiting -= 1,
             Class::Push => self.pushes -= 1,
             Class::Notice => {}
+            Class::CatchUp(id) => {
+                self.waiting -= 1;
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.started = true;
+                    self.starting.push_back(id);
+                }
+            }
         }
         Some((held.token, held.outcome))
     }
@@ -1115,7 +1377,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Queues, for each subscriber of `key`, what the application publishes
     /// for the facts just recorded.
     fn publish(&mut self, key: &[u8], position: Position) {
-        if self.subs.get(key).is_none() {
+        if self.subs.get(key).is_none() && !self.jobs.has_key(key) {
             return;
         }
         let facts = std::mem::take(&mut self.facts);
@@ -1129,11 +1391,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.facts = facts;
     }
 
-    /// Queues `body` for every subscriber of `key`. Who gets it is settled
+    /// Queues `body` for every subscriber of `key`, and parks it for every
+    /// subscription to `key` that is catching up. Who gets it is settled
     /// here, at the moment it is produced. A subscriber there is no room for
     /// is told it lagged and removed.
     fn push_to_subscribers(&mut self, key: &[u8], position: Position, body: Bytes) {
         let gate = self.gate();
+        if self.jobs.has_key(key) {
+            let mut over = std::mem::take(&mut self.over);
+            self.jobs.park(
+                key,
+                gate,
+                position,
+                &body,
+                self.cfg.max_parked,
+                self.cfg.max_parked_bytes,
+                &mut over,
+            );
+            for id in over.drain(..) {
+                self.lag_catch_up(id);
+            }
+            self.over = over;
+        }
         let Some(sub) = self.subs.get(key) else {
             return;
         };
@@ -1170,6 +1449,110 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 });
             }
         }
+    }
+
+    fn is_subscribed(&self, token: &T, key: &[u8]) -> bool {
+        self.subs
+            .get(key)
+            .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| t == token))
+    }
+
+    /// A catch-up that more was published for than could be parked lags:
+    /// at once if no follower has a part of it, or once its follower has
+    /// stopped.
+    fn lag_catch_up(&mut self, id: u64) {
+        let Some(job) = self.jobs.get_mut(id) else {
+            return;
+        };
+        if job.running {
+            job.halt();
+        } else {
+            self.end_catch_up(id, CaughtUp::Stopped);
+        }
+    }
+
+    /// Ends a catch-up no follower has a part of, and tells its subscriber
+    /// what it has to hear: nothing if it has gone, `Lagged` if it fell
+    /// behind or its history is gone, and `Unsubscribed` for each
+    /// unsubscribe that waited.
+    fn end_catch_up(&mut self, id: u64, how: CaughtUp) {
+        let Some(job) = self.jobs.remove(id) else {
+            return;
+        };
+        let gate = self.gate();
+        let released = how == CaughtUp::Released;
+        if !job.dropped && (job.lagged || (released && job.unsubscribes == 0)) {
+            // Nothing published after the position was sent. For a history
+            // that is gone, it is the first position the log holds (D48).
+            let lsn = if released {
+                job.sent.max(self.log.first())
+            } else {
+                job.sent
+            };
+            self.stats.lagged += 1;
+            self.held.push_back(Held {
+                gate,
+                class: Class::Notice,
+                token: job.token.clone(),
+                outcome: Outcome::Lagged {
+                    key: job.key.clone(),
+                    position: Position {
+                        partition: self.cfg.partition,
+                        lsn,
+                    },
+                },
+            });
+        }
+        // Counted in `waiting` when they came.
+        for _ in 0..job.unsubscribes {
+            self.held.push_back(Held {
+                gate,
+                class: Class::Request,
+                token: job.token.clone(),
+                outcome: Outcome::Unsubscribed,
+            });
+        }
+    }
+
+    /// Joins a catch-up that has read its history onto the live items: what
+    /// was parked for it goes out first, in order, and from here on it is a
+    /// subscriber like any other. With no room for what was parked, it
+    /// lags instead.
+    fn splice(&mut self, id: u64) {
+        let Some(job) = self.jobs.remove(id) else {
+            return;
+        };
+        if self.pushes + job.parked.len() > self.cfg.max_pushes {
+            self.stats.lagged += 1;
+            self.held.push_back(Held {
+                gate: self.gate(),
+                class: Class::Notice,
+                token: job.token,
+                outcome: Outcome::Lagged {
+                    key: job.key,
+                    position: Position {
+                        partition: self.cfg.partition,
+                        lsn: job.sent,
+                    },
+                },
+            });
+            return;
+        }
+        for parked in job.parked {
+            self.pushes += 1;
+            self.stats.pushes += 1;
+            self.held.push_back(Held {
+                gate: parked.gate,
+                class: Class::Push,
+                token: job.token.clone(),
+                outcome: Outcome::Push {
+                    key: job.key.clone(),
+                    position: parked.position,
+                    body: parked.body,
+                },
+            });
+        }
+        self.subs.add(&job.key, job.token, job.gate);
     }
 
     fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
@@ -1283,7 +1666,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 };
             }
             match h.class {
-                Class::Request => self.waiting += 1,
+                Class::Request | Class::CatchUp(_) => self.waiting += 1,
                 Class::Push => self.pushes += 1,
                 Class::Notice => {}
             }
@@ -1307,6 +1690,36 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 },
             });
         }
+        // So is every subscriber catching up, unless it has asked to
+        // unsubscribe, which is answered instead.
+        for id in self.jobs.ids() {
+            let Some(job) = self.jobs.remove(id) else {
+                continue;
+            };
+            job.halt();
+            for _ in 0..job.unsubscribes {
+                self.waiting += 1;
+                self.held.push_back(Held {
+                    gate: Lsn::ZERO,
+                    class: Class::Request,
+                    token: job.token.clone(),
+                    outcome: Outcome::Unsubscribed,
+                });
+            }
+            if job.dropped || job.unsubscribes > 0 || (!job.started && job.gate > durable) {
+                continue;
+            }
+            self.held.push_back(Held {
+                gate: Lsn::ZERO,
+                class: Class::Notice,
+                token: job.token,
+                outcome: Outcome::Ended {
+                    key: job.key,
+                    refusal: stopped(),
+                },
+            });
+        }
+        self.starting.clear();
         self.building.clear();
         self.flying = None;
         self.commits.clear();
