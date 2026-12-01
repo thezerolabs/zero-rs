@@ -28,11 +28,25 @@ pub struct H1Config {
     /// before it is closed.
     pub idle_timeout: Nanos,
     /// How long output may wait without the connection taking any of it
-    /// before the connection is closed.
+    /// before the connection is closed. What the connection takes buys only
+    /// the time it is worth at [`min_rate`](H1Config::min_rate), and never
+    /// more than this long from when it was taken.
     pub write_timeout: Nanos,
+    /// The slowest a client may take what waits for it, in bytes a second,
+    /// once it has used up the [`write_timeout`](H1Config::write_timeout) it
+    /// starts with: a whole response, a streamed body and a tunnel alike.
+    /// Bytes that the connection takes push the deadline on by the time
+    /// they are worth at this rate, so a client that keeps to it is never
+    /// cut off, and one that takes a byte now and then is cut off about as
+    /// soon as one that takes none (DX11750). Zero asks for no rate: any
+    /// byte then starts the time again.
+    pub min_rate: u32,
     /// The most output, in bytes, that may wait for a streamed body or a
     /// tunnel. When a client reads so slowly that more than this is waiting,
-    /// the exchange is abandoned and the connection closed.
+    /// the exchange is abandoned and the connection closed. The bound holds
+    /// until that output has left, also once the handler has ended the
+    /// stream or the tunnel. A whole response is not counted: the handler
+    /// chose its size and nothing is added to it while it leaves (DX11751).
     pub max_pending_output: usize,
     /// If set, sent as an `alt-svc` header field with every response, which
     /// is how clients learn that HTTP/3 is available. For example
@@ -42,8 +56,8 @@ pub struct H1Config {
 
 impl Default for H1Config {
     /// A 16 KiB head, 64 header fields, 10 seconds for a head, 30 seconds for
-    /// a body, 60 seconds idle, 30 seconds for stalled output, 1 MiB of
-    /// pending output and no `alt-svc`.
+    /// a body, 60 seconds idle, 30 seconds for stalled output, 1 KiB a
+    /// second at the least, 1 MiB of pending output and no `alt-svc`.
     fn default() -> H1Config {
         H1Config {
             max_head_bytes: 16 * 1024,
@@ -52,6 +66,7 @@ impl Default for H1Config {
             body_timeout: 30 * SECOND,
             idle_timeout: 60 * SECOND,
             write_timeout: 30 * SECOND,
+            min_rate: 1024,
             max_pending_output: 1024 * 1024,
             alt_svc: None,
         }

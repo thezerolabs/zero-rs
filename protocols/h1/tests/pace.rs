@@ -2,10 +2,10 @@
 
 mod support;
 
-use support::{Harness, SECOND};
+use support::{DATE, Harness, SECOND, ok};
 use zero_rs_h1::H1Config;
 use zr_core::Nanos;
-use zr_gateway::{Budget, Carrier, Connection, StreamId};
+use zr_gateway::{Budget, Carrier, Connection, Read, StreamId};
 
 /// Plays a client that takes `bytes` of what the server has sent every
 /// `gap`, and a driver that calls the carrier whenever it asks to be called,
@@ -124,4 +124,96 @@ fn a_client_that_takes_a_byte_of_a_tunnel_now_and_then_is_given_up_within_twice_
     h.drive();
     a_byte_now_and_then_is_given_up(&mut h, before);
     assert_eq!(h.script().closed, vec![1]);
+}
+
+/// A carrier that asks for sixteen bytes a second, after its client has
+/// asked for a response of 2,000 bytes on a connection with room for
+/// sixteen bytes of it.
+fn owed_a_response() -> Harness {
+    let mut h = Harness::with(H1Config {
+        min_rate: 16,
+        ..H1Config::default()
+    });
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /big?n=2000 HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    h.client.set_window(16);
+    h.drive();
+    assert!(!h.carrier.is_done());
+    h
+}
+
+#[test]
+fn a_client_that_takes_its_response_at_the_minimum_rate_is_not_given_up() {
+    let mut h = owed_a_response();
+    let grace = H1Config::default().write_timeout;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n{DATE}content-length: 2000\r\n\r\n"
+    );
+    let expected = [head.as_bytes(), &[b'x'; 2000]].concat();
+    let started = h.now;
+    let mut response = Vec::new();
+    let mut piece = [0u8; 16];
+    // Sixteen bytes a second, for longer than three times the time stalled
+    // output is given.
+    while response.len() < expected.len() {
+        h.now += SECOND;
+        let read = h.client.read(StreamId::SINGLE, &mut piece);
+        let Ok(Read::Data(n)) = read else {
+            panic!("nothing to take after {} bytes", response.len());
+        };
+        response.extend_from_slice(&piece[..n]);
+        h.drive();
+        assert!(!h.carrier.is_done());
+    }
+    assert!(h.now > started + 3 * grace);
+    assert!(response == expected);
+    // The wait for the next request has run since the last of the response
+    // left the carrier, a second before the client took it.
+    let idle = H1Config::default().idle_timeout;
+    assert_eq!(h.carrier.next_timeout(), Some(h.now - SECOND + idle));
+    h.client.set_window(64 * 1024);
+    assert_eq!(
+        h.roundtrip("GET /hello HTTP/1.1\r\nHost: h\r\n\r\n"),
+        ok("hello")
+    );
+}
+
+#[test]
+fn a_client_that_takes_its_response_at_half_the_minimum_rate_is_given_up_after_about_twice_the_time_for_stalled_output()
+ {
+    let mut h = owed_a_response();
+    let grace = H1Config::default().write_timeout;
+    let started = h.now;
+    // Every two seconds it takes what is worth one.
+    trickle(&mut h, 16, 2 * SECOND, started + 4 * grace);
+    assert!(h.carrier.is_done());
+    assert!(h.now > started + 2 * grace - 5 * SECOND);
+    assert!(h.now <= started + 2 * grace);
+    assert!(h.abandoned_for("client is not reading"));
+}
+
+#[test]
+fn with_no_minimum_rate_any_byte_starts_the_time_for_stalled_output_again() {
+    let mut h = Harness::with(H1Config {
+        min_rate: 0,
+        ..H1Config::default()
+    });
+    h.client.write_all(
+        StreamId::SINGLE,
+        b"GET /big?n=100000 HTTP/1.1\r\nHost: h\r\n\r\n",
+    );
+    h.client.set_window(16);
+    h.drive();
+    let grace = H1Config::default().write_timeout;
+    let started = h.now;
+    trickle(&mut h, 1, grace - SECOND, started + 4 * grace);
+    assert!(!h.carrier.is_done());
+    // Once it takes nothing for the whole time, it is given up as before.
+    let stalled = h.now;
+    trickle(&mut h, 1, 2 * grace, stalled + 4 * grace);
+    assert!(h.carrier.is_done());
+    assert!(h.now <= stalled + grace);
+    assert!(h.abandoned_for("client is not reading"));
 }

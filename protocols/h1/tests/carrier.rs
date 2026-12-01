@@ -572,7 +572,11 @@ fn an_idle_connection_is_closed_after_the_idle_timeout() {
 
 #[test]
 fn the_idle_wait_starts_when_the_response_has_left() {
-    let mut h = Harness::new();
+    // The slowest client that is served takes fifty bytes a second.
+    let mut h = Harness::with(H1Config {
+        min_rate: 50,
+        ..H1Config::default()
+    });
     h.client.write_all(
         StreamId::SINGLE,
         b"GET /big?n=5000 HTTP/1.1\r\nHost: h\r\n\r\n",
@@ -852,7 +856,11 @@ fn a_whole_response_is_not_counted_against_the_bound_on_pending_output() {
 
 #[test]
 fn output_that_stalls_closes_the_connection() {
-    let mut h = Harness::new();
+    // At fifty bytes a second, a thousand bytes are worth twenty seconds.
+    let mut h = Harness::with(H1Config {
+        min_rate: 50,
+        ..H1Config::default()
+    });
     h.client.write_all(
         StreamId::SINGLE,
         b"GET /big?n=5000 HTTP/1.1\r\nHost: h\r\n\r\n",

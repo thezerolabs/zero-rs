@@ -26,9 +26,16 @@
 //!   503 or 505 and the connection is closed after the response.
 //! * Every buffer is bounded and every wait has a deadline. A client that
 //!   stops reading a streamed body or a tunnel is cut off once
-//!   [`H1Config::max_pending_output`] bytes are waiting, and any unsent
-//!   output that makes no progress for [`H1Config::write_timeout`] closes the
-//!   connection.
+//!   [`H1Config::max_pending_output`] bytes are waiting, whether or not the
+//!   handler has ended the stream or the tunnel since. A whole response is
+//!   not counted against that bound: the handler chose its size.
+//! * Output that waits is held to a minimum rate, in every phase and for a
+//!   whole response too. It is given [`H1Config::write_timeout`], and what
+//!   the connection takes buys only the time it is worth at
+//!   [`H1Config::min_rate`]. A client that keeps to the rate is never cut
+//!   off; one that takes nothing, or a byte now and then, has its
+//!   connection closed. The wait for the next request starts only once the
+//!   last response has left.
 //! * What a connection holds when the carrier returns, the part of a request
 //!   body that has arrived and output the client has not taken, is charged
 //!   to the server's budget that [`Dispatch`](zr_gateway::Dispatch) gives.

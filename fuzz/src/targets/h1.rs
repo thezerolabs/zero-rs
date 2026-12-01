@@ -93,6 +93,7 @@ fn config(input: &mut Input<'_>, small: bool) -> H1Config {
         write_timeout: 3 * SECOND,
         max_pending_output: 64 + usize::from(input.u16()),
         alt_svc: Some(String::from("h3=\":443\"; ma=60")),
+        ..H1Config::default()
     }
 }
 

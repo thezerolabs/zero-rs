@@ -5,7 +5,9 @@ use std::io::Write as _;
 
 use bytes::{Buf, Bytes, BytesMut};
 use zr_core::Nanos;
-use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Read, StreamId};
+use zr_gateway::{
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamId,
+};
 use zr_http::{Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, reason};
 
 use crate::config::H1Config;
@@ -122,8 +124,15 @@ pub struct H1Carrier<H: HttpHandler> {
     head_started: bool,
     /// When the head, the body or the idle wait runs out.
     deadline: Option<Nanos>,
-    /// When unsent output is given up on.
-    stall: Option<Nanos>,
+    /// When unsent output is given up on, kept while any waits: what the
+    /// connection takes moves it on only by the time those bytes are worth
+    /// at the minimum rate (DX11750).
+    stall: Option<Pace>,
+    /// What waits in `out` was queued for a streamed body or a tunnel, and
+    /// so is counted against the bound on pending output. It stays so once
+    /// the handler has ended the stream or the tunnel, until all of it has
+    /// left (DX11751).
+    bounded: bool,
     scratch: Vec<HttpOut>,
     /// The last `Date` value formatted, and the second it is for.
     date: Option<(u64, [u8; DATE_LEN])>,
@@ -155,6 +164,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             head_started: false,
             deadline: None,
             stall: None,
+            bounded: false,
             scratch: Vec::new(),
             date: None,
             charge: Charge::new(),
@@ -194,8 +204,7 @@ impl<H: HttpHandler> H1Carrier<H> {
                 self.abandon(conn, gateway, b"write failed");
                 return;
             }
-            let bounded = matches!(self.phase, Phase::Streaming | Phase::Tunnel);
-            if bounded && self.pending > self.config.max_pending_output {
+            if self.bounded && self.pending > self.config.max_pending_output {
                 self.abandon(conn, gateway, b"client is not reading");
                 return;
             }
@@ -722,6 +731,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.exchange.chunked = chunked;
         self.exchange.bodiless = bodiless;
         self.phase = Phase::Streaming;
+        self.bounded = true;
         self.send_piece(body);
     }
 
@@ -766,6 +776,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.queue(head.into());
         self.exchange.close = true;
         self.phase = Phase::Tunnel;
+        self.bounded = true;
     }
 
     /// Queues a response of the carrier's own, for a request it turns down,
@@ -853,7 +864,7 @@ impl<H: HttpHandler> H1Carrier<H> {
     /// Writes as much queued output as the connection takes. Returns false
     /// if the connection failed.
     fn flush(&mut self, conn: &mut dyn Connection, now: Nanos) -> bool {
-        let mut progress = false;
+        let mut taken = 0;
         while !self.write_blocked {
             let Some(front) = self.out.front_mut() else {
                 break;
@@ -862,7 +873,7 @@ impl<H: HttpHandler> H1Carrier<H> {
                 Ok(n) => {
                     let n = n.min(front.len());
                     self.pending -= n;
-                    progress |= n > 0;
+                    taken += n;
                     if n == front.len() {
                         self.out.pop_front();
                     } else {
@@ -873,17 +884,32 @@ impl<H: HttpHandler> H1Carrier<H> {
                 Err(_) => return false,
             }
         }
+        self.note_output(taken, now);
+        true
+    }
+
+    /// Keeps the deadline for stalled output in step with the queue, of
+    /// which the connection has just taken `taken` bytes.
+    fn note_output(&mut self, taken: usize, now: Nanos) {
         if self.out.is_empty() {
+            if !matches!(self.phase, Phase::Streaming | Phase::Tunnel) {
+                self.bounded = false;
+            }
             let was_waiting = self.stall.take().is_some();
             if was_waiting && self.phase == Phase::Head && !self.head_started {
                 // The wait for the next request starts when the last
                 // response has left, however long the client took over it.
                 self.deadline = Some(now.saturating_add(self.config.idle_timeout));
             }
-        } else if progress || self.stall.is_none() {
-            self.stall = Some(now.saturating_add(self.config.write_timeout));
+            return;
         }
-        true
+        let grace = self.config.write_timeout;
+        match &mut self.stall {
+            // Bytes taken once the time has run out buy no more of it.
+            Some(pace) if pace.expired(now) => {}
+            Some(pace) => pace.moved(now, taken, self.config.min_rate, grace),
+            None => self.stall = Some(Pace::start(now, grace)),
+        }
     }
 
     /// Acts on the deadlines that have passed.
@@ -895,7 +921,7 @@ impl<H: HttpHandler> H1Carrier<H> {
             self.abandon(conn, gateway, b"write failed");
             return;
         }
-        if self.stall.is_some_and(|at| at <= now) {
+        if self.stall.is_some_and(|pace| pace.expired(now)) {
             self.abandon(conn, gateway, b"client is not reading");
             return;
         }
@@ -949,6 +975,7 @@ impl<H: HttpHandler> H1Carrier<H> {
         self.incoming = None;
         self.deadline = None;
         self.stall = None;
+        self.bounded = false;
         self.charge.shrink(0);
     }
 }
@@ -1017,7 +1044,8 @@ impl<H: HttpHandler> Carrier for H1Carrier<H> {
             // Ask to be driven at once, to learn the time.
             return Some(0);
         }
-        [self.deadline, self.stall, self.handler.next_timeout()]
+        let stall = self.stall.map(|pace| pace.deadline());
+        [self.deadline, stall, self.handler.next_timeout()]
             .into_iter()
             .flatten()
             .min()
