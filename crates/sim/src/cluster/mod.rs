@@ -223,6 +223,17 @@ pub struct ClusterPlan {
     /// and one that released its log behind a snapshot it can no longer
     /// read and does not ask a peer for what it lacks (DX16021).
     pub damage_snapshot: (u64, u64),
+    /// The faults of each damaged replica's disk for a run
+    /// ([`run_cluster`], [`run_served`]), in place of the group's
+    /// ([`ClusterConfig::disk`]), from the first step until the faults
+    /// stop; a disk that filled up is given room then. `None` leaves every
+    /// disk the group's faults.
+    ///
+    /// It is how a run gives the disks of at most f replicas what a group
+    /// is not expected to survive on a majority of its disks: calls that
+    /// fail, a disk that is full, bits that rot, and writes reported
+    /// durable that are lost or misdirected (DX16022).
+    pub damaged_disk: Option<Faults>,
     /// How long the group may take to settle once the faults stop.
     pub settle_within: Nanos,
 }
@@ -252,6 +263,7 @@ impl ClusterPlan {
             away_for: (300 * MS, 1_500 * MS),
             corrupt_chunk: (0, 1),
             damage_snapshot: (0, 1),
+            damaged_disk: None,
             settle_within: 30_000 * MS,
         }
     }
@@ -356,6 +368,14 @@ pub struct ClusterReport {
     pub chunks_damaged: u64,
     /// Snapshot files damaged where they lay on a disk.
     pub snapshots_damaged: u64,
+    /// How often the disks themselves damaged what they held or had
+    /// reported durable: [`SimStats::damage`](zr_io::SimStats::damage) of
+    /// every replica's disk, added up.
+    pub disk_damage: u64,
+    /// Calls the disks refused other than a write or a sync of a file: a
+    /// read, a directory sync, a creation, a rename, a removal or a resize
+    /// that failed, and a call that found the disk full.
+    pub disk_refusals: u64,
     /// Transfers started again or given up.
     pub transfers_restarted: u64,
     /// Disks lost whole.
@@ -426,6 +446,9 @@ struct Node {
     clock_base: (Nanos, i128),
     drift_ppm: i64,
     damaged: bool,
+    /// Whether its disk was given faults of its own for a run
+    /// ([`ClusterPlan::damaged_disk`]).
+    own_disk_faults: bool,
     /// What earlier starts counted.
     counted: Counters,
     starts: u64,
@@ -513,6 +536,7 @@ impl ClusterWorld {
                     clock_base: (0, i128::from(rng.below(cfg.max_offset + 1))),
                     drift_ppm: rng.range(0, 2 * drift as u64) as i64 - drift,
                     damaged: false,
+                    own_disk_faults: false,
                     counted: Counters::default(),
                     starts: 0,
                     files: SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string()),
@@ -650,6 +674,17 @@ impl ClusterWorld {
                 s.failed_writes + s.failed_syncs
             })
             .sum();
+        for node in &self.nodes {
+            let s = node.disk.stats();
+            r.disk_damage += s.damage();
+            r.disk_refusals += s.failed_reads
+                + s.failed_dir_syncs
+                + s.failed_creates
+                + s.failed_renames
+                + s.failed_removes
+                + s.failed_set_lens
+                + s.no_room;
+        }
         r.writes[0] = self.next_op - 1;
         r.writes[1] = self.history.writes.len() as u64;
         r.writes[2] = self
@@ -1450,6 +1485,14 @@ impl ClusterWorld {
             self.nodes[i].disk.fail_next_syncs_in(CLUSTER_LOG_DIR, 0);
             self.nodes[i].disk.fail_next_writes_in(CLUSTER_META_DIR, 0);
             self.nodes[i].disk.fail_next_syncs_in(CLUSTER_META_DIR, 0);
+            if self.nodes[i].own_disk_faults {
+                // The disk of a damaged replica goes back to the group's
+                // faults, with room if it had filled up. What it did to
+                // its files stays done.
+                self.nodes[i].own_disk_faults = false;
+                self.nodes[i].disk.set_faults(self.cfg.disk.clone());
+                self.nodes[i].disk.set_room(None);
+            }
             if self.nodes[i].stalled_until.is_some() {
                 self.wake(i);
             }
@@ -2125,7 +2168,13 @@ fn run_group(
         None if world.rng.chance(3, 4) => f,
         None => world.rng.below(f as u64 + 1) as usize,
     };
-    world.mark_damaged(damaged);
+    let marked = world.mark_damaged(damaged);
+    if let Some(faults) = &plan.damaged_disk {
+        for i in marked {
+            world.nodes[i].own_disk_faults = true;
+            world.nodes[i].disk.set_faults(faults.clone());
+        }
+    }
     let mut partition_until = None;
     world.damage_chunks = plan.corrupt_chunk;
     for _ in 0..plan.steps {
