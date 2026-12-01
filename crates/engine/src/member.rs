@@ -1,0 +1,429 @@
+//! One replica of a partition's replication group, with the engine it runs
+//! while it is the primary.
+//!
+//! The engine applies facts before its log append completes (D38), and an
+//! application cannot undo what it applied (D13), so the state of an engine
+//! whose batches a view change cuts off cannot be trusted. A member keeps
+//! the two apart (DX0539):
+//!
+//! - a standby copy of the partition, fed only by committed batches, which
+//!   its driver keeps beside it as it keeps the snapshot copy of a single
+//!   node ([`Replica`](crate::Replica) in this crate), and which snapshots,
+//!   views and sinks follow;
+//! - an engine, built from that copy when the replica is the primary of its
+//!   view and everything in its log is committed, which decides commands and
+//!   appends them through a [`ReplicatedLog`]. It lasts one view: when the
+//!   replica leaves the view, or stops, the member stops the engine, takes
+//!   what it still had to say and drops it (DX0540).
+//!
+//! A [`Member`] does no I/O. Its driver calls the replica, then
+//! [`Member::after`] with what the replica asked for, then carries that
+//! out; [`Member::wants_core`] says when to hand it a copy of the standby
+//! to build the engine from.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use bytes::Bytes;
+use zr_cluster::{Feed, OpenReader, Output, ReadPoint, Replica, Role, replicated};
+use zr_core::{App, Hooks, IdemKey, Lsn, Nanos, Records, Refusal, RefusalCode, Timestamp};
+
+use crate::engine::{Caller, Engine, EngineConfig, Outcome};
+use crate::error::EngineError;
+use crate::part::Core;
+
+/// How long a client is asked to wait before it tries a primary that is
+/// still taking over its partition again.
+const TAKING_OVER_MS: u32 = 5;
+
+/// What a member has done since it was made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberStats {
+    /// Engines built.
+    pub promotions: u64,
+    /// Engines stopped and dropped because the replica left its view.
+    pub step_downs: u64,
+    /// Engines stopped and dropped because the replica stopped.
+    pub stops: u64,
+    /// Requests that an engine held and refused `NotLeader` as it stepped
+    /// down.
+    pub refused_at_step_down: u64,
+    /// Requests refused because the member had no engine.
+    pub refused_without_engine: u64,
+    /// Queries passed to the engine once their read barrier passed.
+    pub queries_read: u64,
+    /// Queries refused because their read barrier failed.
+    pub queries_failed: u64,
+}
+
+/// A query waiting for its read barrier.
+struct Waiting<A: App, T> {
+    token: T,
+    key: Vec<u8>,
+    principal: Vec<u8>,
+    tenant: Vec<u8>,
+    after: Option<Lsn>,
+    query: A::Query,
+}
+
+struct Seat<A: App, T, H: Hooks<A>> {
+    engine: Engine<A, T, H>,
+    feed: Feed,
+    view: u64,
+}
+
+/// One replica of a partition's replication group, and the engine it runs
+/// while it is the primary of its view.
+pub struct Member<A: App, T: Clone + PartialEq, H: Hooks<A> = ()> {
+    cfg: EngineConfig,
+    point: ReadPoint,
+    open: OpenReader,
+    seat: Option<Seat<A, T, H>>,
+    /// Queries waiting for their read barrier, by read id. The replica
+    /// bounds them: it refuses a read when it holds too many.
+    queries: BTreeMap<u64, Waiting<A, T>>,
+    next_read: u64,
+    /// Answers the member gave itself, and what an engine still had to say
+    /// when it was dropped.
+    answers: VecDeque<(T, Outcome<A>)>,
+    /// What a request is refused with while there is no engine.
+    refusal: Refusal,
+    now: Timestamp,
+    stats: MemberStats,
+    _app: std::marker::PhantomData<A>,
+}
+
+impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
+    /// A member with no engine yet. `point` is the read point of its
+    /// replica's log, and `open` opens a reader of the replica's store:
+    /// the engine reads its log through those, as the standby does.
+    pub fn new(cfg: EngineConfig, point: ReadPoint, open: OpenReader) -> Member<A, T, H> {
+        Member {
+            cfg,
+            point,
+            open,
+            seat: None,
+            queries: BTreeMap::new(),
+            next_read: 1,
+            answers: VecDeque::new(),
+            refusal: Refusal::not_leader(None, "the replica has not joined its group yet"),
+            now: Timestamp::default(),
+            stats: MemberStats::default(),
+            _app: std::marker::PhantomData,
+        }
+    }
+
+    /// The read point of the replica's log, shared with every reader of it.
+    pub fn point(&self) -> &ReadPoint {
+        &self.point
+    }
+
+    /// The engine, while the replica is the primary and has one.
+    pub fn engine(&self) -> Option<&Engine<A, T, H>> {
+        self.seat.as_ref().map(|seat| &seat.engine)
+    }
+
+    /// The engine, for the driver: to hand out its catch-ups and hear back
+    /// from them, and to look at its stats.
+    pub fn engine_mut(&mut self) -> Option<&mut Engine<A, T, H>> {
+        self.seat.as_mut().map(|seat| &mut seat.engine)
+    }
+
+    /// What the member has done.
+    pub fn stats(&self) -> &MemberStats {
+        &self.stats
+    }
+
+    /// Gives the member the time, for the engine's records and timers.
+    pub fn set_time(&mut self, now: Timestamp) {
+        if now > self.now {
+            self.now = now;
+        }
+        if let Some(seat) = self.seat.as_mut() {
+            seat.engine.set_time(now);
+        }
+    }
+
+    /// Brings the member in line with its replica after any call into it,
+    /// before the driver carries out `out`. The read point moves; a batch a
+    /// reader found damaged is read back; the queries whose barrier passed
+    /// go to the engine, and those whose barrier failed are refused; if the
+    /// replica left the view the engine was built in, or stopped, the engine
+    /// is stopped and dropped. Otherwise what the group committed completes
+    /// the engine's append, the engine ticks, and the batch it built goes to
+    /// the replica, which `written` sees first with the position of its
+    /// first record.
+    pub fn after(
+        &mut self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        written: &mut dyn FnMut(Lsn, &Records),
+    ) {
+        self.refusal = refusal_of(replica);
+        self.point.set(replica.readable());
+        if let Some(lsn) = self.point.take_suspect() {
+            replica.suspect(lsn, out);
+        }
+        let in_view = self
+            .seat
+            .as_ref()
+            .is_some_and(|seat| replica.role() == Role::Primary && replica.view() == seat.view);
+        if self.seat.is_some() && !in_view {
+            self.leave(replica);
+        }
+        self.reads(out);
+        if let Some(seat) = self.seat.as_mut() {
+            seat.feed.settle(replica);
+            seat.engine.tick();
+            seat.feed.submit(replica, out, written);
+        }
+    }
+
+    /// Where the engine is to be built from, when the replica is ready for
+    /// one: it is the primary, everything in its log is committed and can be
+    /// read, and it has no engine. The driver then calls
+    /// [`Member::promote`] with a copy of the standby that has applied up
+    /// to this position, or a copy from before it that the log reaches back
+    /// to.
+    pub fn wants_core(&self, replica: &Replica) -> Option<Lsn> {
+        let head = replica.head();
+        (self.seat.is_none()
+            && replica.role() == Role::Primary
+            && replica.commit() == head
+            && replica.readable() == head)
+            .then_some(head)
+    }
+
+    /// Builds the engine from `core`, a copy of the partition no further
+    /// than [`Member::wants_core`] says, and the log from there to the
+    /// replica's head. Returns whether it did: not if the replica is no
+    /// longer ready for one. Fails as [`Engine::from_core`] does, for
+    /// example while a batch of the log is damaged and being repaired; the
+    /// driver tries again later.
+    pub fn promote(
+        &mut self,
+        replica: &Replica,
+        core: Core<A>,
+        hooks: H,
+    ) -> Result<bool, EngineError> {
+        let Some(head) = self.wants_core(replica) else {
+            return Ok(false);
+        };
+        self.point.set(replica.readable());
+        let (log, feed) = replicated(
+            head,
+            self.point.clone(),
+            self.open.clone(),
+            replica.config().max_batch_bytes,
+        );
+        let mut engine = Engine::from_core(core, hooks, Box::new(log), self.cfg.clone())?;
+        engine.set_time(self.now);
+        self.seat = Some(Seat {
+            engine,
+            feed,
+            view: replica.view(),
+        });
+        self.stats.promotions += 1;
+        Ok(true)
+    }
+
+    /// Stops and drops the engine: the replica left the view it was built
+    /// in, or stopped.
+    fn leave(&mut self, replica: &Replica) {
+        let Some(mut seat) = self.seat.take() else {
+            return;
+        };
+        // What the group committed while this replica was the primary is
+        // durable, and what rests on it is released.
+        seat.feed.settle(replica);
+        let stopped = replica.role() == Role::Stopped;
+        if stopped {
+            seat.feed.stop();
+        } else {
+            seat.feed.step_down(replica.view(), replica.leader());
+        }
+        seat.engine.tick();
+        if stopped {
+            seat.engine
+                .halt("the replica stopped after a write or a sync failed");
+            self.stats.stops += 1;
+        } else {
+            seat.engine.step_down(replica.leader());
+            self.stats.step_downs += 1;
+        }
+        while let Some((token, outcome)) = seat.engine.next_outcome() {
+            if outcome.is_answer()
+                && outcome
+                    .refusal()
+                    .is_some_and(|r| r.code == RefusalCode::NotLeader)
+            {
+                self.stats.refused_at_step_down += 1;
+            }
+            self.answers.push_back((token, outcome));
+        }
+    }
+
+    /// Takes the outcomes of the member's own reads out of `out`.
+    fn reads(&mut self, out: &mut Vec<Output>) {
+        if self.queries.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(out.len());
+        for o in out.drain(..) {
+            match o {
+                Output::ReadReady { id, .. } if self.queries.contains_key(&id) => {
+                    let Some(w) = self.queries.remove(&id) else {
+                        continue;
+                    };
+                    match self.seat.as_mut() {
+                        Some(seat) => {
+                            self.stats.queries_read += 1;
+                            let caller = Caller {
+                                key: &w.key,
+                                principal: &w.principal,
+                                tenant: &w.tenant,
+                            };
+                            seat.engine.query(w.token, &caller, w.after, &w.query);
+                        }
+                        None => {
+                            self.stats.queries_failed += 1;
+                            let refusal = self.refusal.clone();
+                            self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                        }
+                    }
+                }
+                Output::ReadFailed { id, refusal } if self.queries.contains_key(&id) => {
+                    if let Some(w) = self.queries.remove(&id) {
+                        self.stats.queries_failed += 1;
+                        self.answers.push_back((w.token, Outcome::Refused(refusal)));
+                    }
+                }
+                other => kept.push(other),
+            }
+        }
+        *out = kept;
+    }
+
+    fn refuse(&mut self, token: T) {
+        self.stats.refused_without_engine += 1;
+        let refusal = self.refusal.clone();
+        self.answers.push_back((token, Outcome::Refused(refusal)));
+    }
+
+    /// Decides a command, if the replica is the primary and its engine is
+    /// up; refuses it otherwise.
+    pub fn command(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+    ) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.command(token, caller, idem, command),
+            None => self.refuse(token),
+        }
+    }
+
+    /// Answers a query once a round of the replica's heartbeats shows it is
+    /// still the primary, so that a primary the group has left behind never
+    /// answers from what it holds (DX0541). `now` is the replica's clock.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a query and the replica it waits on"
+    )]
+    pub fn query(
+        &mut self,
+        replica: &mut Replica,
+        now: Nanos,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        query: A::Query,
+        out: &mut Vec<Output>,
+    ) {
+        if self.seat.is_none() {
+            return self.refuse(token);
+        }
+        let id = self.next_read;
+        self.next_read += 1;
+        match replica.read(now, id, out) {
+            Ok(()) => {
+                self.queries.insert(
+                    id,
+                    Waiting {
+                        token,
+                        key: caller.key.to_vec(),
+                        principal: caller.principal.to_vec(),
+                        tenant: caller.tenant.to_vec(),
+                        after,
+                        query,
+                    },
+                );
+                // The barrier can pass at once: a group of one replica has
+                // no one else to ask.
+                self.reads(out);
+            }
+            Err(refusal) => self.answers.push_back((token, Outcome::Refused(refusal))),
+        }
+    }
+
+    /// Passes a signal to the engine, or refuses it.
+    pub fn signal(&mut self, token: T, key: &[u8], payload: Bytes) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.signal(token, key, payload),
+            None => self.refuse(token),
+        }
+    }
+
+    /// Subscribes to `key` on the engine, or refuses.
+    pub fn subscribe(&mut self, token: T, key: &[u8]) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.subscribe(token, key),
+            None => self.refuse(token),
+        }
+    }
+
+    /// Subscribes to `key` from the item after position `after`, as a
+    /// subscriber does that resumes after its primary stepped down, or
+    /// refuses.
+    pub fn subscribe_after(&mut self, token: T, key: &[u8], after: Lsn) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.subscribe_after(token, key, after),
+            None => self.refuse(token),
+        }
+    }
+
+    /// Ends a subscription on the engine, or refuses: a subscription on an
+    /// engine that is gone has already been told it ended.
+    pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
+        match self.seat.as_mut() {
+            Some(seat) => seat.engine.unsubscribe(token, key),
+            None => self.refuse(token),
+        }
+    }
+
+    /// The next outcome to deliver: the member's own answers first, then
+    /// the engine's.
+    pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
+        if let Some(o) = self.answers.pop_front() {
+            return Some(o);
+        }
+        self.seat.as_mut()?.engine.next_outcome()
+    }
+}
+
+/// What a request is refused with while a replica has no engine.
+fn refusal_of(replica: &Replica) -> Refusal {
+    match replica.role() {
+        Role::Primary => {
+            let mut r = Refusal::overloaded(TAKING_OVER_MS);
+            r.detail = "the primary is still taking over the partition".into();
+            r
+        }
+        Role::Stopped => Refusal::new(RefusalCode::Stopped, "the replica has stopped"),
+        Role::Backup => Refusal::not_leader(replica.leader(), "this replica is a backup"),
+        Role::ViewChange | Role::Recovering => {
+            Refusal::not_leader(None, "the group is choosing a primary")
+        }
+    }
+}

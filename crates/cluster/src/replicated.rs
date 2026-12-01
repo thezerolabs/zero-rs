@@ -1,0 +1,436 @@
+//! The log an engine writes through when its partition is replicated.
+//!
+//! The engine appends to a [`ReplicatedLog`] as it would to its own log. The
+//! thread that drives the replica takes each batch from the other end, the
+//! [`Feed`], gives it to the replica, which writes it and sends it to the
+//! peers at once, and reports the append done once the group has committed
+//! it. When the replica leaves the view, the append in flight fails with
+//! [`LogError::SteppedDown`], and so does every later one.
+//!
+//! Everything that reads the log, the engine's replay and its followers,
+//! reads the replica's own store through a [`Bounded`] reader, which stops at
+//! the replica's [`ReadPoint`]: the log can hold batches past the commit
+//! point that a view change truncates, and nothing may read those (DX0538).
+//! A batch below the point that reads back damaged is being repaired, or is
+//! about to be: the reader reads nothing from it until it is whole again,
+//! and tells the replica's driver, which has the replica read it back
+//! ([`Replica::suspect`]).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use zr_core::{Log, LogError, LogReader, Lsn, Records, RefusalCode};
+use zr_wal::batch::BATCH_HEADER;
+
+use crate::replica::{Output, Replica};
+
+/// How far the log of one replica may be read, and where it starts: shared
+/// between the thread that drives the replica and every reader of its log.
+#[derive(Clone, Debug)]
+pub struct ReadPoint(Arc<Points>);
+
+#[derive(Debug)]
+struct Points {
+    readable: AtomicU64,
+    first: AtomicU64,
+    release: AtomicU64,
+    /// A position a reader found damaged, 0 for none.
+    suspect: AtomicU64,
+}
+
+impl Default for ReadPoint {
+    fn default() -> ReadPoint {
+        ReadPoint::new()
+    }
+}
+
+impl ReadPoint {
+    /// A log that can be read nowhere yet and starts at position 1.
+    pub fn new() -> ReadPoint {
+        ReadPoint(Arc::new(Points {
+            readable: AtomicU64::new(0),
+            first: AtomicU64::new(1),
+            release: AtomicU64::new(0),
+            suspect: AtomicU64::new(0),
+        }))
+    }
+
+    /// Moves the point to `lsn`, the replica's [`Replica::readable`]. It
+    /// never moves back.
+    pub fn set(&self, lsn: Lsn) {
+        self.0.readable.fetch_max(lsn.0, Ordering::Release);
+    }
+
+    /// The last position that may be read.
+    pub fn get(&self) -> Lsn {
+        Lsn(self.0.readable.load(Ordering::Acquire))
+    }
+
+    /// The first position the store still holds.
+    pub fn first(&self) -> Lsn {
+        Lsn(self.0.first.load(Ordering::Acquire))
+    }
+
+    /// Records that the store now starts at `lsn`.
+    pub fn set_first(&self, lsn: Lsn) {
+        self.0.first.fetch_max(lsn.0, Ordering::Release);
+    }
+
+    /// The position before which every reader has asked for the log to be
+    /// released. Nothing is released by asking: the replica's driver decides.
+    pub fn release_wanted(&self) -> Lsn {
+        Lsn(self.0.release.load(Ordering::Acquire))
+    }
+
+    fn want_release(&self, lsn: Lsn) {
+        self.0.release.fetch_max(lsn.0, Ordering::AcqRel);
+    }
+
+    /// Takes the position a reader last found damaged, if one did since the
+    /// last call.
+    pub fn take_suspect(&self) -> Option<Lsn> {
+        match self.0.suspect.swap(0, Ordering::AcqRel) {
+            0 => None,
+            lsn => Some(Lsn(lsn)),
+        }
+    }
+
+    fn suspect(&self, lsn: Lsn) {
+        self.0.suspect.store(lsn.0.max(1), Ordering::Release);
+    }
+}
+
+/// Opens a reader of a replica's own store, which reads whatever the store
+/// holds, as far as it is written.
+pub type OpenReader = Arc<dyn Fn() -> Result<Box<dyn LogReader>, LogError> + Send + Sync>;
+
+/// A reader of a replica's store that stops at its [`ReadPoint`].
+pub struct Bounded {
+    inner: Box<dyn LogReader>,
+    point: ReadPoint,
+}
+
+impl Bounded {
+    /// Bounds `inner` by `point`.
+    pub fn new(inner: Box<dyn LogReader>, point: ReadPoint) -> Bounded {
+        Bounded { inner, point }
+    }
+}
+
+impl LogReader for Bounded {
+    fn last(&self) -> Lsn {
+        self.inner.last().min(self.point.get())
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let upto = self.last();
+        if from > upto || max == 0 {
+            return Ok(from);
+        }
+        let room = usize::try_from(upto.0 - from.0 + 1).unwrap_or(usize::MAX);
+        let mut next = from;
+        let mut refused = false;
+        let read = self.inner.read(from, max.min(room), &mut |lsn, payload| {
+            if lsn > upto {
+                return Ok(());
+            }
+            match visit(lsn, payload) {
+                Ok(()) => {
+                    next = lsn.next();
+                    Ok(())
+                }
+                Err(e) => {
+                    refused = true;
+                    Err(e)
+                }
+            }
+        });
+        match read {
+            Ok(after) => Ok(after.min(upto.next())),
+            // The store found a batch damaged that the replica holds whole
+            // and committed: a copy on its way to being repaired, or damage
+            // the replica has yet to find. What was read before it stands.
+            Err(LogError::Corrupt { lsn, .. }) if !refused => {
+                self.point.suspect(lsn.max(next));
+                Ok(next)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records the wish. The store keeps everything until the replica's
+    /// driver releases it.
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.point.want_release(lsn);
+        Ok(())
+    }
+}
+
+/// Why a [`ReplicatedLog`] takes no more appends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum End {
+    SteppedDown { view: u64, leader: Option<u16> },
+    Stopped,
+}
+
+impl End {
+    fn error(self) -> LogError {
+        match self {
+            End::SteppedDown { view, leader } => LogError::SteppedDown { view, leader },
+            End::Stopped => LogError::Stopped,
+        }
+    }
+}
+
+struct Cell {
+    end: Option<End>,
+    /// The batch the engine asked to append, not yet given to the replica.
+    pending: Records,
+    has_pending: bool,
+    /// The last position and chain hash of the batch the replica has.
+    flying: Option<(Lsn, u64)>,
+    done: Option<Result<Lsn, LogError>>,
+    /// The last position the group has committed for this log.
+    durable: Lsn,
+}
+
+fn lock(cell: &Mutex<Cell>) -> MutexGuard<'_, Cell> {
+    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The log of an engine that runs on the primary of a replication group, for
+/// one view.
+pub struct ReplicatedLog {
+    cell: Arc<Mutex<Cell>>,
+    point: ReadPoint,
+    open: OpenReader,
+    max_batch: usize,
+}
+
+/// The other end of a [`ReplicatedLog`], for the thread that drives the
+/// replica.
+pub struct Feed {
+    cell: Arc<Mutex<Cell>>,
+}
+
+/// A log for an engine on a primary whose group has committed up to
+/// `durable`, which must be the end of its log: the engine starts there.
+/// Batches are at most `max_batch_bytes` long, the replica's
+/// [`Config::max_batch_bytes`](crate::Config::max_batch_bytes).
+pub fn replicated(
+    durable: Lsn,
+    point: ReadPoint,
+    open: OpenReader,
+    max_batch_bytes: usize,
+) -> (ReplicatedLog, Feed) {
+    let cell = Arc::new(Mutex::new(Cell {
+        end: None,
+        pending: Records::new(),
+        has_pending: false,
+        flying: None,
+        done: None,
+        durable,
+    }));
+    let log = ReplicatedLog {
+        cell: cell.clone(),
+        point,
+        open,
+        max_batch: max_batch_bytes.saturating_sub(BATCH_HEADER),
+    };
+    (log, Feed { cell })
+}
+
+impl Log for ReplicatedLog {
+    /// The last position the group has committed for this log.
+    fn last(&self) -> Lsn {
+        lock(&self.cell).durable
+    }
+
+    fn first(&self) -> Lsn {
+        self.point.first()
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        let mut cell = lock(&self.cell);
+        if let Some(end) = cell.end {
+            return Err(end.error());
+        }
+        if cell.has_pending || cell.flying.is_some() || cell.done.is_some() {
+            return Err(LogError::Busy);
+        }
+        cell.pending.clear();
+        for record in records.iter() {
+            cell.pending.push(record);
+        }
+        cell.has_pending = true;
+        Ok(())
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        let mut cell = lock(&self.cell);
+        if let Some(done) = cell.done.take() {
+            return Some(done);
+        }
+        let end = cell.end?;
+        if cell.has_pending || cell.flying.is_some() {
+            cell.has_pending = false;
+            cell.flying = None;
+            return Some(Err(end.error()));
+        }
+        None
+    }
+
+    /// The wait is the default one, a park, which ends when the thread
+    /// that drives the replica is woken: whoever rings its bell also
+    /// unparks it, a peer's acknowledgement among them (DX0606).
+    fn wait_ends_on_bell(&self) -> bool {
+        true
+    }
+
+    fn replay(
+        &mut self,
+        from: Lsn,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        let last = self.last();
+        let mut reader = self.reader()?;
+        let mut at = from;
+        while at <= last {
+            let next = reader.read(at, 1024, visit)?;
+            if next == at {
+                return Err(LogError::Corrupt {
+                    lsn: at,
+                    detail: "the batch is damaged on this replica until it is repaired".into(),
+                });
+            }
+            at = next;
+        }
+        Ok(())
+    }
+
+    /// Records the wish, as its readers do. The replica's driver releases
+    /// the log.
+    fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {
+        self.point.want_release(lsn);
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(Bounded::new((self.open)()?, self.point.clone())))
+    }
+}
+
+impl Feed {
+    /// Whether the engine has asked for an append that is not done yet.
+    pub fn busy(&self) -> bool {
+        let cell = lock(&self.cell);
+        cell.has_pending || cell.flying.is_some()
+    }
+
+    /// Gives the replica the batch the engine asked to append, if there is
+    /// one and the replica takes it now. `written` sees the batch first, with
+    /// the position of its first record. Returns whether the replica took a
+    /// batch.
+    ///
+    /// A replica with no room for it now leaves it waiting for the next call:
+    /// the engine has at most one append on its way, so that bounds what
+    /// waits here. A replica that is no longer the primary ends the log.
+    pub fn submit(
+        &self,
+        replica: &mut Replica,
+        out: &mut Vec<Output>,
+        written: &mut dyn FnMut(Lsn, &Records),
+    ) -> bool {
+        let mut cell = lock(&self.cell);
+        if !cell.has_pending || cell.end.is_some() {
+            return false;
+        }
+        let first = replica.head().next();
+        match replica.submit(&cell.pending, out) {
+            Ok(last) => {
+                written(first, &cell.pending);
+                let hash = replica.hash_at(last).unwrap_or(0);
+                cell.has_pending = false;
+                cell.flying = Some((last, hash));
+                true
+            }
+            Err(refusal) => {
+                match refusal.code {
+                    RefusalCode::Overloaded => {}
+                    RefusalCode::NotLeader => {
+                        cell.end = Some(End::SteppedDown {
+                            view: replica.view(),
+                            leader: refusal.leader,
+                        });
+                    }
+                    RefusalCode::Stopped => cell.end = Some(End::Stopped),
+                    _ => {
+                        cell.has_pending = false;
+                        cell.done = Some(Err(LogError::Io(std::io::Error::other(format!(
+                            "the replica turned the batch down: {}",
+                            refusal.detail
+                        )))));
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Completes the append in flight once the replica has committed it with
+    /// its own chain hash still in place. Returns whether it did, and the
+    /// engine has a completion to collect.
+    pub fn settle(&self, replica: &Replica) -> bool {
+        let mut cell = lock(&self.cell);
+        let Some((last, hash)) = cell.flying else {
+            return false;
+        };
+        // A batch committed after the replica left the view, by the next
+        // primary, is committed all the same.
+        if replica.commit() < last {
+            return false;
+        }
+        cell.flying = None;
+        if replica.hash_at(last) == Some(hash) {
+            cell.durable = last;
+            cell.done = Some(Ok(last));
+        } else {
+            // Another batch was committed where this one was: this replica
+            // cannot be the primary that wrote it any more.
+            cell.end = Some(End::SteppedDown {
+                view: replica.view(),
+                leader: replica.leader(),
+            });
+            cell.done = Some(Err(LogError::SteppedDown {
+                view: replica.view(),
+                leader: replica.leader(),
+            }));
+        }
+        true
+    }
+
+    /// The replica has left the view: what is in flight fails, and so does
+    /// every later append. `leader` is the primary of `view`, if known.
+    pub fn step_down(&self, view: u64, leader: Option<u16>) {
+        let mut cell = lock(&self.cell);
+        if cell.end.is_none() {
+            cell.end = Some(End::SteppedDown { view, leader });
+        }
+    }
+
+    /// The replica has stopped: what is in flight fails with
+    /// [`LogError::Stopped`], and so does every later append.
+    pub fn stop(&self) {
+        let mut cell = lock(&self.cell);
+        cell.end = Some(End::Stopped);
+    }
+}

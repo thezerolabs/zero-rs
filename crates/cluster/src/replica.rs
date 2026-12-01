@@ -263,6 +263,8 @@ pub struct Replica {
     writes: usize,
     log: Log,
     commit: u64,
+    /// How far the log may be read from the store (DX0538).
+    readable: u64,
     // As primary.
     acks: Vec<u64>,
     rounds: Vec<u64>,
@@ -300,6 +302,8 @@ pub struct Replica {
     cache_order: VecDeque<u64>,
     next_scrub: Nanos,
     scrub_after: u64,
+    /// The batch read back because a reader of the store found it damaged.
+    checking: Option<u64>,
     counters: Counters,
 }
 
@@ -370,6 +374,7 @@ impl Replica {
             writes: 0,
             log,
             commit: 0,
+            readable: 0,
             acks: vec![0; n],
             rounds: vec![0; n],
             round: 0,
@@ -400,6 +405,7 @@ impl Replica {
             cache_order: VecDeque::new(),
             next_scrub: now + config.scrub_interval,
             scrub_after: 0,
+            checking: None,
             counters: Counters::default(),
             cfg: config,
         };
@@ -693,6 +699,27 @@ impl Replica {
         Ok(())
     }
 
+    /// Reads back the batch that holds `lsn`, as the scrubber does, because
+    /// something that reads the log from the store found it damaged there. A
+    /// batch that reads back damaged is faulty, and is repaired from the
+    /// peers (DX0518). One such read is on its way at a time.
+    pub fn suspect(&mut self, lsn: Lsn, out: &mut Vec<Output>) {
+        if self.status == Status::Stopped || self.checking.is_some() || !self.room() {
+            return;
+        }
+        let Some(i) = self.log.index_holding(lsn.0) else {
+            return;
+        };
+        let e = self.log.get(i);
+        if !e.intact || e.hash.is_none() {
+            return;
+        }
+        let first = e.first;
+        self.checking = Some(first);
+        let pending = Pending::Read { first, serve: None };
+        self.issue(DiskOp::Read { first }, pending, out);
+    }
+
     // ----- What a caller may look at -----
 
     /// The configuration.
@@ -771,6 +798,22 @@ impl Replica {
     /// What it has done since it started.
     pub fn counters(&self) -> &Counters {
         &self.counters
+    }
+
+    /// The last position its log can be read up to from its store: every
+    /// batch up to here is committed, its write has completed and it was
+    /// found whole. The log can hold batches past the commit point that a
+    /// view change truncates, and a batch at or below the commit point whose
+    /// write is still on its way can hold what was there before, so whatever
+    /// reads the log on this replica stops here (DX0538).
+    pub fn readable(&self) -> Lsn {
+        Lsn(self.readable)
+    }
+
+    /// The primary it follows, when it knows one: in normal status the
+    /// primary of its view, which is itself when it is the primary.
+    pub fn leader(&self) -> Option<u16> {
+        (self.status == Status::Normal).then(|| self.primary_of(self.view))
     }
 
     // ----- Helpers -----
@@ -1060,6 +1103,29 @@ impl Replica {
             }
         }
         self.request_repairs(now, out);
+        self.advance_readable();
+    }
+
+    /// Moves the readable point over each batch after it that is
+    /// committed, written in its committed form and whole. It never moves
+    /// back: a batch it has passed is the committed one wherever its copy
+    /// on disk is whole, and a copy that is not fails its checksum when it
+    /// is read (DX0538).
+    fn advance_readable(&mut self) {
+        let mut i = self.log.index_after(self.readable);
+        while i < self.log.len() {
+            let e = self.log.get(i);
+            if e.last > self.commit
+                || !e.intact
+                || e.written > self.done_seq
+                || e.hash.is_none()
+                || self.log.faulty().contains(&e.first)
+            {
+                break;
+            }
+            self.readable = e.last;
+            i += 1;
+        }
     }
 
     // ----- Normal operation -----
@@ -2096,6 +2162,9 @@ impl Replica {
         bytes: Option<Bytes>,
         out: &mut Vec<Output>,
     ) {
+        if serve.is_none() && self.checking == Some(first) {
+            self.checking = None;
+        }
         let found = bytes.and_then(|b| check_batch(&b).ok().map(|h| (h, b)));
         if let Some(i) = self.log.index_starting(first) {
             let e = self.log.get(i);

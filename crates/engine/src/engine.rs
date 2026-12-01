@@ -179,7 +179,9 @@ pub enum Outcome<A: App> {
         position: Position,
     },
     /// The subscription was ended by the engine because the partition
-    /// stopped. Nothing more follows for it.
+    /// stopped, or because its replica stopped being the primary of the
+    /// partition's replication group, which the refusal says with
+    /// `NotLeader`. Nothing more follows for it.
     ///
     /// Like `Lagged`, this can reach a subscriber whose `Subscribed` never
     /// did, if the partition stopped before that was durable. A notice for a
@@ -462,7 +464,10 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     starting: VecDeque<u64>,
     /// Catch-ups that could not park an item, while one is being parked.
     over: Vec<u64>,
-    stopped: Option<String>,
+    /// What every message is refused with once the engine has stopped: a
+    /// `Stopped` that gives the reason, or, after a step-down, a
+    /// `NotLeader` that names the primary.
+    stopped: Option<Refusal>,
     facts: Vec<A::Fact>,
     record: Vec<u8>,
     reply: Vec<u8>,
@@ -481,11 +486,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     pub fn open(
         app: Arc<A>,
         hooks: H,
-        mut log: Box<dyn Log>,
+        log: Box<dyn Log>,
         snapshot: Option<(Lsn, &[u8])>,
         cfg: EngineConfig,
     ) -> Result<Engine<A, T, H>, EngineError> {
-        let mut core = match snapshot {
+        let core = match snapshot {
             Some((lsn, bytes)) => Core::restore(
                 app,
                 cfg.partition,
@@ -496,6 +501,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             )?,
             None => Core::new(app, cfg.partition, cfg.idem_entries, cfg.idem_bytes),
         };
+        Engine::from_core(core, hooks, log, cfg)
+    }
+
+    /// Opens a partition from `core`, a copy of its state made elsewhere, for
+    /// example by duplicating the copy a follower keeps: replays the log from
+    /// the position after the core's to the log's end.
+    ///
+    /// Fails as [`Engine::open`] does when the core is ahead of the log or
+    /// the log no longer reaches back to it.
+    pub fn from_core(
+        mut core: Core<A>,
+        hooks: H,
+        mut log: Box<dyn Log>,
+        cfg: EngineConfig,
+    ) -> Result<Engine<A, T, H>, EngineError> {
+        if core.partition() != cfg.partition {
+            return Err(EngineError::Snapshot(format!(
+                "it is of partition {}, and the engine is of partition {}",
+                core.partition(),
+                cfg.partition
+            )));
+        }
         let last = log.last();
         if core.applied > last {
             return Err(EngineError::Snapshot(format!(
@@ -620,7 +647,25 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Why the engine stopped, if it has.
     pub fn stop_reason(&self) -> Option<&str> {
-        self.stopped.as_deref()
+        self.stopped.as_ref().map(|refusal| refusal.detail.as_str())
+    }
+
+    /// Stops the engine because its replica is no longer the primary of the
+    /// partition's replication group, as a failed append would stop it,
+    /// except that what is refused is refused `NotLeader`, naming `leader`,
+    /// the primary the replica knows of, if any. Every subscriber is told so
+    /// with [`Outcome::Ended`], those catching up included, and so is every
+    /// later message.
+    ///
+    /// A request refused this way has an unknown outcome, as after `Stopped`:
+    /// the next primary may or may not keep its record. A caller that sends a
+    /// command again with its idempotency key gets it decided at most once
+    /// (D42).
+    pub fn step_down(&mut self, leader: Option<u16>) {
+        self.stop_as(Refusal::not_leader(
+            leader,
+            "this replica is no longer the primary of the partition",
+        ));
     }
 
     /// Whether the engine has room for another message. A message offered
@@ -978,8 +1023,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// A subscription catching up is answered once its follower has
     /// stopped, so that nothing comes for it after the answer.
     pub fn unsubscribe(&mut self, token: T, key: &[u8]) {
-        if let Some(reason) = &self.stopped {
-            let refusal = Refusal::new(RefusalCode::Stopped, reason.clone());
+        if let Some(refusal) = &self.stopped {
+            let refusal = refusal.clone();
             return self.refuse(token, refusal);
         }
         if let Some(id) = self.jobs.find(&token, key) {
@@ -1151,7 +1196,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     return true;
                 }
                 Some(Err(e)) => {
-                    self.stop(e.to_string());
+                    self.failed(e);
                     return true;
                 }
             }
@@ -1165,7 +1210,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     progress = true;
                 }
                 Err(e) => {
-                    self.stop(e.to_string());
+                    self.failed(e);
                     return true;
                 }
             }
@@ -1287,8 +1332,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     fn no_room(&self) -> Option<Refusal> {
-        if let Some(reason) = &self.stopped {
-            return Some(Refusal::new(RefusalCode::Stopped, reason.clone()));
+        if let Some(refusal) = &self.stopped {
+            return Some(refusal.clone());
         }
         if self.waiting >= self.cfg.max_waiting {
             return Some(Refusal::overloaded(self.cfg.retry_after_ms));
@@ -1639,10 +1684,25 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// on it can be released. Everything still waiting is refused, every
     /// subscriber is told, and from here on every message is refused.
     fn stop(&mut self, reason: String) {
+        self.stop_as(Refusal::new(RefusalCode::Stopped, reason));
+    }
+
+    /// Stops the engine after its log failed `e`: a step-down if the log's
+    /// replica is no longer the primary, a stop otherwise.
+    fn failed(&mut self, e: LogError) {
+        match e {
+            LogError::SteppedDown { leader, .. } => self.step_down(leader),
+            e => self.stop(e.to_string()),
+        }
+    }
+
+    /// Stops the engine, refusing everything that rests on records that are
+    /// not durable with `refusal`.
+    fn stop_as(&mut self, refusal: Refusal) {
         if self.stopped.is_some() {
             return;
         }
-        let stopped = || Refusal::new(RefusalCode::Stopped, reason.clone());
+        let stopped = || refusal.clone();
         let held = std::mem::take(&mut self.held);
         // What is ready reveals nothing that is not durable, and comes out
         // as it is.
@@ -1723,6 +1783,6 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.building.clear();
         self.flying = None;
         self.commits.clear();
-        self.stopped = Some(reason);
+        self.stopped = Some(refusal);
     }
 }

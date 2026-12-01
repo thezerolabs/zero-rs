@@ -903,6 +903,7 @@ dependencies = [
  "bytes",
  "zero-rs-base",
  "zero-rs-blob",
+ "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
  "zero-rs-testkit",

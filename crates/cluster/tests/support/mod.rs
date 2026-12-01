@@ -221,6 +221,12 @@ impl Group {
         self.nodes[i].replica.as_ref().expect("the replica is up")
     }
 
+    /// Calls replica `i`, if it is up, with the time and a list for what it
+    /// asks for, which is then carried out.
+    pub fn call(&mut self, i: usize, f: impl FnOnce(&mut Replica, u64, &mut Vec<Output>)) {
+        self.with(i, f);
+    }
+
     fn with(&mut self, i: usize, f: impl FnOnce(&mut Replica, u64, &mut Vec<Output>)) {
         let now = self.now;
         let mut out = Vec::new();

@@ -37,6 +37,7 @@ mod engine;
 mod error;
 mod follow;
 mod idem;
+mod member;
 mod part;
 mod pins;
 mod subs;
@@ -50,5 +51,6 @@ pub use error::EngineError;
 pub use follow::{
     Follower, Replica, SharedView, SinkFollower, ViewFollower, view_checkpoint, view_get, view_scan,
 };
+pub use member::{Member, MemberStats};
 pub use part::Core;
 pub use pins::{BlobPinFollower, BlobPins, MissingBlob, RECENT_MISSING, SharedBlobStore};
