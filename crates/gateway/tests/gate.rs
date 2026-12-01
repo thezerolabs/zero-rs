@@ -1150,3 +1150,203 @@ fn a_dispatch_of_its_own_gives_each_message_the_shared_credential_by_default() {
     assert_eq!(credentials, vec!["shared", "own"]);
     assert_eq!(&shared.credential()[..], b"shared");
 }
+
+fn refused(request: RequestId, code: RefusalCode) -> Outbound {
+    Outbound {
+        request,
+        reply: Reply::Refused(Refusal::new(code, "")),
+    }
+}
+
+#[test]
+fn a_request_under_the_id_of_a_subscription_is_refused_until_the_subscription_ends() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    // While the subscribe waits for its answer, and once it is in place.
+    for answered in [false, true] {
+        let mut d = g.conn(&mut c);
+        for message in [
+            Message::query(1, "n", "k", ""),
+            Message::command(1, "n", "k", ""),
+            Message::signal(1, "n", "k", ""),
+            Message::subscribe(1, "j"),
+        ] {
+            assert_eq!(code(d.submit(message)), RefusalCode::BadMessage);
+        }
+        let mut shared = SharedCredential::new(Bytes::from_static(b"token"));
+        assert_eq!(
+            code(d.submit_shared(Message::query(1, "n", "k", ""), &mut shared)),
+            RefusalCode::BadMessage
+        );
+        assert_eq!(
+            code(d.store_blob(Message::store_blob(1), Bytes::from_static(b"abc"))),
+            RefusalCode::BadMessage
+        );
+        assert_eq!(
+            code(d.load_blob(Message::load_blob(1), blob)),
+            RefusalCode::BadMessage
+        );
+        if !answered {
+            assert!(g.outgoing(&mut c, &mut subscribed(1)));
+        }
+    }
+    // None of them reached the backend or took a slot.
+    assert_eq!(g.backend().routed.len(), 1);
+    assert!(g.backend().stored.is_empty());
+    assert!(g.backend().loaded.is_empty());
+    assert_eq!(g.stats().bookkeeping, 14);
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 0));
+
+    // The unsubscribe is the one message that may carry the id. Until it is
+    // answered the subscription is still there, and so is the rule.
+    g.conn(&mut c).submit(Message::unsubscribe(1, "k")).unwrap();
+    assert_eq!(
+        code(g.conn(&mut c).submit(Message::query(1, "n", "k", ""))),
+        RefusalCode::BadMessage
+    );
+    assert!(g.outgoing(&mut c, &mut unsubscribed(1)));
+    g.conn(&mut c)
+        .submit(Message::query(1, "n", "k", ""))
+        .unwrap();
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 1));
+}
+
+#[test]
+fn only_a_reply_that_ends_a_subscription_removes_it() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    // A query is still waiting when the client subscribes under its id.
+    g.conn(&mut c)
+        .submit(Message::query(1, "n", "j", ""))
+        .unwrap();
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 2));
+    let position = Position {
+        partition: 0,
+        lsn: Lsn(1),
+    };
+    let blob = BlobRef {
+        hash: [1; 32],
+        len: 3,
+    };
+    // The answer to the query is passed on and leaves the subscription
+    // alone, before the subscribe is answered and after.
+    let mut query_answered = Outbound {
+        request: 1,
+        reply: Reply::Answer {
+            position,
+            body: Bytes::new(),
+        },
+    };
+    assert!(g.outgoing(&mut c, &mut query_answered));
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 1));
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 0));
+    // So does every other reply that is not the end of a subscription, and
+    // the answer to an unsubscribe that this subscription did not ask for.
+    for reply in [
+        Reply::Accepted {
+            position,
+            body: Bytes::new(),
+        },
+        Reply::Rejected { body: Bytes::new() },
+        Reply::Answer {
+            position,
+            body: Bytes::new(),
+        },
+        Reply::Signalled,
+        Reply::BlobStored { blob },
+        Reply::Blob {
+            blob,
+            body: Bytes::new(),
+        },
+        Reply::Subscribed { position },
+        Reply::Unsubscribed,
+    ] {
+        let mut out = Outbound { request: 1, reply };
+        assert!(g.outgoing(&mut c, &mut out), "{out:?}");
+        assert_eq!(c.subscriptions(), 1, "{out:?}");
+    }
+    assert!(g.outgoing(&mut c, &mut push(1, 2)));
+    assert_eq!(g.stats().dropped, 0);
+    // The backend still holds it, so a closed connection still drops it.
+    g.closed(&mut c);
+    assert_eq!(g.backend().dropped, vec![(1, 1, Bytes::from_static(b"k"))]);
+}
+
+#[test]
+fn a_subscription_the_server_ends_while_its_unsubscribe_waits_is_ended_by_the_answer_to_that() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let stop = Refusal::new(RefusalCode::Stopped, "the partition stopped");
+
+    // The notice comes before the answer to the unsubscribe. Nothing is
+    // passed on for it: the answer is what the client is waiting for.
+    g.conn(&mut c).submit(Message::subscribe(1, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(1)));
+    g.conn(&mut c).submit(Message::unsubscribe(1, "k")).unwrap();
+    assert_eq!(g.ended(&mut c, 1, stop.clone()), None);
+    assert_eq!((c.subscriptions(), c.in_flight()), (1, 1));
+    assert_eq!(
+        g.stats().dropped,
+        0,
+        "it was not for a subscription unknown"
+    );
+    assert!(g.outgoing(&mut c, &mut refused(1, RefusalCode::Stopped)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
+
+    // The answer comes before the notice, which then finds nothing.
+    g.conn(&mut c).submit(Message::subscribe(2, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(2)));
+    g.conn(&mut c).submit(Message::unsubscribe(2, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut refused(2, RefusalCode::Stopped)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
+    assert_eq!(g.ended(&mut c, 2, stop), None);
+    assert_eq!(g.stats().dropped, 1);
+
+    // Either way the backend has let go of the subscription itself.
+    assert!(g.backend().dropped.is_empty());
+}
+
+#[test]
+fn a_refusal_that_ends_a_subscription_with_no_unsubscribe_waiting_has_the_backend_drop_it() {
+    let mut g = gateway(
+        Checks::new().with(Slot::Tenant, Box::new(Prefix)),
+        Limits::default(),
+    );
+    let mut c = ConnState::new(ConnInfo::memory(7));
+    // A query is still waiting when the client subscribes under its id, and
+    // the query is refused. The gateway cannot tell that refusal from one
+    // of the subscribe, which the backend may yet put in place.
+    g.conn(&mut c)
+        .submit(Message::query(9, "n", "j", ""))
+        .unwrap();
+    g.conn(&mut c).submit(Message::subscribe(9, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut refused(9, RefusalCode::Stopped)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 1));
+    assert_eq!(
+        g.backend().dropped,
+        vec![(7, 9, Bytes::from_static(b"t/k"))],
+        "under the key the subscription was made with"
+    );
+    // The subscribe is answered all the same, and nothing follows it.
+    assert!(g.outgoing(&mut c, &mut subscribed(9)));
+    assert_eq!(c.in_flight(), 0);
+    assert!(!g.outgoing(&mut c, &mut push(9, 2)));
+
+    // The same when the subscription was already in place.
+    g.conn(&mut c)
+        .submit(Message::query(8, "n", "j", ""))
+        .unwrap();
+    g.conn(&mut c).submit(Message::subscribe(8, "k")).unwrap();
+    assert!(g.outgoing(&mut c, &mut subscribed(8)));
+    assert!(g.outgoing(&mut c, &mut refused(8, RefusalCode::Stopped)));
+    assert_eq!((c.subscriptions(), c.in_flight()), (0, 0));
+    assert_eq!(g.backend().dropped.len(), 2);
+    assert_eq!(g.backend().dropped[1].1, 8);
+}

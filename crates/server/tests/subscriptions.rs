@@ -1,0 +1,771 @@
+//! One connection of the native protocol with everything behind it, on the
+//! test's own thread: the carrier, the gateway, an edge port of a runtime
+//! and the engines of its partitions, wired as an edge of the server wires
+//! them. Each test compares what the carrier, the gateway and the engines
+//! hold for the connection's subscriptions.
+
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use zr_core::{
+    App, BlobRef, CodecError, Log, Nanos, PartitionId, Refusal, RefusalCode, SnapshotStore,
+    StoreError,
+};
+use zr_gateway::testing::MemConn;
+use zr_gateway::{
+    Backend, Carrier, Checks, ConnInfo, ConnState, Gateway, Kind, Limits, Message, Outbound, Reply,
+    RequestId, StreamId,
+};
+use zr_runtime::{EdgeEvent, EdgePort, Handle, Origin, Outcome, Runtime, RuntimeError, Storage};
+use zr_testkit::ledger::Command;
+use zr_testkit::{Ledger, MemLog};
+use zr_wire::frame::{self, Direction, FrameDecoder};
+use zr_wire::{ClientEvent, PREFACE, WireCarrier, WireConfig};
+
+const S: StreamId = StreamId::SINGLE;
+
+/// The time the carrier is given. No test here waits for a timer.
+const NOW: Nanos = 1_000_000_000_000;
+
+/// Far longer than anything here takes when it works.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// The gateway's backend as a server makes it: an edge port of the runtime.
+struct Port(EdgePort<Ledger>);
+
+fn bad(error: CodecError) -> Refusal {
+    Refusal::new(RefusalCode::BadMessage, error.0)
+}
+
+impl Backend for Port {
+    fn partition_of(&self, key: &[u8]) -> PartitionId {
+        self.0.partition_of(key)
+    }
+
+    fn route(&mut self, conn: u64, message: Message) -> Result<(), Refusal> {
+        let Message {
+            kind,
+            request,
+            name,
+            key,
+            payload,
+            idem,
+            after,
+            principal,
+            tenant,
+            ..
+        } = message;
+        let name = std::str::from_utf8(&name).unwrap_or("");
+        match kind {
+            Kind::Command => {
+                let command = Ledger.decode_command(name, &payload).map_err(bad)?;
+                let origin = Origin {
+                    key: key.into(),
+                    principal: principal.into(),
+                    tenant: tenant.into(),
+                };
+                self.0.command(conn, request, origin, idem, command)
+            }
+            Kind::Query => {
+                let query = Ledger.decode_query(name, &payload).map_err(bad)?;
+                let origin = Origin {
+                    key: key.into(),
+                    principal: principal.into(),
+                    tenant: tenant.into(),
+                };
+                self.0
+                    .query(conn, request, origin, after.map(|at| at.lsn), query)
+            }
+            Kind::Signal => self.0.signal(conn, request, key, payload),
+            Kind::Subscribe => match after {
+                Some(at) => self.0.subscribe_after(conn, request, key, at.lsn),
+                None => self.0.subscribe(conn, request, key),
+            },
+            Kind::Unsubscribe => self.0.unsubscribe(conn, request, key),
+        }
+    }
+
+    fn drop_subscription(&mut self, conn: u64, request: RequestId, key: Bytes) {
+        let _sent_now = self.0.drop_subscription(conn, request, key);
+    }
+
+    fn store_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
+        self.0.store_blob_for(conn, request, tenant, data)
+    }
+
+    fn load_blob(
+        &mut self,
+        conn: u64,
+        request: RequestId,
+        tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
+        self.0.load_blob_for(conn, request, tenant, blob)
+    }
+}
+
+/// What an event from the port becomes on its way to the connection.
+enum Delivery {
+    /// A reply or an item, to pass through the gateway.
+    Out(Outbound),
+    /// A subscription the engine ended.
+    Ended(RequestId, Refusal),
+}
+
+fn encoded(encode: impl FnOnce(&mut Vec<u8>)) -> Bytes {
+    let mut out = Vec::new();
+    encode(&mut out);
+    Bytes::from(out)
+}
+
+/// Turns an event from the port into what is delivered, as the server does.
+fn delivery(event: EdgeEvent<Ledger>) -> Delivery {
+    let (_, request) = event.target();
+    let reply = match event {
+        EdgeEvent::Outcome { outcome, .. } => match outcome {
+            Outcome::Accepted {
+                position, reply, ..
+            } => Reply::Accepted {
+                position,
+                body: encoded(|out| Ledger.encode_client_reply(&reply, out)),
+            },
+            Outcome::Rejected(rejection) => Reply::Rejected {
+                body: encoded(|out| Ledger.encode_rejection(&rejection, out)),
+            },
+            Outcome::Answer { position, answer } => Reply::Answer {
+                position,
+                body: encoded(|out| Ledger.encode_answer(&answer, out)),
+            },
+            Outcome::Signalled => Reply::Signalled,
+            Outcome::Subscribed { position } => Reply::Subscribed { position },
+            Outcome::Unsubscribed => Reply::Unsubscribed,
+            Outcome::Push {
+                key,
+                position,
+                body,
+            } => Reply::Push {
+                topic: key,
+                position,
+                body,
+            },
+            Outcome::Lagged { key, position } => Reply::Lagged {
+                topic: key,
+                position,
+            },
+            Outcome::Ended { refusal, .. } => return Delivery::Ended(request, refusal),
+            Outcome::Refused(refusal) => Reply::Refused(refusal),
+        },
+        EdgeEvent::BlobStored { result, .. } => match result {
+            Ok(blob) => Reply::BlobStored { blob },
+            Err(refusal) => Reply::Refused(refusal),
+        },
+        EdgeEvent::Blob { result, .. } => match result {
+            Ok((blob, body)) => Reply::Blob { blob, body },
+            Err(refusal) => Reply::Refused(refusal),
+        },
+    };
+    Delivery::Out(Outbound { request, reply })
+}
+
+/// Requests in flight and subscriptions, as one part counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Counts {
+    in_flight: usize,
+    subscriptions: usize,
+}
+
+fn counts(in_flight: usize, subscriptions: usize) -> Counts {
+    Counts {
+        in_flight,
+        subscriptions,
+    }
+}
+
+/// A connection of the native protocol: the client's end in the test's
+/// hands, and behind the server's end the carrier, the gateway and a port.
+struct Wired {
+    client: MemConn,
+    server: MemConn,
+    carrier: WireCarrier,
+    gateway: Gateway<Port>,
+    state: ConnState,
+    /// Decodes what the server sends.
+    decoder: FrameDecoder,
+    handle: Handle<Ledger>,
+}
+
+impl Wired {
+    fn new(runtime: &Runtime<Ledger>, limits: Limits, config: WireConfig) -> Wired {
+        let port = runtime.edge(|| {}).unwrap();
+        let (client, server) = MemConn::pair_single();
+        let decoder = FrameDecoder::new(Direction::ToClient, config.limits());
+        let mut wired = Wired {
+            client,
+            server,
+            carrier: WireCarrier::new(config),
+            gateway: Gateway::new(Port(port), Checks::new(), limits),
+            state: ConnState::new(ConnInfo::memory(1)),
+            decoder,
+            handle: runtime.handle(),
+        };
+        wired.write(&PREFACE);
+        wired
+    }
+
+    fn drive(&mut self) {
+        self.carrier.drive(
+            &mut self.server,
+            &mut self.gateway.conn(&mut self.state),
+            NOW,
+        );
+        self.gateway.backend_mut().0.flush();
+    }
+
+    /// Writes bytes from the client and lets the carrier act on them.
+    fn write(&mut self, bytes: &[u8]) {
+        self.client.write_all(S, bytes);
+        self.drive();
+    }
+
+    /// Sends a message from the client.
+    fn send(&mut self, message: &Message) {
+        let mut bytes = Vec::new();
+        frame::put_message(&mut bytes, message, usize::MAX).unwrap();
+        self.write(&bytes);
+    }
+
+    /// Waits for `n` events from the port and hands them back as they came,
+    /// without passing them on.
+    fn take(&mut self, n: usize) -> Vec<EdgeEvent<Ledger>> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut events = Vec::new();
+        while events.len() < n {
+            match self.gateway.backend_mut().0.poll() {
+                Some(event) => events.push(event),
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "only {} of {n} events came",
+                        events.len()
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+        events
+    }
+
+    /// Passes an event from the port on as the server does: a reply or an
+    /// item through the gateway to the carrier, the end of a subscription
+    /// through the gateway's own door for it.
+    fn pass(&mut self, event: EdgeEvent<Ledger>) {
+        let out = match delivery(event) {
+            Delivery::Ended(request, refusal) => {
+                self.gateway.ended(&mut self.state, request, refusal)
+            }
+            Delivery::Out(mut out) => self
+                .gateway
+                .outgoing(&mut self.state, &mut out)
+                .then_some(out),
+        };
+        if let Some(out) = out {
+            self.carrier.deliver(
+                &mut self.server,
+                &mut self.gateway.conn(&mut self.state),
+                out,
+                NOW,
+            );
+        }
+    }
+
+    /// Passes on what the port has until no request waits for its answer
+    /// and no drop waits to be sent.
+    fn settle(&mut self) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match self.gateway.backend_mut().0.poll() {
+                Some(event) => self.pass(event),
+                None => {
+                    let port = &self.gateway.backend().0;
+                    if port.outstanding() == 0 && port.undropped() == 0 {
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{} requests were never answered",
+                        port.outstanding()
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    /// Reads and decodes what the server has sent the client so far.
+    fn read(&mut self) -> Vec<Outbound> {
+        let mut seen = Vec::new();
+        loop {
+            self.drive();
+            let (bytes, _) = self.client.read_available(S).expect("read failed");
+            if bytes.is_empty() {
+                return seen;
+            }
+            let mut input = &bytes[..];
+            while let Some(got) = self.decoder.decode(&mut input).expect("a bad frame") {
+                match ClientEvent::parse(got).expect("a bad body") {
+                    ClientEvent::Outbound(out) => seen.push(out),
+                    other => panic!("expected a reply, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// Sends a message, waits for everything it sets off and returns what
+    /// the client was sent.
+    fn ask(&mut self, message: &Message) -> Vec<Outbound> {
+        self.send(message);
+        self.settle();
+        self.read()
+    }
+
+    fn carrier_counts(&self) -> Counts {
+        counts(self.carrier.in_flight(), self.carrier.subscriptions())
+    }
+
+    fn gateway_counts(&self) -> Counts {
+        counts(self.state.in_flight(), self.state.subscriptions())
+    }
+
+    /// The subscriptions the engines of every partition hold, as they last
+    /// published the count.
+    fn engine_subscriptions(&self) -> usize {
+        (0..self.handle.partitions())
+            .map(|partition| {
+                self.handle
+                    .stats(partition)
+                    .wait()
+                    .expect("the partition's counters")
+                    .subscriptions
+            })
+            .sum()
+    }
+
+    /// Waits for the engines to hold `want` subscriptions, for as long as
+    /// `patience` allows, and says how many they hold then. A drop is not
+    /// answered, so its effect shows only when its partition publishes.
+    fn engines_settle_at(&mut self, want: usize, patience: Duration) -> usize {
+        let deadline = Instant::now() + patience;
+        loop {
+            let held = self.engine_subscriptions();
+            if held == want || Instant::now() >= deadline {
+                return held;
+            }
+            // A drop that found its queue full is sent again by a poll.
+            if let Some(event) = self.gateway.backend_mut().0.poll() {
+                self.pass(event);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits until the engines hold `want` subscriptions.
+    fn engines_come_to_hold(&mut self, want: usize) {
+        let held = self.engines_settle_at(want, PATIENCE);
+        assert_eq!(held, want, "the subscriptions the engines hold");
+    }
+
+    /// Closes the connection as the server does when its socket is gone.
+    fn close(&mut self) {
+        self.gateway.closed(&mut self.state);
+        self.gateway.backend_mut().0.flush();
+    }
+}
+
+/// Storage in memory whose logs the test can hold up and break.
+struct Breakable {
+    logs: Vec<MemLog>,
+}
+
+impl Storage for Breakable {
+    fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+        Ok(Box::new(self.logs[partition as usize].reopen()))
+    }
+
+    fn snapshots(
+        &mut self,
+        _partition: PartitionId,
+    ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+        Ok(None)
+    }
+}
+
+/// A runtime of two partitions in memory, and the logs of both.
+fn breakable() -> (Runtime<Ledger>, Vec<MemLog>) {
+    let logs = vec![MemLog::new(), MemLog::new()];
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .storage(Breakable { logs: logs.clone() })
+        .start()
+        .unwrap();
+    (runtime, logs)
+}
+
+/// The `n`th key that the runtime routes to `partition`.
+fn key_on(handle: &Handle<Ledger>, partition: PartitionId, n: usize) -> String {
+    (0..)
+        .map(|i| format!("room-{i}"))
+        .filter(|key| handle.partition_of(key.as_bytes()) == partition)
+        .nth(n)
+        .unwrap()
+}
+
+/// Stops a partition: its log fails the append of a deposit, and the engine
+/// refuses everything from then on.
+fn stop(handle: &Handle<Ledger>, log: &MemLog, key: &str) {
+    log.fail_next_appends(1);
+    match handle.command(key.to_owned(), Command::Deposit(1)).wait() {
+        Outcome::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped),
+        other => panic!("expected the deposit to be refused, got {other:?}"),
+    }
+}
+
+fn refused_with(replies: &[Outbound], request: RequestId, code: RefusalCode) -> bool {
+    matches!(
+        replies,
+        [Outbound { request: r, reply: Reply::Refused(refusal) }]
+            if *r == request && refusal.code == code
+    )
+}
+
+#[test]
+fn ten_thousand_rounds_of_a_subscribe_and_a_query_under_one_id_plant_nothing_beyond_the_cap() {
+    const CAP: usize = 8;
+    const ROUNDS: usize = 10_000;
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .start()
+        .unwrap();
+    let limits = Limits {
+        max_subscriptions: CAP,
+        ..Limits::default()
+    };
+    let config = WireConfig {
+        max_subscriptions: CAP,
+        ..WireConfig::default()
+    };
+    let mut wired = Wired::new(&runtime, limits, config);
+    for round in 0..ROUNDS {
+        // A new key each round: the engine knows a subscription by its key
+        // and by who asked, so each of these would be one more.
+        wired.ask(&Message::subscribe(7, format!("room-{round}")));
+        wired.ask(&Message::query(7, "balance", "alice", ""));
+    }
+    let (carrier, gateway) = (wired.carrier_counts(), wired.gateway_counts());
+    let held = wired.engine_subscriptions();
+    wired.close();
+    let left = wired.engines_settle_at(0, Duration::from_secs(2));
+    assert!(
+        held <= CAP && left == 0,
+        "the engines held {held} subscriptions for a connection that may have {CAP}, and \
+         {left} once it had closed; its carrier counted {carrier:?} and its gateway {gateway:?}"
+    );
+    // What the three held was the same all along.
+    assert_eq!(carrier, gateway);
+    assert_eq!(gateway.subscriptions, held);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_request_id_used_twice_does_not_lose_a_slot_or_plant_a_subscription() {
+    let runtime = Runtime::builder(Ledger)
+        .partitions(2)
+        .memory()
+        .start()
+        .unwrap();
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+
+    // The same id is subscribed twice before either is answered. The second
+    // is refused at once and counted nowhere.
+    wired.send(&Message::subscribe(1, "t"));
+    wired.send(&Message::subscribe(1, "t"));
+    assert_eq!(wired.carrier_counts(), counts(1, 1));
+    assert_eq!(wired.gateway_counts(), counts(1, 1));
+    assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
+    wired.settle();
+    assert!(matches!(
+        wired.read()[..],
+        [Outbound {
+            request: 1,
+            reply: Reply::Subscribed { .. }
+        }]
+    ));
+    assert_eq!(wired.carrier_counts(), counts(0, 1));
+    assert_eq!(wired.gateway_counts(), counts(0, 1));
+    assert_eq!(wired.engine_subscriptions(), 1);
+
+    // A query borrows the id of the open subscription, twice. Neither
+    // reaches the engine, and the subscription stays counted everywhere.
+    for _ in 0..2 {
+        let replies = wired.ask(&Message::query(1, "balance", "alice", ""));
+        assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
+        assert_eq!(wired.carrier_counts(), counts(0, 1));
+        assert_eq!(wired.gateway_counts(), counts(0, 1));
+    }
+    // So do a command, a signal, and a blob to store and one to load.
+    let replies = wired.ask(&Message::command(1, "deposit", "alice", "5"));
+    assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
+    let replies = wired.ask(&Message::signal(1, "typing", "t", ""));
+    assert!(refused_with(&replies, 1, RefusalCode::BadMessage));
+    let mut store = Vec::new();
+    frame::put_store_blob(&mut store, 1, b"", b"blob", usize::MAX).unwrap();
+    wired.write(&store);
+    assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
+    let mut load = Vec::new();
+    let blob = BlobRef {
+        hash: [7; 32],
+        len: 4,
+    };
+    frame::put_load_blob(&mut load, 1, b"", &blob).unwrap();
+    wired.write(&load);
+    assert!(refused_with(&wired.read(), 1, RefusalCode::BadMessage));
+    assert_eq!(wired.carrier_counts(), counts(0, 1));
+    assert_eq!(wired.gateway_counts(), counts(0, 1));
+    assert_eq!(wired.engine_subscriptions(), 1);
+
+    // The subscription still works, and its unsubscribe is the one message
+    // that may carry its id.
+    let handle = runtime.handle();
+    assert!(matches!(
+        handle.command("t", Command::Deposit(3)).wait(),
+        Outcome::Accepted { .. }
+    ));
+    let item = wired.take(1).pop().unwrap();
+    wired.pass(item);
+    assert!(matches!(
+        wired.read()[..],
+        [Outbound {
+            request: 1,
+            reply: Reply::Push { .. }
+        }]
+    ));
+    let replies = wired.ask(&Message::unsubscribe(1, "t"));
+    assert!(matches!(
+        replies[..],
+        [Outbound {
+            request: 1,
+            reply: Reply::Unsubscribed
+        }]
+    ));
+    assert_eq!(wired.carrier_counts(), counts(0, 0));
+    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    assert_eq!(wired.engine_subscriptions(), 0);
+
+    // Once the subscription is over its id is free again.
+    let replies = wired.ask(&Message::query(1, "balance", "alice", ""));
+    assert!(matches!(
+        replies[..],
+        [Outbound {
+            request: 1,
+            reply: Reply::Answer { .. }
+        }]
+    ));
+    assert_eq!(wired.carrier_counts(), counts(0, 0));
+    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    runtime.shutdown();
+}
+
+#[test]
+fn a_hundred_subscriptions_ended_by_a_partition_that_stops_leave_the_carrier_and_the_gateway_agreeing()
+ {
+    let (runtime, logs) = breakable();
+    let handle = runtime.handle();
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    // A hundred subscriptions on the partition that will stop, three on the
+    // one that will not.
+    let mut subscribed = 0;
+    for n in 0..100 {
+        let key = key_on(&handle, 0, n);
+        subscribed += wired.ask(&Message::subscribe(1 + n as u64, key)).len();
+    }
+    for n in 0..3 {
+        let key = key_on(&handle, 1, n);
+        subscribed += wired.ask(&Message::subscribe(201 + n as u64, key)).len();
+    }
+    assert_eq!(subscribed, 103);
+    assert_eq!(wired.carrier_counts(), counts(0, 103));
+    assert_eq!(wired.gateway_counts(), counts(0, 103));
+    assert_eq!(wired.engine_subscriptions(), 103);
+
+    // Five queries are answered by the partition that keeps running, and
+    // their answers wait in the port while the other partition stops.
+    let healthy = key_on(&handle, 1, 0);
+    for request in 301..=305 {
+        wired.send(&Message::query(request, "balance", healthy.clone(), ""));
+    }
+    let answers = wired.take(5);
+    stop(&handle, &logs[0], &key_on(&handle, 0, 0));
+    for notice in wired.take(100) {
+        wired.pass(notice);
+        // Step by step the two agree: a subscription ended by the server
+        // answers no request.
+        assert_eq!(wired.carrier_counts(), wired.gateway_counts());
+    }
+    assert_eq!(wired.gateway_counts(), counts(5, 3));
+    assert_eq!(wired.carrier_counts(), counts(5, 3));
+    for answer in answers {
+        wired.pass(answer);
+    }
+    assert_eq!(wired.gateway_counts(), counts(0, 3));
+    assert_eq!(wired.carrier_counts(), counts(0, 3));
+    assert_eq!(wired.engine_subscriptions(), 3);
+
+    // The client was told of each end once, and had its five answers.
+    let replies = wired.read();
+    let mut ended: Vec<RequestId> = replies
+        .iter()
+        .filter_map(|out| match &out.reply {
+            Reply::Refused(refusal) if refusal.code == RefusalCode::Stopped => Some(out.request),
+            _ => None,
+        })
+        .collect();
+    ended.sort_unstable();
+    assert_eq!(ended, (1..=100).collect::<Vec<RequestId>>());
+    assert_eq!(replies.len(), 105);
+
+    wired.close();
+    wired.engines_come_to_hold(0);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_subscription_the_engine_ends_while_its_unsubscribe_is_on_the_way_is_ended_once() {
+    let (runtime, logs) = breakable();
+    let handle = runtime.handle();
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    let key = key_on(&handle, 0, 0);
+    wired.ask(&Message::subscribe(1, key.clone()));
+    assert_eq!(wired.engine_subscriptions(), 1);
+
+    // The partition stops, and its notice for the subscription waits in the
+    // port while the client, which has not heard, unsubscribes. The engine
+    // refuses that, as it refuses everything now.
+    stop(&handle, &logs[0], &key);
+    wired.send(&Message::unsubscribe(1, key.clone()));
+    assert_eq!(wired.carrier_counts(), counts(1, 1));
+    assert_eq!(wired.gateway_counts(), counts(1, 1));
+    for event in wired.take(2) {
+        wired.pass(event);
+    }
+    // The client hears once that it is over: the answer to its unsubscribe.
+    let replies = wired.read();
+    assert!(
+        refused_with(&replies, 1, RefusalCode::Stopped),
+        "{replies:?}"
+    );
+    assert_eq!(wired.engine_subscriptions(), 0);
+    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    assert_eq!(wired.carrier_counts(), counts(0, 0));
+    runtime.shutdown();
+}
+
+#[test]
+fn an_unsubscribe_refused_because_its_partition_stopped_leaves_no_subscription_anywhere() {
+    let (runtime, logs) = breakable();
+    let handle = runtime.handle();
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    let key = key_on(&handle, 0, 0);
+    wired.ask(&Message::subscribe(1, key.clone()));
+    assert_eq!(wired.engine_subscriptions(), 1);
+
+    // A deposit is on its way to the disk, which will fail it. The engine
+    // takes the unsubscribe meanwhile, and holds its answer behind the
+    // deposit.
+    logs[0].hold(true);
+    logs[0].fail_next_appends(1);
+    let deposit = handle.command(key.clone(), Command::Deposit(1));
+    wired.send(&Message::unsubscribe(1, key.clone()));
+    wired.engines_come_to_hold(0);
+    assert_eq!(wired.gateway_counts(), counts(1, 1));
+
+    // The disk fails, the engine stops, and the answer it held becomes a
+    // refusal. No notice follows: the engine let the subscription go when
+    // it took the unsubscribe.
+    logs[0].hold(false);
+    match deposit.wait() {
+        Outcome::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped),
+        other => panic!("expected the deposit to be refused, got {other:?}"),
+    }
+    wired.settle();
+    let replies = wired.read();
+    assert!(
+        refused_with(&replies, 1, RefusalCode::Stopped),
+        "{replies:?}"
+    );
+    // The engine holds nothing, so neither may the gateway or the carrier:
+    // nothing would ever end what they kept.
+    assert_eq!(wired.engine_subscriptions(), 0);
+    assert_eq!(wired.gateway_counts(), counts(0, 0));
+    assert_eq!(wired.carrier_counts(), counts(0, 0));
+    runtime.shutdown();
+}
+
+#[test]
+fn a_refusal_for_an_earlier_request_under_the_same_id_plants_no_subscription_the_gateway_forgot() {
+    let (runtime, logs) = breakable();
+    let handle = runtime.handle();
+    let stopped = key_on(&handle, 0, 0);
+    let healthy = key_on(&handle, 1, 0);
+    stop(&handle, &logs[0], &stopped);
+
+    // The refusal comes first: a command to the stopped partition is
+    // refused, and before the edge has passed that on the client subscribes
+    // under the same id, on the partition that runs.
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    wired.send(&Message::command(9, "deposit", stopped.clone(), "5"));
+    let refused = wired.take(1).pop().unwrap();
+    wired.send(&Message::subscribe(9, healthy.clone()));
+    let subscribed = wired.take(1).pop().unwrap();
+    wired.pass(refused);
+    wired.pass(subscribed);
+    wired.settle();
+    // Whatever the client was told, nobody holds a subscription that
+    // another has forgotten, and none outlives the connection.
+    assert_eq!(
+        wired.carrier_counts().subscriptions,
+        wired.gateway_counts().subscriptions
+    );
+    let held = wired.gateway_counts().subscriptions;
+    wired.engines_come_to_hold(held);
+    wired.close();
+    wired.engines_come_to_hold(0);
+
+    // The subscription is in place first, and the refusal comes after.
+    let mut wired = Wired::new(&runtime, Limits::default(), WireConfig::default());
+    wired.send(&Message::command(9, "deposit", stopped, "5"));
+    let refused = wired.take(1).pop().unwrap();
+    wired.send(&Message::subscribe(9, healthy));
+    let subscribed = wired.take(1).pop().unwrap();
+    wired.pass(subscribed);
+    wired.pass(refused);
+    wired.settle();
+    assert_eq!(
+        wired.carrier_counts().subscriptions,
+        wired.gateway_counts().subscriptions
+    );
+    let held = wired.gateway_counts().subscriptions;
+    wired.engines_come_to_hold(held);
+    wired.close();
+    wired.engines_come_to_hold(0);
+    runtime.shutdown();
+}

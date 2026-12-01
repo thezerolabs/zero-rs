@@ -3024,3 +3024,356 @@ fn not_leader_goes_only_to_a_client_that_said_it_reads_it() {
     older.deliver(2, overloaded.clone());
     assert_eq!(older.read(), vec![reply_event(2, overloaded)]);
 }
+
+/// A backend that keeps what it was told about subscriptions.
+#[derive(Default)]
+struct Told {
+    routed: Vec<Message>,
+    dropped: Vec<(RequestId, Bytes)>,
+}
+
+impl Backend for Told {
+    fn partition_of(&self, _: &[u8]) -> PartitionId {
+        0
+    }
+
+    fn route(&mut self, _: u64, message: Message) -> Result<(), Refusal> {
+        self.routed.push(message);
+        Ok(())
+    }
+
+    fn drop_subscription(&mut self, _: u64, request: RequestId, key: Bytes) {
+        self.dropped.push((request, key));
+    }
+
+    fn store_blob(&mut self, _: u64, _: RequestId, _: Bytes, _: Bytes) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn load_blob(&mut self, _: u64, _: RequestId, _: Bytes, _: BlobRef) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// A carrier in front of the gateway itself, so that a test sees what each
+/// of the two counts after everything that passes between them.
+struct Seam {
+    client: MemConn,
+    server: MemConn,
+    carrier: WireCarrier,
+    gateway: Gateway<Told>,
+    state: ConnState,
+    decoder: FrameDecoder,
+}
+
+impl Seam {
+    /// A connection whose preface has been taken.
+    fn open() -> Seam {
+        let (client, server) = MemConn::pair_single();
+        let mut seam = Seam {
+            client,
+            server,
+            carrier: WireCarrier::new(WireConfig::default()),
+            gateway: Gateway::new(Told::default(), Checks::new(), Limits::default()),
+            state: ConnState::new(ConnInfo::memory(1)),
+            decoder: FrameDecoder::new(Direction::ToClient, FrameLimits::default()),
+        };
+        seam.write(&PREFACE);
+        seam
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.client.write_all(S, bytes);
+        self.carrier.drive(
+            &mut self.server,
+            &mut self.gateway.conn(&mut self.state),
+            SECOND,
+        );
+    }
+
+    /// Sends a message from the client.
+    fn send(&mut self, message: &Message) {
+        self.write(&message_frame(message));
+    }
+
+    /// Passes a reply from the backend on as an edge does: through the
+    /// gateway, and to the carrier if the gateway says so.
+    fn reply(&mut self, request: RequestId, reply: Reply) {
+        let mut out = Outbound { request, reply };
+        if self.gateway.outgoing(&mut self.state, &mut out) {
+            self.carrier.deliver(
+                &mut self.server,
+                &mut self.gateway.conn(&mut self.state),
+                out,
+                SECOND,
+            );
+        }
+    }
+
+    /// Passes on the notice that the server ended a subscription, as an
+    /// edge does.
+    fn end(&mut self, request: RequestId, refusal: Refusal) {
+        if let Some(out) = self.gateway.ended(&mut self.state, request, refusal) {
+            self.carrier.deliver(
+                &mut self.server,
+                &mut self.gateway.conn(&mut self.state),
+                out,
+                SECOND,
+            );
+        }
+    }
+
+    /// The requests the client was refused since the last call, in order.
+    /// Panics if it was sent anything else.
+    fn refusals(&mut self) -> Vec<RequestId> {
+        let (bytes, _) = self.client.read_available(S).expect("read failed");
+        let mut input = &bytes[..];
+        let mut events = Vec::new();
+        while let Some(got) = self.decoder.decode(&mut input).expect("a bad frame") {
+            events_of(got, &FrameLimits::default(), &mut events);
+        }
+        events
+            .into_iter()
+            .map(|event| match event {
+                ClientEvent::Outbound(Outbound {
+                    request,
+                    reply: Reply::Refused(_),
+                }) => request,
+                other => panic!("expected a refusal, got {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Requests in flight and subscriptions, as the carrier counts them.
+    fn carrier(&self) -> (usize, usize) {
+        (self.carrier.in_flight(), self.carrier.subscriptions())
+    }
+
+    /// Requests in flight and subscriptions, as the gateway counts them.
+    fn gateway(&self) -> (usize, usize) {
+        (self.state.in_flight(), self.state.subscriptions())
+    }
+}
+
+fn subscribed() -> Reply {
+    Reply::Subscribed {
+        position: position(1),
+    }
+}
+
+#[test]
+fn a_step_down_that_ends_a_hundred_subscriptions_leaves_the_carrier_and_the_gateway_agreeing() {
+    let mut seam = Seam::open();
+    for request in 1..=100 {
+        seam.send(&Message::subscribe(request, format!("room-{request}")));
+        seam.reply(request, subscribed());
+    }
+    // Five queries wait for their answers, and the client has asked to end
+    // ten of the subscriptions and not heard yet.
+    for request in 201..=205 {
+        seam.send(&query(request));
+    }
+    for request in 1..=10 {
+        seam.send(&Message::unsubscribe(request, format!("room-{request}")));
+    }
+    assert_eq!(seam.gateway(), (15, 100));
+    assert_eq!(seam.carrier(), (15, 100));
+    // The client has read its hundred answers.
+    assert!(!seam.client.read_available(S).unwrap().0.is_empty());
+
+    // The replica steps down: every subscription ends, and no request was
+    // answered by that.
+    let stepped_down = Refusal::not_leader(Some(2), "this replica is a backup");
+    for request in 1..=100 {
+        seam.end(request, stepped_down.clone());
+        assert_eq!(seam.carrier(), seam.gateway(), "after the end of {request}");
+    }
+    assert_eq!(seam.gateway(), (15, 10));
+    // The ten unsubscribes are refused in their turn. Each refusal is the
+    // one thing the client hears about its subscription.
+    for request in 1..=10 {
+        seam.reply(request, Reply::Refused(stepped_down.clone()));
+        assert_eq!(
+            seam.carrier(),
+            seam.gateway(),
+            "after the refusal of {request}"
+        );
+    }
+    assert_eq!(seam.gateway(), (5, 0));
+    assert_eq!(seam.carrier(), (5, 0));
+    let mut told = seam.refusals();
+    told.sort_unstable();
+    assert_eq!(told, (1..=100).collect::<Vec<RequestId>>());
+
+    for request in 201..=205 {
+        seam.reply(request, answer(1));
+    }
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    // A subscription the server ended is gone from the backend already, so
+    // the backend is not asked to drop it.
+    assert!(seam.gateway.backend().dropped.is_empty());
+    // Every id is free again.
+    seam.send(&Message::subscribe(1, "room-1"));
+    seam.send(&query(100));
+    assert_eq!(seam.gateway(), (2, 1));
+    assert_eq!(seam.carrier(), (2, 1));
+    assert_eq!(seam.gateway.backend().routed.len(), 100 + 5 + 10 + 2);
+}
+
+#[test]
+fn a_subscription_that_ends_while_its_unsubscribe_waits_is_ended_once_in_either_order() {
+    let stopped = Refusal::new(RefusalCode::Stopped, "the partition stopped");
+
+    // The notice of the end comes first, then the refusal of the
+    // unsubscribe.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.reply(1, subscribed());
+    seam.send(&Message::unsubscribe(1, "t"));
+    seam.client.read_available(S).unwrap();
+    seam.end(1, stopped.clone());
+    assert_eq!(seam.carrier(), seam.gateway());
+    assert_eq!(seam.refusals(), Vec::<RequestId>::new());
+    seam.reply(1, Reply::Refused(stopped.clone()));
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    assert_eq!(seam.refusals(), vec![1]);
+
+    // The refusal of the unsubscribe comes first, then the notice.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.reply(1, subscribed());
+    seam.send(&Message::unsubscribe(1, "t"));
+    seam.client.read_available(S).unwrap();
+    seam.reply(1, Reply::Refused(stopped.clone()));
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    seam.end(1, stopped.clone());
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    assert_eq!(seam.refusals(), vec![1]);
+
+    // The subscribe itself is still on its way when the unsubscribe is
+    // sent, and both are refused.
+    let mut seam = Seam::open();
+    seam.send(&Message::subscribe(1, "t"));
+    seam.send(&Message::unsubscribe(1, "t"));
+    assert_eq!(seam.gateway(), (2, 1));
+    assert_eq!(seam.carrier(), (2, 1));
+    seam.reply(1, Reply::Refused(stopped.clone()));
+    assert_eq!(seam.gateway(), (1, 0));
+    assert_eq!(seam.carrier(), (1, 0));
+    seam.reply(1, Reply::Refused(stopped));
+    assert_eq!(seam.gateway(), (0, 0));
+    assert_eq!(seam.carrier(), (0, 0));
+    assert_eq!(seam.refusals(), vec![1, 1]);
+    assert!(seam.gateway.backend().dropped.is_empty());
+}
+
+#[test]
+fn a_request_under_the_id_of_a_subscription_is_refused_before_it_reaches_the_gateway() {
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    assert_eq!(rig.counts(), (1, 1));
+
+    // While the subscribe waits for its answer, and once it is in place,
+    // nothing else may go under its id.
+    for round in 0..2 {
+        let mut bytes = message_frame(&query(1));
+        bytes.extend_from_slice(&message_frame(&command(1)));
+        bytes.extend_from_slice(&message_frame(&Message::signal(1, "typing", "t", "")));
+        bytes.extend_from_slice(&message_frame(&Message::subscribe(1, "other")));
+        frame::put_store_blob(&mut bytes, 1, b"", b"hello", usize::MAX).unwrap();
+        frame::put_load_blob(&mut bytes, 1, b"", &sample_blob()).unwrap();
+        // In a batch too.
+        bytes.extend_from_slice(&batch_frame(b"", &[query(1), command(2)]));
+        rig.send(&bytes);
+        let events = rig.read();
+        let refused: Vec<(RequestId, RefusalCode)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ClientEvent::Outbound(Outbound {
+                    request,
+                    reply: Reply::Refused(refusal),
+                }) => Some((*request, refusal.code)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, vec![(1, RefusalCode::BadMessage); 7], "{events:?}");
+        assert!(rig.gateway.stored.is_empty());
+        assert!(rig.gateway.loaded.is_empty());
+        // Only the command of the batch, which has an id of its own, went
+        // on.
+        let taken: Vec<RequestId> = rig.gateway.take().iter().map(|m| m.request).collect();
+        if round == 0 {
+            assert_eq!(taken, vec![1, 2]);
+            assert_eq!(rig.counts(), (2, 1));
+            rig.deliver(2, answer(1));
+            rig.deliver(1, subscribed());
+        } else {
+            assert_eq!(taken, vec![2]);
+            assert_eq!(rig.counts(), (1, 1));
+            rig.deliver(2, answer(1));
+        }
+        assert_eq!(rig.counts(), (0, 1));
+        rig.read();
+    }
+
+    // Its unsubscribe is the one message that may, and when that is
+    // answered the id is free.
+    rig.send(&message_frame(&Message::unsubscribe(1, "t")));
+    assert_eq!(rig.gateway.take().len(), 1);
+    rig.send(&message_frame(&query(1)));
+    assert!(rig.gateway.take().is_empty());
+    rig.deliver(1, Reply::Unsubscribed);
+    assert_eq!(rig.counts(), (0, 0));
+    rig.send(&message_frame(&query(1)));
+    assert_eq!(rig.gateway.take().len(), 1);
+    assert_eq!(rig.counts(), (1, 0));
+}
+
+#[test]
+fn the_carrier_ends_a_subscription_on_what_the_gateway_ends_it_on() {
+    let mut rig = Rig::open(WireConfig::default());
+
+    // A refusal for an open subscription with no unsubscribe waiting is the
+    // server ending it. No request is answered by that.
+    rig.send(&message_frame(&Message::subscribe(1, "t")));
+    rig.deliver(1, subscribed());
+    rig.send(&message_frame(&query(2)));
+    assert_eq!(rig.counts(), (1, 1));
+    rig.deliver(1, refused(RefusalCode::Stopped, ""));
+    assert_eq!(rig.counts(), (1, 0));
+    rig.deliver(2, answer(1));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // A refused unsubscribe is the end of its subscription: the partition
+    // refuses one only when it has stopped, and then it holds none.
+    rig.send(&message_frame(&Message::subscribe(3, "t")));
+    rig.deliver(3, subscribed());
+    rig.send(&message_frame(&Message::unsubscribe(3, "t")));
+    assert_eq!(rig.counts(), (1, 1));
+    rig.deliver(3, refused(RefusalCode::Stopped, ""));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // An unsubscribe the gateway refuses at once ends nothing.
+    rig.send(&message_frame(&Message::subscribe(4, "t")));
+    rig.deliver(4, subscribed());
+    rig.gateway.refuse.push_back(Refusal::overloaded(1));
+    rig.send(&message_frame(&Message::unsubscribe(4, "t")));
+    assert_eq!(rig.counts(), (0, 1));
+    rig.deliver(4, refused(RefusalCode::Stopped, ""));
+    assert_eq!(rig.counts(), (0, 0));
+
+    // The answer to an unsubscribe ends only a subscription that has one
+    // waiting, and the answer to a subscribe makes none that was not asked
+    // for.
+    rig.send(&message_frame(&Message::subscribe(5, "t")));
+    rig.deliver(5, subscribed());
+    rig.deliver(5, Reply::Unsubscribed);
+    assert_eq!(rig.counts(), (0, 1));
+    rig.deliver(6, subscribed());
+    assert_eq!(rig.counts(), (0, 1));
+    assert!(!rig.carrier.is_done());
+}
