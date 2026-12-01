@@ -73,10 +73,19 @@ pub struct WireConfig {
     /// How long a new connection may take to send the preface before it is
     /// closed.
     pub preface_timeout: Nanos,
-    /// How long output may wait without the connection taking any of it
-    /// before the connection is closed. It is also the longest a connection
-    /// is kept open to send what was queued ahead of a `GOAWAY`.
+    /// How long output that waits for the client may stand still before
+    /// the connection is closed. What the client takes buys time only at
+    /// [`WireConfig::min_rate`], and never more than this much (DX11800).
+    /// It is also the longest a connection is kept open to send what was
+    /// queued ahead of a `GOAWAY`, at whatever rate the client takes it.
     pub write_timeout: Nanos,
+    /// The fewest bytes a second a client may take while output waits for
+    /// it. A client that keeps to it is never closed for being slow. One
+    /// below it is closed after about
+    /// `write_timeout / (1 - rate / min_rate)`, and one that takes a byte
+    /// now and then after about `write_timeout`. Zero asks for no rate: any
+    /// byte the client takes then starts `write_timeout` again (DX11801).
+    pub min_rate: u32,
 }
 
 impl Default for WireConfig {
@@ -84,8 +93,8 @@ impl Default for WireConfig {
     /// bytes (room for the longest credential), batch frames of 4 MiB plus
     /// 64 bytes with at most 4096 messages,
     /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
-    /// 60 seconds idle, 5 seconds for the preface and 30 seconds for stalled
-    /// output.
+    /// 60 seconds idle, 5 seconds for the preface, 30 seconds for stalled
+    /// output and a minimum rate of 1024 bytes a second.
     fn default() -> WireConfig {
         WireConfig {
             max_frame: DEFAULT_MAX_FRAME,
@@ -98,6 +107,7 @@ impl Default for WireConfig {
             idle_timeout: 60 * SECOND,
             preface_timeout: 5 * SECOND,
             write_timeout: 30 * SECOND,
+            min_rate: 1024,
         }
     }
 }
@@ -131,6 +141,7 @@ mod tests {
         assert_eq!(config.idle_timeout, 60_000_000_000);
         assert_eq!(config.preface_timeout, 5_000_000_000);
         assert_eq!(config.write_timeout, 30_000_000_000);
+        assert_eq!(config.min_rate, 1024);
         assert_eq!(config.limits(), FrameLimits::default());
     }
 

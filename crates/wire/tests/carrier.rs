@@ -1004,7 +1004,12 @@ fn a_subscriber_still_has_to_show_it_is_there() {
 
 #[test]
 fn a_client_that_takes_no_output_is_closed_after_the_write_timeout() {
-    let mut rig = Rig::open(WireConfig::default());
+    // With no minimum rate, which is how it was before there was one.
+    let config = WireConfig {
+        min_rate: 0,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
     rig.send(&message_frame(&query(1)));
     rig.client.set_window(10);
     rig.deliver(1, answer(1000));
@@ -3570,4 +3575,98 @@ fn a_client_that_takes_a_byte_of_its_output_just_inside_the_timeout_is_closed_al
         assert!(rig.carrier.is_done(), "pushes {pushes}");
         assert_eq!(rig.gateway.budget.used(), before, "pushes {pushes}");
     }
+}
+
+/// A client with one request answered by `len` bytes, of which the
+/// connection has taken `window` and no more.
+fn owed_an_answer(config: WireConfig, len: usize, window: usize) -> Rig {
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&query(1)));
+    rig.client.set_window(window);
+    rig.deliver(1, answer(len));
+    assert!(rig.carrier.pending_output() >= len - window);
+    rig
+}
+
+#[test]
+fn output_the_client_takes_buys_time_only_at_the_minimum_rate() {
+    let mut rig = owed_an_answer(WireConfig::default(), 1000, 10);
+    let deadline = rig.now + 30 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // Five bytes are worth five 1024ths of a second, rounded up to a whole
+    // nanosecond, and not another 30 seconds.
+    rig.now += 20 * SECOND;
+    assert_eq!(rig.client.read(S, &mut [0u8; 5]), Ok(Read::Data(5)));
+    rig.drive();
+    let deadline = deadline + 4_882_813;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn a_client_that_takes_its_output_at_the_minimum_rate_is_never_closed_for_being_slow() {
+    let config = WireConfig::default();
+    let (grace, rate) = (config.write_timeout, config.min_rate as usize);
+    // An answer that takes more than three times as long to leave as output
+    // may stand still.
+    let mut rig = owed_an_answer(config, 100_000, rate);
+    let start = rig.now;
+    let mut events = Vec::new();
+    while events.is_empty() {
+        let (more, bytes) = rig.read_counted();
+        assert!(bytes > 0 && bytes <= rate, "{bytes}");
+        events.extend(more);
+        rig.now += SECOND;
+        // The room the client made is reported to the carrier here.
+        rig.drive();
+        assert!(!rig.carrier.is_done());
+    }
+    assert!(rig.now - start > 3 * grace);
+    assert_eq!(events, vec![reply_event(1, answer(100_000))]);
+    // Nothing is owed any more, and only the idle clock runs.
+    assert_eq!(rig.carrier.pending_output(), 0);
+    assert!(rig.carrier.next_timeout() > Some(rig.now + grace));
+}
+
+#[test]
+fn output_taken_once_the_time_is_up_buys_no_more_of_it() {
+    let config = WireConfig::default();
+    let grace = config.write_timeout;
+    let mut rig = owed_an_answer(config, 50_000, 10);
+    // Far more bytes than the time is worth, in the turn in which it ends.
+    rig.now += grace;
+    rig.client.set_window(40_000);
+    assert_eq!(rig.client.read(S, &mut [0u8; 10]), Ok(Read::Data(10)));
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
+}
+
+#[test]
+fn with_no_minimum_rate_any_byte_of_output_taken_starts_the_time_again() {
+    let config = WireConfig {
+        min_rate: 0,
+        ..WireConfig::default()
+    };
+    let grace = config.write_timeout;
+    let mut rig = owed_an_answer(config, 4000, 64);
+    let start = rig.now;
+    drip(&mut rig, grace - 1, start + 10 * grace, |rig| {
+        assert_eq!(rig.client.read(S, &mut [0u8; 1]), Ok(Read::Data(1)));
+    });
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + grace));
+    // And is closed when it takes no more.
+    rig.now += grace;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("client is not reading"));
 }

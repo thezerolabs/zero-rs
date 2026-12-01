@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read, Reply,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read, Reply,
     RequestId, SharedCredential, StreamError, StreamId, StreamKind, codec,
 };
 
@@ -92,6 +92,11 @@ struct Sub {
 /// [`Dispatch`] gives. When that has no room, the client is told
 /// `Overloaded` and the connection closes.
 ///
+/// How long it holds output is bounded too. Output that waits for the
+/// client may stand still for [`WireConfig::write_timeout`], and what the
+/// client takes buys time only at [`WireConfig::min_rate`]: a client that
+/// takes a byte now and then is closed all the same (DX11800).
+///
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
 ///
@@ -152,7 +157,10 @@ pub struct WireCarrier {
     highest: Option<RequestId>,
     preface_at: Option<Nanos>,
     idle_at: Option<Nanos>,
-    stall_at: Option<Nanos>,
+    /// The pace of output the client has not taken, while there is any.
+    /// Only bytes it takes move it on, and only at the minimum rate
+    /// (DX11800).
+    stall: Option<Pace>,
     closing_at: Option<Nanos>,
     /// What is taken from the server's budget for what the connection
     /// holds.
@@ -190,7 +198,7 @@ impl WireCarrier {
             highest: None,
             preface_at: None,
             idle_at: None,
-            stall_at: None,
+            stall: None,
             closing_at: None,
             charge: Charge::new(),
         }
@@ -324,19 +332,18 @@ impl WireCarrier {
         // What is offered may be taken in part, and what is left moves, so
         // nothing queued from here on is gathered into it.
         self.joinable = None;
-        let mut progress = false;
+        let mut moved = 0;
         if !self.write_blocked && self.sent < self.out.len() {
             let offered = self.out.len() - self.sent;
-            let taken = conn.write(STREAM, &self.out[self.sent..])?.min(offered);
-            self.sent += taken;
-            progress = taken > 0;
-            self.write_blocked = taken < offered;
+            moved = conn.write(STREAM, &self.out[self.sent..])?.min(offered);
+            self.sent += moved;
+            self.write_blocked = moved < offered;
         }
         if self.sent == self.out.len() {
             self.out.clear();
             self.out.shrink_to(KEEP_OUTPUT);
             self.sent = 0;
-            self.stall_at = None;
+            self.stall = None;
         } else {
             if self.sent >= self.out.len() - self.sent {
                 // What was sent is at least as much as what is left, so
@@ -345,8 +352,13 @@ impl WireCarrier {
                 self.out.drain(..self.sent);
                 self.sent = 0;
             }
-            if progress || self.stall_at.is_none() {
-                self.stall_at = Some(now.saturating_add(self.config.write_timeout));
+            let grace = self.config.write_timeout;
+            match &mut self.stall {
+                // Bytes taken once the time has run out buy no more of it:
+                // the carrier sends before it looks at its deadlines.
+                Some(pace) if pace.expired(now) => {}
+                Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+                None => self.stall = Some(Pace::start(now, grace)),
             }
         }
         Ok(())
@@ -791,7 +803,7 @@ impl WireCarrier {
         let due = |at: Option<Nanos>| at.is_some_and(|at| at <= now);
         let why: &[u8] = match self.phase {
             Phase::Done => return,
-            _ if due(self.stall_at) => b"client is not reading",
+            _ if self.stall.is_some_and(|pace| pace.expired(now)) => b"client is not reading",
             Phase::Closing if due(self.closing_at) => b"client is not reading",
             Phase::Preface if due(self.preface_at) => b"preface timeout",
             Phase::Open if due(self.idle_at) => b"idle timeout",
@@ -848,7 +860,7 @@ impl WireCarrier {
         self.joinable = None;
         self.preface_at = None;
         self.idle_at = None;
-        self.stall_at = None;
+        self.stall = None;
         self.closing_at = None;
     }
 }
@@ -946,15 +958,11 @@ impl Carrier for WireCarrier {
             // has been gathered for the client.
             return Some(0);
         }
-        [
-            self.preface_at,
-            self.idle_at,
-            self.stall_at,
-            self.closing_at,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        let stall = self.stall.map(|pace| pace.deadline());
+        [self.preface_at, self.idle_at, stall, self.closing_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn is_done(&self) -> bool {

@@ -235,6 +235,7 @@ fn config(input: &mut Input<'_>) -> WireConfig {
         idle_timeout: 60 * SECOND,
         preface_timeout: 5 * SECOND,
         write_timeout: 30 * SECOND,
+        min_rate: 1024,
     }
 }
 
