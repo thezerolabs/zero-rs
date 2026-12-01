@@ -8,17 +8,17 @@ use std::ops::Deref;
 
 use bytes::Bytes;
 
-/// The longest value a [`SmallBytes`] holds inline: what fits beside its
-/// length without making it larger than a [`Bytes`]. 23 bytes on a 64-bit
-/// target.
-pub const INLINE: usize = size_of::<Bytes>() - size_of::<usize>() - 1;
+/// What fits beside the length without making a `SmallBytes` larger than a
+/// [`Bytes`]: the tag of the enum takes the place of a pointer that is never
+/// null in the `Bytes`.
+const INLINE: usize = size_of::<Bytes>() - size_of::<usize>() - 1;
 
 /// A byte string for routing keys and other short values (DX0102).
 ///
-/// A value of up to [`INLINE`] bytes is held in the `SmallBytes` itself, so
-/// making, cloning and dropping one allocates nothing. A longer value is a
-/// [`Bytes`]: made from a `Bytes`, it shares that buffer; made from a slice,
-/// it is copied into a new one.
+/// A value of up to [`SmallBytes::MAX_INLINE`] bytes is held in the
+/// `SmallBytes` itself, so making, cloning and dropping one allocates
+/// nothing. A longer value is a [`Bytes`]: made from a `Bytes`, it shares
+/// that buffer; made from a slice, it is copied into a new one.
 ///
 /// It is the size of a `Bytes`. Two values with the same bytes are equal,
 /// order and hash alike, and hash as the slice does, so a map keyed by
@@ -30,11 +30,14 @@ pub struct SmallBytes(Repr);
 enum Repr {
     /// `bytes[..len]`. The rest of `bytes` is zero.
     Inline { len: u8, bytes: [u8; INLINE] },
-    /// Longer than [`INLINE`].
+    /// Longer than `INLINE`.
     Shared(Bytes),
 }
 
 impl SmallBytes {
+    /// The longest value held inline: 23 bytes on a 64-bit target.
+    pub const MAX_INLINE: usize = INLINE;
+
     /// The empty byte string.
     pub const fn new() -> SmallBytes {
         SmallBytes(Repr::Inline {
@@ -179,7 +182,10 @@ mod tests {
     #[test]
     fn a_small_bytes_is_no_larger_than_a_bytes() {
         assert!(size_of::<SmallBytes>() <= size_of::<Bytes>());
-        assert_eq!(INLINE, size_of::<Bytes>() - size_of::<usize>() - 1);
+        assert_eq!(
+            SmallBytes::MAX_INLINE,
+            size_of::<Bytes>() - size_of::<usize>() - 1
+        );
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -187,7 +193,7 @@ mod tests {
     fn on_a_64_bit_target_it_is_32_bytes_and_holds_23_inline() {
         assert_eq!(size_of::<Bytes>(), 32);
         assert_eq!(size_of::<SmallBytes>(), 32);
-        assert_eq!(INLINE, 23);
+        assert_eq!(SmallBytes::MAX_INLINE, 23);
     }
 
     #[test]
@@ -205,7 +211,11 @@ mod tests {
                 assert_eq!(small.as_slice(), value);
                 assert_eq!(&*small, value);
                 assert_eq!(small.len(), len);
-                assert_eq!(small.is_inline(), len <= INLINE, "{len} bytes");
+                assert_eq!(
+                    small.is_inline(),
+                    len <= SmallBytes::MAX_INLINE,
+                    "{len} bytes"
+                );
                 assert_eq!(small.clone(), small);
             }
         }

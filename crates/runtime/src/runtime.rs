@@ -540,9 +540,8 @@ impl Health {
 /// answered with a refusal that says so; nothing here waits for room.
 ///
 /// A routing key is taken as anything that becomes a [`SmallBytes`]: one of
-/// up to [`INLINE`](zr_base::small_bytes::INLINE) bytes, given as a `&str`,
-/// a `&[u8]` or an owned string, travels to its partition without an
-/// allocation (DX0103).
+/// up to [`SmallBytes::MAX_INLINE`] bytes, given as a `&str`, a `&[u8]` or
+/// an owned string, travels to its partition without an allocation (DX0103).
 pub struct Handle<A: App> {
     shared: Arc<Shared<A>>,
 }

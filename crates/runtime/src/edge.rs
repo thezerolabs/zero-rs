@@ -162,8 +162,8 @@ impl<A: App> EdgeShared<A> {
 
 /// Who a command or query is from and which key it is for.
 ///
-/// Each part of up to [`INLINE`](zr_base::small_bytes::INLINE) bytes is
-/// carried without an allocation (DX0103).
+/// Each part of up to [`SmallBytes::MAX_INLINE`] bytes is carried without
+/// an allocation (DX0103).
 #[derive(Clone, Debug, Default)]
 pub struct Origin {
     /// The routing key.
