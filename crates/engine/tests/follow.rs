@@ -309,8 +309,11 @@ impl Checked {
 
 /// Takes one from `left` if any is left.
 fn take_one(left: &AtomicU32) -> bool {
-    left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-        .is_ok()
+    let n = left.load(Ordering::Relaxed);
+    if n > 0 {
+        left.store(n - 1, Ordering::Relaxed);
+    }
+    n > 0
 }
 
 impl SnapshotStore for Checked {
