@@ -456,19 +456,41 @@ fn read_closed(dir: &dyn Dir) -> io::Result<Option<Closed>> {
 /// if an earlier open's sync failed, its zeros may be in the cache and not on
 /// the disk, where the rest of an unfinished batch still is. Only writing
 /// them again makes the sync below cover them (D133).
+///
+/// No write of this starts inside a sector, in a log that pads its batches.
+/// A drive writes whole sectors, and a write that covers one in part can,
+/// torn by a crash, leave all of it as neither what it was nor what it was
+/// to be. In a segment that holds a header and nothing more, the batch is
+/// the header and `tail` is inside the header's sector: a wipe that started
+/// there, torn so, left the header as noise, in a log that had lost
+/// nothing. So where `tail` is not at the start of a sector, the batch and
+/// the first zeros go out as one write, from the start of the sector `from`
+/// is in to the next megabyte of the segment or to its end, and the zeros
+/// after them megabyte by megabyte. Everywhere else the batch is one write
+/// and the zeros are others, as they always were (DX11324).
 fn settle_tail(file: &mut dyn File, from: u64, tail: u64, size: u64) -> io::Result<()> {
-    let mut last = vec![0u8; (tail - from) as usize];
+    const STEP: u64 = 1 << 20;
+    let align = pad_align(&*file);
+    // Where the first write starts, and where it ends and the zeros that
+    // are writes of their own start.
+    let (from, first_end) = if align > 1 && !tail.is_multiple_of(align) {
+        (from - from % align, size.min((tail / STEP + 1) * STEP))
+    } else {
+        (from, tail)
+    };
+    let held = (tail - from) as usize;
+    let mut first = vec![0u8; (first_end - from) as usize];
     let mut got = 0;
-    while got < last.len() {
-        let n = file.read_at(from + got as u64, &mut last[got..])?;
+    while got < held {
+        let n = file.read_at(from + got as u64, &mut first[got..held])?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         got += n;
     }
-    file.write_at(from, &last)?;
-    let zeros = vec![0u8; (1usize << 20).min((size - tail) as usize)];
-    let mut at = tail;
+    file.write_at(from, &first)?;
+    let zeros = vec![0u8; STEP.min(size - first_end) as usize];
+    let mut at = first_end;
     while at < size {
         let n = zeros.len().min((size - at) as usize);
         file.write_at(at, &zeros[..n])?;

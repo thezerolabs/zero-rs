@@ -136,3 +136,77 @@ fn an_open_torn_while_it_wipes_a_padded_log_that_holds_no_record_leaves_the_head
         broken.first()
     );
 }
+
+#[test]
+fn an_open_torn_while_it_wipes_a_padded_log_that_holds_records_loses_none_of_them() {
+    // The last batch is the first of its segment, or not; the segment has
+    // room after it, or is full, at one sector size or the other.
+    for records in [1, 3, 4, 5, 16, 17] {
+        let broken = torn_at_the_open(records);
+        assert!(
+            broken.is_empty(),
+            "{records} records: {} of 300 seeds, the first: {:?}",
+            broken.len(),
+            broken.first()
+        );
+    }
+}
+
+#[test]
+fn an_open_torn_while_it_wipes_what_a_torn_first_batch_left_leaves_the_header_whole() {
+    let mut broken = Vec::new();
+    for seed in 0..300 {
+        let (disk, clock) = sim(seed);
+        let mut wal = open(&disk).unwrap();
+        // The sync of the first batch fails. Nothing is acknowledged, and
+        // the crash leaves each sector of the batch written or not: the
+        // segment can hold its header and a part of a batch after it.
+        disk.fail_next_syncs_in(DIR, 1);
+        let payload = record(1);
+        let mut records = Records::new();
+        records.push(&payload);
+        let failed = match wal.begin_append(&records) {
+            Err(_) => true,
+            Ok(()) => loop {
+                if let Some(result) = wal.poll_append() {
+                    break result.is_err();
+                }
+                clock.advance(25_000);
+            },
+        };
+        assert!(failed, "seed {seed}: no sync failed");
+        drop(wal);
+        disk.crash();
+        // The open that wipes what was left is torn as well.
+        disk.fail_next_syncs_in(DIR, 1);
+        assert!(open(&disk).is_err(), "seed {seed}: no sync failed");
+        disk.crash();
+        // The record was never acknowledged: it is there whole, or not.
+        let mut count = match open(&disk) {
+            Ok(wal) => wal.last().0,
+            Err(e) => {
+                broken.push((seed, format!("the log does not open: {e:?}")));
+                continue;
+            }
+        };
+        if count > 1 {
+            broken.push((seed, format!("the log ends at {count}")));
+            continue;
+        }
+        let after = whole(&disk, count).and_then(|mut wal| {
+            append_next(&mut wal, &clock, &mut count);
+            drop(wal);
+            disk.crash();
+            whole(&disk, count).map(|_| ())
+        });
+        if let Err(why) = after {
+            broken.push((seed, why));
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "{} of 300 seeds, the first: {:?}",
+        broken.len(),
+        broken.first()
+    );
+}
