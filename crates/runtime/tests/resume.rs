@@ -503,9 +503,11 @@ fn next(port: &mut EdgePort<Ledger>) -> (u64, u64, Outcome<Ledger>) {
 
 #[test]
 fn an_edge_subscriber_gets_its_history_before_live_items_and_can_end_it_at_any_point() {
+    // Room for 125 items, of which the history may take 62: the 20 items
+    // published while it is read always find room when they follow.
     let runtime = Runtime::builder(Ledger)
         .memory()
-        .configure(|cfg| cfg.edge_queue = 64)
+        .configure(|cfg| cfg.edge_queue = 256)
         .start()
         .unwrap();
     let handle = runtime.handle();
