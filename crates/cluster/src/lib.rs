@@ -24,7 +24,11 @@
 //! * A replica writes each view it takes part in to its superblock, and
 //!   syncs it, before it says anything in that view. A replica that cannot
 //!   trust its superblock takes no part until the group has told it the
-//!   view (DX0510).
+//!   view, and no part in a view change until its log has followed that
+//!   view's primary (DX0510).
+//! * A primary held up by a damaged batch that no peer supplies steps
+//!   down, so that the group goes on without the batch, which cannot have
+//!   been committed (DX0521).
 //! * A damaged batch is faulty, never taken for absent. A replica truncates
 //!   its log only at a batch shown to differ from the primary's log, and
 //!   never at or below its commit point. A faulty batch is repaired with a
