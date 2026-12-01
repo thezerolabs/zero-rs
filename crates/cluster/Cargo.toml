@@ -1,0 +1,14 @@
+[package]
+name = "zero-rs-cluster"
+description = "zero-rs: the replicated cluster's core: Viewstamped Replication with protocol-aware recovery, as a state machine that does no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+zr-core.workspace = true
+zr-base.workspace = true
+zr-wal.workspace = true
+bytes.workspace = true

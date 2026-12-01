@@ -1,0 +1,54 @@
+//! The replicated cluster's core: Viewstamped Replication with
+//! protocol-aware recovery, as a state machine that does no I/O.
+//!
+//! A partition's log is kept by a group of 2f + 1 replicas. One of them, the
+//! primary of the current view, orders appends; the group commits a batch
+//! once f + 1 replicas hold it durably, and keeps every committed batch while
+//! at most f replicas are lost or damaged.
+//!
+//! # Driving a replica
+//!
+//! A [`Replica`] opens no socket, reads no clock and touches no disk. The
+//! caller gives it the time, the messages that arrive and the reports of its
+//! disk operations, and carries out the [`Output`]s it returns, in order:
+//! messages to send, operations for the store that keeps its log and
+//! superblock, and the moves of its commit point. The same replica runs under
+//! a simulated network and disk in tests and under the real ones in a
+//! server.
+//!
+//! # What it promises
+//!
+//! * A batch is reported committed only once f + 1 replicas hold it durably
+//!   in one view, and a committed batch is in the log of every later
+//!   primary.
+//! * A replica writes each view it takes part in to its superblock, and
+//!   syncs it, before it says anything in that view. A replica that cannot
+//!   trust its superblock takes no part until the group has told it the
+//!   view (DX0510).
+//! * A damaged batch is faulty, never taken for absent. A replica truncates
+//!   its log only at a batch shown to differ from the primary's log, and
+//!   never at or below its commit point. A faulty batch is repaired with a
+//!   copy from a peer whose chain hash matches the one known for it
+//!   (DX0514, DX0515).
+//! * A read is answered only from committed state that includes every write
+//!   committed before the read arrived (DX0517).
+//!
+//! # Not here yet
+//!
+//! Releasing the log behind a snapshot, sending a snapshot to a replica that
+//! is too far behind, and leases for reads that skip the round trip are not
+//! part of this version (DX0517, DX0519).
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod config;
+mod disk;
+mod log;
+mod message;
+mod replica;
+
+pub use config::{Config, MAX_REPLICAS};
+pub use disk::{Boot, BootError, DiskDone, DiskOp, Found};
+pub use message::{Body, DecodeError, Message};
+pub use replica::{BatchState, Counters, Output, Replica, Role};

@@ -1,0 +1,415 @@
+//! A small group of replicas over an in-memory network and store, driven
+//! one step at a time, for scenarios that need exact control over who hears
+//! what and what each disk holds.
+//!
+//! Each step delivers every message in flight, carries out every disk
+//! operation given so far, moves the clock on by a millisecond and lets every
+//! replica's timers run. Every message goes through the codec.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+
+use bytes::Bytes;
+use zero_rs_cluster::{
+    BatchState, Body, Boot, Config, DiskDone, DiskOp, Found, Message, Output, Replica, Role,
+};
+use zr_core::{Lsn, Records, Refusal};
+use zr_wal::SuperblockState;
+use zr_wal::batch::{check_batch, decode_batch_header};
+
+/// The cluster every group belongs to.
+pub const CLUSTER: u64 = 7;
+/// A millisecond, in nanoseconds.
+pub const MS: u64 = 1_000_000;
+
+/// What one replica's disk holds, and the operations given to it and not
+/// yet carried out.
+#[derive(Debug, Default)]
+pub struct Store {
+    /// The superblock, if it can be trusted.
+    pub superblock: Option<SuperblockState>,
+    /// The batches, by first position.
+    pub batches: BTreeMap<u64, Bytes>,
+    /// Operations given and not yet carried out. A crash loses them.
+    pub pending: VecDeque<DiskOp>,
+    /// The `after` of every truncation carried out.
+    pub truncated: Vec<u64>,
+    /// While set, operations wait.
+    pub paused: bool,
+    /// Fail the next write or superblock write.
+    pub fail_next: bool,
+}
+
+impl Store {
+    /// What a replica finds when it starts.
+    pub fn boot(&self) -> Boot {
+        let batches = self
+            .batches
+            .iter()
+            .map(|(&first, bytes)| match check_batch(bytes) {
+                Ok(h) => Found {
+                    first,
+                    header: Some(h),
+                    intact: true,
+                },
+                Err(_) => Found {
+                    first,
+                    header: decode_batch_header(bytes).ok(),
+                    intact: false,
+                },
+            })
+            .collect();
+        Boot {
+            superblock: self.superblock,
+            batches,
+        }
+    }
+
+    fn complete(&mut self) -> Option<DiskDone> {
+        let op = self.pending.pop_front()?;
+        let writes = !matches!(op, DiskOp::Read { .. });
+        if writes && self.fail_next {
+            self.fail_next = false;
+            return Some(DiskDone::Failed);
+        }
+        Some(match op {
+            DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
+                self.batches.insert(first, frame);
+                DiskDone::Done
+            }
+            DiskOp::Truncate { after } => {
+                let _ = self.batches.split_off(&(after + 1));
+                self.truncated.push(after);
+                DiskDone::Done
+            }
+            DiskOp::Read { first } => DiskDone::Read(self.batches.get(&first).cloned()),
+            DiskOp::Superblock(state) => {
+                self.superblock = Some(state);
+                DiskDone::Done
+            }
+        })
+    }
+
+    /// Flips a bit in the last byte of the batch that starts at `first`: its
+    /// body no longer passes its checksum.
+    pub fn damage_body(&mut self, first: u64) {
+        let mut b = self.batches[&first].to_vec();
+        let at = b.len() - 1;
+        b[at] ^= 0x40;
+        self.batches.insert(first, Bytes::from(b));
+    }
+
+    /// Flips a bit in the header of the batch that starts at `first`: its
+    /// header can no longer be read.
+    pub fn damage_header(&mut self, first: u64) {
+        let mut b = self.batches[&first].to_vec();
+        b[10] ^= 0x01;
+        self.batches.insert(first, Bytes::from(b));
+    }
+}
+
+/// One replica: the running state machine, if it is up, and its disk.
+#[derive(Debug, Default)]
+pub struct Node {
+    /// The replica, while it is up.
+    pub replica: Option<Replica>,
+    /// Its disk.
+    pub store: Store,
+    /// Every view and role it reported.
+    pub roles: Vec<(u64, Role)>,
+    /// Every read it answered or refused.
+    pub reads: Vec<(u64, Result<Lsn, Refusal>)>,
+}
+
+/// A group of replicas and the network between them.
+pub struct Group {
+    /// The time.
+    pub now: u64,
+    /// The replicas.
+    pub nodes: Vec<Node>,
+    /// Messages in flight: to whom, encoded.
+    net: VecDeque<(u16, Bytes)>,
+    /// Links that drop everything: `blocked[from][to]`.
+    pub blocked: Vec<Vec<bool>>,
+    /// Every message sent while `recording` is set: from, to, the message,
+    /// and the role its sender last reported before sending it.
+    pub sent: Vec<(u16, u16, Message, Option<Role>)>,
+    /// Whether to keep every message sent.
+    pub recording: bool,
+    seed: u64,
+    tune: fn(&mut Config),
+}
+
+fn usual(_: &mut Config) {}
+
+impl Group {
+    /// A group of `n` replicas whose superblocks are formatted, all started.
+    pub fn new(n: u16, seed: u64) -> Group {
+        Group::tuned(n, seed, usual)
+    }
+
+    /// The same, with each configuration changed by `tune`.
+    pub fn tuned(n: u16, seed: u64, tune: fn(&mut Config)) -> Group {
+        let mut g = Group {
+            now: 0,
+            nodes: (0..n).map(|_| Node::default()).collect(),
+            net: VecDeque::new(),
+            blocked: vec![vec![false; n as usize]; n as usize],
+            sent: Vec::new(),
+            recording: false,
+            seed,
+            tune,
+        };
+        for i in 0..n as usize {
+            g.nodes[i].store.superblock = Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            });
+            g.start(i);
+        }
+        g
+    }
+
+    /// The configuration of replica `i`.
+    pub fn config(&self, i: usize) -> Config {
+        let n = self.nodes.len() as u16;
+        let mut c = Config::new(CLUSTER, 0, i as u16, n, self.seed * 100 + i as u64);
+        (self.tune)(&mut c);
+        c
+    }
+
+    /// Starts replica `i` from its disk.
+    pub fn start(&mut self, i: usize) {
+        self.try_start(i).expect("the replica starts");
+    }
+
+    /// Starts replica `i` from its disk, if it can.
+    pub fn try_start(&mut self, i: usize) -> Result<(), zero_rs_cluster::BootError> {
+        let boot = self.nodes[i].store.boot();
+        self.nodes[i].store.pending.clear();
+        let mut out = Vec::new();
+        let r = Replica::new(self.config(i), boot, self.now, &mut out)?;
+        self.nodes[i].replica = Some(r);
+        self.handle(i, out);
+        Ok(())
+    }
+
+    /// Stops replica `i` at once: what its disk had not carried out is lost.
+    pub fn crash(&mut self, i: usize) {
+        self.nodes[i].replica = None;
+        self.nodes[i].store.pending.clear();
+    }
+
+    /// Cuts or heals both directions between `a` and `b`.
+    pub fn cut(&mut self, a: usize, b: usize, cut: bool) {
+        self.blocked[a][b] = cut;
+        self.blocked[b][a] = cut;
+    }
+
+    /// Cuts or heals every link of `a`.
+    pub fn isolate(&mut self, a: usize, cut: bool) {
+        for b in 0..self.nodes.len() {
+            if b != a {
+                self.cut(a, b, cut);
+            }
+        }
+    }
+
+    /// The replica `i`, which must be up.
+    pub fn replica(&self, i: usize) -> &Replica {
+        self.nodes[i].replica.as_ref().expect("the replica is up")
+    }
+
+    fn with(&mut self, i: usize, f: impl FnOnce(&mut Replica, u64, &mut Vec<Output>)) {
+        let now = self.now;
+        let mut out = Vec::new();
+        let Some(r) = self.nodes[i].replica.as_mut() else {
+            return;
+        };
+        f(r, now, &mut out);
+        self.handle(i, out);
+    }
+
+    fn handle(&mut self, i: usize, out: Vec<Output>) {
+        for o in out {
+            match o {
+                Output::Send { to, message } => {
+                    assert_ne!(to as usize, i, "a replica sends to itself");
+                    let mut buf = Vec::new();
+                    message.encode(&mut buf);
+                    if self.recording {
+                        let role = self.nodes[i].roles.last().map(|r| r.1);
+                        self.sent.push((i as u16, to, message, role));
+                    }
+                    self.net.push_back((to, Bytes::from(buf)));
+                }
+                Output::Disk(op) => self.nodes[i].store.pending.push_back(op),
+                Output::Committed { .. } => {}
+                Output::ReadReady { id, lsn } => self.nodes[i].reads.push((id, Ok(lsn))),
+                Output::ReadFailed { id, refusal } => self.nodes[i].reads.push((id, Err(refusal))),
+                Output::Role { view, role } => self.nodes[i].roles.push((view, role)),
+            }
+        }
+    }
+
+    /// One step: every message in flight delivered, every disk operation
+    /// carried out, a millisecond passes, and every replica's timers run.
+    pub fn step(&mut self) {
+        let msgs: Vec<(u16, Bytes)> = self.net.drain(..).collect();
+        for (to, bytes) in msgs {
+            let m = Message::decode(&bytes).expect("a message reads back");
+            if self.blocked[m.from as usize][to as usize] {
+                continue;
+            }
+            self.with(to as usize, |r, now, out| r.receive(now, m, out));
+        }
+        for i in 0..self.nodes.len() {
+            let count = self.nodes[i].store.pending.len();
+            for _ in 0..count {
+                if self.nodes[i].store.paused || self.nodes[i].replica.is_none() {
+                    break;
+                }
+                let Some(done) = self.nodes[i].store.complete() else {
+                    break;
+                };
+                self.with(i, |r, now, out| r.disk_done(now, done, out));
+            }
+        }
+        self.now += MS;
+        for i in 0..self.nodes.len() {
+            self.with(i, |r, now, out| r.tick(now, out));
+        }
+    }
+
+    /// Steps until `done` holds, at most `limit` times. Returns whether it
+    /// held.
+    pub fn run_until(&mut self, limit: usize, done: impl Fn(&Group) -> bool) -> bool {
+        for _ in 0..limit {
+            if done(self) {
+                return true;
+            }
+            self.step();
+        }
+        done(self)
+    }
+
+    /// Steps `count` times.
+    pub fn run(&mut self, count: usize) {
+        for _ in 0..count {
+            self.step();
+        }
+    }
+
+    /// The replicas that are up.
+    pub fn up(&self) -> impl Iterator<Item = (usize, &Replica)> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.replica.as_ref().map(|r| (i, r)))
+    }
+
+    /// The primary in normal status of the highest view, if any.
+    pub fn primary(&self) -> Option<usize> {
+        self.up()
+            .filter(|(_, r)| r.role() == Role::Primary)
+            .max_by_key(|(_, r)| r.view())
+            .map(|(i, _)| i)
+    }
+
+    /// Whether the replicas that are up agree: one primary, every other
+    /// replica its settled backup, the same view, the same log and every
+    /// batch committed.
+    pub fn settled(&self) -> bool {
+        let Some(p) = self.primary() else {
+            return false;
+        };
+        let p = self.replica(p);
+        let head = p.head();
+        self.up().all(|(_, r)| {
+            r.settled()
+                && r.view() == p.view()
+                && r.head() == head
+                && r.hash_at(head) == p.hash_at(head)
+                && r.commit() == head
+                && r.faulty() == 0
+        })
+    }
+
+    /// Whether the replicas in `set` agree as in [`Group::settled`].
+    pub fn settled_among(&self, set: &[usize]) -> bool {
+        let Some(p) = set.iter().copied().find(|&i| {
+            self.nodes[i]
+                .replica
+                .as_ref()
+                .is_some_and(|r| r.role() == Role::Primary)
+        }) else {
+            return false;
+        };
+        let p = self.replica(p);
+        let head = p.head();
+        set.iter().all(|&i| {
+            self.nodes[i].replica.as_ref().is_some_and(|r| {
+                r.settled()
+                    && r.view() == p.view()
+                    && r.head() == head
+                    && r.hash_at(head) == p.hash_at(head)
+                    && r.commit() == head
+                    && r.faulty() == 0
+            })
+        })
+    }
+
+    /// Appends a batch of `records` at replica `i`.
+    pub fn submit(&mut self, i: usize, records: &[&[u8]]) -> Result<Lsn, Refusal> {
+        let mut batch = Records::new();
+        for r in records {
+            batch.push(r);
+        }
+        let mut result = None;
+        self.with(i, |r, _, out| result = Some(r.submit(&batch, out)));
+        result.expect("the replica is up")
+    }
+
+    /// Takes read `id` at replica `i`.
+    pub fn read(&mut self, i: usize, id: u64) -> Result<(), Refusal> {
+        let mut result = None;
+        self.with(i, |r, now, out| result = Some(r.read(now, id, out)));
+        result.expect("the replica is up")
+    }
+
+    /// Commits `count` batches of one record each through the primary,
+    /// waiting for each. Returns the positions and chain hashes.
+    pub fn commit_batches(&mut self, count: usize) -> Vec<(Lsn, u64)> {
+        let mut done = Vec::new();
+        for k in 0..count {
+            let p = self.primary().expect("a primary");
+            let payload = format!("record {k}");
+            let last = self
+                .submit(p, &[payload.as_bytes()])
+                .expect("the primary takes it");
+            let hash = self.replica(p).hash_at(last).expect("a chain hash");
+            assert!(
+                self.run_until(2_000, |g| g.replica(p).commit() >= last),
+                "batch {k} is committed"
+            );
+            assert_eq!(self.replica(p).hash_at(last), Some(hash));
+            done.push((last, hash));
+        }
+        done
+    }
+
+    /// The batches of replica `i`.
+    pub fn batches(&self, i: usize) -> Vec<BatchState> {
+        self.replica(i).batches().collect()
+    }
+
+    /// The messages replica `i` sent in `role` while recording.
+    pub fn sent_as(&self, i: usize, role: Role) -> Vec<&Body> {
+        self.sent
+            .iter()
+            .filter(|(from, _, _, r)| *from as usize == i && *r == Some(role))
+            .map(|(_, _, m, _)| &m.body)
+            .collect()
+    }
+}

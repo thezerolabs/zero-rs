@@ -883,6 +883,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zero-rs-cluster"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "zero-rs-base",
+ "zero-rs-core",
+ "zero-rs-wal",
+]
+
+[[package]]
 name = "zero-rs-core"
 version = "0.2.0"
 
