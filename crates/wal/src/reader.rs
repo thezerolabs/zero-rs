@@ -6,22 +6,47 @@ use std::sync::atomic::Ordering;
 
 use zr_core::{LogError, LogReader, Lsn};
 
-use crate::format::{SEG_HEADER, Scan, SegReader, records_of, segment_name};
+use crate::format::{Format, SEG_HEADER, Scan, SegReader, records_of, segment_name};
 use crate::wal::Shared;
+
+/// What a reader is told of the batch that holds a record.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BatchInfo {
+    /// The position of the batch's first record.
+    pub first: Lsn,
+    /// How many records the batch holds.
+    pub count: u32,
+    /// The view the batch was written in: 0 in a log on its own, and in a
+    /// batch written by zero-rs 0.2.
+    pub view: u64,
+    /// The chain hash of the batch before it, as this batch names it. `None`
+    /// for a batch written by zero-rs 0.2 (format 1), which carries no
+    /// chain.
+    pub parent_hash: Option<u64>,
+    /// The chain hash of this batch. `None` for a batch of format 1.
+    pub chain_hash: Option<u64>,
+}
 
 /// Where a reader is in a segment.
 struct Cursor {
     seq: u64,
     size: u64,
+    format: Format,
     reader: SegReader,
     /// The offset of the next batch.
     offset: u64,
     /// The position of that batch's first record.
     next: Lsn,
+    /// The chain hash that batch has to name for the batch before it.
+    parent: u64,
 }
 
 /// Follows a [`Wal`](crate::Wal) from another thread. It only ever reads
 /// records that are durable.
+///
+/// Every batch it reads is checked against the chain: from the anchor in
+/// its segment's header on, and across the boundary from one segment to the
+/// next when it has read the first to its end (DX0406).
 pub struct WalReader {
     shared: Arc<Shared>,
     cursor: Option<Cursor>,
@@ -55,6 +80,26 @@ impl WalReader {
         {
             return Ok(());
         }
+        // The cursor read the segment before to its end: the chain goes on
+        // across the boundary, from that segment's last batch to the anchor
+        // in this one's header.
+        let broken = self.cursor.as_ref().is_some_and(|c| {
+            c.seq + 1 == info.seq
+                && c.next == info.first
+                && c.format == Format::V2
+                && info.format == Format::V2
+                && c.parent != info.prev_chain_hash
+        });
+        if broken {
+            return Err(LogError::Corrupt {
+                lsn: info.first,
+                detail: format!(
+                    "segment {} does not continue the chain of segment {}",
+                    info.seq,
+                    info.seq - 1
+                ),
+            });
+        }
         let file = self.shared.dir.open(&segment_name(info.seq)).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 // Released between the lookup and the open.
@@ -66,24 +111,26 @@ impl WalReader {
         self.cursor = Some(Cursor {
             seq: info.seq,
             size: info.size,
-            reader: SegReader::new(file),
+            format: info.format,
+            reader: SegReader::new(file, info.format),
             offset: SEG_HEADER as u64,
             next: info.first,
+            parent: info.prev_chain_hash,
         });
         Ok(())
     }
-}
 
-impl LogReader for WalReader {
-    fn last(&self) -> Lsn {
-        Lsn(self.shared.durable.load(Ordering::Acquire))
-    }
-
-    fn read(
+    /// Reads as [`LogReader::read`] does, and tells `visit` about the batch
+    /// that holds each record as well: its view and its place in the chain.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the visitor is spelled out, as in LogReader::read"
+    )]
+    pub fn read_batches(
         &mut self,
         from: Lsn,
         max: usize,
-        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+        visit: &mut dyn FnMut(&BatchInfo, Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<Lsn, LogError> {
         let durable = self.shared.durable.load(Ordering::Acquire);
         if from.0 > durable || max == 0 {
@@ -103,15 +150,23 @@ impl LogReader for WalReader {
             self.seek(at)?;
             let Some(c) = self.cursor.as_mut() else { break };
             match c.reader.scan(c.offset, c.size)? {
-                Scan::Frame { first, count, end } => {
-                    if first != c.next {
+                Scan::Frame(batch) => {
+                    if let Some(why) = batch.out_of_place(c.format, c.next, c.parent) {
                         return Err(LogError::Corrupt {
                             lsn: c.next,
-                            detail: format!("found a batch that starts at {first}"),
+                            detail: why,
                         });
                     }
+                    let chained = c.format == Format::V2;
+                    let info = BatchInfo {
+                        first: batch.first,
+                        count: batch.count,
+                        view: batch.view,
+                        parent_hash: chained.then_some(batch.parent),
+                        chain_hash: chained.then_some(batch.hash),
+                    };
                     let mut whole = true;
-                    records_of::<LogError>(c.reader.body(), first, |lsn, payload| {
+                    records_of::<LogError>(c.reader.body(), batch.first, |lsn, payload| {
                         if lsn < at {
                             return Ok(true);
                         }
@@ -119,14 +174,15 @@ impl LogReader for WalReader {
                             whole = false;
                             return Ok(false);
                         }
-                        visit(lsn, payload)?;
+                        visit(&info, lsn, payload)?;
                         left -= 1;
                         at = lsn.next();
                         Ok(true)
                     })?;
                     if whole {
-                        c.offset = end;
-                        c.next = Lsn(first.0 + count as u64);
+                        c.offset = batch.end;
+                        c.next = Lsn(batch.first.0 + batch.count as u64);
+                        c.parent = batch.hash;
                     }
                 }
                 Scan::End => {
@@ -144,6 +200,21 @@ impl LogReader for WalReader {
             }
         }
         Ok(at)
+    }
+}
+
+impl LogReader for WalReader {
+    fn last(&self) -> Lsn {
+        Lsn(self.shared.durable.load(Ordering::Acquire))
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        self.read_batches(from, max, &mut |_, lsn, payload| visit(lsn, payload))
     }
 
     fn release_before(&mut self, lsn: Lsn) -> Result<(), LogError> {

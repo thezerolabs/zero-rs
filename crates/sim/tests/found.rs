@@ -49,10 +49,10 @@ fn a_damaged_batch_header_in_the_middle_of_the_log_is_reported_and_not_cut_off()
     let cfg = WalConfig { segment_size: 8192 };
     let mut wal = Wal::open(dir.clone(), cfg.clone()).expect("an empty log opens");
 
-    // 64 bytes of segment header, 32 of batch header, 4 of record length and
-    // 411 of record: the second batch starts at offset 511, the last byte of
+    // 64 bytes of segment header, 48 of batch header, 4 of record length and
+    // 395 of record: the second batch starts at offset 511, the last byte of
     // a sector.
-    append(&mut wal, &clock, &[&[7u8; 411]]);
+    append(&mut wal, &clock, &[&[7u8; 395]]);
     append(&mut wal, &clock, &[b"second"]);
     assert_eq!(append(&mut wal, &clock, &[b"third"]), Lsn(3));
     drop(wal);
@@ -62,7 +62,7 @@ fn a_damaged_batch_header_in_the_middle_of_the_log_is_reported_and_not_cut_off()
         .expect("the segment is there");
     assert_eq!(
         &segment[511..515],
-        b"ZRB1",
+        b"ZRB2",
         "the second batch starts at offset 511"
     );
     // The first byte of the second batch's header becomes zero.
@@ -260,10 +260,10 @@ fn a_notice_that_a_subscription_ended_stays_a_notice_when_the_engine_stops() {
 fn three_batches(disk: &SimDisk, clock: &SimClock) -> WalConfig {
     let cfg = WalConfig { segment_size: 8192 };
     let mut wal = Wal::open(disk.dir("wal"), cfg.clone()).expect("an empty log opens");
-    // 64 bytes of segment header, 32 of batch header, 4 of record length and
-    // 412 of record: the second batch starts at offset 512.
-    append(&mut wal, clock, &[&[7u8; 412]]);
-    append(&mut wal, clock, &[&[8u8; 600]]);
+    // 64 bytes of segment header, 48 of batch header, 4 of record length and
+    // 396 of record: the second batch starts at offset 512.
+    append(&mut wal, clock, &[&[7u8; 396]]);
+    append(&mut wal, clock, &[&[8u8; 584]]);
     assert_eq!(append(&mut wal, clock, &[b"third"]), Lsn(3));
     drop(wal);
     let segment = disk
@@ -271,12 +271,12 @@ fn three_batches(disk: &SimDisk, clock: &SimClock) -> WalConfig {
         .expect("the segment is there");
     assert_eq!(
         &segment[512..516],
-        b"ZRB1",
+        b"ZRB2",
         "the second batch starts at offset 512"
     );
     assert_eq!(
         &segment[1148..1152],
-        b"ZRB1",
+        b"ZRB2",
         "the third batch starts at offset 1148"
     );
     cfg
@@ -362,8 +362,8 @@ fn a_wiped_first_sector_of_the_last_segment_is_reported_and_the_segment_is_not_r
 /// that batch are in the file.
 fn a_failed_write_after_one_record(disk: &SimDisk, clock: &SimClock, cfg: &WalConfig) -> usize {
     let mut wal = Wal::open(disk.dir("wal"), cfg.clone()).expect("an empty log opens");
-    // 64 bytes of segment header, 32 of batch header, 4 of record length and
-    // 5 of record: the next batch goes to offset 105.
+    // 64 bytes of segment header, 48 of batch header, 4 of record length and
+    // 5 of record: the next batch goes to offset 121.
     assert_eq!(append(&mut wal, clock, &[b"first"]), Lsn(1));
 
     // What the failed write did put down stays on the disk.
@@ -386,7 +386,7 @@ fn a_failed_write_after_one_record(disk: &SimDisk, clock: &SimClock, cfg: &WalCo
     let segment = disk
         .read_file("wal", "0000000001.seg")
         .expect("the segment is there");
-    segment[105..]
+    segment[121..]
         .iter()
         .rposition(|byte| *byte != 0)
         .map_or(0, |last| last + 1)

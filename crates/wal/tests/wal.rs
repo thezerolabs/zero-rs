@@ -590,7 +590,7 @@ fn damage_is_reported_and_never_skipped() {
     let (disk, clock) = sim(21);
     let model = build(&disk, &clock, 60);
     let names = segment_names(&disk);
-    assert!(disk.corrupt("wal", &names[0], 64 + 32 + 5, 0x01));
+    assert!(disk.corrupt("wal", &names[0], 64 + 48 + 5, 0x01));
     let mut wal = open(&disk).unwrap();
     assert_eq!(
         wal.last(),
@@ -805,12 +805,12 @@ fn works_on_a_real_directory() {
 const FIRST_SEGMENT: &str = "0000000001.seg";
 
 /// Writes two or three batches, the second of which has its header start on
-/// the last byte of the first sector: 64 bytes of segment header, 32 of
-/// batch header and 4 of length leave 411 bytes for a record that ends the
+/// the last byte of the first sector: 64 bytes of segment header, 48 of
+/// batch header and 4 of length leave 395 bytes for a record that ends the
 /// first batch at offset 511.
 fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
     let mut wal = open(disk).unwrap();
-    append(&mut wal, clock, &[vec![7u8; 411]]).unwrap();
+    append(&mut wal, clock, &[vec![7u8; 395]]).unwrap();
     append(&mut wal, clock, &[b"second".to_vec()]).unwrap();
     if third {
         assert_eq!(
@@ -821,7 +821,7 @@ fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
     drop(wal);
     assert_eq!(
         &disk.read_file("wal", FIRST_SEGMENT).unwrap()[511..515],
-        b"ZRB1"
+        b"ZRB2"
     );
 }
 
@@ -850,14 +850,14 @@ fn damage_that_zeroes_the_length_of_a_header_in_the_middle_is_reported() {
     let (disk, clock) = sim(7);
     across_a_boundary(&disk, &clock, true);
     // The second sector's part of the header holds the body length.
-    zero(&disk, 512..543);
+    zero(&disk, 512..559);
     assert!(matches!(open(&disk), Err(LogError::Corrupt { .. })));
 }
 
 #[test]
 fn a_last_header_torn_at_a_sector_boundary_is_cut_off_either_way() {
     // The first sector of the write was not written, or the second was.
-    for unwritten in [511..512, 512..553] {
+    for unwritten in [511..512, 512..569] {
         let (disk, clock) = sim(7);
         across_a_boundary(&disk, &clock, false);
         zero(&disk, unwritten.clone());
@@ -865,7 +865,7 @@ fn a_last_header_torn_at_a_sector_boundary_is_cut_off_either_way() {
         assert_eq!(wal.last(), Lsn(1), "{unwritten:?}");
         assert_eq!(
             replay(&mut wal, Lsn(1)).unwrap(),
-            vec![(Lsn(1), vec![7u8; 411])]
+            vec![(Lsn(1), vec![7u8; 395])]
         );
         assert_eq!(
             append(&mut wal, &clock, &[b"again".to_vec()]).unwrap(),
@@ -878,16 +878,16 @@ fn a_last_header_torn_at_a_sector_boundary_is_cut_off_either_way() {
 /// the start of the second sector, and the third at 1148.
 fn three_batches(disk: &SimDisk, clock: &SimClock) {
     let mut wal = open(disk).unwrap();
-    append(&mut wal, clock, &[vec![7u8; 412]]).unwrap();
-    append(&mut wal, clock, &[vec![8u8; 600]]).unwrap();
+    append(&mut wal, clock, &[vec![7u8; 396]]).unwrap();
+    append(&mut wal, clock, &[vec![8u8; 584]]).unwrap();
     assert_eq!(
         append(&mut wal, clock, &[b"third".to_vec()]).unwrap(),
         Lsn(3)
     );
     drop(wal);
     let content = disk.read_file("wal", FIRST_SEGMENT).unwrap();
-    assert_eq!(&content[512..516], b"ZRB1");
-    assert_eq!(&content[1148..1152], b"ZRB1");
+    assert_eq!(&content[512..516], b"ZRB2");
+    assert_eq!(&content[1148..1152], b"ZRB2");
 }
 
 #[test]
@@ -900,7 +900,7 @@ fn a_lost_sector_in_the_middle_of_the_log_is_reported_and_not_taken_for_its_end(
     // Nothing was cut off or wiped: the third batch is still there.
     assert_eq!(
         &disk.read_file("wal", FIRST_SEGMENT).unwrap()[1148..1152],
-        b"ZRB1"
+        b"ZRB2"
     );
 }
 
@@ -915,8 +915,8 @@ fn a_lost_first_sector_of_the_last_segment_is_reported_and_the_segment_kept() {
     let content = disk
         .read_file("wal", FIRST_SEGMENT)
         .expect("the segment was removed");
-    assert_eq!(&content[512..516], b"ZRB1");
-    assert_eq!(&content[1148..1152], b"ZRB1");
+    assert_eq!(&content[512..516], b"ZRB2");
+    assert_eq!(&content[1148..1152], b"ZRB2");
 }
 
 #[test]

@@ -1,17 +1,64 @@
 //! The bytes of a segment: headers, batches and how to read them back.
+//!
+//! Segments are written in format 2, whose batches carry the view they were
+//! written in and the chain hash of the batch before them. Segments of
+//! format 1, which zero-rs 0.2 wrote, are still read, by the rules of that
+//! format: their batches carry no chain, and none is checked (DX0403).
 
 use std::io;
 
-use zr_base::crc32c;
+use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Lsn, Records};
 use zr_io::File;
 
-pub(crate) const SEG_MAGIC: [u8; 8] = *b"ZRWAL\0\0\x01";
 pub(crate) const SEG_HEADER: usize = 64;
-pub(crate) const FRAME_MAGIC: [u8; 4] = *b"ZRB1";
-pub(crate) const FRAME_HEADER: usize = 32;
+/// The size of a batch header in the format that is written.
+pub(crate) const FRAME_HEADER: usize = 48;
 /// How much is read at a time when scanning a segment.
 const READ_AHEAD: usize = 256 * 1024;
+
+/// The format of a segment, told by the magic of its header.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// What zero-rs 0.2 wrote: 32-byte batch headers and no chain. Read,
+    /// never written.
+    V1,
+    /// 48-byte batch headers that carry a view and the chain hash of the
+    /// batch before.
+    V2,
+}
+
+impl Format {
+    fn segment_magic(self) -> [u8; 8] {
+        match self {
+            Format::V1 => *b"ZRWAL\0\0\x01",
+            Format::V2 => *b"ZRWAL\0\0\x02",
+        }
+    }
+
+    fn frame_magic(self) -> [u8; 4] {
+        match self {
+            Format::V1 => *b"ZRB1",
+            Format::V2 => *b"ZRB2",
+        }
+    }
+
+    /// The size of a batch header.
+    pub(crate) fn frame_header(self) -> usize {
+        match self {
+            Format::V1 => 32,
+            Format::V2 => FRAME_HEADER,
+        }
+    }
+
+    /// Where the body length lies in a batch header.
+    fn body_len(self) -> std::ops::Range<usize> {
+        match self {
+            Format::V1 => 16..20,
+            Format::V2 => 32..36,
+        }
+    }
+}
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
@@ -40,34 +87,64 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
 /// What a segment's header says.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SegHeader {
+    pub format: Format,
     pub seq: u64,
     pub first: Lsn,
     pub size: u64,
+    /// The cluster the log belongs to, 0 for a log on its own. Always 0 in
+    /// format 1.
+    pub cluster_id: u64,
+    /// The chain hash of the last batch of the segment before, when that
+    /// segment is of format 2, and 0 otherwise: it anchors the chain of this
+    /// segment. Always 0 in format 1.
+    pub prev_chain_hash: u64,
 }
 
 impl SegHeader {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        debug_assert!(
+            self.format == Format::V2 || (self.cluster_id == 0 && self.prev_chain_hash == 0)
+        );
         let start = out.len();
-        out.extend_from_slice(&SEG_MAGIC);
+        out.extend_from_slice(&self.format.segment_magic());
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.first.0.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
+        out.extend_from_slice(&self.cluster_id.to_le_bytes());
+        out.extend_from_slice(&self.prev_chain_hash.to_le_bytes());
         out.resize(start + SEG_HEADER - 4, 0);
         let crc = crc32c(&out[start..]);
         out.extend_from_slice(&crc.to_le_bytes());
     }
 
     pub(crate) fn decode(b: &[u8]) -> Option<SegHeader> {
-        if b.len() < SEG_HEADER || b[..8] != SEG_MAGIC {
+        if b.len() < SEG_HEADER {
             return None;
         }
+        let format = [Format::V1, Format::V2]
+            .into_iter()
+            .find(|f| b[..8] == f.segment_magic())?;
         if crc32c(&b[..SEG_HEADER - 4]) != u32_at(b, SEG_HEADER - 4) {
             return None;
         }
+        let (cluster_id, prev_chain_hash) = match format {
+            // Format 1 has nothing there: it pads its header with zeros.
+            Format::V1 => (0, 0),
+            Format::V2 => {
+                // Bytes this version does not know the meaning of.
+                if b[48..SEG_HEADER - 4].iter().any(|x| *x != 0) {
+                    return None;
+                }
+                (u64_at(b, 32), u64_at(b, 40))
+            }
+        };
         Some(SegHeader {
+            format,
             seq: u64_at(b, 8),
             first: Lsn(u64_at(b, 16)),
             size: u64_at(b, 24),
+            cluster_id,
+            prev_chain_hash,
         })
     }
 }
@@ -78,7 +155,8 @@ const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
 pub(crate) const CLOSED_LEN: usize = 44;
 
 /// What a close in order found: where the log ended, and whether the
-/// segment after the last was prepared (D201).
+/// segment after the last was prepared (D201). The same in both formats:
+/// what it says holds for either (DX0405).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Closed {
     /// The last segment.
@@ -128,24 +206,37 @@ impl Closed {
     }
 }
 
-/// Appends one batch holding `records`, the first of which is at `first`.
-pub(crate) fn encode_frame(out: &mut Vec<u8>, first: Lsn, records: &Records) {
+/// Appends one batch of format 2 holding `records`, the first of which is
+/// at `first`, written in `view` after the batch whose chain hash is
+/// `parent`. Returns the chain hash of the new batch.
+pub(crate) fn encode_frame(
+    out: &mut Vec<u8>,
+    first: Lsn,
+    view: u64,
+    parent: u64,
+    records: &Records,
+) -> u64 {
     let start = out.len();
     out.resize(start + FRAME_HEADER, 0);
     for r in records.iter() {
         out.extend_from_slice(&(r.len() as u32).to_le_bytes());
         out.extend_from_slice(r);
     }
+    let count = records.len() as u32;
     let body_len = (out.len() - start - FRAME_HEADER) as u32;
     let body_crc = crc32c(&out[start + FRAME_HEADER..]);
     let h = &mut out[start..start + FRAME_HEADER];
-    h[0..4].copy_from_slice(&FRAME_MAGIC);
-    h[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+    h[0..4].copy_from_slice(&Format::V2.frame_magic());
+    h[4..8].copy_from_slice(&count.to_le_bytes());
     h[8..16].copy_from_slice(&first.0.to_le_bytes());
-    h[16..20].copy_from_slice(&body_len.to_le_bytes());
-    h[20..24].copy_from_slice(&body_crc.to_le_bytes());
-    let crc = crc32c(&h[..28]);
-    h[28..32].copy_from_slice(&crc.to_le_bytes());
+    h[16..24].copy_from_slice(&view.to_le_bytes());
+    h[24..32].copy_from_slice(&parent.to_le_bytes());
+    h[32..36].copy_from_slice(&body_len.to_le_bytes());
+    h[36..40].copy_from_slice(&body_crc.to_le_bytes());
+    // Bytes 40..44 are flags, none of which is defined.
+    let crc = crc32c(&h[..44]);
+    h[44..48].copy_from_slice(&crc.to_le_bytes());
+    batch_chain_hash(parent, view, first.0, count, body_crc)
 }
 
 /// The size of the batch that would hold `records`.
@@ -158,38 +249,63 @@ pub(crate) fn frame_len(records: &Records) -> usize {
 pub(crate) struct FrameHeader {
     pub first: Lsn,
     pub count: u32,
+    /// The view the batch was written in. Always 0 in format 1.
+    pub view: u64,
+    /// The chain hash of the batch before it. Always 0 in format 1.
+    pub parent: u64,
     pub body_len: u32,
     pub body_crc: u32,
 }
 
-/// What the 32 bytes where a batch header would be turned out to hold.
+/// What the bytes where a batch header would be turned out to hold.
 pub(crate) enum Peek {
     /// All zero: the end of the data in this segment.
     End,
-    /// Not a batch header.
+    /// Not a batch header. A write that a crash cut short may have left it.
     Bad(&'static str),
+    /// A batch header whose checksum passes and that breaks a rule of the
+    /// format. It was written so, and no crash explains it (DX0402).
+    Wrong(&'static str),
     Header(FrameHeader),
 }
 
-pub(crate) fn peek_frame(h: &[u8]) -> Peek {
-    debug_assert_eq!(h.len(), FRAME_HEADER);
+pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
+    let len = format.frame_header();
+    debug_assert_eq!(h.len(), len);
     if h.iter().all(|b| *b == 0) {
         return Peek::End;
     }
-    if h[..4] != FRAME_MAGIC {
+    if h[..4] != format.frame_magic() {
         return Peek::Bad("not a batch header");
     }
-    if crc32c(&h[..28]) != u32_at(h, 28) {
+    if crc32c(&h[..len - 4]) != u32_at(h, len - 4) {
         return Peek::Bad("batch header fails its checksum");
     }
-    let header = FrameHeader {
-        count: u32_at(h, 4),
-        first: Lsn(u64_at(h, 8)),
-        body_len: u32_at(h, 16),
-        body_crc: u32_at(h, 20),
+    let header = match format {
+        Format::V1 => FrameHeader {
+            count: u32_at(h, 4),
+            first: Lsn(u64_at(h, 8)),
+            view: 0,
+            parent: 0,
+            body_len: u32_at(h, 16),
+            body_crc: u32_at(h, 20),
+        },
+        Format::V2 => {
+            if u32_at(h, 40) != 0 {
+                return Peek::Wrong("batch header has flags this version does not know");
+            }
+            FrameHeader {
+                count: u32_at(h, 4),
+                first: Lsn(u64_at(h, 8)),
+                view: u64_at(h, 16),
+                parent: u64_at(h, 24),
+                body_len: u32_at(h, 32),
+                body_crc: u32_at(h, 36),
+            }
+        }
     };
     if header.count == 0 {
-        return Peek::Bad("batch with no records");
+        return Peek::Wrong("batch with no records");
     }
     Peek::Header(header)
 }
@@ -255,6 +371,41 @@ pub(crate) enum Torn {
     },
 }
 
+/// A batch that passed its checks.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Batch {
+    pub first: Lsn,
+    pub count: u32,
+    /// The view it was written in. Always 0 in format 1.
+    pub view: u64,
+    /// The chain hash it names for the batch before it. Always 0 in format
+    /// 1.
+    pub parent: u64,
+    /// Its own chain hash. Always 0 in format 1, which has no chain.
+    pub hash: u64,
+    /// The offset just after it.
+    pub end: u64,
+}
+
+impl Batch {
+    /// Why this batch is not the one that comes next in a segment of
+    /// `format`, where the next batch starts at `next` and, in format 2,
+    /// names `parent` as the chain hash of the batch before it. `None` if
+    /// it is.
+    pub(crate) fn out_of_place(&self, format: Format, next: Lsn, parent: u64) -> Option<String> {
+        if self.first != next {
+            return Some(format!("found a batch that starts at {}", self.first));
+        }
+        if format == Format::V2 && self.parent != parent {
+            return Some(format!(
+                "the batch at {} does not continue the chain of the batch before it",
+                self.first
+            ));
+        }
+        None
+    }
+}
+
 /// The outcome of looking for a batch at an offset.
 pub(crate) enum Scan {
     /// Nothing more in this segment.
@@ -263,23 +414,18 @@ pub(crate) enum Scan {
     Bad { why: &'static str, torn: Torn },
     /// A valid batch. Its body is in the reader's buffer; see
     /// [`SegReader::body`].
-    Frame {
-        first: Lsn,
-        count: u32,
-        /// The offset just after the batch.
-        end: u64,
-    },
+    Frame(Batch),
 }
 
 fn zero(b: &[u8]) -> bool {
     b.iter().all(|x| *x == 0)
 }
 
-/// Where the body length lies in a batch header.
-const BODY_LEN: std::ops::Range<usize> = 16..20;
-
-/// Classifies bytes at `offset` that are not a batch header and not zero.
-fn torn_header(h: &[u8], offset: u64) -> Torn {
+/// Classifies bytes at `offset` that are not a batch header of `format` and
+/// not zero.
+fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
+    let len = format.frame_header();
+    let body_len = format.body_len();
     // The header lies across a sector boundary and one of the two sectors
     // was not written. Nothing written after this batch can then exist,
     // since it was the last write. If the body length is in the sector that
@@ -288,10 +434,10 @@ fn torn_header(h: &[u8], offset: u64) -> Torn {
     // found further on. Damage to a header in the middle of the log fails
     // either test and is reported.
     let boundary = (offset / SECTOR + 1) * SECTOR;
-    if boundary < offset + FRAME_HEADER as u64 {
+    if boundary < offset + len as u64 {
         let split = (boundary - offset) as usize;
         let kept = if zero(&h[..split]) {
-            Some(split..FRAME_HEADER)
+            Some(split..len)
         } else if zero(&h[split..]) {
             Some(0..split)
         } else {
@@ -300,19 +446,19 @@ fn torn_header(h: &[u8], offset: u64) -> Torn {
         if let Some(kept) = kept {
             // The length is not covered by a checksum that passed, so the
             // search for a later batch is made in every case.
-            let body_at = offset + FRAME_HEADER as u64;
-            let len_kept = kept.start <= BODY_LEN.start && BODY_LEN.end <= kept.end;
+            let body_at = offset + len as u64;
+            let len_kept = kept.start <= body_len.start && body_len.end <= kept.end;
             return Torn::Maybe {
-                zeros_from: len_kept.then(|| body_at + u32_at(h, BODY_LEN.start) as u64),
+                zeros_from: len_kept.then(|| body_at + u32_at(h, body_len.start) as u64),
                 batch_from: Some(body_at),
             };
         }
     }
     // The write stopped inside the header, so nothing after it was written
     // either.
-    if h[FRAME_HEADER - 1] == 0 {
+    if h[len - 1] == 0 {
         return Torn::Maybe {
-            zeros_from: Some(offset + FRAME_HEADER as u64),
+            zeros_from: Some(offset + len as u64),
             batch_from: None,
         };
     }
@@ -320,28 +466,53 @@ fn torn_header(h: &[u8], offset: u64) -> Torn {
 }
 
 /// Whether a valid batch header for a batch at `next` or later lies
-/// anywhere from `from` to `size`, at any byte offset.
-pub(crate) fn batch_after(file: &dyn File, from: u64, size: u64, next: Lsn) -> io::Result<bool> {
+/// anywhere from `from` to `size`, at any byte offset. `format` is the
+/// format of the segment, or `None` if its header is lost and either may be
+/// found.
+pub(crate) fn batch_after(
+    file: &dyn File,
+    from: u64,
+    size: u64,
+    next: Lsn,
+    format: Option<Format>,
+) -> io::Result<bool> {
     const CHUNK: usize = 1 << 20;
-    let mut buf = vec![0u8; CHUNK + FRAME_HEADER];
+    let formats: &[Format] = match format {
+        Some(Format::V1) => &[Format::V1],
+        Some(Format::V2) => &[Format::V2],
+        None => &[Format::V1, Format::V2],
+    };
+    // The longest header looked for; the windows overlap by it.
+    let span = formats.iter().map(|f| f.frame_header()).max().unwrap_or(0);
+    let shortest = formats.iter().map(|f| f.frame_header()).min().unwrap_or(0);
+    let mut buf = vec![0u8; CHUNK + span];
     let mut at = from;
-    while at + FRAME_HEADER as u64 <= size {
+    while at + shortest as u64 <= size {
         let want = buf.len().min((size - at) as usize);
         let n = file.read_at(at, &mut buf[..want])?;
-        if n < FRAME_HEADER {
+        if n < shortest {
             break;
         }
         let window = &buf[..n];
-        for i in 0..=n - FRAME_HEADER {
-            if window[i..i + 4] == FRAME_MAGIC
-                && let Peek::Header(h) = peek_frame(&window[i..i + FRAME_HEADER])
-                && h.first >= next
-            {
-                return Ok(true);
+        for i in 0..=n - shortest {
+            for f in formats {
+                let len = f.frame_header();
+                if i + len <= n
+                    && window[i..i + 4] == f.frame_magic()
+                    && let Peek::Header(h) = peek_frame(&window[i..i + len], *f)
+                    && h.first >= next
+                {
+                    return Ok(true);
+                }
             }
         }
+        // Done at the end of the segment, or at the end of the file when a
+        // read stops that short.
+        if at + n as u64 >= size || n <= span {
+            break;
+        }
         // The windows overlap, so that no header is missed where two meet.
-        at += (n - FRAME_HEADER + 1) as u64;
+        at += (n - span + 1) as u64;
     }
     Ok(false)
 }
@@ -349,6 +520,8 @@ pub(crate) fn batch_after(file: &dyn File, from: u64, size: u64, next: Lsn) -> i
 /// Reads a segment through a buffer.
 pub(crate) struct SegReader {
     file: Box<dyn File>,
+    /// The format of the segment.
+    format: Format,
     /// Kept at the largest length needed so far, so that a refill does not
     /// clear it again.
     buf: Vec<u8>,
@@ -368,9 +541,10 @@ pub(crate) struct SegReader {
 const READ_AHEAD_MIN: usize = 4 << 10;
 
 impl SegReader {
-    pub(crate) fn new(file: Box<dyn File>) -> SegReader {
+    pub(crate) fn new(file: Box<dyn File>, format: Format) -> SegReader {
         SegReader {
             file,
+            format,
             buf: Vec::new(),
             valid: 0,
             at: 0,
@@ -412,28 +586,32 @@ impl SegReader {
     /// Looks for a batch at `offset` in a segment of `size` bytes.
     pub(crate) fn scan(&mut self, offset: u64, size: u64) -> io::Result<Scan> {
         const DAMAGED: Torn = Torn::No;
-        if offset + FRAME_HEADER as u64 > size {
+        let header_len = self.format.frame_header();
+        if offset + header_len as u64 > size {
             return Ok(Scan::End);
         }
-        let (start, n) = self.fill(offset, FRAME_HEADER, size)?;
-        if n < FRAME_HEADER {
+        let (start, n) = self.fill(offset, header_len, size)?;
+        if n < header_len {
             return Ok(Scan::Bad {
                 why: "segment is shorter than its header says",
                 torn: DAMAGED,
             });
         }
-        let raw = &self.buf[start..start + FRAME_HEADER];
-        let header = match peek_frame(raw) {
+        let raw = &self.buf[start..start + header_len];
+        let header = match peek_frame(raw, self.format) {
             Peek::End => return Ok(Scan::End),
             Peek::Bad(why) => {
                 return Ok(Scan::Bad {
                     why,
-                    torn: torn_header(raw, offset),
+                    torn: torn_header(raw, offset, self.format),
                 });
+            }
+            Peek::Wrong(why) => {
+                return Ok(Scan::Bad { why, torn: DAMAGED });
             }
             Peek::Header(h) => h,
         };
-        let body_at = offset + FRAME_HEADER as u64;
+        let body_at = offset + header_len as u64;
         let end = body_at + header.body_len as u64;
         if end > size {
             return Ok(Scan::Bad {
@@ -465,11 +643,59 @@ impl SegReader {
             });
         }
         self.body = (start, n);
-        Ok(Scan::Frame {
+        Ok(Scan::Frame(self.batch(&header, end)))
+    }
+
+    /// Reads the batch header at `offset` in a segment of `size` bytes, as
+    /// [`SegReader::scan`] does, without reading the body: only the header's
+    /// own checks are made, and that the batch fits in the segment. When
+    /// there is no such header there, says why.
+    pub(crate) fn skim(
+        &mut self,
+        offset: u64,
+        size: u64,
+    ) -> io::Result<Result<Batch, &'static str>> {
+        let header_len = self.format.frame_header();
+        if offset + header_len as u64 > size {
+            return Ok(Err("segment ends where a batch header should be"));
+        }
+        let (start, n) = self.fill(offset, header_len, size)?;
+        if n < header_len {
+            return Ok(Err("segment is shorter than its header says"));
+        }
+        let header = match peek_frame(&self.buf[start..start + header_len], self.format) {
+            Peek::End => return Ok(Err("zeros where a batch header should be")),
+            Peek::Bad(why) | Peek::Wrong(why) => return Ok(Err(why)),
+            Peek::Header(h) => h,
+        };
+        let end = offset + header_len as u64 + header.body_len as u64;
+        if end > size {
+            return Ok(Err("batch runs past the end of its segment"));
+        }
+        Ok(Ok(self.batch(&header, end)))
+    }
+
+    /// The batch whose header is `header` and that ends at `end`, with its
+    /// chain hash.
+    fn batch(&self, header: &FrameHeader, end: u64) -> Batch {
+        let hash = match self.format {
+            Format::V1 => 0,
+            Format::V2 => batch_chain_hash(
+                header.parent,
+                header.view,
+                header.first.0,
+                header.count,
+                header.body_crc,
+            ),
+        };
+        Batch {
             first: header.first,
             count: header.count,
+            view: header.view,
+            parent: header.parent,
+            hash,
             end,
-        })
+        }
     }
 
     /// The body of the batch the last successful [`SegReader::scan`] found.
@@ -512,9 +738,12 @@ mod tests {
     #[test]
     fn segment_header_round_trips_and_rejects_damage() {
         let h = SegHeader {
+            format: Format::V2,
             seq: 3,
             first: Lsn(1001),
             size: 1 << 26,
+            cluster_id: 0x0c1a_57e4,
+            prev_chain_hash: 0xfeed_f00d_dead_beef,
         };
         let mut bytes = Vec::new();
         h.encode(&mut bytes);
@@ -523,28 +752,106 @@ mod tests {
         assert_eq!(SegHeader::decode(&bytes[..63]), None);
         assert_eq!(SegHeader::decode(&[0u8; 64]), None);
         for i in 0..SEG_HEADER {
-            let mut damaged = bytes.clone();
-            damaged[i] ^= 0x40;
-            assert_eq!(SegHeader::decode(&damaged), None, "byte {i}");
+            for bit in 0..8 {
+                let mut damaged = bytes.clone();
+                damaged[i] ^= 1 << bit;
+                assert_eq!(SegHeader::decode(&damaged), None, "byte {i} bit {bit}");
+            }
         }
     }
 
     #[test]
-    fn frame_header_rejects_damage() {
+    fn a_segment_header_of_format_2_is_laid_out_as_documented() {
+        let h = SegHeader {
+            format: Format::V2,
+            seq: 3,
+            first: Lsn(1001),
+            size: 4096,
+            cluster_id: 9,
+            prev_chain_hash: 0x0102_0304_0506_0708,
+        };
+        let mut b = Vec::new();
+        h.encode(&mut b);
+        assert_eq!(&b[0..8], b"ZRWAL\0\0\x02");
+        assert_eq!(u64_at(&b, 8), 3);
+        assert_eq!(u64_at(&b, 16), 1001);
+        assert_eq!(u64_at(&b, 24), 4096);
+        assert_eq!(u64_at(&b, 32), 9);
+        assert_eq!(u64_at(&b, 40), 0x0102_0304_0506_0708);
+        assert!(b[48..60].iter().all(|x| *x == 0));
+        assert_eq!(u32_at(&b, 60), crc32c(&b[..60]));
+    }
+
+    #[test]
+    fn a_segment_header_of_format_2_with_reserved_bytes_set_is_refused() {
+        let h = SegHeader {
+            format: Format::V2,
+            seq: 1,
+            first: Lsn(1),
+            size: 4096,
+            cluster_id: 0,
+            prev_chain_hash: 0,
+        };
+        for at in 48..60 {
+            let mut b = Vec::new();
+            h.encode(&mut b);
+            b[at] = 1;
+            let crc = crc32c(&b[..60]);
+            b[60..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(SegHeader::decode(&b), None, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_segment_header_of_format_1_is_read() {
+        // As zero-rs 0.2 wrote it: zeros from byte 32 to the checksum.
+        let mut b = Vec::new();
+        b.extend_from_slice(b"ZRWAL\0\0\x01");
+        b.extend_from_slice(&4u64.to_le_bytes());
+        b.extend_from_slice(&77u64.to_le_bytes());
+        b.extend_from_slice(&8192u64.to_le_bytes());
+        b.resize(60, 0);
+        let crc = crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        let h = SegHeader::decode(&b).expect("a header of format 1");
+        assert_eq!(
+            h,
+            SegHeader {
+                format: Format::V1,
+                seq: 4,
+                first: Lsn(77),
+                size: 8192,
+                cluster_id: 0,
+                prev_chain_hash: 0,
+            }
+        );
+        let mut again = Vec::new();
+        h.encode(&mut again);
+        assert_eq!(again, b);
+    }
+
+    fn three_records() -> Records {
         let mut records = Records::new();
         records.push(b"alpha");
         records.push(b"");
         records.push(b"gamma!");
+        records
+    }
+
+    #[test]
+    fn frame_header_rejects_damage() {
+        let records = three_records();
         let mut bytes = Vec::new();
-        encode_frame(&mut bytes, Lsn(42), &records);
+        let hash = encode_frame(&mut bytes, Lsn(42), 5, 0xabcd, &records);
         assert_eq!(bytes.len(), frame_len(&records));
-        let Peek::Header(h) = peek_frame(&bytes[..FRAME_HEADER]) else {
+        let Peek::Header(h) = peek_frame(&bytes[..FRAME_HEADER], Format::V2) else {
             panic!("valid header")
         };
         assert_eq!(
-            (h.first, h.count, h.body_len as usize),
-            (Lsn(42), 3, bytes.len() - FRAME_HEADER)
+            (h.first, h.count, h.view, h.parent, h.body_len as usize),
+            (Lsn(42), 3, 5, 0xabcd, bytes.len() - FRAME_HEADER)
         );
+        assert_eq!(hash, batch_chain_hash(0xabcd, 5, 42, 3, h.body_crc));
         let body = &bytes[FRAME_HEADER..];
         assert_eq!(crc32c(body), h.body_crc);
         assert!(check_body(body, 3));
@@ -566,10 +873,122 @@ mod tests {
             ]
         );
         for i in 0..FRAME_HEADER {
-            let mut damaged = bytes[..FRAME_HEADER].to_vec();
-            damaged[i] ^= 1;
-            assert!(matches!(peek_frame(&damaged), Peek::Bad(_)), "byte {i}");
+            for bit in 0..8 {
+                let mut damaged = bytes[..FRAME_HEADER].to_vec();
+                damaged[i] ^= 1 << bit;
+                assert!(
+                    matches!(peek_frame(&damaged, Format::V2), Peek::Bad(_)),
+                    "byte {i} bit {bit}"
+                );
+            }
         }
-        assert!(matches!(peek_frame(&[0u8; FRAME_HEADER]), Peek::End));
+        assert!(matches!(
+            peek_frame(&[0u8; FRAME_HEADER], Format::V2),
+            Peek::End
+        ));
+        // A header of the other format is not a header of this one.
+        assert!(matches!(peek_frame(&bytes[..32], Format::V1), Peek::Bad(_)));
+    }
+
+    #[test]
+    fn a_batch_header_of_format_2_is_laid_out_as_documented() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame(&mut b, Lsn(42), 5, 0xabcd, &records);
+        assert_eq!(&b[0..4], b"ZRB2");
+        assert_eq!(u32_at(&b, 4), 3);
+        assert_eq!(u64_at(&b, 8), 42);
+        assert_eq!(u64_at(&b, 16), 5);
+        assert_eq!(u64_at(&b, 24), 0xabcd);
+        assert_eq!(u32_at(&b, 32) as usize, b.len() - 48);
+        assert_eq!(u32_at(&b, 36), crc32c(&b[48..]));
+        assert_eq!(u32_at(&b, 40), 0);
+        assert_eq!(u32_at(&b, 44), crc32c(&b[..44]));
+    }
+
+    #[test]
+    fn a_header_that_passes_its_checksum_and_breaks_a_rule_is_never_taken_for_a_torn_write() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame(&mut b, Lsn(42), 0, 0, &records);
+        for (at, value) in [(40, 1u32), (4, 0)] {
+            let mut h = b[..FRAME_HEADER].to_vec();
+            h[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let crc = crc32c(&h[..44]);
+            h[44..48].copy_from_slice(&crc.to_le_bytes());
+            assert!(matches!(peek_frame(&h, Format::V2), Peek::Wrong(_)), "{at}");
+        }
+    }
+
+    /// A batch as zero-rs 0.2 wrote it.
+    fn encode_frame_v1(out: &mut Vec<u8>, first: Lsn, records: &Records) {
+        let start = out.len();
+        out.resize(start + 32, 0);
+        for r in records.iter() {
+            out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+            out.extend_from_slice(r);
+        }
+        let body_len = (out.len() - start - 32) as u32;
+        let body_crc = crc32c(&out[start + 32..]);
+        let h = &mut out[start..start + 32];
+        h[0..4].copy_from_slice(b"ZRB1");
+        h[4..8].copy_from_slice(&(records.len() as u32).to_le_bytes());
+        h[8..16].copy_from_slice(&first.0.to_le_bytes());
+        h[16..20].copy_from_slice(&body_len.to_le_bytes());
+        h[20..24].copy_from_slice(&body_crc.to_le_bytes());
+        let crc = crc32c(&h[..28]);
+        h[28..32].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn a_batch_header_of_format_1_is_read_without_a_chain() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame_v1(&mut b, Lsn(9), &records);
+        let Peek::Header(h) = peek_frame(&b[..32], Format::V1) else {
+            panic!("valid header")
+        };
+        assert_eq!(
+            (h.first, h.count, h.view, h.parent, h.body_len as usize),
+            (Lsn(9), 3, 0, 0, b.len() - 32)
+        );
+        for i in 0..32 {
+            let mut damaged = b[..32].to_vec();
+            damaged[i] ^= 1;
+            assert!(
+                matches!(peek_frame(&damaged, Format::V1), Peek::Bad(_)),
+                "byte {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_torn_at_a_sector_boundary_keeps_its_length_where_the_format_has_it() {
+        let records = three_records();
+        let mut b = Vec::new();
+        encode_frame(&mut b, Lsn(2), 0, 7, &records);
+        let h = &b[..FRAME_HEADER];
+        // The header starts 30 bytes before a boundary: the length, at 32,
+        // is in the second sector.
+        let offset = SECTOR - 30;
+        let mut first_lost = h.to_vec();
+        first_lost[..30].fill(0);
+        let body_at = offset + FRAME_HEADER as u64;
+        assert_eq!(
+            torn_header(&first_lost, offset, Format::V2),
+            Torn::Maybe {
+                zeros_from: Some(body_at + u32_at(h, 32) as u64),
+                batch_from: Some(body_at),
+            }
+        );
+        let mut second_lost = h.to_vec();
+        second_lost[30..].fill(0);
+        assert_eq!(
+            torn_header(&second_lost, offset, Format::V2),
+            Torn::Maybe {
+                zeros_from: None,
+                batch_from: Some(body_at),
+            }
+        );
     }
 }

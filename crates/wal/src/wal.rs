@@ -9,8 +9,8 @@ use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, SEG_HEADER, Scan, SegHeader, SegReader, Torn,
-    batch_after, encode_frame, frame_len, parse_segment_name, segment_name,
+    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, SEG_HEADER, Scan, SegHeader, SegReader,
+    Torn, batch_after, encode_frame, frame_len, parse_segment_name, segment_name,
 };
 use crate::reader::WalReader;
 
@@ -42,6 +42,10 @@ pub(crate) struct SegInfo {
     pub seq: u64,
     pub first: Lsn,
     pub size: u64,
+    pub format: Format,
+    /// What its header names as the chain hash of the last batch before
+    /// it: the anchor of its chain.
+    pub prev_chain_hash: u64,
 }
 
 /// What the writer and its readers share.
@@ -107,8 +111,14 @@ struct Active {
     first: Lsn,
     /// Where the next batch goes.
     offset: u64,
-    /// Whether the segment's header is on disk.
+    /// Whether the segment's header is on disk as it is to stay. Until it
+    /// is, it goes out with the first batch, in the same write.
     headed: bool,
+    /// The format of the segment once it is headed. A segment of format 1
+    /// takes no more batches (DX0404).
+    format: Format,
+    /// The chain hash its header names for the batch before its first.
+    prev_chain_hash: u64,
 }
 
 struct InFlight {
@@ -120,6 +130,8 @@ struct InFlight {
     empty: bool,
     /// A batch that opens the next segment and waits until it is prepared.
     rolling: Option<Rolling>,
+    /// The chain hash of the last batch once this append is durable.
+    chain: u64,
 }
 
 /// A batch waiting for the next segment (D202).
@@ -155,6 +167,13 @@ pub struct Wal {
     stopped: bool,
     /// Closed in order: nothing more is appended.
     closed: bool,
+    /// The chain hash of the last batch, which the next batch names as its
+    /// parent. Zero when there is none: in an empty log, and after a batch
+    /// of format 1 (DX0403).
+    chain: u64,
+    /// The cluster the log belongs to, written into the header of each new
+    /// segment: what its segments of format 2 carry, or 0 (DX0407).
+    cluster_id: u64,
 }
 
 fn corrupt(lsn: Lsn, detail: impl Into<String>) -> LogError {
@@ -203,13 +222,68 @@ fn last_data(file: &dyn File, from: u64, size: u64) -> io::Result<Option<u64>> {
 /// batches: then it was written, and its first sector was lost (D132).
 fn check_headless(file: &dyn File, seq: u64, from: u64) -> Result<(), LogError> {
     let len = file.len()?;
-    if last_data(file, from, len)?.is_some() && batch_after(file, SEG_HEADER as u64, len, Lsn(1))? {
+    // The format went with the header: batches of either are looked for.
+    if last_data(file, from, len)?.is_some()
+        && batch_after(file, SEG_HEADER as u64, len, Lsn(1), None)?
+    {
         return Err(corrupt(
             Lsn::ZERO,
             format!("segment {seq} has lost its header but holds batches"),
         ));
     }
     Ok(())
+}
+
+/// Whether segment `info` holds nothing but zeros after its header.
+fn holds_only_its_header(dir: &dyn Dir, info: SegInfo) -> Result<bool, LogError> {
+    let file = dir.open(&segment_name(info.seq))?;
+    Ok(last_data(&*file, SEG_HEADER as u64, info.size)?.is_none())
+}
+
+/// The chain hash of the last batch of segment `info`, whose records end
+/// where `until`, the first position of the segment after it, starts.
+///
+/// The batch headers are read from the anchor in the segment's header on,
+/// each checked against the one before. The bodies are not read: damage to
+/// them is found when they are read, as in any segment before the last
+/// (DX0406).
+fn last_chain_of(dir: &dyn Dir, info: SegInfo, until: Lsn) -> Result<u64, LogError> {
+    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, info.format);
+    let mut offset = SEG_HEADER as u64;
+    let mut next = info.first;
+    let mut chain = info.prev_chain_hash;
+    while next < until {
+        let batch = match reader.skim(offset, info.size)? {
+            Ok(batch) => batch,
+            Err(why) => {
+                return Err(corrupt(
+                    next,
+                    format!(
+                        "{why}, in segment {} before position {until}, where segment {} starts",
+                        info.seq,
+                        info.seq + 1
+                    ),
+                ));
+            }
+        };
+        if let Some(why) = batch.out_of_place(info.format, next, chain) {
+            return Err(corrupt(next, why));
+        }
+        offset = batch.end;
+        next = Lsn(next.0 + batch.count as u64);
+        chain = batch.hash;
+    }
+    if next != until {
+        return Err(corrupt(
+            until,
+            format!(
+                "segment {} runs past position {until}, where segment {} starts",
+                info.seq,
+                info.seq + 1
+            ),
+        ));
+    }
+    Ok(chain)
 }
 
 /// What a close in order recorded, if the file holds a whole record.
@@ -274,37 +348,43 @@ struct End {
     last_start: u64,
     /// The position after the last record.
     next: Lsn,
+    /// The chain hash of the last whole batch, or the anchor the header
+    /// names if the segment holds none. Zero in format 1.
+    chain: u64,
     /// Whether a close in order left the log ending exactly here, so that
     /// everything up to here is durable and everything after it is the
     /// durable zeros of a preparation or of an earlier open (D201).
     trusted: bool,
 }
 
-/// Reads the last segment through to its last whole batch.
+/// Reads the last segment through to its last whole batch, checking that
+/// each batch continues the chain of the one before, from the anchor in the
+/// segment's header on.
 fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End, LogError> {
-    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?);
+    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, info.format);
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
+    let mut chain = info.prev_chain_hash;
     // Where the last whole batch starts. The header counts as part of the
     // segment's first batch: they were one write.
     let mut last_start = 0;
     let mut trusted = false;
     loop {
         match reader.scan(offset, info.size)? {
-            Scan::Frame { first, count, end } => {
-                if first != next {
-                    return Err(corrupt(
-                        next,
-                        format!("found a batch that starts at {first}"),
-                    ));
+            Scan::Frame(batch) => {
+                // A batch whose checksums pass is whole, so no crash left
+                // it: one that is out of place is damage (DX0406).
+                if let Some(why) = batch.out_of_place(info.format, next, chain) {
+                    return Err(corrupt(next, why));
                 }
                 last_start = if offset == SEG_HEADER as u64 {
                     0
                 } else {
                     offset
                 };
-                offset = end;
-                next = Lsn(next.0 + count as u64);
+                offset = batch.end;
+                next = Lsn(next.0 + batch.count as u64);
+                chain = batch.hash;
             }
             Scan::End => {
                 trusted = closed.is_some_and(|c| {
@@ -318,7 +398,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
                 let file = reader.file();
                 if !trusted
                     && last_data(file, offset, info.size)?.is_some()
-                    && batch_after(file, offset, info.size, next)?
+                    && batch_after(file, offset, info.size, next, Some(info.format))?
                 {
                     return Err(corrupt(
                         next,
@@ -343,7 +423,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
                             None => true,
                         };
                         let no_batch = match batch_from {
-                            Some(at) => !batch_after(file, at, info.size, next)?,
+                            Some(at) => !batch_after(file, at, info.size, next, Some(info.format))?,
                             None => true,
                         };
                         zeros && no_batch
@@ -361,6 +441,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
         offset,
         last_start,
         next,
+        chain,
         trusted,
     })
 }
@@ -371,13 +452,20 @@ impl Wal {
     /// A torn last batch is cut off and what follows it is wiped. Damage
     /// anywhere else in the segment headers or in the last segment is an
     /// error, zeros included where a batch that goes on from them follows
-    /// (D132); damage inside older segments is found when they are read. The
-    /// last batch found is written and synced again, so that it is durable
-    /// even if the sync that should have made it so had failed.
+    /// (D132), and so is a batch of the last segment that does not continue
+    /// the chain, or a last segment that does not continue the chain of the
+    /// segment before it, whose batch headers are read for that. Damage
+    /// inside older segments, and a chain broken between them, are found
+    /// when they are read (DX0406). The last batch found is written and
+    /// synced again, so that it is durable even if the sync that should have
+    /// made it so had failed.
     ///
     /// After a close in order none of that is needed, and none of it is
     /// done: the end of the log and the segment prepared after it are taken
     /// as the close left them (D201).
+    ///
+    /// A log that zero-rs 0.2 wrote opens as it is, and goes on in format 2
+    /// from its next batch on (DX0403, DX0404).
     pub fn open(dir: Arc<dyn Dir>, cfg: WalConfig) -> Result<Wal, LogError> {
         if !(MIN_SEGMENT..=MAX_SEGMENT).contains(&cfg.segment_size) {
             return Err(LogError::Io(io::Error::new(
@@ -394,6 +482,8 @@ impl Wal {
         seqs.sort_unstable();
 
         let mut valid: Vec<SegInfo> = Vec::new();
+        // The first segment of format 2 and the cluster it names.
+        let mut cluster: Option<(u64, u64)> = None;
         let mut blank: Vec<u64> = Vec::new();
         // Segments a close in order found prepared and unwritten, and how
         // much of their headers was read: they are read through only if the
@@ -476,20 +566,93 @@ impl Wal {
                     ));
                 }
                 if header.first <= prev.first {
+                    // The first append after zero-rs 0.2 starts a segment of
+                    // format 2 even when the last segment, of format 1,
+                    // holds no batch; then both start at the same position,
+                    // and the older one holds nothing but its header
+                    // (DX0404).
+                    let after_empty = header.first == prev.first
+                        && prev.format == Format::V1
+                        && header.format == Format::V2
+                        && holds_only_its_header(&*dir, *prev)?;
+                    if !after_empty {
+                        return Err(corrupt(
+                            header.first,
+                            format!("segment {seq} does not continue segment {}", prev.seq),
+                        ));
+                    }
+                }
+                // Format 2 only ever follows format 1, and then it has no
+                // chain hash to name for the segment before (DX0403).
+                match (prev.format, header.format) {
+                    (Format::V2, Format::V1) => {
+                        return Err(corrupt(
+                            header.first,
+                            format!(
+                                "segment {seq} is of format 1 and follows segment {}, of format 2",
+                                prev.seq
+                            ),
+                        ));
+                    }
+                    (Format::V1, Format::V2) if header.prev_chain_hash != 0 => {
+                        return Err(corrupt(
+                            header.first,
+                            format!(
+                                "segment {seq} names a chain hash for segment {}, of format 1",
+                                prev.seq
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if header.format == Format::V2 {
+                if header.first == Lsn(1) && header.prev_chain_hash != 0 {
                     return Err(corrupt(
                         header.first,
-                        format!("segment {seq} does not continue segment {}", prev.seq),
+                        format!("segment {seq} starts the log and names a chain hash before it"),
                     ));
+                }
+                match cluster {
+                    None => cluster = Some((seq, header.cluster_id)),
+                    Some((other, id)) if id != header.cluster_id => {
+                        return Err(corrupt(
+                            header.first,
+                            format!(
+                                "segment {seq} belongs to cluster {}, segment {other} to cluster {id}",
+                                header.cluster_id
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
             valid.push(SegInfo {
                 seq,
                 first: header.first,
                 size: header.size,
+                format: header.format,
+                prev_chain_hash: header.prev_chain_hash,
             });
         }
         if valid.is_empty() && blank.iter().any(|s| *s > 2) {
             return Err(corrupt(Lsn::ZERO, "the segment written last is missing"));
+        }
+        // The last segment goes on from the chain of the one before it. The
+        // links between older segments are checked when they are read
+        // (DX0406).
+        if let [.., prev, last] = valid.as_slice()
+            && prev.format == Format::V2
+            && last.format == Format::V2
+            && last_chain_of(&*dir, *prev, last.first)? != last.prev_chain_hash
+        {
+            return Err(corrupt(
+                last.first,
+                format!(
+                    "segment {} does not continue the chain of segment {}",
+                    last.seq, prev.seq
+                ),
+            ));
         }
 
         let end = match valid.last() {
@@ -529,7 +692,10 @@ impl Wal {
             dir.remove(&segment_name(*seq))?;
         }
 
-        let (active, last) = match (valid.last().copied(), end) {
+        // The last segment, the last record and the chain hash of the last
+        // batch. A last segment of format 1 takes no more batches: the next
+        // append starts a segment of format 2 (DX0404).
+        let (active, last, chain) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
                 if !end.trusted {
@@ -542,8 +708,10 @@ impl Wal {
                     first: info.first,
                     offset: end.offset,
                     headed: true,
+                    format: info.format,
+                    prev_chain_hash: info.prev_chain_hash,
                 };
-                (active, Lsn(end.next.0 - 1))
+                (active, Lsn(end.next.0 - 1), end.chain)
             }
             _ => {
                 let file = match kept_first {
@@ -557,6 +725,8 @@ impl Wal {
                     seq: 1,
                     first: Lsn(1),
                     size: cfg.segment_size,
+                    format: Format::V2,
+                    prev_chain_hash: 0,
                 });
                 let active = Active {
                     file,
@@ -565,8 +735,10 @@ impl Wal {
                     first: Lsn(1),
                     offset: SEG_HEADER as u64,
                     headed: false,
+                    format: Format::V2,
+                    prev_chain_hash: 0,
                 };
-                (active, Lsn::ZERO)
+                (active, Lsn::ZERO, 0)
             }
         };
         if marked {
@@ -592,6 +764,8 @@ impl Wal {
             spare,
             stopped: false,
             closed: false,
+            chain,
+            cluster_id: cluster.map_or(0, |(_, id)| id),
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -608,6 +782,33 @@ impl Wal {
     /// being written.
     pub fn segments(&self) -> usize {
         self.shared.segments().len()
+    }
+
+    /// Begins appending `records` as one batch written in `view`, as
+    /// [`Log::begin_append`] does for view 0.
+    ///
+    /// A log on its own writes view 0. Which views a replicated log's
+    /// batches carry, and in what order, is for its protocol to keep: the
+    /// log writes the view into the batch and covers it with the chain hash,
+    /// and a reader is told it ([`WalReader::read_batches`]) (DX0408).
+    pub fn begin_append_in(&mut self, view: u64, records: &Records) -> Result<(), LogError> {
+        self.append(view, records)
+    }
+
+    /// The chain hash of the last batch, which the next batch will name as
+    /// the hash of the batch before it.
+    ///
+    /// Zero when there is no such batch: in an empty log, and when the last
+    /// batch was written by zero-rs 0.2 (format 1), which carries no chain
+    /// (DX0403).
+    pub fn last_chain_hash(&self) -> u64 {
+        self.chain
+    }
+
+    /// A reader of this log, as [`Log::reader`] gives, of the type that can
+    /// also tell each batch's view and chain hash.
+    pub fn wal_reader(&self) -> WalReader {
+        WalReader::new(self.shared.clone())
     }
 
     fn prepare_spare(&mut self) {
@@ -661,7 +862,13 @@ impl Wal {
         let file = self.shared.dir.open(&segment_name(seq))?;
         let first = self.last.next();
         let size = self.cfg.segment_size;
-        self.shared.segments().push(SegInfo { seq, first, size });
+        self.shared.segments().push(SegInfo {
+            seq,
+            first,
+            size,
+            format: Format::V2,
+            prev_chain_hash: self.chain,
+        });
         self.active = Active {
             file,
             seq,
@@ -669,12 +876,103 @@ impl Wal {
             first,
             offset: SEG_HEADER as u64,
             headed: false,
+            format: Format::V2,
+            prev_chain_hash: self.chain,
         };
         self.prepare_spare();
         self.active
             .file
             .begin_write_sync(0, rolling.buf)
             .map_err(LogError::Io)
+    }
+
+    fn append(&mut self, view: u64, records: &Records) -> Result<(), LogError> {
+        if self.stopped || self.closed {
+            return Err(LogError::Stopped);
+        }
+        if self.in_flight.is_some() {
+            return Err(LogError::Busy);
+        }
+        if records.is_empty() {
+            self.in_flight = Some(InFlight {
+                last: self.last,
+                end: self.active.offset,
+                empty: true,
+                rolling: None,
+                chain: self.chain,
+            });
+            return Ok(());
+        }
+        if records.framed_len() > self.max_batch() {
+            return Err(LogError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "batch is larger than the log takes",
+            )));
+        }
+        let frame = frame_len(records) as u64;
+        let first = self.last.next();
+        let last = Lsn(self.last.0 + records.len() as u64);
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        // A segment of format 1 takes no more batches (DX0404).
+        if self.active.format == Format::V1 || self.active.offset + frame > self.active.size {
+            // The batch opens the next segment, whose header goes out with
+            // it in the same write.
+            SegHeader {
+                format: Format::V2,
+                seq: self.active.seq + 1,
+                first,
+                size: self.cfg.segment_size,
+                cluster_id: self.cluster_id,
+                prev_chain_hash: self.chain,
+            }
+            .encode(&mut buf);
+            let chain = encode_frame(&mut buf, first, view, self.chain, records);
+            self.in_flight = Some(InFlight {
+                last,
+                end: SEG_HEADER as u64 + frame,
+                empty: false,
+                rolling: Some(Rolling {
+                    buf,
+                    retried: false,
+                }),
+                chain,
+            });
+            if let Err(e) = self.roll_on() {
+                self.stopped = true;
+                self.in_flight = None;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let at = if self.active.headed {
+            self.active.offset
+        } else {
+            // The header goes out with the first batch, in the same write.
+            SegHeader {
+                format: self.active.format,
+                seq: self.active.seq,
+                first: self.active.first,
+                size: self.active.size,
+                cluster_id: self.cluster_id,
+                prev_chain_hash: self.active.prev_chain_hash,
+            }
+            .encode(&mut buf);
+            0
+        };
+        let chain = encode_frame(&mut buf, first, view, self.chain, records);
+        if let Err(e) = self.active.file.begin_write_sync(at, buf) {
+            self.stopped = true;
+            return Err(LogError::Io(e));
+        }
+        self.in_flight = Some(InFlight {
+            last,
+            end: self.active.offset + frame,
+            empty: false,
+            rolling: None,
+            chain,
+        });
+        Ok(())
     }
 }
 
@@ -695,82 +993,9 @@ impl Log for Wal {
         (self.cfg.segment_size - (SEG_HEADER + FRAME_HEADER) as u64).min(1 << 30) as usize
     }
 
+    /// Appends in view 0, the view of a log on its own (DX0408).
     fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
-        if self.stopped || self.closed {
-            return Err(LogError::Stopped);
-        }
-        if self.in_flight.is_some() {
-            return Err(LogError::Busy);
-        }
-        if records.is_empty() {
-            self.in_flight = Some(InFlight {
-                last: self.last,
-                end: self.active.offset,
-                empty: true,
-                rolling: None,
-            });
-            return Ok(());
-        }
-        if records.framed_len() > self.max_batch() {
-            return Err(LogError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "batch is larger than the log takes",
-            )));
-        }
-        let frame = frame_len(records) as u64;
-        let last = Lsn(self.last.0 + records.len() as u64);
-        let mut buf = std::mem::take(&mut self.buf);
-        buf.clear();
-        if self.active.offset + frame > self.active.size {
-            // The batch opens the next segment, whose header goes out with
-            // it in the same write.
-            SegHeader {
-                seq: self.active.seq + 1,
-                first: self.last.next(),
-                size: self.cfg.segment_size,
-            }
-            .encode(&mut buf);
-            encode_frame(&mut buf, self.last.next(), records);
-            self.in_flight = Some(InFlight {
-                last,
-                end: SEG_HEADER as u64 + frame,
-                empty: false,
-                rolling: Some(Rolling {
-                    buf,
-                    retried: false,
-                }),
-            });
-            if let Err(e) = self.roll_on() {
-                self.stopped = true;
-                self.in_flight = None;
-                return Err(e);
-            }
-            return Ok(());
-        }
-        let at = if self.active.headed {
-            self.active.offset
-        } else {
-            // The header goes out with the first batch, in the same write.
-            SegHeader {
-                seq: self.active.seq,
-                first: self.active.first,
-                size: self.active.size,
-            }
-            .encode(&mut buf);
-            0
-        };
-        encode_frame(&mut buf, self.last.next(), records);
-        if let Err(e) = self.active.file.begin_write_sync(at, buf) {
-            self.stopped = true;
-            return Err(LogError::Io(e));
-        }
-        self.in_flight = Some(InFlight {
-            last,
-            end: self.active.offset + frame,
-            empty: false,
-            rolling: None,
-        });
-        Ok(())
+        self.append(0, records)
     }
 
     fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
@@ -802,6 +1027,7 @@ impl Log for Wal {
                     self.active.headed = true;
                     self.shared.headed.store(self.active.seq, Ordering::Release);
                 }
+                self.chain = flight.chain;
                 self.last = flight.last;
                 self.shared.durable.store(self.last.0, Ordering::Release);
                 self.poll_spare();

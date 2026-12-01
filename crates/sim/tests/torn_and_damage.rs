@@ -13,7 +13,7 @@
 mod common;
 
 use common::*;
-use zr_base::crc32c;
+use zr_base::{batch_chain_hash, crc32c};
 use zr_core::LogError;
 use zr_engine::EngineError;
 use zr_io::SimDisk;
@@ -22,7 +22,7 @@ const SEEDS: u64 = 60;
 /// The unit in which the simulated disk tears a write.
 const SECTOR: usize = 512;
 const SEGMENT_HEADER: usize = 64;
-const BATCH_HEADER: usize = 32;
+const BATCH_HEADER: usize = 48;
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
@@ -73,7 +73,7 @@ fn files(disk: &SimDisk) -> Files {
     for name in names {
         let bytes = disk.read_file(LOG_DIR, &name).unwrap_or_default();
         let headed = bytes.len() >= SEGMENT_HEADER
-            && bytes[..8] == *b"ZRWAL\0\0\x01"
+            && bytes[..8] == *b"ZRWAL\0\0\x02"
             && crc32c(&bytes[..60]) == u32_at(&bytes, 60);
         if !headed {
             // Prepared and never written, or its first write lost the
@@ -85,21 +85,27 @@ fn files(disk: &SimDisk) -> Files {
         found.segments.push(name.clone());
         let size = (u64_at(&bytes, 24) as usize).min(bytes.len());
         let mut next = u64_at(&bytes, 16);
+        // The chain hash the next batch names for the one before it: the
+        // segment's header gives it for the first.
+        let mut chain = u64_at(&bytes, 40);
         let mut at = SEGMENT_HEADER;
         while at + BATCH_HEADER <= size {
             let header = &bytes[at..at + BATCH_HEADER];
-            if header[..4] != *b"ZRB1" || crc32c(&header[..28]) != u32_at(header, 28) {
+            if header[..4] != *b"ZRB2" || crc32c(&header[..44]) != u32_at(header, 44) {
                 break;
             }
-            let (count, first) = (u64::from(u32_at(header, 4)), u64_at(header, 8));
-            let end = at + BATCH_HEADER + u32_at(header, 16) as usize;
-            if count == 0 || first != next || end > size {
+            let (count, first) = (u32_at(header, 4), u64_at(header, 8));
+            let (view, parent) = (u64_at(header, 16), u64_at(header, 24));
+            let body_crc = u32_at(header, 36);
+            let end = at + BATCH_HEADER + u32_at(header, 32) as usize;
+            if count == 0 || first != next || parent != chain || end > size {
                 break;
             }
-            if crc32c(&bytes[at + BATCH_HEADER..end]) != u32_at(header, 20) {
+            if crc32c(&bytes[at + BATCH_HEADER..end]) != body_crc {
                 break;
             }
-            next = first + count;
+            chain = batch_chain_hash(parent, view, first, count, body_crc);
+            next = first + u64::from(count);
             found.batches.push(Batch {
                 file: name.clone(),
                 at,

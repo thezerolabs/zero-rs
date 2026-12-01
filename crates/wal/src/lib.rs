@@ -33,20 +33,72 @@
 //! synced before it is used, so that appending changes no file metadata. The
 //! next segment is prepared ahead of time, away from the writer.
 //!
-//! A segment starts with a 64-byte header, all integers little-endian:
+//! Segments are written in format 2. A segment starts with a 64-byte
+//! header, all integers little-endian:
 //!
 //! | bytes | content |
 //! |---|---|
-//! | 0..8 | magic `ZRWAL\0\0` and format version 1 |
+//! | 0..8 | magic `ZRWAL\0\0` and format version 2 |
 //! | 8..16 | sequence number |
 //! | 16..24 | position of the segment's first record |
 //! | 24..32 | size of the segment in bytes |
-//! | 32..60 | zero |
+//! | 32..40 | the cluster the log belongs to, 0 for a log on its own |
+//! | 40..48 | chain hash of the last batch of the segment before, or 0 |
+//! | 48..60 | zero |
 //! | 60..64 | CRC-32C of bytes 0..60 |
 //!
 //! The header is written together with the segment's first batch, in the same
 //! write. Batches follow one another with no gaps. A batch never spans
-//! segments. Each batch is a 32-byte header and a body:
+//! segments. Each batch is a 48-byte header and a body:
+//!
+//! | bytes | content |
+//! |---|---|
+//! | 0..4 | magic `ZRB2` |
+//! | 4..8 | number of records, at least 1 |
+//! | 8..16 | position of the first record |
+//! | 16..24 | the view the batch was written in, 0 in a log on its own |
+//! | 24..32 | chain hash of the batch before, or 0 |
+//! | 32..36 | length of the body in bytes |
+//! | 36..40 | CRC-32C of the body |
+//! | 40..44 | flags, none defined: zero |
+//! | 44..48 | CRC-32C of bytes 0..44 |
+//!
+//! The body is the records in order, each a 4-byte length and the payload.
+//! The first 48 zero bytes where a batch header would be mark the end of the
+//! data in a segment.
+//!
+//! # The chain
+//!
+//! A batch's chain hash is [`zr_base::batch_chain_hash`] of the chain hash
+//! of the batch before it, its view, the position of its first record, its
+//! number of records and the CRC-32C of its body. Each batch names the chain
+//! hash of the batch before it, and the first batch of a segment names what
+//! the segment's header does: the chain hash of the last batch of the
+//! segment before, or 0 when there is none or it is of format 1. So the
+//! chain runs through the log, and once older segments are released the
+//! header of the oldest one left anchors it.
+//!
+//! A batch whose checksums pass and that does not continue the chain is
+//! damage, and is reported like any other. Opening the log checks the chain
+//! through the last segment, and that the last segment continues the chain
+//! of the segment before it, whose batch headers it reads for that. A reader
+//! checks the chain of every batch it reads, and across every boundary
+//! between segments that it reads through (DX0406).
+//!
+//! The chain shows that each batch is the one that belongs in its place,
+//! not only that its bytes are whole. The body enters it only through its
+//! CRC-32C, and the key of the hash is public, so it is no defence against
+//! someone who sets out to forge a log (DX0401).
+//!
+//! A log on its own writes every batch in view 0.
+//! [`Wal::begin_append_in`] writes a batch in another view, and
+//! [`WalReader::read_batches`] tells each record's batch, with its view and
+//! chain hash, for the replicated cluster that keeps its views (DX0408).
+//!
+//! # Logs that zero-rs 0.2 wrote
+//!
+//! zero-rs 0.2 wrote format 1: the same segment header with format version
+//! 1 and zeros in bytes 32..60, and 32-byte batch headers:
 //!
 //! | bytes | content |
 //! |---|---|
@@ -58,9 +110,12 @@
 //! | 24..28 | zero |
 //! | 28..32 | CRC-32C of bytes 0..28 |
 //!
-//! The body is the records in order, each a 4-byte length and the payload.
-//! The first 32 zero bytes where a batch header would be mark the end of the
-//! data in a segment.
+//! Such a log opens and is read as it is, by the rules of format 1. Its
+//! batches carry no view and no chain, and the chain starts again from 0
+//! after them (DX0403). No segment is ever written in both formats: the
+//! first append to a log whose last segment is of format 1 starts a new
+//! segment, of format 2. From then on zero-rs 0.2 cannot open the log
+//! (DX0404).
 //!
 //! A close in order ([`zr_core::Log::close`]) leaves a file named `closed`,
 //! synced with its directory, that says where the log ended (D201):
@@ -79,7 +134,8 @@
 //! wiping the tail and preparing again. The file is removed, and the removal
 //! synced, before the open returns, so that it can describe only a log that
 //! nothing was appended to since. A dropped log that was not closed is
-//! opened as after a crash.
+//! opened as after a crash. The file is the same whatever the format of the
+//! segments (DX0405).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -88,5 +144,5 @@ mod format;
 mod reader;
 mod wal;
 
-pub use reader::WalReader;
+pub use reader::{BatchInfo, WalReader};
 pub use wal::{Wal, WalConfig};
