@@ -277,7 +277,11 @@ fn every_truncation_of_a_credential_is_refused() {
 
 #[test]
 fn garbage_credentials_never_pass() {
-    let mut auth = TokenAuth::new(keys()).allow_anonymous(true);
+    // All of these come from one address, so failed credentials are not
+    // counted here: every one of them is to be read.
+    let mut auth = TokenAuth::new(keys())
+        .allow_anonymous(true)
+        .failure_limit(None);
     let mut rng = Rng::new(0xC0FF_EE01);
     for _ in 0..10_000 {
         let len = rng.range(1, 900) as usize;
