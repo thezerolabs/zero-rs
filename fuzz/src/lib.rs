@@ -1,0 +1,52 @@
+//! The fuzz targets of zero-rs, and what they share (DX0850).
+//!
+//! Each target is a module of [`targets`] with two functions: `run`, which
+//! takes one input, and `seeds`, which gives the inputs its corpus starts
+//! from, built from the inputs of the crates' own tests. The binaries in
+//! `fuzz_targets/` hand libFuzzer's inputs to `run`, and `examples/seeds.rs`
+//! writes the seeds out. `scripts/fuzz.sh` builds and runs them.
+//!
+//! A target fails an input by panicking. Besides the panics of the code
+//! under test, the targets check what the code promises and they can see:
+//! that what is decoded encodes back to the same thing, that bytes a
+//! connection holds for its client go back to the server's budget once the
+//! connection is closed, and that the work an input causes stays within a
+//! bound that grows with the input ([`work`]).
+
+#![forbid(unsafe_code)]
+
+pub mod edge;
+pub mod input;
+pub mod targets;
+pub mod values;
+pub mod work;
+
+/// A fuzz target: its binary's name and its two functions.
+#[derive(Copy, Clone, Debug)]
+pub struct Target {
+    /// The name of the binary, and of the directories of its corpus.
+    pub name: &'static str,
+    /// Runs one input.
+    pub run: fn(&[u8]),
+    /// The inputs its corpus starts from.
+    pub seeds: fn() -> Vec<Vec<u8>>,
+}
+
+/// Every target.
+pub const TARGETS: &[Target] = &[
+    Target {
+        name: "fuzz_gateway_codec",
+        run: targets::gateway_codec::run,
+        seeds: targets::gateway_codec::seeds,
+    },
+    Target {
+        name: "fuzz_hcodec",
+        run: targets::hcodec::run,
+        seeds: targets::hcodec::seeds,
+    },
+    Target {
+        name: "fuzz_wire_frame",
+        run: targets::wire::run,
+        seeds: targets::wire::seeds,
+    },
+];

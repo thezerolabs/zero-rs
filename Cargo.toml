@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "protocols/*", "ext/*", "bench"]
+# The fuzz targets are a workspace of their own, built with a nightly
+# toolchain by cargo-fuzz (DX0850).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.2.0"

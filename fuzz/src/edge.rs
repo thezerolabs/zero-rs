@@ -1,0 +1,817 @@
+//! One connection between a client the fuzz input speaks for and a carrier
+//! on the server side, joined to a real [`Gateway`] the way the server's
+//! edge joins them (DX0854).
+//!
+//! The client is one half of a [`MemConn`] pair, and the carrier drives the
+//! other. Behind the gateway, a backend keeps every request it is given
+//! until the input answers it, as the engine would: a command is accepted,
+//! rejected or refused, a subscription is confirmed and then pushed to,
+//! lags or is ended, and each request is answered once. The input decides
+//! what the client sends and when, how fast it reads, when the clock moves
+//! and which request is answered next.
+//!
+//! After every step the connection is driven until it comes to rest: until
+//! a drive neither takes an event nor moves a byte and no timer of the
+//! carrier is due. A connection that does not come to rest within a bound
+//! that grows with the input fails the run. At the end the client closes
+//! the connection, unless the carrier has ended it already, and then:
+//!
+//! - the carrier must be done;
+//! - every byte it held for the client must be back in the server's budget,
+//!   before the carrier is dropped and after;
+//! - the drives it took and the bytes it sent must be within bounds that
+//!   grow with the input.
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+use zr_core::{BlobRef, Lsn, Nanos, PartitionId, Position, Refusal, Timestamp};
+use zr_gateway::testing::MemConn;
+use zr_gateway::{
+    Backend, Budget, Carrier, Checks, ConnEvent, ConnInfo, ConnState, Connection, Gateway, Kind,
+    Limits, Message, Outbound, Read, Reply, RequestId, StreamError, StreamId, StreamKind,
+    Transport,
+};
+
+use crate::input::Input;
+use crate::values::refusal;
+use crate::work::{Linear, note};
+
+/// A millisecond.
+pub const MILLI: Nanos = 1_000_000;
+/// A second.
+pub const SECOND: Nanos = 1_000_000_000;
+
+/// The wall clock when the run begins: some time in 2026.
+const WALL: u64 = 1_780_000_000 * SECOND;
+
+/// How the server side is set up, read from the front of the input.
+#[derive(Clone, Debug)]
+pub struct Setup {
+    /// The server's budget for what connections hold for their clients:
+    /// 16 MiB, or for some inputs a budget so small that the carrier must
+    /// shed what does not fit.
+    pub budget: usize,
+    /// The gateway's limits: the server's own, or ones small enough to be
+    /// reached.
+    pub limits: Limits,
+    /// How many bytes either side may have in flight on a stream before
+    /// its writes are cut short.
+    pub window: usize,
+    /// Whether the connection starts in TLS early data, until the input
+    /// ends the handshake.
+    pub early: bool,
+}
+
+impl Setup {
+    /// Reads the setup from the input: one byte of flags, then what the
+    /// flags ask for.
+    pub fn read(input: &mut Input<'_>) -> Setup {
+        let flags = input.byte();
+        let budget = if flags & 1 == 0 {
+            16 << 20
+        } else {
+            256 + usize::from(input.u16())
+        };
+        let limits = if flags & 2 == 0 {
+            Limits::default()
+        } else {
+            Limits {
+                max_name: 16,
+                max_key: 16,
+                max_payload: 64,
+                max_credential: 64,
+                max_blob: 256,
+                max_in_flight: 2,
+                max_subscriptions: 2,
+            }
+        };
+        let window = if flags & 4 == 0 {
+            64 * 1024
+        } else {
+            1 + usize::from(input.byte()) * 16
+        };
+        Setup {
+            budget,
+            limits,
+            window,
+            early: flags & 8 != 0,
+        }
+    }
+
+    /// The setup most inputs get: the server's own settings.
+    pub fn standard() -> Setup {
+        Setup {
+            budget: 16 << 20,
+            limits: Limits::default(),
+            window: 64 * 1024,
+            early: false,
+        }
+    }
+}
+
+/// What one connection may cost, for each byte of input.
+#[derive(Copy, Clone, Debug)]
+pub struct Bounds {
+    /// The times the carrier is driven.
+    pub drives: Linear,
+    /// The bytes it sends to the client.
+    pub sent: Linear,
+}
+
+/// A request the backend was given and has not answered.
+#[derive(Clone, Debug)]
+enum Ask {
+    Message {
+        kind: Kind,
+        request: RequestId,
+        key: Bytes,
+    },
+    Store {
+        request: RequestId,
+        len: u64,
+    },
+    Load {
+        request: RequestId,
+        blob: BlobRef,
+    },
+}
+
+impl Ask {
+    fn request(&self) -> RequestId {
+        match self {
+            Ask::Message { request, .. }
+            | Ask::Store { request, .. }
+            | Ask::Load { request, .. } => *request,
+        }
+    }
+}
+
+/// The backend behind the gateway: it keeps what it is given until the
+/// input answers it.
+#[derive(Debug, Default)]
+pub struct Waiting {
+    asks: Vec<Ask>,
+    /// Subscriptions that were confirmed, and the keys they were made with.
+    subs: Vec<(RequestId, Bytes)>,
+    /// Whether every request is refused as it arrives.
+    refusing: bool,
+    /// The requests the backend took.
+    pub taken: u64,
+}
+
+impl Waiting {
+    fn take(&mut self, ask: Ask) -> Result<(), Refusal> {
+        if self.refusing {
+            return Err(Refusal::overloaded(10));
+        }
+        self.taken += 1;
+        self.asks.push(ask);
+        Ok(())
+    }
+}
+
+impl Backend for Waiting {
+    fn partition_of(&self, _key: &[u8]) -> PartitionId {
+        0
+    }
+
+    fn route(&mut self, _conn: u64, message: Message) -> Result<(), Refusal> {
+        self.take(Ask::Message {
+            kind: message.kind,
+            request: message.request,
+            key: message.key,
+        })
+    }
+
+    fn drop_subscription(&mut self, _conn: u64, request: RequestId, _key: Bytes) {
+        self.subs.retain(|(id, _)| *id != request);
+    }
+
+    fn store_blob(
+        &mut self,
+        _conn: u64,
+        request: RequestId,
+        _tenant: Bytes,
+        data: Bytes,
+    ) -> Result<(), Refusal> {
+        self.take(Ask::Store {
+            request,
+            len: data.len() as u64,
+        })
+    }
+
+    fn load_blob(
+        &mut self,
+        _conn: u64,
+        request: RequestId,
+        _tenant: Bytes,
+        blob: BlobRef,
+    ) -> Result<(), Refusal> {
+        self.take(Ask::Load { request, blob })
+    }
+}
+
+/// The server's half of the connection, as the carrier sees it: everything
+/// goes to the [`MemConn`], and what moves is counted.
+struct Watch<'a> {
+    conn: &'a mut MemConn,
+    moved: u64,
+    written: u64,
+}
+
+impl<'a> Watch<'a> {
+    fn new(conn: &'a mut MemConn) -> Watch<'a> {
+        Watch {
+            conn,
+            moved: 0,
+            written: 0,
+        }
+    }
+}
+
+impl Connection for Watch<'_> {
+    fn info(&self) -> &ConnInfo {
+        self.conn.info()
+    }
+
+    fn is_multi_stream(&self) -> bool {
+        self.conn.is_multi_stream()
+    }
+
+    fn in_early_data(&self) -> bool {
+        self.conn.in_early_data()
+    }
+
+    fn poll_event(&mut self) -> Option<ConnEvent> {
+        let event = self.conn.poll_event();
+        self.moved += u64::from(event.is_some());
+        event
+    }
+
+    fn open(&mut self, kind: StreamKind) -> Result<StreamId, StreamError> {
+        let opened = self.conn.open(kind);
+        self.moved += u64::from(opened.is_ok());
+        opened
+    }
+
+    fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
+        let read = self.conn.read(stream, buf);
+        self.moved += u64::from(!matches!(read, Ok(Read::Blocked)));
+        read
+    }
+
+    fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+        let written = self.conn.write(stream, data);
+        if let Ok(n) = written {
+            self.moved += u64::from(n > 0);
+            self.written += n as u64;
+        }
+        written
+    }
+
+    fn finish(&mut self, stream: StreamId) -> Result<(), StreamError> {
+        self.moved += 1;
+        self.conn.finish(stream)
+    }
+
+    fn reset(&mut self, stream: StreamId, code: u64) {
+        self.moved += 1;
+        self.conn.reset(stream, code);
+    }
+
+    fn stop(&mut self, stream: StreamId, code: u64) {
+        self.moved += 1;
+        self.conn.stop(stream, code);
+    }
+
+    fn close(&mut self, code: u64, reason: &[u8]) {
+        self.moved += 1;
+        self.conn.close(code, reason);
+    }
+
+    fn can_start_tls(&self) -> bool {
+        self.conn.can_start_tls()
+    }
+
+    fn start_tls(&mut self) -> bool {
+        let started = self.conn.start_tls();
+        self.moved += u64::from(started);
+        started
+    }
+}
+
+/// What the client has for one stream: what it still has to send, and what
+/// it was sent.
+#[derive(Debug, Default)]
+struct ClientStream {
+    unsent: Vec<u8>,
+    /// The client is to end the stream once `unsent` has gone.
+    fin: bool,
+    /// The stream can take no more from the client.
+    done: bool,
+    received: Vec<u8>,
+}
+
+/// One connection, from the client's side and the server's.
+pub struct Edge {
+    name: &'static str,
+    gateway: Gateway<Waiting>,
+    state: ConnState,
+    carrier: Option<Box<dyn Carrier>>,
+    server: MemConn,
+    client: MemConn,
+    budget: Budget,
+    bounds: Bounds,
+    units: u64,
+    now: Nanos,
+    reading: bool,
+    keep: bool,
+    /// The carrier is done and the server has closed the connection.
+    closing: bool,
+    /// The client has closed the connection, or seen it closed.
+    over: bool,
+    streams: BTreeMap<u64, ClientStream>,
+    drives: u64,
+    sent: u64,
+    peak: usize,
+}
+
+impl Edge {
+    /// A connection to `carrier`, set up as `setup` says, for an input of
+    /// `units` bytes. `multi` gives a connection of many streams, as QUIC
+    /// has, rather than one byte stream.
+    pub fn new(
+        name: &'static str,
+        carrier: Box<dyn Carrier>,
+        setup: &Setup,
+        multi: bool,
+        bounds: Bounds,
+        units: u64,
+    ) -> Edge {
+        let budget = Budget::new(setup.budget);
+        let mut gateway = Gateway::new(Waiting::default(), Checks::new(), setup.limits.clone())
+            .with_budget(budget.clone());
+        gateway.set_time(0, Timestamp(WALL));
+        let (client, server) = if multi {
+            MemConn::pair_multi()
+        } else {
+            MemConn::pair_single()
+        };
+        client.set_window(setup.window);
+        if setup.early {
+            client.set_early(true);
+        }
+        let mut streams = BTreeMap::new();
+        if !multi {
+            streams.insert(StreamId::SINGLE.0, ClientStream::default());
+        }
+        Edge {
+            name,
+            gateway,
+            state: ConnState::new(ConnInfo::memory(1)),
+            carrier: Some(carrier),
+            server,
+            client,
+            budget,
+            bounds,
+            units,
+            now: 0,
+            reading: true,
+            keep: false,
+            closing: false,
+            over: false,
+            streams,
+            drives: 0,
+            sent: 0,
+            peak: 0,
+        }
+    }
+
+    /// Lets the server turn the connection into TLS when its protocol asks
+    /// for that, as STARTTLS does.
+    pub fn offer_tls(&mut self) {
+        self.server.offer_tls();
+    }
+
+    /// Makes the connection one that began with TLS.
+    pub fn implicit_tls(&mut self) {
+        self.server.info_mut().transport = Transport::Tls;
+        self.state.info_mut().transport = Transport::Tls;
+    }
+
+    /// Keeps what the server sends, for [`Edge::received`].
+    pub fn keep_received(&mut self) {
+        self.keep = true;
+    }
+
+    /// What the server has sent on `stream` so far, if kept.
+    pub fn received(&self, stream: StreamId) -> &[u8] {
+        self.streams.get(&stream.0).map_or(&[], |s| &s.received[..])
+    }
+
+    /// The streams the client knows of: those it opened and those the
+    /// server opened.
+    pub fn streams(&self) -> Vec<StreamId> {
+        self.streams.keys().map(|&id| StreamId(id)).collect()
+    }
+
+    /// Whether the connection has ended.
+    pub fn is_over(&self) -> bool {
+        self.over || self.closing
+    }
+
+    /// The time now.
+    pub fn now(&self) -> Nanos {
+        self.now
+    }
+
+    /// Drives the connection until it comes to rest.
+    pub fn start(&mut self) {
+        self.settle();
+    }
+
+    /// Sends `data` on `stream`: as much as the stream takes now, and the
+    /// rest as it takes more.
+    pub fn send(&mut self, stream: StreamId, data: &[u8]) {
+        if let Some(s) = self.streams.get_mut(&stream.0)
+            && !s.fin
+            && !s.done
+        {
+            s.unsent.extend_from_slice(data);
+        }
+        self.settle();
+    }
+
+    /// Ends `stream` once what was sent on it has gone.
+    pub fn fin(&mut self, stream: StreamId) {
+        if let Some(s) = self.streams.get_mut(&stream.0) {
+            s.fin = true;
+        }
+        self.settle();
+    }
+
+    /// Opens a stream, if the connection has streams, and returns it.
+    pub fn open(&mut self, kind: StreamKind) -> Option<StreamId> {
+        let stream = self.client.open(kind).ok()?;
+        self.streams.insert(stream.0, ClientStream::default());
+        self.settle();
+        Some(stream)
+    }
+
+    /// Resets `stream`: the client stops sending on it.
+    pub fn reset(&mut self, stream: StreamId, code: u64) {
+        if let Some(s) = self.streams.get_mut(&stream.0) {
+            s.unsent.clear();
+            s.done = true;
+        }
+        self.client.reset(stream, code);
+        self.settle();
+    }
+
+    /// Stops `stream`: the client reads no more of it.
+    pub fn stop(&mut self, stream: StreamId, code: u64) {
+        self.client.stop(stream, code);
+        self.settle();
+    }
+
+    /// Runs one of the steps every target shares, as `op` picks: answers
+    /// and pushes from the backend, the clock, the client's reading and
+    /// closing, the server's shutdown and the TLS handshake.
+    pub fn common(&mut self, op: u8, input: &mut Input<'_>) {
+        match op % 10 {
+            0 | 1 => self.answer(input),
+            2 => self.push(input),
+            3 => self.end_subscription(input),
+            4 => self.advance(input),
+            5 => {
+                self.reading = !self.reading;
+                self.settle();
+            }
+            6 => {
+                self.gateway.backend_mut().refusing = input.bool();
+            }
+            7 => self.handshake(),
+            8 => self.shutdown(),
+            _ => self.close(input),
+        }
+    }
+
+    /// Answers one of the requests waiting, as the input says.
+    pub fn answer(&mut self, input: &mut Input<'_>) {
+        let backend = self.gateway.backend_mut();
+        if backend.asks.is_empty() {
+            return;
+        }
+        // The engine answers what it is given under one request id in the
+        // order it was given: a subscription before its unsubscribe.
+        let request = backend.asks[input.below(backend.asks.len())].request();
+        let first = backend
+            .asks
+            .iter()
+            .position(|ask| ask.request() == request)
+            .expect("the request chosen is there");
+        let ask = backend.asks.remove(first);
+        let refused = input.byte() % 8 == 7;
+        let (request, reply) = match ask {
+            Ask::Message { kind, request, key } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    match kind {
+                        Kind::Command if input.byte() % 4 == 3 => {
+                            Reply::Rejected { body: body(input) }
+                        }
+                        Kind::Command => Reply::Accepted {
+                            position: position(input),
+                            body: body(input),
+                        },
+                        Kind::Query => Reply::Answer {
+                            position: position(input),
+                            body: body(input),
+                        },
+                        Kind::Signal => Reply::Signalled,
+                        Kind::Subscribe => {
+                            backend.subs.push((request, key));
+                            Reply::Subscribed {
+                                position: position(input),
+                            }
+                        }
+                        Kind::Unsubscribe => Reply::Unsubscribed,
+                    }
+                };
+                if kind == Kind::Unsubscribe {
+                    backend.subs.retain(|(id, _)| *id != request);
+                }
+                (request, reply)
+            }
+            Ask::Store { request, len } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    let mut blob = BlobRef { hash: [0; 32], len };
+                    blob.hash[..8].copy_from_slice(&input.u64().to_le_bytes());
+                    Reply::BlobStored { blob }
+                };
+                (request, reply)
+            }
+            Ask::Load { request, blob } => {
+                let reply = if refused {
+                    Reply::Refused(refusal(input))
+                } else {
+                    Reply::Blob {
+                        blob,
+                        body: body(input),
+                    }
+                };
+                (request, reply)
+            }
+        };
+        self.deliver(Outbound { request, reply });
+    }
+
+    /// Sends something to one of the subscriptions: a push, or that it
+    /// lagged, which ends it.
+    pub fn push(&mut self, input: &mut Input<'_>) {
+        let backend = self.gateway.backend_mut();
+        if backend.subs.is_empty() {
+            return;
+        }
+        let at = input.below(backend.subs.len());
+        let (request, topic) = backend.subs[at].clone();
+        let reply = if input.byte() % 8 == 7 {
+            backend.subs.remove(at);
+            Reply::Lagged {
+                topic,
+                position: position(input),
+            }
+        } else {
+            Reply::Push {
+                topic,
+                position: position(input),
+                body: body(input),
+            }
+        };
+        self.deliver(Outbound { request, reply });
+    }
+
+    /// Ends one of the subscriptions from the server's side, as a partition
+    /// that moves away does.
+    pub fn end_subscription(&mut self, input: &mut Input<'_>) {
+        let backend = self.gateway.backend_mut();
+        if backend.subs.is_empty() {
+            return;
+        }
+        let (request, _) = backend.subs.remove(input.below(backend.subs.len()));
+        let refusal = refusal(input);
+        if let Some(out) = self.gateway.ended(&mut self.state, request, refusal) {
+            self.hand_over(out);
+        }
+    }
+
+    /// Hands a reply to the carrier, through the gateway.
+    fn deliver(&mut self, mut out: Outbound) {
+        if self.gateway.outgoing(&mut self.state, &mut out) {
+            self.hand_over(out);
+        }
+    }
+
+    fn hand_over(&mut self, out: Outbound) {
+        let Some(carrier) = self.carrier.as_mut() else {
+            return;
+        };
+        let mut conn = Watch::new(&mut self.server);
+        carrier.deliver(
+            &mut conn,
+            &mut self.gateway.conn(&mut self.state),
+            out,
+            self.now,
+        );
+        self.sent += conn.written;
+        self.settle();
+    }
+
+    /// Moves the clock on, by anything from a millisecond to ten minutes.
+    pub fn advance(&mut self, input: &mut Input<'_>) {
+        let b = input.byte();
+        let step = Nanos::from(b & 63)
+            * match b >> 6 {
+                0 => MILLI,
+                1 => 100 * MILLI,
+                2 => SECOND,
+                _ => 10 * SECOND,
+            };
+        self.now += step.max(MILLI);
+        self.gateway.set_time(self.now, Timestamp(WALL + self.now));
+        self.settle();
+    }
+
+    /// Ends the TLS handshake the server started, or the early data.
+    pub fn handshake(&mut self) {
+        if self.server.is_starting_tls() {
+            self.server.finish_tls();
+            self.state.info_mut().transport = Transport::Tls;
+        }
+        if self.client.in_early_data() {
+            self.client.set_early(false);
+        }
+        self.settle();
+    }
+
+    /// Asks the carrier to wind down, as the server does when it drains.
+    pub fn shutdown(&mut self) {
+        let Some(carrier) = self.carrier.as_mut() else {
+            return;
+        };
+        let mut conn = Watch::new(&mut self.server);
+        carrier.shutdown(&mut conn, &mut self.gateway.conn(&mut self.state), self.now);
+        self.sent += conn.written;
+        self.settle();
+    }
+
+    /// The client closes the connection.
+    pub fn close(&mut self, input: &mut Input<'_>) {
+        let code = u64::from(input.byte());
+        self.client.close(code, b"bye");
+        self.over = true;
+        self.settle();
+    }
+
+    /// Drives the connection until it comes to rest.
+    fn settle(&mut self) {
+        loop {
+            let mut busy = self.client_turn();
+            busy |= self.drive();
+            if !busy {
+                return;
+            }
+        }
+    }
+
+    /// The client sends what it can, and reads what it was sent if it is
+    /// reading. Returns whether anything moved.
+    fn client_turn(&mut self) -> bool {
+        let mut moved = false;
+        while let Some(event) = self.client.poll_event() {
+            match event {
+                ConnEvent::Opened { stream, .. } => {
+                    self.streams.entry(stream.0).or_default();
+                }
+                ConnEvent::Closed { .. } => self.over = true,
+                _ => {}
+            }
+        }
+        let mut buf = [0u8; 4096];
+        for (&id, s) in &mut self.streams {
+            let stream = StreamId(id);
+            if !s.unsent.is_empty() && !s.done {
+                match self.client.write(stream, &s.unsent) {
+                    Ok(n) => {
+                        moved |= n > 0;
+                        s.unsent.drain(..n);
+                    }
+                    Err(_) => {
+                        s.unsent.clear();
+                        s.done = true;
+                    }
+                }
+            }
+            if s.fin && s.unsent.is_empty() && !s.done {
+                s.done = true;
+                moved = true;
+                let _ = self.client.finish(stream);
+            }
+            while self.reading {
+                match self.client.read(stream, &mut buf) {
+                    Ok(Read::Data(n)) => {
+                        moved = true;
+                        if self.keep {
+                            s.received.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        moved
+    }
+
+    /// Drives the carrier once. Returns whether anything moved, or a timer
+    /// of the carrier is due.
+    fn drive(&mut self) -> bool {
+        let Some(carrier) = self.carrier.as_mut() else {
+            return false;
+        };
+        let taken = self.gateway.backend().taken;
+        let mut conn = Watch::new(&mut self.server);
+        carrier.drive(&mut conn, &mut self.gateway.conn(&mut self.state), self.now);
+        let (moved, written) = (conn.moved, conn.written);
+        self.drives += 1;
+        self.sent += written;
+        self.peak = self.peak.max(self.budget.used());
+        let limit = self.bounds.drives.at(self.units);
+        assert!(
+            self.drives <= limit,
+            "{}: the connection does not come to rest: {} drives, for {} bytes of input",
+            self.name,
+            self.drives,
+            self.units
+        );
+        if carrier.is_done() && !self.closing {
+            self.closing = true;
+            self.server.close(0, b"");
+        }
+        let due = carrier.next_timeout().is_some_and(|at| at <= self.now);
+        moved > 0 || due || self.gateway.backend().taken != taken
+    }
+
+    /// Ends the run: the client closes the connection if it is still open,
+    /// and everything the carrier held must go back.
+    pub fn finish(mut self) {
+        if !self.is_over() {
+            self.client.close(0, b"");
+            self.over = true;
+        }
+        self.reading = true;
+        self.settle();
+        let carrier = self
+            .carrier
+            .take()
+            .expect("the carrier is there until the end");
+        assert!(
+            carrier.is_done(),
+            "{}: the carrier is not done after the connection closed",
+            self.name
+        );
+        assert_eq!(
+            self.budget.used(),
+            0,
+            "{}: the carrier holds bytes of the budget after the connection closed",
+            self.name
+        );
+        drop(carrier);
+        self.gateway.closed(&mut self.state);
+        assert_eq!(
+            self.budget.used(),
+            0,
+            "{}: bytes of the budget are held after the connection was dropped",
+            self.name
+        );
+        note(self.name, self.peak as u64, self.units);
+        self.bounds.drives.check("drives", self.drives, self.units);
+        self.bounds.sent.check("bytes sent", self.sent, self.units);
+    }
+}
+
+/// A body for a reply.
+fn body(input: &mut Input<'_>) -> Bytes {
+    Bytes::copy_from_slice(input.piece())
+}
+
+/// A position in partition 0, the only one there is.
+fn position(input: &mut Input<'_>) -> Position {
+    Position {
+        partition: 0,
+        lsn: Lsn(u64::from(input.u16())),
+    }
+}

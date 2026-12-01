@@ -1,0 +1,70 @@
+[package]
+name = "zero-rs-fuzz"
+description = "zero-rs: coverage-guided fuzz targets for the decoders, carriers and storage formats."
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own, so that the stable build of the main workspace
+# never sees libFuzzer (DX0850).
+[workspace]
+
+[lib]
+name = "zr_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+serde_json = "1"
+zr-base = { package = "zero-rs-base", path = "../crates/base" }
+zr-core = { package = "zero-rs-core", path = "../crates/core" }
+zr-io = { package = "zero-rs-io", path = "../crates/io" }
+zr-wal = { package = "zero-rs-wal", path = "../crates/wal" }
+zr-store = { package = "zero-rs-store", path = "../crates/store" }
+zr-blob = { package = "zero-rs-blob", path = "../crates/blob" }
+zr-engine = { package = "zero-rs-engine", path = "../crates/engine" }
+zr-gateway = { package = "zero-rs-gateway", path = "../crates/gateway" }
+zr-wire = { package = "zero-rs-wire", path = "../crates/wire" }
+zr-testkit = { package = "zero-rs-testkit", path = "../crates/testkit" }
+zr-http = { package = "zero-rs-http", path = "../protocols/http" }
+zr-hcodec = { package = "zero-rs-hcodec", path = "../protocols/hcodec" }
+zr-h1 = { package = "zero-rs-h1", path = "../protocols/h1" }
+zr-h2 = { package = "zero-rs-h2", path = "../protocols/h2" }
+zr-h3 = { package = "zero-rs-h3", path = "../protocols/h3" }
+zr-web = { package = "zero-rs-web", path = "../protocols/web" }
+zr-mqtt = { package = "zero-rs-mqtt", path = "../protocols/mqtt" }
+zr-smtp = { package = "zero-rs-smtp", path = "../protocols/smtp" }
+zr-jmap = { package = "zero-rs-jmap", path = "../protocols/jmap" }
+
+[profile.release]
+debug = 1
+
+[[example]]
+name = "seeds"
+path = "examples/seeds.rs"
+
+[[bin]]
+name = "fuzz_gateway_codec"
+path = "fuzz_targets/fuzz_gateway_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hcodec"
+path = "fuzz_targets/fuzz_hcodec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wire_frame"
+path = "fuzz_targets/fuzz_wire_frame.rs"
+test = false
+doc = false
+bench = false

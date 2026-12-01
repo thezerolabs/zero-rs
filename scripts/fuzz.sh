@@ -1,0 +1,190 @@
+#!/bin/sh
+# Builds and runs the fuzz targets in fuzz/ with cargo-fuzz and libFuzzer (DX0850, DX0852).
+#
+#   scripts/fuzz.sh run [<target>[,<target>...]|all] [<seconds>] [<inputs>]
+#       Runs the targets named, or all of them, one after another. Each runs FUZZ_JOBS libFuzzer
+#       processes at once (default 6, the most allowed) for <seconds> (default 60), and stops
+#       sooner if together they have run <inputs> inputs, when that is given and not 0.
+#   scripts/fuzz.sh replay <target> <file>...
+#       Runs a target once on each file given, to see a finding again.
+#   scripts/fuzz.sh stats [<target>[,<target>...]|all]
+#       Runs each target once over its corpus with ZR_FUZZ_STATS set, and prints the most work
+#       it measured for inputs of each size: what its bounds on work are set from (DX0853).
+#   scripts/fuzz.sh seeds [<dir>]
+#       Writes every target's seed corpus into <dir> (default fuzz/corpus).
+#   scripts/fuzz.sh check
+#       Lints the fuzz workspace, runs its tests, and runs every seed once with debug assertions.
+#       These, and the seeds, need only the stable toolchain; the fuzzing itself needs nightly.
+#
+# The corpus a run grows, what it finds and its logs go to target/fuzz/ (FUZZ_WORK), which the
+# build server keeps between jobs. The seeds in fuzz/corpus/<target> are read and never written.
+# The limits each target runs under are set in `limits` below.
+#
+# A run ends with one line per target: the inputs run, the time and the limits. Every input that
+# crashed, timed out, ran out of memory or leaked is then printed in base64, so that it can be
+# taken from the log, and the exit status is 1.
+#
+# Needs the pinned nightly and cargo-fuzz:
+#   rustup toolchain install nightly-2026-11-29
+#   cargo install cargo-fuzz
+set -eu
+nightly="${FUZZ_TOOLCHAIN:-nightly-2026-11-29}"
+jobs="${FUZZ_JOBS:-6}"
+if [ "$jobs" -lt 1 ] || [ "$jobs" -gt 6 ]; then
+  echo "fuzz: FUZZ_JOBS must be from 1 to 6" >&2
+  exit 2
+fi
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="${FUZZ_WORK:-$root/target/fuzz}"
+all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
+  fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob"
+
+# limits <target>: the longest input in bytes, the seconds one input may take, the memory in MiB
+# the process may hold, and the largest allocation in MiB that one input may ask for.
+limits() {
+  case "$1" in
+    fuzz_gateway_codec | fuzz_hcodec) echo 4096 30 2048 256 ;;
+    fuzz_record_wal | fuzz_snapshot_blob) echo 8192 60 2048 512 ;;
+    fuzz_wire_frame | fuzz_ws | fuzz_jmap) echo 16384 60 2048 512 ;;
+    *) echo 32768 60 2048 512 ;;
+  esac
+}
+
+# build [<target>]: builds the target, or all of them, with debug assertions and overflow checks.
+build() {
+  (cd "$root" && cargo "+$nightly" fuzz build --debug-assertions --target-dir "$work/build" "$@")
+  bin="$work/build/$(rustc "+$nightly" -vV | sed -n 's/^host: //p')/release"
+}
+
+# fuzz <target> <seconds> <inputs>: one run of one target, and its report.
+fuzz() {
+  t="$1"
+  seconds="$2"
+  inputs="$3"
+  set -- $(limits "$t")
+  max_len="$1"
+  timeout="$2"
+  rss="$3"
+  malloc="$4"
+  corpus="$work/corpus/$t"
+  found="$work/found/$t"
+  logs="$work/logs/$t"
+  seeds="$root/fuzz/corpus/$t"
+  [ -d "$seeds" ] || seeds=""
+  mkdir -p "$corpus" "$found"
+  rm -rf "$logs"
+  mkdir -p "$logs"
+  runs=-1
+  if [ "$inputs" -gt 0 ]; then
+    runs=$(((inputs + jobs - 1) / jobs))
+  fi
+  mark="$logs/start"
+  : > "$mark"
+  start="$(date +%s)"
+  (cd "$logs" && "$bin/$t" -jobs="$jobs" -workers="$jobs" -max_total_time="$seconds" \
+    -runs="$runs" -max_len="$max_len" -timeout="$timeout" -rss_limit_mb="$rss" \
+    -malloc_limit_mb="$malloc" -artifact_prefix="$found/" -print_final_stats=1 \
+    "$corpus" $seeds > main.log 2>&1) || true
+  elapsed=$(($(date +%s) - start))
+  ran="$(cat "$logs"/fuzz-*.log 2>/dev/null |
+    sed -n 's/^stat::number_of_executed_units: *//p' | awk '{s += $1} END {print s + 0}')"
+  cov="$(cat "$logs"/fuzz-*.log 2>/dev/null | grep -o 'cov: [0-9]*' |
+    awk '$2 > m {m = $2} END {print m + 0}')"
+  new="$(find "$found" -type f -newer "$mark" \( -name 'crash-*' -o -name 'timeout-*' \
+    -o -name 'oom-*' -o -name 'leak-*' \) | sort)"
+  slow="$(find "$found" -type f -newer "$mark" -name 'slow-unit-*' | wc -l | tr -d ' ')"
+  count="$(printf '%s' "$new" | grep -c . || true)"
+  echo "fuzz: $t: $ran inputs in ${elapsed}s, $jobs jobs, -max_len=$max_len" \
+    "-timeout=$timeout -rss_limit_mb=$rss -malloc_limit_mb=$malloc; cov $cov," \
+    "corpus $(ls "$corpus" | wc -l | tr -d ' '), $count found, $slow slow"
+  if [ "$count" -gt 0 ]; then
+    shown=0
+    for f in $new; do
+      echo "fuzz: $t: found $(basename "$f"), $(wc -c < "$f" | tr -d ' ') bytes"
+      # The first few are run again on their own, for a backtrace.
+      if [ "$shown" -lt 3 ]; then
+        shown=$((shown + 1))
+        RUST_BACKTRACE=1 "$bin/$t" -timeout="$timeout" -rss_limit_mb="$rss" \
+          -malloc_limit_mb="$malloc" "$f" 2>&1 | grep -v '^INFO:' | head -80 || true
+      fi
+      echo "-----BEGIN $(basename "$f")-----"
+      base64 "$f"
+      echo "-----END $(basename "$f")-----"
+    done
+    status=1
+  fi
+}
+
+# stats <target>: the most work the target measured over its corpus, for each size of input.
+stats() {
+  t="$1"
+  set -- $(limits "$t")
+  corpus="$work/corpus/$t"
+  seeds="$root/fuzz/corpus/$t"
+  [ -d "$seeds" ] || seeds=""
+  mkdir -p "$corpus"
+  ZR_FUZZ_STATS=1 "$bin/$t" -runs=0 -max_len="$1" -timeout="$2" -rss_limit_mb="$3" \
+    -malloc_limit_mb="$4" "$corpus" $seeds 2>&1 | sed -n 's/^zr-fuzz-stats //p' | awk -v t="$t" '
+    {
+      i = index($0, ": "); what = substr($0, 1, i - 1); split(substr($0, i + 2), f, " ")
+      used = f[1] + 0; units = f[3] + 0; size = 1; while (size < units) size *= 2
+      key = what "\t" size
+      if (!(key in most) || used > most[key]) { most[key] = used; at[key] = units }
+    }
+    END { for (key in most) print t "\t" key "\t" most[key] "\t" at[key] }' |
+    sort -t "$(printf '\t')" -k2,2 -k3,3n | awk -F '\t' '{
+      printf "fuzz: %s: %s: inputs up to %d bytes: at most %d, at %d bytes\n", $1, $2, $3, $4, $5 }'
+}
+
+# targets <which>: the targets named, or all of them.
+targets() {
+  if [ "$1" = all ]; then echo $all; else echo "$1" | tr ',' ' '; fi
+}
+
+what="${1:-run}"
+[ "$#" -gt 0 ] && shift
+case "$what" in
+  run)
+    which="${1:-all}"
+    seconds="${2:-60}"
+    inputs="${3:-0}"
+    build
+    status=0
+    for t in $(targets "$which"); do
+      fuzz "$t" "$seconds" "$inputs"
+    done
+    exit "$status"
+    ;;
+  stats)
+    build
+    for t in $(targets "${1:-all}"); do
+      stats "$t"
+    done
+    ;;
+  replay)
+    t="$1"
+    shift
+    build "$t"
+    "$bin/$t" "$@"
+    ;;
+  seeds)
+    dir="${1:-$root/fuzz/corpus}"
+    (cd "$root" && cargo run --target-dir "$work/seeds" \
+      --manifest-path fuzz/Cargo.toml --example seeds -- "$dir")
+    ;;
+  check)
+    (cd "$root" && cargo clippy --target-dir "$work/seeds" \
+      --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings)
+    (cd "$root" && cargo test --target-dir "$work/seeds" \
+      --manifest-path fuzz/Cargo.toml --lib)
+    "$0" seeds "$work/seeds-check"
+    ;;
+  *)
+    echo "usage: scripts/fuzz.sh run [<target>[,<target>...]|all] [<seconds>] [<inputs>]" >&2
+    echo "       scripts/fuzz.sh replay <target> <file>..." >&2
+    echo "       scripts/fuzz.sh stats [<target>[,<target>...]|all]" >&2
+    echo "       scripts/fuzz.sh seeds [<dir>]" >&2
+    echo "       scripts/fuzz.sh check" >&2
+    exit 2
+    ;;
+esac
