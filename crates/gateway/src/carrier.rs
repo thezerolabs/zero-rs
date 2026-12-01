@@ -128,6 +128,9 @@ pub trait Dispatch {
     /// The server's budget for what connections hold for their clients.
     /// Carriers charge against it what they hold between calls: the bodies
     /// of requests still arriving, and output the client has not taken.
+    /// They are not alone in charging the server's budget: the gateway
+    /// charges it the keys of the subscriptions a connection holds, with a
+    /// charge of its own that does not go through this method.
     fn budget(&self) -> &Budget;
 }
 

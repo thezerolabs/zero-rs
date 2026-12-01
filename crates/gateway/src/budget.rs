@@ -5,10 +5,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// The most bytes the carriers of a server's connections may hold together
-/// in the buffers that grow with what their clients do: request bodies
-/// still arriving, uploads among them, and output waiting for clients that
-/// read slowly.
+/// The most bytes a server may hold together for its connections in what
+/// grows with what their clients do: in the carriers, request bodies still
+/// arriving, uploads among them, and output waiting for clients that read
+/// slowly, and in the gateway, the keys of the subscriptions the
+/// connections hold.
 ///
 /// A carrier keeps a [`Charge`] for what it holds between calls, and makes
 /// it larger as that grows. When the budget has no room, the carrier sheds
@@ -19,6 +20,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// may go past the budget by what one connection takes in or is given at a
 /// time.
 ///
+/// The gateway keeps a charge of its own for each connection, for the keys
+/// of its subscriptions, against the budget it was given with
+/// [`Gateway::with_budget`](crate::Gateway::with_budget). A subscribe
+/// whose key the budget has no room for is refused, and the bytes go back
+/// when the subscription ends and when the connection closes.
+///
 /// A budget is a handle: its clones share one count. The default has no
 /// limit and counts nothing.
 ///
@@ -28,10 +35,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// has in flight. So the owner of a connection gives its carrier not the
 /// server's budget but a share of it, made with [`Budget::share`]: a budget
 /// with a ceiling of its own, whose bytes count against the server's as
-/// well. Every charge of the connection draws on the one share, whether
-/// the carrier keeps one charge or one for each stream, and so do the
-/// buffers of its link. Growth past the share is refused as growth past
-/// the whole budget is.
+/// well. Every charge the carrier makes for the connection draws on the one
+/// share, whether the carrier keeps one charge or one for each stream, and
+/// so do the buffers of its link. Growth past the share is refused as
+/// growth past the whole budget is.
+///
+/// The gateway's charge for the keys of a connection's subscriptions does
+/// not draw on the share. It draws on the budget the gateway was given,
+/// which is the server's, and is bounded for one connection by the number
+/// of subscriptions it may hold and the length a key may have.
 ///
 /// A carrier needs to know none of this to keep to its share: what
 /// [`Dispatch::budget`](crate::Dispatch::budget) gives it is the share,
