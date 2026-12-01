@@ -20,6 +20,15 @@
 //!   survives or is forgotten on its own, except that a change to a name
 //!   survives only if every earlier change to that name did: a file is
 //!   never renamed before it was created.
+//! * A directory sync can fail ([`Faults::dir_sync_fail`]). The changes it
+//!   covered are then in an unknown state, each kept or forgotten as at a
+//!   crash, and a later sync that succeeds says nothing about them.
+//! * Creating, renaming, removing and resizing a file can fail, with
+//!   nothing changed ([`Faults::create_fail`] and the three after it).
+//! * The disk can be full ([`Faults::full`], [`SimDisk::set_room`]): a
+//!   write that needs more room than there is takes only the bytes that
+//!   fit and fails, and a file cannot be made longer. Room comes back when
+//!   files go.
 //! * After a crash every handle from before it is dead.
 //! * Optionally ([`SimDisk::set_direct_align`]), files that write past the
 //!   cache: they report an alignment for direct writes. The disk counts,
@@ -85,6 +94,62 @@ pub struct Faults {
     pub flush_fail: (u64, u64),
     /// The shortest and longest time a shared full flush takes.
     pub flush_latency: (Nanos, Nanos),
+    /// The chance that a directory sync fails. The fate of each change to
+    /// the directory since its last sync is then settled at once, kept or
+    /// forgotten as at a crash, and stays hidden until one: a later sync
+    /// that succeeds says nothing about those changes.
+    ///
+    /// It models a commit of the file system's journal that fails, or a
+    /// device error under the sync of a directory. It is there to find a
+    /// caller that goes on after the failure as if its names were durable:
+    /// one that ignores the error, or syncs again and believes the second
+    /// answer, and then counts on a file that a crash takes away, or on the
+    /// removal of one that a crash brings back (DX16002).
+    ///
+    /// None by default. This fault and every one after it makes no random
+    /// choice while it is none, so seeds give what they gave before it
+    /// existed (DX16001).
+    pub dir_sync_fail: (u64, u64),
+    /// The chance that creating a file fails, with nothing changed
+    /// (DX16004).
+    ///
+    /// It models a directory that cannot take another entry: no free
+    /// inode, a quota, or an error reading the directory. It is there to
+    /// find a caller that cannot start again after it: a log that fails to
+    /// make its next segment, or a store its temporary file, and leaves
+    /// something behind that its next open does not accept.
+    pub create_fail: (u64, u64),
+    /// The chance that renaming a file fails, with nothing changed.
+    ///
+    /// It models the same failures as [`Faults::create_fail`], at the step
+    /// that puts a finished file in place. It is there to find a caller
+    /// that takes the new file to be in place anyway, or that removed what
+    /// the new file was to replace before it knew.
+    pub rename_fail: (u64, u64),
+    /// The chance that removing a file fails, with nothing changed.
+    ///
+    /// It models an error reading or writing the directory. It is there to
+    /// find a caller that counts the file as gone: one that later takes
+    /// the stale file for its newest, or never frees the room.
+    pub remove_fail: (u64, u64),
+    /// The chance that setting the size of a file fails, with nothing
+    /// changed.
+    ///
+    /// It models a file system that cannot allocate, or a device error. It
+    /// is there to find a caller that goes on with a file of the wrong
+    /// size: a segment prepared shorter than the log believes.
+    pub set_len_fail: (u64, u64),
+    /// The chance that a write or a resize that needs more room finds the
+    /// disk full. It then has room for fewer bytes than that call needs: a
+    /// write takes the bytes that fit and fails, a resize fails, and the
+    /// disk stays full, for every file, until files go or
+    /// [`SimDisk::set_room`] makes room.
+    ///
+    /// It models a device or a quota that fills up. It is there to find a
+    /// caller that acknowledges what a short write left out, that cannot
+    /// stop cleanly, or that cannot start again once there is room
+    /// (DX16005).
+    pub full: (u64, u64),
 }
 
 impl Default for Faults {
@@ -98,6 +163,12 @@ impl Default for Faults {
             crash_scramble: (0, 1),
             flush_fail: (0, 1),
             flush_latency: (50_000, 500_000),
+            dir_sync_fail: (0, 1),
+            create_fail: (0, 1),
+            rename_fail: (0, 1),
+            remove_fail: (0, 1),
+            set_len_fail: (0, 1),
+            full: (0, 1),
         }
     }
 }
@@ -137,6 +208,96 @@ pub struct SimStats {
     pub flush_gathers: u64,
     /// Of `flush_gathers`, those that began when the wait ran out.
     pub flush_gather_timeouts: u64,
+    /// Directory syncs that failed.
+    pub failed_dir_syncs: u64,
+    /// Creations of a file that failed.
+    pub failed_creates: u64,
+    /// Renames that failed.
+    pub failed_renames: u64,
+    /// Removals that failed.
+    pub failed_removes: u64,
+    /// Resizes that failed.
+    pub failed_set_lens: u64,
+    /// Writes and resizes that found the disk full. Such a write is counted
+    /// in `failed_writes` too.
+    pub no_room: u64,
+}
+
+/// The calls, besides the writes and syncs of files, that can fail.
+#[derive(Copy, Clone)]
+enum Call {
+    DirSync,
+    Create,
+    Rename,
+    Remove,
+    SetLen,
+}
+
+impl Call {
+    /// How often the fault settings make the call fail.
+    fn chance(self, faults: &Faults) -> (u64, u64) {
+        match self {
+            Call::DirSync => faults.dir_sync_fail,
+            Call::Create => faults.create_fail,
+            Call::Rename => faults.rename_fail,
+            Call::Remove => faults.remove_fail,
+            Call::SetLen => faults.set_len_fail,
+        }
+    }
+
+    /// Where the failures of the call are counted.
+    fn failed(self, stats: &mut SimStats) -> &mut u64 {
+        match self {
+            Call::DirSync => &mut stats.failed_dir_syncs,
+            Call::Create => &mut stats.failed_creates,
+            Call::Rename => &mut stats.failed_renames,
+            Call::Remove => &mut stats.failed_removes,
+            Call::SetLen => &mut stats.failed_set_lens,
+        }
+    }
+
+    /// What the error of its failure calls it.
+    fn name(self) -> &'static str {
+        match self {
+            Call::DirSync => "directory sync",
+            Call::Create => "create",
+            Call::Rename => "rename",
+            Call::Remove => "remove",
+            Call::SetLen => "resize",
+        }
+    }
+}
+
+/// Why a write took less than all of its bytes.
+#[derive(Copy, Clone)]
+enum WriteError {
+    /// It failed part of the way through.
+    Failed,
+    /// The disk had no room for the rest.
+    Full,
+}
+
+impl WriteError {
+    fn message(self) -> &'static str {
+        match self {
+            WriteError::Failed => "simulated write failure",
+            WriteError::Full => FULL,
+        }
+    }
+
+    fn into_io(self) -> io::Error {
+        match self {
+            WriteError::Failed => injected("write"),
+            WriteError::Full => full(),
+        }
+    }
+}
+
+/// What a call that found the disk full reports.
+const FULL: &str = "simulated full disk";
+
+fn full() -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, FULL)
 }
 
 enum Pend {
@@ -230,6 +391,9 @@ struct FileState {
     /// older than everything pending.
     handed: Vec<(u64, Pend)>,
     op: Option<AsyncOp>,
+    /// How many names stand for the file now. One with none takes up no
+    /// room on the disk.
+    links: u32,
 }
 
 enum DirOp {
@@ -275,6 +439,9 @@ struct DirState {
     fail_syncs: u32,
     /// Writes to the directory's files still to be made to fail.
     fail_writes: u32,
+    /// For each [`Call`], how many in the directory are still to be made to
+    /// fail.
+    fail_calls: [u32; 5],
     /// What was asked of the directory and its files.
     stats: SimStats,
 }
@@ -299,6 +466,13 @@ struct Disk {
     /// What files report from [`File::direct_align`].
     direct_align: usize,
     flush: SharedFlush,
+    /// The bytes held by the files that have a name.
+    used: u64,
+    /// The most bytes the disk holds, once it has been found full or given
+    /// only so much room.
+    capacity: Option<u64>,
+    /// How many callers of [`SimDisk::undisturbed`] are at work.
+    undisturbed: u32,
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
@@ -759,25 +933,179 @@ impl Disk {
         }
     }
 
-    /// Records a write. Returns false if it failed part of the way through.
-    fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> bool {
+    /// Whether a call in the directory at `path` that would succeed fails
+    /// instead: by a failure aimed at it there, or by the fault settings,
+    /// which make no random choice for a call they never fail.
+    fn call_fails(&mut self, path: &str, call: Call) -> bool {
+        if self.undisturbed > 0 {
+            return false;
+        }
+        let aimed = self.dirs.get_mut(path).is_some_and(|d| {
+            let left = &mut d.fail_calls[call as usize];
+            let armed = *left > 0;
+            *left -= u32::from(armed);
+            armed
+        });
+        let fail = aimed || {
+            let (n, d) = call.chance(&self.faults);
+            n > 0 && self.rng.chance(n, d)
+        };
+        if fail {
+            *call.failed(&mut self.stats) += 1;
+            if let Some(d) = self.dirs.get_mut(path) {
+                *call.failed(&mut d.stats) += 1;
+            }
+        }
+        fail
+    }
+
+    /// How many of the `grow` bytes a file with a name is to get longer by
+    /// the disk has room for. A disk with room can turn out full here, if
+    /// the fault settings say so: it then has room for fewer bytes than
+    /// were asked for, and stays that full.
+    fn room(&mut self, grow: u64) -> u64 {
+        if grow == 0 {
+            return 0;
+        }
+        if self.capacity.is_none() && self.undisturbed == 0 {
+            let (n, d) = self.faults.full;
+            if n > 0 && self.rng.chance(n, d) {
+                self.capacity = Some(self.used + self.rng.below(grow));
+            }
+        }
+        match self.capacity {
+            Some(capacity) => grow.min(capacity.saturating_sub(self.used)),
+            None => grow,
+        }
+    }
+
+    /// Counts a call of file `id` that found the disk full.
+    fn found_full(&mut self, id: u64) {
+        self.stats.no_room += 1;
+        if let Some(d) = self.dir_of(id) {
+            d.stats.no_room += 1;
+        }
+    }
+
+    /// The length of file `id` as reads see it, and whether it has a name.
+    fn extent(&self, id: u64) -> (usize, bool) {
+        self.files
+            .get(&id)
+            .map_or((0, false), |f| (f.current.len(), f.links > 0))
+    }
+
+    /// File `id`, which was `was` bytes long, may have another length now:
+    /// the room it takes up follows.
+    fn resized(&mut self, id: u64, was: usize) {
+        let (now, named) = self.extent(id);
+        if named {
+            self.used = (self.used + now as u64).saturating_sub(was as u64);
+        }
+    }
+
+    /// File `id` lost a name. Once it has none it takes up no room.
+    fn unlinked(&mut self, id: u64) {
+        if let Some(f) = self.files.get_mut(&id) {
+            f.links = f.links.saturating_sub(1);
+            if f.links == 0 {
+                self.used = self.used.saturating_sub(f.current.len() as u64);
+            }
+        }
+    }
+
+    /// Counts the names of every file again, and the room the files with a
+    /// name take up.
+    fn count_links(&mut self) {
+        for f in self.files.values_mut() {
+            f.links = 0;
+        }
+        for dir in self.dirs.values() {
+            for id in dir.current.values() {
+                if let Some(f) = self.files.get_mut(id) {
+                    f.links += 1;
+                }
+            }
+        }
+        self.used = self
+            .files
+            .values()
+            .filter(|f| f.links > 0)
+            .map(|f| f.current.len() as u64)
+            .sum();
+    }
+
+    /// Records a write. It fails if it failed part of the way through, or
+    /// if the disk had no room for all of it.
+    fn write(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), WriteError> {
         let fail = self.roll_write_failure(id);
-        let take = if fail {
+        let mut take = if fail {
             // Some first part made it before the failure. Like a short
             // write, it can stop at any byte, not only at a sector.
             self.rng.below(data.len() as u64 + 1) as usize
         } else {
             data.len()
         };
+        // A full disk takes only the bytes it has room for.
+        let (was, named) = self.extent(id);
+        let grow = (offset as usize + take).saturating_sub(was);
+        let fits = if named {
+            self.room(grow as u64) as usize
+        } else {
+            grow
+        };
+        let full = fits < grow;
+        if full {
+            take = (was + fits).saturating_sub(offset as usize).min(take);
+            self.found_full(id);
+            if !fail {
+                self.stats.failed_writes += 1;
+                if let Some(d) = self.dir_of(id) {
+                    d.stats.failed_writes += 1;
+                }
+            }
+        }
         if let Some(f) = self.files.get_mut(&id)
-            && (take > 0 || !fail)
+            && (take > 0 || !(fail || full))
         {
             write_into(&mut f.current, offset as usize, &data[..take]);
             let mut copy = self.spare.pop().unwrap_or_default();
             copy.extend_from_slice(&data[..take]);
             f.pending.push(Pend::Write { offset, data: copy });
         }
-        !fail
+        self.resized(id, was);
+        match (fail, full) {
+            (true, _) => Err(WriteError::Failed),
+            (false, true) => Err(WriteError::Full),
+            (false, false) => Ok(()),
+        }
+    }
+
+    /// Settles the changes to the directory at `path` since its last sync:
+    /// each is kept, and made durable, or forgotten.
+    fn settle_names(&mut self, path: &str) {
+        let Some(dir) = self.dirs.get_mut(path) else {
+            return;
+        };
+        let ops = std::mem::take(&mut dir.ops);
+        // Each change survives on its own, with odds from none to all that
+        // differ from one time to the next. Once a change to a name is
+        // forgotten, so is every later change to that name, and so every
+        // change that survives finds its names as they were when it was
+        // made.
+        let odds = if ops.is_empty() { 0 } else { self.rng.below(5) };
+        let mut forgotten: std::collections::HashSet<String> = Default::default();
+        let mut kept = Vec::new();
+        for op in ops {
+            if op.names().all(|n| !forgotten.contains(n)) && self.rng.chance(odds, 4) {
+                kept.push(op);
+            } else {
+                forgotten.extend(op.names().map(str::to_string));
+            }
+        }
+        let dir = self.dirs.get_mut(path).expect("looked up above");
+        for op in kept {
+            op.apply(&mut dir.durable);
+        }
     }
 
     /// Finishes the asynchronous operation of `id` if its time has come.
@@ -855,26 +1183,8 @@ impl Disk {
         }
         let names: Vec<String> = self.dirs.keys().cloned().collect();
         for name in names {
-            let ops = std::mem::take(&mut self.dirs.get_mut(&name).expect("listed").ops);
-            // Each change survives on its own, with odds from none to all
-            // that differ from one crash to the next. Once a change to a
-            // name is forgotten, so is every later change to that name, and
-            // so every change that survives finds its names as they were
-            // when it was made.
-            let odds = if ops.is_empty() { 0 } else { self.rng.below(5) };
-            let mut forgotten: std::collections::HashSet<String> = Default::default();
-            let mut kept = Vec::new();
-            for op in ops {
-                if op.names().all(|n| !forgotten.contains(n)) && self.rng.chance(odds, 4) {
-                    kept.push(op);
-                } else {
-                    forgotten.extend(op.names().map(str::to_string));
-                }
-            }
+            self.settle_names(&name);
             let dir = self.dirs.get_mut(&name).expect("listed");
-            for op in kept {
-                op.apply(&mut dir.durable);
-            }
             dir.current = dir.durable.clone();
         }
         let live: std::collections::HashSet<u64> = self
@@ -883,6 +1193,7 @@ impl Disk {
             .flat_map(|d| d.durable.values().copied())
             .collect();
         self.files.retain(|id, _| live.contains(id));
+        self.count_links();
         self.flush.running = None;
         self.flush.next.clear();
         self.flush.gathering = None;
@@ -918,6 +1229,9 @@ impl SimDisk {
                 spare: Vec::with_capacity(SPARE_BUFFERS),
                 direct_align: 1,
                 flush: SharedFlush::default(),
+                used: 0,
+                capacity: None,
+                undisturbed: 0,
             })),
         }
     }
@@ -1029,6 +1343,92 @@ impl SimDisk {
             .entry(path.to_string())
             .or_default()
             .fail_writes = n;
+    }
+
+    /// Makes the next `n` syncs of the directory at `path` fail, whatever
+    /// the fault settings say ([`Faults::dir_sync_fail`]).
+    pub fn fail_next_dir_syncs_in(&self, path: &str, n: u32) {
+        self.aim(path, Call::DirSync, n);
+    }
+
+    /// Makes the next `n` creations of a file in the directory at `path`
+    /// that would succeed fail, whatever the fault settings say
+    /// ([`Faults::create_fail`]). A file being prepared
+    /// ([`Dir::begin_prepare`]) is created too.
+    pub fn fail_next_creates_in(&self, path: &str, n: u32) {
+        self.aim(path, Call::Create, n);
+    }
+
+    /// Makes the next `n` renames in the directory at `path` that would
+    /// succeed fail, whatever the fault settings say
+    /// ([`Faults::rename_fail`]).
+    pub fn fail_next_renames_in(&self, path: &str, n: u32) {
+        self.aim(path, Call::Rename, n);
+    }
+
+    /// Makes the next `n` removals in the directory at `path` that would
+    /// succeed fail, whatever the fault settings say
+    /// ([`Faults::remove_fail`]).
+    pub fn fail_next_removes_in(&self, path: &str, n: u32) {
+        self.aim(path, Call::Remove, n);
+    }
+
+    /// Makes the next `n` resizes of files in the directory at `path` fail,
+    /// whatever the fault settings say ([`Faults::set_len_fail`]). A file
+    /// being prepared is resized too.
+    pub fn fail_next_set_lens_in(&self, path: &str, n: u32) {
+        self.aim(path, Call::SetLen, n);
+    }
+
+    fn aim(&self, path: &str, call: Call, n: u32) {
+        self.lock()
+            .dirs
+            .entry(path.to_string())
+            .or_default()
+            .fail_calls[call as usize] = n;
+    }
+
+    /// Gives the disk room for `bytes` more than its files hold now, or,
+    /// with `None`, room without end, as a new disk has. A disk found full
+    /// by [`Faults::full`] stays so until this makes room or files go.
+    pub fn set_room(&self, bytes: Option<u64>) {
+        let mut d = self.lock();
+        let used = d.used;
+        d.capacity = bytes.map(|bytes| used + bytes);
+    }
+
+    /// How many more bytes the disk has room for, if not without end.
+    pub fn room(&self) -> Option<u64> {
+        let d = self.lock();
+        d.capacity.map(|capacity| capacity.saturating_sub(d.used))
+    }
+
+    /// The bytes the disk's files hold, as reads see them. A file with no
+    /// name left holds none.
+    pub fn used(&self) -> u64 {
+        self.lock().used
+    }
+
+    /// Runs `look` with the disk's newer faults held off for the calls it
+    /// makes: a directory sync, a creation, a rename, a removal and a
+    /// resize do not fail, by chance or by a failure aimed at them, which
+    /// is kept for later, and a disk with room is not found full. No random
+    /// choice is made for any of them. The failures of writes and file
+    /// syncs strike as ever.
+    ///
+    /// A simulator looks at the disk this way, and changes it by hand this
+    /// way, so that what it does is done, and the choices of the seed are
+    /// left to the code under test (DX16007).
+    pub fn undisturbed<T>(&self, look: impl FnOnce() -> T) -> T {
+        struct Held<'a>(&'a SimDisk);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.lock().undisturbed -= 1;
+            }
+        }
+        self.lock().undisturbed += 1;
+        let _held = Held(self);
+        look()
     }
 
     /// Simulates a crash and restart of the machine: unsynced writes are
@@ -1152,6 +1552,10 @@ impl Dir for SimDir {
         if dir.current.contains_key(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
+        if d.call_fails(&self.path, Call::Create) {
+            return Err(injected(Call::Create.name()));
+        }
+        let dir = d.dirs.entry(self.path.clone()).or_default();
         dir.current.insert(name.to_string(), id);
         dir.ops.push(DirOp::Create(name.to_string(), id));
         d.next_file += 1;
@@ -1159,6 +1563,7 @@ impl Dir for SimDir {
             id,
             FileState {
                 dir: Arc::from(self.path.as_str()),
+                links: 1,
                 ..FileState::default()
             },
         );
@@ -1169,10 +1574,18 @@ impl Dir for SimDir {
         check_name(name)?;
         let mut d = self.disk.lock();
         let dir = d.dirs.entry(self.path.clone()).or_default();
-        if dir.current.remove(name).is_none() {
+        if !dir.current.contains_key(name) {
             return Err(io::ErrorKind::NotFound.into());
         }
+        if d.call_fails(&self.path, Call::Remove) {
+            return Err(injected(Call::Remove.name()));
+        }
+        let dir = d.dirs.entry(self.path.clone()).or_default();
+        let gone = dir.current.remove(name);
         dir.ops.push(DirOp::Remove(name.to_string()));
+        if let Some(id) = gone {
+            d.unlinked(id);
+        }
         Ok(())
     }
 
@@ -1181,12 +1594,23 @@ impl Dir for SimDir {
         check_name(to)?;
         let mut d = self.disk.lock();
         let dir = d.dirs.entry(self.path.clone()).or_default();
+        if !dir.current.contains_key(from) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if d.call_fails(&self.path, Call::Rename) {
+            return Err(injected(Call::Rename.name()));
+        }
+        let dir = d.dirs.entry(self.path.clone()).or_default();
         let Some(id) = dir.current.remove(from) else {
             return Err(io::ErrorKind::NotFound.into());
         };
-        dir.current.insert(to.to_string(), id);
+        let replaced = dir.current.insert(to.to_string(), id);
         dir.ops
             .push(DirOp::Rename(from.to_string(), to.to_string()));
+        // The file that had the name before has one name fewer.
+        if let Some(old) = replaced.filter(|old| *old != id) {
+            d.unlinked(old);
+        }
         Ok(())
     }
 
@@ -1213,6 +1637,9 @@ impl Dir for SimDir {
         // sync, and the file lives on while any durable name stands for it.
         dir.current.insert(to.to_string(), id);
         dir.ops.push(DirOp::Create(to.to_string(), id));
+        if let Some(f) = d.files.get_mut(&id) {
+            f.links += 1;
+        }
         Ok(())
     }
 
@@ -1221,6 +1648,13 @@ impl Dir for SimDir {
         d.stats.dir_syncs += 1;
         let dir = d.dirs.entry(self.path.clone()).or_default();
         dir.stats.dir_syncs += 1;
+        if d.call_fails(&self.path, Call::DirSync) {
+            // The changes it covered are in doubt from now on, and no later
+            // sync brings back one that is forgotten here.
+            d.settle_names(&self.path);
+            return Err(injected(Call::DirSync.name()));
+        }
+        let dir = d.dirs.entry(self.path.clone()).or_default();
         // The changes since the last sync, made in order to what was durable
         // then, which is what they were made to: the durable names become
         // the current ones at a cost in what changed, not in how many names
@@ -1331,11 +1765,7 @@ impl File for SimFile {
 
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut d = self.live()?;
-        if d.write(self.id, offset, data) {
-            Ok(())
-        } else {
-            Err(injected("write"))
-        }
+        d.write(self.id, offset, data).map_err(WriteError::into_io)
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -1359,9 +1789,20 @@ impl File for SimFile {
 
     fn set_len(&mut self, len: u64) -> io::Result<()> {
         let mut d = self.live()?;
+        let path = d.files[&self.id].dir.clone();
+        if d.call_fails(&path, Call::SetLen) {
+            return Err(injected(Call::SetLen.name()));
+        }
+        let (was, named) = d.extent(self.id);
+        let grow = (len as usize).saturating_sub(was) as u64;
+        if named && d.room(grow) < grow {
+            d.found_full(self.id);
+            return Err(full());
+        }
         let f = d.files.get_mut(&self.id).expect("checked by live");
         f.current.resize(len as usize, 0);
         f.pending.push(Pend::SetLen(len));
+        d.resized(self.id, was);
         Ok(())
     }
 
@@ -1376,14 +1817,10 @@ impl File for SimFile {
         });
         d.count_rewrites(self.id, offset, &buf);
         let written = d.write(self.id, offset, &buf);
-        let sync_fails = written && d.roll_sync_failure(self.id);
+        let sync_fails = written.is_ok() && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
         let ready_at = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
-        let error = if written {
-            None
-        } else {
-            Some("simulated write failure".to_string())
-        };
+        let error = written.err().map(|e| e.message().to_string());
         d.files.get_mut(&self.id).expect("checked by live").op = Some(AsyncOp {
             owner: self.handle,
             ready_at,
@@ -2416,5 +2853,488 @@ mod tests {
         let mut f = dir.create("a").unwrap();
         f.begin_write_sync(0, vec![1; 10]).unwrap();
         disk.set_shared_full_flush(true);
+    }
+
+    /// The faults a disk had before it could do more than tear, lose and
+    /// fail writes and syncs: the default ones, with no torn sector
+    /// scrambled.
+    fn old_faults() -> Faults {
+        Faults {
+            crash_scramble: (0, 1),
+            ..Faults::default()
+        }
+    }
+
+    /// Folds `bytes` into `hash` (FNV-1a).
+    fn fold(hash: &mut u64, bytes: &[u8]) {
+        for b in bytes {
+            *hash = (*hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    /// What `seed` makes of a script of the calls the disk has always had:
+    /// files written, resized, synced and appended to, names made, changed,
+    /// linked and removed, a file prepared, syncs and writes that fail by
+    /// chance, and five crashes. The result folds in every name and every
+    /// byte a crash left, and what the disk counted.
+    fn old_script(seed: u64, faults: Faults) -> u64 {
+        let (disk, clock) = disk(seed);
+        disk.set_faults(Faults {
+            sync_fail: (1, 12),
+            write_fail: (1, 15),
+            ..faults
+        });
+        let mut script = Rng::new(seed ^ 0x5c21_9700);
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for round in 0..5u64 {
+            let dir = disk.dir("p");
+            let sub = dir.subdir("q").unwrap();
+            for i in 0..4u64 {
+                let name = format!("f{}", (round + i) % 6);
+                let mut f = match dir.exists(&name).unwrap() {
+                    true => dir.open(&name).unwrap(),
+                    false => dir.create(&name).unwrap(),
+                };
+                let at = script.below(3000);
+                let data = vec![(round * 16 + i) as u8 + 1; script.range(1, 1500) as usize];
+                match script.below(3) {
+                    0 => {
+                        let _ = f.write_at(at, &data);
+                        let _ = f.sync();
+                    }
+                    1 => {
+                        f.begin_write_sync(at, data).unwrap();
+                        clock.advance(script.range(0, 250_000));
+                        let _ = f.poll_write_sync();
+                    }
+                    _ => {
+                        let _ = f.set_len(at);
+                        let _ = f.write_at(at / 2, &data);
+                    }
+                }
+                if script.chance(1, 2) {
+                    let _ = dir.sync();
+                }
+            }
+            let _ = dir.rename(&format!("f{}", round % 6), "moved");
+            let _ = dir.link_into("moved", "q", &format!("l{round}"));
+            if script.chance(1, 2) {
+                let _ = sub.sync();
+            }
+            let _ = dir.remove(&format!("f{}", (round + 1) % 6));
+            let _ = dir.begin_prepare(&format!("s{round}"), 1024).poll();
+            if script.chance(1, 3) {
+                let _ = dir.sync();
+            }
+            disk.crash();
+            for path in ["p", "p/q"] {
+                let dir = disk.dir(path);
+                for name in dir.list().unwrap() {
+                    let f = dir.open(&name).unwrap();
+                    let mut content = vec![0u8; f.len().unwrap() as usize];
+                    assert_eq!(f.read_at(0, &mut content).unwrap(), content.len());
+                    fold(&mut hash, name.as_bytes());
+                    fold(&mut hash, &content);
+                }
+            }
+        }
+        let stats = disk.stats();
+        for n in [
+            stats.syncs,
+            stats.failed_syncs,
+            stats.writes,
+            stats.failed_writes,
+            stats.dir_syncs,
+            stats.crashes,
+            stats.rewritten_sectors,
+        ] {
+            fold(&mut hash, &n.to_le_bytes());
+        }
+        hash
+    }
+
+    #[test]
+    fn a_seed_gives_what_it_gave_before_the_disk_had_more_faults() {
+        // What these seeds gave on the disk as it was before it had any of
+        // the faults that are none by default. A fault that is none must
+        // make no random choice, or every seed found so far would stand for
+        // another run.
+        let pinned: [(u64, u64); 6] = [
+            (1, 7349788200465013545),
+            (2, 10414771239207806314),
+            (3, 9389728002054752690),
+            (4, 13242071781902062916),
+            (5, 5528983639201224312),
+            (6, 12339903245164203416),
+        ];
+        let got = pinned.map(|(seed, _)| (seed, old_script(seed, old_faults())));
+        assert_eq!(got, pinned);
+    }
+
+    #[test]
+    fn a_failed_directory_sync_leaves_its_changes_in_doubt_and_a_later_sync_does_not_save_them() {
+        let (mut lost, mut came_back) = (0, 0);
+        for seed in 0..100 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            drop(dir.create("old").unwrap());
+            dir.sync().unwrap();
+            drop(dir.create("new").unwrap());
+            dir.remove("old").unwrap();
+            disk.fail_next_dir_syncs_in("p", 1);
+            assert!(dir.sync().is_err());
+            // Nothing changed for whoever reads the directory now.
+            assert_eq!(dir.list().unwrap(), ["new"]);
+            // The mistake a careless program makes: sync again and believe it.
+            dir.sync().unwrap();
+            disk.crash();
+            let names = disk.dir("p").list().unwrap();
+            lost += u32::from(!names.contains(&"new".to_string()));
+            came_back += u32::from(names.contains(&"old".to_string()));
+        }
+        assert!(
+            lost > 10 && lost < 100,
+            "the new file was lost {lost} times"
+        );
+        assert!(
+            came_back > 10 && came_back < 100,
+            "the removed file came back {came_back} times"
+        );
+    }
+
+    #[test]
+    fn a_change_made_after_a_failed_directory_sync_is_durable_once_a_sync_succeeds() {
+        for seed in 0..50 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            drop(dir.create("a").unwrap());
+            disk.fail_next_dir_syncs_in("p", 1);
+            assert!(dir.sync().is_err());
+            drop(dir.create("b").unwrap());
+            dir.sync().unwrap();
+            disk.crash();
+            assert!(disk.dir("p").exists("b").unwrap(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn directory_syncs_fail_by_chance_when_the_faults_say_so_and_are_counted() {
+        let (disk, _) = disk(21);
+        disk.set_faults(Faults {
+            dir_sync_fail: (1, 4),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let other = disk.dir("o");
+        let mut failed = 0;
+        for i in 0..200 {
+            drop(dir.create(&format!("f{i}")).unwrap());
+            failed += u64::from(dir.sync().is_err());
+        }
+        let _ = other.sync();
+        assert!(failed > 20 && failed < 100, "{failed} of 200 failed");
+        assert_eq!(disk.stats().dir_syncs, 201);
+        assert_eq!(disk.stats_in("p").dir_syncs, 200);
+        assert_eq!(disk.stats_in("p").failed_dir_syncs, failed);
+        assert_eq!(
+            disk.stats().failed_dir_syncs,
+            failed + disk.stats_in("o").failed_dir_syncs
+        );
+    }
+
+    #[test]
+    fn a_create_a_rename_a_removal_and_a_resize_made_to_fail_change_nothing() {
+        let (disk, _) = disk(3);
+        let dir = disk.dir("p");
+        let mut a = dir.create("a").unwrap();
+        a.write_at(0, b"abc").unwrap();
+
+        disk.fail_next_creates_in("p", 1);
+        assert!(dir.create("b").is_err());
+        assert!(!dir.exists("b").unwrap());
+        // A create that would have failed anyway does not use the failure up.
+        disk.fail_next_creates_in("p", 1);
+        let taken = dir.create("a").err().map(|e| e.kind());
+        assert_eq!(taken, Some(io::ErrorKind::AlreadyExists));
+        assert!(dir.create("b").is_err());
+        drop(dir.create("b").unwrap());
+
+        disk.fail_next_renames_in("p", 1);
+        assert!(dir.rename("a", "c").is_err());
+        assert!(dir.exists("a").unwrap() && !dir.exists("c").unwrap());
+
+        disk.fail_next_removes_in("p", 1);
+        assert!(dir.remove("a").is_err());
+        assert!(dir.exists("a").unwrap());
+
+        disk.fail_next_set_lens_in("p", 1);
+        assert!(a.set_len(100).is_err());
+        assert_eq!(a.len().unwrap(), 3);
+
+        // Failures aimed at one directory strike no other.
+        disk.fail_next_creates_in("p", 1);
+        drop(disk.dir("o").create("x").unwrap());
+        assert!(dir.create("d").is_err());
+
+        // Each works again once the failure is used up.
+        dir.rename("a", "c").unwrap();
+        dir.remove("c").unwrap();
+        let stats = disk.stats();
+        assert_eq!(
+            [
+                stats.failed_creates,
+                stats.failed_renames,
+                stats.failed_removes,
+                stats.failed_set_lens
+            ],
+            [3, 1, 1, 1]
+        );
+        assert_eq!(disk.stats_in("p").failed_creates, 3);
+        assert_eq!(disk.stats_in("o").failed_creates, 0);
+    }
+
+    #[test]
+    fn creates_renames_removals_and_resizes_fail_by_chance_when_the_faults_say_so() {
+        let (disk, _) = disk(8);
+        disk.set_faults(Faults {
+            create_fail: (1, 3),
+            rename_fail: (1, 3),
+            remove_fail: (1, 3),
+            set_len_fail: (1, 3),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        for i in 0..100 {
+            let Ok(mut f) = dir.create("a") else {
+                continue;
+            };
+            let _ = f.set_len(i);
+            let _ = dir.rename("a", "b");
+            // Until both names are gone, so that the next round can start.
+            while dir.remove("a").is_err() && dir.exists("a").unwrap() {}
+            while dir.remove("b").is_err() && dir.exists("b").unwrap() {}
+        }
+        let stats = disk.stats();
+        for failed in [
+            stats.failed_creates,
+            stats.failed_renames,
+            stats.failed_removes,
+            stats.failed_set_lens,
+        ] {
+            assert!(failed > 10 && failed < 80, "{stats:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_done_undisturbed_does_not_fail_and_leaves_aimed_failures_for_later() {
+        let (disk, _) = disk(9);
+        disk.set_faults(Faults {
+            dir_sync_fail: (1, 1),
+            create_fail: (1, 1),
+            rename_fail: (1, 1),
+            remove_fail: (1, 1),
+            set_len_fail: (1, 1),
+            full: (1, 1),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        assert!(dir.create("a").is_err());
+        disk.undisturbed(|| {
+            let mut a = dir.create("a").unwrap();
+            a.set_len(10).unwrap();
+            a.write_at(10, b"more").unwrap();
+            dir.rename("a", "b").unwrap();
+            dir.sync().unwrap();
+            dir.remove("b").unwrap();
+        });
+        assert!(dir.sync().is_err());
+        assert_eq!(disk.room(), None);
+
+        // A failure aimed at a call waits for one that is not undisturbed.
+        disk.set_faults(Faults::default());
+        disk.fail_next_creates_in("p", 1);
+        disk.undisturbed(|| drop(dir.create("c").unwrap()));
+        assert!(dir.create("d").is_err());
+        assert_eq!(disk.stats().failed_creates, 2);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_prepared_fails_at_any_of_its_steps_and_leaves_nothing_behind() {
+        let (disk, _) = disk(4);
+        let dir = disk.dir("p");
+        let aims: [fn(&SimDisk); 4] = [
+            |disk| disk.fail_next_creates_in("p", 1),
+            |disk| disk.fail_next_set_lens_in("p", 1),
+            |disk| disk.fail_next_syncs_in("p", 1),
+            |disk| disk.fail_next_dir_syncs_in("p", 1),
+        ];
+        for aim in aims {
+            aim(&disk);
+            assert!(dir.begin_prepare("seg", 4096).poll().unwrap().is_err());
+            assert!(
+                !dir.exists("seg").unwrap(),
+                "nothing is left under the name"
+            );
+        }
+        // With the removal failing too, the file stays under its name, and
+        // the next attempt finds the name taken.
+        disk.fail_next_set_lens_in("p", 1);
+        disk.fail_next_removes_in("p", 1);
+        assert!(dir.begin_prepare("seg", 4096).poll().unwrap().is_err());
+        assert!(dir.exists("seg").unwrap());
+        let taken = dir.begin_prepare("seg", 4096).poll().unwrap();
+        assert_eq!(
+            taken.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+    }
+
+    #[test]
+    fn a_full_disk_takes_the_bytes_that_fit_and_lets_no_file_grow() {
+        let (disk, clock) = disk(5);
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        let dir = disk.dir("p");
+        let mut a = dir.create("a").unwrap();
+        let mut b = dir.create("b").unwrap();
+        a.write_at(0, &[1; 1000]).unwrap();
+        assert_eq!(disk.used(), 1000);
+        assert_eq!(disk.room(), None);
+        disk.set_room(Some(300));
+        assert_eq!(disk.room(), Some(300));
+
+        // A write that needs more takes what fits, and fails.
+        let refused = b.write_at(0, &[2; 500]).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(b.len().unwrap(), 300);
+        assert_eq!(disk.room(), Some(0));
+        // No file can grow, by a write, an append or a resize.
+        assert!(a.write_at(1000, &[1]).is_err());
+        assert_eq!(
+            a.set_len(1001).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        a.begin_write_sync(1000, vec![1; 10]).unwrap();
+        clock.advance(1);
+        let (_, result) = a.poll_write_sync().unwrap();
+        assert!(result.unwrap_err().to_string().contains("full"));
+        assert_eq!(a.len().unwrap(), 1000);
+        // Writing over what is there needs no room.
+        a.write_at(0, &[3; 1000]).unwrap();
+        a.set_len(1000).unwrap();
+        // Creating an empty file needs none either.
+        drop(dir.create("c").unwrap());
+        let stats = disk.stats();
+        assert_eq!(stats.no_room, 4);
+        assert_eq!(stats.failed_writes, 3);
+        assert_eq!(disk.stats_in("p").no_room, 4);
+    }
+
+    #[test]
+    fn room_comes_back_when_a_file_goes_or_gets_shorter_or_room_is_made() {
+        let (disk, _) = disk(6);
+        let dir = disk.dir("p");
+        let mut a = dir.create("a").unwrap();
+        let mut b = dir.create("b").unwrap();
+        a.write_at(0, &[1; 600]).unwrap();
+        b.write_at(0, &[2; 400]).unwrap();
+        disk.set_room(Some(0));
+        assert!(a.write_at(600, &[1]).is_err());
+
+        b.set_len(100).unwrap();
+        assert_eq!(disk.room(), Some(300));
+        dir.remove("b").unwrap();
+        assert_eq!(disk.room(), Some(400));
+        a.write_at(600, &[1; 400]).unwrap();
+        assert!(a.write_at(1000, &[1]).is_err());
+
+        // A file put in the place of another frees what that one held.
+        let mut c = dir.create("c").unwrap();
+        dir.rename("c", "a").unwrap();
+        assert_eq!(disk.used(), 0);
+        c.write_at(0, &[3; 1000]).unwrap();
+        assert!(c.write_at(1000, &[3]).is_err());
+
+        // A second name takes no room, and the file goes with its last one.
+        dir.subdir("s").unwrap();
+        dir.link_into("a", "s", "a2").unwrap();
+        assert_eq!(disk.used(), 1000);
+        dir.remove("a").unwrap();
+        assert_eq!(disk.used(), 1000);
+        disk.dir("p/s").remove("a2").unwrap();
+        assert_eq!(disk.used(), 0);
+
+        disk.set_room(None);
+        assert_eq!(disk.room(), None);
+        dir.create("d").unwrap().write_at(0, &[4; 5000]).unwrap();
+    }
+
+    #[test]
+    fn after_a_crash_the_room_taken_is_that_of_the_files_it_left() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..50 {
+            let (disk, _) = disk(seed);
+            let dir = disk.dir("p");
+            let mut a = dir.create("a").unwrap();
+            a.write_at(0, &[1; 800]).unwrap();
+            a.sync().unwrap();
+            dir.sync().unwrap();
+            // Not synced: more of that file, its removal, and another file.
+            a.write_at(800, &[1; 2000]).unwrap();
+            dir.remove("a").unwrap();
+            dir.create("b").unwrap().write_at(0, &[2; 300]).unwrap();
+            assert_eq!(disk.used(), 300);
+            disk.crash();
+            let dir = disk.dir("p");
+            let held: u64 = dir
+                .list()
+                .unwrap()
+                .iter()
+                .map(|name| dir.open(name).unwrap().len().unwrap())
+                .sum();
+            assert_eq!(disk.used(), held, "seed {seed}");
+            seen.insert(held);
+        }
+        assert!(seen.len() > 3, "the crashes left {seen:?}");
+    }
+
+    #[test]
+    fn a_disk_turns_out_full_by_chance_when_the_faults_say_so_and_stays_full() {
+        let mut filled = 0;
+        for seed in 0..50 {
+            let (disk, _) = disk(seed);
+            disk.set_faults(Faults {
+                full: (1, 40),
+                ..Faults::default()
+            });
+            let dir = disk.dir("p");
+            let mut f = dir.create("a").unwrap();
+            let mut at = 0;
+            while at < 40 * 512 {
+                if let Err(e) = f.write_at(at, &[9; 512]) {
+                    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+                    break;
+                }
+                at += 512;
+            }
+            if at == 40 * 512 {
+                assert_eq!(disk.room(), None, "seed {seed}");
+                continue;
+            }
+            filled += 1;
+            // Less than the write needed made it, and nothing more will.
+            let len = f.len().unwrap();
+            assert!(len >= at && len < at + 512, "seed {seed}: {len} at {at}");
+            assert_eq!(disk.room(), Some(0), "seed {seed}");
+            assert!(f.write_at(len, &[9]).is_err());
+            assert!(dir.create("b").unwrap().write_at(0, &[9]).is_err());
+            // Until there is room again.
+            disk.set_faults(Faults::default());
+            disk.set_room(None);
+            f.write_at(len, &[9; 512]).unwrap();
+        }
+        assert!(filled > 15 && filled < 48, "{filled} of 50 disks filled up");
     }
 }

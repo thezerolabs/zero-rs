@@ -73,8 +73,11 @@ impl SnapshotFiles {
     pub fn lose_newest(&self) -> Option<Lsn> {
         let (lsn, _) = self.intact().ok()?.pop()?;
         let dir = self.disk.dir(&self.dir);
-        dir.remove(&FileSnapshotStore::file_name(lsn)).ok()?;
-        dir.sync().ok()?;
+        // The simulator's own doing, which the disk's faults leave alone.
+        self.disk.undisturbed(|| {
+            dir.remove(&FileSnapshotStore::file_name(lsn)).ok()?;
+            dir.sync().ok()
+        })?;
         Some(lsn)
     }
 
@@ -95,7 +98,9 @@ impl SnapshotFiles {
     /// the position it was taken at. This includes an old one that a crash
     /// brought back. Nothing on the disk is changed.
     pub fn intact(&self) -> Result<Vec<(Lsn, Vec<u8>)>, StoreError> {
-        FileSnapshotStore::read_intact(&*self.disk.dir(&self.dir))
+        let dir = self.disk.dir(&self.dir);
+        self.disk
+            .undisturbed(|| FileSnapshotStore::read_intact(&*dir))
     }
 
     /// The number of saves that succeeded.

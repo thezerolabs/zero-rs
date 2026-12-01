@@ -7,7 +7,7 @@ use std::sync::Arc;
 use zr_base::Rng;
 use zr_core::{App, Lsn, Nanos};
 use zr_engine::Outcome;
-use zr_io::SimStats;
+use zr_io::{Faults, SimStats};
 
 use crate::history::Checked;
 use crate::world::{World, WorldStats};
@@ -18,6 +18,43 @@ const SHOWN: usize = 80;
 
 /// How often a recovery that fails with an I/O error is tried again.
 const TRIES: u32 = 8;
+
+/// After how many failed tries a recovery goes on with a disk on which
+/// nothing fails by chance any more.
+const SOUND_AFTER: u32 = 4;
+
+/// The fault settings of a disk that has stopped failing: what a crash does
+/// to unsynced writes and how long things take stay as they are, and no
+/// call fails or finds the disk full by chance any more. Only the faults
+/// that strike by chance are switched off, the ones a plan cannot aim. A
+/// world without them is left as it is (DX16008).
+fn sound(faults: Faults) -> Faults {
+    Faults {
+        dir_sync_fail: (0, 1),
+        create_fail: (0, 1),
+        rename_fail: (0, 1),
+        remove_fail: (0, 1),
+        set_len_fail: (0, 1),
+        full: (0, 1),
+        ..faults
+    }
+}
+
+/// Gives a disk that has filled up room again, as whoever looks after the
+/// machine does before the process is started again.
+fn make_room<A: App>(world: &mut World<A>)
+where
+    A::Command: Clone + Debug,
+    A::Query: Debug,
+    A::Reply: Debug,
+    A::Rejection: Debug,
+    A::Answer: Debug,
+{
+    if world.disk().room().is_some() {
+        world.note("room is made on the full disk");
+        world.disk().set_room(None);
+    }
+}
 
 /// What issues the requests of a run.
 ///
@@ -194,6 +231,12 @@ impl std::error::Error for Failure {}
 /// fails, ends the run with a [`Failure`] that carries the seed and the
 /// transcript. With [`Plan::keep_going`] a failed check ends the run only
 /// at the end.
+///
+/// The disk's fault settings ([`SimConfig::faults`]) can make calls fail and
+/// the disk fill up by chance, besides what the plan aims. The run copes
+/// with both: a disk that is full is given room when the process starts
+/// again, and at the end, before everything settles, the disk is given room
+/// and those chances are set to none, where they stay.
 pub fn run<A, W>(
     app: impl Into<Arc<A>>,
     cfg: SimConfig,
@@ -296,7 +339,10 @@ where
         }
         // The end: let everything become durable, then look once more. A
         // failure that was still waiting to strike may stop the engine on
-        // the way, so this is tried a few times.
+        // the way, so this is tried a few times. The disk fails nothing by
+        // chance from here on, and has room.
+        world.disk().set_faults(sound(world.disk().faults()));
+        make_room(world);
         for _ in 0..TRIES {
             for (token, outcome) in world.settle() {
                 workload.outcome(token, &outcome);
@@ -371,8 +417,21 @@ where
             world.note(format!("the snapshot at {at} is {how}"));
         }
     }
+    let faults = world.disk().faults();
     let mut tries = 0;
     loop {
+        // A full disk is given room before the process starts, in half the
+        // cases at once and always after a start that failed. A disk that
+        // is not full draws nothing here.
+        if world.disk().room().is_some() && (tries > 0 || rng.chance(1, 2)) {
+            make_room(world);
+        }
+        if tries == SOUND_AFTER {
+            // Start after start has failed. The disk is left alone from
+            // here until one succeeds, so that a run of bad luck does not
+            // end the run.
+            world.disk().set_faults(sound(faults.clone()));
+        }
         let recovered = if crash {
             world.crash()
         } else {
@@ -383,8 +442,14 @@ where
             // An injected failure struck while the log was being opened.
             // The process starts again, as it would.
             Err(e) if e.is_io() && tries < TRIES => tries += 1,
-            Err(e) => return Err(e),
+            Err(e) => {
+                world.disk().set_faults(faults);
+                return Err(e);
+            }
         }
+    }
+    if tries >= SOUND_AFTER {
+        world.disk().set_faults(faults);
     }
     workload.recovered(world);
     match world.check() {

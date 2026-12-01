@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zr_base::Rng;
 use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
-use zr_io::{Clock, SimClock, SimDisk};
+use zr_io::{Clock, SimClock, SimDisk, SimStats};
 use zr_wal::{Wal, WalConfig};
 
 use crate::follow::{Followers, Held, Slot};
@@ -138,6 +138,8 @@ pub struct World<A: App> {
     slots: Vec<Slot<A>>,
     /// How far the log has been released since the last recovery.
     released: Lsn,
+    /// What the disk's faults had struck when the transcript last said.
+    struck: Vec<u64>,
 }
 
 /// Which followers take a step after an advance.
@@ -153,6 +155,19 @@ enum Follow {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// What the disk's faults have struck so far, of those that strike by
+/// chance with nothing in the transcript to announce them.
+fn struck(stats: &SimStats) -> Vec<(&'static str, u64)> {
+    vec![
+        ("directory sync(s) failed", stats.failed_dir_syncs),
+        ("creation(s) of a file failed", stats.failed_creates),
+        ("rename(s) failed", stats.failed_renames),
+        ("removal(s) failed", stats.failed_removes),
+        ("resize(s) failed", stats.failed_set_lens),
+        ("call(s) found the disk full", stats.no_room),
+    ]
 }
 
 /// The first position the log still holds, found by asking for records.
@@ -316,7 +331,9 @@ where
             frozen: None,
             slots,
             released: Lsn::ZERO,
+            struck: Vec::new(),
         };
+        world.struck = struck(&world.disk.stats()).iter().map(|s| s.1).collect();
         world.note(format!("world with seed {}", world.cfg.seed));
         world.recover()?;
         Ok(world)
@@ -470,6 +487,25 @@ where
     pub fn note(&mut self, text: impl AsRef<str>) {
         self.transcript
             .push(format!("{:>12} {}", self.clock.now(), text.as_ref()));
+    }
+
+    /// Adds a line to the transcript for what the disk's faults have struck
+    /// since it last said, if they struck anything. Faults that strike by
+    /// chance are announced by nothing else, and a run that fails has to
+    /// show where they struck (DX16009).
+    fn note_struck(&mut self) {
+        let now = struck(&self.disk.stats());
+        let mut news = Vec::new();
+        for ((what, n), before) in now.iter().zip(&self.struck) {
+            if n > before {
+                news.push(format!("{} {what}", n - before));
+            }
+        }
+        if news.is_empty() {
+            return;
+        }
+        self.struck = now.iter().map(|s| s.1).collect();
+        self.note(format!("the disk: {}", news.join(", ")));
     }
 
     // ---- requests
@@ -663,6 +699,7 @@ where
         if follow != Follow::No {
             self.follow(follow);
         }
+        self.note_struck();
         released
     }
 
@@ -875,7 +912,9 @@ where
     }
 
     fn recover(&mut self) -> Result<Recovery, SimError> {
-        match self.open() {
+        let opened = self.open();
+        self.note_struck();
+        match opened {
             Ok(recovery) => {
                 self.stats.recoveries += 1;
                 self.stats.from_snapshot += u64::from(recovery.snapshot.is_some());

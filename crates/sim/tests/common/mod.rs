@@ -118,6 +118,39 @@ pub fn each<T: Send>(seeds: Vec<u64>, one: impl Fn(u64) -> T + Sync) -> Vec<T> {
         .collect()
 }
 
+/// A run that failed: its seed, a line for the list of the seeds that
+/// failed, and the whole failure with the end of its transcript.
+pub type Failed = (u64, String, String);
+
+/// A failure of the driver, for [`all_passed`].
+pub fn failed(failure: Box<Failure>) -> Failed {
+    let line = format!(
+        "seed {} failed at step {}: {}",
+        failure.seed, failure.step, failure.error
+    );
+    (failure.seed, line, failure.to_string())
+}
+
+/// What the runs counted, if every one passed. If not, every seed that
+/// failed is listed with what it broke, and the test fails with the first
+/// of them in full. A scenario that runs many seeds through the driver
+/// collects its failures this way, so that one run shows them all.
+#[track_caller]
+pub fn all_passed<const N: usize>(runs: Vec<Result<[u64; N], Failed>>) -> Vec<[u64; N]> {
+    let count = runs.len();
+    let failures: Vec<&Failed> = runs.iter().filter_map(|run| run.as_ref().err()).collect();
+    if let Some((seed, _, first)) = failures.first() {
+        for (_, line, _) in &failures {
+            println!("{line}");
+        }
+        panic!(
+            "{} of {count} seeds failed, listed above. The first of them:\n{first}(ZR_SIM_SEED={seed} runs that seed alone)",
+            failures.len()
+        );
+    }
+    runs.into_iter().flatten().collect()
+}
+
 /// Adds up what the runs counted, column by column.
 pub fn total<const N: usize>(runs: &[[u64; N]]) -> [u64; N] {
     let mut sum = [0; N];
