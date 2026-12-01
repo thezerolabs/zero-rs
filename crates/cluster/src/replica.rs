@@ -920,9 +920,12 @@ impl Replica {
     /// past a snapshot being sent to a peer, and never past a read waiting
     /// for its barrier, whose answer names the position it sees. The
     /// superblock that says where the log now starts is written before
-    /// their files are removed (DX0565).
+    /// their files are removed (DX0565). A replica that is not anchored
+    /// releases too, under a superblock marked as recovering: its log can
+    /// fill before it has brought it into line with its primary's, which
+    /// it could then never do (DX0568, DX0585).
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
-        if self.status == Status::Stopped || self.releasing || !self.anchored || !self.room() {
+        if self.status == Status::Stopped || self.releasing || !self.room() {
             return;
         }
         let mut limit = upto.0.min(self.commit).min(self.readable);

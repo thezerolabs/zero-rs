@@ -226,6 +226,105 @@ fn a_replica_that_lost_its_disk_rejoins_through_a_snapshot() {
     }
 }
 
+/// Small release steps, logs of ten batches at most, and one batch fetched
+/// at a time.
+fn tight(c: &mut Config) {
+    small(c);
+    c.max_batches = 10;
+    c.fetch_window = 1;
+}
+
+/// The number of batches in replica `i`'s log, one record each.
+fn held(g: &Group, i: usize) -> u64 {
+    g.replica(i).head().0 - g.replica(i).base().0
+}
+
+/// Commits batches until the primary's log is full.
+fn fill(g: &mut Group) {
+    let p = g.primary().unwrap();
+    let room = g.config(p).max_batches as u64 - held(g, p);
+    g.commit_batches(room as usize);
+}
+
+#[test]
+fn a_recovering_replica_whose_log_fills_before_it_has_followed_its_primary_releases_it_and_catches_up()
+ {
+    let mut g = Group::tuned(3, 49, tight);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, c) = ((p + 1) % 3, (p + 2) % 3);
+    // A backup loses its disk, and is kept away while the group commits.
+    g.crash(b);
+    g.nodes[b].store = Store::default();
+    g.start(b);
+    g.isolate(b, true);
+    let start = g.replica(p).head().0;
+    g.commit_batches(4);
+    // It follows its primary for two batches, then hears from it no more.
+    g.isolate(b, false);
+    assert!(g.run_until(1_000, |g| g.replica(b).head().0 >= start + 2));
+    g.cut(p, b, true);
+    let kept = g.replica(b).head().0;
+    assert!(!g.replica(b).settled());
+    assert_eq!(g.replica(b).base(), Lsn(0));
+    // Its peers fill their logs, release them up to where its log ends,
+    // and fill them again.
+    fill(&mut g);
+    release_on(&mut g, &[p, c], kept);
+    fill(&mut g);
+    let head = g.replica(p).head();
+    assert_eq!(head.0, kept + 10);
+    // Back with its primary, it takes what it can of the rest, and its log
+    // is full before it has all of it.
+    g.cut(p, b, false);
+    g.run(1_000);
+    assert_eq!(held(&g, b), 10, "its log is full");
+    assert_eq!(g.replica(b).head(), Lsn(10));
+    assert!(!g.replica(b).settled());
+    // Behind its standby's snapshot, it releases its log as any replica
+    // does, under a superblock marked as recovering, which says only where
+    // its log starts: it has not followed a primary yet.
+    let at = g.replica(b).commit().0;
+    assert_eq!(at, 10);
+    g.nodes[b].store.save_snapshot(at, &state_at(at));
+    g.call(b, |r, _, _| r.snapshot_saved(Lsn(at)));
+    let before = g.nodes[b].store.pending.len();
+    g.call(b, |r, now, out| r.release(now, Lsn(at), out));
+    assert_eq!(g.replica(b).base(), Lsn(3));
+    let pending: Vec<&DiskOp> = g.nodes[b].store.pending.iter().skip(before).collect();
+    let superblock = pending
+        .iter()
+        .position(|op| matches!(op, DiskOp::Superblock(s) if s.recovering && s.base == Lsn(3)))
+        .expect("a superblock marked as recovering with the new start");
+    let release = pending
+        .iter()
+        .position(|op| matches!(op, DiskOp::Release { upto: 3 }))
+        .expect("the release of the files");
+    assert!(superblock < release);
+    release_on(&mut g, &[b], at);
+    // With room in its log, it takes the rest, and takes part again.
+    assert!(g.run_until(5_000, |g| g.settled()));
+    assert_eq!(g.replica(b).head(), head);
+    for lsn in at + 1..=head.0 {
+        assert_eq!(
+            g.replica(b).hash_at(Lsn(lsn)),
+            g.replica(p).hash_at(Lsn(lsn))
+        );
+    }
+    let sb = g.nodes[b].store.superblock.unwrap();
+    assert!(!sb.recovering);
+    assert_eq!(sb.base, Lsn(at));
+    assert_eq!(sb.view, g.replica(b).view());
+    // The group goes on with it and without another replica.
+    release_on(&mut g, &[p, b, c], head.0);
+    g.crash(c);
+    assert!(g.run_until(20_000, |g| g.settled_among(&[p, b])));
+    let more = g.commit_batches(2);
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
 #[test]
 fn a_damaged_batch_its_peers_released_is_replaced_by_their_snapshot_not_lost() {
     let mut g = Group::tuned(3, 44, small);
