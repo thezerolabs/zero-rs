@@ -92,6 +92,9 @@
 //! which read it from other threads under a read lock. A commit takes the
 //! write lock only to change the map once the sync has succeeded, and a
 //! compaction only reads the map, so no read waits for a write or a sync.
+//! Under the write lock, a put of a key that is already there copies its
+//! value into the buffer the map holds, when it fits; only a key that is
+//! new is given buffers of its own.
 //!
 //! # Compaction
 //!
@@ -278,11 +281,25 @@ struct State {
 }
 
 impl State {
-    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
-        let key_len = key.len();
-        self.live_bytes += entry_size(key_len, value.len());
-        if let Some(old) = self.entries.insert(key, value) {
-            self.live_bytes -= entry_size(key_len, old.len());
+    /// Puts `value` under `key`. For a key that is already there the value
+    /// is copied into the buffer the map holds, when it fits and fills at
+    /// least half of it, so that no buffer stays much longer than its
+    /// value; otherwise the entry gets a buffer of the value's length.
+    fn put(&mut self, key: &[u8], value: &[u8]) {
+        self.live_bytes += entry_size(key.len(), value.len());
+        match self.entries.get_mut(key) {
+            Some(old) => {
+                self.live_bytes -= entry_size(key.len(), old.len());
+                if value.len() <= old.capacity() && old.capacity() / 2 <= value.len() {
+                    old.clear();
+                    old.extend_from_slice(value);
+                } else {
+                    *old = value.to_vec();
+                }
+            }
+            None => {
+                self.entries.insert(key.to_vec(), value.to_vec());
+            }
         }
     }
 
@@ -396,7 +413,7 @@ fn apply_record(payload: &[u8], state: &mut State) -> Result<(), String> {
         }
         let (key, tail) = rest.split_at(key_len);
         let (value, tail) = tail.split_at(value_len);
-        state.put(key.to_vec(), value.to_vec());
+        state.put(key, value);
         rest = tail;
     }
     for _ in 0..deletes {
@@ -983,11 +1000,10 @@ impl ViewStore for FileViewStore {
             return Err(e.into());
         }
         self.journal_len += self.buf.len() as u64;
-        // The batch is copied before the write lock is taken, so readers wait
-        // only while the map changes.
-        let puts = batch.puts.clone();
+        // Readers wait while the map changes. A put of a key that is there
+        // copies its value into the map's buffer; no put is copied twice.
         let mut state = write(&self.state);
-        for (key, value) in puts {
+        for (key, value) in &batch.puts {
             state.put(key, value);
         }
         for key in &batch.deletes {
@@ -1215,10 +1231,10 @@ mod tests {
     #[test]
     fn live_bytes_follow_puts_and_deletes() {
         let mut state = State::default();
-        state.put(b"a".to_vec(), b"12345".to_vec());
-        state.put(b"bb".to_vec(), Vec::new());
+        state.put(b"a", b"12345");
+        state.put(b"bb", b"");
         assert_eq!(state.live_bytes, (8 + 1 + 5) + (8 + 2));
-        state.put(b"a".to_vec(), b"1".to_vec());
+        state.put(b"a", b"1");
         assert_eq!(state.live_bytes, (8 + 1 + 1) + (8 + 2));
         state.delete(b"missing");
         state.delete(b"bb");
@@ -1655,6 +1671,57 @@ mod tests {
         let reads = watcher.join().expect("the reader saw every batch whole");
         assert!(reads > 0);
         assert!(store.generation() > 10, "the store did not compact");
+    }
+
+    #[test]
+    fn a_put_over_a_key_that_is_there_writes_into_the_buffer_the_map_holds() {
+        let mut state = State::default();
+        state.put(b"k", &[1u8; 100]);
+        let buffer = state.entries[b"k".as_slice()].as_ptr();
+        state.put(b"k", &[2u8; 100]);
+        state.put(b"k", &[3u8; 60]);
+        assert_eq!(state.entries[b"k".as_slice()].as_ptr(), buffer);
+        assert_eq!(state.entries[b"k".as_slice()], vec![3u8; 60]);
+        // A value under half the buffer gets a buffer of its own length,
+        state.put(b"k", &[4u8; 10]);
+        assert_eq!(state.entries[b"k".as_slice()].capacity(), 10);
+        // and so does one that does not fit.
+        state.put(b"k", &[5u8; 500]);
+        assert_eq!(state.entries[b"k".as_slice()], vec![5u8; 500]);
+        assert_eq!(state.live_bytes, entry_size(1, 500));
+        assert_eq!(state.entries.len(), 1);
+    }
+
+    #[test]
+    fn puts_and_deletes_in_any_order_keep_the_live_bytes_and_no_oversized_buffer() {
+        let mut state = State::default();
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut rng = zr_base::Rng::new(5);
+        for round in 0..3000u32 {
+            let key = format!("k{}", rng.below(12)).into_bytes();
+            if rng.below(5) == 0 {
+                state.delete(&key);
+                model.remove(&key);
+            } else {
+                let value = vec![round as u8; rng.below(300) as usize];
+                state.put(&key, &value);
+                model.insert(key, value);
+            }
+            assert!(state.entries == model, "round {round}");
+            let recount: u64 = state
+                .entries
+                .iter()
+                .map(|(key, value)| entry_size(key.len(), value.len()))
+                .sum();
+            assert_eq!(state.live_bytes, recount, "round {round}");
+            assert!(
+                state
+                    .entries
+                    .values()
+                    .all(|value| value.capacity() <= 2 * value.len() + 1),
+                "round {round}"
+            );
+        }
     }
 
     #[test]
