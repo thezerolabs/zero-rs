@@ -831,6 +831,64 @@ fn in_a_pipeline_a_subscribe_is_answered_by_its_first_reply_and_pushes_do_not_co
 }
 
 #[test]
+fn a_subscribe_after_a_position_carries_it_and_waits_only_for_the_first_reply() {
+    let (mut client, server) = connect(|mut peer| {
+        assert_eq!(
+            peer.message(),
+            Message::subscribe(1, "room").with_after(at(4))
+        );
+        peer.reply(1, Reply::Subscribed { position: at(4) });
+        peer.reply(1, push("room", 5, "missed"));
+        peer.reply(1, push("room", 9, "live"));
+        assert_eq!(peer.message(), Message::unsubscribe(1, "room"));
+        peer.reply(1, Reply::Unsubscribed);
+
+        // A position the server's log no longer holds.
+        assert_eq!(
+            peer.message(),
+            Message::subscribe(2, "room").with_after(at(1))
+        );
+        peer.reply(2, Reply::Subscribed { position: at(1) });
+        let lagged = Reply::Lagged {
+            topic: Bytes::from_static(b"room"),
+            position: at(3),
+        };
+        peer.reply(2, lagged);
+        peer.expect_end();
+    });
+
+    let (subscription, reply) = client.subscribe_after("room", at(4)).unwrap();
+    assert_eq!(subscription, 1);
+    assert_eq!(reply, Reply::Subscribed { position: at(4) });
+    let pushed = |lsn: u64, body: &'static str| Outbound {
+        request: 1,
+        reply: push("room", lsn, body),
+    };
+    assert_eq!(client.recv().unwrap(), pushed(5, "missed"));
+    assert_eq!(client.recv().unwrap(), pushed(9, "live"));
+    assert_eq!(
+        client.unsubscribe(subscription, "room").unwrap(),
+        Reply::Unsubscribed
+    );
+
+    let (subscription, reply) = client.subscribe_after("room", at(1)).unwrap();
+    assert_eq!(subscription, 2);
+    assert_eq!(reply, Reply::Subscribed { position: at(1) });
+    assert_eq!(
+        client.recv().unwrap(),
+        Outbound {
+            request: 2,
+            reply: Reply::Lagged {
+                topic: Bytes::from_static(b"room"),
+                position: at(3),
+            },
+        }
+    );
+    assert_eq!(client.waiting(), 0);
+    server.done(client);
+}
+
+#[test]
 fn a_batch_of_replies_cut_anywhere_gives_none_of_them_and_then_an_error() {
     let replies = [
         Outbound {

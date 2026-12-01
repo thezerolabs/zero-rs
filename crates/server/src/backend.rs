@@ -67,7 +67,10 @@ impl<A: App> Backend for EdgeBackend<A> {
                     .query(conn, request, origin, after.map(|at| at.lsn), query)
             }
             Kind::Signal => self.port.signal(conn, request, key, payload),
-            Kind::Subscribe => self.port.subscribe(conn, request, key),
+            Kind::Subscribe => match after {
+                Some(at) => self.port.subscribe_after(conn, request, key, at.lsn),
+                None => self.port.subscribe(conn, request, key),
+            },
             Kind::Unsubscribe => self.port.unsubscribe(conn, request, key),
         }
     }

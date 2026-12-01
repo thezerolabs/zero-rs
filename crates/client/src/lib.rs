@@ -65,6 +65,11 @@
 //! own reply, everything else that arrives is kept, in order, for later
 //! calls of [`Client::recv`].
 //!
+//! [`Client::subscribe_after`] subscribes from after a position, such as
+//! that of the last push a client got before its connection was lost: the
+//! pushes it missed come first, read from the server's log, then the live
+//! ones, with none left out and none twice.
+//!
 //! # Keeping the connection open
 //!
 //! A server closes a connection it has heard nothing from for some time. While
@@ -590,6 +595,28 @@ impl Client {
     pub fn subscribe(&mut self, key: impl Into<Bytes>) -> io::Result<(RequestId, Reply)> {
         self.room_to_wait()?;
         let request = self.send(Message::subscribe(0, key))?;
+        let reply = self.reply_to(request, true)?;
+        Ok((request, reply))
+    }
+
+    /// Subscribes to a key from after `after`, a position of the key's
+    /// partition that an earlier reply or push gave, and waits for the
+    /// server to say whether the subscription is in place: `Subscribed` or a
+    /// refusal.
+    ///
+    /// The pushes that follow are first those published for the key after
+    /// `after`, which the server reads from its log, then the live ones,
+    /// each once and in order. If the server's log no longer holds what came
+    /// after `after`, the subscription ends at once with `Lagged`: read the
+    /// state again and subscribe from its position. Otherwise it is like
+    /// [`subscribe`](Client::subscribe).
+    pub fn subscribe_after(
+        &mut self,
+        key: impl Into<Bytes>,
+        after: Position,
+    ) -> io::Result<(RequestId, Reply)> {
+        self.room_to_wait()?;
+        let request = self.send(Message::subscribe(0, key).with_after(after))?;
         let reply = self.reply_to(request, true)?;
         Ok((request, reply))
     }

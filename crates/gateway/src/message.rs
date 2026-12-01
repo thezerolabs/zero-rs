@@ -67,6 +67,10 @@ pub struct Message {
     /// Makes a command safe to repeat.
     pub idem: Option<IdemKey>,
     /// For a query: do not answer before this position has been applied.
+    /// For a subscription: push first everything published for the key
+    /// after this position, read from the log, then what is published from
+    /// then on. A subscription that cannot catch up from it, because the log
+    /// no longer holds what came after it, ends at once with `Lagged`.
     pub after: Option<Position>,
     /// A credential presented with the message, such as a bearer token. The
     /// authentication check slot reads it.
@@ -182,6 +186,13 @@ impl Message {
     /// Sets the idempotency key.
     pub fn with_idem(mut self, idem: IdemKey) -> Message {
         self.idem = Some(idem);
+        self
+    }
+
+    /// Sets the position to wait for, for a query, or to catch up from,
+    /// for a subscription.
+    pub fn with_after(mut self, after: Position) -> Message {
+        self.after = Some(after);
         self
     }
 

@@ -270,6 +270,31 @@ fn a_position_must_come_from_the_partition_that_owns_the_key() {
 }
 
 #[test]
+fn a_subscription_from_a_position_must_name_the_partition_that_owns_the_key() {
+    let mut g = gateway(Checks::new(), Limits::default());
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let at = Position {
+        partition: 1,
+        lsn: Lsn(4),
+    };
+    let elsewhere = Message::subscribe(1, "alice").with_after(at);
+    assert_eq!(
+        code(g.conn(&mut c).submit(elsewhere)),
+        RefusalCode::BadMessage
+    );
+    // A refused subscribe leaves nothing behind to end.
+    assert_eq!(c.subscriptions(), 0);
+
+    g.conn(&mut c)
+        .submit(Message::subscribe(2, "bob").with_after(at))
+        .unwrap();
+    assert_eq!(c.subscriptions(), 1);
+    let routed = &g.backend().routed;
+    assert_eq!(routed.len(), 1);
+    assert_eq!(routed[0].1.after, Some(at));
+}
+
+#[test]
 fn a_subscription_is_tracked_until_something_ends_it() {
     let mut g = gateway(Checks::new(), Limits::default());
     let mut c = ConnState::new(ConnInfo::memory(1));

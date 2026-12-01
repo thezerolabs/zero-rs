@@ -11,8 +11,8 @@
 //!    them;
 //! 4. the check slots, after the principal and the tenant have been cleared,
 //!    so only a check can set them;
-//! 5. a position to read after must come from the partition that owns the
-//!    key;
+//! 5. a position to read after, or to catch a subscription up from, must
+//!    come from the partition that owns the key;
 //! 6. the backend, which queues the message for its partition.
 //!
 //! A request to store or load a blob passes the size limits, the
