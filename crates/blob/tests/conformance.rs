@@ -135,6 +135,7 @@ fn file_blob_store_stages_on_a_real_directory() {
     let options = StdOptions {
         sync: SyncMode::Os,
         uring: true,
+        ..StdOptions::default()
     };
     let dir: Arc<dyn Dir> = StdDir::open(&path, options).expect("open the test directory");
     clear(&*dir);
@@ -167,6 +168,7 @@ fn file_blob_store_keeps_tenants_apart_on_a_real_directory() {
     let options = StdOptions {
         sync: SyncMode::Os,
         uring: true,
+        ..StdOptions::default()
     };
     let dir: Arc<dyn Dir> = StdDir::open(&path, options).expect("open the test directory");
     clear(&*dir);
