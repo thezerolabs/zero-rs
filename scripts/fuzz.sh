@@ -105,7 +105,8 @@ fuzz() {
       if [ "$shown" -lt 3 ]; then
         shown=$((shown + 1))
         RUST_BACKTRACE=1 "$bin/$t" -timeout="$timeout" -rss_limit_mb="$rss" \
-          -malloc_limit_mb="$malloc" "$f" 2>&1 | grep -v '^INFO:' | head -80 || true
+          -malloc_limit_mb="$malloc" "$f" 2>&1 | awk '/rust_fuzzer_test_input/ {exit}
+            !/^INFO:|^ +#[0-9]+ 0x|^NOTE: libFuzzer|^ +Combine libFuzzer/' | head -60 || true
       fi
       echo "-----BEGIN $(basename "$f")-----"
       base64 "$f"

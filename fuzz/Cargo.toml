@@ -68,3 +68,17 @@ path = "fuzz_targets/fuzz_wire_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_h1"
+path = "fuzz_targets/fuzz_h1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ws"
+path = "fuzz_targets/fuzz_ws.rs"
+test = false
+doc = false
+bench = false

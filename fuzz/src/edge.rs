@@ -33,7 +33,7 @@ use zr_gateway::{
     Transport,
 };
 
-use crate::input::Input;
+use crate::input::{Input, Script};
 use crate::values::refusal;
 use crate::work::{Linear, note};
 
@@ -113,7 +113,8 @@ impl Setup {
 /// What one connection may cost, for each byte of input.
 #[derive(Copy, Clone, Debug)]
 pub struct Bounds {
-    /// The times the carrier is driven.
+    /// The times the carrier is driven, beyond one for each byte the
+    /// server reads or writes.
     pub drives: Linear,
     /// The bytes it sends to the client.
     pub sent: Linear,
@@ -216,8 +217,13 @@ impl Backend for Waiting {
 /// goes to the [`MemConn`], and what moves is counted.
 struct Watch<'a> {
     conn: &'a mut MemConn,
+    /// The things that happened: events taken, streams opened and ended,
+    /// reads and writes that moved bytes.
     moved: u64,
+    /// The bytes written.
     written: u64,
+    /// The bytes read.
+    read: u64,
 }
 
 impl<'a> Watch<'a> {
@@ -226,6 +232,7 @@ impl<'a> Watch<'a> {
             conn,
             moved: 0,
             written: 0,
+            read: 0,
         }
     }
 }
@@ -258,6 +265,9 @@ impl Connection for Watch<'_> {
     fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
         let read = self.conn.read(stream, buf);
         self.moved += u64::from(!matches!(read, Ok(Read::Blocked)));
+        if let Ok(Read::Data(n)) = read {
+            self.read += n as u64;
+        }
         read
     }
 
@@ -332,8 +342,13 @@ pub struct Edge {
     /// The client has closed the connection, or seen it closed.
     over: bool,
     streams: BTreeMap<u64, ClientStream>,
+    /// The times the carrier was driven.
     drives: u64,
+    /// The bytes the server wrote.
     sent: u64,
+    /// The bytes the server read.
+    taken_in: u64,
+    /// The most of the budget held at once.
     peak: usize,
 }
 
@@ -384,6 +399,7 @@ impl Edge {
             streams,
             drives: 0,
             sent: 0,
+            taken_in: 0,
             peak: 0,
         }
     }
@@ -627,8 +643,24 @@ impl Edge {
             out,
             self.now,
         );
-        self.sent += conn.written;
+        let (written, read) = (conn.written, conn.read);
+        self.count(written, read);
         self.settle();
+    }
+
+    /// Counts the bytes the server wrote and read, and checks that it has
+    /// not sent more than the input allows as soon as it happens.
+    fn count(&mut self, written: u64, read: u64) {
+        self.sent += written;
+        self.taken_in += read;
+        let limit = self.bounds.sent.at(self.units);
+        assert!(
+            self.sent <= limit,
+            "{}: the server sent {} bytes for {} bytes of input, over the limit of {limit}",
+            self.name,
+            self.sent,
+            self.units
+        );
     }
 
     /// Moves the clock on, by anything from a millisecond to ten minutes.
@@ -665,7 +697,8 @@ impl Edge {
         };
         let mut conn = Watch::new(&mut self.server);
         carrier.shutdown(&mut conn, &mut self.gateway.conn(&mut self.state), self.now);
-        self.sent += conn.written;
+        let (written, read) = (conn.written, conn.read);
+        self.count(written, read);
         self.settle();
     }
 
@@ -745,23 +778,34 @@ impl Edge {
         let taken = self.gateway.backend().taken;
         let mut conn = Watch::new(&mut self.server);
         carrier.drive(&mut conn, &mut self.gateway.conn(&mut self.state), self.now);
-        let (moved, written) = (conn.moved, conn.written);
+        let moved = conn.moved;
+        let (written, read) = (conn.written, conn.read);
+        let done = carrier.is_done();
+        let due = carrier.next_timeout().is_some_and(|at| at <= self.now);
         self.drives += 1;
-        self.sent += written;
+        self.count(written, read);
         self.peak = self.peak.max(self.budget.used());
-        let limit = self.bounds.drives.at(self.units);
+        // A drive that moves bytes is progress, however few it moves: with
+        // a window of one byte, every byte takes a drive. The drives that
+        // move none are what is bounded by the input.
+        let moved_bytes = self.sent + self.taken_in;
+        let limit = self
+            .bounds
+            .drives
+            .at(self.units)
+            .saturating_add(moved_bytes);
         assert!(
             self.drives <= limit,
-            "{}: the connection does not come to rest: {} drives, for {} bytes of input",
+            "{}: the connection does not come to rest: {} drives that moved {moved_bytes} \
+             bytes, for {} bytes of input",
             self.name,
             self.drives,
             self.units
         );
-        if carrier.is_done() && !self.closing {
+        if done && !self.closing {
             self.closing = true;
             self.server.close(0, b"");
         }
-        let due = carrier.next_timeout().is_some_and(|at| at <= self.now);
         moved > 0 || due || self.gateway.backend().taken != taken
     }
 
@@ -798,8 +842,9 @@ impl Edge {
             self.name
         );
         note(self.name, self.peak as u64, self.units);
-        self.bounds.drives.check("drives", self.drives, self.units);
-        self.bounds.sent.check("bytes sent", self.sent, self.units);
+        let idle = self.drives.saturating_sub(self.sent + self.taken_in);
+        note("idle drives", idle, self.units);
+        note("bytes sent", self.sent, self.units);
     }
 }
 
@@ -814,4 +859,41 @@ fn position(input: &mut Input<'_>) -> Position {
         partition: 0,
         lsn: Lsn(u64::from(input.u16())),
     }
+}
+
+/// Writes, for a seed, the steps by which [`Edge::common`] answers the
+/// first request waiting: `kind` is the kind of message it was, or `None`
+/// for a blob, to store when `body` is empty and to load otherwise.
+pub fn write_answer(script: &mut Script, kind: Option<Kind>, body: &[u8]) {
+    script.byte(0).byte(0).byte(0);
+    match kind {
+        Some(Kind::Command) => {
+            script.byte(0).u16(7).piece(body);
+        }
+        Some(Kind::Query) => {
+            script.u16(7).piece(body);
+        }
+        Some(Kind::Subscribe) => {
+            script.u16(7);
+        }
+        Some(Kind::Signal | Kind::Unsubscribe) => {}
+        None if body.is_empty() => {
+            script.u64(0x1111);
+        }
+        None => {
+            script.piece(body);
+        }
+    }
+}
+
+/// Writes, for a seed, the steps by which [`Edge::common`] pushes `body` to
+/// the first subscription.
+pub fn write_push(script: &mut Script, body: &[u8]) {
+    script.byte(2).byte(0).byte(0).u16(9).piece(body);
+}
+
+/// Writes, for a seed, the steps by which [`Edge::common`] moves the clock
+/// on by `seconds`, up to 63.
+pub fn write_advance(script: &mut Script, seconds: u8) {
+    script.byte(4).byte(0x80 | (seconds & 63));
 }

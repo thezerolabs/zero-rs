@@ -23,7 +23,7 @@ use zr_wire::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimi
 use zr_wire::{ClientCodec, ClientConfig, ClientError, ClientEvent, ClientFrame, PREFACE};
 use zr_wire::{WireCarrier, WireConfig};
 
-use crate::edge::{Bounds, Edge, SECOND, Setup};
+use crate::edge::{Bounds, Edge, SECOND, Setup, write_answer as answer};
 use crate::input::{Input, Script, split};
 use crate::values;
 use crate::work::{Linear, counted};
@@ -338,31 +338,6 @@ fn sample_replies() -> Vec<u8> {
     bytes.extend_from_slice(&6u32.to_le_bytes());
     bytes.extend_from_slice(&[frame::GOAWAY, 1, b'b', b'y', b'e', b'!']);
     bytes
-}
-
-/// Answers the first request waiting, as [`Edge::answer`] reads it, with a
-/// body for a reply that has one.
-fn answer(script: &mut Script, kind: Option<Kind>, body: &[u8]) {
-    script.byte(0).byte(0).byte(0);
-    match kind {
-        Some(Kind::Command) => {
-            script.byte(0).u16(7).piece(body);
-        }
-        Some(Kind::Query) => {
-            script.u16(7).piece(body);
-        }
-        Some(Kind::Subscribe) => {
-            script.u16(7);
-        }
-        Some(Kind::Signal | Kind::Unsubscribe) => {}
-        // A blob stored, then one loaded.
-        None if body.is_empty() => {
-            script.u64(0x1111);
-        }
-        None => {
-            script.piece(body);
-        }
-    }
 }
 
 /// The inputs the corpus starts from, built from what the wire tests send.

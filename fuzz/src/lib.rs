@@ -19,6 +19,7 @@ pub mod edge;
 pub mod input;
 pub mod targets;
 pub mod values;
+pub mod web;
 pub mod work;
 
 /// A fuzz target: its binary's name and its two functions.
@@ -48,5 +49,15 @@ pub const TARGETS: &[Target] = &[
         name: "fuzz_wire_frame",
         run: targets::wire::run,
         seeds: targets::wire::seeds,
+    },
+    Target {
+        name: "fuzz_h1",
+        run: targets::h1::run,
+        seeds: targets::h1::seeds,
+    },
+    Target {
+        name: "fuzz_ws",
+        run: targets::ws::run,
+        seeds: targets::ws::seeds,
     },
 ];
