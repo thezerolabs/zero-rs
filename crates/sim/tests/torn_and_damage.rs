@@ -13,6 +13,7 @@
 mod common;
 
 use common::*;
+use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::LogError;
 use zr_engine::EngineError;
@@ -30,6 +31,16 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+}
+
+/// The seal of a batch header in `segment`: the low 32 bits of the
+/// SipHash-2-4 of the header's first 44 bytes, under the secret the
+/// segment's header carries followed by `ZRB3seal`.
+fn seal(segment: &[u8], header: &[u8]) -> u32 {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&segment[48..56]);
+    key[8..].copy_from_slice(b"ZRB3seal");
+    siphash24(&key, &header[..44]) as u32
 }
 
 /// One whole batch in a segment file.
@@ -73,7 +84,7 @@ fn files(disk: &SimDisk) -> Files {
     for name in names {
         let bytes = disk.read_file(LOG_DIR, &name).unwrap_or_default();
         let headed = bytes.len() >= SEGMENT_HEADER
-            && bytes[..8] == *b"ZRWAL\0\0\x02"
+            && bytes[..8] == *b"ZRWAL\0\0\x03"
             && crc32c(&bytes[..60]) == u32_at(&bytes, 60);
         if !headed {
             // Prepared and never written, or its first write lost the
@@ -91,7 +102,7 @@ fn files(disk: &SimDisk) -> Files {
         let mut at = SEGMENT_HEADER;
         while at + BATCH_HEADER <= size {
             let header = &bytes[at..at + BATCH_HEADER];
-            if header[..4] != *b"ZRB2" || crc32c(&header[..44]) != u32_at(header, 44) {
+            if header[..4] != *b"ZRB3" || seal(&bytes, header) != u32_at(header, 44) {
                 break;
             }
             let (count, first) = (u32_at(header, 4), u64_at(header, 8));

@@ -1,44 +1,78 @@
 //! The bytes of a segment: headers, batches and how to read them back.
 //!
-//! Segments are written in format 2, whose batches carry the view they were
-//! written in and the chain hash of the batch before them. Segments of
-//! format 1, which zero-rs 0.2 wrote, are still read, by the rules of that
-//! format: their batches carry no chain, and none is checked (D293).
+//! Segments are written in format 3, whose batches carry the view they were
+//! written in and the chain hash of the batch before them, and whose batch
+//! headers are sealed with the log's secret, so that no bytes a client had
+//! written are taken for one (DX11310). Segments of format 2, whose batch
+//! headers carry a plain checksum instead, and of format 1, which zero-rs
+//! 0.2 wrote and whose batches carry no chain either, are still read, each
+//! by the rules of its format (D293, DX11316).
+//!
+//! Everything that tells one format from another is here: [`Format`] and
+//! what it answers, [`Seal`], and the encoders and decoders below, which ask
+//! them. The rest of the crate names a format only to compare it with
+//! another or to ask it something (DX11311).
 
+use std::fmt;
 use std::io;
 
+use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Lsn, Records};
 use zr_io::File;
 
 pub(crate) const SEG_HEADER: usize = 64;
-/// The size of a batch header in the format that is written.
+/// The size of a batch header in the format that is written, and in format
+/// 2.
 pub(crate) const FRAME_HEADER: usize = 48;
 /// How much is read at a time when scanning a segment.
 const READ_AHEAD: usize = 256 * 1024;
-/// Where in the flags of a batch header of format 2 the length of its
+/// Where in the flags of a batch header of formats 2 and 3 the length of its
 /// padding starts: the high 16 bits are the number of zero bytes that follow
 /// the body, and the low 16 bits are not defined (D401).
 const PAD_SHIFT: u32 = 16;
 /// The most padding a batch can carry.
 pub(crate) const MAX_PAD: u64 = u16::MAX as u64;
 
-/// The format of a segment, told by the magic of its header.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// The format of a segment, told by the magic of its header. The order is
+/// the order they came in: the segments of a log never go back to an
+/// earlier one.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Format {
     /// What zero-rs 0.2 wrote: 32-byte batch headers and no chain. Read,
     /// never written.
     V1,
     /// 48-byte batch headers that carry a view and the chain hash of the
-    /// batch before.
+    /// batch before, under a CRC-32C. Read; a log on its own no longer
+    /// writes it. The batches a replica keeps one to a file are of this
+    /// format still ([`crate::batch`]).
     V2,
+    /// Format 2 with the log's secret in the segment header, and batch
+    /// headers sealed with it in place of their CRC-32C (DX11310).
+    V3,
 }
 
 impl Format {
+    /// The format a log writes.
+    pub(crate) const WRITTEN: Format = Format::V3;
+
+    /// Every format, oldest first.
+    pub(crate) const ALL: [Format; 3] = [Format::V1, Format::V2, Format::V3];
+
+    /// The number the format goes by.
+    pub(crate) fn number(self) -> u8 {
+        match self {
+            Format::V1 => 1,
+            Format::V2 => 2,
+            Format::V3 => 3,
+        }
+    }
+
     fn segment_magic(self) -> [u8; 8] {
         match self {
             Format::V1 => *b"ZRWAL\0\0\x01",
             Format::V2 => *b"ZRWAL\0\0\x02",
+            Format::V3 => *b"ZRWAL\0\0\x03",
         }
     }
 
@@ -46,6 +80,7 @@ impl Format {
         match self {
             Format::V1 => *b"ZRB1",
             Format::V2 => *b"ZRB2",
+            Format::V3 => *b"ZRB3",
         }
     }
 
@@ -53,7 +88,7 @@ impl Format {
     pub(crate) fn frame_header(self) -> usize {
         match self {
             Format::V1 => 32,
-            Format::V2 => FRAME_HEADER,
+            Format::V2 | Format::V3 => FRAME_HEADER,
         }
     }
 
@@ -61,8 +96,127 @@ impl Format {
     fn body_len(self) -> std::ops::Range<usize> {
         match self {
             Format::V1 => 16..20,
-            Format::V2 => 32..36,
+            Format::V2 | Format::V3 => 32..36,
         }
+    }
+
+    /// Whether its batches carry a view and the chain hash of the batch
+    /// before, and its segment headers a cluster and an anchor of the chain.
+    pub(crate) fn chained(self) -> bool {
+        self >= Format::V2
+    }
+
+    /// Whether its segment headers carry the log's secret and its batch
+    /// headers are sealed with it.
+    pub(crate) fn keyed(self) -> bool {
+        self >= Format::V3
+    }
+
+    /// Where the bytes of a segment header that the format gives no meaning
+    /// start; they end where the header's checksum starts. Formats 2 and 3
+    /// refuse a header in which one of them is not zero.
+    fn free_from(self) -> usize {
+        match self {
+            Format::V1 => 32,
+            Format::V2 => 48,
+            Format::V3 => 56,
+        }
+    }
+}
+
+/// The secret of a log: 64 bits that whoever creates the log draws at
+/// random and hands to [`Wal::open_with_secret`](crate::Wal::open_with_secret).
+///
+/// The log keeps it in the header of each of its segments and seals every
+/// batch header with it. Bytes that a client had written into a record can
+/// then not pass for a batch header of the log, whatever the client knows of
+/// the format and of the log's positions, unless the client knows the secret
+/// too (DX11310). So it is to be kept from clients: the log never returns it,
+/// and it is in no error, statistic or `Debug` output of this crate. Whoever
+/// can read the log's files can read it; it protects against what clients
+/// write, not against who holds the disk.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct LogSecret(u64);
+
+impl LogSecret {
+    /// The secret of a log created without one, by [`Wal::open`](crate::Wal::open):
+    /// the same for every such log, and so no secret. A client that can
+    /// write a record's bytes freely can then still write what passes for a
+    /// batch header (DX11313).
+    pub const PUBLIC: LogSecret = LogSecret(0);
+
+    /// The secret that is the 64 bits given, which the caller drew at
+    /// random: the log draws nothing itself.
+    pub const fn new(bits: u64) -> LogSecret {
+        LogSecret(bits)
+    }
+
+    /// The bits it is made of, for the fuzz targets, which check what the
+    /// log reads against what they wrote. Nothing else can ask.
+    #[cfg(feature = "fuzzing")]
+    pub(crate) fn bits(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Debug for LogSecret {
+    /// Says nothing of the secret.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogSecret(..)")
+    }
+}
+
+/// The second half of the key a batch header of format 3 is sealed under;
+/// the first half is the log's secret.
+const SEAL_KEY: [u8; 8] = *b"ZRB3seal";
+
+/// What it takes to write the batch headers of a segment and to tell them
+/// from other bytes: the segment's format and, where the format seals them
+/// with it, the log's secret.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Seal {
+    pub format: Format,
+    /// `None` when the format is keyed and the secret is not known: the
+    /// header that held it is lost.
+    secret: Option<LogSecret>,
+}
+
+impl Seal {
+    /// The seal of a segment of `format` in the log whose secret is
+    /// `secret`. Formats 1 and 2 make no use of the secret.
+    pub(crate) fn new(format: Format, secret: LogSecret) -> Seal {
+        Seal {
+            format,
+            secret: Some(secret),
+        }
+    }
+
+    /// The seal of a segment of `format` in a log whose secret went with
+    /// the header that held it. In a keyed format the last four bytes of a
+    /// batch header can then not be checked, and are not: a header is told by
+    /// its magic and the rules of its fields alone. Nothing is written
+    /// under it.
+    pub(crate) fn without_secret(format: Format) -> Seal {
+        Seal {
+            format,
+            secret: None,
+        }
+    }
+
+    /// What the last four bytes of a batch header hold for the bytes
+    /// before them, `covered`: their CRC-32C in formats 1 and 2, and in
+    /// format 3 the low 32 bits of their SipHash-2-4 under the log's secret
+    /// followed by [`SEAL_KEY`]. `None` if the secret is needed and not
+    /// known.
+    fn check(self, covered: &[u8]) -> Option<u32> {
+        if !self.format.keyed() {
+            return Some(crc32c(covered));
+        }
+        let secret = self.secret?;
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&secret.0.to_le_bytes());
+        key[8..].copy_from_slice(&SEAL_KEY);
+        Some(siphash24(&key, covered) as u32)
     }
 }
 
@@ -101,16 +255,18 @@ pub(crate) struct SegHeader {
     /// format 1.
     pub cluster_id: u64,
     /// The chain hash of the last batch of the segment before, when that
-    /// segment is of format 2, and 0 otherwise: it anchors the chain of this
+    /// segment carries a chain, and 0 otherwise: it anchors the chain of this
     /// segment. Always 0 in format 1.
     pub prev_chain_hash: u64,
+    /// The log's secret. Formats 1 and 2 have none: there it is
+    /// [`LogSecret::PUBLIC`], and it is not written.
+    pub secret: LogSecret,
 }
 
 impl SegHeader {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        debug_assert!(
-            self.format == Format::V2 || (self.cluster_id == 0 && self.prev_chain_hash == 0)
-        );
+        debug_assert!(self.format.chained() || (self.cluster_id == 0 && self.prev_chain_hash == 0));
+        debug_assert!(self.format.keyed() || self.secret == LogSecret::PUBLIC);
         let start = out.len();
         out.extend_from_slice(&self.format.segment_magic());
         out.extend_from_slice(&self.seq.to_le_bytes());
@@ -118,6 +274,9 @@ impl SegHeader {
         out.extend_from_slice(&self.size.to_le_bytes());
         out.extend_from_slice(&self.cluster_id.to_le_bytes());
         out.extend_from_slice(&self.prev_chain_hash.to_le_bytes());
+        if self.format.keyed() {
+            out.extend_from_slice(&self.secret.0.to_le_bytes());
+        }
         out.resize(start + SEG_HEADER - 4, 0);
         let crc = crc32c(&out[start..]);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -127,22 +286,32 @@ impl SegHeader {
         if b.len() < SEG_HEADER {
             return None;
         }
-        let format = [Format::V1, Format::V2]
+        let format = Format::ALL
             .into_iter()
             .find(|f| b[..8] == f.segment_magic())?;
         if crc32c(&b[..SEG_HEADER - 4]) != u32_at(b, SEG_HEADER - 4) {
             return None;
         }
-        let (cluster_id, prev_chain_hash) = match format {
-            // Format 1 has nothing there: it pads its header with zeros.
-            Format::V1 => (0, 0),
-            Format::V2 => {
-                // Bytes this version does not know the meaning of.
-                if b[48..SEG_HEADER - 4].iter().any(|x| *x != 0) {
-                    return None;
-                }
-                (u64_at(b, 32), u64_at(b, 40))
-            }
+        // Format 1 has nothing after its size: it pads its header with
+        // zeros, and what is there is not looked at. In the later formats
+        // the bytes without a meaning are ones this version does not know
+        // the meaning of.
+        if format.chained()
+            && b[format.free_from()..SEG_HEADER - 4]
+                .iter()
+                .any(|x| *x != 0)
+        {
+            return None;
+        }
+        let (cluster_id, prev_chain_hash) = if format.chained() {
+            (u64_at(b, 32), u64_at(b, 40))
+        } else {
+            (0, 0)
+        };
+        let secret = if format.keyed() {
+            LogSecret(u64_at(b, 48))
+        } else {
+            LogSecret::PUBLIC
         };
         Some(SegHeader {
             format,
@@ -151,6 +320,7 @@ impl SegHeader {
             size: u64_at(b, 24),
             cluster_id,
             prev_chain_hash,
+            secret,
         })
     }
 }
@@ -214,9 +384,10 @@ impl Closed {
     }
 }
 
-/// Appends one batch of format 2 holding `records`, the first of which is
-/// at `first`, written in `view` after the batch whose chain hash is
-/// `parent`. Returns the chain hash of the new batch.
+/// Appends one batch holding `records`, the first of which is at `first`,
+/// written in `view` after the batch whose chain hash is `parent`, with its
+/// header sealed as `seal` says: one of format 2 or 3. Returns the chain
+/// hash of the new batch.
 ///
 /// `pad` zero bytes follow the body, at most [`MAX_PAD`]: a log written
 /// past the page cache ends each batch on the device's alignment, so that
@@ -226,6 +397,7 @@ impl Closed {
 /// would be still end the data.
 pub(crate) fn encode_frame(
     out: &mut Vec<u8>,
+    seal: Seal,
     first: Lsn,
     view: u64,
     parent: u64,
@@ -233,6 +405,7 @@ pub(crate) fn encode_frame(
     pad: usize,
 ) -> u64 {
     debug_assert!(pad as u64 <= MAX_PAD);
+    debug_assert!(seal.format.chained());
     let start = out.len();
     out.resize(start + FRAME_HEADER, 0);
     for r in records.iter() {
@@ -245,7 +418,7 @@ pub(crate) fn encode_frame(
     let body_crc = crc32c(&out[start + FRAME_HEADER..body_end]);
     out.resize(body_end + pad, 0);
     let h = &mut out[start..start + FRAME_HEADER];
-    h[0..4].copy_from_slice(&Format::V2.frame_magic());
+    h[0..4].copy_from_slice(&seal.format.frame_magic());
     h[4..8].copy_from_slice(&count.to_le_bytes());
     h[8..16].copy_from_slice(&first.0.to_le_bytes());
     h[16..24].copy_from_slice(&view.to_le_bytes());
@@ -254,8 +427,10 @@ pub(crate) fn encode_frame(
     h[36..40].copy_from_slice(&body_crc.to_le_bytes());
     // Bytes 40..44 are flags: the length of the padding, in the high half.
     h[40..44].copy_from_slice(&((pad as u32) << PAD_SHIFT).to_le_bytes());
-    let crc = crc32c(&h[..44]);
-    h[44..48].copy_from_slice(&crc.to_le_bytes());
+    // Nothing is written under a seal whose secret is not known.
+    let check = seal.check(&h[..44]);
+    debug_assert!(check.is_some());
+    h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
     batch_chain_hash(parent, view, first.0, count, body_crc)
 }
 
@@ -291,7 +466,8 @@ pub(crate) enum Peek {
     Header(FrameHeader),
 }
 
-pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
+pub(crate) fn peek_frame(h: &[u8], seal: Seal) -> Peek {
+    let format = seal.format;
     let len = format.frame_header();
     debug_assert_eq!(h.len(), len);
     if h.iter().all(|b| *b == 0) {
@@ -300,7 +476,12 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
     if h[..4] != format.frame_magic() {
         return Peek::Bad("not a batch header");
     }
-    if crc32c(&h[..len - 4]) != u32_at(h, len - 4) {
+    // Without the secret of a keyed format there is nothing to check the
+    // last four bytes against (see `Seal::without_secret`).
+    if seal
+        .check(&h[..len - 4])
+        .is_some_and(|check| check != u32_at(h, len - 4))
+    {
         return Peek::Bad("batch header fails its checksum");
     }
     let header = match format {
@@ -313,7 +494,7 @@ pub(crate) fn peek_frame(h: &[u8], format: Format) -> Peek {
             body_crc: u32_at(h, 20),
             pad: 0,
         },
-        Format::V2 => {
+        Format::V2 | Format::V3 => {
             let flags = u32_at(h, 40);
             if flags & ((1 << PAD_SHIFT) - 1) != 0 {
                 return Peek::Wrong("batch header has flags this version does not know");
@@ -424,14 +605,14 @@ pub(crate) struct Batch {
 
 impl Batch {
     /// Why this batch is not the one that comes next in a segment of
-    /// `format`, where the next batch starts at `next` and, in format 2,
-    /// names `parent` as the chain hash of the batch before it. `None` if
-    /// it is.
+    /// `format`, where the next batch starts at `next` and, in a format
+    /// with a chain, names `parent` as the chain hash of the batch before
+    /// it. `None` if it is.
     pub(crate) fn out_of_place(&self, format: Format, next: Lsn, parent: u64) -> Option<String> {
         if self.first != next {
             return Some(format!("found a batch that starts at {}", self.first));
         }
-        if format == Format::V2 && self.parent != parent {
+        if format.chained() && self.parent != parent {
             return Some(format!(
                 "the batch at {} does not continue the chain of the batch before it",
                 self.first
@@ -501,25 +682,26 @@ pub(crate) fn torn_header(h: &[u8], offset: u64, format: Format) -> Torn {
 }
 
 /// Whether a valid batch header for a batch at `next` or later lies
-/// anywhere from `from` to `size`, at any byte offset. `format` is the
-/// format of the segment, or `None` if its header is lost and either may be
-/// found.
+/// anywhere from `from` to `size`, at any byte offset. `seals` is the seal
+/// of the segment, or, if its header is lost, each seal its batches may be
+/// under.
+///
+/// What a record holds is searched like everything else, and a client chose
+/// those bytes. Under the seal of format 3 they pass for a header only if
+/// the client knew the log's secret (DX11310); in formats 1 and 2 nothing
+/// stops them.
 pub(crate) fn batch_after(
     file: &dyn File,
     from: u64,
     size: u64,
     next: Lsn,
-    format: Option<Format>,
+    seals: &[Seal],
 ) -> io::Result<bool> {
     const CHUNK: usize = 1 << 20;
-    let formats: &[Format] = match format {
-        Some(Format::V1) => &[Format::V1],
-        Some(Format::V2) => &[Format::V2],
-        None => &[Format::V1, Format::V2],
-    };
     // The longest header looked for; the windows overlap by it.
-    let span = formats.iter().map(|f| f.frame_header()).max().unwrap_or(0);
-    let shortest = formats.iter().map(|f| f.frame_header()).min().unwrap_or(0);
+    let lens = || seals.iter().map(|s| s.format.frame_header());
+    let span = lens().max().unwrap_or(0);
+    let shortest = lens().min().unwrap_or(0);
     let mut buf = vec![0u8; CHUNK + span];
     let mut at = from;
     while at + shortest as u64 <= size {
@@ -530,11 +712,11 @@ pub(crate) fn batch_after(
         }
         let window = &buf[..n];
         for i in 0..=n - shortest {
-            for f in formats {
-                let len = f.frame_header();
+            for seal in seals {
+                let len = seal.format.frame_header();
                 if i + len <= n
-                    && window[i..i + 4] == f.frame_magic()
-                    && let Peek::Header(h) = peek_frame(&window[i..i + len], *f)
+                    && window[i..i + 4] == seal.format.frame_magic()
+                    && let Peek::Header(h) = peek_frame(&window[i..i + len], *seal)
                     && h.first >= next
                 {
                     return Ok(true);
@@ -555,8 +737,9 @@ pub(crate) fn batch_after(
 /// Reads a segment through a buffer.
 pub(crate) struct SegReader {
     file: Box<dyn File>,
-    /// The format of the segment.
+    /// The format of the segment, and the seal of its batch headers.
     format: Format,
+    seal: Seal,
     /// Kept at the largest length needed so far, so that a refill does not
     /// clear it again.
     buf: Vec<u8>,
@@ -576,10 +759,11 @@ pub(crate) struct SegReader {
 const READ_AHEAD_MIN: usize = 4 << 10;
 
 impl SegReader {
-    pub(crate) fn new(file: Box<dyn File>, format: Format) -> SegReader {
+    pub(crate) fn new(file: Box<dyn File>, seal: Seal) -> SegReader {
         SegReader {
             file,
-            format,
+            format: seal.format,
+            seal,
             buf: Vec::new(),
             valid: 0,
             at: 0,
@@ -633,7 +817,7 @@ impl SegReader {
             });
         }
         let raw = &self.buf[start..start + header_len];
-        let header = match peek_frame(raw, self.format) {
+        let header = match peek_frame(raw, self.seal) {
             Peek::End => return Ok(Scan::End),
             Peek::Bad(why) => {
                 return Ok(Scan::Bad {
@@ -710,7 +894,7 @@ impl SegReader {
         if n < header_len {
             return Ok(Err("segment is shorter than its header says"));
         }
-        let header = match peek_frame(&self.buf[start..start + header_len], self.format) {
+        let header = match peek_frame(&self.buf[start..start + header_len], self.seal) {
             Peek::End => return Ok(Err("zeros where a batch header should be")),
             Peek::Bad(why) | Peek::Wrong(why) => return Ok(Err(why)),
             Peek::Header(h) => h,
@@ -725,15 +909,16 @@ impl SegReader {
     /// The batch whose header is `header` and that ends at `end`, with its
     /// chain hash.
     fn batch(&self, header: &FrameHeader, end: u64) -> Batch {
-        let hash = match self.format {
-            Format::V1 => 0,
-            Format::V2 => batch_chain_hash(
+        let hash = if self.format.chained() {
+            batch_chain_hash(
                 header.parent,
                 header.view,
                 header.first.0,
                 header.count,
                 header.body_crc,
-            ),
+            )
+        } else {
+            0
         };
         Batch {
             first: header.first,
@@ -765,6 +950,32 @@ impl SegReader {
 mod tests {
     use super::*;
 
+    /// A secret that is not the public one.
+    const SECRET: LogSecret = LogSecret::new(0x5ec2_e75e_c2e7_0001);
+
+    /// The seal of format 2, which has no secret.
+    fn plain() -> Seal {
+        Seal::new(Format::V2, LogSecret::PUBLIC)
+    }
+
+    /// A batch of format 2, which the tests of that format's bytes write.
+    fn encode_frame(
+        out: &mut Vec<u8>,
+        first: Lsn,
+        view: u64,
+        parent: u64,
+        records: &Records,
+        pad: usize,
+    ) -> u64 {
+        super::encode_frame(out, plain(), first, view, parent, records, pad)
+    }
+
+    /// What `h` holds as a batch header of `format`, in a log whose secret
+    /// is the public one.
+    fn peek_frame(h: &[u8], format: Format) -> Peek {
+        super::peek_frame(h, Seal::new(format, LogSecret::PUBLIC))
+    }
+
     #[test]
     fn segment_names_round_trip() {
         assert_eq!(segment_name(7), "0000000007.seg");
@@ -791,6 +1002,7 @@ mod tests {
             size: 1 << 26,
             cluster_id: 0x0c1a_57e4,
             prev_chain_hash: 0xfeed_f00d_dead_beef,
+            secret: LogSecret::PUBLIC,
         };
         let mut bytes = Vec::new();
         h.encode(&mut bytes);
@@ -816,6 +1028,7 @@ mod tests {
             size: 4096,
             cluster_id: 9,
             prev_chain_hash: 0x0102_0304_0506_0708,
+            secret: LogSecret::PUBLIC,
         };
         let mut b = Vec::new();
         h.encode(&mut b);
@@ -838,6 +1051,7 @@ mod tests {
             size: 4096,
             cluster_id: 0,
             prev_chain_hash: 0,
+            secret: LogSecret::PUBLIC,
         };
         for at in 48..60 {
             let mut b = Vec::new();
@@ -870,6 +1084,7 @@ mod tests {
                 size: 8192,
                 cluster_id: 0,
                 prev_chain_hash: 0,
+                secret: LogSecret::PUBLIC,
             }
         );
         let mut again = Vec::new();
@@ -1100,7 +1315,7 @@ mod tests {
             f.write_at(at, frame).unwrap();
             at += frame.len() as u64;
         }
-        SegReader::new(f, Format::V2)
+        SegReader::new(f, plain())
     }
 
     #[test]
@@ -1155,5 +1370,312 @@ mod tests {
             Scan::Bad { torn: Torn::No, .. }
         ));
         assert!(r.skim(SEG_HEADER as u64, size).unwrap().is_err());
+    }
+
+    /// The key a batch header of format 3 is sealed under, as the format
+    /// documents it: the secret, then eight fixed bytes.
+    fn key_of(secret: u64) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&secret.to_le_bytes());
+        key[8..].copy_from_slice(b"ZRB3seal");
+        key
+    }
+
+    #[test]
+    fn a_segment_header_of_format_3_is_laid_out_as_documented() {
+        let h = SegHeader {
+            format: Format::V3,
+            seq: 3,
+            first: Lsn(1001),
+            size: 4096,
+            cluster_id: 9,
+            prev_chain_hash: 0x0102_0304_0506_0708,
+            secret: SECRET,
+        };
+        let mut b = Vec::new();
+        h.encode(&mut b);
+        assert_eq!(b.len(), SEG_HEADER);
+        assert_eq!(&b[0..8], b"ZRWAL\0\0\x03");
+        assert_eq!(u64_at(&b, 8), 3);
+        assert_eq!(u64_at(&b, 16), 1001);
+        assert_eq!(u64_at(&b, 24), 4096);
+        assert_eq!(u64_at(&b, 32), 9);
+        assert_eq!(u64_at(&b, 40), 0x0102_0304_0506_0708);
+        assert_eq!(u64_at(&b, 48), 0x5ec2_e75e_c2e7_0001);
+        assert!(b[56..60].iter().all(|x| *x == 0));
+        assert_eq!(u32_at(&b, 60), crc32c(&b[..60]));
+        assert_eq!(SegHeader::decode(&b), Some(h));
+        for i in 0..SEG_HEADER {
+            for bit in 0..8 {
+                let mut damaged = b.clone();
+                damaged[i] ^= 1 << bit;
+                assert_eq!(SegHeader::decode(&damaged), None, "byte {i} bit {bit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_header_of_format_3_with_reserved_bytes_set_is_refused() {
+        let h = SegHeader {
+            format: Format::V3,
+            seq: 1,
+            first: Lsn(1),
+            size: 4096,
+            cluster_id: 0,
+            prev_chain_hash: 0,
+            secret: SECRET,
+        };
+        for at in 56..60 {
+            let mut b = Vec::new();
+            h.encode(&mut b);
+            b[at] = 1;
+            let crc = crc32c(&b[..60]);
+            b[60..64].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(SegHeader::decode(&b), None, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_segment_header_of_format_2_carries_no_secret() {
+        // Bytes 48..56, where format 3 keeps the secret, are ones format 2
+        // gives no meaning: a header of format 2 that holds something there
+        // is refused, and one that is read has the public secret.
+        let h = SegHeader {
+            format: Format::V2,
+            seq: 1,
+            first: Lsn(1),
+            size: 4096,
+            cluster_id: 0,
+            prev_chain_hash: 0,
+            secret: LogSecret::PUBLIC,
+        };
+        let mut b = Vec::new();
+        h.encode(&mut b);
+        assert_eq!(
+            SegHeader::decode(&b).map(|h| h.secret),
+            Some(LogSecret::PUBLIC)
+        );
+        b[48..56].copy_from_slice(&SECRET.0.to_le_bytes());
+        let crc = crc32c(&b[..60]);
+        b[60..64].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(SegHeader::decode(&b), None);
+    }
+
+    #[test]
+    fn a_batch_header_of_format_3_is_laid_out_as_documented() {
+        let records = three_records();
+        let mut b = Vec::new();
+        let seal = Seal::new(Format::V3, SECRET);
+        let hash = super::encode_frame(&mut b, seal, Lsn(42), 5, 0xabcd, &records, 0);
+        assert_eq!(&b[0..4], b"ZRB3");
+        assert_eq!(u32_at(&b, 4), 3);
+        assert_eq!(u64_at(&b, 8), 42);
+        assert_eq!(u64_at(&b, 16), 5);
+        assert_eq!(u64_at(&b, 24), 0xabcd);
+        assert_eq!(u32_at(&b, 32) as usize, b.len() - 48);
+        assert_eq!(u32_at(&b, 36), crc32c(&b[48..]));
+        assert_eq!(u32_at(&b, 40), 0);
+        assert_eq!(
+            u32_at(&b, 44),
+            siphash24(&key_of(0x5ec2_e75e_c2e7_0001), &b[..44]) as u32
+        );
+        // Its magic and its last four bytes aside, it is the batch of
+        // format 2, and so is its chain hash.
+        let mut two = Vec::new();
+        let hash_two = encode_frame(&mut two, Lsn(42), 5, 0xabcd, &records, 0);
+        assert_eq!(&b[4..44], &two[4..44]);
+        assert_eq!(&b[48..], &two[48..]);
+        assert_eq!(hash, hash_two);
+        // Padding is named where format 2 names it.
+        let mut padded = Vec::new();
+        super::encode_frame(&mut padded, seal, Lsn(42), 5, 0xabcd, &records, 100);
+        assert_eq!(u32_at(&padded, 40), 100 << 16);
+        let Peek::Header(h) = super::peek_frame(&padded[..FRAME_HEADER], seal) else {
+            panic!("valid header")
+        };
+        assert_eq!((h.pad, h.body_len as usize), (100, b.len() - 48));
+    }
+
+    #[test]
+    fn a_batch_header_of_format_3_is_one_only_under_the_secret_it_was_sealed_with() {
+        let records = three_records();
+        let mut b = Vec::new();
+        let seal = Seal::new(Format::V3, SECRET);
+        super::encode_frame(&mut b, seal, Lsn(42), 5, 0xabcd, &records, 0);
+        let h = &b[..FRAME_HEADER];
+        let Peek::Header(read) = super::peek_frame(h, seal) else {
+            panic!("valid header")
+        };
+        assert_eq!(
+            (read.first, read.count, read.view, read.parent),
+            (Lsn(42), 3, 5, 0xabcd)
+        );
+        for other in [
+            LogSecret::PUBLIC,
+            LogSecret::new(SECRET.0 ^ 1),
+            LogSecret::new(!SECRET.0),
+        ] {
+            assert!(matches!(
+                super::peek_frame(h, Seal::new(Format::V3, other)),
+                Peek::Bad(_)
+            ));
+        }
+        // The checksum of format 2 in place of the seal makes no header.
+        let mut summed = h.to_vec();
+        let crc = crc32c(&summed[..44]);
+        summed[44..48].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(super::peek_frame(&summed, seal), Peek::Bad(_)));
+        // Nor is a header of format 2 one of format 3, or the other way.
+        let mut two = Vec::new();
+        encode_frame(&mut two, Lsn(42), 5, 0xabcd, &records, 0);
+        assert!(matches!(
+            super::peek_frame(&two[..FRAME_HEADER], seal),
+            Peek::Bad(_)
+        ));
+        assert!(matches!(peek_frame(h, Format::V2), Peek::Bad(_)));
+        for i in 0..FRAME_HEADER {
+            for bit in 0..8 {
+                let mut damaged = h.to_vec();
+                damaged[i] ^= 1 << bit;
+                assert!(
+                    matches!(super::peek_frame(&damaged, seal), Peek::Bad(_)),
+                    "byte {i} bit {bit}"
+                );
+            }
+        }
+        assert!(matches!(
+            super::peek_frame(&[0u8; FRAME_HEADER], seal),
+            Peek::End
+        ));
+    }
+
+    #[test]
+    fn a_header_of_format_3_that_is_sealed_and_breaks_a_rule_is_never_taken_for_a_torn_write() {
+        let records = three_records();
+        let seal = Seal::new(Format::V3, SECRET);
+        let mut b = Vec::new();
+        super::encode_frame(&mut b, seal, Lsn(42), 0, 0, &records, 0);
+        for (at, value) in [(40, 1u32), (4, 0)] {
+            let mut h = b[..FRAME_HEADER].to_vec();
+            h[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            let check = siphash24(&key_of(SECRET.0), &h[..44]) as u32;
+            h[44..48].copy_from_slice(&check.to_le_bytes());
+            assert!(
+                matches!(super::peek_frame(&h, seal), Peek::Wrong(_)),
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_the_secret_a_header_of_format_3_is_told_by_its_magic_and_its_fields() {
+        let records = three_records();
+        let mut b = Vec::new();
+        super::encode_frame(
+            &mut b,
+            Seal::new(Format::V3, SECRET),
+            Lsn(42),
+            5,
+            0xabcd,
+            &records,
+            0,
+        );
+        let unknown = Seal::without_secret(Format::V3);
+        let mut h = b[..FRAME_HEADER].to_vec();
+        assert!(matches!(super::peek_frame(&h, unknown), Peek::Header(_)));
+        // Whatever its last four bytes hold.
+        h[44] ^= 0xff;
+        assert!(matches!(super::peek_frame(&h, unknown), Peek::Header(_)));
+        // The magic and the rules of the fields still count.
+        let mut flagged = h.clone();
+        flagged[40] = 1;
+        assert!(matches!(
+            super::peek_frame(&flagged, unknown),
+            Peek::Wrong(_)
+        ));
+        h[3] = b'2';
+        assert!(matches!(super::peek_frame(&h, unknown), Peek::Bad(_)));
+        // Formats without a secret are checked as ever.
+        let mut two = Vec::new();
+        encode_frame(&mut two, Lsn(42), 5, 0xabcd, &records, 0);
+        let plain_unknown = Seal::without_secret(Format::V2);
+        assert!(matches!(
+            super::peek_frame(&two[..FRAME_HEADER], plain_unknown),
+            Peek::Header(_)
+        ));
+        two[44] ^= 0xff;
+        assert!(matches!(
+            super::peek_frame(&two[..FRAME_HEADER], plain_unknown),
+            Peek::Bad(_)
+        ));
+    }
+
+    #[test]
+    fn a_search_finds_a_header_of_format_3_only_under_the_secret_of_the_log() {
+        let records = three_records();
+        let disk = zr_io::SimDisk::new(1, zr_io::SimClock::new(0));
+        let dir = disk.dir("seg");
+        let size: u64 = 4096;
+        // A file that holds a batch under `seal`, where no batch of a
+        // segment would start.
+        let holding = |name: &str, seal: Seal| {
+            let mut f = dir.create(name).unwrap();
+            f.set_len(size).unwrap();
+            let mut b = Vec::new();
+            super::encode_frame(&mut b, seal, Lsn(7), 0, 0, &records, 0);
+            f.write_at(1001, &b).unwrap();
+            f
+        };
+        let own = Seal::new(Format::V3, SECRET);
+        let public = Seal::new(Format::V3, LogSecret::PUBLIC);
+        let found = |f: &dyn File, seals: &[Seal]| {
+            batch_after(f, SEG_HEADER as u64, size, Lsn(1), seals).unwrap()
+        };
+
+        let f = holding("own", own);
+        assert!(found(&*f, &[own]));
+        assert!(!found(&*f, &[public]));
+        assert!(!found(&*f, &[plain()]));
+        // A batch before the position asked for is not one that goes on.
+        assert!(!batch_after(&*f, SEG_HEADER as u64, size, Lsn(8), &[own]).unwrap());
+
+        let f = holding("public", public);
+        assert!(!found(&*f, &[own]));
+        assert!(found(&*f, &[public]));
+
+        let f = holding("two", plain());
+        assert!(!found(&*f, &[own]));
+        assert!(found(&*f, &[plain()]));
+        assert!(found(&*f, &[own, plain()]));
+
+        // With the secret lost, a header of format 3 sealed with any is
+        // found.
+        let unknown = Seal::without_secret(Format::V3);
+        for name in ["own", "public"] {
+            assert!(found(&*dir.open(name).unwrap(), &[unknown]), "{name}");
+        }
+        assert!(!found(&*dir.open("two").unwrap(), &[unknown]));
+    }
+
+    #[test]
+    fn a_secret_is_not_shown_when_it_is_printed() {
+        assert_eq!(format!("{SECRET:?}"), "LogSecret(..)");
+        let h = SegHeader {
+            format: Format::V3,
+            seq: 1,
+            first: Lsn(1),
+            size: 4096,
+            cluster_id: 0,
+            prev_chain_hash: 0,
+            secret: SECRET,
+        };
+        let printed = format!("{h:?} {:?}", Seal::new(Format::V3, SECRET));
+        for shown in [
+            format!("{}", SECRET.0),
+            format!("{:x}", SECRET.0),
+            format!("{:X}", SECRET.0),
+        ] {
+            assert!(!printed.contains(&shown), "{printed}");
+        }
     }
 }

@@ -62,7 +62,7 @@ fn a_damaged_batch_header_in_the_middle_of_the_log_is_reported_and_not_cut_off()
         .expect("the segment is there");
     assert_eq!(
         &segment[511..515],
-        b"ZRB2",
+        b"ZRB3",
         "the second batch starts at offset 511"
     );
     // The first byte of the second batch's header becomes zero.
@@ -271,12 +271,12 @@ fn three_batches(disk: &SimDisk, clock: &SimClock) -> WalConfig {
         .expect("the segment is there");
     assert_eq!(
         &segment[512..516],
-        b"ZRB2",
+        b"ZRB3",
         "the second batch starts at offset 512"
     );
     assert_eq!(
         &segment[1148..1152],
-        b"ZRB2",
+        b"ZRB3",
         "the third batch starts at offset 1148"
     );
     cfg

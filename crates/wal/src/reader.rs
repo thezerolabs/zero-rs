@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use zr_core::{LogError, LogReader, Lsn};
 
-use crate::format::{Format, SEG_HEADER, Scan, SegReader, records_of, segment_name};
+use crate::format::{Format, SEG_HEADER, Scan, Seal, SegReader, records_of, segment_name};
 use crate::wal::Shared;
 
 /// What a reader is told of the batch that holds a record.
@@ -100,8 +100,8 @@ impl WalReader {
         let broken = self.cursor.as_ref().is_some_and(|c| {
             c.seq + 1 == info.seq
                 && c.next == info.first
-                && c.format == Format::V2
-                && info.format == Format::V2
+                && c.format.chained()
+                && info.format.chained()
                 && c.parent != info.prev_chain_hash
         });
         if broken {
@@ -126,7 +126,7 @@ impl WalReader {
             seq: info.seq,
             size: info.size,
             format: info.format,
-            reader: SegReader::new(file, info.format),
+            reader: SegReader::new(file, Seal::new(info.format, self.shared.secret)),
             offset: SEG_HEADER as u64,
             next: info.first,
             parent: info.prev_chain_hash,
@@ -171,7 +171,7 @@ impl WalReader {
                             detail: why,
                         });
                     }
-                    let chained = c.format == Format::V2;
+                    let chained = c.format.chained();
                     let info = BatchInfo {
                         first: batch.first,
                         count: batch.count,

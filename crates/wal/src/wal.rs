@@ -9,8 +9,9 @@ use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
-    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, MAX_PAD, SEG_HEADER, Scan, SegHeader,
-    SegReader, Torn, batch_after, encode_frame, frame_len, parse_segment_name, segment_name,
+    CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, SEG_HEADER, Scan,
+    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, frame_len, parse_segment_name,
+    segment_name,
 };
 use crate::reader::WalReader;
 
@@ -51,6 +52,9 @@ pub(crate) struct SegInfo {
 /// What the writer and its readers share.
 pub(crate) struct Shared {
     pub dir: Arc<dyn Dir>,
+    /// The log's secret, which the batch headers of its keyed segments are
+    /// sealed with.
+    pub secret: LogSecret,
     /// The last durable position.
     pub durable: AtomicU64,
     /// The highest sequence number of a segment whose header is durable.
@@ -114,8 +118,9 @@ struct Active {
     /// Whether the segment's header is on disk as it is to stay. Until it
     /// is, it goes out with the first batch, in the same write.
     headed: bool,
-    /// The format of the segment once it is headed. A segment of format 1
-    /// takes no more batches (D294).
+    /// The format of the segment once it is headed. A segment of an
+    /// earlier format than the one that is written takes no more batches
+    /// (D294, DX11316).
     format: Format,
     /// The chain hash its header names for the batch before its first.
     prev_chain_hash: u64,
@@ -196,8 +201,16 @@ pub struct Wal {
     /// of format 1 (D293).
     chain: u64,
     /// The cluster the log belongs to, written into the header of each new
-    /// segment: what its segments of format 2 carry, or 0 (D297).
+    /// segment: what its segments that name one carry, or 0 (D297).
     cluster_id: u64,
+    /// The log's secret, written into the header of each new segment: what
+    /// its keyed segments carry, or, if it has none yet, what the open was
+    /// given (DX11312).
+    secret: LogSecret,
+    /// Whether a segment of the log holds the secret durably. Until one
+    /// does, the next segment's header is written and synced on its own
+    /// before the batch that opens it (DX11314).
+    keyed: bool,
 }
 
 fn corrupt(lsn: Lsn, detail: impl Into<String>) -> LogError {
@@ -244,11 +257,29 @@ fn last_data(file: &dyn File, from: u64, size: u64) -> io::Result<Option<u64>> {
 
 /// Fails if segment `seq`, whose header is zeros as far as `from`, holds
 /// batches: then it was written, and its first sector was lost (D132).
-fn check_headless(file: &dyn File, seq: u64, from: u64) -> Result<(), LogError> {
+///
+/// `secret` is the log's, if a segment before this one holds it. Then this
+/// one, if it was written, is a keyed one too, since the formats of a log
+/// never go back, and only a batch sealed with the secret is one of its
+/// batches: what a record of the torn first write holds is not. If no
+/// segment holds the secret, the format went with the header: batches of
+/// the formats without one are looked for, and of the keyed format by
+/// everything but their seal. No crash leaves that last case behind, because
+/// the first keyed segment of a log gets its header before any batch
+/// (DX11314, DX11315).
+fn check_headless(
+    file: &dyn File,
+    seq: u64,
+    from: u64,
+    secret: Option<LogSecret>,
+) -> Result<(), LogError> {
     let len = file.len()?;
-    // The format went with the header: batches of either are looked for.
+    let seals = match secret {
+        Some(secret) => vec![Seal::new(Format::WRITTEN, secret)],
+        None => Format::ALL.map(Seal::without_secret).to_vec(),
+    };
     if last_data(file, from, len)?.is_some()
-        && batch_after(file, SEG_HEADER as u64, len, Lsn(1), None)?
+        && batch_after(file, SEG_HEADER as u64, len, Lsn(1), &seals)?
     {
         return Err(corrupt(
             Lsn::ZERO,
@@ -271,8 +302,14 @@ fn holds_only_its_header(dir: &dyn Dir, info: SegInfo) -> Result<bool, LogError>
 /// each checked against the one before. The bodies are not read: damage to
 /// them is found when they are read, as in any segment before the last
 /// (D296).
-fn last_chain_of(dir: &dyn Dir, info: SegInfo, until: Lsn) -> Result<u64, LogError> {
-    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, info.format);
+fn last_chain_of(
+    dir: &dyn Dir,
+    info: SegInfo,
+    until: Lsn,
+    secret: LogSecret,
+) -> Result<u64, LogError> {
+    let seal = Seal::new(info.format, secret);
+    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
     let mut chain = info.prev_chain_hash;
@@ -384,8 +421,18 @@ struct End {
 /// Reads the last segment through to its last whole batch, checking that
 /// each batch continues the chain of the one before, from the anchor in the
 /// segment's header on.
-fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End, LogError> {
-    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, info.format);
+///
+/// What lies after the last whole batch is searched for a batch that goes on
+/// from it, under the segment's seal: in a keyed segment, bytes that a
+/// record of the torn batch holds are not one (DX11310).
+fn find_end(
+    dir: &dyn Dir,
+    info: SegInfo,
+    closed: Option<Closed>,
+    secret: LogSecret,
+) -> Result<End, LogError> {
+    let seal = Seal::new(info.format, secret);
+    let mut reader = SegReader::new(dir.open(&segment_name(info.seq))?, seal);
     let mut offset = SEG_HEADER as u64;
     let mut next = info.first;
     let mut chain = info.prev_chain_hash;
@@ -424,7 +471,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
                 let file = reader.file();
                 if !trusted
                     && last_data(file, offset, info.size)?.is_some()
-                    && batch_after(file, offset, info.size, next, Some(info.format))?
+                    && batch_after(file, offset, info.size, next, &[seal])?
                 {
                     return Err(corrupt(
                         next,
@@ -449,7 +496,7 @@ fn find_end(dir: &dyn Dir, info: SegInfo, closed: Option<Closed>) -> Result<End,
                             None => true,
                         };
                         let no_batch = match batch_from {
-                            Some(at) => !batch_after(file, at, info.size, next, Some(info.format))?,
+                            Some(at) => !batch_after(file, at, info.size, next, &[seal])?,
                             None => true,
                         };
                         zeros && no_batch
@@ -490,9 +537,37 @@ impl Wal {
     /// done: the end of the log and the segment prepared after it are taken
     /// as the close left them (D201).
     ///
-    /// A log that zero-rs 0.2 wrote opens as it is, and goes on in format 2
-    /// from its next batch on (D293, D294).
+    /// A log of an earlier format opens as it is, and goes on in the format
+    /// that is written from its next batch on, in a new segment (D293, D294,
+    /// DX11316).
+    ///
+    /// A log this creates has no secret of its own: its batch headers are
+    /// sealed with [`LogSecret::PUBLIC`], which anyone can do. That is
+    /// enough where no client chooses the bytes of a record, as in tests.
+    /// Where one does, create the log with [`Wal::open_with_secret`]
+    /// (DX11313).
     pub fn open(dir: Arc<dyn Dir>, cfg: WalConfig) -> Result<Wal, LogError> {
+        Wal::open_with_secret(dir, cfg, LogSecret::PUBLIC)
+    }
+
+    /// Opens the log in `dir` as [`Wal::open`] does, creating it with
+    /// `secret` if the directory holds none.
+    ///
+    /// The secret is to be 64 bits drawn at random that no client can learn
+    /// or guess; the log draws nothing itself. It is written into the header
+    /// of each segment and every batch header is sealed with it, so that a
+    /// record whose bytes form a batch header is never taken for one of the
+    /// log's batches when a torn tail is told from damage (DX11310).
+    ///
+    /// A log that has a secret keeps it: `secret` is then not used, and may
+    /// be drawn anew at every open. It is used when the log is created, and
+    /// when a log of an earlier format, which has none, starts its first
+    /// segment of this one (DX11312, DX11316).
+    pub fn open_with_secret(
+        dir: Arc<dyn Dir>,
+        cfg: WalConfig,
+        secret: LogSecret,
+    ) -> Result<Wal, LogError> {
         if !(MIN_SEGMENT..=MAX_SEGMENT).contains(&cfg.segment_size) {
             return Err(LogError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -508,8 +583,10 @@ impl Wal {
         seqs.sort_unstable();
 
         let mut valid: Vec<SegInfo> = Vec::new();
-        // The first segment of format 2 and the cluster it names.
+        // The first segment that names a cluster, and the cluster.
         let mut cluster: Option<(u64, u64)> = None;
+        // The first keyed segment, and the secret it carries: the log's.
+        let mut keyed: Option<(u64, LogSecret)> = None;
         let mut blank: Vec<u64> = Vec::new();
         // Segments a close in order found prepared and unwritten, and how
         // much of their headers was read: they are read through only if the
@@ -534,7 +611,7 @@ impl Wal {
                 if closed.is_some_and(|c| c.left_unwritten(seq)) {
                     unread.push((seq, got as u64));
                 } else {
-                    check_headless(&*file, seq, got as u64)?;
+                    check_headless(&*file, seq, got as u64, keyed.map(|(_, s)| s))?;
                 }
                 true
             } else {
@@ -592,14 +669,14 @@ impl Wal {
                     ));
                 }
                 if header.first <= prev.first {
-                    // The first append after zero-rs 0.2 starts a segment of
-                    // format 2 even when the last segment, of format 1,
-                    // holds no batch; then both start at the same position,
-                    // and the older one holds nothing but its header
-                    // (D294).
+                    // A segment that holds nothing but its header is
+                    // followed by one that starts at the same position: when
+                    // the first append to a log of an earlier format starts
+                    // a segment of this one (D294), and when the batch does
+                    // not fit in what is left of a segment that was made
+                    // smaller (DX11317).
                     let after_empty = header.first == prev.first
-                        && prev.format == Format::V1
-                        && header.format == Format::V2
+                        && prev.format <= header.format
                         && holds_only_its_header(&*dir, *prev)?;
                     if !after_empty {
                         return Err(corrupt(
@@ -608,31 +685,47 @@ impl Wal {
                         ));
                     }
                 }
-                // Format 2 only ever follows format 1, and then it has no
-                // chain hash to name for the segment before (D293).
-                match (prev.format, header.format) {
-                    (Format::V2, Format::V1) => {
-                        return Err(corrupt(
-                            header.first,
-                            format!(
-                                "segment {seq} is of format 1 and follows segment {}, of format 2",
-                                prev.seq
-                            ),
-                        ));
-                    }
-                    (Format::V1, Format::V2) if header.prev_chain_hash != 0 => {
-                        return Err(corrupt(
-                            header.first,
-                            format!(
-                                "segment {seq} names a chain hash for segment {}, of format 1",
-                                prev.seq
-                            ),
-                        ));
-                    }
-                    _ => {}
+                // The formats of a log never go back, and a segment after
+                // one without a chain has no chain hash to name for it
+                // (D293).
+                if header.format < prev.format {
+                    return Err(corrupt(
+                        header.first,
+                        format!(
+                            "segment {seq} is of format {} and follows segment {}, of format {}",
+                            header.format.number(),
+                            prev.seq,
+                            prev.format.number()
+                        ),
+                    ));
+                }
+                if !prev.format.chained() && header.prev_chain_hash != 0 {
+                    return Err(corrupt(
+                        header.first,
+                        format!(
+                            "segment {seq} names a chain hash for segment {}, of format {}",
+                            prev.seq,
+                            prev.format.number()
+                        ),
+                    ));
                 }
             }
-            if header.format == Format::V2 {
+            if header.format.keyed() {
+                match keyed {
+                    None => keyed = Some((seq, header.secret)),
+                    // Not shown: the secret is in no message (DX11313).
+                    Some((other, secret)) if secret != header.secret => {
+                        return Err(corrupt(
+                            header.first,
+                            format!(
+                                "segment {seq} does not carry the secret that segment {other} carries"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            if header.format.chained() {
                 if header.first == Lsn(1) && header.prev_chain_hash != 0 {
                     return Err(corrupt(
                         header.first,
@@ -668,12 +761,13 @@ impl Wal {
         // from its chain. Segments of format 1 carry no chain, but where they
         // end is checked all the same (D481). The links between older
         // segments are checked when they are read (D296).
+        // The secret the log has, or the one it will get with its first
+        // keyed segment.
+        let on_disk = keyed.map(|(_, s)| s);
+        let secret = on_disk.unwrap_or(secret);
         if let [.., prev, last] = valid.as_slice() {
-            let chain = last_chain_of(&*dir, *prev, last.first)?;
-            if prev.format == Format::V2
-                && last.format == Format::V2
-                && chain != last.prev_chain_hash
-            {
+            let chain = last_chain_of(&*dir, *prev, last.first, secret)?;
+            if prev.format.chained() && last.format.chained() && chain != last.prev_chain_hash {
                 return Err(corrupt(
                     last.first,
                     format!(
@@ -685,7 +779,7 @@ impl Wal {
         }
 
         let end = match valid.last() {
-            Some(info) => Some(find_end(&*dir, *info, closed)?),
+            Some(info) => Some(find_end(&*dir, *info, closed, secret)?),
             None => None,
         };
         // A log closed in order before anything was appended to it: its
@@ -697,7 +791,7 @@ impl Wal {
         let trusted = empty || end.as_ref().is_some_and(|e| e.trusted);
         if !trusted {
             for (seq, from) in &unread {
-                check_headless(&*dir.open(&segment_name(*seq))?, *seq, *from)?;
+                check_headless(&*dir.open(&segment_name(*seq))?, *seq, *from, on_disk)?;
             }
         }
         // The segment after the one to be written next.
@@ -722,8 +816,9 @@ impl Wal {
         }
 
         // The last segment, the last record and the chain hash of the last
-        // batch. A last segment of format 1 takes no more batches: the next
-        // append starts a segment of format 2 (D294).
+        // batch. A last segment of an earlier format takes no more batches:
+        // the next append starts a segment of the format that is written
+        // (D294, DX11316).
         let (active, last, chain, found) = match (valid.last().copied(), end) {
             (Some(info), Some(end)) => {
                 let mut file = end.file;
@@ -751,18 +846,41 @@ impl Wal {
                 (active, Lsn(end.next.0 - 1), end.chain, true)
             }
             _ => {
-                let file = match kept_first {
+                let mut file = match kept_first {
                     Some(file) => file,
                     None => {
                         wait(dir.begin_prepare(&segment_name(1), cfg.segment_size))?;
                         dir.open(&segment_name(1))?
                     }
                 };
+                // The log's first segment gets its header now, on its own,
+                // and with it the log gets its secret: no write that holds
+                // a record goes out before the secret is durable. Were the
+                // header to go out with the first batch only, as the header
+                // of a later segment does, a crash could leave the batch's
+                // later sectors without its first, and what the records
+                // hold could not be told from batches with the secret gone
+                // (DX11314). The first append writes the header again with
+                // its batch, the same bytes in one write from the start of
+                // the segment, as D402 has it.
+                let mut head = Vec::with_capacity(SEG_HEADER);
+                SegHeader {
+                    format: Format::WRITTEN,
+                    seq: 1,
+                    first: Lsn(1),
+                    size: cfg.segment_size,
+                    cluster_id: 0,
+                    prev_chain_hash: 0,
+                    secret,
+                }
+                .encode(&mut head);
+                file.write_at(0, &head)?;
+                file.sync()?;
                 valid.push(SegInfo {
                     seq: 1,
                     first: Lsn(1),
                     size: cfg.segment_size,
-                    format: Format::V2,
+                    format: Format::WRITTEN,
                     prev_chain_hash: 0,
                 });
                 let align = pad_align(&*file);
@@ -773,7 +891,7 @@ impl Wal {
                     first: Lsn(1),
                     offset: SEG_HEADER as u64,
                     headed: false,
-                    format: Format::V2,
+                    format: Format::WRITTEN,
                     prev_chain_hash: 0,
                     align,
                 };
@@ -789,10 +907,12 @@ impl Wal {
 
         let shared = Arc::new(Shared {
             dir,
+            secret,
             durable: AtomicU64::new(last.0),
-            // The header of a segment found on disk is durable, whether or
+            // The header of a segment found on disk is durable, and so is
+            // the one a new log's first segment was just given, whether or
             // not the first append writes it again.
-            headed: AtomicU64::new(if found { active.seq } else { 0 }),
+            headed: AtomicU64::new(active.seq),
             segments: Mutex::new(valid),
         });
         let mut wal = Wal {
@@ -807,6 +927,9 @@ impl Wal {
             closed: false,
             chain,
             cluster_id: cluster.map_or(0, |(_, id)| id),
+            secret,
+            // A new log's first segment has just been given it.
+            keyed: on_disk.is_some() || !found,
         };
         if matches!(wal.spare, Spare::None) {
             wal.prepare_spare();
@@ -900,14 +1023,26 @@ impl Wal {
             return Ok(());
         };
         let seq = self.active.seq + 1;
-        let file = self.shared.dir.open(&segment_name(seq))?;
+        let mut file = self.shared.dir.open(&segment_name(seq))?;
+        if !self.keyed {
+            // The log's first keyed segment: every segment before it is of
+            // an earlier format, so none holds the secret. Its header goes
+            // out on its own first, and is synced, so that the secret is
+            // durable before any record is written under it, as in a new
+            // log (DX11314). This waits for the sync, once in the life of a
+            // log that an earlier version wrote. The batch then goes out
+            // with the same header, as in every roll.
+            file.write_at(0, &rolling.buf[..SEG_HEADER])?;
+            file.sync()?;
+            self.keyed = true;
+        }
         let first = self.last.next();
         let size = self.cfg.segment_size;
         self.shared.segments().push(SegInfo {
             seq,
             first,
             size,
-            format: Format::V2,
+            format: Format::WRITTEN,
             prev_chain_hash: self.chain,
         });
         let align = pad_align(&*file);
@@ -918,7 +1053,7 @@ impl Wal {
             first,
             offset: SEG_HEADER as u64,
             headed: false,
-            format: Format::V2,
+            format: Format::WRITTEN,
             prev_chain_hash: self.chain,
             align,
         };
@@ -967,23 +1102,25 @@ impl Wal {
         let last = Lsn(after - 1);
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
-        // A segment of format 1 takes no more batches (D294). Nor does
-        // one whose batches end off the alignment the log pads to, as one
-        // written before the log padded them: the next batch would go into
-        // the sector the last one ends in (D402).
-        if self.active.format == Format::V1
+        // A segment of an earlier format takes no more batches (D294,
+        // DX11316). Nor does one whose batches end off the alignment the
+        // log pads to, as one written before the log padded them: the next
+        // batch would go into the sector the last one ends in (D402).
+        let seal = Seal::new(Format::WRITTEN, self.secret);
+        if self.active.format != Format::WRITTEN
             || self.active.offset + frame > self.active.size
             || (self.active.headed && !self.active.offset.is_multiple_of(self.active.align))
         {
             // The batch opens the next segment, whose header goes out with
             // it in the same write.
             SegHeader {
-                format: Format::V2,
+                format: Format::WRITTEN,
                 seq: self.active.seq + 1,
                 first,
                 size: self.cfg.segment_size,
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.chain,
+                secret: self.secret,
             }
             .encode(&mut buf);
             // Padded as this segment's batches are: the next one is in the
@@ -991,7 +1128,15 @@ impl Wal {
             // this one would open the segment after it.
             let end = SEG_HEADER as u64 + frame;
             let pad = padding(end, self.active.align, self.cfg.segment_size);
-            let chain = encode_frame(&mut buf, first, view, self.chain, records, pad as usize);
+            let chain = encode_frame(
+                &mut buf,
+                seal,
+                first,
+                view,
+                self.chain,
+                records,
+                pad as usize,
+            );
             self.in_flight = Some(InFlight {
                 last,
                 end: end + pad,
@@ -1014,19 +1159,28 @@ impl Wal {
         } else {
             // The header goes out with the first batch, in the same write.
             SegHeader {
-                format: self.active.format,
+                format: Format::WRITTEN,
                 seq: self.active.seq,
                 first: self.active.first,
                 size: self.active.size,
                 cluster_id: self.cluster_id,
                 prev_chain_hash: self.active.prev_chain_hash,
+                secret: self.secret,
             }
             .encode(&mut buf);
             0
         };
         let end = self.active.offset + frame;
         let pad = padding(end, self.active.align, self.active.size);
-        let chain = encode_frame(&mut buf, first, view, self.chain, records, pad as usize);
+        let chain = encode_frame(
+            &mut buf,
+            seal,
+            first,
+            view,
+            self.chain,
+            records,
+            pad as usize,
+        );
         if let Err(e) = self.active.file.begin_write_sync(at, buf) {
             self.stopped = true;
             return Err(LogError::Io(e));

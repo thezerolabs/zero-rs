@@ -5,6 +5,7 @@
 //! The tests find batches in the segment files by the format the crate
 //! documents, and damage them there.
 
+use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{SimClock, SimDisk};
@@ -120,7 +121,7 @@ fn segments(disk: &SimDisk) -> Vec<String> {
         .unwrap()
         .into_iter()
         .filter(|n| n.ends_with(".seg"))
-        .filter(|n| disk.read_file("wal", n).unwrap()[..8] == *b"ZRWAL\0\0\x02")
+        .filter(|n| disk.read_file("wal", n).unwrap()[..8] == *b"ZRWAL\0\0\x03")
         .collect();
     names.sort();
     names
@@ -139,7 +140,7 @@ fn headers(disk: &SimDisk) -> Vec<Header> {
     for file in segments(disk) {
         let bytes = disk.read_file("wal", &file).unwrap();
         let mut at = 64;
-        while at + 48 <= bytes.len() && bytes[at..at + 4] == *b"ZRB2" {
+        while at + 48 <= bytes.len() && bytes[at..at + 4] == *b"ZRB3" {
             found.push(Header {
                 file: file.clone(),
                 at,
@@ -161,14 +162,24 @@ fn set(disk: &SimDisk, file: &str, at: usize, new: &[u8]) {
     }
 }
 
-/// Rewrites a batch header with `change` made to it, and a checksum that
+/// The seal of a batch header of format 3 in `segment`: the low 32 bits of
+/// the SipHash-2-4 of the header's first 44 bytes, under the secret the
+/// segment's header carries followed by `ZRB3seal`.
+fn seal(segment: &[u8], header: &[u8]) -> u32 {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&segment[48..56]);
+    key[8..].copy_from_slice(b"ZRB3seal");
+    siphash24(&key, &header[..44]) as u32
+}
+
+/// Rewrites a batch header with `change` made to it, and a seal that
 /// passes.
 fn rewrite_batch(disk: &SimDisk, h: &Header, change: impl FnOnce(&mut [u8])) {
     let bytes = disk.read_file("wal", &h.file).unwrap();
     let mut header = bytes[h.at..h.at + 48].to_vec();
     change(&mut header[..]);
-    let crc = crc32c(&header[..44]);
-    header[44..48].copy_from_slice(&crc.to_le_bytes());
+    let seal = seal(&bytes, &header);
+    header[44..48].copy_from_slice(&seal.to_le_bytes());
     set(disk, &h.file, h.at, &header);
 }
 

@@ -8,17 +8,19 @@
 //! not.
 //!
 //! The segment format, through the decoders that the log's `fuzzing`
-//! feature opens to this crate (D469): segment and batch headers must
-//! read as the format documents them, a segment header damaged in up to
-//! four bytes in a row must be refused, as its CRC-32C always shows such
-//! damage, and a batch the log writes must read back. A batch header that a
-//! crash tore, at a sector boundary or inside the header, must be taken for
-//! a torn write and never for damage, under the conditions the format
-//! gives for it.
+//! feature opens to this crate (D469): segment and batch headers of each of
+//! the three formats must read as the format documents them, a segment
+//! header damaged in up to four bytes in a row must be refused, as its
+//! CRC-32C always shows such damage, and a batch the log writes must read
+//! back. A batch header of format 3 must be one under the secret it was
+//! sealed with and under no secret that seals it otherwise, and a header of
+//! one format is never one of another. A batch header that a crash tore, at
+//! a sector boundary or inside the header, must be taken for a torn write
+//! and never for damage, under the conditions the format gives for it.
 //!
 //! Whole logs on a simulated disk: logs written through the log and then
-//! damaged, and logs whose files are built from the input, with sound
-//! checksums around whatever fields it chooses. A log that opens must read
+//! damaged, and logs whose files are built from the input, of any of the
+//! formats, with sound checksums around whatever fields it chooses. A log that opens must read
 //! back as consecutive positions from its first to its last, through
 //! replay and through its readers, take an append at the next position,
 //! and open again with the append in it. When nothing done to the files
@@ -27,12 +29,13 @@
 //! read back whole. Superblocks are built, opened, written and opened again
 //! the same way.
 
+use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::record::{RecordView, RecordWriter};
 use zr_core::{IdemKey, Log, LogError, Lsn, Records, Timestamp};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_wal::fuzzing::{self, FramePeek, SegmentHeader};
-use zr_wal::{Superblock, SuperblockState, Wal, WalConfig};
+use zr_wal::{LogSecret, Superblock, SuperblockState, Wal, WalConfig};
 
 use crate::input::{Input, Script};
 use crate::work::{Linear, counted};
@@ -58,8 +61,19 @@ const MAX_FILE: u64 = 16 << 10;
 /// The unit in which the disk tears a write.
 const SECTOR: u64 = 512;
 
-const SEGMENT_MAGIC: [[u8; 8]; 2] = [*b"ZRWAL\0\0\x01", *b"ZRWAL\0\0\x02"];
-const FRAME_MAGIC: [[u8; 4]; 2] = [*b"ZRB1", *b"ZRB2"];
+/// The magic of a segment header and of a batch header, for each format
+/// from the first.
+const SEGMENT_MAGIC: [[u8; 8]; 3] = [*b"ZRWAL\0\0\x01", *b"ZRWAL\0\0\x02", *b"ZRWAL\0\0\x03"];
+const FRAME_MAGIC: [[u8; 4]; 3] = [*b"ZRB1", *b"ZRB2", *b"ZRB3"];
+
+/// The second half of the key that the batch headers of format 3 are sealed
+/// under; the first half is the log's secret.
+const SEAL_KEY: [u8; 8] = *b"ZRB3seal";
+
+/// The secret the logs here are created with. Any would do: the input can
+/// read none of it, and it writes the segments it builds under whichever
+/// secret it likes.
+const SECRET: u64 = 0x0b5e_55ed_5ec2_e700;
 const CLOSED_MAGIC: [u8; 8] = *b"ZRWALC\0\x01";
 const SUPERBLOCK_MAGIC: [u8; 8] = *b"ZRSUP\0\0\x01";
 
@@ -92,6 +106,38 @@ fn seal(b: &mut [u8]) {
     let at = b.len() - 4;
     let crc = crc32c(&b[..at]);
     b[at..].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// The number of a format, 1, 2 or 3, as the input chooses.
+fn format(input: &mut Input<'_>) -> u8 {
+    1 + input.byte() % 3
+}
+
+/// Where the magics of the format numbered `format` are.
+fn magic_of(format: u8) -> usize {
+    usize::from(format - 1)
+}
+
+/// What the last four bytes of a batch header hold for the bytes before
+/// them, `covered`: their CRC-32C in formats 1 and 2, and in format 3 the
+/// low 32 bits of their SipHash-2-4 under the log's secret followed by
+/// [`SEAL_KEY`].
+fn frame_check(covered: &[u8], format: u8, secret: u64) -> u32 {
+    if format < 3 {
+        return crc32c(covered);
+    }
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&secret.to_le_bytes());
+    key[8..].copy_from_slice(&SEAL_KEY);
+    siphash24(&key, covered) as u32
+}
+
+/// Writes into the last four bytes of the batch header `h` what
+/// [`frame_check`] gives for the bytes before them.
+fn seal_frame(h: &mut [u8], format: u8, secret: u64) {
+    let at = h.len() - 4;
+    let check = frame_check(&h[..at], format, secret);
+    h[at..].copy_from_slice(&check.to_le_bytes());
 }
 
 // Records.
@@ -185,14 +231,25 @@ fn record_value(input: &mut Input<'_>) {
 
 fn encode_segment_header(h: &SegmentHeader) -> Vec<u8> {
     let mut b = vec![0u8; fuzzing::SEGMENT_HEADER];
-    b[..8].copy_from_slice(&SEGMENT_MAGIC[usize::from(h.v2)]);
+    b[..8].copy_from_slice(&SEGMENT_MAGIC[magic_of(h.format)]);
     b[8..16].copy_from_slice(&h.seq.to_le_bytes());
     b[16..24].copy_from_slice(&h.first.to_le_bytes());
     b[24..32].copy_from_slice(&h.size.to_le_bytes());
     b[32..40].copy_from_slice(&h.cluster_id.to_le_bytes());
     b[40..48].copy_from_slice(&h.prev_chain_hash.to_le_bytes());
+    b[48..56].copy_from_slice(&h.secret.to_le_bytes());
     seal(&mut b);
     b
+}
+
+/// Where the bytes of a segment header that the format numbered `format`
+/// gives no meaning start: they end at 60, where the header's checksum is.
+fn free_from(format: u8) -> usize {
+    match format {
+        1 => 32,
+        2 => 48,
+        _ => 56,
+    }
 }
 
 fn segment_header(input: &mut Input<'_>) {
@@ -200,17 +257,18 @@ fn segment_header(input: &mut Input<'_>) {
         segment_header_bytes(input.rest());
         return;
     }
-    let v2 = input.bool();
+    let format = format(input);
     let header = SegmentHeader {
-        v2,
+        format,
         seq: input.u64(),
         first: input.u64(),
         size: input.u64(),
-        cluster_id: if v2 { input.u64() } else { 0 },
-        prev_chain_hash: if v2 { input.u64() } else { 0 },
+        cluster_id: if format >= 2 { input.u64() } else { 0 },
+        prev_chain_hash: if format >= 2 { input.u64() } else { 0 },
+        secret: if format >= 3 { input.u64() } else { 0 },
     };
     let mut b = encode_segment_header(&header);
-    if !v2 {
+    if format == 1 {
         // Format 1 pads its header, and reads nothing there.
         let pad = input.take(28);
         b[32..32 + pad.len()].copy_from_slice(pad);
@@ -219,6 +277,20 @@ fn segment_header(input: &mut Input<'_>) {
     let (read, _) = fuzzing::segment_header(&b).expect("a segment header built here reads back");
     assert_eq!(read, header);
     segment_header_bytes(&b);
+    if format >= 2 {
+        // A byte the format gives no meaning is one this version does not
+        // know the meaning of: set, the header is refused, sound as its
+        // checksum is.
+        let free = free_from(format);
+        let mut lie = b.clone();
+        let at = free + input.below(60 - free);
+        lie[at] = input.byte() | 1;
+        seal(&mut lie);
+        assert!(
+            fuzzing::segment_header(&lie).is_none(),
+            "a segment header of format {format} with a byte set that has no meaning reads"
+        );
+    }
     // Damage to up to four bytes in a row is never missed by a CRC-32C.
     let at = input.below(fuzzing::SEGMENT_HEADER - 3);
     let mask = input.u32().to_le_bytes();
@@ -238,7 +310,7 @@ fn segment_header_bytes(b: &[u8]) {
         return;
     };
     assert_eq!(encoded.len(), fuzzing::SEGMENT_HEADER);
-    if header.v2 {
+    if header.format >= 2 {
         assert_eq!(
             encoded,
             b[..fuzzing::SEGMENT_HEADER],
@@ -247,6 +319,9 @@ fn segment_header_bytes(b: &[u8]) {
     } else {
         assert_eq!(encoded[..32], b[..32], "one header, two encodings");
         assert_eq!((header.cluster_id, header.prev_chain_hash), (0, 0));
+    }
+    if header.format < 3 {
+        assert_eq!(header.secret, 0, "a secret before format 3");
     }
     assert_eq!(
         fuzzing::segment_header(&encoded),
@@ -257,29 +332,33 @@ fn segment_header_bytes(b: &[u8]) {
 // Batch headers and bodies.
 
 fn batch_header(input: &mut Input<'_>) {
-    let v2 = input.bool();
+    let format = format(input);
+    let secret = if format >= 3 { input.u64() } else { 0 };
     let offset = input.u64() % fuzzing::MAX_SEGMENT;
-    let len = fuzzing::frame_header_len(v2);
+    let len = fuzzing::frame_header_len(format);
     let mut h = input.take(len).to_vec();
     h.resize(len, 0);
-    if let FramePeek::Bad(_) = peek(&h, v2) {
-        check_torn(&h, offset, v2);
+    if let FramePeek::Bad(_) = peek(&h, format, secret) {
+        check_torn(&h, offset, format);
     }
 }
 
-/// What the log makes of `h` as a batch header, checked against the layout
+/// What the log makes of `h` as a batch header of the format numbered
+/// `format`, in a log whose secret is `secret`, checked against the layout
 /// the format documents.
-fn peek(h: &[u8], v2: bool) -> FramePeek {
+fn peek(h: &[u8], format: u8, secret: u64) -> FramePeek {
     let len = h.len();
-    let sound =
-        h[..4] == FRAME_MAGIC[usize::from(v2)] && crc32c(&h[..len - 4]) == u32_at(h, len - 4);
-    // The high half of the flags of format 2 is the length of the padding
-    // after the body; the low half has no meaning yet, and must be zero.
-    let flags = if v2 { u32_at(h, 40) } else { 0 };
+    let chained = format >= 2;
+    let sound = h[..4] == FRAME_MAGIC[magic_of(format)]
+        && frame_check(&h[..len - 4], format, secret) == u32_at(h, len - 4);
+    // The high half of the flags of formats 2 and 3 is the length of the
+    // padding after the body; the low half has no meaning yet, and must be
+    // zero.
+    let flags = if chained { u32_at(h, 40) } else { 0 };
     let unknown = flags & 0xffff;
     // No batch runs past the last position there is.
     let fits = u64_at(h, 8).checked_add(u64::from(u32_at(h, 4))).is_some();
-    let peeked = fuzzing::peek_frame(h, v2);
+    let peeked = fuzzing::peek_frame(h, format, secret);
     match &peeked {
         FramePeek::End => assert!(
             h.iter().all(|b| *b == 0),
@@ -306,7 +385,7 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
                 sound && *count != 0 && unknown == 0 && fits,
                 "a batch header taken that breaks the rules"
             );
-            let fields = if v2 {
+            let fields = if chained {
                 (
                     u64_at(h, 8),
                     u32_at(h, 4),
@@ -339,8 +418,8 @@ fn peek(h: &[u8], v2: bool) -> FramePeek {
 /// What the log makes of `h`, found at `offset` where a batch header should
 /// be, as a header a crash may have torn, checked against the conditions
 /// the format gives.
-fn check_torn(h: &[u8], offset: u64, v2: bool) -> Option<(Option<u64>, Option<u64>)> {
-    let torn = fuzzing::torn_header(h, offset, v2);
+fn check_torn(h: &[u8], offset: u64, format: u8) -> Option<(Option<u64>, Option<u64>)> {
+    let torn = fuzzing::torn_header(h, offset, format);
     if let Some((zeros_from, batch_from)) = torn {
         let body_at = offset + h.len() as u64;
         assert!(
@@ -372,21 +451,23 @@ fn frame_v1(first: u64, records: &[&[u8]]) -> Vec<u8> {
 }
 
 fn batch(input: &mut Input<'_>) {
-    let v2 = input.bool();
+    let format = format(input);
+    let chained = format >= 2;
+    let secret = if format >= 3 { input.u64() } else { 0 };
     // Positions stay as far below the largest as the log's do.
     let first = input.u64() >> 1;
-    let view = if v2 { input.u64() } else { 0 };
-    let parent = if v2 { input.u64() } else { 0 };
+    let view = if chained { input.u64() } else { 0 };
+    let parent = if chained { input.u64() } else { 0 };
     // Zeros after the body, as a log written past the page cache leaves to
     // end the batch on the device's alignment.
-    let pad = if v2 { input.u16() } else { 0 };
+    let pad = if chained { input.u16() } else { 0 };
     let records: Vec<&[u8]> = (0..1 + input.byte() % 4).map(|_| input.piece()).collect();
-    let (frame, hash) = if v2 {
-        fuzzing::encode_frame(first, view, parent, &records, pad)
+    let (frame, hash) = if chained {
+        fuzzing::encode_frame(format, secret, first, view, parent, &records, pad)
     } else {
         (frame_v1(first, &records), 0)
     };
-    let (header, rest) = frame.split_at(fuzzing::frame_header_len(v2));
+    let (header, rest) = frame.split_at(fuzzing::frame_header_len(format));
     let FramePeek::Header {
         first: at,
         count,
@@ -395,7 +476,7 @@ fn batch(input: &mut Input<'_>) {
         body_len,
         body_crc,
         pad: padded,
-    } = peek(header, v2)
+    } = peek(header, format, secret)
     else {
         panic!("a batch header written as the format says does not read");
     };
@@ -406,7 +487,7 @@ fn batch(input: &mut Input<'_>) {
     let (body, padding) = rest.split_at(rest.len() - usize::from(pad));
     assert!(padding.iter().all(|b| *b == 0), "padding that is not zeros");
     assert_eq!((body_len as usize, body_crc), (body.len(), crc32c(body)));
-    if v2 {
+    if chained {
         assert_eq!(hash, batch_chain_hash(parent, view, first, count, body_crc));
     }
     assert!(
@@ -422,17 +503,35 @@ fn batch(input: &mut Input<'_>) {
     for (i, ((lsn, record), written)) in read.iter().zip(&records).enumerate() {
         assert_eq!((*lsn, record.as_slice()), (first + i as u64, *written));
     }
-    tear(input, header, body_len, v2);
+    if chained {
+        // Formats 2 and 3 lay their batch headers out alike, and neither
+        // takes a header of the other for its own, whatever the secret.
+        assert!(
+            matches!(
+                fuzzing::peek_frame(header, 5 - format, secret),
+                FramePeek::Bad(_)
+            ),
+            "a batch header of format {format} read as one of format {}",
+            5 - format
+        );
+    }
+    if format >= 3 {
+        // Under another secret the header is one only if that secret seals
+        // it alike, which `peek` works out for itself.
+        let other = secret ^ 1 << (input.byte() % 64);
+        peek(header, format, other);
+    }
+    tear(input, header, body_len, format, secret);
 }
 
 /// Tears `header`, of a batch whose body is `body_len` bytes long, as a
 /// crash can, and checks that the log takes what is left for a torn write.
-fn tear(input: &mut Input<'_>, header: &[u8], body_len: u32, v2: bool) {
+fn tear(input: &mut Input<'_>, header: &[u8], body_len: u32, format: u8, secret: u64) {
     let len = header.len();
     let offset = input.u64() % fuzzing::MAX_SEGMENT;
     // How far into the header the next sector starts.
     let split = (SECTOR - offset % SECTOR) as usize;
-    let length_at = if v2 { 32 } else { 16 };
+    let length_at = if format >= 2 { 32 } else { 16 };
     let body_at = offset + len as u64;
     let whole = body_at + u64::from(body_len);
     let mut torn = header.to_vec();
@@ -455,10 +554,13 @@ fn tear(input: &mut Input<'_>, header: &[u8], body_len: u32, v2: bool) {
         _ => return,
     };
     // Zeros where there were zeros already change nothing.
-    if !matches!(fuzzing::peek_frame(&torn, v2), FramePeek::Bad(_)) {
+    if !matches!(
+        fuzzing::peek_frame(&torn, format, secret),
+        FramePeek::Bad(_)
+    ) {
         return;
     }
-    let Some(found) = check_torn(&torn, offset, v2) else {
+    let Some(found) = check_torn(&torn, offset, format) else {
         panic!("a batch header torn by a crash at {offset} is taken for damage");
     };
     if let Some(zeros_from) = zeros_from {
@@ -672,12 +774,15 @@ fn superblock(input: &mut Input<'_>) {
 
 // Whole logs.
 
+/// Opens the log on `disk`, to be created with [`SECRET`] if there is none
+/// and to go on under it if no segment there carries a secret yet.
 fn open(disk: &SimDisk) -> Result<Wal, LogError> {
-    Wal::open(
+    Wal::open_with_secret(
         disk.dir("wal"),
         WalConfig {
             segment_size: SEGMENT,
         },
+        LogSecret::new(SECRET),
     )
 }
 
@@ -846,10 +951,10 @@ fn damage(disk: &SimDisk, input: &mut Input<'_>) -> bool {
     }
 }
 
-/// A log whose files are built from the input: segments of either format
-/// with their batches, sound or not as the input says, what follows the
-/// batches, a segment prepared after the last, and the file a close in
-/// order leaves.
+/// A log whose files are built from the input: segments of any of the
+/// formats with their batches, sound or not as the input says, under the
+/// secret the log is opened with or another, what follows the batches, a
+/// segment prepared after the last, and the file a close in order leaves.
 fn built_log(input: &mut Input<'_>, given: usize) {
     let clock = SimClock::new(0);
     let disk = SimDisk::new(0, clock.clone());
@@ -858,13 +963,15 @@ fn built_log(input: &mut Input<'_>, given: usize) {
     let mut next = 1u64;
     let mut chain = 0u64;
     let mut cluster = 0u64;
+    let mut secret = SECRET;
     // Where the last segment ends, for a close that says so.
     let mut end = None;
     for _ in 0..input.byte() % 5 {
+        let format = format(input);
+        let chained = format >= 2;
         let how = input.byte();
-        let v2 = how & 1 == 0;
         let header = SegmentHeader {
-            v2,
+            format,
             seq: if how & 2 != 0 {
                 u64::from(input.u16())
             } else {
@@ -876,26 +983,34 @@ fn built_log(input: &mut Input<'_>, given: usize) {
             } else {
                 SEGMENT
             },
-            cluster_id: match (v2, how & 16 != 0) {
+            cluster_id: match (chained, how & 16 != 0) {
                 (false, _) => 0,
                 (true, true) => input.u64(),
                 (true, false) => cluster,
             },
-            prev_chain_hash: match (v2, how & 32 != 0) {
+            prev_chain_hash: match (chained, how & 32 != 0) {
                 (false, _) => 0,
                 (true, true) => input.u64(),
                 (true, false) => chain,
             },
+            secret: match (format >= 3, how & 1 != 0) {
+                (false, _) => 0,
+                (true, true) => input.u64(),
+                (true, false) => secret,
+            },
         };
-        if v2 {
+        if chained {
             cluster = header.cluster_id;
+        }
+        if format >= 3 {
+            secret = header.secret;
         }
         next = header.first;
         chain = header.prev_chain_hash;
         let room = header.size.min(MAX_FILE) as usize;
         let mut bytes = encode_segment_header(&header);
         for _ in 0..input.byte() % 6 {
-            let (frame, hash, count) = built_frame(input, v2, next, chain);
+            let (frame, hash, count) = built_frame(input, format, secret, next, chain);
             if bytes.len() + frame.len() > room {
                 break;
             }
@@ -963,15 +1078,28 @@ fn closed(seq: u64, tail: u64, last: u64, spare: u64) -> Vec<u8> {
     b
 }
 
-/// A batch built from the input, which goes at `first` after the batch
-/// whose chain hash is `parent` unless the input says otherwise, and whose
-/// fields are sound unless it says otherwise. Gives its bytes, its chain
-/// hash and the number of records its header claims.
-fn built_frame(input: &mut Input<'_>, v2: bool, first: u64, parent: u64) -> (Vec<u8>, u64, u32) {
+/// A batch of the format numbered `format` built from the input, which goes
+/// at `first` after the batch whose chain hash is `parent` unless the input
+/// says otherwise, whose fields are sound unless it says otherwise, and
+/// whose header is sealed, in format 3, under `secret` unless it says
+/// otherwise. Gives its bytes, its chain hash and the number of records its
+/// header claims.
+fn built_frame(
+    input: &mut Input<'_>,
+    format: u8,
+    secret: u64,
+    first: u64,
+    parent: u64,
+) -> (Vec<u8>, u64, u32) {
+    let chained = format >= 2;
     let how = input.byte();
     let first = if how & 1 != 0 { input.u64() } else { first };
     let parent = if how & 2 != 0 { input.u64() } else { parent };
-    let view = if v2 && how & 4 != 0 { input.u64() } else { 0 };
+    let view = if chained && how & 4 != 0 {
+        input.u64()
+    } else {
+        0
+    };
     let mut body = Vec::new();
     let records = records(input, 300);
     for record in &records {
@@ -990,17 +1118,23 @@ fn built_frame(input: &mut Input<'_>, v2: bool, first: u64, parent: u64) -> (Vec
     };
     // A body that fails its checksum.
     let body_crc = crc32c(&body) ^ u32::from(how & 32 != 0);
-    let flags = if v2 && how & 64 != 0 {
+    let flags = if chained && how & 64 != 0 {
         u32::from(input.byte())
     } else {
         0
     };
-    let len = fuzzing::frame_header_len(v2);
+    // A header sealed under a secret that is not the log's.
+    let secret = if format >= 3 && how & 128 != 0 {
+        input.u64()
+    } else {
+        secret
+    };
+    let len = fuzzing::frame_header_len(format);
     let mut out = vec![0u8; len];
-    out[..4].copy_from_slice(&FRAME_MAGIC[usize::from(v2)]);
+    out[..4].copy_from_slice(&FRAME_MAGIC[magic_of(format)]);
     out[4..8].copy_from_slice(&count.to_le_bytes());
     out[8..16].copy_from_slice(&first.to_le_bytes());
-    if v2 {
+    if chained {
         out[16..24].copy_from_slice(&view.to_le_bytes());
         out[24..32].copy_from_slice(&parent.to_le_bytes());
         out[32..36].copy_from_slice(&body_len.to_le_bytes());
@@ -1010,9 +1144,9 @@ fn built_frame(input: &mut Input<'_>, v2: bool, first: u64, parent: u64) -> (Vec
         out[16..20].copy_from_slice(&body_len.to_le_bytes());
         out[20..24].copy_from_slice(&body_crc.to_le_bytes());
     }
-    seal(&mut out);
+    seal_frame(&mut out, format, secret);
     out.extend_from_slice(&body);
-    let hash = if v2 {
+    let hash = if chained {
         batch_chain_hash(parent, view, first, count, body_crc)
     } else {
         0
@@ -1333,16 +1467,40 @@ fn record_seeds(seeds: &mut Vec<Vec<u8>>) {
     );
 }
 
+/// The start of the script of a batch of the format numbered `format`: the
+/// format and, where it has one, the secret.
+fn batch_script(format: u8) -> Script {
+    let mut s = Script::new();
+    s.byte(4).byte(format - 1);
+    if format >= 3 {
+        s.u64(SECRET);
+    }
+    s
+}
+
+/// The end of the script of a batch: which bit of the secret is turned for
+/// a second reading of the header, where the format has a secret, then the
+/// offset the header is torn at and `how`.
+fn torn_script(s: &mut Script, format: u8, offset: u64, how: &[u8]) -> Vec<u8> {
+    if format >= 3 {
+        s.byte(0);
+    }
+    s.u64(offset).raw(how).build()
+}
+
 fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
+    let written = fuzzing::WRITTEN;
     let first = SegmentHeader {
-        v2: true,
+        format: written,
         seq: 1,
         first: 1,
         size: SEGMENT,
         cluster_id: 0,
         prev_chain_hash: 0,
+        secret: SECRET,
     };
-    // The header of a log's first segment, as read from its file.
+    // The header of a log's first segment, as read from its file, and that
+    // of a log that format 2 began.
     seeds.push(
         Script::new()
             .byte(2)
@@ -1350,22 +1508,55 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .raw(&encode_segment_header(&first))
             .build(),
     );
-    // The same built here, and damaged in its sequence number.
+    let old = SegmentHeader {
+        format: 2,
+        secret: 0,
+        ..first
+    };
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(1)
+            .raw(&encode_segment_header(&old))
+            .build(),
+    );
+    // The first built here, and damaged in its sequence number.
     seeds.push(
         Script::new()
             .byte(2)
             .byte(0)
-            .byte(1)
+            .byte(written - 1)
             .u64(1)
             .u64(1)
             .u64(SEGMENT)
             .u64(0)
             .u64(0)
+            .u64(SECRET)
+            .byte(0)
+            .byte(0)
             .byte(8)
             .u32(1)
             .build(),
     );
-    // A segment of a cluster's log, damaged across its checksum.
+    // A segment of a cluster's log, damaged across its checksum, in format
+    // 3 and in format 2, which has no secret.
+    seeds.push(
+        Script::new()
+            .byte(2)
+            .byte(0)
+            .byte(written - 1)
+            .u64(7)
+            .u64(1001)
+            .u64(1 << 20)
+            .u64(0x0c1a_57e4)
+            .u64(0xfeed_f00d_dead_beef)
+            .u64(SECRET)
+            .byte(3)
+            .byte(0x80)
+            .byte(58)
+            .u32(0x0101_0101)
+            .build(),
+    );
     seeds.push(
         Script::new()
             .byte(2)
@@ -1376,6 +1567,8 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .u64(1 << 20)
             .u64(0x0c1a_57e4)
             .u64(0xfeed_f00d_dead_beef)
+            .byte(11)
+            .byte(0)
             .byte(58)
             .u32(0x0101_0101)
             .build(),
@@ -1395,71 +1588,69 @@ fn format_seeds(seeds: &mut Vec<Vec<u8>>) {
             .build(),
     );
     // Batch headers as read: whole, padded, torn at a sector boundary three
-    // bytes in, and of format 1.
-    let (frame, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"], 0);
-    let header = &frame[..fuzzing::frame_header_len(true)];
-    seeds.push(Script::new().byte(3).byte(1).u64(64).raw(header).build());
-    let (padded, _) = fuzzing::encode_frame(1, 0, 0, &[b"one", b"two"], 450);
-    let padded = &padded[..fuzzing::frame_header_len(true)];
-    seeds.push(Script::new().byte(3).byte(1).u64(64).raw(padded).build());
+    // bytes in, and read under another secret than the one they were sealed
+    // with; one of format 2, read as it is and as one of format 3, which is
+    // what a record that holds it would be read as; and one of format 1.
+    let len = fuzzing::frame_header_len(written);
+    let as_read = |secret: u64, offset: u64, header: &[u8]| {
+        Script::new()
+            .byte(3)
+            .byte(written - 1)
+            .u64(secret)
+            .u64(offset)
+            .raw(header)
+            .build()
+    };
+    let (frame, _) = fuzzing::encode_frame(written, SECRET, 1, 0, 0, &[b"one", b"two"], 0);
+    let header = &frame[..len];
+    seeds.push(as_read(SECRET, 64, header));
+    let (padded, _) = fuzzing::encode_frame(written, SECRET, 1, 0, 0, &[b"one", b"two"], 450);
+    seeds.push(as_read(SECRET, 64, &padded[..len]));
     let mut torn = header.to_vec();
     torn[..3].fill(0);
-    seeds.push(Script::new().byte(3).byte(1).u64(509).raw(&torn).build());
+    seeds.push(as_read(SECRET, 509, &torn));
+    seeds.push(as_read(SECRET ^ 1, 64, header));
+    let (old, _) = fuzzing::encode_frame(2, 0, 1, 0, 0, &[b"one", b"two"], 0);
+    let old = &old[..fuzzing::frame_header_len(2)];
+    seeds.push(Script::new().byte(3).byte(1).u64(64).raw(old).build());
+    seeds.push(as_read(SECRET, 64, old));
     let v1 = frame_v1(1, &[b"one"]);
     seeds.push(Script::new().byte(3).byte(0).u64(64).raw(&v1[..32]).build());
-    // Batches, torn as the log's tests tear them: at the sector boundary a
-    // header starts one byte before, either sector unwritten; and inside
-    // headers of both formats.
-    for (offset, how) in [(509u64, 1u8), (511, 1), (511, 2)] {
-        seeds.push(
-            Script::new()
-                .byte(4)
-                .byte(1)
-                .u64(2)
+    for format in [2, written] {
+        // Batches, torn as the log's tests tear them: at the sector
+        // boundary a header starts one byte before, either sector
+        // unwritten; and inside the header.
+        for (offset, how) in [(509u64, 1u8), (511, 1), (511, 2)] {
+            let mut s = batch_script(format);
+            s.u64(2)
                 .u64(0)
                 .u64(0)
                 .u16(0)
                 .byte(1)
                 .piece(b"one")
-                .piece(b"two")
-                .u64(offset)
-                .byte(how)
-                .build(),
-        );
-    }
-    seeds.push(
-        Script::new()
-            .byte(4)
-            .byte(1)
-            .u64(4)
+                .piece(b"two");
+            seeds.push(torn_script(&mut s, format, offset, &[how]));
+        }
+        let mut s = batch_script(format);
+        s.u64(4)
             .u64(3)
             .u64(0xfeed_f00d_dead_beef)
             .u16(0)
             .byte(0)
-            .piece(&[8u8; 584])
-            .u64(512)
-            .byte(0)
-            .byte(40)
-            .build(),
-    );
-    // A batch padded to end on a sector, as written past the page cache,
-    // and one with the most padding there can be.
-    for pad in [512 - 48 - 4 - 3, u16::MAX] {
-        seeds.push(
-            Script::new()
-                .byte(4)
-                .byte(1)
-                .u64(9)
+            .piece(&[8u8; 584]);
+        seeds.push(torn_script(&mut s, format, 512, &[0, 40]));
+        // A batch padded to end on a sector, as written past the page
+        // cache, and one with the most padding there can be.
+        for pad in [512 - 48 - 4 - 3, u16::MAX] {
+            let mut s = batch_script(format);
+            s.u64(9)
                 .u64(2)
                 .u64(0x0dd_ba11)
                 .u16(pad)
                 .byte(0)
-                .piece(b"one")
-                .u64(1024)
-                .byte(0)
-                .byte(40)
-                .build(),
-        );
+                .piece(b"one");
+            seeds.push(torn_script(&mut s, format, 1024, &[0, 40]));
+        }
     }
     seeds.push(
         Script::new()
@@ -1608,7 +1799,7 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
     s.byte(0).byte(1).piece(b"first").piece(b"second");
     s.byte(0).byte(0).piece(b"third");
     s.byte(0).byte(0).byte(2);
-    s.byte(0).byte(4).u16(188).piece(b"ZRB2\x01\0\0\0");
+    s.byte(0).byte(4).u16(188).piece(b"ZRB3\x01\0\0\0");
     s.byte(2).byte(0).byte(20).byte(1);
     s.byte(1)
         .byte(0)
@@ -1623,7 +1814,7 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
     // Logs built here: one segment, closed in order.
     let mut s = Script::new();
     s.byte(8).byte(0).byte(1);
-    s.byte(0).byte(3);
+    s.byte(2).byte(0).byte(3);
     s.byte(0).byte(0).piece(b"one");
     s.byte(0).byte(1).piece(b"two").piece(b"three");
     s.byte(0).byte(0).piece(&[7u8; 300]);
@@ -1637,13 +1828,16 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
         .byte(0)
         .byte(0);
     seeds.push(s.build());
-    // A segment of format 1, then one of format 2, then one prepared.
+    // A segment of format 1, one of format 2 and one of format 3, then one
+    // prepared.
     let mut s = Script::new();
-    s.byte(8).byte(0).byte(2);
-    s.byte(1).byte(2);
+    s.byte(8).byte(0).byte(3);
+    s.byte(0).byte(0).byte(2);
     s.byte(0).byte(0).piece(b"old-1");
     s.byte(0).byte(0).piece(b"old-2");
-    s.byte(0).byte(1);
+    s.byte(1).byte(0).byte(1);
+    s.byte(0).byte(0).piece(b"mid-1");
+    s.byte(2).byte(0).byte(1);
     s.byte(0).byte(0).piece(b"new-1");
     s.byte(1)
         .byte(2)
@@ -1655,17 +1849,35 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
         .byte(2)
         .byte(1);
     seeds.push(s.build());
+    // A log that format 2 wrote and that format 3 goes on from: two
+    // segments, the second of which holds only its header.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(2);
+    s.byte(1).byte(0).byte(2);
+    s.byte(0).byte(0).piece(b"old-1");
+    s.byte(0).byte(1).piece(b"old-2").piece(b"old-3");
+    s.byte(1).byte(0).byte(0);
+    s.byte(0)
+        .byte(3)
+        .byte(1)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(1)
+        .byte(3)
+        .byte(0);
+    seeds.push(s.build());
     // Two segments of a cluster's log, with batches written in views 3
     // and 4, and part of a header after the last batch, as a crash leaves
     // it.
     let mut s = Script::new();
     s.byte(8).byte(1).byte(2);
-    s.byte(16).u64(0x0c1a_57e4).byte(2);
+    s.byte(2).byte(16).u64(0x0c1a_57e4).byte(2);
     s.byte(4).u64(3).byte(0).piece(b"one");
     s.byte(4).u64(3).byte(0).piece(&[1u8; 900]);
-    s.byte(64).byte(1);
+    s.byte(2).byte(64).byte(1);
     s.byte(4).u64(4).byte(0).piece(b"two");
-    s.piece(b"ZRB2\x01\0\0\0\x05\0\0\0");
+    s.piece(b"ZRB3\x01\0\0\0\x05\0\0\0");
     s.byte(0)
         .byte(0)
         .byte(0)
@@ -1676,10 +1888,38 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
         .byte(0)
         .byte(0);
     seeds.push(s.build());
+    // A batch whose header is sealed under no secret, as the bytes of a
+    // record would be, after the batches of the log, and one sealed under
+    // the log's own after it.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(1);
+    s.byte(2).byte(0).byte(3);
+    s.byte(0).byte(0).piece(b"one");
+    s.byte(128).byte(0).piece(b"two").u64(0);
+    s.byte(0).byte(0).piece(b"three");
+    s.byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .piece(b"again")
+        .byte(0)
+        .byte(0)
+        .byte(0)
+        .byte(0);
+    seeds.push(s.build());
+    // A segment that carries another secret than the segment before it.
+    let mut s = Script::new();
+    s.byte(8).byte(0).byte(2);
+    s.byte(2).byte(0).byte(1);
+    s.byte(0).byte(0).piece(&[7u8; 200]);
+    s.byte(2).byte(1).u64(7).byte(1);
+    s.byte(0).byte(0).piece(b"two");
+    s.byte(0);
+    seeds.push(s.build());
     // A close that says the log ends where it does not.
     let mut s = Script::new();
     s.byte(8).byte(0).byte(1);
-    s.byte(0).byte(1).byte(0).byte(0).piece(b"one");
+    s.byte(2).byte(0).byte(1).byte(0).byte(0).piece(b"one");
     s.byte(8).u64(1).u64(200).u64(7).u64(0);
     s.byte(0)
         .byte(0)
@@ -1693,7 +1933,7 @@ fn log_seeds(seeds: &mut Vec<Vec<u8>>) {
     // A batch whose header claims more records than its body holds.
     let mut s = Script::new();
     s.byte(8).byte(0).byte(1);
-    s.byte(0).byte(2);
+    s.byte(2).byte(0).byte(2);
     s.byte(0).byte(0).piece(b"one");
     s.byte(8).byte(0).piece(b"two").byte(2);
     s.byte(0);

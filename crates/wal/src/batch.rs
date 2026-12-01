@@ -1,18 +1,29 @@
 //! Batches of format 2 on their own, outside any segment.
 //!
-//! The replicated cluster moves batches between replicas as the bytes the
-//! log stores, and checks each one against the chain before it keeps it. A
-//! batch here is what a segment holds, without the padding a log may write
-//! after it for direct writes: the 48-byte header described in the crate's
-//! documentation, then the body. Padding is not part of the chain hash, so a
-//! batch keeps its hash with or without it, and a batch on its own has none.
+//! The replicated cluster moves batches between replicas and checks each
+//! one against the chain before it keeps it. A batch here is what a segment
+//! of format 2 holds, without the padding a log may write after it for
+//! direct writes: the 48-byte header described in the crate's
+//! documentation, under its CRC-32C, then the body. Padding is not part of
+//! the chain hash, so a batch keeps its hash with or without it, and a batch
+//! on its own has none.
+//!
+//! A batch on its own stays of format 2 while a log's segments are written
+//! in format 3: it is sealed with no log's secret, since it travels between
+//! replicas, and nothing ever searches for one among other bytes, which is
+//! what the secret of a log is for (DX11319).
 
 use std::fmt;
 
 use zr_base::batch_chain_hash;
 use zr_core::{Lsn, Records};
 
-use crate::format::{self, FRAME_HEADER, Format, Peek};
+use crate::format::{self, FRAME_HEADER, Format, LogSecret, Peek, Seal};
+
+/// The seal of a batch on its own: that of format 2, which has no secret.
+fn seal() -> Seal {
+    Seal::new(Format::V2, LogSecret::PUBLIC)
+}
 
 /// The size of the header of a batch.
 pub const BATCH_HEADER: usize = FRAME_HEADER;
@@ -86,7 +97,7 @@ pub fn encode_batch(
     parent: u64,
     records: &Records,
 ) -> u64 {
-    format::encode_frame(out, first, view, parent, records, 0)
+    format::encode_frame(out, seal(), first, view, parent, records, 0)
 }
 
 /// The size of the batch that would hold `records`.
@@ -100,7 +111,7 @@ pub fn decode_batch_header(bytes: &[u8]) -> Result<BatchHeader, BatchError> {
     if bytes.len() < BATCH_HEADER {
         return Err(BatchError("shorter than a batch header"));
     }
-    let h = match format::peek_frame(&bytes[..BATCH_HEADER], Format::V2) {
+    let h = match format::peek_frame(&bytes[..BATCH_HEADER], seal()) {
         Peek::Header(h) => h,
         Peek::End => return Err(BatchError("zeros where a batch header would be")),
         Peek::Bad(why) | Peek::Wrong(why) => return Err(BatchError(why)),
@@ -216,7 +227,7 @@ mod tests {
         let hash = encode_batch(&mut plain, Lsn(1), 0, 0, &r);
         let mut padded = Vec::new();
         assert_eq!(
-            format::encode_frame(&mut padded, Lsn(1), 0, 0, &r, 16),
+            format::encode_frame(&mut padded, seal(), Lsn(1), 0, 0, &r, 16),
             hash
         );
         assert_eq!(padded.len(), plain.len() + 16);

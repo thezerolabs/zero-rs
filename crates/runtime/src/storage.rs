@@ -1,12 +1,14 @@
 //! Where a runtime keeps what must survive.
 
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
 use zr_io::{Dir, Faults, SimClock, SimDisk, StdDir, StdOptions};
 use zr_store::FileSnapshotStore;
-use zr_wal::{Wal, WalConfig};
+use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::error::RuntimeError;
 
@@ -79,6 +81,16 @@ pub struct DirStorage {
 
 const PARTITIONS: &str = "partitions";
 const PARTITIONS_TMP: &str = "partitions.tmp";
+
+/// A secret for a log this storage creates: 64 bits that no client can
+/// learn or guess. They come from the operating system's source of
+/// randomness by way of the keys the standard library draws from it for its
+/// hash maps: what a keyed hash makes of the time under keys nobody else
+/// holds. A log that exists keeps the secret it has, so drawing one at every
+/// open costs nothing (DX11318).
+fn fresh_secret() -> LogSecret {
+    LogSecret::new(RandomState::new().hash_one(SystemTime::now()))
+}
 
 impl DirStorage {
     /// Storage in `root`.
@@ -163,11 +175,12 @@ impl Storage for DirStorage {
             .partition_dir(partition)
             .and_then(|dir| dir.subdir("log"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
-        let wal = Wal::open(
+        let wal = Wal::open_with_secret(
             dir,
             WalConfig {
                 segment_size: self.segment_size,
             },
+            fresh_secret(),
         )
         .map_err(|e| RuntimeError::Log {
             partition,

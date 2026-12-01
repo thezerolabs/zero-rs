@@ -832,7 +832,7 @@ fn across_a_boundary(disk: &SimDisk, clock: &SimClock, third: bool) {
     drop(wal);
     assert_eq!(
         &disk.read_file("wal", FIRST_SEGMENT).unwrap()[511..515],
-        b"ZRB2"
+        b"ZRB3"
     );
 }
 
@@ -897,8 +897,8 @@ fn three_batches(disk: &SimDisk, clock: &SimClock) {
     );
     drop(wal);
     let content = disk.read_file("wal", FIRST_SEGMENT).unwrap();
-    assert_eq!(&content[512..516], b"ZRB2");
-    assert_eq!(&content[1148..1152], b"ZRB2");
+    assert_eq!(&content[512..516], b"ZRB3");
+    assert_eq!(&content[1148..1152], b"ZRB3");
 }
 
 #[test]
@@ -911,7 +911,7 @@ fn a_lost_sector_in_the_middle_of_the_log_is_reported_and_not_taken_for_its_end(
     // Nothing was cut off or wiped: the third batch is still there.
     assert_eq!(
         &disk.read_file("wal", FIRST_SEGMENT).unwrap()[1148..1152],
-        b"ZRB2"
+        b"ZRB3"
     );
 }
 
@@ -926,8 +926,8 @@ fn a_lost_first_sector_of_the_last_segment_is_reported_and_the_segment_kept() {
     let content = disk
         .read_file("wal", FIRST_SEGMENT)
         .expect("the segment was removed");
-    assert_eq!(&content[512..516], b"ZRB2");
-    assert_eq!(&content[1148..1152], b"ZRB2");
+    assert_eq!(&content[512..516], b"ZRB3");
+    assert_eq!(&content[1148..1152], b"ZRB3");
 }
 
 #[test]

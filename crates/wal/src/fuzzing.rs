@@ -7,7 +7,7 @@
 
 use zr_core::{Lsn, Records};
 
-use crate::format::{self, Format, Peek, SegHeader, Torn};
+use crate::format::{self, Format, LogSecret, Peek, Seal, SegHeader, Torn};
 
 /// The size of a segment header.
 pub const SEGMENT_HEADER: usize = format::SEG_HEADER;
@@ -15,20 +15,27 @@ pub const SEGMENT_HEADER: usize = format::SEG_HEADER;
 /// The largest segment the log makes, which no offset in a segment reaches.
 pub const MAX_SEGMENT: u64 = crate::wal::MAX_SEGMENT;
 
-fn format_of(v2: bool) -> Format {
-    if v2 { Format::V2 } else { Format::V1 }
+/// The number of the format a log writes.
+pub const WRITTEN: u8 = 3;
+
+/// The format that goes by `number`: 1, 2 or 3.
+fn format_of(number: u8) -> Format {
+    Format::ALL
+        .into_iter()
+        .find(|f| f.number() == number)
+        .expect("a format the log knows: 1, 2 or 3")
 }
 
-/// The size of a batch header: 48 bytes in format 2, 32 in format 1.
-pub fn frame_header_len(v2: bool) -> usize {
-    format_of(v2).frame_header()
+/// The size of a batch header: 48 bytes in formats 2 and 3, 32 in format 1.
+pub fn frame_header_len(format: u8) -> usize {
+    format_of(format).frame_header()
 }
 
 /// What a segment header says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
-    /// Whether the segment is of format 2.
-    pub v2: bool,
+    /// The number of the segment's format.
+    pub format: u8,
     /// Its sequence number.
     pub seq: u64,
     /// The position of its first record.
@@ -39,6 +46,8 @@ pub struct SegmentHeader {
     pub cluster_id: u64,
     /// The chain hash its first batch continues.
     pub prev_chain_hash: u64,
+    /// The log's secret, as the bits it is made of: 0 before format 3.
+    pub secret: u64,
 }
 
 /// What the log makes of `b` as a segment header, and that header's bytes
@@ -48,12 +57,13 @@ pub fn segment_header(b: &[u8]) -> Option<(SegmentHeader, Vec<u8>)> {
     let mut encoded = Vec::with_capacity(SEGMENT_HEADER);
     h.encode(&mut encoded);
     let header = SegmentHeader {
-        v2: h.format == Format::V2,
+        format: h.format.number(),
         seq: h.seq,
         first: h.first.0,
         size: h.size,
         cluster_id: h.cluster_id,
         prev_chain_hash: h.prev_chain_hash,
+        secret: h.secret.bits(),
     };
     Some((header, encoded))
 }
@@ -87,10 +97,11 @@ pub enum FramePeek {
 }
 
 /// What the log makes of `h`, which must be as long as a batch header of
-/// the format, as the header of a batch.
-pub fn peek_frame(h: &[u8], v2: bool) -> FramePeek {
-    assert_eq!(h.len(), frame_header_len(v2), "a batch header's length");
-    match format::peek_frame(h, format_of(v2)) {
+/// the format, as the header of a batch of a log whose secret is `secret`.
+pub fn peek_frame(h: &[u8], format: u8, secret: u64) -> FramePeek {
+    assert_eq!(h.len(), frame_header_len(format), "a batch header's length");
+    let seal = Seal::new(format_of(format), LogSecret::new(secret));
+    match format::peek_frame(h, seal) {
         Peek::End => FramePeek::End,
         Peek::Bad(why) => FramePeek::Bad(why),
         Peek::Wrong(why) => FramePeek::Wrong(why),
@@ -133,10 +144,10 @@ pub fn records(body: &[u8], first: u64) -> Vec<(u64, Vec<u8>)> {
     clippy::type_complexity,
     reason = "the two conditions are those of the log's own type"
 )]
-pub fn torn_header(h: &[u8], offset: u64, v2: bool) -> Option<(Option<u64>, Option<u64>)> {
-    assert_eq!(h.len(), frame_header_len(v2), "a batch header's length");
+pub fn torn_header(h: &[u8], offset: u64, format: u8) -> Option<(Option<u64>, Option<u64>)> {
+    assert_eq!(h.len(), frame_header_len(format), "a batch header's length");
     assert!(offset < MAX_SEGMENT, "an offset in a segment");
-    match format::torn_header(h, offset, format_of(v2)) {
+    match format::torn_header(h, offset, format_of(format)) {
         Torn::No => None,
         Torn::Maybe {
             zeros_from,
@@ -145,21 +156,34 @@ pub fn torn_header(h: &[u8], offset: u64, v2: bool) -> Option<(Option<u64>, Opti
     }
 }
 
-/// A batch of format 2 holding `records`, the first at `first`, written in
-/// `view` after the batch whose chain hash is `parent`, with `pad` zero
-/// bytes after its body, as the log writes it; and its own chain hash.
+/// A batch of `format`, 2 or 3, holding `records`, the first at `first`,
+/// written in `view` after the batch whose chain hash is `parent`, with
+/// `pad` zero bytes after its body, as a log whose secret is `secret` writes
+/// it; and its own chain hash.
 pub fn encode_frame(
+    format: u8,
+    secret: u64,
     first: u64,
     view: u64,
     parent: u64,
     records: &[&[u8]],
     pad: u16,
 ) -> (Vec<u8>, u64) {
+    assert!(format >= 2, "a format whose batches the log writes");
+    let seal = Seal::new(format_of(format), LogSecret::new(secret));
     let mut batch = Records::new();
     for record in records {
         batch.push(record);
     }
     let mut out = Vec::new();
-    let hash = format::encode_frame(&mut out, Lsn(first), view, parent, &batch, usize::from(pad));
+    let hash = format::encode_frame(
+        &mut out,
+        seal,
+        Lsn(first),
+        view,
+        parent,
+        &batch,
+        usize::from(pad),
+    );
     (out, hash)
 }

@@ -7,7 +7,7 @@ use zr_base::Rng;
 use zr_core::{App, IdemKey, Log, LogError, LogReader, Lsn, Nanos, StoreError};
 use zr_engine::{Caller, Core, Engine, EngineError, Follower, Outcome, Replica, SharedView};
 use zr_io::{Clock, SimClock, SimDisk, SimStats};
-use zr_wal::{Wal, WalConfig};
+use zr_wal::{LogSecret, Wal, WalConfig};
 
 use crate::follow::{Followers, Held, Slot};
 use crate::history::{Checked, History, Kind, Rule, Violation, name};
@@ -29,6 +29,10 @@ const PROBES: usize = 32;
 
 /// What a call that needs the engine says when there is none.
 const DOWN: &str = "the world is down: its last recovery failed";
+
+/// What the seed is mixed with to seed the draw of the log's secret, so that
+/// the draw shares nothing with the choices the seed itself decides.
+const LOG_SECRET_SEED: u64 = 0x6c6f_6773_6563_7265;
 
 type Wrap = Box<dyn FnMut(Box<dyn Log>, &SimClock) -> Box<dyn Log>>;
 
@@ -964,7 +968,12 @@ where
         let wal_cfg = WalConfig {
             segment_size: self.cfg.segment_size,
         };
-        let wal = Wal::open(self.disk.dir(&self.log_dir), wal_cfg).map_err(SimError::Log)?;
+        // The log's secret is decided by the seed, like everything else, and
+        // drawn apart from the world's own choices, which stay what they
+        // were. A log that exists keeps the one it has (DX11318).
+        let secret = LogSecret::new(Rng::new(self.cfg.seed ^ LOG_SECRET_SEED).next_u64());
+        let wal = Wal::open_with_secret(self.disk.dir(&self.log_dir), wal_cfg, secret)
+            .map_err(SimError::Log)?;
         let (first, last) = (wal.first(), wal.last());
         // Not what it was before: a crash can bring back a segment whose
         // removal was not durable.

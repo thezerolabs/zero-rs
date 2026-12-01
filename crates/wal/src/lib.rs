@@ -19,12 +19,19 @@
 //! first part of itself. Because segments are filled with zeros before use
 //! and the tail is wiped at every open that does not follow a close in order,
 //! the part of a batch that was not written is zero, and so is everything
-//! after the batch. A last batch that
-//! fits that picture is cut off quietly; it was never acknowledged. A batch
+//! after the batch. A last batch that fits that picture is cut off quietly;
+//! it was never acknowledged. A batch
 //! that fails its checks in any other way, or that is followed by more
 //! data, held acknowledged records, and opening or reading the log reports
 //! it. The one case that cannot be told apart is damage confined to the
 //! body of the very last batch, which looks exactly like a torn write.
+//!
+//! When the header of the torn batch is lost, what is left of the batch is
+//! searched for a batch that the log goes on with: if there is one, a batch
+//! is missing before it and the log is damaged. The bytes searched are a
+//! client's, the records of the torn batch. So that they cannot pass for a
+//! batch, every batch header is sealed with the log's secret, which no
+//! client knows (see [`LogSecret`] and the format below).
 //!
 //! # On disk
 //!
@@ -33,27 +40,31 @@
 //! synced before it is used, so that appending changes no file metadata. The
 //! next segment is prepared ahead of time, away from the writer.
 //!
-//! Segments are written in format 2. A segment starts with a 64-byte
+//! Segments are written in format 3. A segment starts with a 64-byte
 //! header, all integers little-endian:
 //!
 //! | bytes | content |
 //! |---|---|
-//! | 0..8 | magic `ZRWAL\0\0` and format version 2 |
+//! | 0..8 | magic `ZRWAL\0\0` and format version 3 |
 //! | 8..16 | sequence number |
 //! | 16..24 | position of the segment's first record |
 //! | 24..32 | size of the segment in bytes |
 //! | 32..40 | the cluster the log belongs to, 0 for a log on its own |
 //! | 40..48 | chain hash of the last batch of the segment before, or 0 |
-//! | 48..60 | zero |
+//! | 48..56 | the log's secret |
+//! | 56..60 | zero |
 //! | 60..64 | CRC-32C of bytes 0..60 |
 //!
 //! The header is written together with the segment's first batch, in the same
-//! write. Batches follow one another with no gaps. A batch never spans
-//! segments. Each batch is a 48-byte header, a body and its padding:
+//! write. The first segment of a log has its header written and synced on
+//! its own before that, when the log is created, so that the secret is
+//! durable before any record is written (DX11314). Batches follow one another
+//! with no gaps. A batch never spans segments. Each batch is a 48-byte
+//! header, a body and its padding:
 //!
 //! | bytes | content |
 //! |---|---|
-//! | 0..4 | magic `ZRB2` |
+//! | 0..4 | magic `ZRB3` |
 //! | 4..8 | number of records, at least 1 |
 //! | 8..16 | position of the first record |
 //! | 16..24 | the view the batch was written in, 0 in a log on its own |
@@ -62,7 +73,14 @@
 //! | 36..40 | CRC-32C of the body |
 //! | 40..42 | flags, none defined: zero |
 //! | 42..44 | length of the padding in bytes |
-//! | 44..48 | CRC-32C of bytes 0..44 |
+//! | 44..48 | the seal: the low 32 bits of the SipHash-2-4 of bytes 0..44 |
+//!
+//! The key of the seal is 16 bytes: the log's secret, as it is in the
+//! segment header, then the eight bytes `ZRB3seal`. Every segment of a log
+//! carries the same secret, and segments that carry different ones are
+//! damage. The secret is given when the log is created
+//! ([`Wal::open_with_secret`]); a log created without one ([`Wal::open`])
+//! has secret 0, which is no secret (DX11310, DX11312, DX11313).
 //!
 //! The body is the records in order, each a 4-byte length and the payload.
 //! The padding is zero bytes after the body, as many as its header says, and
@@ -114,7 +132,16 @@
 //! [`WalReader::read_batches`] tells each record's batch, with its view and
 //! chain hash, for the replicated cluster that keeps its views (D298).
 //!
-//! # Logs that zero-rs 0.2 wrote
+//! # Logs of earlier formats
+//!
+//! Format 2 is format 3 without the secret: format version 2 and zeros in
+//! bytes 48..60 of the segment header, magic `ZRB2` and the CRC-32C of
+//! bytes 0..44 in bytes 44..48 of the batch header. Anyone can compute that
+//! checksum, so in
+//! such a segment a record whose bytes form a batch header can be taken for
+//! a batch when a torn tail is searched, and the log then reports damage
+//! where there is none. The batches a replica of the cluster keeps and
+//! sends, one to a file ([`batch`]), are of format 2 still.
 //!
 //! zero-rs 0.2 wrote format 1: the same segment header with format version
 //! 1 and zeros in bytes 32..60, and 32-byte batch headers:
@@ -129,12 +156,14 @@
 //! | 24..28 | zero |
 //! | 28..32 | CRC-32C of bytes 0..28 |
 //!
-//! Such a log opens and is read as it is, by the rules of format 1. Its
-//! batches carry no view and no chain, and the chain starts again from 0
-//! after them (D293). No segment is ever written in both formats: the
-//! first append to a log whose last segment is of format 1 starts a new
-//! segment, of format 2. From then on zero-rs 0.2 cannot open the log
-//! (D294).
+//! A log of either format opens and is read as it is, by the rules of its
+//! format. The batches of format 1 carry no view and no chain, and the
+//! chain starts again from 0 after them (D293). No segment is ever written
+//! in two formats, and the formats of a log's segments never go back: the
+//! first append to a log whose last segment is of an earlier format starts
+//! a new segment, of format 3, whose header is written and synced on its
+//! own first, and the log gets its secret with it. From then on a version
+//! that does not know format 3 cannot open the log (D294, DX11316).
 //!
 //! A close in order ([`zr_core::Log::close`]) leaves a file named `closed`,
 //! synced with its directory, that says where the log ended (D201):
@@ -177,6 +206,7 @@ mod superblock;
 mod wal;
 
 pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
+pub use format::LogSecret;
 pub use reader::{BatchInfo, WalReader};
 pub use superblock::{SUPERBLOCK_NAME, Superblock, SuperblockState};
 pub use wal::{Wal, WalConfig};

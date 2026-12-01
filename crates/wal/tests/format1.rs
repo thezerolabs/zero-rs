@@ -1,6 +1,7 @@
 //! Logs that zero-rs 0.2 wrote, in format 1: built here byte by byte as the
 //! crate documents them, then opened, read, appended to and opened again.
 
+use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Log, LogError, LogReader, Lsn, Records};
 use zr_io::{SimClock, SimDisk};
@@ -203,8 +204,19 @@ fn replayed(wal: &mut Wal) -> Vec<Vec<u8>> {
     out
 }
 
+/// The seal of a batch header of format 3 in a segment whose header is
+/// `segment`: the low 32 bits of the SipHash-2-4 of the batch header's first
+/// 44 bytes, under the secret the segment's header carries followed by
+/// `ZRB3seal`.
+fn seal(segment: &[u8], header: &[u8]) -> u32 {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&segment[48..56]);
+    key[8..].copy_from_slice(b"ZRB3seal");
+    siphash24(&key, &header[..44]) as u32
+}
+
 #[test]
-fn a_log_that_zero_rs_0_2_wrote_is_read_as_it_is_and_goes_on_in_format_2() {
+fn a_log_that_zero_rs_0_2_wrote_is_read_as_it_is_and_goes_on_in_format_3() {
     let (disk, clock) = sim(1);
     let old = write_old_log(&disk, &[&[3, 1, 4, 2], &[5, 1, 2]], true);
     let mut model = old.records.clone();
@@ -250,16 +262,16 @@ fn a_log_that_zero_rs_0_2_wrote_is_read_as_it_is_and_goes_on_in_format_2() {
         );
     }
 
-    // The first append starts a segment of format 2 after the last one,
+    // The first append starts a segment of format 3 after the last one,
     // which takes nothing more, and names no chain hash before it.
     let new = vec![b"first new".to_vec(), b"second new".to_vec()];
     assert_eq!(append(&mut wal, &clock, &new).unwrap(), Lsn(20));
     model.extend(new.iter().cloned());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x02");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
     assert_eq!(u64_at(&third, 16), 19, "the first position of segment 3");
     assert_eq!(u64_at(&third, 40), 0, "the chain hash before segment 3");
-    assert_eq!(&third[64..68], b"ZRB2");
+    assert_eq!(&third[64..68], b"ZRB3");
     for (i, bytes) in old.segments.iter().enumerate() {
         assert_eq!(
             disk.read_file("wal", &name(i as u64 + 1)).unwrap(),
@@ -282,7 +294,7 @@ fn a_log_that_zero_rs_0_2_wrote_is_read_as_it_is_and_goes_on_in_format_2() {
         }
     );
 
-    // Enough more for segments of format 2 to follow one another.
+    // Enough more for segments of format 3 to follow one another.
     for i in 0..40 {
         let batch: Vec<Vec<u8>> = (0..3).map(|k| record(1000 + 3 * i + k)).collect();
         append(&mut wal, &clock, &batch).unwrap();
@@ -330,7 +342,7 @@ fn a_last_segment_of_format_1_that_holds_only_its_header_is_followed_from_the_sa
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x02");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
     assert_eq!(u64_at(&third, 16), 6);
     assert_eq!(u64_at(&old.segments[1], 16), 6);
     drop(wal);
@@ -360,7 +372,7 @@ fn a_segment_of_format_1_that_holds_batches_is_not_followed_from_the_same_positi
     let mut wal = open(&disk).unwrap();
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     drop(wal);
-    // Segment 2, of format 2, starts at position 6. Made to start at 1,
+    // Segment 2, of format 3, starts at position 6. Made to start at 1,
     // where segment 1 starts, with checksums that pass, it no longer
     // continues the log.
     let second = disk.read_file("wal", &name(2)).unwrap();
@@ -391,11 +403,11 @@ fn a_log_of_format_1_closed_in_order_opens_from_its_closed_file() {
     assert_eq!(wal.last(), Lsn(8));
 
     // The segment prepared before the close takes the first batch of
-    // format 2.
+    // format 3.
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     model.push(b"new".to_vec());
     let third = disk.read_file("wal", &name(3)).unwrap();
-    assert_eq!(&third[..8], b"ZRWAL\0\0\x02");
+    assert_eq!(&third[..8], b"ZRWAL\0\0\x03");
     assert_eq!(u64_at(&third, 16), 9);
     wal.close().unwrap();
     drop(wal);
@@ -455,7 +467,7 @@ fn damage_to_a_batch_of_format_1_is_reported() {
 }
 
 #[test]
-fn a_segment_of_format_1_after_one_of_format_2_is_reported() {
+fn a_segment_of_format_1_after_one_of_format_3_is_reported() {
     let (disk, clock) = sim(7);
     let mut wal = open(&disk).unwrap();
     append(&mut wal, &clock, &[b"a".to_vec(), b"b".to_vec()]).unwrap();
@@ -482,19 +494,19 @@ fn a_segment_of_format_1_after_one_of_format_2_is_reported() {
     match open(&disk) {
         Err(LogError::Corrupt { detail, .. }) => assert!(detail.contains("format 1"), "{detail}"),
         Err(e) => panic!("{e}"),
-        Ok(_) => panic!("a segment of format 1 after one of format 2 was taken"),
+        Ok(_) => panic!("a segment of format 1 after one of format 3 was taken"),
     }
 }
 
 #[test]
-fn a_segment_of_format_2_that_names_a_chain_hash_for_one_of_format_1_is_reported() {
+fn a_segment_of_format_3_that_names_a_chain_hash_for_one_of_format_1_is_reported() {
     let (disk, clock) = sim(8);
     write_old_log(&disk, &[&[2, 2]], false);
     let mut wal = open(&disk).unwrap();
     append(&mut wal, &clock, &[b"new".to_vec()]).unwrap();
     drop(wal);
-    // Segment 2 and its batch name the same chain hash before them, with
-    // checksums that pass: the segment agrees with itself.
+    // Segment 2 and its batch name the same chain hash before them, with a
+    // checksum and a seal that pass: the segment agrees with itself.
     let second = disk.read_file("wal", &name(2)).unwrap();
     let mut header = second[..64].to_vec();
     header[40..48].copy_from_slice(&1u64.to_le_bytes());
@@ -503,8 +515,8 @@ fn a_segment_of_format_2_that_names_a_chain_hash_for_one_of_format_1_is_reported
     set(&disk, &name(2), 0, &header);
     let mut batch = second[64..112].to_vec();
     batch[24..32].copy_from_slice(&1u64.to_le_bytes());
-    let crc = crc32c(&batch[..44]);
-    batch[44..48].copy_from_slice(&crc.to_le_bytes());
+    let seal = seal(&header, &batch);
+    batch[44..48].copy_from_slice(&seal.to_le_bytes());
     set(&disk, &name(2), 64, &batch);
     match open(&disk) {
         Err(LogError::Corrupt { detail, .. }) => assert!(detail.contains("format 1"), "{detail}"),
