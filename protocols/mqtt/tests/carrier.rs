@@ -777,10 +777,18 @@ fn subscribing_again_to_a_key_makes_no_second_subscription() {
 #[test]
 fn subscriptions_beyond_the_limit_fail() {
     let config = MqttConfig {
-        max_subscriptions: 2,
+        max_subscriptions: 3,
         ..MqttConfig::default()
     };
     let mut h = Harness::connected(config);
+    // One subscription is held already, so that a packet of three filters,
+    // as many as one packet may name, asks for one more than there is room
+    // for.
+    h.send(&subscribe(9, &[("t/z", 0)]));
+    let held = h.gateway.take();
+    assert_eq!(held.len(), 1);
+    h.deliver(held[0].request, subscribed());
+    assert_eq!(h.packets(), [suback(9, &[0])]);
     h.send(&subscribe(1, &[("t/a", 0), ("t/b", 0), ("t/c", 0)]));
     let first = h.gateway.take();
     assert_eq!(first.len(), 2);

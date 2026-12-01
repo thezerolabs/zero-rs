@@ -4,8 +4,10 @@
 
 mod support;
 
-use support::{Harness, subscribe, unsubscribe};
+use support::{Harness, suback, subscribe, unsubscribe};
 use zero_rs_mqtt::MqttConfig;
+use zero_rs_mqtt::codec::Packet;
+use zr_gateway::Carrier;
 
 /// Why a connection is closed for a packet with too many filters.
 const TOO_MANY: &str = "too many topic filters in one packet";
@@ -67,6 +69,34 @@ fn an_unsubscribe_with_one_filter_too_many_closes_the_connection() {
     h.assert_closed(TOO_MANY);
     assert_eq!(h.read(), []);
     assert!(h.gateway.messages.is_empty());
+}
+
+#[test]
+fn as_many_filters_as_a_connection_may_hold_are_served() {
+    let config = MqttConfig {
+        max_subscriptions: 3,
+        ..MqttConfig::default()
+    };
+    let mut h = Harness::connected(config.clone());
+    h.send(&subscribe(1, &[("t/a", 0), ("t/b", 1), ("t/c", 0)]));
+    assert_eq!(h.gateway.messages.len(), 3);
+    h.answer_all();
+    assert_eq!(h.packets(), [suback(1, &[0, 1, 0])]);
+    h.send(&unsubscribe(2, &["t/a", "t/b", "t/c"]));
+    assert_eq!(h.packets(), [Packet::Unsuback { packet_id: 2 }]);
+    assert!(!h.carrier.is_done());
+
+    // One more in either packet, and the connection is closed.
+    let mut h = Harness::connected(config.clone());
+    h.send(&subscribe(
+        1,
+        &[("t/a", 0), ("t/b", 1), ("t/c", 0), ("t/d", 0)],
+    ));
+    h.assert_closed(TOO_MANY);
+    assert!(h.gateway.messages.is_empty());
+    let mut h = Harness::connected(config);
+    h.send(&unsubscribe(1, &["t/a", "t/b", "t/c", "t/d"]));
+    h.assert_closed(TOO_MANY);
 }
 
 #[test]

@@ -1211,6 +1211,7 @@ name = "zero-rs-mqtt"
 version = "0.2.0"
 dependencies = [
  "bytes",
+ "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",
 ]

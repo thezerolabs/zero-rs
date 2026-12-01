@@ -251,6 +251,11 @@ pub enum DecodeError {
     /// A QoS 2 PUBLISH, or a PUBREC, PUBREL or PUBCOMP. QoS 2 is not
     /// supported.
     QosTwo,
+    /// A SUBSCRIBE or an UNSUBSCRIBE names more topic filters than the
+    /// decoder was told to accept in one packet
+    /// ([`Decoder::with_max_filters`]). The packet was not parsed past the
+    /// first filter too many.
+    TooManyFilters,
 }
 
 impl fmt::Display for DecodeError {
@@ -266,6 +271,7 @@ impl fmt::Display for DecodeError {
             DecodeError::BadProtocolName => "protocol name is not MQTT",
             DecodeError::UnsupportedLevel => "unsupported protocol level",
             DecodeError::QosTwo => "QoS 2 is not supported",
+            DecodeError::TooManyFilters => "too many topic filters in one packet",
         })
     }
 }
@@ -327,17 +333,33 @@ enum State {
 /// error.
 pub struct Decoder {
     max_packet: usize,
+    max_filters: usize,
     state: State,
 }
 
 impl Decoder {
     /// A decoder that accepts packets of up to `max_packet` bytes, counting
-    /// the fixed header.
+    /// the fixed header, with as many topic filters as fit in one.
     pub fn new(max_packet: usize) -> Decoder {
         Decoder {
             max_packet,
+            max_filters: usize::MAX,
             state: State::Start,
         }
+    }
+
+    /// The same decoder, accepting no more than `max_filters` topic filters
+    /// in one SUBSCRIBE or UNSUBSCRIBE.
+    ///
+    /// A packet that names more fails with
+    /// [`DecodeError::TooManyFilters`] where the first filter too many
+    /// begins: that filter and what follows it are not parsed, and nothing
+    /// is built for them. A packet's filters are built as a list, so
+    /// without this a packet of the largest size makes a list of as many
+    /// entries as fit in it, whatever is done with them afterwards.
+    pub fn with_max_filters(mut self, max_filters: usize) -> Decoder {
+        self.max_filters = max_filters;
+        self
     }
 
     /// Whether the decoder is between packets: it holds no part of one.
@@ -458,7 +480,7 @@ impl Decoder {
         body: Bytes,
         used: usize,
     ) -> Result<(usize, Option<Packet>), DecodeError> {
-        match parse(first, body) {
+        match parse(first, body, self.max_filters) {
             Ok(packet) => Ok((used, Some(packet))),
             Err(e) => self.fail(e),
         }
@@ -593,8 +615,10 @@ fn is_topic_name(s: &[u8]) -> bool {
     !s.is_empty() && !s.iter().any(|&b| b == b'+' || b == b'#')
 }
 
-/// Parses the body of the packet whose first byte is `first`.
-fn parse(first: u8, body: Bytes) -> Result<Packet, DecodeError> {
+/// Parses the body of the packet whose first byte is `first`. A SUBSCRIBE
+/// or an UNSUBSCRIBE is parsed up to `max_filters` topic filters and no
+/// further.
+fn parse(first: u8, body: Bytes, max_filters: usize) -> Result<Packet, DecodeError> {
     let mut r = Reader { buf: body };
     let packet = match first >> 4 {
         CONNECT => Packet::Connect(parse_connect(&mut r)?),
@@ -633,6 +657,11 @@ fn parse(first: u8, body: Bytes) -> Result<Packet, DecodeError> {
             let packet_id = r.packet_id()?;
             let mut requests = Vec::new();
             while !r.buf.is_empty() {
+                // Looked at before the filter is: one too many is not
+                // parsed, and nothing more is built (DX11609).
+                if requests.len() >= max_filters {
+                    return Err(DecodeError::TooManyFilters);
+                }
                 let filter = r.topic_filter()?;
                 let qos = r.u8()?;
                 if qos > 2 {
@@ -657,6 +686,9 @@ fn parse(first: u8, body: Bytes) -> Result<Packet, DecodeError> {
             let packet_id = r.packet_id()?;
             let mut filters = Vec::new();
             while !r.buf.is_empty() {
+                if filters.len() >= max_filters {
+                    return Err(DecodeError::TooManyFilters);
+                }
                 filters.push(r.topic_filter()?);
             }
             Packet::Unsubscribe(Unsubscribe { packet_id, filters })

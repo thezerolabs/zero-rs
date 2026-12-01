@@ -19,9 +19,10 @@ pub struct MqttConfig {
     pub max_inflight: usize,
     /// The most subscriptions a connection may hold. A request beyond that
     /// gets the failure return code. A subscription the client has ended
-    /// counts until the gateway confirms its end. One SUBSCRIBE packet
-    /// cannot ask for more than this either: its requests beyond this many
-    /// fail without being looked at.
+    /// counts until the gateway confirms its end. One SUBSCRIBE or
+    /// UNSUBSCRIBE packet cannot name more topic filters than this either:
+    /// one that does closes the connection, and is not parsed past the
+    /// first filter too many (DX11609).
     pub max_subscriptions: usize,
     /// The most SUBSCRIBE packets that may be waiting for their SUBACK. When
     /// that many are, the connection is not read until one is answered. Zero

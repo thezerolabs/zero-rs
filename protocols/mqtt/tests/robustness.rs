@@ -253,21 +253,33 @@ fn a_header_that_promises_a_large_packet_is_waited_for_and_no_more() {
 
 #[test]
 fn one_subscribe_cannot_ask_for_more_than_a_connection_may_hold() {
-    let mut h = Harness::connected(MqttConfig::default());
-    h.client.set_window(1 << 20);
     let filters: Vec<String> = (0..10_000).map(|i| format!("t/key-{i}")).collect();
     let requests: Vec<(&str, u8)> = filters.iter().map(|f| (f.as_str(), 1)).collect();
-    h.send(&subscribe(1, &requests));
+
+    // As many as a connection may hold, in one packet: every one is made
+    // and granted.
+    let mut h = Harness::connected(MqttConfig::default());
+    h.client.set_window(1 << 20);
+    h.send(&subscribe(1, &requests[..256]));
     assert_eq!(h.gateway.messages.len(), 256);
     h.answer_all();
     let packets = h.packets();
     let [Packet::Suback(suback)] = &packets[..] else {
         panic!("not one SUBACK: {} packets", packets.len());
     };
-    assert_eq!(suback.codes.len(), 10_000);
-    assert!(suback.codes[..256].iter().all(|&code| code == 1));
-    assert!(suback.codes[256..].iter().all(|&code| code == 0x80));
+    assert_eq!(suback.codes.len(), 256);
+    assert!(suback.codes.iter().all(|&code| code == 1));
     assert!(!h.carrier.is_done());
+
+    // Ten thousand: the packet is refused whole, where its first filter
+    // too many begins. No subscription is made, no list of ten thousand
+    // codes is built to answer it, and the connection is closed.
+    let mut h = Harness::connected(MqttConfig::default());
+    h.client.set_window(1 << 20);
+    h.send(&subscribe(1, &requests));
+    h.assert_closed("too many topic filters in one packet");
+    assert!(h.gateway.messages.is_empty());
+    assert_eq!(h.read(), []);
 }
 
 /// What a client is still owed.

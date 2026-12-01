@@ -57,6 +57,10 @@
 //!   QoS 0.
 //! * UNSUBSCRIBE is answered at once. From then on nothing more is sent for
 //!   its filters.
+//! * A SUBSCRIBE or an UNSUBSCRIBE that names more topic filters than
+//!   [`MqttConfig::max_subscriptions`] closes the connection. It is not
+//!   parsed past the first filter too many, so nothing is built for the
+//!   rest of it. MQTT 3.1.1 has no answer that refuses a whole packet.
 //! * If the gateway drops a subscription because the client fell behind, or
 //!   ends one for any other reason of its own, the connection is closed: the
 //!   client reconnects and subscribes again.

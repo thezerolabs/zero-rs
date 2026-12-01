@@ -285,7 +285,10 @@ impl MqttCarrier {
         config.max_inflight = config.max_inflight.max(1);
         config.max_pending_subscribes = config.max_pending_subscribes.max(1);
         MqttCarrier {
-            decoder: Decoder::new(config.max_packet),
+            // No packet names more filters than the connection may hold
+            // subscriptions: one that does is not parsed to its end
+            // (DX11609).
+            decoder: Decoder::new(config.max_packet).with_max_filters(config.max_subscriptions),
             config,
             phase: Phase::Connecting,
             started: false,
@@ -642,12 +645,12 @@ impl MqttCarrier {
     ) {
         let suback = self.next_suback;
         self.next_suback += 1;
+        // The decoder lets through no packet with more requests than a
+        // connection may hold subscriptions, so this is never longer than
+        // that (DX11609).
         let mut codes = vec![SUBACK_FAILURE; subscribe.requests.len()];
         let mut waiting = 0;
-        // No packet can make more subscriptions than a connection may hold,
-        // so requests beyond that many are not looked at. They fail.
-        let considered = self.config.max_subscriptions;
-        for (slot, wanted) in subscribe.requests.iter().enumerate().take(considered) {
+        for (slot, wanted) in subscribe.requests.iter().enumerate() {
             let Some(key) = binding::subscription_key(&wanted.filter) else {
                 continue;
             };
