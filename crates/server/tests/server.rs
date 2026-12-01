@@ -2101,8 +2101,14 @@ fn what_a_link_holds_for_a_client_that_does_not_read_is_counted_against_the_budg
     // A client asks and asks and reads no answer. The answers fill its
     // socket and then the send queue of its connection's link, and that
     // queue is memory of the server's like any other.
-    let (stream, written) = ask_and_read_nothing(addr, || server.memory_held() >= send);
-    let held = server.memory_held();
+    // The count is the one that ended the sending. The charge makes way for
+    // the carrier each time the connection is served, so a second look while
+    // bytes still arrive could fall in between.
+    let mut held = 0;
+    let (stream, written) = ask_and_read_nothing(addr, || {
+        held = server.memory_held();
+        held >= send
+    });
     assert!(
         held >= send,
         "the client took no answer until the send queue of its connection, {send} bytes, was \
