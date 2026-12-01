@@ -50,7 +50,7 @@ fn a_failed_write_that_is_not_of_whole_blocks_can_stop_at_any_byte() {
     // at a block: a short write.
     for (align, offset, len) in [(1, 512, 2048), (512, 512, 2000), (512, 500, 2048)] {
         let within = (0..60)
-            .filter(|seed| taken_of_a_failed_write(*seed, align, offset, len) % 512 != 0)
+            .filter(|seed| !taken_of_a_failed_write(*seed, align, offset, len).is_multiple_of(512))
             .count();
         assert!(
             within >= 40,
