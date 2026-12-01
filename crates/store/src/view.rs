@@ -1725,6 +1725,50 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_completes_while_the_visitor_of_a_scan_waits() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let disk = disk();
+        let mut store = FileViewStore::new(disk.dir("v")).unwrap();
+        store
+            .commit(&batch(&[("a", "1"), ("b", "2")], &[]), Lsn(1))
+            .unwrap();
+        let reader = store.reader().expect("a file view store has a reader");
+        let (entered, has_entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let scanning = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut waited_out = false;
+            reader
+                .scan(b"", &mut |key, _| {
+                    if seen.is_empty() {
+                        entered.send(()).unwrap();
+                        // Until the commit has returned or, if no commit can
+                        // be made meanwhile, for long enough to show it.
+                        waited_out = released.recv_timeout(Duration::from_secs(3)).is_err();
+                    }
+                    seen.push(key.to_vec());
+                    true
+                })
+                .unwrap();
+            (seen, waited_out)
+        });
+        has_entered.recv().unwrap();
+        store.commit(&batch(&[("c", "3")], &["b"]), Lsn(2)).unwrap();
+        let _ = release.send(());
+        let (seen, waited_out) = scanning.join().unwrap();
+        assert!(!waited_out, "the commit waited for the visitor of the scan");
+        assert_eq!(
+            seen,
+            vec![b"a".to_vec(), b"b".to_vec()],
+            "a scan that fits in one page shows the view as it was at one moment"
+        );
+        assert_eq!(store.checkpoint(), Lsn(2));
+        assert_eq!(entries(&store), pairs(&[("a", "1"), ("c", "3")]));
+    }
+
+    #[test]
     fn a_scan_starts_at_the_prefix_and_stops_after_it() {
         let disk = disk();
         let mut store = FileViewStore::new(disk.dir("v")).unwrap();
