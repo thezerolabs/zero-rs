@@ -25,9 +25,14 @@ fn disk(seed: u64) -> SimDisk {
     SimDisk::new(seed, SimClock::new(0))
 }
 
+/// The store of a seed from here up does not read back what it wrote.
+const NO_READ_BACK: u64 = 1 << 32;
+/// How many of those seeds the tests run.
+const NO_READ_BACK_SEEDS: u64 = 100;
+
 /// The limits the store of `seed` runs with.
 fn config_of(seed: u64) -> BlobConfig {
-    if seed.is_multiple_of(3) {
+    let config = if seed.is_multiple_of(3) {
         BlobConfig {
             max_blob: 1 << 20,
             max_open_writes: 2,
@@ -35,6 +40,10 @@ fn config_of(seed: u64) -> BlobConfig {
         }
     } else {
         BlobConfig::default()
+    };
+    BlobConfig {
+        read_back: seed < NO_READ_BACK,
+        ..config
     }
 }
 
@@ -779,8 +788,13 @@ fn fault_run(seed: u64, fault: Fault, at: Option<u64>, aftermath: Aftermath) -> 
 /// Runs every seed with `fault` at steps picked from the run without a
 /// fault, once for each aftermath. Returns the runs with a fault.
 fn faults_at_random_steps(fault: Fault) -> Vec<FaultRun> {
+    faults_at_random_steps_of(0..SEEDS, fault)
+}
+
+/// As [`faults_at_random_steps`], for the seeds given.
+fn faults_at_random_steps_of(seeds: std::ops::Range<u64>, fault: Fault) -> Vec<FaultRun> {
     let mut runs = Vec::new();
-    for seed in 0..SEEDS {
+    for seed in seeds {
         let dry = fault_run(seed, fault, None, Aftermath::Crash);
         assert!(!dry.stopped, "seed {seed}: a call failed without a fault");
         let mut pick = Rng::new(seed ^ 0x0bad_5eed);
@@ -843,6 +857,51 @@ fn a_failed_operation_of_any_kind_loses_no_finished_blob() {
         "{unnoticed} faults were ignored, {opening} failed the opening, {kept} left a blob that \
          was kept and {lost} one that was not"
     );
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_every_finished_blob_whole_without_reading_back() {
+    let mut tally = Tally::default();
+    for seed in NO_READ_BACK..NO_READ_BACK + NO_READ_BACK_SEEDS {
+        assert!(!config_of(seed).read_back);
+        let mut pick = Rng::new(seed ^ 0x5eed_cafe);
+        let mut crashes = Vec::new();
+        for round in 0..ROUNDS {
+            let dry = crash_run(seed, &crashes, round + 1, None);
+            crashes.push(pick_step(&mut pick, &dry));
+        }
+        crash_run(seed, &crashes, ROUNDS, Some(&mut tally));
+    }
+    assert_eq!(tally.crashes, NO_READ_BACK_SEEDS * ROUNDS as u64);
+    assert!(
+        tally.in_doubt_kept > 0 && tally.in_doubt_lost > 0,
+        "blobs whose finish a crash cut short should sometimes be kept ({}) and sometimes not \
+         ({})",
+        tally.in_doubt_kept,
+        tally.in_doubt_lost
+    );
+}
+
+#[test]
+fn a_fault_at_any_step_loses_no_finished_blob_without_reading_back() {
+    let seeds = NO_READ_BACK..NO_READ_BACK + NO_READ_BACK_SEEDS;
+    // As with reading back: a blob whose file could not be synced never
+    // gets its name, and no write that failed is tried again.
+    let runs = faults_at_random_steps_of(seeds.clone(), Fault::Sync);
+    assert!(
+        runs.iter()
+            .all(|run| run.stopped && run.had_doubt && !run.kept)
+    );
+    let runs = faults_at_random_steps_of(seeds.clone(), Fault::Write);
+    assert!(runs.iter().all(|run| run.stopped && !run.kept));
+    let finishing = runs.iter().filter(|run| run.had_doubt).count();
+    assert!(
+        finishing > 0 && finishing < runs.len(),
+        "{finishing} of the {} writes failed inside finish",
+        runs.len()
+    );
+    let runs = faults_at_random_steps_of(seeds, Fault::Step);
+    assert!(runs.iter().any(|run| run.stopped));
 }
 
 #[test]
@@ -1161,6 +1220,29 @@ fn the_file_built_by_hand_matches_the_stores() {
             .read_file(&shard_of(&blob), &name_of(&blob))
             .expect("the file of the blob");
         assert!(file == file_of(&blob, &content), "{len} bytes");
+    }
+}
+
+#[test]
+fn the_file_built_by_hand_matches_the_one_of_a_store_that_does_not_read_back() {
+    let disk = disk(1);
+    let config = BlobConfig {
+        read_back: false,
+        ..BlobConfig::default()
+    };
+    let mut store = FileBlobStore::open(disk.dir(DIR), config).expect("open");
+    for len in [0, 1, 3, 65535, 65536, 65537, 150_000, 196_608, 196_615] {
+        let content = pattern(len, len as u64 + 1);
+        let blob = put(&mut store, &content);
+        assert_eq!(blob, ref_of(&content), "{len} bytes");
+        let file = disk
+            .read_file(&shard_of(&blob), &name_of(&blob))
+            .expect("the file of the blob");
+        assert!(file == file_of(&blob, &content), "{len} bytes");
+        assert!(
+            read_all(&store, &blob).expect("read") == content,
+            "{len} bytes"
+        );
     }
 }
 

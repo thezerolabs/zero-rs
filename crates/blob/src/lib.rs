@@ -23,7 +23,8 @@
 //!
 //! * When a blob is stored, the SHA-256 that names it is worked out from
 //!   the bytes the store is given. Before the name is given, the bytes
-//!   written are read back and compared with them by a CRC-32C.
+//!   written are read back and compared with them by a CRC-32C, unless
+//!   [`BlobConfig::read_back`] is turned off.
 //! * Every read checks the length of the file and its header against the
 //!   name asked for, and the CRC-32C of each chunk it returns bytes from.
 //!   A damaged or cut-off file produces an error, never a panic and never
@@ -42,6 +43,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod crc;
 pub mod file;
 pub mod mem;
 pub mod scope;
