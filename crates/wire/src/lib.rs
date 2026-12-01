@@ -192,6 +192,13 @@
 //!   for the server, with a request unanswered or output still on its way,
 //!   does not count. A client with nothing to say sends a `PING`; the
 //!   server answers each with a `PONG`.
+//! * A frame that has begun to arrive is held to the server's minimum rate
+//!   (1024 bytes a second unless set otherwise) in place of the idle
+//!   timeout. It may stand still for as long as the idle timeout, and the
+//!   bytes that arrive buy time only at the minimum rate. A frame of any
+//!   size that arrives at that rate or faster is taken, however long it
+//!   takes; one that arrives more slowly, or a byte now and then, makes the
+//!   server close the connection without sending anything more.
 //! * If the client takes none of the waiting output for the write timeout
 //!   (30 seconds unless set otherwise), the server closes the connection.
 //!   What the client takes buys it time only at the server's minimum rate

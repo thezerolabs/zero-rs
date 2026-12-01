@@ -945,7 +945,13 @@ fn a_frame_that_arrives_with_the_deadline_keeps_the_connection() {
 
 #[test]
 fn part_of_a_frame_does_not_count_against_the_idle_timeout() {
-    let mut rig = Rig::open(WireConfig::default());
+    // With no minimum rate, which is how it was before there was one. With
+    // a rate, a frame that has begun has a time of its own.
+    let config = WireConfig {
+        min_rate: 0,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
     let deadline = rig.now + 60 * SECOND;
     let frame = message_frame(&command(1));
     rig.now += 30 * SECOND;
@@ -3760,4 +3766,199 @@ fn a_frame_that_arrives_a_byte_at_a_time_while_a_request_is_unanswered_is_closed
     assert!(rig.carrier.is_done());
     assert_eq!(rig.gateway.budget.used(), before);
     assert!(rig.gateway.stored.is_empty());
+}
+
+#[test]
+fn a_blob_sent_below_the_minimum_rate_is_closed_and_what_it_held_is_given_back() {
+    let config = WireConfig::default();
+    let grace = config.idle_timeout;
+    // A little under half the rate, at which a frame has twice the time it
+    // may stand still.
+    let slow = config.min_rate as usize / 2 - 12;
+    let mut rig = Rig::open(config);
+    rig.gateway.budget = Budget::new(64 << 20);
+    let before = rig.gateway.budget.used();
+    let bytes = blob_frame(1, 16 << 20);
+    rig.send(&bytes[..slow]);
+    let start = rig.now;
+    let mut sent = slow;
+    drip(&mut rig, SECOND, start + 2 * grace, |rig| {
+        rig.client.write_all(S, &bytes[sent..sent + slow]);
+        sent += slow;
+    });
+    assert!(
+        rig.now <= start + 2 * grace,
+        "still open {} seconds after the blob began to arrive",
+        (rig.now - start) / SECOND
+    );
+    // Not much sooner either: it was given what its bytes were worth.
+    assert!(rig.now > start + grace * 19 / 10);
+    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    assert_eq!(rig.gateway.budget.used(), before);
+    assert!(rig.gateway.stored.is_empty());
+}
+
+#[test]
+fn a_frame_that_has_begun_has_a_time_of_its_own_in_place_of_the_idle_clock() {
+    let mut rig = Rig::open(WireConfig::default());
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+    let frame = message_frame(&command(1));
+
+    // The first bytes of a frame stop the idle clock, and the frame may
+    // stand still for as long as the connection may be idle.
+    rig.now += 30 * SECOND;
+    rig.send(&frame[..3]);
+    let deadline = rig.now + 60 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    // What comes of it buys time only at the minimum rate: ten bytes are
+    // worth ten 1024ths of a second, rounded up to a whole nanosecond.
+    rig.now += 59 * SECOND;
+    rig.send(&frame[3..13]);
+    let deadline = deadline + 9_765_625;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+
+    rig.now = deadline - 1;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+    rig.now = deadline;
+    rig.drive();
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    assert!(rig.gateway.messages.is_empty());
+    assert!(rig.nothing_to_read());
+}
+
+#[test]
+fn each_frame_starts_with_a_time_of_its_own_and_the_idle_clock_starts_afresh_after_it() {
+    let mut rig = Rig::open(WireConfig::default());
+    let ping = ping_frame(b"still here");
+    rig.now += 10 * SECOND;
+    rig.send(&ping[..4]);
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+
+    // A frame that ends in the turn in which its time does is taken, and
+    // the connection may be idle again from then.
+    rig.now += 60 * SECOND;
+    rig.send(&ping[4..]);
+    assert!(!rig.carrier.is_done());
+    assert_eq!(rig.read(), vec![pong(b"still here")]);
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+
+    // The next frame is not held to what is left of the first one's time.
+    rig.now += 59 * SECOND;
+    rig.send(&ping[..4]);
+    assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 60 * SECOND));
+    rig.now += 59 * SECOND;
+    rig.send(&ping[4..]);
+    assert_eq!(rig.read(), vec![pong(b"still here")]);
+    assert!(!rig.carrier.is_done());
+}
+
+#[test]
+fn bytes_of_a_frame_that_come_once_the_time_is_up_buy_no_more_of_it() {
+    let config = WireConfig::default();
+    let grace = config.idle_timeout;
+    let mut rig = Rig::open(config);
+    let bytes = blob_frame(1, 100_000);
+    rig.send(&bytes[..100]);
+    // Far more bytes than the time is worth, in the turn in which it ends,
+    // and still not the whole frame.
+    rig.now += grace;
+    rig.send(&bytes[100..40_000]);
+    assert!(rig.carrier.is_done());
+    assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+    assert!(rig.gateway.stored.is_empty());
+}
+
+#[test]
+fn a_frame_is_not_held_to_the_rate_while_the_carrier_does_not_read() {
+    // Whether the client sends more of its frame while the carrier does
+    // not read.
+    for more in [false, true] {
+        let config = WireConfig {
+            max_pending_output: 2000,
+            ..WireConfig::default()
+        };
+        let (idle, rate) = (config.idle_timeout, config.min_rate as usize);
+        let mut rig = Rig::open(config);
+        rig.send(&message_frame(&query(1)));
+        let bytes = blob_frame(2, 10_000);
+        rig.send(&bytes[..1000]);
+        assert_eq!(rig.carrier.next_timeout(), Some(rig.now + idle));
+
+        // More waits for the client than may, so the carrier reads no
+        // further, and only the output has a deadline.
+        rig.now += 10 * SECOND;
+        rig.client.set_window(rate);
+        rig.deliver(1, answer(100_000));
+        assert_eq!(rig.carrier.next_timeout(), Some(rig.now + 30 * SECOND));
+        if more {
+            rig.client.write_all(S, &bytes[1000..2000]);
+        }
+
+        // The client takes its answer at the minimum rate, for longer than
+        // a frame may stand still.
+        let start = rig.now;
+        let mut reading_again = None;
+        let mut events = Vec::new();
+        while events.is_empty() {
+            let (answered, _) = rig.read_counted();
+            events.extend(answered);
+            rig.now += SECOND;
+            rig.drive();
+            assert!(!rig.carrier.is_done(), "more {more}: {:?}", rig.closed());
+            if reading_again.is_none() && rig.carrier.pending_output() < 2000 {
+                reading_again = Some(rig.now);
+            }
+        }
+        assert!(rig.now - start > idle, "more {more}");
+        assert_eq!(events, vec![reply_event(1, answer(100_000))]);
+
+        // The frame has a time of its own from when the carrier read again,
+        // whether or not anything came of it then.
+        let deadline = reading_again.unwrap() + idle;
+        assert!(deadline > rig.now);
+        assert_eq!(rig.carrier.next_timeout(), Some(deadline), "more {more}");
+        rig.client.set_window(64 * 1024);
+        if more {
+            rig.send(&bytes[2000..]);
+            assert_eq!(rig.gateway.stored.len(), 1, "more {more}");
+            assert_eq!(rig.gateway.stored[0].1.len(), 10_000);
+        } else {
+            rig.now = deadline;
+            rig.drive();
+            assert_eq!(rig.closed(), abandoned("frame is arriving too slowly"));
+        }
+    }
+}
+
+#[test]
+fn with_no_minimum_rate_a_frame_has_no_time_of_its_own() {
+    let config = WireConfig {
+        min_rate: 0,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    // With a request unanswered the connection is not idle, and nothing
+    // else bounds a frame.
+    rig.send(&message_frame(&query(1)));
+    let bytes = blob_frame(2, 10_000);
+    rig.send(&bytes[..1000]);
+    assert_eq!(rig.carrier.next_timeout(), None);
+    rig.now += 3600 * SECOND;
+    rig.drive();
+    assert!(!rig.carrier.is_done());
+
+    // Once the answer has left, the frame has to end before the connection
+    // has been idle for too long, and its bytes do not move that.
+    rig.deliver(1, answer(10));
+    let deadline = rig.now + 60 * SECOND;
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now += 59 * SECOND;
+    rig.send(&bytes[1000..2000]);
+    assert_eq!(rig.carrier.next_timeout(), Some(deadline));
+    rig.now = deadline;
+    rig.drive();
+    assert_eq!(rig.closed(), abandoned("idle timeout"));
 }

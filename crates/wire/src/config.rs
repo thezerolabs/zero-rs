@@ -69,6 +69,16 @@ pub struct WireConfig {
     /// `PING` now and then. Time the client spends waiting for the server
     /// does not count: while a request is unanswered or output is waiting to
     /// be sent the clock is stopped, and it starts afresh afterwards.
+    ///
+    /// Nor does the time a frame takes to arrive. A frame that has begun is
+    /// held to [`WireConfig::min_rate`] instead, whatever else the
+    /// connection waits for: it may stand still for this long, and the
+    /// bytes that come of it buy time only at that rate, and never more
+    /// than this much. So a frame of any size that keeps to the rate is
+    /// given the time it needs, and the clock starts afresh when it has
+    /// ended (DX11802). With no minimum rate a frame that is arriving does
+    /// not stop the clock: it has to end before the clock runs out
+    /// (DX11803).
     pub idle_timeout: Nanos,
     /// How long a new connection may take to send the preface before it is
     /// closed.
@@ -79,12 +89,15 @@ pub struct WireConfig {
     /// It is also the longest a connection is kept open to send what was
     /// queued ahead of a `GOAWAY`, at whatever rate the client takes it.
     pub write_timeout: Nanos,
-    /// The fewest bytes a second a client may take while output waits for
-    /// it. A client that keeps to it is never closed for being slow. One
-    /// below it is closed after about
-    /// `write_timeout / (1 - rate / min_rate)`, and one that takes a byte
-    /// now and then after about `write_timeout`. Zero asks for no rate: any
-    /// byte the client takes then starts `write_timeout` again (DX11801).
+    /// The fewest bytes a second a client may move while it owes bytes:
+    /// while output waits for it, and while a frame of its own is still
+    /// arriving. A client that keeps to it is never closed for being slow.
+    /// One below it is closed after about `grace / (1 - rate / min_rate)`,
+    /// and one that moves a byte now and then after about `grace`, where
+    /// `grace` is `write_timeout` for output and `idle_timeout` for a
+    /// frame. Zero asks for no rate: any byte the client takes then starts
+    /// `write_timeout` again, and a frame has no time of its own (DX11801,
+    /// DX11803).
     pub min_rate: u32,
 }
 

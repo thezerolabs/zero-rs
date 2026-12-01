@@ -43,6 +43,10 @@ const BATCH_ENTRIES: usize = 4096;
 /// connections hold has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
+/// Why a connection is closed when a frame of its client's arrives more
+/// slowly than the minimum rate allows.
+const TOO_SLOW: &[u8] = b"frame is arriving too slowly";
+
 /// How far along the connection is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Phase {
@@ -92,10 +96,13 @@ struct Sub {
 /// [`Dispatch`] gives. When that has no room, the client is told
 /// `Overloaded` and the connection closes.
 ///
-/// How long it holds output is bounded too. Output that waits for the
-/// client may stand still for [`WireConfig::write_timeout`], and what the
-/// client takes buys time only at [`WireConfig::min_rate`]: a client that
-/// takes a byte now and then is closed all the same (DX11800).
+/// How long it holds these is bounded too. Output that waits for the
+/// client may stand still for [`WireConfig::write_timeout`], and a frame
+/// that has begun to arrive for [`WireConfig::idle_timeout`]. Bytes that
+/// move buy time only at [`WireConfig::min_rate`]: a client that moves a
+/// byte now and then is closed all the same, and one that keeps to the
+/// rate is given the time a frame or a reply of any size needs (DX11800,
+/// DX11802).
 ///
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
@@ -161,6 +168,10 @@ pub struct WireCarrier {
     /// Only bytes it takes move it on, and only at the minimum rate
     /// (DX11800).
     stall: Option<Pace>,
+    /// The pace of a frame that has begun to arrive and has not ended,
+    /// while the carrier reads. It runs in place of the idle clock, and is
+    /// held to the same rate (DX11802).
+    arriving: Option<Pace>,
     closing_at: Option<Nanos>,
     /// What is taken from the server's budget for what the connection
     /// holds.
@@ -199,6 +210,7 @@ impl WireCarrier {
             preface_at: None,
             idle_at: None,
             stall: None,
+            arriving: None,
             closing_at: None,
             charge: Charge::new(),
         }
@@ -455,9 +467,14 @@ impl WireCarrier {
                     if self.held() {
                         break;
                     }
+                    let offered = input.len();
                     match self.decoder.decode(&mut input) {
-                        Ok(Some(frame)) => self.on_frame(frame, early, gateway, now),
-                        Ok(None) => {}
+                        Ok(Some(frame)) => {
+                            // The next frame starts with a time of its own.
+                            self.arriving = None;
+                            self.on_frame(frame, early, gateway, now);
+                        }
+                        Ok(None) => self.note_arriving(offered - input.len(), now),
                         Err(error) => self.fail(&error, now),
                     }
                 }
@@ -465,6 +482,24 @@ impl WireCarrier {
             }
         }
         data.len() - input.len()
+    }
+
+    /// Keeps the pace of the frame that is arriving, after `moved` bytes of
+    /// it have come and it has not ended. With no minimum rate there is no
+    /// such pace: the frame has to end before the connection has been idle
+    /// for too long, as before there was a rate (DX11803).
+    fn note_arriving(&mut self, moved: usize, now: Nanos) {
+        if self.config.min_rate == 0 {
+            return;
+        }
+        let grace = self.config.idle_timeout;
+        match &mut self.arriving {
+            // Bytes that come once the time has run out buy no more of it:
+            // the carrier reads before it looks at its deadlines.
+            Some(pace) if pace.expired(now) => {}
+            Some(pace) => pace.moved(now, moved, self.config.min_rate, grace),
+            None => self.arriving = Some(Pace::start(now, grace)),
+        }
     }
 
     /// Acts on one frame from the client.
@@ -783,6 +818,18 @@ impl WireCarrier {
         if self.phase != Phase::Open {
             return;
         }
+        // A frame that has begun owes its rest, and is held to the minimum
+        // rate for it, but only while the carrier reads. While reading
+        // waits, for the gateway or for the client to take its output, the
+        // rest of the frame is not being taken, so no time is held against
+        // it, and it starts with a time of its own when reading goes on
+        // (DX11802).
+        let arriving = self.config.min_rate != 0 && self.decoder.is_mid_frame();
+        if !arriving || self.held() {
+            self.arriving = None;
+        } else if self.arriving.is_none() {
+            self.arriving = Some(Pace::start(now, self.config.idle_timeout));
+        }
         if self.in_flight > 0 || self.pending_output() > 0 {
             // The client is waiting for the server, not the other way
             // round, so this time is not held against it. It may also be
@@ -793,6 +840,9 @@ impl WireCarrier {
             // The client has no more to ask and everything has been
             // answered.
             self.end(conn);
+        } else if arriving {
+            // The client is not idle: its frame has a deadline of its own.
+            self.idle_at = None;
         } else if self.idle_at.is_none() {
             self.idle_at = Some(now.saturating_add(self.config.idle_timeout));
         }
@@ -806,6 +856,7 @@ impl WireCarrier {
             _ if self.stall.is_some_and(|pace| pace.expired(now)) => b"client is not reading",
             Phase::Closing if due(self.closing_at) => b"client is not reading",
             Phase::Preface if due(self.preface_at) => b"preface timeout",
+            Phase::Open if self.arriving.is_some_and(|pace| pace.expired(now)) => TOO_SLOW,
             Phase::Open if due(self.idle_at) => b"idle timeout",
             _ => return,
         };
@@ -827,6 +878,7 @@ impl WireCarrier {
         self.closing_at = Some(now.saturating_add(self.config.write_timeout));
         self.preface_at = None;
         self.idle_at = None;
+        self.arriving = None;
         self.kept = Vec::new();
         self.kept_from = 0;
         self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
@@ -861,6 +913,7 @@ impl WireCarrier {
         self.preface_at = None;
         self.idle_at = None;
         self.stall = None;
+        self.arriving = None;
         self.closing_at = None;
     }
 }
@@ -959,10 +1012,17 @@ impl Carrier for WireCarrier {
             return Some(0);
         }
         let stall = self.stall.map(|pace| pace.deadline());
-        [self.preface_at, self.idle_at, stall, self.closing_at]
-            .into_iter()
-            .flatten()
-            .min()
+        let arriving = self.arriving.map(|pace| pace.deadline());
+        [
+            self.preface_at,
+            self.idle_at,
+            stall,
+            arriving,
+            self.closing_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn is_done(&self) -> bool {
