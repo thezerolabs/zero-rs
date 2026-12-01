@@ -5,6 +5,11 @@
 //! machine can still lose it later. A directory that was made and never
 //! synced into the one above it goes at a crash, with the log in it.
 //!
+//! A sector that a torn write covered in part can be left as noise. A log
+//! that pads its batches to the sector, as one that writes past the cache
+//! does, never writes part of a sector, so no crash costs it anything it
+//! had: it keeps every rule, and no recovery is refused.
+//!
 //! `ZR_SIM_SEED` runs one seed alone.
 
 mod common;
@@ -134,6 +139,70 @@ fn the_same_seed_gives_the_same_run_when_crashes_are_of_the_process_by_chance() 
             "seed {seed}: the disks counted differently"
         );
     });
+}
+
+#[test]
+fn a_log_padded_to_the_sector_loses_nothing_it_had_when_torn_sectors_are_left_as_noise() {
+    let all = seeds(21_000, 300);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        // Padded to the sector, or to the block, from the first open.
+        let mut world = world(SimConfig {
+            direct_align: [512, 4096][(seed % 2) as usize],
+            ..cfg(seed)
+        });
+        world.disk().set_faults(Faults {
+            crash_scramble: (1, 2),
+            ..world.disk().faults()
+        });
+        let mut load = Load::new(Mix::all());
+        let plan = Plan {
+            steps: STEPS,
+            ..Plan::default()
+        };
+        // A recovery that is refused for damage ends the run, and fails it.
+        let report = drive(&mut world, &plan, &mut load).map_err(failed)?;
+        if let Err(e) = load.one_answer_each() {
+            fail(&world, e);
+        }
+        let looked_up = load.acknowledged_are_in_the_log(&mut world);
+        let (stats, disk) = (&report.stats, &report.disk);
+        Ok([
+            disk.crashes,
+            stats.mid_append,
+            disk.scrambled_sectors,
+            disk.rewritten_sectors,
+            report.checked.acknowledged,
+            looked_up,
+        ])
+    });
+    let runs = all_passed(runs);
+    let [
+        crashes,
+        mid_append,
+        scrambled,
+        rewritten,
+        acknowledged,
+        looked_up,
+    ] = total(&runs);
+    println!("{count} seeds of {STEPS} steps, the log padded to 512 or to 4096 bytes:");
+    println!(
+        "  {crashes} crashes, {mid_append} with records not yet durable, {scrambled} sectors left as noise, {rewritten} durable sectors put at risk by an append"
+    );
+    println!(
+        "  checked: {acknowledged} acknowledged commands against the history, {looked_up} looked up in the log"
+    );
+    if one_seed() {
+        return;
+    }
+    assert_eq!(
+        rewritten, 0,
+        "a padded log wrote into a sector that held durable data"
+    );
+    assert!(
+        mid_append >= count,
+        "only {mid_append} crashes with records not yet durable"
+    );
 }
 
 /// The log of a partition as a server lays it out: in a directory of its
