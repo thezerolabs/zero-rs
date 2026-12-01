@@ -6,7 +6,9 @@
 //! decodes must encode to bytes that decode to the same value, and encoding
 //! that value again must give the same bytes: the codec reads back all it
 //! writes, and writes one form for each value. Values built from the input
-//! must survive an encoding and a decoding unchanged.
+//! must survive an encoding and a decoding unchanged. Every run counts its
+//! allocations and holds them to a bound that grows with the input
+//! (DX0853).
 
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, Refusal};
@@ -15,16 +17,26 @@ use zr_gateway::{Kind, Message, Outbound, Reply};
 
 use crate::input::{Input, Script};
 use crate::values;
+use crate::work::{Linear, counted};
+
+/// The allocations one run may make, for each byte of input.
+const ALLOCATIONS: Linear = Linear {
+    base: 64,
+    per_unit: 4,
+};
 
 /// Runs one input.
 pub fn run(data: &[u8]) {
-    let mut input = Input::new(data);
-    match input.byte() % 4 {
-        0 => message_bytes(input.rest()),
-        1 => outbound_bytes(input.rest()),
-        2 => message_value(&mut input),
-        _ => outbound_value(&mut input),
-    }
+    let ((), allocations) = counted(|| {
+        let mut input = Input::new(data);
+        match input.byte() % 4 {
+            0 => message_bytes(input.rest()),
+            1 => outbound_bytes(input.rest()),
+            2 => message_value(&mut input),
+            _ => outbound_value(&mut input),
+        }
+    });
+    ALLOCATIONS.check("gateway codec allocations", allocations, data.len() as u64);
 }
 
 fn message_bytes(bytes: &[u8]) {
