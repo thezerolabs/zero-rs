@@ -116,14 +116,16 @@ fn not_found() -> Refusal {
 }
 
 /// What the caller of a blob store call that failed is told. A store with
-/// no room is overloaded, with `retry_after_ms` as the hint.
+/// no room is overloaded, with `retry_after_ms` as the hint; the store's own
+/// text is not passed on, since the counts in it are of every tenant's
+/// uploads.
 fn refusal(error: StoreError, retry_after_ms: u32) -> Refusal {
     let code = match &error {
         StoreError::NotFound => return not_found(),
         StoreError::Invalid(_) => RefusalCode::TooLarge,
         StoreError::Full(_) => {
             return Refusal {
-                detail: error.to_string(),
+                detail: "no room to stage another upload for now".into(),
                 ..Refusal::overloaded(retry_after_ms)
             };
         }

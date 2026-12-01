@@ -1323,6 +1323,18 @@ fn blob_id(blob: &BlobRef) -> String {
     format!("{}-{}", blob.hex(), blob.len)
 }
 
+/// A response's status, header fields and body, but for the `date` field,
+/// which changes by the second.
+fn seen(response: &Response) -> (u16, Vec<(String, String)>, &str) {
+    let fields = response
+        .headers
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("date"))
+        .cloned()
+        .collect();
+    (response.status, fields, response.text())
+}
+
 #[test]
 fn a_tenant_is_told_another_tenants_blob_does_not_exist_over_http_and_native() {
     const CONTRACT: &[u8] = b"secret-contract";
@@ -1387,11 +1399,7 @@ fn a_tenant_is_told_another_tenants_blob_does_not_exist_over_http_and_native() {
     for token in ["tenant-b", ""] {
         for name in [of_a, sha256] {
             let got = http_as(web, token, "GET", &format!("/blobs/{}", blob_id(&name)), "");
-            assert_eq!(
-                (got.status, got.text()),
-                (absent.status, absent.text()),
-                "{token:?} asking for {name:?}"
-            );
+            assert_eq!(seen(&got), seen(&absent), "{token:?} asking for {name:?}");
         }
     }
 

@@ -296,6 +296,11 @@ fn past_the_bound_on_staged_blobs_an_upload_is_refused_as_overloaded() {
     let refused = handle.store_blob(&b"third"[..]).wait().unwrap_err();
     assert_eq!(refused.code, RefusalCode::Overloaded, "{refused:?}");
     assert!(refused.retry_after_ms > 0);
+    // Nothing in it counts the uploads staged: they are every tenant's.
+    assert!(
+        !refused.detail.contains(|c: char| c.is_ascii_digit()),
+        "{refused:?}"
+    );
     // Once a fact names one, it is no longer staged, and there is room.
     delivered(handle.command("ann", Command::Deliver(first)).wait());
     wait_for("the first upload to be pinned", || store.staged().0 == 1);
