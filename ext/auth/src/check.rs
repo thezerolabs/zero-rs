@@ -182,6 +182,9 @@ impl TokenAuth {
     ///
     /// A limit with a rate of zero never gives a failure back: a host whose
     /// credentials have failed `burst` times is turned away from then on.
+    /// Such a host also keeps its place in the table for good, so once
+    /// [`TokenAuth::source_limit`] hosts have failed, no further host is
+    /// counted.
     pub fn failure_limit(mut self, limit: Option<FailureLimit>) -> TokenAuth {
         self.failures = Failures::new(limit, self.failures.max());
         self
