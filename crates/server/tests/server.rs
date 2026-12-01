@@ -628,6 +628,98 @@ fn mqtt_refuses_a_bad_credential_at_connect_where_one_is_required() {
     runtime.shutdown();
 }
 
+/// An MQTT PUBLISH: at QoS 1 with the packet identifier given, at QoS 0
+/// with none.
+fn mqtt_publish(topic: &str, packet_id: Option<u16>, payload: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    mqtt_string(&mut body, topic);
+    if let Some(id) = packet_id {
+        body.extend_from_slice(&id.to_be_bytes());
+    }
+    body.extend_from_slice(payload.as_bytes());
+    mqtt_packet(if packet_id.is_some() { 0x32 } else { 0x30 }, &body)
+}
+
+#[test]
+fn mqtt_subscribes_after_other_requests_twice_on_one_connection() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Mqtt, local())
+        .start()
+        .unwrap();
+    let mut stream = connect(server.addr(Protocol::Mqtt).unwrap());
+    stream.write_all(&mqtt_connect(None)).unwrap();
+    assert_eq!(
+        mqtt_read(&mut stream),
+        (0x20, vec![0, 0]),
+        "CONNACK, accepted"
+    );
+
+    let mut packet_id = 0u16;
+    for key in ["frank", "grace"] {
+        let topic = format!("c/deposit/{key}");
+        // Several publishes come first, at both qualities of service, so
+        // the subscribe is far from the first thing the connection asks:
+        // the second time round it follows a subscription as well.
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            packet_id += 1;
+            sent.push(packet_id);
+            stream
+                .write_all(&mqtt_publish(&topic, Some(packet_id), "1"))
+                .unwrap();
+            stream.write_all(&mqtt_publish(&topic, None, "1")).unwrap();
+        }
+        let mut acked = Vec::new();
+        for _ in 0..sent.len() {
+            let (kind, body) = mqtt_read(&mut stream);
+            assert_eq!(kind, 0x40, "{key}: a PUBACK, got {body:?}");
+            acked.push(u16::from_be_bytes([body[0], body[1]]));
+        }
+        acked.sort_unstable();
+        assert_eq!(acked, sent, "{key}: every publish acknowledged");
+
+        packet_id += 1;
+        let mut subscribe = packet_id.to_be_bytes().to_vec();
+        mqtt_string(&mut subscribe, &format!("t/{key}"));
+        subscribe.push(0);
+        stream.write_all(&mqtt_packet(0x82, &subscribe)).unwrap();
+        let [high, low] = packet_id.to_be_bytes();
+        assert_eq!(
+            mqtt_read(&mut stream),
+            (0x90, vec![high, low, 0]),
+            "{key}: SUBACK, granted QoS 0"
+        );
+
+        // What is published to the key now is delivered. The push and the
+        // acknowledgement may come in either order.
+        packet_id += 1;
+        stream
+            .write_all(&mqtt_publish(&topic, Some(packet_id), "7"))
+            .unwrap();
+        let (mut acked, mut pushed) = (false, false);
+        while !(acked && pushed) {
+            let (kind, body) = mqtt_read(&mut stream);
+            match kind & 0xf0 {
+                0x40 => {
+                    assert_eq!(body, packet_id.to_be_bytes(), "{key}: PUBACK");
+                    acked = true;
+                }
+                0x30 => {
+                    let topic_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    assert_eq!(&body[2..2 + topic_len], format!("t/{key}").as_bytes());
+                    assert_eq!(&body[2 + topic_len..], b"deposited 7");
+                    pushed = true;
+                }
+                other => panic!("{key}: unexpected packet {other:#x}"),
+            }
+        }
+    }
+    stream.write_all(&[0xe0, 0]).unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
+
 /// Reads SMTP reply lines until one without a continuation.
 fn smtp_reply(reader: &mut impl BufRead) -> (u16, String) {
     let mut all = String::new();
