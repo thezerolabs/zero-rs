@@ -156,8 +156,12 @@ pub struct Counters {
     /// Faulty batches replaced with a copy from a peer.
     pub repaired: u64,
     /// Faulty batches without a header that it split, because a header of
-    /// the log it followed showed that a batch ends inside.
+    /// the log it followed showed that a batch ends inside, or a peer's
+    /// headers did while it followed no log.
     pub splits: u64,
+    /// Runs of batches without headers whose batches' ends it learned from
+    /// a peer's headers, proved by the chain, while it followed no log.
+    pub probed: u64,
     /// Batches found damaged while it ran.
     pub found_faulty: u64,
     /// Times the reading back of the log wrapped around.
@@ -283,6 +287,27 @@ struct Sync {
     /// Batches of the source to fetch and append, in order, after the end
     /// of this log.
     want: VecDeque<BatchHeader>,
+}
+
+/// Learning, while no log is followed, where the batches of a run without
+/// headers end (DX15134): a peer is asked for the headers that follow the
+/// end below the run, and they are used only once they link from the chain
+/// hash known there to the one known at the run's end.
+#[derive(Clone, Debug)]
+struct Probe {
+    /// The peer asked last.
+    peer: u16,
+    /// The end below the run, and the chain hash there.
+    from: u64,
+    from_hash: u64,
+    /// The first end at or after the run's whose chain hash is known, at or
+    /// below the commit point, and that chain hash.
+    to: u64,
+    to_hash: u64,
+    /// The headers taken so far, in order, linking from `from`.
+    headers: Vec<BatchHeader>,
+    /// When the request outstanding was sent.
+    asked: Nanos,
 }
 
 /// What a DoViewChange said.
@@ -543,6 +568,7 @@ pub struct Replica {
     /// The pre-vote under way, while a wait has run out.
     asking: Option<Asking>,
     sync: Option<Sync>,
+    probe: Option<Probe>,
     early: BTreeMap<u64, (BatchHeader, Bytes)>,
     // In a view change.
     /// It started, in a group of more than one, from a superblock that
@@ -651,6 +677,7 @@ impl Replica {
             patience: config.election_timeout,
             asking: None,
             sync: None,
+            probe: None,
             early: BTreeMap::new(),
             barred: false,
             deadline: now,
@@ -1624,6 +1651,7 @@ impl Replica {
         self.echo = false;
         self.asking = None;
         self.sync = None;
+        self.probe = None;
         self.early.clear();
         self.install = None;
         self.svc = 0;
@@ -1658,6 +1686,7 @@ impl Replica {
                 }
             }
         }
+        self.probe_progress(now, out);
         self.request_repairs(now, out);
         self.transfer_progress(now, out);
         self.advance_readable();
@@ -2824,6 +2853,13 @@ impl Replica {
         else {
             return;
         };
+        let probed = self.probe.as_ref().is_some_and(|p| {
+            p.peer == from && p.headers.last().map_or(p.from, |h| h.last().0) == after
+        });
+        if probed {
+            self.on_probe_headers(now, from, after, after_hash, headers, out);
+            return;
+        }
         let Some(s) = &self.sync else {
             return;
         };
@@ -3148,6 +3184,166 @@ impl Replica {
             f.at = now;
             let hash = f.hash;
             self.send(p, Body::RepairRequest { first, hash }, out);
+        }
+    }
+
+    /// What a probe asks about: the lowest faulty run without headers that
+    /// ends at or below the commit point, from the end below it, with its
+    /// chain hash, to the first end at or after the run's own whose chain
+    /// hash is known, with that one. `None` if there is no such run or
+    /// either chain hash is not known.
+    fn probe_span(&self) -> Option<(u64, u64, u64, u64)> {
+        let first = self.log.first_without_header()?;
+        let from = first - 1;
+        let from_hash = self.log.hash_at(from)?;
+        let i = self.log.index_starting(first)?;
+        let (to, to_hash) = self.log.entries()[i..]
+            .iter()
+            .take_while(|e| e.header.is_none() && !e.intact && e.last <= self.commit)
+            .find_map(|e| e.hash.map(|h| (e.last, h)))?;
+        Some((from, from_hash, to, to_hash))
+    }
+
+    /// While this replica follows no log, as a primary does, or follows one
+    /// from above the run, because its source released into it, it learns
+    /// from a peer where the batches of its lowest run without headers at
+    /// or below its commit point end, which a sync would show it
+    /// (DX15134). A request that times out goes to the next peer, and what
+    /// was taken of the answers before is dropped.
+    fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let span = if self.status == Status::Normal && self.cfg.replicas > 1 {
+            self.probe_span().filter(|&(from, ..)| {
+                // A sync that is still below the run shows where its batches
+                // end, and splits it (DX15122).
+                self.sync.as_ref().is_none_or(|s| s.shown > from)
+            })
+        } else {
+            None
+        };
+        let Some((from, from_hash, to, to_hash)) = span else {
+            self.probe = None;
+            return;
+        };
+        let n = self.cfg.replicas;
+        let me = self.cfg.replica;
+        let next = |p: u16| {
+            let q = (p + 1) % n;
+            if q == me { (q + 1) % n } else { q }
+        };
+        let timeout = self.cfg.request_timeout;
+        match self.probe.as_mut() {
+            Some(p) if (p.from, p.from_hash, p.to, p.to_hash) == (from, from_hash, to, to_hash) => {
+                if now < p.asked + timeout {
+                    return;
+                }
+                p.peer = next(p.peer);
+                p.headers.clear();
+                p.asked = now;
+            }
+            _ => {
+                self.probe = Some(Probe {
+                    peer: next(me),
+                    from,
+                    from_hash,
+                    to,
+                    to_hash,
+                    headers: Vec::new(),
+                    asked: now,
+                });
+            }
+        }
+        let peer = self.probe.as_ref().map_or(me, |p| p.peer);
+        self.send(peer, Body::HeadersRequest { after: from }, out);
+    }
+
+    /// A peer's answer to a probe. Headers that follow on from what was
+    /// taken so far are taken; once one ends at the probe's end with the
+    /// chain hash known there, all are used. Headers that reach or pass
+    /// that end otherwise are dropped with all taken before them, and the
+    /// next peer is asked once the request times out (DX15134).
+    fn on_probe_headers(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        after: u64,
+        after_hash: u64,
+        headers: Vec<BatchHeader>,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(p) = self.probe.as_mut() else {
+            return;
+        };
+        let (mut shown, mut shown_hash) = p
+            .headers
+            .last()
+            .map_or((p.from, p.from_hash), |h| (h.last().0, h.hash()));
+        if from != p.peer || after != shown || after_hash != shown_hash {
+            return;
+        }
+        let taken = p.headers.len();
+        for h in headers {
+            if h.first.0 != shown + 1 || h.parent != shown_hash {
+                break;
+            }
+            shown = h.last().0;
+            shown_hash = h.hash();
+            p.headers.push(h);
+            if shown >= p.to {
+                break;
+            }
+        }
+        if shown >= p.to {
+            if shown == p.to && shown_hash == p.to_hash {
+                let proved = std::mem::take(&mut p.headers);
+                self.probe = None;
+                self.counters.probed += 1;
+                self.take_run_headers(proved);
+            } else {
+                p.headers.clear();
+            }
+            return;
+        }
+        if p.headers.len() > taken {
+            // More follows: it is asked for at once.
+            p.asked = now;
+            let peer = p.peer;
+            self.send(peer, Body::HeadersRequest { after: shown }, out);
+        }
+    }
+
+    /// Uses the headers a probe proved, which start where the run does and
+    /// follow each other: a batch held without a header in which one ends
+    /// is split there, and one that ends where it ends learns it, as a sync
+    /// does (DX15122, DX15134).
+    fn take_run_headers(&mut self, headers: Vec<BatchHeader>) {
+        for h in headers {
+            let first = h.first.0;
+            let Some(i) = self.log.index_starting(first) else {
+                return;
+            };
+            let e = self.log.get(i);
+            if e.header.is_some() || e.intact {
+                // Learned or written again since it was asked about.
+                continue;
+            }
+            let last = h.last().0;
+            if last < e.last {
+                self.log.split(i, h);
+                if self
+                    .fetch
+                    .get(&first)
+                    .is_some_and(|f| f.kind == Kind::Replace)
+                {
+                    // Asked for as one batch, which no peer has.
+                    self.fetch.remove(&first);
+                }
+                self.counters.splits += 1;
+            } else if last == e.last && e.hash.is_none_or(|x| x == h.hash()) {
+                self.log.learn(i, h.hash(), Some(h));
+            } else {
+                self.counters.anomalies += 1;
+                return;
+            }
         }
     }
 
