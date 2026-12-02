@@ -710,7 +710,8 @@ impl<A: App> Edge<A> {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(_) => {
                     // Out of descriptors or memory: try again shortly rather
-                    // than spin.
+                    // than spin. The connection waits in the system's queue.
+                    self.counts.accept_errors += 1;
                     self.accept_again = Some(now + 10_000_000);
                     return false;
                 }
@@ -730,10 +731,16 @@ impl<A: App> Edge<A> {
         peer: SocketAddr,
         now: Nanos,
     ) {
-        if self.held() >= self.shared.config.max_connections {
-            return;
-        }
-        let Some(id) = self.conns.vacant_key() else {
+        // Without room, for the edge holds as many connections as it may or
+        // its table has no slot to give, the socket is closed with nothing
+        // sent, and counted.
+        let room = if self.held() < self.shared.config.max_connections {
+            self.conns.vacant_key()
+        } else {
+            None
+        };
+        let Some(id) = room else {
+            self.counts.closed_at_limit += 1;
             return;
         };
         let source = match self.sources.admit(peer.ip()) {
