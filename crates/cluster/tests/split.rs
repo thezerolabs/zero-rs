@@ -280,38 +280,48 @@ fn a_primary_takes_no_headers_for_its_run_that_do_not_lead_to_the_chain_hash_it_
     // first, but its chain hash is not the one the batch after the run
     // names.
     let header = |first: u64| check_batch(&g.nodes[c].store.batches[&first]).unwrap();
-    let (h1, mut h2, h3) = (header(4), header(7), header(10));
+    let (h1, own, h3) = (header(4), header(7), header(10));
+    let mut h2 = own;
     h2.body_crc ^= 1;
     assert_eq!(h2.parent, h1.hash());
     assert_ne!(h2.hash(), h3.parent);
     let view = g.replica(b).view();
-    let body = Body::Headers {
-        normal: true,
-        log_view: view,
-        head: 12,
-        head_hash: h3.hash(),
-        after: 3,
-        after_hash: g.replica(b).hash_at(Lsn(3)).unwrap(),
-        base: 0,
-        base_hash: 0,
-        headers: vec![h1, h2],
-    };
-    g.call(b, |r, now, out| {
-        let message = Message {
-            cluster_id: CLUSTER,
-            partition: 0,
-            from: peer as u16,
-            view,
-            body,
+    let after_hash = g.replica(b).hash_at(Lsn(3)).unwrap();
+    let answer = |g: &mut Group, headers| {
+        let body = Body::Headers {
+            normal: true,
+            log_view: view,
+            head: 12,
+            head_hash: h3.hash(),
+            after: 3,
+            after_hash,
+            base: 0,
+            base_hash: 0,
+            headers,
         };
-        r.receive(now, message, out)
-    });
+        g.call(b, |r, now, out| {
+            let message = Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: peer as u16,
+                view,
+                body,
+            };
+            r.receive(now, message, out)
+        });
+    };
+    answer(&mut g, vec![h1, h2]);
     assert_eq!(known(&g, b)[1], (4, 9, true, false), "nothing was taken");
     assert_eq!(g.replica(b).counters().splits, 0);
     assert_eq!(g.replica(b).counters().anomalies, 0);
 
-    // The peer's own answer is taken, and the group settles once the old
-    // primary is back.
+    // The same answer with the peer's own headers is taken at once.
+    answer(&mut g, vec![h1, own]);
+    assert_eq!(known(&g, b)[1], (4, 6, true, false), "the run was split");
+    assert_eq!(known(&g, b)[2], (7, 9, true, false));
+    assert_eq!(g.replica(b).counters().splits, 1);
+
+    // Both parts are written again from the peers.
     assert!(
         g.run_until(5_000, |g| g.replica(b).faulty() == 0),
         "the run is repaired: {:?}",
