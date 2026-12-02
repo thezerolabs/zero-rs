@@ -1835,3 +1835,100 @@ fn a_replica_whose_last_batch_is_damaged_after_it_was_committed_marks_it_faulty_
         }
     }
 }
+
+/// Whether replica `i`'s store has answered its write of the batch at
+/// `lsn`, so that it may acknowledge it.
+fn holds(world: &ClusterWorld, i: usize, lsn: Lsn) -> bool {
+    world.replica(i).is_some_and(|r| r.held() >= lsn)
+}
+
+/// A calm group of three on `store` in which every call of one backup's
+/// disk stalls for 300 ms. A write goes on through the primary and the
+/// other backup, while the stalled backup's store, and so its
+/// acknowledgement, waits out the stalls. Returns how long its store took
+/// to answer.
+fn stalled_backup(seed: u64, store: LogStore) -> Nanos {
+    let mut cfg = calm_config(seed, 3);
+    cfg.store = store;
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    let (b, other) = ((p + 1) % 3, (p + 2) % 3);
+    let faults = world.config().disk.clone();
+    world.disk(b).set_faults(Faults {
+        stall: (1, 1),
+        stall_for: (300 * MS, 300 * MS),
+        ..faults.clone()
+    });
+    let lsn = world.write(p).expect("a settled primary takes a write");
+    let start = world.now();
+    until(&mut world, 2_000 * MS, |w| {
+        holds(w, other, lsn) && w.replica(p).is_some_and(|r| r.commit() >= lsn)
+    });
+    assert!(
+        !holds(&world, b, lsn),
+        "seed {seed}: replica {b}'s store answered within {} ms, though every call of its disk stalls for 300 ms",
+        (world.now() - start) / MS
+    );
+    until(&mut world, 10_000 * MS, |w| holds(w, b, lsn));
+    let took = world.now() - start;
+    world.disk(b).set_faults(faults);
+    settle(&mut world);
+    rules_kept(&mut world);
+    took
+}
+
+#[test]
+fn a_replica_whose_disk_stalls_acknowledges_only_once_its_store_has_waited_out_the_stalls() {
+    for seed in [88_001, 88_002] {
+        for store in [LogStore::Batches, calm_on_segments(seed, 3, 16).store] {
+            let took = stalled_backup(seed, store);
+            assert!(
+                took >= 300 * MS,
+                "seed {seed}, {store:?}: the store answered in {} ms",
+                took / MS
+            );
+        }
+    }
+}
+
+#[test]
+fn a_write_that_hangs_on_a_backups_disk_holds_its_acknowledgement_while_the_group_goes_on() {
+    for seed in [89_001, 89_002, 89_003] {
+        let mut world = started(calm_on_segments(seed, 3, 16));
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 3);
+        settle(&mut world);
+        let b = (p + 1) % 3;
+        world.disk(b).hang_next_write_syncs_in(CLUSTER_LOG_DIR, 1);
+        let lsn = world.write(p).expect("a settled primary takes a write");
+        world.advance(MS);
+        let last = commit_writes(&mut world, p, 3);
+        for _ in 0..500 {
+            world.advance(MS);
+        }
+        assert!(
+            world.replica(b).is_some_and(|r| r.head() >= last),
+            "seed {seed}: replica {b} did not receive the writes\n{}",
+            world.tail(40)
+        );
+        assert!(
+            !holds(&world, b, lsn),
+            "seed {seed}: replica {b}'s store answered a write that hangs\n{}",
+            world.tail(40)
+        );
+        assert!(
+            world.violations().is_empty(),
+            "seed {seed}: {:?}",
+            world.violations()
+        );
+        // Only a crash ends a write that hangs: the machine starts again
+        // without it, and the replica is sent what it lacks.
+        world.crash(b);
+        world.restart(b);
+        settle(&mut world);
+        assert!(holds(&world, b, last), "seed {seed}");
+        rules_kept(&mut world);
+    }
+}
