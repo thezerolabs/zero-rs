@@ -14,8 +14,23 @@ use crate::timers::Timers;
 
 /// The snapshot's first bytes, which end with its version. Version 2 holds
 /// the routing key of each remembered command, where version 1 held its
-/// hash.
-const MAGIC: &[u8; 8] = b"ZRSNAP\0\x02";
+/// hash. Version 3 holds besides, after each command's idempotency key, one
+/// byte that says whether it answers any caller ([`LEGACY`]) or the callers
+/// of one scope ([`SCOPED`]), and then that scope after its length. A
+/// partition that remembers no command for a scope is written in version 2,
+/// byte for byte as before scopes, and both versions are read.
+const MAGIC: &[u8; 8] = b"ZRSNAP\0\x03";
+
+/// The first bytes of a snapshot of version 2.
+const MAGIC_V2: &[u8; 8] = b"ZRSNAP\0\x02";
+
+/// What a snapshot of version 3 holds for a command that answers any
+/// caller, remembered from a record written before scopes.
+const LEGACY: u8 = 0;
+
+/// What a snapshot of version 3 holds for a command that answers the
+/// callers of one scope.
+const SCOPED: u8 = 1;
 
 /// The last position there is, which no record takes, so that the position
 /// after every record is one there is (D475, D478).
@@ -133,14 +148,17 @@ impl<A: App> Core<A> {
         self.timers.len()
     }
 
-    /// The one place a record changes the partition.
+    /// The one place a record changes the partition. A command with an
+    /// idempotency key is remembered for the scope it comes with, or, with
+    /// none, for any caller, as one read from a record written before scopes
+    /// is.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
         lsn: Lsn,
         at: Timestamp,
         key: &[u8],
-        idem: Option<IdemKey>,
+        idem: Option<(IdemKey, Option<&[u8]>)>,
         timer: Option<u64>,
         reply: &[u8],
         facts: &[A::Fact],
@@ -164,8 +182,8 @@ impl<A: App> Core<A> {
             };
             self.app.apply(&mut self.state, fact, &mut ctx);
         }
-        if let Some(k) = idem {
-            self.idem.insert(k, key, lsn, reply);
+        if let Some((k, scope)) = idem {
+            self.idem.insert(k, key, scope, lsn, reply);
         }
         self.applied = lsn;
         if at > self.at {
@@ -212,8 +230,11 @@ impl<A: App> Core<A> {
                 }
             }
         }
+        // A record of version 1 holds no scope, and what it remembers
+        // answers any caller.
+        let idem = view.idem.map(|k| (k, view.scope));
         self.commit(
-            lsn, view.at, view.key, view.idem, view.timer, view.reply, &facts, true,
+            lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true,
         );
         facts.clear();
         self.scratch = facts;
@@ -234,7 +255,8 @@ impl<A: App> Core<A> {
         if self.poisoned {
             return false;
         }
-        out.extend_from_slice(MAGIC);
+        let scoped = self.idem.scoped() > 0;
+        out.extend_from_slice(if scoped { MAGIC } else { MAGIC_V2 });
         out.extend_from_slice(&self.partition.to_le_bytes());
         out.extend_from_slice(&self.applied.0.to_le_bytes());
         out.extend_from_slice(&self.at.0.to_le_bytes());
@@ -250,8 +272,19 @@ impl<A: App> Core<A> {
         put_var(out, self.idem.len() as u64);
         for (key, entry) in self.idem.entries() {
             out.extend_from_slice(&key.0.to_le_bytes());
-            put_var(out, entry.key.len() as u64);
-            out.extend_from_slice(&entry.key);
+            if scoped {
+                match entry.scope() {
+                    None => out.push(LEGACY),
+                    Some(scope) => {
+                        out.push(SCOPED);
+                        put_var(out, scope.len() as u64);
+                        out.extend_from_slice(scope);
+                    }
+                }
+            }
+            let routing = entry.routing();
+            put_var(out, routing.len() as u64);
+            out.extend_from_slice(routing);
             out.extend_from_slice(&entry.lsn.0.to_le_bytes());
             put_var(out, entry.reply.len() as u64);
             out.extend_from_slice(&entry.reply);
@@ -291,9 +324,11 @@ impl<A: App> Core<A> {
             return Err(bad("checksum does not match"));
         }
         let mut cur = Cur(body);
-        if cur.take(MAGIC.len()) != Some(&MAGIC[..]) {
-            return Err(bad("not a snapshot of this version"));
-        }
+        let scoped = match cur.take(MAGIC.len()) {
+            Some(magic) if magic == MAGIC => true,
+            Some(magic) if magic == MAGIC_V2 => false,
+            _ => return Err(bad("not a snapshot of this version")),
+        };
         if cur.u32() != Some(partition) {
             return Err(bad("taken of another partition"));
         }
@@ -319,10 +354,20 @@ impl<A: App> Core<A> {
         let mut idem = IdemTable::new(idem_entries, idem_bytes);
         for _ in 0..cur.var().ok_or_else(truncated)? {
             let key = cur.u128().ok_or_else(truncated)?;
+            // Version 2 knew no scopes: what it remembers answers any caller.
+            let scope = if scoped {
+                match cur.take(1).ok_or_else(truncated)? {
+                    [LEGACY] => None,
+                    [SCOPED] => Some(cur.bytes().ok_or_else(truncated)?),
+                    _ => return Err(bad("remembers a command of an unknown kind")),
+                }
+            } else {
+                None
+            };
             let routing = cur.bytes().ok_or_else(truncated)?;
             let recorded = cur.u64().ok_or_else(truncated)?;
             let reply = cur.bytes().ok_or_else(truncated)?;
-            idem.insert(IdemKey(key), routing, Lsn(recorded), reply);
+            idem.insert(IdemKey(key), routing, scope, Lsn(recorded), reply);
         }
         let mut timers = Timers::default();
         for _ in 0..cur.var().ok_or_else(truncated)? {

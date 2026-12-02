@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_core::record::RecordWriter;
+use zr_core::record::{RecordWriter, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
     Records, Refusal, RefusalCode, Timestamp,
@@ -74,16 +74,36 @@ pub struct EngineConfig {
     pub max_parked_bytes: usize,
     /// The most commands remembered for idempotency.
     pub idem_entries: usize,
-    /// The most bytes remembered for idempotency: the replies and the routing
-    /// keys they were sent with. A command whose routing key and reply are
-    /// longer together is never remembered, so a repeat of it is decided
-    /// again (D147). Keep this at least the longest routing key taken (the
-    /// gateway's `max_key`) plus the longest reply the application gives.
+    /// The most bytes remembered for idempotency: the replies, and the
+    /// routing keys and scopes they were sent with. A command whose routing
+    /// key, scope and reply are longer together is never remembered, so a
+    /// repeat of it is decided again (D147). Keep this at least the longest
+    /// routing key taken (the gateway's `max_key`) plus `idem_scope_bytes`
+    /// plus the longest reply the application gives.
     pub idem_bytes: usize,
     /// The most timers fired in one tick.
     pub timer_burst: usize,
     /// The retry hint given with an overload refusal, in milliseconds.
     pub retry_after_ms: u32,
+    /// Whether a command's idempotency key is remembered for the scope of
+    /// its caller: the tenant and the principal given with it in
+    /// [`Caller`]. A caller of another scope who sends the same key with the
+    /// same routing key is then decided on its own, and never given this
+    /// caller's reply. On, the default, a record with an idempotency key
+    /// holds the scope, in version 2 of the record format, which releases
+    /// before it cannot read. Off, every record is written as before scopes,
+    /// and what is remembered from it answers any caller, as before. Either
+    /// way a repeat is answered only by what its own scope sent, or by a
+    /// command remembered from a record without a scope. Members that read
+    /// another's log, such as backups, take version 2 before the member that
+    /// writes it does, or this stays off until they all have.
+    pub idem_scope: bool,
+    /// The longest scope a command with an idempotency key may have while
+    /// `idem_scope` is on, in bytes: the tenant's length in the form of the
+    /// record format's lengths, the tenant and the principal. A longer one
+    /// is refused as a bad message before the command is decided. The scope
+    /// counts against `idem_bytes`.
+    pub idem_scope_bytes: usize,
 }
 
 impl Default for EngineConfig {
@@ -103,6 +123,8 @@ impl Default for EngineConfig {
             idem_bytes: 256 << 20,
             timer_burst: 256,
             retry_after_ms: 1,
+            idem_scope: true,
+            idem_scope_bytes: 256,
         }
     }
 }
@@ -510,6 +532,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     facts: Vec<A::Fact>,
     record: Vec<u8>,
     reply: Vec<u8>,
+    /// The scope of the command being decided, if it has an idempotency key.
+    scope: Vec<u8>,
     body: Vec<u8>,
     lagging: Vec<T>,
     stats: EngineStats,
@@ -626,6 +650,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             facts: Vec::new(),
             record: Vec::new(),
             reply: Vec::new(),
+            scope: Vec::new(),
             body: Vec::new(),
             lagging: Vec::new(),
             stats: EngineStats::default(),
@@ -901,7 +926,30 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // application's.
         let poisoned = self.inside;
         self.inside = true;
-        self.decide(token, caller, idem, command);
+        if idem.is_some() {
+            // The scope its idempotency key is remembered for: the tenant
+            // after its length, then the principal, so that no two callers
+            // have one scope.
+            self.scope.clear();
+            put_var(&mut self.scope, caller.tenant.len() as u64);
+            self.scope.extend_from_slice(caller.tenant);
+            self.scope.extend_from_slice(caller.principal);
+        }
+        if idem.is_some() && self.cfg.idem_scope && self.scope.len() > self.cfg.idem_scope_bytes {
+            self.stats.commands += 1;
+            let refusal = Refusal::new(
+                RefusalCode::BadMessage,
+                format!(
+                    "the caller's tenant and principal take {} bytes as the scope of an \
+                     idempotency key, and the most is {}",
+                    self.scope.len(),
+                    self.cfg.idem_scope_bytes
+                ),
+            );
+            self.refuse(token, refusal);
+        } else {
+            self.decide(token, caller, idem, command);
+        }
         self.inside = poisoned;
     }
 
@@ -917,7 +965,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if let Some(key) = idem
-            && let Some(entry) = self.core.idem.get(key, caller.key)
+            && let Some(entry) = self.core.idem.get(key, caller.key, &self.scope)
         {
             let lsn = entry.lsn;
             let outcome = match self.core.app.decode_reply(&entry.reply) {
@@ -1602,8 +1650,18 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             ));
         }
         self.record.clear();
-        let mut writer =
-            RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply);
+        let scoped = idem.map(|k| (k, &self.scope[..]));
+        let mut writer = match scoped {
+            Some(_) if self.cfg.idem_scope => RecordWriter::begin_scoped(
+                &mut self.record,
+                self.now,
+                scoped,
+                timer,
+                key,
+                &self.reply,
+            ),
+            _ => RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply),
+        };
         // A fact's encoder is to append. One that took away bytes the record
         // held before the fact took the four just before it, which are kept
         // for its length, and left them out or others in their place. The
@@ -1653,7 +1711,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             lsn,
             self.now,
             key,
-            idem,
+            idem.map(|k| (k, self.cfg.idem_scope.then_some(&self.scope[..]))),
             timer,
             &self.reply,
             &self.facts,
