@@ -192,6 +192,9 @@ fn frame(messages: &[Bytes]) -> Vec<u8> {
     out
 }
 
+/// Waits until `what` holds. A wait that runs out names the line of the
+/// test that waited, as do the other helpers here that wait or check.
+#[track_caller]
 fn wait_for(what: impl Fn() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !what() {
@@ -306,6 +309,7 @@ fn long_message(from: u16, n: u64, len: usize) -> Bytes {
 
 /// Checks that the messages `got` are those `sent`, naming the first
 /// message and byte that differ rather than printing megabytes.
+#[track_caller]
 fn assert_same(got: &[Bytes], sent: &[Bytes]) {
     assert_eq!(got.len(), sent.len());
     for (n, (got, sent)) in got.iter().zip(sent).enumerate() {
@@ -698,6 +702,7 @@ fn a_peer_that_cannot_be_reached_over_tls_costs_dropped_messages_and_nothing_mor
 
 /// Sends messages from replica 0 to replica 1 until one arrives, as the
 /// protocol sends again what matters.
+#[track_caller]
 fn until_heard(la: &TlsLinks, cb: &Collect) {
     let deadline = Instant::now() + PATIENCE;
     let mut v = 100;
@@ -787,6 +792,7 @@ fn quick(c: &mut ReplicaConfig) {
 
 /// Sends a request to the group as a client that follows refusals would,
 /// until a node answers it.
+#[track_caller]
 fn ask(
     nodes: &[Runtime<Ledger>],
     mut send: impl FnMut(&Runtime<Ledger>) -> Outcome<Ledger>,
@@ -816,6 +822,7 @@ fn ask(
     }
 }
 
+#[track_caller]
 fn deposit(nodes: &[Runtime<Ledger>], key: &str, idem: u128, amount: u64) -> u64 {
     let outcome = ask(nodes, |node| {
         node.handle()
@@ -831,6 +838,7 @@ fn deposit(nodes: &[Runtime<Ledger>], key: &str, idem: u128, amount: u64) -> u64
     }
 }
 
+#[track_caller]
 fn balance(nodes: &[Runtime<Ledger>], key: &str) -> u64 {
     let outcome = ask(nodes, |node| {
         node.handle().query(key, Query::Balance).wait()
