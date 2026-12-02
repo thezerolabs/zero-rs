@@ -30,8 +30,10 @@ const SLICES: u64 = 8;
 /// let mut resets = SlidingCount::default();
 /// assert_eq!(resets.count(0, 30 * SECOND), 1);
 /// assert_eq!(resets.count(10 * SECOND, 30 * SECOND), 2);
-/// // A window after the first, both are forgotten.
-/// assert_eq!(resets.count(30 * SECOND, 30 * SECOND), 1);
+/// // A window after the first, the first is forgotten.
+/// assert_eq!(resets.count(30 * SECOND, 30 * SECOND), 2);
+/// // A window after the last, all of them are.
+/// assert_eq!(resets.count(60 * SECOND, 30 * SECOND), 1);
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct SlidingCount {
