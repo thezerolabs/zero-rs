@@ -204,8 +204,13 @@ Three cases cannot be told apart from a torn write:
    because the batches after it show that the log went on (D115).
 3. Zeros over the header of the last batch, as a lost sector leaves them,
    look like the end of the log, so that batch is cut off as well. Zeros
-   anywhere else, a segment's own header included, are reported, because the
-   batches after them show that the log went on (D132).
+   anywhere else, a segment's own header included, are reported where
+   batches after them show that the log went on (D132). A last segment that
+   loses its first sector, where every batch it holds starts, shows none:
+   after a close in order the open reports it, because the close recorded
+   how far the log reached; without one the segment is taken for one never
+   written and removed with its batches, and if it is the log's first, the
+   log starts again empty.
 
 
 Snapshots and view stores carry checksums of their own. The log is kept from
