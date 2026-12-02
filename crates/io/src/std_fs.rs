@@ -645,10 +645,11 @@ impl Dir for StdDir {
                  use",
             ));
         }
+        // Tried even where this directory's files are opened past the page
+        // cache already: each falls back on its own where its file system
+        // says nothing of how, and only the try says why.
         #[cfg(target_os = "linux")]
-        if !self.opts.direct_io {
-            crate::uring::try_direct(&self.path)?;
-        }
+        crate::uring::try_direct(&self.path)?;
         let opts = StdOptions {
             direct_io: true,
             ..self.opts
@@ -1183,7 +1184,11 @@ mod tests {
     }
 
     /// Set `ZR_EXPECT_URING=1` on a Linux machine that allows io_uring to
-    /// make sure these tests went through it, not through the fallback.
+    /// make sure these tests went through it, not through the fallback. It
+    /// says the machine is the gate's, a whole one: the tests that would
+    /// otherwise skip, for want of io_uring, of `/dev/shm`, of the
+    /// processors to pin to, or of a directory that takes direct writes
+    /// (ext4 or xfs under Linux 6.1 or later), fail there instead.
     #[test]
     fn io_uring_is_used_where_it_is_expected() {
         if std::env::var_os("ZR_EXPECT_URING").is_none() {
