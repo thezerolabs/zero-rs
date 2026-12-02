@@ -36,18 +36,24 @@ struct Tls {
 /// Every node of a group takes every request, but only the primary of the
 /// key's partition decides it. Any other node refuses with
 /// [`RefusalCode::NotLeader`], naming the primary when it knows it. A group
-/// client sends each request to the node that last answered, and when it is
-/// refused so, sends it once more, to the node named: one hop, never more
-/// (D361). Any other reply, and a `NotLeader` that names no other node, is
-/// returned as it came. The partitions of a group may have their primaries
-/// on different nodes; the client takes each request where the last one was
-/// decided, and lets the refusals steer it.
+/// client sends each request to the node that last answered. Refused so, it
+/// sends the next request to the node named, and this one too, once, if it
+/// is safe to send again: one hop, never more (D361). Any other reply, and
+/// a `NotLeader` that names no other node, is returned as it came. The
+/// partitions of a group may have their primaries on different nodes; the
+/// client takes each request where the last one was decided, and lets the
+/// refusals steer it.
 ///
-/// A command sent with [`GroupClient::command`] carries an idempotency key
-/// the client makes, so that sending it again cannot carry it out twice: a
+/// What is safe to send again is what [`Message::safe_to_repeat`] says: a
+/// query, a subscribe or an unsubscribe, and a command with an idempotency
+/// key. A command sent with [`GroupClient::command`] carries a key the
+/// client makes, so that sending it again cannot carry it out twice: a
 /// primary that steps down refuses what it took and had not yet committed,
 /// and the next primary may have committed it all the same. Sent again with
-/// its key, it is answered as it was decided, or decided once (D42).
+/// its key, it is answered as it was decided, or decided once (D42). A
+/// command made with [`Message::command`] and no key, and a signal, are not
+/// sent again: [`call`](GroupClient::call) returns the `NotLeader` refusal,
+/// and the command or signal may or may not have taken effect.
 ///
 /// ```no_run
 /// use zero_rs_client::{GroupClient, Reply};
@@ -205,24 +211,41 @@ impl GroupClient {
         Client::plain(stream, config, self.connect_timeout)
     }
 
-    /// Sends a message and waits for its final reply, following a
-    /// `NotLeader` refusal to the node it names, once.
+    /// Sends a message and waits for its final reply. A `NotLeader` refusal
+    /// that names another node sends the next request there, and this one
+    /// too, once, if it is safe to send again.
+    ///
+    /// Safe to send again is what [`Message::safe_to_repeat`] says: a query,
+    /// a subscribe or an unsubscribe, and a command with an idempotency key,
+    /// which [`command`](GroupClient::command) always gives one. Such a
+    /// message is sent to the node named, which counts a hop, and what that
+    /// node answers is returned. Any other message, a command made with
+    /// [`Message::command`] and no key or a signal, is not sent again: the
+    /// refusal is returned as it came, and the command or signal may or may
+    /// not take effect, as [`RefusalCode::NotLeader`] says. Sending it again
+    /// is the caller's choice, and could carry it out twice.
     ///
     /// A connection that fails is closed, and the next request goes to the
     /// next node first. An `Err` means the request may or may not have
     /// reached its node, as with [`Client::call`].
     pub fn call(&mut self, message: Message) -> io::Result<Reply> {
         let first = self.at;
-        let reply = self.call_at(first, message.clone())?;
+        // Only what is safe to send again is kept to be sent again.
+        let again = message.safe_to_repeat().then(|| message.clone());
+        let reply = self.call_at(first, message)?;
         if let Reply::Refused(refusal) = &reply
             && refusal.code == RefusalCode::NotLeader
             && let Some(leader) = refusal.leader.map(usize::from)
             && leader != first
             && leader < self.nodes.len()
         {
+            // The next request goes where this one should have gone,
+            // whether or not this one is sent again.
             self.at = leader;
-            self.hops += 1;
-            return self.call_at(leader, message);
+            if let Some(message) = again {
+                self.hops += 1;
+                return self.call_at(leader, message);
+            }
         }
         Ok(reply)
     }
