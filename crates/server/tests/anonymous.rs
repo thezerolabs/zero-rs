@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use zero_rs_server::{Protocol, Server, TlsSettings};
 use zr_client::{Message, RefusalCode, Reply};
-use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict};
+use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict, codec};
 use zr_runtime::Runtime;
 use zr_tenancy::TenantCheck;
 use zr_testkit::Ledger;
 use zr_transport::pki_types::ServerName;
 use zr_transport::rustls::{ClientConnection, StreamOwned};
+use zr_web::ws;
 
 fn local() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -111,6 +112,51 @@ fn https_does_not_give_an_anonymous_request_the_tenant_of_its_server_name() {
         .unwrap();
     let (status, body) = http_response(&mut BufReader::new(stream));
     assert_eq!(status, 401, "{body}");
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn a_websocket_on_https_does_not_give_an_anonymous_message_the_tenant_of_its_server_name() {
+    let runtime = ledger();
+    let server = server(&runtime, Protocol::Https);
+    let addr = server.addr(Protocol::Https).unwrap();
+    let mut conn = BufReader::new(tls(connect(addr), &[b"http/1.1"]));
+    conn.get_mut()
+        .write_all(
+            b"GET /ws HTTP/1.1\r\nhost: localhost\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
+              sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-protocol: zr.v1\r\n\
+              sec-websocket-version: 13\r\n\r\n",
+        )
+        .unwrap();
+    let (status, body) = http_response(&mut conn);
+    assert_eq!(status, 101, "{body}");
+
+    // One deposit, with no credential.
+    let mut encoded = Vec::new();
+    codec::encode_message(&Message::command(1, "deposit", "erin", "3"), &mut encoded);
+    let mut frame = Vec::new();
+    ws::encode_message(&mut frame, &encoded, true, Some([7, 1, 7, 1]));
+    conn.get_mut().write_all(&frame).unwrap();
+    let mut decoder = ws::Decoder::client(1 << 20);
+    let reply = loop {
+        let buf = conn.fill_buf().unwrap();
+        assert!(!buf.is_empty(), "the WebSocket's connection was closed");
+        let mut input = buf;
+        let event = decoder.decode(&mut input).unwrap();
+        let used = buf.len() - input.len();
+        conn.consume(used);
+        match event {
+            Some(ws::WsEvent::Message { data, binary: true }) => {
+                let out = codec::decode_outbound(&data).unwrap();
+                assert_eq!(out.request, 1);
+                break out.reply;
+            }
+            Some(other) => panic!("{other:?}"),
+            None => {}
+        }
+    };
+    assert!(refused_for_no_credential(&reply), "{reply:?}");
     server.shutdown();
     runtime.shutdown();
 }
