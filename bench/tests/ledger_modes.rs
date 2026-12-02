@@ -274,7 +274,9 @@ fn a_close_comes_back_with_the_same_code() {
         assert_eq!(got.payload[..2], code.to_be_bytes(), "{got:?}");
         // The server ends the connection after its Close.
         let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest);
+        stream
+            .read_to_end(&mut rest)
+            .expect("the server ends the connection");
         assert!(rest.is_empty(), "{rest:?}");
     }
 }
