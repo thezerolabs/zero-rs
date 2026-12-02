@@ -155,12 +155,12 @@ fn a_bad_credential_is_refused_at_connect_where_one_is_required() {
     let mut h = Harness::new(requiring());
     h.gateway.budget = Budget::new(1 << 20);
     h.gateway
-        .refuse
+        .judging
         .push_back(refusal(RefusalCode::Unauthorized));
     h.send(&connect_with(b"wrong"));
     assert_refused(&mut h, ReturnCode::BadUserNameOrPassword);
     // The gateway was asked, and that was all.
-    assert!(h.gateway.refuse.is_empty());
+    assert!(h.gateway.judging.is_empty());
     assert!(h.gateway.judged.is_empty());
 }
 

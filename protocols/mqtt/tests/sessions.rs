@@ -39,9 +39,11 @@ fn clean(id: &str) -> Connect {
     }
 }
 
-/// `connect`, sent with `password`.
+/// `connect`, sent with `password` and a user name, which MQTT 3.1.1 asks
+/// of a CONNECT with a password.
 fn with_password(connect: Connect, password: &str) -> Connect {
     Connect {
+        username: Some(text("device-7")),
         password: Some(text(password)),
         ..connect
     }
@@ -1073,13 +1075,13 @@ fn without_credentials_a_flood_of_kept_sessions_ends_no_session() {
 #[test]
 fn a_client_the_gateway_refuses_keeps_no_session_and_ends_none() {
     let config = MqttConfig::default();
-    let refused_connack = turned_away(ReturnCode::BadUserNameOrPassword);
+    let refused_connack = || turned_away(ReturnCode::BadUserNameOrPassword);
     let mut h = Harness::new(config.clone());
     h.gateway
         .judging
         .push_back(refusal(RefusalCode::Unauthorized));
     h.send(&Packet::Connect(keeping("k")));
-    assert_eq!(h.packets(), [refused_connack.clone()]);
+    assert_eq!(h.packets(), [refused_connack()]);
     assert_eq!(config.sessions.kept(), 0);
 
     // One the gateway accepts was judged, with its password, before its
@@ -1094,10 +1096,16 @@ fn a_client_the_gateway_refuses_keeps_no_session_and_ends_none() {
             .judging
             .push_back(refusal(RefusalCode::Unauthorized));
         h.send(&Packet::Connect(connect));
-        assert_eq!(h.packets(), [refused_connack.clone()]);
+        assert_eq!(h.packets(), [refused_connack()]);
     }
+    // The connection that holds it goes on: the client acknowledges the
+    // push from one record, which a push from the next shows was whole.
     held.deliver(request, pushed("room", 11, "x"));
-    assert_eq!(held.packets(), [publish1("t/room", 1, "x")]);
+    held.deliver(request, pushed("room", 12, "y"));
+    assert_eq!(
+        held.packets(),
+        [publish1("t/room", 1, "x"), publish1("t/room", 2, "y")]
+    );
     held.send(&Packet::Puback { packet_id: 1 });
     cut_off(&mut held);
     // Nor ends it once no connection holds it.
@@ -1106,7 +1114,7 @@ fn a_client_the_gateway_refuses_keeps_no_session_and_ends_none() {
         .judging
         .push_back(refusal(RefusalCode::Unauthorized));
     h.send(&Packet::Connect(clean("k")));
-    assert_eq!(h.packets(), [refused_connack]);
+    assert_eq!(h.packets(), [refused_connack()]);
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
     assert_eq!(h.gateway.take()[0].after, Some(at(11)));
@@ -1133,8 +1141,14 @@ fn two_callers_with_one_client_identifier_have_sessions_of_their_own() {
     let (mut y, answer) = join(&config, as_y(clean("k")));
     assert_eq!(answer, connack(false));
     y.send(&Packet::Disconnect);
+    // The client acknowledges the push from one record, which a push from
+    // the next shows was whole.
     x.deliver(request, pushed("room", 11, "x"));
-    assert_eq!(x.packets(), [publish1("t/room", 1, "x")]);
+    x.deliver(request, pushed("room", 12, "y"));
+    assert_eq!(
+        x.packets(),
+        [publish1("t/room", 1, "x"), publish1("t/room", 2, "y")]
+    );
     x.send(&Packet::Puback { packet_id: 1 });
     cut_off(&mut x);
     // Each finds its own when it comes back.
