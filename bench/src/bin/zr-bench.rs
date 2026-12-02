@@ -16,6 +16,9 @@
 //!          [--stop-after SECONDS]
 //!          [--tls-names NAME,NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //!          [--dir PATH] [the options after --dir above] [--config FILE]
+//! zr-bench drive --nodes ADDR,ADDR,ADDR [--partitions 4] [--threads 4]
+//!          [--depth 64] [--seconds 5] [--keys 10000] [--payload BYTES]
+//!          [--idem on|off]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -126,6 +129,21 @@
 //! was started, and only then says what its storage and its links did
 //! (DX24003).
 //!
+//! `drive` is run only when it is asked for, and reads options of its own.
+//! It runs the cases of `cluster` against a group of nodes that were
+//! started with `--listen`: `--nodes` gives the addresses at which they
+//! take the native protocol, in the order of their numbers, and
+//! `--partitions` must be what the nodes were started with. `--threads`
+//! callers in this process keep `--depth` commands each on their way, each
+//! sent over a connection of the caller's own to the primary of its
+//! partition, and then one caller sends one command at a time. The driver
+//! finds each partition's primary by asking the nodes (DX24007). A latency
+//! is measured in this process alone, from just before a command is handed
+//! to its connection to just after the caller takes its reply, in the
+//! order the commands were sent (DX24008). The driver sees the group
+//! through the native protocol only: it has no subscribers, and what the
+//! engines, the storage and the links did is not its to print (DX24009).
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -140,6 +158,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zero_rs_bench::compare::{self, Level, Shape};
+use zero_rs_bench::drive::{
+    CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop,
+};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, Options, REPLICAS, closed_loop, group_loop,
@@ -189,6 +210,10 @@ fn main() {
     }
     if args.words.first().is_some_and(|what| what == "node") {
         run_node(args);
+        return;
+    }
+    if args.words.first().is_some_and(|what| what == "drive") {
+        run_drive(&args);
         return;
     }
     let options = Options::from_args(&args);
@@ -563,6 +588,38 @@ fn run_node(args: Args) {
         s.sent, s.received, s.dropped, s.connects, s.refused
     );
     node.shutdown();
+}
+
+/// Runs the cases of `cluster` against a group whose nodes are other
+/// processes, from callers in this process that reach it over the native
+/// protocol.
+fn run_drive(args: &Args) {
+    let known: Vec<&str> = DRIVE_OPTIONS.iter().chain(CASE_OPTIONS).copied().collect();
+    args.only(&known);
+    let options = DriveOptions::from_args(args);
+    let cases = Cases::from_args(args);
+    let load = cases.load;
+    let group = RemoteGroup::new(options.nodes.clone(), options.partitions);
+    let nodes: Vec<String> = options.nodes.iter().map(ToString::to_string).collect();
+    println!(
+        "zero-rs {}: a group of {} in separate processes, {} partitions, callers in this process over the native protocol to {}",
+        env!("CARGO_PKG_VERSION"),
+        group.nodes(),
+        options.partitions,
+        nodes.join(", ")
+    );
+    let primaries = group
+        .wait_ready(Duration::from_secs(30))
+        .expect("the group did not become ready");
+    println!("primaries of the partitions, by node: {primaries:?}");
+
+    // Warm up, as `cluster` does.
+    let _ = drive_loop(&group, 1, 16, &load, Duration::from_millis(300));
+    println!(
+        "{}",
+        drive_loop(&group, cases.threads, cases.depth, &load, cases.duration)
+    );
+    println!("{}", drive_loop(&group, 1, 1, &load, cases.duration));
 }
 
 /// Runs the zero-rs driver of the load shape that `bench/compare/README.md`

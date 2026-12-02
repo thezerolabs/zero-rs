@@ -17,7 +17,9 @@
 //!   interface ([`LocalGroup`], [`group_loop`]).
 //!
 //! A group whose replicas are separate processes, on one machine or on
-//! several, is made of [`node`]s that an operator starts.
+//! several, is made of [`node`]s that an operator starts. The cases of
+//! `cluster` are run against such a group by callers that reach it over
+//! the native protocol ([`drive`]).
 //!
 //! Beside these, [`compare`] is the zero-rs driver of one load shape that
 //! is written out for any system, so that their figures can be set side by
@@ -41,6 +43,7 @@
 
 mod cluster;
 pub mod compare;
+pub mod drive;
 mod h3;
 mod load;
 pub mod node;

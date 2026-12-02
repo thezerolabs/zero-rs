@@ -2,6 +2,8 @@
 //! three times on the loopback interface forms a group that commits a
 //! command, over plain links and over TLS, a node waits for the others
 //! before it starts its replicas, and a node stops after its set time.
+//! `zr-bench drive` runs the cases of `cluster` against such a group, with
+//! its logs in memory and on disk.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener};
@@ -11,6 +13,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use zero_rs_bench::Load;
+use zero_rs_bench::drive::{RemoteGroup, drive_loop};
 use zr_client::{Client, GroupClient, RefusalCode, Reply};
 
 /// Far longer than anything here takes when it works.
@@ -399,6 +403,115 @@ fn a_node_starts_its_replicas_only_when_the_other_nodes_listen() {
         "{said}"
     );
     assert!(said.contains("links of node 0: 0 messages sent"), "{said}");
+}
+
+#[test]
+fn callers_over_the_native_protocol_have_their_commands_committed_by_three_node_processes() {
+    let group = Group::start(|_| strings(&["--partitions", "2"]));
+    let remote = RemoteGroup::new(group.clients.clone(), 2);
+    let primaries = remote.wait_ready(PATIENCE).expect("a primary for each");
+    assert_eq!(primaries.len(), 2);
+    assert!(primaries.iter().all(|&node| node < 3), "{primaries:?}");
+
+    let report = drive_loop(
+        &remote,
+        2,
+        4,
+        &Load::deposits(5),
+        Duration::from_millis(200),
+    );
+    assert!(report.ops > 0, "{report}");
+    assert_eq!(report.latency.count(), report.ops);
+    assert_eq!(report.at_most, Some(8));
+
+    // Every command that was answered as accepted is in the ledger, and
+    // nothing is there that the callers did not send: a command that was
+    // refused, or not answered, may have been carried out all the same.
+    let unanswered = report.refused.get("unanswered").copied().unwrap_or(0);
+    let accepted = report.ops - (report.failed - unanswered);
+    assert!(accepted > 0, "{report}");
+    let mut client = group.client();
+    let deposited: u64 = (0..5)
+        .map(|key| balance(&mut client, &format!("k{key}")))
+        .sum();
+    assert!(
+        accepted <= deposited && deposited <= accepted + report.failed,
+        "{deposited} deposited: {report}"
+    );
+}
+
+/// The number that the line after the line with `name` begins with: the
+/// commands of the loop that `name` names, in what the driver printed.
+fn commands_of(said: &str, name: &str) -> u64 {
+    let mut lines = said.lines().skip_while(|line| !line.contains(name));
+    assert!(lines.next().is_some(), "no {name:?} in {said}");
+    let line = lines.next().unwrap_or_default();
+    assert!(line.contains(" commands in "), "{line:?} in {said}");
+    line.split_whitespace()
+        .next()
+        .and_then(|commands| commands.parse().ok())
+        .unwrap_or_else(|| panic!("no count of commands in {line:?}"))
+}
+
+#[test]
+fn the_driver_runs_the_cases_of_the_cluster_run_against_three_node_processes_and_prints_them() {
+    let root = scratch("drive");
+    for durable in [false, true] {
+        let group = Group::start(|node| {
+            let mut more = strings(&["--partitions", "2"]);
+            if durable {
+                let dir = root.join(format!("node{node}"));
+                more.extend(strings(&["--dir", text(&dir), "--sync", "os"]));
+            }
+            more
+        });
+        let storage = if durable { "sync Os" } else { "storage memory" };
+        for node in &group.nodes {
+            assert!(
+                node.said.iter().any(|line| line.contains(storage)),
+                "{:?}",
+                node.said
+            );
+        }
+        let nodes: Vec<String> = group.clients.iter().map(SocketAddr::to_string).collect();
+        let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+            .args(["drive", "--nodes", &nodes.join(","), "--partitions", "2"])
+            .args(["--threads", "2", "--depth", "4", "--keys", "5"])
+            .args(["--seconds", "0.2"])
+            .output()
+            .expect("the driver ran");
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}{errors}");
+        for what in [
+            "a group of 3 in separate processes, 2 partitions, callers in this process over the native protocol to 127.0.0.1:",
+            "primaries of the partitions, by node: [",
+            "  latency µs: min ",
+            "commands on their way at a time, of at most 8",
+            "commands on their way at a time, of at most 1",
+        ] {
+            assert!(said.contains(what), "no {what:?} in {said}");
+        }
+        let cases = "cluster: a group of 3 in separate processes, callers over the native protocol";
+        for callers in ["2 threads x 4", "1 threads x 1"] {
+            let name = format!("{cases}, {callers} on their way, 5 keys");
+            assert!(commands_of(&said, &name) > 0, "{said}");
+        }
+        // The warm-up is not printed.
+        assert_eq!(said.matches(cases).count(), 2, "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_driver_has_no_subscribers_to_start() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+        .args(["drive", "--nodes", "127.0.0.1:1", "--subscribers", "1"])
+        .output()
+        .expect("the driver ran");
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(errors.contains("--subscribers: no such option"), "{errors}");
 }
 
 /// Writes what the links of a group of three need to go over TLS into
