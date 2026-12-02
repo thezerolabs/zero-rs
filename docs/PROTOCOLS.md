@@ -1,18 +1,16 @@
 # Protocols
 
-zero-rs speaks three outside protocols besides HTTP and its own wire
-protocol: MQTT 3.1.1, SMTP and JMAP. Each is a subset chosen on purpose
-(`D63`, `D64`, `D65`, `D125`, `D126`, `D127`): what maps onto a gateway
-message is served, and what would need semantics the engine does not have
-is left out. This page says, for each, what is supported, what is refused
-and how the client is told, what is left out and why, and what a client
-must do to be safe: what it may send again, and how it learns what it
-missed.
+Each protocol zero-rs speaks is a subset chosen on purpose (`D63`, `D64`,
+`D65`, `D125`, `D126`, `D127`): what maps onto a gateway message is served,
+and what would need semantics the engine does not have is left out. This
+page has one section for each protocol. Each says what is supported, what
+is refused and how the client is told, what is left out and why, and what a
+client must do to be safe: what it may send again, and how it learns what
+it missed.
 
 The protocol conformance scripts are not in the repository yet. Until they
 are, each supported line names the tests that check it. The crate
-documentation of each binding (`protocols/mqtt`, `protocols/smtp`,
-`protocols/jmap`) has the full rules.
+documentation of each binding has the full rules.
 
 ## MQTT 3.1.1
 
