@@ -104,7 +104,14 @@ To be filled in when the runs are made.
 One table for each size and rate of the list. Each row is one system at one
 level. The times are in nanoseconds, from the run's `compare ` line;
 **missed** is refused, unanswered and unsent together; **length** is the
-run's `T`, after its warm-up.
+run's `T`, after its warm-up. **Cores** are the writer's (`COMPARE_CPUS`)
+and, for a system with processes of its own, theirs (`COMPARE_AERON_CPUS`,
+`COMPARE_REDPANDA_CPUS`, `COMPARE_TIGERBEETLE_CPUS`), as the head of the
+run's output gives them (`processors:` and `system's processes:`). zero-rs
+runs its writer, its runtime and, at `quorum`, all three nodes in one
+process on the writer's cores alone, as Chronicle Queue and the Disruptor
+run in the writer's process; Redpanda, TigerBeetle and Aeron run their
+processes on cores of their own besides.
 
 zero-rs's writer runs in the primary's process at every level, `disk` and
 `quorum` included, so its acknowledgement crosses no socket; at `quorum`
@@ -132,105 +139,105 @@ How each system waits for work, which shows in its tails:
 
 ### 100 bytes, 10,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ### 100 bytes, 100,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ### 100 bytes, 1,000,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ### 1,024 bytes, 10,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ### 1,024 bytes, 100,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ### 1,024 bytes, 1,000,000 a second
 
-| System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
-|---|---|---|---|---|---|---|---|---|---|---|
-| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Aeron Cluster | `quorum` | `udp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Chronicle Queue | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `none` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `disk` | `tcp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| Redpanda | `quorum` | `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| LMAX Disruptor | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 
 ## What each acknowledgement promises
 

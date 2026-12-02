@@ -114,6 +114,20 @@ system_of() {
   esac
 }
 
+# cores_said <system>: the cores of the system's own processes, for the head of a run's output: the
+# variable its driver pins them by, or none when the system runs in the writer's process.
+cores_said() {
+  case "$1" in
+    zero-rs*) echo "none of its own: the writer, the runtime and every node are the one zr-bench process, on the writer's processors" ;;
+    chronicle-queue | disruptor) echo "none of its own: the system runs in the writer's process, on the writer's processors" ;;
+    *)
+      cores_var="COMPARE_$(dir_of "$1" | tr 'a-z-' 'A-Z_')_CPUS"
+      eval "cores_val=\${$cores_var:-}"
+      if [ -n "$cores_val" ]; then echo "$cores_var=$cores_val"; else echo "$cores_var is not set: not pinned"; fi
+      ;;
+  esac
+}
+
 # picks <system> <asked>: whether a --system value names this system.
 picks() {
   [ "$1" = "$2" ] || [ "$(dir_of "$1")" = "$2" ]
@@ -433,6 +447,7 @@ run_one() {
   fi
   limit="$(awk -v t="$seconds" -v w="$warmup" -v g="$grace" -v m="$margin" 'BEGIN { s = t + w + g + m; printf "%d", (s == int(s)) ? s : int(s) + 1 }')"
   ports=""
+  logs=""
   data_said="$dir"
   if [ "$name" = zero-rs ]; then
     nodes_said="1, in the zr-bench process"
@@ -471,6 +486,7 @@ run_one() {
     echo "load: level $level, messages of $payload bytes, $rate a second, for $seconds s after $warmup s of warm-up, grace $grace s"
     echo "nodes: $nodes_said"
     echo "processors: ${COMPARE_CPUS:-all, none set aside by the runner}"
+    echo "system's processes: $(cores_said "$name")"
     echo "data: $data_said"
     echo "limit: $limit s (timeout -k 10)"
     echo "command: $*"
