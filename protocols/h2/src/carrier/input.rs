@@ -444,14 +444,19 @@ impl<H: HttpHandler> H2Carrier<H> {
             return;
         }
         if header.has(flag::ACK) {
-            if payload.is_empty() {
-                self.settings_took_effect();
-            } else {
+            if !payload.is_empty() {
                 self.connection_error(
                     error::FRAME_SIZE_ERROR,
                     "SETTINGS acknowledgement with a payload",
                     gateway,
                 );
+            } else if self.settings_acked {
+                // Only one SETTINGS frame is ever sent, so this answers
+                // nothing. It is counted, as a SETTINGS frame that nothing
+                // asked for.
+                self.count_settings(gateway);
+            } else {
+                self.settings_took_effect();
             }
             return;
         }
@@ -463,7 +468,32 @@ impl<H: HttpHandler> H2Carrier<H> {
             );
             return;
         }
-        for entry in payload.as_chunks::<6>().0 {
+        // The first SETTINGS frame is the one the protocol asks of every
+        // client. Each one after it is counted.
+        if self.phase != Phase::Settings && !self.count_settings(gateway) {
+            return;
+        }
+        let entries = payload.as_chunks::<6>().0;
+        // The values of a frame are taken in order with nothing between them
+        // (section 6.5.3), so of the SETTINGS_INITIAL_WINDOW_SIZE in it the
+        // last is the one left in force. The stream windows are moved to it
+        // once, however many the frame holds: by the walk that an earlier
+        // value needs for its check, if one does, and otherwise at the end.
+        let in_force = self.peer_window;
+        let last = entries
+            .iter()
+            .rev()
+            .find(|entry| u16::from_be_bytes([entry[0], entry[1]]) == setting::INITIAL_WINDOW_SIZE)
+            .map(|entry| u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]));
+        let delta = match last {
+            Some(value) if i64::from(value) <= MAX_WINDOW => i64::from(value) - i64::from(in_force),
+            // No such value, or one that is refused when its turn comes.
+            _ => 0,
+        };
+        // The largest stream window as it was before the frame, once the
+        // walk has been made.
+        let mut top = None;
+        for entry in entries {
             let id = u16::from_be_bytes([entry[0], entry[1]]);
             let value = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
             match id {
@@ -477,8 +507,31 @@ impl<H: HttpHandler> H2Carrier<H> {
                     return;
                 }
                 setting::INITIAL_WINDOW_SIZE => {
-                    if !self.set_peer_window(value, gateway) {
+                    if i64::from(value) > MAX_WINDOW {
+                        self.connection_error(
+                            error::FLOW_CONTROL_ERROR,
+                            "SETTINGS_INITIAL_WINDOW_SIZE too large",
+                            gateway,
+                        );
                         return;
+                    }
+                    // Every stream window moves by the difference from the
+                    // value in force (section 6.9.2), all by the same, so
+                    // the largest of them is the one that would pass the
+                    // maximum, and only a value above the one in force can
+                    // take it there. Each such value is held against the
+                    // largest window in its place in the frame, whatever
+                    // comes after it.
+                    if value > in_force {
+                        let largest = *top.get_or_insert_with(|| self.move_send_windows(delta));
+                        if largest + (i64::from(value) - i64::from(in_force)) > MAX_WINDOW {
+                            self.connection_error(
+                                error::FLOW_CONTROL_ERROR,
+                                "SETTINGS_INITIAL_WINDOW_SIZE overflows a stream window",
+                                gateway,
+                            );
+                            return;
+                        }
                     }
                 }
                 setting::MAX_FRAME_SIZE if !(16_384..=16_777_215).contains(&value) => {
@@ -497,6 +550,12 @@ impl<H: HttpHandler> H2Carrier<H> {
                 _ => {}
             }
         }
+        if let Some(value) = last {
+            if top.is_none() && delta != 0 {
+                self.move_send_windows(delta);
+            }
+            self.peer_window = value;
+        }
         frame::put_settings_ack(&mut self.out);
         self.note_ack(false);
         if self.phase == Phase::Settings {
@@ -509,10 +568,6 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// The client has acknowledged the SETTINGS frame sent at the start, so
     /// from here on it works to the values in it.
     fn settings_took_effect(&mut self) {
-        if self.settings_acked {
-            // Only one SETTINGS frame is ever sent, so this answers nothing.
-            return;
-        }
         self.settings_acked = true;
         self.decoder
             .set_max_table_size(self.config.header_table_size as usize);
@@ -536,44 +591,19 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
     }
 
-    /// Takes a new SETTINGS_INITIAL_WINDOW_SIZE from the client: the window
-    /// of every open stream moves by the difference (section 6.9.2).
-    /// Returns false, having ended the connection, if the value is invalid.
-    fn set_peer_window(&mut self, value: u32, gateway: &mut dyn Dispatch) -> bool {
-        if i64::from(value) > MAX_WINDOW {
-            self.connection_error(
-                error::FLOW_CONTROL_ERROR,
-                "SETTINGS_INITIAL_WINDOW_SIZE too large",
-                gateway,
-            );
-            return false;
-        }
-        let delta = i64::from(value) - i64::from(self.peer_window);
-        #[cfg(test)]
-        {
-            // The check that follows looks at every stream, unless it finds
-            // one whose window would overflow.
-            self.walked += self.streams.len() as u64;
-        }
-        if self
-            .streams
-            .values()
-            .any(|stream| stream.send_window + delta > MAX_WINDOW)
-        {
-            self.connection_error(
-                error::FLOW_CONTROL_ERROR,
-                "SETTINGS_INITIAL_WINDOW_SIZE overflows a stream window",
-                gateway,
-            );
-            return false;
-        }
-        self.peer_window = value;
+    /// Moves the send window of every open stream by `delta`, which is what
+    /// a new SETTINGS_INITIAL_WINDOW_SIZE from the client asks for (section
+    /// 6.9.2), and returns the largest of those windows as it was before.
+    /// This is the one walk over the streams that a SETTINGS frame can cost.
+    fn move_send_windows(&mut self, delta: i64) -> i64 {
         let sent = self.data_sent;
+        let mut largest = i64::MIN;
         for (&id, stream) in self.streams.iter_mut() {
             #[cfg(test)]
             {
                 self.walked += 1;
             }
+            largest = largest.max(stream.send_window);
             let shut = stream.send_window <= 0;
             stream.send_window += delta;
             if shut && stream.send_window > 0 {
@@ -586,7 +616,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 self.ready.push_back(id);
             }
         }
-        true
+        largest
     }
 
     /// PING (section 6.7).

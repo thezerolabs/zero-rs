@@ -69,10 +69,11 @@
 //!   A body that comes whole in the DATA frame that ends its stream, and
 //!   output that is sent at once, are never charged.
 //! * Clients that are out to waste the server's work are cut off with
-//!   ENHANCE_YOUR_CALM: too many stream resets in a window of time, a header
-//!   block that grows too large or takes too long across CONTINUATION
-//!   frames, too many frames in a row with nothing in them, and PING or
-//!   SETTINGS frames sent faster than their acknowledgements are read.
+//!   ENHANCE_YOUR_CALM: too many stream resets in a window of time, too
+//!   many SETTINGS frames in that time, a header block that grows too large
+//!   or takes too long across CONTINUATION frames, too many frames in a row
+//!   with nothing in them, and PING or SETTINGS frames sent faster than
+//!   their acknowledgements are read.
 //! * [`H2Carrier::shutdown`], a GOAWAY from the client and the idle timeout
 //!   all end the connection in order: GOAWAY names the last stream that was
 //!   taken on, the streams that are open are finished, later ones are
@@ -141,6 +142,12 @@
 //! * The bound on pending output is looked at after an attempt to send, so a
 //!   piece larger than the bound is fine if the client's windows take enough
 //!   of it at once.
+//! * A SETTINGS frame costs one walk over the open streams at most, however
+//!   many SETTINGS_INITIAL_WINDOW_SIZE it holds, and none when no value in
+//!   it differs from the one in force. The last of them is the one applied.
+//!   Each is still checked in its place: one that would take a stream
+//!   window past the largest there is ends the connection, whatever follows
+//!   it in the frame.
 //! * Resets the carrier makes for its own reasons, such as a timeout or a
 //!   handler's `HttpOut::Reset`, do not count against
 //!   [`H2Config::max_resets`]. Resets the client sends for open streams and

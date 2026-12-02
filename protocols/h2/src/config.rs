@@ -47,8 +47,16 @@ pub struct H2Config {
     /// the streams a client resets while they are open, and the streams the
     /// carrier has to reset because the client broke a rule or went over a
     /// limit. This is the defence against the rapid reset attack.
+    ///
+    /// The same number is the most SETTINGS frames a client may send within
+    /// that window, acknowledgements that answer nothing among them. They
+    /// are counted by themselves, apart from the resets, and the two that
+    /// the start of a connection asks of a client are not counted: its
+    /// first SETTINGS frame and its acknowledgement of the carrier's. One
+    /// more closes the connection with ENHANCE_YOUR_CALM (DX11858).
     pub max_resets: u32,
-    /// The length of the window over which resets are counted.
+    /// The length of the window over which resets are counted, and SETTINGS
+    /// frames.
     pub reset_window: Nanos,
     /// The most PING acknowledgements that may wait to be written. A client
     /// that sends PING frames faster than it reads the answers reaches this

@@ -386,6 +386,10 @@ pub struct H2Carrier<H: HttpHandler> {
     /// Stream resets counted since `resets_since`.
     resets: u32,
     resets_since: Nanos,
+    /// SETTINGS frames counted since `settings_since`: every one but the
+    /// two that the start of a connection asks of a client.
+    settings_seen: u32,
+    settings_since: Nanos,
     /// How many times a stream has been visited by a walk that a SETTINGS
     /// frame set off, for the test that counts them.
     #[cfg(test)]
@@ -468,6 +472,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             settings_acked: false,
             resets: 0,
             resets_since: 0,
+            settings_seen: 0,
+            settings_since: 0,
             #[cfg(test)]
             walked: 0,
             empty_frames: 0,
@@ -508,6 +514,7 @@ impl<H: HttpHandler> H2Carrier<H> {
     fn start(&mut self, now: Nanos) {
         self.started = true;
         self.resets_since = now;
+        self.settings_since = now;
         self.handshake_deadline = Some(now.saturating_add(self.config.handshake_timeout));
         let mut settings = vec![
             (
@@ -639,6 +646,29 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.resets = self.resets.saturating_add(1);
         if self.resets > self.config.max_resets {
             self.connection_error(error::ENHANCE_YOUR_CALM, "too many streams reset", gateway);
+            return false;
+        }
+        true
+    }
+
+    /// Counts a SETTINGS frame that the start of the connection did not ask
+    /// for. Returns false, having ended the connection, if that is one too
+    /// many for the time window. The window and the limit are those of the
+    /// resets, and the count is the SETTINGS frames' own. This is what stops
+    /// a client from sending SETTINGS frames as fast as it can read the
+    /// answers.
+    fn count_settings(&mut self, gateway: &mut dyn Dispatch) -> bool {
+        if self.now.saturating_sub(self.settings_since) >= self.config.reset_window {
+            self.settings_since = self.now;
+            self.settings_seen = 0;
+        }
+        self.settings_seen = self.settings_seen.saturating_add(1);
+        if self.settings_seen > self.config.max_resets {
+            self.connection_error(
+                error::ENHANCE_YOUR_CALM,
+                "too many SETTINGS frames",
+                gateway,
+            );
             return false;
         }
         true

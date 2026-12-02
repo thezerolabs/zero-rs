@@ -1080,11 +1080,13 @@ fn a_client_that_keeps_to_the_rules_is_never_told_it_broke_them() {
                     "seed {seed}: stream {stream} was reset with code {code}"
                 ),
                 // The connection may be shut down for being idle, for more
-                // resets than this server was configured to take, and for
-                // leaving more of its answers unread than that.
+                // resets than this server was configured to take, for more
+                // SETTINGS frames than that, and for leaving more of its
+                // answers unread than that.
                 Event::Goaway { code, debug, .. } => assert!(
                     *code == code::NO_ERROR
                         || debug == "too many streams reset"
+                        || debug == "too many SETTINGS frames"
                         || (slow(seed) && debug == "too many acknowledgements left unread"),
                     "seed {seed}: GOAWAY with code {code}: {debug}"
                 ),
