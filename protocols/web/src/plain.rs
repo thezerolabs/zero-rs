@@ -17,6 +17,10 @@
 //! and `/ws`. Over HTTP/2 and HTTP/3 the WebSocket is opened with an
 //! extended `CONNECT` to `/ws`.
 //!
+//! A command may be required to name one media type in its `content-type`,
+//! with [`PlainConfig::command_content_type`]; one that names another, or
+//! none, is answered 415. By default any is taken.
+//!
 //! What a request carries besides its payload:
 //!
 //! * the routing key, in the `key` query parameter or else the `zr-key`
@@ -87,15 +91,26 @@ pub struct PlainConfig {
     pub max_blob: usize,
     /// The `content-type` of the bodies the application answers with.
     pub content_type: String,
+    /// The media type a `POST /c/{name}` must be sent with, if any: a
+    /// command sent with another, or with none, is answered 415. A page of
+    /// another origin cannot send a request with a type other than
+    /// `text/plain`, `application/x-www-form-urlencoded` or
+    /// `multipart/form-data` without the browser asking the server first,
+    /// so requiring any other type keeps such pages out even where the
+    /// origin policy lets them in. Parameters, `; charset=utf-8`, are not
+    /// compared, nor is case.
+    pub command_content_type: Option<String>,
 }
 
 impl Default for PlainConfig {
-    /// 1 MiB bodies, 16 MiB blobs and `application/octet-stream`.
+    /// 1 MiB bodies, 16 MiB blobs, `application/octet-stream`, and commands
+    /// sent with any content type.
     fn default() -> PlainConfig {
         PlainConfig {
             max_body: 1024 * 1024,
             max_blob: 16 * 1024 * 1024,
             content_type: "application/octet-stream".to_string(),
+            command_content_type: None,
         }
     }
 }
@@ -108,6 +123,7 @@ pub struct PlainBinding {
     max_body: usize,
     max_blob: usize,
     content_type: Bytes,
+    command_content_type: Option<String>,
 }
 
 impl PlainBinding {
@@ -117,6 +133,28 @@ impl PlainBinding {
             max_body: config.max_body,
             max_blob: config.max_blob,
             content_type: Bytes::from(config.content_type),
+            command_content_type: config
+                .command_content_type
+                .map(|media| media.trim().to_ascii_lowercase()),
+        }
+    }
+
+    /// Whether a command was sent with the media type it must be, if there
+    /// is one. If not, the 415 to answer it with.
+    fn check_command_type(&self, request: &HttpRequest) -> Result<(), HttpResponse> {
+        let Some(required) = &self.command_content_type else {
+            return Ok(());
+        };
+        let mut types = request.headers.get_all("content-type");
+        let sent = match (types.next(), types.next()) {
+            (Some(sent), None) => sent.split(|&b| b == b';').next().unwrap_or_default(),
+            _ => b"",
+        };
+        if sent.trim_ascii().eq_ignore_ascii_case(required.as_bytes()) {
+            Ok(())
+        } else {
+            let detail = format!("a command is sent as {required}");
+            Err(error_response(415, "unsupportedmediatype", &detail))
         }
     }
 
@@ -235,15 +273,18 @@ impl HttpBinding for PlainBinding {
         let reading = matches!(method, "GET" | "HEAD");
         let outcome = match route {
             Route::Command(name) => match method {
-                "POST" => message(Kind::Command, name, &request).map(|mut message| {
-                    message.idem = request
-                        .headers
-                        .get("idempotency-key")
-                        .map(|value| value.trim_ascii())
-                        .filter(|value| !value.is_empty())
-                        .map(idem_key);
-                    submit(message)
-                }),
+                "POST" => self
+                    .check_command_type(&request)
+                    .and_then(|()| message(Kind::Command, name, &request))
+                    .map(|mut message| {
+                        message.idem = request
+                            .headers
+                            .get("idempotency-key")
+                            .map(|value| value.trim_ascii())
+                            .filter(|value| !value.is_empty())
+                            .map(idem_key);
+                        submit(message)
+                    }),
                 _ => Err(not_allowed("POST")),
             },
             Route::Query(name) => match method {

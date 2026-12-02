@@ -1,12 +1,19 @@
-//! The origin policy under its default. A WebSocket handshake, and a request
+//! The origin policy. Under its default, a WebSocket handshake and a request
 //! that may change state, sent by a page of another origin, are refused
 //! before any binding sees them. Reads, requests that carry no origin and
-//! requests from the server's own origin are let in.
+//! requests from the server's own origin are let in. A listener can let in
+//! other origins, or any, name the hosts it answers for, and require a
+//! content type for commands.
 
 mod support;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use support::*;
+use zero_rs_web::{GatewayHandler, OriginPolicy, PlainBinding, PlainConfig, Router, WebLimits};
+use zr_gateway::ConnInfo;
+use zr_gateway::testing::Recorder;
 use zr_http::{HttpOut, HttpRequest, Version};
 
 /// The host every request here is addressed to.
@@ -215,4 +222,159 @@ fn reads_from_another_origin_are_let_in() {
     let mut f = Fixture::plain();
     let response = only_response(f.request(1, from(get("/healthz"), FOREIGN)), 1);
     assert_eq!(response.status, 200);
+}
+
+/// The plain binding, with its handler under `policy`.
+fn under(policy: OriginPolicy) -> Fixture {
+    under_with(policy, PlainConfig::default())
+}
+
+/// The plain binding with `config`, with its handler under `policy`.
+fn under_with(policy: OriginPolicy, config: PlainConfig) -> Fixture {
+    let router = Router::new().mount(Arc::new(PlainBinding::new(config)));
+    Fixture {
+        handler: GatewayHandler::new(Arc::new(router), WebLimits::default(), ConnInfo::memory(1))
+            .with_policy(Arc::new(policy)),
+        gateway: Recorder::new(),
+    }
+}
+
+/// Whether a command, addressed to [`HOST`] from `origin`, reaches the
+/// gateway under `policy`. If not, the status it was answered with.
+fn command_from(policy: &OriginPolicy, origin: &'static str) -> Result<(), u16> {
+    let mut f = under(policy.clone());
+    let out = f.request(1, from(post("/c/x?key=a", b"1"), origin));
+    if out.is_empty() && f.gateway.messages.len() == 1 {
+        Ok(())
+    } else {
+        Err(only_response(out, 1).status)
+    }
+}
+
+#[test]
+fn a_listener_can_let_in_other_origins() {
+    let policy = OriginPolicy::same_origin()
+        .allow_origin("https://app.example")
+        .and_then(|policy| policy.allow_origin("http://localhost:8080"))
+        .unwrap();
+    assert_eq!(command_from(&policy, "https://app.example"), Ok(()));
+    assert_eq!(command_from(&policy, "https://APP.example:443"), Ok(()));
+    assert_eq!(command_from(&policy, "http://localhost:8080"), Ok(()));
+    assert_eq!(command_from(&policy, "https://example.com"), Ok(()));
+    assert_eq!(command_from(&policy, "http://app.example"), Err(403));
+    assert_eq!(command_from(&policy, "http://localhost"), Err(403));
+    assert_eq!(command_from(&policy, FOREIGN), Err(403));
+    assert_eq!(command_from(&policy, "null"), Err(403));
+
+    let mut f = under(policy);
+    assert_eq!(
+        expect_accepted(f.request(1, from(upgrade(), "https://app.example"))),
+        101
+    );
+}
+
+#[test]
+fn a_listener_can_let_in_any_origin() {
+    let star = OriginPolicy::same_origin().allow_origin("*").unwrap();
+    for policy in [OriginPolicy::any_origin(), star] {
+        assert_eq!(command_from(&policy, FOREIGN), Ok(()));
+        assert_eq!(command_from(&policy, "null"), Ok(()));
+        let mut f = under(policy);
+        assert_eq!(expect_accepted(f.request(1, from(upgrade(), FOREIGN))), 101);
+    }
+}
+
+#[test]
+fn a_host_the_listener_does_not_answer_for_is_misdirected() {
+    let policy = OriginPolicy::same_origin()
+        .allow_host("example.com")
+        .and_then(|policy| policy.allow_host("api.example:8443"))
+        .unwrap();
+    let status = |authority: &'static str, scheme: &'static str| {
+        let mut f = under(policy.clone());
+        let mut request = get("/healthz");
+        request.authority = Bytes::from_static(authority.as_bytes());
+        request.scheme = Bytes::from_static(scheme.as_bytes());
+        only_response(f.request(1, request), 1).status
+    };
+    // A host named with no port is answered on every port.
+    assert_eq!(status("example.com", "https"), 200);
+    assert_eq!(status("EXAMPLE.com:8080", "http"), 200);
+    // One named with a port, only on that port.
+    assert_eq!(status("api.example:8443", "https"), 200);
+    assert_eq!(status("api.example", "https"), 421);
+    assert_eq!(status("api.example:443", "https"), 421);
+    // Any other host, or none, even for a read: a page whose own name has
+    // been pointed at the server's address names its own host.
+    assert_eq!(status("elsewhere.example", "https"), 421);
+    assert_eq!(status("192.0.2.1", "https"), 421);
+    assert_eq!(status("", "https"), 421);
+
+    let mut f = under(policy);
+    let mut request = from(post("/c/x?key=a", b"1"), "https://elsewhere.example");
+    request.authority = Bytes::from_static(b"elsewhere.example");
+    let response = only_response(f.request(1, request), 1);
+    assert_eq!(response.status, 421);
+    assert!(text(&response).starts_with("{\"error\":\"misdirected\""));
+    assert!(f.gateway.messages.is_empty());
+    assert!(f.is_idle());
+}
+
+#[test]
+fn a_listener_can_require_a_content_type_for_commands() {
+    let config = PlainConfig {
+        command_content_type: Some("application/json".to_string()),
+        ..PlainConfig::default()
+    };
+    let command = |fields: &[(&'static str, &'static str)]| {
+        let mut f = under_with(OriginPolicy::default(), config.clone());
+        let out = f.request(1, with(addressed(post("/c/x?key=a", b"{}")), fields));
+        if out.is_empty() && f.gateway.messages.len() == 1 {
+            Ok(())
+        } else {
+            let response = only_response(out, 1);
+            assert!(f.gateway.messages.is_empty());
+            Err((response.status, text(&response).to_string()))
+        }
+    };
+    assert_eq!(command(&[("content-type", "application/json")]), Ok(()));
+    assert_eq!(
+        command(&[("content-type", "Application/JSON; charset=utf-8")]),
+        Ok(())
+    );
+    let refused: [&[(&'static str, &'static str)]; 5] = [
+        &[],
+        &[("content-type", "text/plain")],
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &[("content-type", "application/jsonx")],
+        &[
+            ("content-type", "application/json"),
+            ("content-type", "text/plain"),
+        ],
+    ];
+    for fields in refused {
+        let Err((status, body)) = command(fields) else {
+            panic!("{fields:?} was taken");
+        };
+        assert_eq!(status, 415, "{fields:?}");
+        assert!(body.starts_with("{\"error\":\"unsupportedmediatype\""));
+    }
+
+    // Only commands: a query is sent with whatever type it likes.
+    let mut f = under_with(OriginPolicy::default(), config);
+    let request = with(
+        addressed(post("/q/balance?key=a", b"ask")),
+        &[("content-type", "text/plain")],
+    );
+    assert!(f.request(1, request).is_empty());
+    assert_eq!(f.gateway.messages.len(), 1);
+
+    // By default any type is taken.
+    let mut f = Fixture::plain();
+    let request = with(
+        addressed(post("/c/x?key=a", b"1")),
+        &[("content-type", "text/plain")],
+    );
+    assert!(f.request(1, request).is_empty());
+    assert_eq!(f.gateway.messages.len(), 1);
 }

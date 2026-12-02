@@ -51,6 +51,12 @@
 //! * A `CONNECT` that does not ask for a WebSocket is answered 501 before
 //!   any binding sees it: nothing here can serve another protocol, or a
 //!   tunnel to another host.
+//! * A WebSocket handshake, or a request whose method may change state,
+//!   that a page of another origin sent is answered 403 before any binding
+//!   sees it. That is the default [`OriginPolicy`]; a listener can let in
+//!   more origins, or any, with [`GatewayHandler::with_policy`], and can
+//!   name the hosts it answers for. A request that names no origin is let
+//!   in.
 //! * When a WebSocket is closed from this end, the Close frame is followed
 //!   by the end of the tunnel at once, without waiting for the client's
 //!   Close in return.
@@ -79,6 +85,7 @@
 pub mod error;
 pub mod handler;
 pub mod plain;
+pub mod policy;
 pub mod router;
 pub mod sse;
 pub mod ws;
@@ -86,4 +93,5 @@ pub mod ws;
 pub use error::{error_response, refusal_name, refusal_response, refusal_status};
 pub use handler::{GatewayHandler, WebLimits, WebTally, upgrade_required};
 pub use plain::{PlainBinding, PlainConfig, idem_key};
+pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;

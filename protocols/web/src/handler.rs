@@ -11,9 +11,11 @@
 //! * a subscription is streamed as server-sent events;
 //! * a WebSocket is accepted and its session run.
 //!
-//! Two kinds of request never reach a binding: one for a path no binding
-//! handles is answered 404, and a `CONNECT` that does not ask for a
-//! WebSocket, whether it names another protocol or none, is answered 501.
+//! Some requests never reach a binding: one for a path no binding handles
+//! is answered 404; a `CONNECT` that does not ask for a WebSocket, whether it
+//! names another protocol or none, is answered 501; and one that the
+//! listener's [`OriginPolicy`] does not let in is answered 403, or 421 for a
+//! host the listener does not answer for.
 //!
 //! The handler owns the connection's gateway request ids. Every message it
 //! submits gets the next id from one counter, whichever exchange it belongs
@@ -40,6 +42,7 @@ use zr_http::{
 };
 
 use crate::error::{error_body, error_response, refusal_name, refusal_response};
+use crate::policy::OriginPolicy;
 use crate::router::Router;
 use crate::sse;
 use crate::ws::{self, Received, ServerSocket};
@@ -411,10 +414,16 @@ pub struct GatewayHandler {
     keep_alive_at: Option<Nanos>,
     /// Where its WebSockets are counted, if anywhere.
     tally: Option<Arc<WebTally>>,
+    /// The listener's origin policy. `None` for the default.
+    policy: Option<Arc<OriginPolicy>>,
 }
 
+/// The origin policy of a handler that was given none.
+static SAME_ORIGIN: OriginPolicy = OriginPolicy::same_origin();
+
 impl GatewayHandler {
-    /// A handler for one connection.
+    /// A handler for one connection, under the default origin policy,
+    /// [`OriginPolicy::same_origin`].
     ///
     /// `conn` describes the connection; bindings are shown it with each
     /// request.
@@ -429,6 +438,7 @@ impl GatewayHandler {
             long_lived: 0,
             keep_alive_at: None,
             tally: None,
+            policy: None,
         }
     }
 
@@ -436,6 +446,18 @@ impl GatewayHandler {
     pub fn with_tally(mut self, tally: Arc<WebTally>) -> GatewayHandler {
         self.tally = Some(tally);
         self
+    }
+
+    /// Checks the requests that follow against `policy`: the listener's,
+    /// shared by its connections.
+    pub fn with_policy(mut self, policy: Arc<OriginPolicy>) -> GatewayHandler {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// The origin policy requests are checked against.
+    fn policy(&self) -> &OriginPolicy {
+        self.policy.as_deref().unwrap_or(&SAME_ORIGIN)
     }
 
     /// Adds `n` to one of the tally's counts, if there is a tally.
@@ -977,6 +999,13 @@ impl HttpHandler for GatewayHandler {
                 refusal_name(RefusalCode::Unsupported),
                 "CONNECT can open only a WebSocket here",
             );
+            out.push(HttpOut::Response { stream, response });
+            return;
+        }
+        // A host the listener does not answer for, or a page of an origin it
+        // does not let in, is turned away before any binding sees the
+        // request.
+        if let Err(response) = self.policy().check(&request) {
             out.push(HttpOut::Response { stream, response });
             return;
         }
