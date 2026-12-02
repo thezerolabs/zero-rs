@@ -31,11 +31,12 @@ const DETAIL_INVALID: &str = "invalid tenant";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServerNameRule {
     /// A server name that maps to a tenant gives that tenant to a message
-    /// without a principal, which only a listener that takes anonymous
-    /// traffic lets through, and to a message whose principal the table
-    /// maps to that same tenant. A message whose credential names that same
-    /// tenant keeps it. Any other message from a principal that comes with
-    /// that server name is refused. The default.
+    /// without a principal and without a credential, which only a listener
+    /// that takes anonymous traffic lets through, and to a message whose
+    /// principal the table maps to that same tenant. A message whose
+    /// credential names that same tenant keeps it. Any other message that
+    /// comes with that server name is refused, a message with a credential
+    /// but no principal among them. The default.
     #[default]
     Checked,
     /// A server name gives its tenant to any message that neither its
@@ -64,19 +65,23 @@ pub enum ServerNameRule {
 /// 4. the [default tenant](TenantCheck::default_tenant), if one is set.
 ///
 /// Under [`ServerNameRule::Checked`], the default, a server name in the
-/// table gives its tenant only to a message without a principal or to one
-/// whose principal the table maps to the same tenant; a message from any
-/// other principal that comes with that server name is refused, rather
-/// than given its principal's tenant or the default, since the client
-/// asked for a tenant it may not have. A server name that is not in the
-/// table gives nothing, and the principal and the default are looked at as
-/// before. A tenant a credential names is held to the same rule: it is
-/// taken unless the server name is in the table for another tenant, and
-/// then the message is refused. Under [`ServerNameRule::Anyone`] the
-/// principal table comes before the server name, the server name gives its
-/// tenant to any message the table does not know, and the tenant a
-/// credential names is taken whatever the server name: the rule of earlier
-/// versions.
+/// table gives its tenant only to an anonymous message, one without a
+/// principal and without a credential, or to one whose principal the table
+/// maps to the same tenant; a message from any other principal that comes
+/// with that server name is refused, rather than given its principal's
+/// tenant or the default, since the client asked for a tenant it may not
+/// have. So is a message with a credential that no check turned into a
+/// principal, as when the listener has no authentication check or one
+/// passes a credential without naming its sender: such a message is not
+/// anonymous, and nothing says it may have the tenant. A server name that
+/// is not in the table gives nothing, and the principal and the default
+/// are looked at as before. A tenant a credential names is held to the same
+/// rule: it is taken unless the server name is in the table for another
+/// tenant, and then the message is refused. Under
+/// [`ServerNameRule::Anyone`] the principal table comes before the server
+/// name, the server name gives its tenant to any message the table does not
+/// know, and the tenant a credential names is taken whatever the server
+/// name: the rule of earlier versions.
 ///
 /// A host name that serves every tenant should not be in the table: a
 /// message that comes with it is then given its tenant by its credential,
@@ -261,6 +266,16 @@ impl Check for TenantCheck {
 
     fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
         if message.tenant.is_empty() {
+            if self.rule == ServerNameRule::Checked
+                && message.principal.is_empty()
+                && !message.credential.is_empty()
+                && self.by_server_name(&ctx.conn.server_name).is_some()
+            {
+                // A message that came with a credential is not anonymous,
+                // even when no check said who sent it, so the name it asked
+                // for gives it no tenant.
+                return refuse(DETAIL_MISSING);
+            }
             match self.lookup(&message.principal, &ctx.conn.server_name) {
                 Some(tenant) => message.tenant = tenant.to_vec().into(),
                 None => return refuse(DETAIL_MISSING),
