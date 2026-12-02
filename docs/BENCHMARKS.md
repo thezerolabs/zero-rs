@@ -794,9 +794,11 @@ of exactly 65,536 bytes it keeps two times 64 KiB. None of it was given
 back in the 20 s a connection was watched. Larger requests were not
 measured.
 
-The largest of these was held by 50,000 connections as well: after 65,000
-bytes each way a connection kept 261,773 bytes, and the server's resident
-memory was 13.1 GB.
+The largest of these was held by 50,000 connections as well, in a later
+run: after 65,000 bytes each way a connection kept 261,773 bytes, and the
+server's resident memory was 13.1 GB. That run and every figure below were
+made with later builds, which differ from the commit named above only in
+`bench`.
 
 ### Resident memory over TLS
 
@@ -869,14 +871,16 @@ calls `Client::ping` on it. A program that pings each of 100,000 unused
 clients every 20 s gives the server 5,000 pings a second, a ninth of one
 processor.
 
-Connections that said nothing cost no processor time that could be seen:
-the server used 15 to 20 ms a second with 10,000 held and with 100,000.
+Held connections that said nothing cost the server the same processor time
+whether there were 10,000 of them or 100,000: it used 15 to 20 ms a second
+with either.
 
 ### A few busy connections beside those held
 
 Four connections each sent requests of 4 bytes one at a time for 10 s,
 first with no other connection open, then beside 99,996 held ones that
-said nothing: 100,000 in all, the most one edge takes. The same server
+said nothing: 100,000 in all, the most one edge takes while
+`ServerConfig::max_connections` is left at its default. The same server
 process and the same four connections both times, and between the making
 of the 99,996 and the second measurement a wait of 15 to 75 s. Each run
 had the machine to itself. Latency in µs.
