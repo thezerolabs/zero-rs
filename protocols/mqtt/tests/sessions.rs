@@ -12,7 +12,7 @@ use support::{
 use zero_rs_mqtt::MqttConfig;
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
 use zr_core::{Lsn, Position, RefusalCode};
-use zr_gateway::{Connection, Kind, Message, Reply, StreamId};
+use zr_gateway::{Carrier, Connection, Kind, Message, Reply, StreamId};
 
 /// A position in the log of partition 3.
 fn at(lsn: u64) -> Position {
@@ -83,7 +83,10 @@ fn subscribed_at(config: &MqttConfig, id: &str, key: &str, lsn: u64) -> (Harness
     let filter = format!("t/{key}");
     h.send(&subscribe(1, &[(filter.as_str(), 1)]));
     let messages = h.gateway.take();
-    assert_eq!(messages, [Message::subscribe(messages[0].request, key)]);
+    assert_eq!(
+        messages,
+        [Message::subscribe(messages[0].request, text(key))]
+    );
     let request = messages[0].request;
     h.deliver(request, Reply::Subscribed { position: at(lsn) });
     assert_eq!(h.packets(), [suback(1, &[1])]);
