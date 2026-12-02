@@ -2078,10 +2078,14 @@ impl Replica {
     /// In a view change, puts off the end of this replica's own wait for
     /// the new view by an election timeout from now: its primary is at
     /// work on it. A pre-vote under way is dropped. What it answers a peer
-    /// that asks does not change: a view that has not come about an
-    /// election timeout after this replica took it up may be left, however
-    /// busy its primary is, or a primary that can never finish would hold
-    /// the group for good.
+    /// that asks does not change: once it has had the view an election
+    /// timeout it says yes, however busy the primary is. A new primary that
+    /// can go no further is let go so: nothing puts off its own wait, which
+    /// runs out, it asks, and its peers say yes. One that went on without
+    /// end and never finished would hold the group, for what it sends puts
+    /// off its peers' waits and what it takes in its own: a snapshot it
+    /// would refuse once installed, asked for again and again, was such a
+    /// case, and is not asked for (DX15131).
     fn wait_on(&mut self, now: Nanos) {
         self.deadline = self.deadline.max(now + self.cfg.election_timeout);
         self.asking = None;
@@ -2500,6 +2504,30 @@ impl Replica {
         (pos, self.log.hash_at(pos).unwrap_or(0))
     }
 
+    /// Where a sync starts again when its source released past the floor
+    /// and a snapshot at the source's base would be refused: the lowest end
+    /// above `base`, up to the commit point, of a batch whose chain hash is
+    /// known. Where a sync started before a run without headers lowered it
+    /// (the commit point, or below the first batch of unknown chain hash) is
+    /// such an end: where it lies above the base this is never above it,
+    /// and this is never at or below the base (DX15130).
+    fn floor_above(&self, base: u64) -> (u64, u64) {
+        let from = self.log.index_after(base);
+        self.log.entries()[from..]
+            .iter()
+            .take_while(|e| e.last <= self.commit)
+            .find_map(|e| e.hash.map(|h| (e.last, h)))
+            .unwrap_or((self.commit, self.log.hash_at(self.commit).unwrap_or(0)))
+    }
+
+    /// Whether a snapshot taken at `base` would be refused once installed:
+    /// committed batches of this log go on past it, and no batch of it ends
+    /// there with a known chain hash, so nothing shows that they follow it
+    /// (`installed`). Such a snapshot is not asked for (DX15130).
+    fn would_refuse(&self, base: u64) -> bool {
+        self.log.hash_at(base).is_none() && self.log.head() > base && self.commit > base
+    }
+
     fn new_sync(&self, source: u16, exact: bool) -> Sync {
         let (floor, hash) = self.sync_floor();
         Sync {
@@ -2789,13 +2817,27 @@ impl Replica {
             s.goal = s.goal.max(head);
         }
         if base > after {
-            // The source released what follows `after`. A log that reaches
-            // its base with the same chain hash equals the source's up to
-            // there; any other needs the source's snapshot (D367).
-            if s.want.is_empty() && self.log.hash_at(base) == Some(base_hash) {
-                s.matched = s.matched.max(base);
-                s.shown = base;
-                s.shown_hash = base_hash;
+            let want_empty = s.want.is_empty();
+            // A log that reaches the base with the same chain hash equals
+            // the source's up to there; any other needs the source's
+            // snapshot (D367), unless that snapshot would be refused: then
+            // the sync starts again above the base, and what lies below
+            // stays as it is until it is repaired, split or released
+            // (DX15130).
+            if want_empty && self.log.hash_at(base) == Some(base_hash) {
+                if let Some(s) = self.sync.as_mut() {
+                    s.matched = s.matched.max(base);
+                    s.shown = base;
+                    s.shown_hash = base_hash;
+                }
+            } else if want_empty && self.would_refuse(base) {
+                let (floor, hash) = self.floor_above(base);
+                if let Some(s) = self.sync.as_mut() {
+                    s.matched = s.matched.max(floor);
+                    s.shown = floor;
+                    s.shown_hash = hash;
+                    s.asked = None;
+                }
             } else {
                 self.want_snapshot(now, from, base);
             }
@@ -3169,12 +3211,14 @@ impl Replica {
     /// what this one needs, up to `need` at least (D367). A primary takes
     /// none past its commit point: its log there is its view's, which a
     /// peer's snapshot from a later view would change under writes it has
-    /// not yet answered (D377).
+    /// not yet answered (D377). Nor does any replica take one it would
+    /// refuse once installed (DX15130).
     fn want_snapshot(&mut self, now: Nanos, source: u16, need: u64) {
         if need <= self.log.base()
             || self.cfg.replicas < 2
             || source == self.cfg.replica
             || (self.is_primary() && need > self.commit)
+            || self.would_refuse(need)
         {
             return;
         }
