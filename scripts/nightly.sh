@@ -20,8 +20,11 @@
 #   NIGHTLY_LOOM_BOUND      how often a schedule of a model of the queues may take a thread off
 #                           the processor while it could still run (default 3)
 #
-# The output of each step goes to target/nightly/<step>.log (NIGHTLY_LOGS). A fuzz target that
-# fails prints its input there in base64 (scripts/fuzz.sh); the input goes into the repository as
+# The output of each step goes to target/nightly/<step>.log (NIGHTLY_LOGS). A step that fails
+# prints the lines of its log that say what failed, what each test that failed printed (its panic
+# message included), and then the end of the log. The next run overwrites the log, so a failure
+# that comes now and then is known only from what this script printed. A fuzz target that fails
+# prints its input in the log in base64 (scripts/fuzz.sh); the input goes into the repository as
 # a regression test together with the fix.
 #
 # Needs what scripts/miri.sh and scripts/fuzz.sh need: the pinned nightly toolchain with Miri and
@@ -76,6 +79,15 @@ run() {
   grep -E '^fuzz: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
     head -n 60
   if [ "$code" -ne 0 ]; then
+    # The test harness gives back what a failed test printed between `---- <name> stdout ----`
+    # and the list that starts with `failures:`. A step whose tests run with --nocapture has no
+    # such block, since what they print goes straight to the log: for it, the log from the first
+    # panic on.
+    awk '/^---- .* stdout ----$/ { block = 1; blocks = 1 }
+      /^failures:$/ { block = 0 }
+      block { print; next }
+      / panicked at / { after = 1 }
+      after && !blocks' "$log" | head -n 200
     echo "nightly: $1: the end of $log:"
     tail -n 40 "$log"
   fi
