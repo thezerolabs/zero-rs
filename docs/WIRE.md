@@ -390,11 +390,14 @@ until a final reply for that id: `Unsubscribed`, `Lagged` or `Refused`.
 
 A subscribe with an "after" position receives first what was published for
 its key after that position, read from the server's log, then the live
-pushes, each once and in order. A client that lost its connection
-subscribes again after the position of the last push it had, and misses
-nothing that was published to the log. If the log no longer holds what came
-after that position, the subscription ends at once with `Lagged`; the
-client reads the state again and subscribes from its position.
+pushes, each once and in order. The pushes of one record share its
+position. A client that lost its connection subscribes again after the
+position of the last push it had: it misses no push of a later record and
+gets none twice, but if the connection was lost between two pushes of one
+record, the rest of that record's pushes do not come. If the log no longer
+holds what came after that position, the subscription ends at once with
+`Lagged`; the client reads the state again and subscribes from its
+position.
 
 Signals are the exception. A signal is passed to the subscribers of its key
 as it happens and is never written (section 5), so no subscribe reads it
