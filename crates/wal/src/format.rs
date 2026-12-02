@@ -247,6 +247,38 @@ pub(crate) fn parse_segment_name(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// What the magic of every segment header of the log starts with: the byte
+/// after it is the number of the segment's format.
+const SEGMENT_MAGIC_STEM: [u8; 7] = *b"ZRWAL\0\0";
+
+/// The number of the format in `b`, the first bytes of a segment, if they
+/// are the header of a segment of a format this build does not read: the
+/// magic of a segment header with a number that no format here goes by,
+/// under a checksum that holds where every format so far keeps it. A later
+/// format that moves its checksum, or a header of such a format that is
+/// damaged, is a damaged header to this build (DX20303).
+pub(crate) fn unknown_format(b: &[u8]) -> Option<u8> {
+    if b.len() < SEG_HEADER || b[..7] != SEGMENT_MAGIC_STEM {
+        return None;
+    }
+    let number = b[7];
+    if Format::ALL.iter().any(|f| f.number() == number) {
+        return None;
+    }
+    (crc32c(&b[..SEG_HEADER - 4]) == u32_at(b, SEG_HEADER - 4)).then_some(number)
+}
+
+/// The numbers of the formats this build reads, as a message gives them:
+/// "1, 2 and 3".
+pub(crate) fn formats_read() -> String {
+    let numbers: Vec<String> = Format::ALL.iter().map(|f| f.number().to_string()).collect();
+    match numbers.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
 /// What a segment's header says.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SegHeader {

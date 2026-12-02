@@ -10,8 +10,8 @@ use zr_io::{Dir, File, IoBuf, Pending};
 
 use crate::format::{
     CLOSED_LEN, CLOSED_NAME, Closed, FRAME_HEADER, Format, LogSecret, MAX_PAD, SEG_HEADER, Scan,
-    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, frame_len, parse_segment_name,
-    segment_name,
+    Seal, SegHeader, SegReader, Torn, batch_after, encode_frame, formats_read, frame_len,
+    parse_segment_name, segment_name, unknown_format,
 };
 use crate::reader::WalReader;
 
@@ -753,6 +753,19 @@ impl Wal {
                     break;
                 }
                 got += n;
+            }
+            // A header of a format a later build writes, which nothing here
+            // can read. It is named for what it is, and left as it is:
+            // taken for damage, or for a first write that stopped inside the
+            // header, it would be misreported or removed (DX20303).
+            if let Some(number) = unknown_format(&head[..got]) {
+                return Err(corrupt(
+                    Lsn::ZERO,
+                    format!(
+                        "segment {seq} is of format {number}, and this build reads formats {}",
+                        formats_read()
+                    ),
+                ));
             }
             let unwritten = if head[..got].iter().all(|b| *b == 0) {
                 // Zeros where the header should be. The segment's first

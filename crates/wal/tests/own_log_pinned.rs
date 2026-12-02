@@ -125,7 +125,7 @@ fn a_log_on_its_own_refuses_a_segment_of_a_replicas_format_that_holds_anything()
         let disk = disk_with_segment(&header_ending_in_zero(zero), b"a unit of a replica's log");
         let said = refusal(&disk);
         assert!(
-            said.contains("segment 1 has a damaged header"),
+            said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
             "last byte zero: {zero}: {said}"
         );
     }
@@ -135,12 +135,18 @@ fn a_log_on_its_own_refuses_a_segment_of_a_replicas_format_that_holds_anything()
 fn a_log_on_its_own_refuses_a_header_of_a_replicas_format_alone_unless_it_ends_in_zero() {
     let disk = disk_with_segment(&header_ending_in_zero(false), b"");
     let said = refusal(&disk);
-    assert!(said.contains("segment 1 has a damaged header"), "{said}");
+    assert!(
+        said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
+        "{said}"
+    );
     // One header in 256 ends in a zero byte. With nothing after it, the log
-    // takes it for a first write that stopped inside the header, as it
-    // takes any such bytes of no format it knows, and starts the segment
-    // again. A replica's store leaves such a segment only when the first
-    // write into it was torn, and removes it at its next start.
+    // refuses it as of a format it does not read, as it does the others,
+    // and leaves it as it is: it does not take it for a first write that
+    // stopped inside the header.
     let disk = disk_with_segment(&header_ending_in_zero(true), b"");
-    assert_eq!(refusal(&disk), "opened");
+    let said = refusal(&disk);
+    assert!(
+        said.contains("segment 1 is of format 4, and this build reads formats 1, 2 and 3"),
+        "{said}"
+    );
 }

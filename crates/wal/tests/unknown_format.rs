@@ -90,6 +90,7 @@ fn a_segment_of_a_format_this_build_does_not_read_is_named_with_the_formats_it_r
         bytes.extend_from_slice(b"ZRB?");
         bytes.extend_from_slice(&[0xa5; 200]);
         write_segment_2(&disk, &bytes);
+        let before = disk.read_file("wal", &name(2)).unwrap();
         match open(&disk) {
             Err(LogError::Corrupt { detail, .. }) => assert_eq!(
                 detail,
@@ -102,6 +103,7 @@ fn a_segment_of_a_format_this_build_does_not_read_is_named_with_the_formats_it_r
         let file = disk.read_file("wal", &name(2)).unwrap();
         assert_eq!(&file[..bytes.len()], &bytes[..], "format {number}");
         assert_eq!(file.len() as u64, SMALL, "format {number}");
+        assert!(file == before, "format {number}: the segment changed");
     }
 }
 
@@ -121,6 +123,9 @@ fn a_header_of_a_newer_format_with_nothing_after_it_is_not_taken_for_a_first_wri
         })
         .unwrap();
     write_segment_2(&disk, &bytes);
+    let before = disk.read_file("wal", &name(2)).unwrap();
+    assert_eq!(before.len() as u64, SMALL);
+    assert!(before[64..].iter().all(|b| *b == 0));
     match open(&disk) {
         Err(LogError::Corrupt { detail, .. }) => assert_eq!(
             detail,
@@ -137,8 +142,10 @@ fn a_header_of_a_newer_format_with_nothing_after_it_is_not_taken_for_a_first_wri
             }
         ),
     }
+    // Nothing was changed, the zeros after the header included.
     let file = disk.read_file("wal", &name(2)).unwrap();
     assert_eq!(&file[..64], &bytes[..]);
+    assert!(file == before, "the segment changed");
 }
 
 #[test]
