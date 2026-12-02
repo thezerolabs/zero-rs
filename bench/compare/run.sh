@@ -44,9 +44,11 @@
 #
 # Every run is under `timeout`: its length, warm-up and grace, and COMPARE_MARGIN seconds more (300
 # unless set) to start and stop the system. A run starts in a session of its own. When its driver
-# has ended, the runner stops whatever is still running in that session, or with the run's data
-# folder in its command line (TERM, then KILL ten seconds later), and checks with pgrep that nothing
-# is left. The three nodes of `quorum` all run on this one machine. The runner chooses free ports on
+# has ended, the runner stops whatever is still running in that session, and every process of the
+# user running it with the run's data folder or logs folder in its command line (a broker or a media
+# driver names only files of the logs folder): TERM, then KILL ten seconds later. It checks with
+# pgrep that nothing is left. A command of one's own that names either folder while a run is under
+# way, such as a `tail` of a log, is stopped with the run. The three nodes of `quorum` all run on this one machine. The runner chooses free ports on
 # the loopback interface for them and gives them to the driver, and the output says which; zero-rs
 # runs its three nodes in its one process, on ports it takes itself.
 #
@@ -250,19 +252,21 @@ print(*ports)' "$1"
   fi
 }
 
-# left_of <session> <folder>: the processes still running in that session, or with that folder in
-# their command line.
+# left_of <session> <folder> [<logs folder>]: the processes still running in that session, and this
+# user's processes with either folder in their command line.
+uid="$(id -u)"
 left_of() {
   {
     if [ -n "$1" ] && [ "$1" != 0 ]; then pgrep -s "$1"; fi
-    pgrep -f -- "$2"
+    pgrep -U "$uid" -f -- "$2"
+    if [ -n "${3:-}" ]; then pgrep -U "$uid" -f -- "$3"; fi
   } 2> /dev/null | grep -v "^$$\$" | sort -u | tr '\n' ' '
 }
 
-# stop_left <session> <folder>: stops what a run left running and says what it did. Status 1 if
-# something could not be stopped.
+# stop_left <session> <folder> [<logs folder>]: stops what a run left running and says what it did.
+# Status 1 if something could not be stopped.
 stop_left() {
-  left="$(left_of "$1" "$2")"
+  left="$(left_of "$1" "$2" "${3:-}")"
   if [ -z "$left" ]; then
     echo "compare: nothing the run started is still running (pgrep)"
     return 0
@@ -274,17 +278,17 @@ stop_left() {
   # shellcheck disable=SC2086
   kill -TERM $left 2> /dev/null
   n=0
-  while [ -n "$(left_of "$1" "$2")" ] && [ "$n" -lt 50 ]; do
+  while [ -n "$(left_of "$1" "$2" "${3:-}")" ] && [ "$n" -lt 50 ]; do
     sleep 0.2
     n=$((n + 1))
   done
-  left="$(left_of "$1" "$2")"
+  left="$(left_of "$1" "$2" "${3:-}")"
   if [ -n "$left" ]; then
     # shellcheck disable=SC2086
     kill -KILL $left 2> /dev/null
     sleep 1
   fi
-  left="$(left_of "$1" "$2")"
+  left="$(left_of "$1" "$2" "${3:-}")"
   if [ -n "$left" ]; then
     echo "compare: still running after KILL: $left"
     return 1
@@ -296,6 +300,7 @@ stop_left() {
 # What a run that is under way has started, so that the runner stops it if it is itself stopped.
 current_sidfile=""
 current_dir=""
+current_logs=""
 current_file=""
 finish() {
   if [ -n "$current_dir" ]; then
@@ -303,7 +308,7 @@ finish() {
     {
       echo
       echo "compare: the runner was stopped during this run; it stops what the run started"
-      stop_left "$sid" "$current_dir"
+      stop_left "$sid" "$current_dir" "$current_logs"
     } >> "${current_file:-/dev/null}" 2>&1
   fi
 }
@@ -475,6 +480,7 @@ run_one() {
   rm -f "$sidfile"
   current_sidfile="$sidfile"
   current_dir="$dir"
+  current_logs="${logs:-}"
   current_file="$file"
   # The run is the leader of a session of its own, so that whatever it starts can be found after
   # it, and stopped, however its driver ended.
@@ -483,9 +489,10 @@ run_one() {
   code=$?
   sid="$(cat "$sidfile" 2> /dev/null)"
   echo >> "$file"
-  stop_left "$sid" "$dir" >> "$file" 2>&1
+  stop_left "$sid" "$dir" "${logs:-}" >> "$file" 2>&1
   stopped=$?
   current_dir=""
+  current_logs=""
   rm -f "$sidfile"
   made=$((made + 1))
   before=$failed
