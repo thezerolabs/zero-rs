@@ -31,10 +31,31 @@
 //! `save` writes the temporary file, syncs it, makes the mark, renames the
 //! temporary file to its final name and syncs the directory. Then it
 //! removes the mark and syncs the directory once more. Only then does it
-//! remove the snapshots beyond the number to keep, oldest first. A crash at
+//! remove the snapshots beyond the number to keep (see "The number kept"
+//! below), oldest first. A crash at
 //! any moment therefore leaves the previous newest snapshot or the new one,
 //! never neither. Removing old snapshots is best effort: one that could not
 //! be removed is tried again after the next save.
+//!
+//! # The number kept
+//!
+//! A snapshot counts toward the number kept only when the store has saved
+//! it, or read it back whole with `latest` or `check`, since it was opened.
+//! So the files listed when the store is opened count only once they are
+//! read. When a save has older snapshots to remove, it first reads back,
+//! newest first, the newest it holds that it has not read, until as many
+//! count as it keeps; one that is damaged is removed and does not count.
+//! It then removes the snapshots below the oldest of those, and no others.
+//! A file that decayed where it lies while no process had the store open
+//! thus never makes room for a new snapshot at the cost of the one below
+//! it, which may be the only one left to start from.
+//!
+//! When every file reads back whole, the same snapshots go as when each
+//! counted unread. What this costs is the reading: after the store is
+//! opened, its first save with snapshots to remove reads back, whole, at
+//! most `keep - 1` snapshots that are whole and each damaged one it meets
+//! on the way, fewer when `latest` or `check` has read them, and the saves
+//! after it read none.
 //!
 //! # A name in doubt
 //!
@@ -62,7 +83,7 @@
 //! dies between the two directory syncs of a save. That costs one writing
 //! of the snapshot again and no more. A snapshot in doubt that is not the
 //! newest stays, to fall back on, until as many snapshots as the store
-//! keeps are held above it. A mark whose snapshot is gone is removed when
+//! keeps count above it. A mark whose snapshot is gone is removed when
 //! the store is opened.
 //!
 //! # Reading
@@ -95,11 +116,12 @@
 //! released up to the snapshot before the newest one on the strength of it.
 //! `check` reads one snapshot back, in pieces of at most a mebibyte, and
 //! says whether it is whole; a replica asks it of a snapshot before it lets
-//! the log go up to it (DX11704). One that fails is no longer held: it does
+//! the log go up to it (DX11704). One that is whole counts among the
+//! snapshots kept from then on. One that fails is no longer held: it does
 //! not count among the snapshots kept, so the next save does not remove the
 //! snapshot before it to make room for it. Its file is removed, as the file
 //! of a damaged snapshot that `latest` passes over is, so that a store
-//! opened later does not count it either. That removal is best effort: a
+//! opened later does not list it either. That removal is best effort: a
 //! file that could not be removed, or that a crash brings back, is listed
 //! when the store is next opened and fails again when it is next read.
 //!
@@ -301,6 +323,10 @@ pub struct FileSnapshotStore {
     /// The positions of the snapshot files in the directory whose names are
     /// not in doubt.
     held: BTreeSet<u64>,
+    /// The positions among `held` of the snapshots this store saved, or read
+    /// back whole, since it was opened. Only these count toward the number
+    /// kept.
+    counted: BTreeSet<u64>,
     /// The positions of the snapshot files listed with their mark: nothing
     /// says whether the disk has their names.
     in_doubt: BTreeSet<u64>,
@@ -314,7 +340,9 @@ impl FileSnapshotStore {
         FileSnapshotStore::open(dir, DEFAULT_KEEP)
     }
 
-    /// Opens the store in `dir`, keeping the newest `keep` snapshots.
+    /// Opens the store in `dir`, keeping the newest `keep` snapshots that it
+    /// has saved or read back whole (see "The number kept" in the module
+    /// documentation).
     ///
     /// `keep` must be at least 1; zero is [`StoreError::Invalid`]. Keeping
     /// more than one lets `latest` fall back to an older snapshot when the
@@ -358,6 +386,7 @@ impl FileSnapshotStore {
             keep,
             max_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             held,
+            counted: BTreeSet::new(),
             in_doubt,
             failed: false,
         })
@@ -381,9 +410,11 @@ impl FileSnapshotStore {
 
     /// The positions of the snapshots held, oldest first: the snapshot files
     /// in the directory whose names are not in doubt, less those `latest`
-    /// or `check` found damaged. A file that has not been read counts
+    /// or `check` found damaged. A file that has not been read is listed
     /// whether or not it is intact, so a position listed here says that a
-    /// file is there, not that it reads back: `check` says that.
+    /// file is there, not that it reads back: `check` says that, and which
+    /// of these count toward the number kept is told in "The number kept"
+    /// in the module documentation.
     pub fn held(&self) -> Vec<Lsn> {
         self.held.iter().map(|&lsn| Lsn(lsn)).collect()
     }
@@ -464,27 +495,81 @@ impl FileSnapshotStore {
         self.dir.sync()
     }
 
-    /// Removes the oldest snapshots beyond the number to keep, and the
-    /// files in doubt that as many held snapshots as are kept have made
-    /// useless. A failure leaves the rest for the next save.
+    /// Reads the snapshot held at `lsn` back, a piece at a time, and says
+    /// whether it is whole. One that is whole counts toward the number kept
+    /// from then on. One that is not is no longer held, and its file is
+    /// removed as far as that succeeds.
+    fn read_back(&mut self, lsn: u64) -> Result<bool, StoreError> {
+        let whole = match open_at(&*self.dir, lsn, self.max_bytes)? {
+            Some(opened) => check_file(&*opened.file, lsn, opened.len)?,
+            None => false,
+        };
+        if whole {
+            self.counted.insert(lsn);
+            return Ok(true);
+        }
+        self.held.remove(&lsn);
+        self.counted.remove(&lsn);
+        // Best effort, as for a damaged snapshot that `latest` passes over.
+        // A file that is not removed, or that a crash brings back, is listed
+        // when the store is next opened and fails again when it is next read.
+        if remove_if_present(&*self.dir, &snapshot_name(lsn)).is_ok() {
+            let _ = self.dir.sync();
+        }
+        Ok(false)
+    }
+
+    /// Removes the snapshots, and the files in doubt, below the oldest of
+    /// the newest `keep` snapshots that count, so that as many snapshots
+    /// saved or read back whole as are kept stand above each one removed.
+    /// The newest held that have not been read since the store was opened
+    /// are read back first, as many as that takes. A failure leaves the rest
+    /// for the next save.
     fn prune(&mut self) {
-        while self.held.len() > self.keep {
-            let Some(&oldest) = self.held.first() else {
-                return;
-            };
+        // With nothing, held or in doubt, below the oldest of the newest
+        // `keep` held, nothing could go, and nothing is read.
+        let Some(&lowest) = self.held.iter().rev().nth(self.keep - 1) else {
+            return;
+        };
+        if self.held.first() == Some(&lowest)
+            && self.in_doubt.first().is_none_or(|&lsn| lsn > lowest)
+        {
+            return;
+        }
+        let newest_first: Vec<u64> = self.held.iter().rev().copied().collect();
+        let mut counting = 0;
+        for lsn in newest_first {
+            if counting == self.keep {
+                break;
+            }
+            if !self.counted.contains(&lsn) {
+                match self.read_back(lsn) {
+                    Ok(true) => {}
+                    // Damaged, and gone; or told from its header alone to
+                    // be one this store cannot read, and left where it is.
+                    // Neither counts.
+                    Ok(false) | Err(StoreError::Corrupt(_)) => continue,
+                    // Best effort, as removing is: the next save reads it
+                    // again.
+                    Err(_) => return,
+                }
+            }
+            counting += 1;
+        }
+        let Some(&floor) = self.counted.iter().rev().nth(self.keep - 1) else {
+            return;
+        };
+        while let Some(&oldest) = self.held.first()
+            && oldest < floor
+        {
             if remove_if_present(&*self.dir, &snapshot_name(oldest)).is_err() {
                 return;
             }
             self.held.remove(&oldest);
+            self.counted.remove(&oldest);
         }
-        if self.held.len() < self.keep {
-            return;
-        }
-        let Some(&oldest) = self.held.first() else {
-            return;
-        };
         while let Some(&lsn) = self.in_doubt.first()
-            && lsn < oldest
+            && lsn < floor
         {
             if remove_in_doubt(&*self.dir, lsn).is_err() {
                 return;
@@ -503,6 +588,11 @@ fn remove_in_doubt(dir: &dyn Dir, lsn: u64) -> io::Result<()> {
 
 impl SnapshotStore for FileSnapshotStore {
     /// Saves a snapshot taken at `lsn` and returns once it is durable.
+    ///
+    /// The snapshots beyond the number kept go after it, best effort. That
+    /// can read back older snapshots the store has not read since it was
+    /// opened (see "The number kept" in the module documentation); what
+    /// such a reading finds does not fail the save.
     ///
     /// A position below the newest snapshot held is [`StoreError::Invalid`],
     /// as is a snapshot over the size limit; neither stops the store. Saving
@@ -531,6 +621,8 @@ impl SnapshotStore for FileSnapshotStore {
         }
         self.in_doubt.remove(&lsn.0);
         self.held.insert(lsn.0);
+        // Written and synced by this store: it counts toward the number kept.
+        self.counted.insert(lsn.0);
         self.prune();
         Ok(())
     }
@@ -539,7 +631,8 @@ impl SnapshotStore for FileSnapshotStore {
     /// ones past damaged files. `None` if no file is intact.
     ///
     /// The damaged files passed on the way are no longer held, and when an
-    /// intact snapshot is found they are removed.
+    /// intact snapshot is found they are removed. The one returned counts
+    /// toward the number kept from then on.
     ///
     /// A snapshot whose name is in doubt is written again before it is
     /// returned, and is held from then on: whoever starts from what this
@@ -563,6 +656,7 @@ impl SnapshotStore for FileSnapshotStore {
         let mut gone = Vec::new();
         for &lsn in &damaged {
             self.held.remove(&lsn);
+            self.counted.remove(&lsn);
             gone.push((lsn, self.in_doubt.remove(&lsn)));
         }
         if let Some((lsn, bytes)) = &found
@@ -574,6 +668,10 @@ impl SnapshotStore for FileSnapshotStore {
             }
             self.in_doubt.remove(&lsn.0);
             self.held.insert(lsn.0);
+        }
+        if let Some((lsn, _)) = &found {
+            // Read back whole, and held: one in doubt was written again.
+            self.counted.insert(lsn.0);
         }
         if found.is_some() {
             // Best effort, as pruning is. A file that is not removed, or
@@ -598,6 +696,8 @@ impl SnapshotStore for FileSnapshotStore {
     /// Reads the snapshot held at `lsn` back, a piece at a time, and says
     /// whether it is whole.
     ///
+    /// One that is whole counts toward the number kept from then on.
+    ///
     /// One that is damaged or gone is no longer held from then on: it does
     /// not count among the snapshots kept, so the next save does not remove
     /// the one before it to make room, and `latest` does not try it. Its
@@ -617,26 +717,7 @@ impl SnapshotStore for FileSnapshotStore {
         if !self.held.contains(&lsn.0) {
             return Ok(false);
         }
-        let whole = match open_at(&*self.dir, lsn.0, self.max_bytes) {
-            Ok(Some(opened)) => {
-                check_file(&*opened.file, lsn.0, opened.len).map_err(StoreError::from)
-            }
-            Ok(None) => Ok(false),
-            Err(e) => Err(e),
-        };
-        match whole {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                self.held.remove(&lsn.0);
-                // Best effort, as for a damaged snapshot that `latest`
-                // passes over. A file that is not removed, or that a crash
-                // brings back, is listed when the store is next opened and
-                // fails again when it is next read.
-                if remove_if_present(&*self.dir, &snapshot_name(lsn.0)).is_ok() {
-                    let _ = self.dir.sync();
-                }
-                Ok(false)
-            }
+        match self.read_back(lsn.0) {
             // Told from the header alone, and the same at every asking.
             Err(e @ StoreError::Corrupt(_)) => Err(e),
             Err(e) => {
@@ -645,6 +726,7 @@ impl SnapshotStore for FileSnapshotStore {
                 self.failed = true;
                 Err(e)
             }
+            whole => whole,
         }
     }
 }
@@ -725,6 +807,80 @@ mod tests {
         assert_eq!(store.held(), vec![Lsn(12), Lsn(30)]);
         assert_eq!(names(&dir), vec![snapshot_name(12), snapshot_name(30)]);
         assert_eq!(store.latest().unwrap(), Some((Lsn(30), b"at 30".to_vec())));
+    }
+
+    #[test]
+    fn a_save_reads_back_the_snapshots_not_read_since_opening_before_it_removes_one_below_them() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+        for lsn in [10u64, 20, 30] {
+            store
+                .save(Lsn(lsn), format!("at {lsn}").as_bytes())
+                .unwrap();
+        }
+        drop(store);
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+
+        // The save reads 30, then 20, which is damaged and goes, then 10:
+        // three count, so nothing below them is left to remove.
+        let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(20), Lsn(30)]);
+        store.save(Lsn(40), b"at 40").unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(30), Lsn(40)]);
+        assert_eq!(
+            names(&dir),
+            vec![snapshot_name(10), snapshot_name(30), snapshot_name(40)]
+        );
+        // All three count now, so the next save reads nothing back and
+        // removes the oldest.
+        store.save(Lsn(50), b"at 50").unwrap();
+        assert_eq!(store.held(), vec![Lsn(30), Lsn(40), Lsn(50)]);
+        drop(store);
+
+        // When every file reads back whole, the oldest goes as it would if
+        // each had counted unread.
+        let mut store = FileSnapshotStore::open(dir.clone(), 3).unwrap();
+        store.save(Lsn(60), b"at 60").unwrap();
+        assert_eq!(store.held(), vec![Lsn(40), Lsn(50), Lsn(60)]);
+        assert_eq!(
+            names(&dir),
+            vec![snapshot_name(40), snapshot_name(50), snapshot_name(60)]
+        );
+        assert_eq!(
+            FileSnapshotStore::read_intact(&*dir).unwrap(),
+            Vec::from([40u64, 50, 60].map(|lsn| (Lsn(lsn), format!("at {lsn}").into_bytes())))
+        );
+    }
+
+    #[test]
+    fn a_snapshot_read_back_by_latest_or_check_is_not_read_again_to_count() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        for lsn in [10u64, 20, 30] {
+            store
+                .save(Lsn(lsn), format!("at {lsn}").as_bytes())
+                .unwrap();
+        }
+        drop(store);
+
+        // `latest` read the one at 30 whole. It decays afterwards, and the
+        // save counts it all the same without reading it again: 20 goes.
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(30), b"at 30".to_vec())));
+        assert!(disk.corrupt("s", &snapshot_name(30), 34, 0x08));
+        store.save(Lsn(40), b"at 40").unwrap();
+        assert_eq!(store.held(), vec![Lsn(30), Lsn(40)]);
+        drop(store);
+
+        // The same for one that `check` found whole.
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        assert!(store.check(Lsn(40)).unwrap());
+        assert!(disk.corrupt("s", &snapshot_name(40), 34, 0x08));
+        store.save(Lsn(50), b"at 50").unwrap();
+        assert_eq!(store.held(), vec![Lsn(40), Lsn(50)]);
+        assert_eq!(names(&dir), vec![snapshot_name(40), snapshot_name(50)]);
     }
 
     #[test]
