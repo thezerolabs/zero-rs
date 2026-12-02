@@ -1043,7 +1043,9 @@ impl Run {
                     // It lies where the first of them was written. Its
                     // units, if it says how many, hold those of them
                     // written in its segment, and none of the next batch
-                    // kept; they may hold more, which nothing kept uses.
+                    // kept, nor where the next write goes, nor anything
+                    // past its segment's end; they may hold more, which
+                    // nothing kept uses.
                     let (seq, at) = truth.places[from];
                     let units: u32 = (from..held)
                         .filter(|k| truth.places[*k].0 == seq)
@@ -1054,10 +1056,15 @@ impl Run {
                         .get(i + 1)
                         .filter(|next| next.seg == kept.seg)
                         .map(|next| next.at);
+                    let tail_at = classed
+                        .tail
+                        .filter(|(seg, _)| *seg == kept.seg)
+                        .map(|(_, at)| at);
+                    let bound = next_at.or(tail_at).unwrap_or(self.n);
                     let placed = w.files[kept.seg].seq == seq && kept.at == at;
                     let holds = kept.units == 0
                         || (kept.units >= units
-                            && next_at.is_none_or(|next| kept.at + kept.units <= next));
+                            && u64::from(kept.at) + u64::from(kept.units) <= u64::from(bound));
                     if !placed || !holds {
                         self.fail(
                             w,
