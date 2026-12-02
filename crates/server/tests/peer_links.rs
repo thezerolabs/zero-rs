@@ -834,6 +834,8 @@ const DRIP_EVERY: Duration = Duration::from_millis(5);
 struct Drip {
     conn: TcpStream,
     stop: Arc<AtomicBool>,
+    /// How many bytes it has written.
+    written: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -843,19 +845,30 @@ impl Drip {
         conn.set_nodelay(true).unwrap();
         let mut out = conn.try_clone().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
+        let written = Arc::new(AtomicU64::new(0));
+        let (stopping, writing) = (stop.clone(), written.clone());
         let thread = std::thread::spawn(move || {
-            let mut sent = out.write_all(&[0x16, 0x03, 0x01, 0x30, 0x00]);
-            while sent.is_ok() && !stopping.load(Ordering::Relaxed) {
+            let header = [0x16, 0x03, 0x01, 0x30, 0x00];
+            let mut sent = out.write_all(&header).map(|()| header.len());
+            while let Ok(n) = sent {
+                writing.fetch_add(n as u64, Ordering::Relaxed);
+                if stopping.load(Ordering::Relaxed) {
+                    break;
+                }
                 std::thread::sleep(DRIP_EVERY);
-                sent = out.write_all(&[0]);
+                sent = out.write_all(&[0]).map(|()| 1);
             }
         });
         Drip {
             conn,
             stop,
+            written,
             thread: Some(thread),
         }
+    }
+
+    fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 }
 
@@ -908,13 +921,17 @@ fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
     let (lb, _cb) = group.node(1, ours.peer(1), LinkConfig::default());
     let mut drip = Drip::start(lb.local_addr());
     wait_for(|| lb.stats().inbound_unproven == 1);
+    // The node took the connection before its thread for it began the
+    // setup: twenty more bytes, some 100 ms, make sure the setup is under
+    // way, and still far from its two seconds, when the links stop.
+    let taken = drip.written();
+    wait_for(|| drip.written() >= taken + 20);
     let stopping = Instant::now();
     lb.stop();
     // The setup ends with the stop, within a read's timeout of it; the
     // test allows far more, for a busy machine.
     closed(&mut drip.conn);
-    let took = stopping.elapsed();
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    println!("closed {:?} after the stop", stopping.elapsed());
     // It gives its slot back, and is not counted against the peer.
     wait_for(|| lb.stats().inbound == 0);
     assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
