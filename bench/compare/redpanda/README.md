@@ -129,6 +129,23 @@ kept by the shared code (`../common/`); the rest by this driver.
 | The levels | `Main.java:48-49` (`acks` and replicas from the level), `:57`, `:135` (the topic's replicas); `driver.sh:39-41` (one broker, or three for `quorum`); `driver.sh:80` (`--unsafe-bypass-fsync=false`); write caching left off (`broker.yaml`) |
 | The line says `transport=tcp`, and `nodes` the brokers that hold the partition | `Main.java:110` |
 
+## Documentation followed
+
+The pages each setting and call here follows, for Redpanda 25.1 and
+`kafka-clients` 3.9. They are named as remembered: none was opened while
+this driver was written, so neither the pages nor what they say for these
+versions is checked, and each is to be opened and checked against them
+before any figure is published.
+
+| Page | What here follows it |
+|---|---|
+| Redpanda's documentation (`docs.redpanda.com`), "Broker Configuration Properties" | `broker.yaml`: the data directory, `node_id`, `seed_servers`, `empty_seed_starts_cluster`, the RPC, Kafka and admin addresses and their advertised forms |
+| Redpanda's documentation, "Cluster Configuration Properties" and its page on write caching | that write caching is off by default (`write_caching_default`), so that `acks=all` waits for the flush |
+| Redpanda's documentation, "Topic Configuration Properties" | the topic: one partition, its replicas, `flush.ms` and `flush.bytes` at their defaults |
+| Redpanda's documentation, "rpk redpanda start", for the options it hands the `redpanda` program | `driver.sh`: `--smp`, `--memory`, `--overprovisioned`, `--cpuset`, `--unsafe-bypass-fsync=false` |
+| Apache Kafka's documentation for 3.9 (`kafka.apache.org/39/documentation`), "Producer Configs" | the producer's table above, and the defaults it keeps (`linger.ms`, `batch.size`) |
+| The Javadoc of `kafka-clients` 3.9: `KafkaProducer`, `Admin` | the calls listed under "Not checked here" |
+
 ## Not checked here
 
 This driver has not been compiled or run: the machine it was written on had

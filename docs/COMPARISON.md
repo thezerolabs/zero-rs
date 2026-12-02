@@ -241,10 +241,11 @@ How each system waits for work, which shows in its tails:
 
 ## What each acknowledgement promises
 
-In each system's own terms, as its driver's README gives it. The READMEs
-were written from memory of each system's documentation and do not yet
-cite its pages; the page and version behind each setting are to be cited
-before any figure is published.
+In each system's own terms, as its driver's README gives it. Each README
+names, under "Documentation followed", the pages and the version its
+settings follow. They were named from memory of each system's documentation
+and none was opened, so what each page says of the version is not checked;
+each is to be opened and checked before any figure is published.
 
 | System | Level | The acknowledgement |
 |---|---|---|

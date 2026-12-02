@@ -75,6 +75,20 @@ kept by the shared code (`../common/`); the rest by this driver.
 | `none` only | `Main.java:30`; `driver.sh:27-36` |
 | The line says `transport=inproc` | `Main.java:70` |
 
+## Documentation followed
+
+The pages each setting and call here follows, for the open-source Chronicle
+Queue 5.25. They are named as remembered: none was opened while this driver
+was written, so neither the pages nor what they say for 5.25 is checked,
+and each is to be opened and checked against 5.25 before any figure is
+published.
+
+| Page | What here follows it |
+|---|---|
+| Chronicle Queue's README and its getting-started guide (`github.com/OpenHFT/Chronicle-Queue`, the README and the `docs` folder) | `Main.java`: `SingleChronicleQueueBuilder.single(path).build()`, the appender, `writingDocument()`, the default roll cycle (daily) |
+| Chronicle's page on running with Java 17 and later (the same repository's docs) | `jvm.options`: the `--add-exports` and `--add-opens` |
+| The same docs on the builder's options | that the driver sets none, and whether a sync mode exists (not followed: see `disk` above) |
+
 ## Not checked here
 
 This driver has not been compiled or run: the machine it was written on had

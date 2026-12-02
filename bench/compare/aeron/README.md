@@ -141,6 +141,22 @@ kept by the shared code (`../common/`); the rest by this driver.
 | The cluster's session kept open in the grace | `Main.java:243`: a keep-alive after a second without an offer |
 | The line says the transport, and `nodes` | `Main.java:79`, `:83`, `:87`, `:92` |
 
+## Documentation followed
+
+The pages each setting and call here follows, for Aeron 1.47. They are
+named as remembered: none was opened while this driver was written, so
+neither the pages nor what they say for 1.47 is checked, and each is to be
+opened and checked against 1.47 before any figure is published.
+
+| Page | What here follows it |
+|---|---|
+| Aeron's wiki (`github.com/real-logic/aeron/wiki`), "Configuration Options" | `media-driver.properties`; in `low-latency.properties`, `aeron.threading.mode`, the conductor's, sender's and receiver's idle strategies, `aeron.term.buffer.sparse.file` and `aeron.pre.touch.mapped.memory` |
+| Aeron's wiki, "Aeron Archive" | `archive.properties` (the directory, the control, local control and replication channels, recording events, `file.sync.level` and `catalog.file.sync.level`); the archive's idle strategies in `low-latency.properties`; `Main.java`'s archive client and its recording |
+| Aeron's wiki, "Performance Testing" | the low-latency settings as a set: dedicated threads, busy-spin and no-op idle strategies, no sparse files, mapped memory touched before the run |
+| Aeron's wiki, "Aeron Cluster", and the cluster samples of `aeron-samples` (`io.aeron.samples.cluster`) | `Member.java`: `ClusteredMediaDriver.launch`, `ClusteredServiceContainer.launch`, the members string, the log channel with manual control, one `clusterDir`, the answer on the egress |
+| The Javadoc of `aeron-all` 1.47 (`javadoc.io`): `Publication`, `Subscription`, `AeronArchive`, `RecordingPos`, `ConsensusModule.Context`, `ClusteredServiceContainer.Context`, `ClusteredService` | the calls listed under "Not checked here" |
+| Aeron's wiki, the page on running on Java 16 and later | `jvm.options` (`--add-opens=java.base/sun.nio.ch`) |
+
 ## Not checked here
 
 This driver has not been compiled or run: the machine it was written on had

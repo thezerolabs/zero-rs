@@ -111,6 +111,21 @@ kept by the shared code (`../common/`); the rest by this driver.
 | No message of more than 28 bytes is run | `Main.java:53`; `driver.sh:109-112` |
 | The line says `transport=tcp`, and `nodes` the replicas | `Main.java:114` |
 
+## Documentation followed
+
+The pages each setting and call here follows, for TigerBeetle 0.16 and its
+Java client. They are named as remembered: none was opened while this
+driver was written, so neither the pages nor what they say for 0.16 is
+checked, and each is to be opened and checked against 0.16 before any
+figure is published.
+
+| Page | What here follows it |
+|---|---|
+| TigerBeetle's documentation (`docs.tigerbeetle.com`), its pages on running a cluster: `tigerbeetle format` and `tigerbeetle start` | `driver.sh`: the data file of each replica and the options each command is given |
+| TigerBeetle's documentation, the reference for accounts and for transfers | the two accounts and the transfer of 1 for each message, with the message in its user data |
+| TigerBeetle's documentation, the Java client's page (also the README of `src/clients/java` in its repository) | `Main.java`: the client, the batches and the asynchronous calls |
+| TigerBeetle's documentation, its pages on requests and their batching | the client gathering the requests in flight |
+
 ## Not checked here
 
 This driver has not been compiled or run: the machine it was written on had

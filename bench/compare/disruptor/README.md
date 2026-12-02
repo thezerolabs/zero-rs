@@ -70,6 +70,19 @@ kept by the shared code (`../common/`); the rest by this driver.
 | `none` only | `Main.java:58`; `driver.sh:27` |
 | The line says `transport=inproc` | `Main.java:97` |
 
+## Documentation followed
+
+The pages each setting and call here follows, for the Disruptor 4.0.0. They
+are named as remembered: none was opened while this driver was written, so
+neither the pages nor what they say for 4.0.0 is checked, and each is to be
+opened and checked against 4.0.0 before any figure is published.
+
+| Page | What here follows it |
+|---|---|
+| The Disruptor's user guide (`lmax-exchange.github.io/disruptor`), "Getting Started" | `Main.java`: the ring made through the DSL, the handler, and publishing with `next`, `get` and `publish` |
+| The same guide, "Basic Tuning Options" | `ProducerType.SINGLE` for one producer, and `BusySpinWaitStrategy` where a core can be given to the handler |
+| The Disruptor's Javadoc, 4.0.0 | the calls listed under "Not checked here" |
+
 ## Not checked here
 
 This driver has not been compiled or run: the machine it was written on had
