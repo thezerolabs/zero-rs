@@ -751,6 +751,77 @@ fn past_a_thousand_handshakes_a_new_client_proves_its_address_first() {
     assert_eq!(net.ends[SERVER].connections(), 1025);
 }
 
+/// What `end` has to send now, as datagrams: those to `peer` are kept, the
+/// rest dropped.
+fn sent_to(end: &mut QuicEndpoint, now: u64, peer: SocketAddr) -> Vec<Vec<u8>> {
+    let mut datagrams = Vec::new();
+    let mut buf = Vec::new();
+    while let Some(t) = end.poll_transmit(now, &mut buf) {
+        if t.peer == peer {
+            let size = t.segment_size.unwrap_or(t.len);
+            datagrams.extend(buf.chunks(size).map(<[u8]>::to_vec));
+        }
+        buf.clear();
+    }
+    datagrams
+}
+
+/// How many clients the test below sends through a Retry. The server draws
+/// the ID of each Retry at random, with no look at the IDs it has in use,
+/// and the client comes back to that ID. Each client it has taken in holds
+/// six IDs of the server's: the one the Retry gave and five issued to it.
+/// So the 6,000 Retries meet about 3 * 6,000^2 / 2^b IDs in use, for IDs
+/// with `b` random bits: 6.4 for the protocol library's own 24, so a run
+/// misses at least one client 998 times in 1,000, and 4e-7 for 48.
+const THROUGH_A_RETRY: usize = 6_000;
+
+#[test]
+fn a_client_that_answers_its_retry_is_taken_in_however_many_connections_are_held() {
+    let tls = Tls::new();
+    let always = QuicConfig {
+        retry_above: Some(0),
+        ..QuicConfig::default()
+    };
+    let mut server = QuicEndpoint::new(always, Some(tls.server.clone()), [2; 32]).unwrap();
+    let to = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 4433);
+    server.set_local_addr(to);
+    let mut clients = QuicEndpoint::new(QuicConfig::default(), None, [3; 32]).unwrap();
+    let client = tls.new_client();
+    let now = 5 * SEC;
+
+    for i in 0..THROUGH_A_RETRY {
+        let from = stranger(i);
+        let made = clients
+            .connect(now, client.clone(), to, "localhost")
+            .unwrap();
+        for datagram in sent_to(&mut clients, now, to) {
+            server.handle_datagram(now, from, Some(to.ip()), None, &datagram);
+        }
+        let retry = sent_to(&mut server, now, from);
+        assert_eq!(retry.len(), 1, "client {i} got {} answers", retry.len());
+        assert!(is_retry(&retry[0]), "{:x?}", &retry[0][..8]);
+        assert_eq!(server.connections(), i, "client {i} was taken in at once");
+
+        // The client comes back with its token, to the ID the Retry gave.
+        clients.handle_datagram(now, to, None, None, &retry[0]);
+        for datagram in sent_to(&mut clients, now, to) {
+            server.handle_datagram(now, from, Some(to.ip()), None, &datagram);
+        }
+        assert_eq!(
+            server.connections(),
+            i + 1,
+            "client {i} answered its Retry and was not taken in"
+        );
+
+        // The server's answer is never read, so what it took in stays a
+        // handshake in progress and keeps its IDs. The client is let go
+        // without a word to the server.
+        sent_to(&mut server, now, from);
+        clients.remove(made);
+        sent_to(&mut clients, now, to);
+    }
+}
+
 #[test]
 fn a_client_asked_for_a_retry_every_time_still_sends_early_data() {
     let tls = Tls::new();
