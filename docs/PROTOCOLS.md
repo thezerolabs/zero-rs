@@ -46,6 +46,7 @@ that follow a routing key. It is not a general broker.
 | More than `max_unacknowledged` pushes (4,096) held for their PUBACK | the connection is closed |
 | A subscription the gateway drops because the client fell behind | the connection is closed; a kept session resumes where it got to |
 | A session the log can no longer catch up: a QoS 1 subscription made again that lags before anything is pushed for it | the connection is closed and the session ended: the next CONNACK says session present = 0 |
+| A session with a subscription the gateway refuses for good when it is made again | CONNACK return code 3, or the connection is closed; the session is ended, as above |
 
 ### Left out, and why
 

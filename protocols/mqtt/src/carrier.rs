@@ -709,7 +709,15 @@ impl MqttCarrier {
                 resume,
             } = claimed;
             self.claim = Some(claim);
-            if !self.resume(resume, conn, gateway) {
+            if let Err(code) = self.resume(resume, conn, gateway) {
+                // A subscription that would be refused again at every try
+                // ends the session, so that the client is told none is
+                // present when it comes back, and subscribes afresh.
+                if never_succeeds(code)
+                    && let Some(claim) = &self.claim
+                {
+                    claim.lose();
+                }
                 return self.refuse(ReturnCode::ServerUnavailable, conn, now);
             }
             session_present = present;
@@ -723,30 +731,28 @@ impl MqttCarrier {
     }
 
     /// Makes the subscriptions of a kept session again, each to push what
-    /// was published after the position the client got to. Returns false
-    /// if the gateway refused one, having let go of those it made.
+    /// was published after the position the client got to. If the gateway
+    /// refuses one, lets go of those it made and returns the refusal's
+    /// code.
     fn resume(
         &mut self,
         resume: Vec<(Bytes, Kept)>,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
-    ) -> bool {
+    ) -> Result<(), RefusalCode> {
         for (key, kept) in resume {
             let request = self.next_request(KIND_SUBSCRIPTION);
             let mut message = Message::subscribe(request, key.clone());
             if let Some(after) = kept.after {
                 message = message.with_after(after);
             }
-            if gateway
-                .submit(self.stamp(message, conn.in_early_data()))
-                .is_err()
-            {
+            if let Err(refusal) = gateway.submit(self.stamp(message, conn.in_early_data())) {
                 for &request in self.subscriptions.keys() {
                     gateway.drop_subscription(request);
                 }
                 self.subscriptions.clear();
                 self.by_key.clear();
-                return false;
+                return Err(refusal.code);
             }
             let topic = Bytes::from([&b"t/"[..], &key[..]].concat());
             let mut subscription = Subscription::pending(topic, Vec::new(), kept.granted);
@@ -756,7 +762,7 @@ impl MqttCarrier {
             self.by_key.insert(key, request);
             self.subscriptions.insert(request, subscription);
         }
-        true
+        Ok(())
     }
 
     /// Answers CONNECT with a refusal and ends the connection.
@@ -1100,6 +1106,10 @@ impl MqttCarrier {
                 // missed. The engine says so by making the subscription and
                 // at once saying it lags, at the first position it holds.
                 let lost = lagged && subscription.catching_up;
+                // One made again that is refused for good would be refused
+                // again at every reconnect.
+                let lasting = resumed
+                    && matches!(&reply, Reply::Refused(refusal) if never_succeeds(refusal.code));
                 match subscription.state {
                     // The session is ended, so that when the client comes
                     // back it is told none is present, and starts afresh.
@@ -1113,6 +1123,14 @@ impl MqttCarrier {
                             claim.lose();
                         }
                         self.abandon(conn, b"session cannot catch up");
+                    }
+                    SubState::Pending {
+                        cancelled: false, ..
+                    } if lasting => {
+                        if let Some(claim) = &self.claim {
+                            claim.lose();
+                        }
+                        self.abandon(conn, b"session cannot be made again");
                     }
                     // Not made again for now: the session is kept for the
                     // client's next try. One the client has unsubscribed

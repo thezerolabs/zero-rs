@@ -151,7 +151,8 @@
 //!   afresh. One that lags later is kept, and resumes where it got to. A
 //!   session whose subscriptions cannot be made again for now is answered
 //!   with return code 3, or its connection closed, and is kept for the next
-//!   try.
+//!   try. One with a subscription that the gateway refuses for good, as it
+//!   would at every try, is answered the same way and ended.
 //! * Sessions are held in memory: a server that restarts has none, and
 //!   says so. They are counted against the server's memory budget; a
 //!   subscription with no room in it gets the failure return code. A full
