@@ -846,6 +846,74 @@ fn a_run_without_headers_its_peers_released_up_to_a_position_inside_takes_no_sna
     }
 }
 
+/// The group of `lost_headers` with the batches at 4 and 5 without headers,
+/// the body of the batch at 2 damaged as well, and the peers released up to
+/// 4. The backup is started. Returns the group, the backup, the peers and
+/// the positions and chain hashes committed.
+fn damaged_below_lost_headers(
+    seed: u64,
+    runs: bool,
+) -> (Group, usize, Vec<usize>, Vec<(Lsn, u64)>) {
+    let (mut g, b, committed) = lost_headers(seed, &[4, 5], runs);
+    g.nodes[b].store.damage_body(2);
+    let peers = peers_release(&mut g, b, 4);
+    g.start(b);
+    assert_eq!(g.replica(b).hash_at(Lsn(2)), Some(committed[1].1));
+    assert_eq!(g.replica(b).hash_at(Lsn(4)), None);
+    (g, b, peers, committed)
+}
+
+#[test]
+fn a_snapshot_its_source_names_inside_a_run_without_headers_is_not_taken_until_the_peers_release_past_the_run()
+ {
+    let (mut g, b, peers, committed) = damaged_below_lost_headers(69, true);
+    let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
+    assert_eq!((run.first, run.last, run.intact), (Lsn(4), Lsn(5), false));
+    assert_eq!(g.replica(b).faulty(), 2);
+
+    // The peers released the damaged batch at 2: a snapshot at 2 or after
+    // would take its place, and the one they have is at 4, inside the run.
+    // Installed, it would leave committed batches after it that this log
+    // cannot show to follow it. It is sent, and not taken.
+    g.recording = true;
+    g.run(5_000);
+    g.recording = false;
+    assert!(!snapshot_sources(&g).is_empty(), "no snapshot was named");
+    assert_eq!(
+        g.replica(b).counters().anomalies,
+        0,
+        "it took a snapshot it could not install"
+    );
+    assert!(g.nodes[b].installed.is_empty());
+    assert_eq!(g.replica(b).faulty(), 2);
+
+    // Once the peers released all of the run, their snapshot takes the
+    // place of both.
+    release_on(&mut g, &peers, 5);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn with_the_store_of_today_a_snapshot_named_where_a_batch_without_a_header_ends_is_taken_once_its_chain_hash_is_known()
+ {
+    // Each batch is reported by itself. The chain hash at 4 is not known at
+    // the start: the header that would tell it is the one of the batch at 5,
+    // which the peers still hold.
+    let (mut g, b, _, committed) = damaged_below_lost_headers(70, false);
+    assert_eq!(g.replica(b).faulty(), 3);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
+    for &(lsn, hash) in committed.iter().skip(3) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
 #[test]
 fn a_run_without_headers_its_peers_released_past_is_replaced_by_their_snapshot() {
     let (mut g, b, committed) = lost_headers(66, &[4, 5], true);
