@@ -155,9 +155,10 @@ impl Options {
     }
 }
 
-/// `--profile`, `--pin-from`, `--edge-pin-from` and `--prefault`: the
-/// runtime's profile, the processors its partitions and the server's edges
-/// are pinned to, and whether it touches its memory at the start. They are
+/// `--profile`, `--pin-from`, `--edge-pin-from`, `--prefault` and
+/// `--direct-io`: the runtime's profile, the processors its partitions and
+/// the server's edges are pinned to, whether it touches its memory at the
+/// start, and whether it has its logs written past the page cache. They are
 /// read apart from [`Options`], and a line that gives none of them builds
 /// the runtime and the server as they always were.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -174,6 +175,10 @@ pub struct Placement {
     /// `--prefault on|off`, where it is given; otherwise as the profile
     /// chooses.
     pub prefault: Option<bool>,
+    /// `--direct-io on|off`, where it is given; otherwise as the profile
+    /// chooses. The same switch has the files under `--dir` written past
+    /// the page cache from the start.
+    pub direct_io: Option<bool>,
 }
 
 impl Placement {
@@ -192,6 +197,9 @@ impl Placement {
                 .get("edge-pin-from")
                 .map(|_| args.num("edge-pin-from", 0)),
             prefault: args.get("prefault").map(|_| args.switch("prefault", false)),
+            direct_io: args
+                .get("direct-io")
+                .map(|_| args.switch("direct-io", false)),
         }
     }
 
@@ -204,13 +212,16 @@ impl Placement {
     /// settings it chooses, then the partitions' processors, moved on by
     /// `offset` (for node `n` of a group of nodes with `p` partitions each,
     /// `n * p`), the processors of the server's `edges` edges to keep off,
-    /// and `prefault` where it is given.
+    /// and `prefault` and `direct_io` where they are given.
     pub fn configure(&self, cfg: &mut RuntimeConfig, offset: usize, edges: usize) {
         cfg.set_profile(self.profile);
         cfg.pin_from = self.pin_from.map(|first| first + offset);
         cfg.keep_off = self.edges(edges).edge_cores();
         if let Some(prefault) = self.prefault {
             cfg.prefault = prefault;
+        }
+        if let Some(direct_io) = self.direct_io {
+            cfg.direct_io = direct_io;
         }
     }
 
@@ -373,6 +384,32 @@ mod tests {
         assert_eq!(
             (node.profile, node.pin_from, node.keep_off.is_empty()),
             (Profile::Frugal, Some(8), true)
+        );
+    }
+
+    #[test]
+    fn a_line_that_gives_direct_io_has_it_taken_over_the_profiles() {
+        let mut cfg = RuntimeConfig::default();
+        placement(&["closed", "--profile", "latency", "--pin-from", "8"]).configure(&mut cfg, 0, 0);
+        assert!(cfg.direct_io);
+        let off = placement(&[
+            "closed",
+            "--profile",
+            "latency",
+            "--pin-from",
+            "8",
+            "--direct-io",
+            "off",
+        ]);
+        off.configure(&mut cfg, 0, 0);
+        assert!(!cfg.direct_io && cfg.prefault);
+        let on = placement(&["closed", "--direct-io", "on"]);
+        assert!(!on.is_default());
+        let mut frugal = RuntimeConfig::default();
+        on.configure(&mut frugal, 0, 0);
+        assert_eq!(
+            (frugal.profile, frugal.direct_io, frugal.prefault),
+            (Profile::Frugal, true, false)
         );
     }
 

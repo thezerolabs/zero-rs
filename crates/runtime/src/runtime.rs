@@ -289,6 +289,22 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         };
         let mut storage = storage?;
         storage.check_partitions(cfg.partitions)?;
+        // Before any log is opened. A replica keeps its log apart, as files
+        // of batches, which the setting does not reach.
+        if cfg.direct_io {
+            let refused = if group.is_some() {
+                Err(
+                    "a replica of a group keeps its log as files of batches, which this setting \
+                     does not reach"
+                        .to_string(),
+                )
+            } else {
+                storage.write_direct()
+            };
+            if let Err(why) = refused {
+                note(&mut notes, "direct_io", why);
+            }
+        }
         let threads = match cfg.follower_threads {
             0 => (cfg.partitions as usize).clamp(1, AUTO_FOLLOWER_THREADS),
             threads => threads,

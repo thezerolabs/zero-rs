@@ -177,6 +177,36 @@ fn a_runtime_in_the_latency_profile_names_direct_io_in_its_health_on_a_file_syst
 }
 
 #[test]
+fn a_runtime_in_the_latency_profile_with_direct_io_off_writes_its_log_through_the_page_cache() {
+    let Some(core) = last_processor() else {
+        return;
+    };
+    let root = fresh(Path::new(env!("CARGO_TARGET_TMPDIR")), "latency-off");
+    let ran = run(Profile::Latency, core, &root, |cfg| cfg.direct_io = false);
+    assert_eq!(ran.direct_refused(), None, "{:?}", ran.refused);
+    assert_eq!(ran.stats.direct_writes, 0, "{:?}", ran.stats);
+    assert!(ran.stats.paired_writes > 0, "{:?}", ran.stats);
+}
+
+#[test]
+fn a_runtime_in_the_frugal_profile_asked_for_direct_io_writes_its_log_past_the_page_cache_where_it_can()
+ {
+    let Some(core) = last_processor() else {
+        return;
+    };
+    let root = fresh(Path::new(env!("CARGO_TARGET_TMPDIR")), "frugal-on");
+    let ran = run(Profile::Frugal, core, &root, |cfg| cfg.direct_io = true);
+    match ran.direct_refused() {
+        Some(why) => {
+            println!("direct_io was refused: {why}");
+            assert_eq!(ran.stats.direct_writes, 0, "{:?}", ran.stats);
+        }
+        None => assert!(ran.stats.direct_writes > 0, "{:?}", ran.stats),
+    }
+    only_its_own(&ran);
+}
+
+#[test]
 fn a_runtime_in_the_frugal_profile_writes_its_log_through_the_page_cache() {
     let Some(core) = last_processor() else {
         return;

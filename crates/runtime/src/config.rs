@@ -168,6 +168,15 @@ pub struct RuntimeConfig {
     /// thread with std's spawn while it opens a partition leaves that
     /// thread on the partition's processor alone.
     pub local_memory: bool,
+    /// Write the partitions' logs past the page cache (`O_DIRECT`, each
+    /// write its own sync), where the storage can, found by trying as the
+    /// runtime starts ([`Storage::write_direct`](crate::Storage::write_direct)).
+    /// Where it cannot, the logs write through the page cache, and
+    /// [`Health::refused`](crate::Health::refused) names `direct_io` with
+    /// why. Off by default; on in the latency profile. It does not reach a
+    /// replica of a group, which keeps its log apart, as files of batches,
+    /// and is named as refused there.
+    pub direct_io: bool,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group
     /// must be able to hold twice this many batches in its log
@@ -234,6 +243,7 @@ impl Default for RuntimeConfig {
             prefault: false,
             huge_pages: false,
             local_memory: false,
+            direct_io: false,
             snapshot_every: 100_000,
             snapshot_on_shutdown: true,
             follower_threads: 0,
@@ -262,8 +272,9 @@ impl RuntimeConfig {
     /// every memory setting on ([`lock_memory`](RuntimeConfig::lock_memory),
     /// [`prefault`](RuntimeConfig::prefault),
     /// [`huge_pages`](RuntimeConfig::huge_pages),
-    /// [`local_memory`](RuntimeConfig::local_memory)). Every other setting
-    /// is left as it is; the latency profile needs
+    /// [`local_memory`](RuntimeConfig::local_memory)), and the logs written
+    /// past the page cache ([`direct_io`](RuntimeConfig::direct_io)). Every
+    /// other setting is left as it is; the latency profile needs
     /// [`pin_from`](RuntimeConfig::pin_from) set as well. Each of the
     /// settings it chooses can be changed afterwards.
     pub fn set_profile(&mut self, profile: Profile) {
@@ -278,6 +289,7 @@ impl RuntimeConfig {
         self.prefault = latency;
         self.huge_pages = latency;
         self.local_memory = latency;
+        self.direct_io = latency;
     }
 
     /// Checks that the profile can work here, before anything is opened.

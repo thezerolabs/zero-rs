@@ -23,7 +23,8 @@ A runtime runs in one of two profiles, `zero_rs_runtime::Profile`.
   ring and its timers each time (DX12112). Its sleep counts
   (`Handle::sleeps`) stay at zero, and no sender ever has to wake it. An edge
   thread polls its sockets without waiting and never tells its port it
-  sleeps (DX12115). Every memory setting is on.
+  sleeps (DX12115). Every memory setting is on, and the logs are written
+  past the page cache where the storage can (`direct_io`).
 
 Choosing one:
 
@@ -95,6 +96,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the whole regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
 | `RuntimeConfig::lock_memory` | off | on | Locks all of the process's memory, now and as it grows. | A finite limit on locked memory without `CAP_IPC_LOCK`; any system but Linux. | No |
 | `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). Without it, the hooks are made once the partition's log and snapshots are open (DX12210). | No `pin_from`; a replica of a group; any system but Linux. | No |
+| `RuntimeConfig::direct_io` | off | on | Writes the partitions' logs past the page cache: each batch, padded to the file system's alignment, in one write that is its own sync (`O_DIRECT`, `RWF_DSYNC`), on io_uring (D401, D404). Found by trying as the runtime starts: its storage makes a file in its directory, writes one aligned block to it that way, and removes it (`Storage::write_direct`, `Dir::direct`). The snapshots still go through the page cache. `zr-bench --direct-io on\|off` sets it over the profile's choice. | A storage that does not say how (only `DirStorage` on a `StdDir` does), files not written through io_uring, a file system that does not say how direct writes must be aligned (`statx` with `STATX_DIOALIGN`, Linux 6.1) or refuses the write, a replica of a group; any system but Linux. | No |
 
 Each refused setting is named, with why, in `Health::refused`, and the
 runtime starts and serves; a refusal does not make `Health::is_ok` false.

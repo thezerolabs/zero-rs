@@ -130,6 +130,9 @@ fn run(profile: Profile, core: usize) -> Option<(Vec<(String, CoreSet)>, StdStat
         .configure(|cfg| {
             cfg.partitions = 1;
             cfg.pin_from = Some(core);
+            // Each write linked to its sync, which the kernel's threads were
+            // seen to run: not a write that is its own sync.
+            cfg.direct_io = false;
         })
         .storage(DirStorage::new(dir.clone()))
         .start()

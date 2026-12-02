@@ -180,6 +180,43 @@ fn probe_direct(file: &fs::File, path: &Path) -> Option<Direct> {
     })
 }
 
+/// The name of the file [`try_direct`] makes and removes.
+const PROBE: &str = ".direct-probe";
+
+/// Finds by trying whether the files of the directory at `dir` can be
+/// written past the page cache: makes a file there, opens it as
+/// [`probe_direct`] does, writes one aligned block to it that way, and
+/// removes it. The error says why not.
+pub(crate) fn try_direct(dir: &Path) -> io::Result<()> {
+    let path = dir.join(PROBE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    let tried = write_direct_block(&file, &path);
+    drop(file);
+    let removed = fs::remove_file(&path);
+    tried.and(removed)
+}
+
+/// Writes one block, of zeros, to the start of `file`, open at `path`,
+/// past the page cache.
+fn write_direct_block(file: &fs::File, path: &Path) -> io::Result<()> {
+    let Some(direct) = probe_direct(file, path) else {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "its file system does not say what a write past the page cache must be aligned to \
+             (statx, STATX_DIOALIGN), or says such a write cannot be made",
+        ));
+    };
+    let mut block = AlignedBuf::new(direct.align, direct.align.max(direct.mem_align));
+    let block = block.as_mut_slice();
+    direct.file.write_all_at(&block[..direct.align], 0)?;
+    direct.file.sync_data()
+}
+
 struct InFlight {
     buf: IoBuf,
     offset: u64,

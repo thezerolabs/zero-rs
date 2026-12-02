@@ -69,6 +69,20 @@ pub trait Dir: Send + Sync + 'static {
     fn shares_full_flushes(&self) -> bool {
         false
     }
+
+    /// This directory as one whose files write past the page cache where
+    /// they can (`StdOptions::direct_io`), found by trying: a direct write
+    /// is made to a file of its own, which is then removed. Otherwise the
+    /// error says why not.
+    ///
+    /// The default fails with [`io::ErrorKind::Unsupported`], for a
+    /// directory whose files cannot be written so.
+    fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this directory's files cannot be written past the page cache",
+        ))
+    }
 }
 
 /// Work in progress on another thread.

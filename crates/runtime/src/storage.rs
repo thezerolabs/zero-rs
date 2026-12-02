@@ -49,6 +49,17 @@ pub trait Storage: Send + 'static {
             "this storage cannot keep partition {partition} as a replica of a group"
         ))))
     }
+
+    /// Has the logs opened from now on write past the page cache, each
+    /// write its own sync, where this storage can; otherwise says why not.
+    /// The runtime asks it as it starts, before any log is opened, where
+    /// [`RuntimeConfig::direct_io`](crate::RuntimeConfig::direct_io) is on,
+    /// and names a refusal in [`Health::refused`](crate::Health::refused).
+    ///
+    /// The default refuses: a storage that does not say how cannot.
+    fn write_direct(&mut self) -> Result<(), String> {
+        Err("this storage does not write past the page cache".to_string())
+    }
 }
 
 /// Where a partition keeps what it holds as a replica of a group
@@ -73,6 +84,10 @@ pub struct ReplicaDirs {
 /// partition's log and its snapshots.
 pub struct DirStorage {
     root: Arc<dyn Dir>,
+    /// `root`, its files asked to write past the page cache, once
+    /// [`Storage::write_direct`] has found that they can. The logs are
+    /// opened from it; the snapshots, from `root`.
+    direct_root: Option<Arc<dyn Dir>>,
     /// The size of each log segment in bytes. A batch has to fit in one.
     pub segment_size: u64,
     /// How many snapshots are kept for each partition.
@@ -97,6 +112,7 @@ impl DirStorage {
     pub fn new(root: Arc<dyn Dir>) -> DirStorage {
         DirStorage {
             root,
+            direct_root: None,
             segment_size: WalConfig::default().segment_size,
             keep_snapshots: zr_store::DEFAULT_KEEP,
         }
@@ -224,9 +240,9 @@ impl Storage for DirStorage {
     }
 
     fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
-        let dir = self
-            .partition_dir(partition)
-            .and_then(|dir| made_in(&*dir, "log"));
+        let root = self.direct_root.as_ref().unwrap_or(&self.root);
+        let dir =
+            made_in(&**root, &format!("p{partition:04}")).and_then(|dir| made_in(&*dir, "log"));
         let dir = dir.map_err(|e| RuntimeError::Storage(StoreError::Io(e)))?;
         let wal = Wal::open_with_secret(
             dir,
@@ -240,6 +256,15 @@ impl Storage for DirStorage {
             error: e,
         })?;
         Ok(Box::new(wal))
+    }
+
+    /// Tries a direct write in the storage's directory ([`Dir::direct`]);
+    /// where it works, the logs are opened from the directory as it gives
+    /// it back.
+    fn write_direct(&mut self) -> Result<(), String> {
+        let direct = self.root.direct().map_err(|e| e.to_string())?;
+        self.direct_root = Some(direct);
+        Ok(())
     }
 
     fn snapshots(

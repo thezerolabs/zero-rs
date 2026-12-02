@@ -622,6 +622,34 @@ impl Dir for StdDir {
         // its own.
         self.flush.is_some() && !self.uring
     }
+
+    /// The same directory, its files asked to write past the page cache,
+    /// once a direct write to a file of its own has worked. It shares this
+    /// one's counts. Its subdirectories are asked the same.
+    fn direct(&self) -> io::Result<Arc<dyn Dir>> {
+        if !self.uring {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "its files write past the page cache only through io_uring, which they do not \
+                 use",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if !self.opts.direct_io {
+            crate::uring::try_direct(&self.path)?;
+        }
+        let opts = StdOptions {
+            direct_io: true,
+            ..self.opts
+        };
+        Ok(Arc::new(StdDir::new(
+            self.path.clone(),
+            opts,
+            self.uring,
+            self.counters.clone(),
+            self.flush.clone(),
+        )))
+    }
 }
 
 fn prepare(
