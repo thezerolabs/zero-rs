@@ -749,11 +749,21 @@ impl<A: App> Runtime<A> {
     /// A runtime has a fixed number of ports over its lifetime; a port that
     /// is dropped is not given out again.
     pub fn edge(&self, notify: impl Notify) -> Result<EdgePort<A>, RuntimeError> {
-        let id = self.shared.next_edge.fetch_add(1, Ordering::SeqCst);
-        let Some(place) = self.shared.edges.get(id as usize) else {
+        // The count stops at the number of places, so no number is given
+        // out twice however many calls are refused.
+        let places = self.shared.edges.len();
+        let given = self
+            .shared
+            .next_edge
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_add(1).filter(|_| (n as usize) < places)
+            });
+        let Some((id, place)) = given
+            .ok()
+            .and_then(|id| Some((id, self.shared.edges.get(id as usize)?)))
+        else {
             return Err(RuntimeError::Config(format!(
-                "all {} edge ports have been given out",
-                self.shared.edges.len()
+                "all {places} edge ports have been given out"
             )));
         };
         let cfg = &self.shared.cfg;
@@ -761,7 +771,11 @@ impl<A: App> Runtime<A> {
             .then(zr_io::mem::private_regions)
             .and_then(Result::ok);
         let (port, me) = EdgePort::new(id, self.shared.clone(), Box::new(notify));
-        let _ = place.set(me);
+        if place.set(me).is_err() {
+            return Err(RuntimeError::Config(format!(
+                "edge port {id} has been given out already"
+            )));
+        }
         // The port's queue is touched before its first request, as the rest
         // was at the start. What the system refuses here it refused then,
         // and health names it.
