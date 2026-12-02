@@ -6,15 +6,22 @@
 //! own, and a sender holds the generation it was made for, so a sender that
 //! outlives its call can neither give a value to the call that uses the slot
 //! next nor wake it.
+//!
+//! The value, the generation and the count of senders are kept under the
+//! slot's mutex. Whether the value has come, and who waits for it, is the
+//! slot's [`WaitCell`]: a value that nobody sleeps on is given without a
+//! system call, and only a caller that registered before it slept is woken
+//! (DX12003).
 
 use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use zr_base::{WaitCell, Waiter};
 
 /// How long a blocking wait looks before it sleeps. A request that needs the
 /// disk takes far longer than this; one that does not is often answered
@@ -59,45 +66,52 @@ fn free_slot<T: Send + 'static>() -> Arc<Slot<T>> {
     idle().unwrap_or_else(|| Arc::new(Slot::new()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The waiters this thread has woken, of slots and of streams: a value
+    /// that nobody sleeps on wakes nobody.
+    pub(crate) static WAKES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Wakes the waiter that a signal handed back, if there is one. Called once
+/// the lock under which the signal was given has been let go, so that the
+/// waiter does not wake only to wait for that lock.
+pub(crate) fn wake(waiter: Option<Waiter>) {
+    if let Some(waiter) = waiter {
+        #[cfg(test)]
+        WAKES.with(|wakes| wakes.set(wakes.get() + 1));
+        waiter.wake();
+    }
+}
+
 struct Inner<T> {
     /// Which use of the slot this is. It changes when a call is over, so a
     /// sender made for an earlier use finds it changed and does nothing.
     generation: u64,
     value: Option<T>,
-    waker: Option<Waker>,
     /// The senders of this use that have not gone. The last to go without a
     /// value tells the call that none is coming.
     senders: usize,
 }
 
-impl<T> Inner<T> {
-    /// Ends this use of the slot. Returns what it left behind, to be dropped
-    /// once the lock is let go.
-    fn end(&mut self) -> (Option<T>, Option<Waker>) {
-        self.generation += 1;
-        self.senders = 0;
-        (self.value.take(), self.waker.take())
-    }
-}
-
 pub(crate) struct Slot<T> {
-    /// Whether the current use has its value. Read without the lock.
-    ready: AtomicBool,
     inner: Mutex<Inner<T>>,
-    cond: Condvar,
+    /// Signalled once the present use has its value, and holds the caller
+    /// that waits for it. It is signalled and made new only under the lock,
+    /// so whatever it says is about the present use; a sender of an earlier
+    /// use, which finds the generation changed, never touches it.
+    cell: WaitCell,
 }
 
 impl<T> Slot<T> {
     fn new() -> Slot<T> {
         Slot {
-            ready: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 generation: 0,
                 value: None,
-                waker: None,
                 senders: 0,
             }),
-            cond: Condvar::new(),
+            cell: WaitCell::new(),
         }
     }
 
@@ -107,33 +121,39 @@ impl<T> Slot<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether the present use has its value. Read without the lock.
     fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.cell.is_signalled()
     }
 
     /// Starts a use of the slot, with one sender, or with its value if that
     /// is known already. Returns the use's generation.
     fn begin(&self, value: Option<T>) -> u64 {
         let mut inner = self.lock();
-        inner.senders = usize::from(value.is_none());
-        self.ready.store(value.is_some(), Ordering::Release);
+        let known = value.is_some();
+        inner.senders = usize::from(!known);
         inner.value = value;
+        if known {
+            // The use has only begun, so nobody waits on it yet.
+            let nobody = self.cell.signal();
+            debug_assert!(nobody.is_none());
+        }
         inner.generation
     }
 
-    /// Sets the value of the use `generation` and wakes whoever waits. Only
-    /// the first value counts, and a use that is over takes none.
+    /// Sets the value of the use `generation` and wakes the caller if it
+    /// sleeps on it. Only the first value counts, and a use that is over
+    /// takes none.
     fn fill(&self, generation: u64, value: T) {
-        let waker = {
+        let waiter = {
             let mut inner = self.lock();
             if inner.generation != generation || inner.value.is_some() {
                 return;
             }
             inner.value = Some(value);
-            self.ready.store(true, Ordering::Release);
-            inner.waker.take()
+            self.cell.signal()
         };
-        self.wake(waker);
+        wake(waiter);
     }
 
     fn add_sender(&self, generation: u64) {
@@ -149,7 +169,7 @@ impl<T> Slot<T> {
     where
         T: Abandoned,
     {
-        let waker = {
+        let waiter = {
             let mut inner = self.lock();
             if inner.generation != generation {
                 return;
@@ -159,23 +179,35 @@ impl<T> Slot<T> {
                 return;
             }
             inner.value = Some(T::abandoned());
-            self.ready.store(true, Ordering::Release);
-            inner.waker.take()
+            self.cell.signal()
         };
-        self.wake(waker);
+        wake(waiter);
     }
 
-    /// Wakes the waiter after the lock is let go, so that it does not wake
-    /// only to wait for the lock. By then the call may be over and the slot
-    /// in use by the next one, whose waiter then wakes for nothing, looks,
-    /// and waits again, as any waiter on a condition variable must. The
-    /// waker, by contrast, was taken under the lock and is always the one
-    /// of the use that got the value.
-    fn wake(&self, waker: Option<Waker>) {
-        self.cond.notify_all();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+    /// Ends the present use of the slot: no sender of it can give a value
+    /// or wake anyone any more. Returns the use's value if it came, and the
+    /// waiter that was still registered, both to be dropped once the lock
+    /// is let go.
+    ///
+    /// The waiter of a use that got its value was taken out under the lock
+    /// by the sender that gave it, and is woken after. By then the slot may
+    /// serve the next call, whose waiter may then wake for nothing; it finds
+    /// its cell not signalled and sleeps again.
+    fn end(&self) -> (Option<T>, Option<Waiter>) {
+        let mut inner = self.lock();
+        inner.generation += 1;
+        inner.senders = 0;
+        // Under the lock no signal of this slot is under way, so this never
+        // waits for one.
+        (inner.value.take(), self.cell.reset())
+    }
+
+    /// Ends the present use of a slot whose cell is signalled, and hands back
+    /// its value.
+    fn take(&self) -> T {
+        let (value, left) = self.end();
+        drop(left);
+        value.expect("a slot that is signalled holds its value")
     }
 }
 
@@ -280,6 +312,9 @@ impl<T> Call<T> {
     }
 
     /// Blocks the calling thread until the result arrives.
+    ///
+    /// It looks a few times first, then registers the thread with the slot
+    /// and parks until the value's sender wakes it.
     pub fn wait(mut self) -> T {
         let slot = self.slot.take().expect(OVER);
         for _ in 0..SPINS {
@@ -288,18 +323,8 @@ impl<T> Call<T> {
             }
             std::hint::spin_loop();
         }
-        let mut inner = slot.lock();
-        let (value, left) = loop {
-            if let Some(value) = inner.value.take() {
-                break (value, inner.end());
-            }
-            inner = slot
-                .cond
-                .wait(inner)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        };
-        drop(inner);
-        drop(left);
+        slot.cell.wait();
+        let value = slot.take();
         (self.keep)(slot);
         value
     }
@@ -309,33 +334,25 @@ impl<T> Call<T> {
     pub fn wait_timeout(mut self, timeout: Duration) -> Result<T, Call<T>> {
         let deadline = Instant::now() + timeout;
         let slot = self.slot.take().expect(OVER);
-        let mut inner = slot.lock();
-        let taken = loop {
-            if let Some(value) = inner.value.take() {
-                break Some((value, inner.end()));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                break None;
-            }
-            inner = slot
-                .cond
-                .wait_timeout(inner, deadline - now)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-        };
-        drop(inner);
-        match taken {
-            Some((value, left)) => {
-                drop(left);
-                (self.keep)(slot);
-                Ok(value)
-            }
-            None => {
-                self.slot = Some(slot);
-                Err(self)
+        if slot.cell.register(Waiter::Thread(std::thread::current())) {
+            // Only the cell ends the wait: an unpark meant for something else
+            // makes the thread look and park again.
+            while !slot.cell.is_signalled() {
+                let now = Instant::now();
+                if now >= deadline {
+                    // The value may have come as the time ran out.
+                    if slot.cell.cancel() {
+                        break;
+                    }
+                    self.slot = Some(slot);
+                    return Err(self);
+                }
+                std::thread::park_timeout(deadline - now);
             }
         }
+        let value = slot.take();
+        (self.keep)(slot);
+        Ok(value)
     }
 }
 
@@ -347,18 +364,15 @@ impl<T> Future for Call<T> {
     /// If polled again after it has returned the result.
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let slot = self.slot.take().expect(OVER);
-        let mut inner = slot.lock();
-        if let Some(value) = inner.value.take() {
-            let left = inner.end();
-            drop(inner);
-            drop(left);
-            (self.keep)(slot);
-            return Poll::Ready(value);
+        // A waker that wakes the same task as the one registered at the last
+        // poll is not cloned again; another one takes its place.
+        if !slot.is_ready() && slot.cell.register_waker(cx.waker()) {
+            self.slot = Some(slot);
+            return Poll::Pending;
         }
-        inner.waker = Some(cx.waker().clone());
-        drop(inner);
-        self.slot = Some(slot);
-        Poll::Pending
+        let value = slot.take();
+        (self.keep)(slot);
+        Poll::Ready(value)
     }
 }
 
@@ -367,7 +381,7 @@ impl<T> Drop for Call<T> {
     /// that the result, if it still comes, is dropped by its sender.
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            let left = slot.lock().end();
+            let left = slot.end();
             drop(left);
             (self.keep)(slot);
         }
@@ -377,8 +391,8 @@ impl<T> Drop for Call<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use std::task::Wake;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Wake, Waker};
 
     impl Abandoned for u32 {
         fn abandoned() -> u32 {
@@ -645,5 +659,119 @@ mod tests {
             check(id, call.wait());
         }
         answerer.join().unwrap();
+    }
+
+    /// The waiters this thread has woken so far.
+    fn wakes_here() -> u64 {
+        WAKES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn values_that_nobody_sleeps_on_wake_nobody() {
+        const CALLS: u64 = 100_000;
+        let (send, receive) = std::sync::mpsc::channel::<(u64, SlotTx<u64>)>();
+        let answerer = std::thread::spawn(move || {
+            for (id, tx) in receive {
+                tx.fill(id);
+            }
+            wakes_here()
+        });
+        for id in 0..CALLS {
+            let (tx, call) = pair::<u64>();
+            send.send((id, tx)).unwrap();
+            // The caller looks until the value has come, and never sleeps.
+            while !call.is_ready() {
+                std::hint::spin_loop();
+            }
+            assert_eq!(call.wait(), id);
+        }
+        drop(send);
+        assert_eq!(
+            answerer.join().unwrap(),
+            0,
+            "no caller slept, so none was woken"
+        );
+    }
+
+    #[test]
+    fn each_caller_that_sleeps_is_woken_once() {
+        const CALLS: u64 = 1_000;
+        let (send, receive) = std::sync::mpsc::channel::<(u64, SlotTx<u64>)>();
+        let answerer = std::thread::spawn(move || {
+            for (id, tx) in receive {
+                // Answers only once the caller sleeps on the slot.
+                while !tx.slot.cell.has_waiter() {
+                    std::thread::yield_now();
+                }
+                if id.is_multiple_of(2) {
+                    tx.fill(id);
+                } else {
+                    drop(tx);
+                }
+            }
+            wakes_here()
+        });
+        for id in 0..CALLS {
+            let (tx, call) = pair::<u64>();
+            send.send((id, tx)).unwrap();
+            let expected = if id.is_multiple_of(2) { id } else { u64::MAX };
+            assert_eq!(call.wait(), expected);
+        }
+        drop(send);
+        assert_eq!(
+            answerer.join().unwrap(),
+            CALLS,
+            "one wake-up for each sleeper"
+        );
+        // A task: woken once for each poll that left its waker, and never for
+        // a value that came before it was polled.
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let before = wakes_here();
+        for id in 0..CALLS {
+            let (tx, mut call) = pair::<u64>();
+            if id.is_multiple_of(2) {
+                assert!(Pin::new(&mut call).poll(&mut cx).is_pending());
+            }
+            tx.fill(id);
+            assert_eq!(Pin::new(&mut call).poll(&mut cx), Poll::Ready(id));
+        }
+        assert_eq!(wakes_here() - before, CALLS / 2);
+        assert_eq!(count.0.load(Ordering::SeqCst) as u64, CALLS / 2);
+    }
+
+    #[test]
+    fn a_wait_that_times_out_leaves_no_waiter_behind_and_can_wait_again() {
+        let (tx, call) = pair::<u32>();
+        let call = call
+            .wait_timeout(Duration::from_millis(5))
+            .expect_err("nothing yet");
+        let slot = call.slot.as_ref().unwrap().clone();
+        assert!(
+            !slot.cell.has_waiter(),
+            "the timed-out wait took its thread back"
+        );
+        let before = wakes_here();
+        tx.fill(3);
+        assert_eq!(wakes_here(), before, "so the value wakes nobody");
+        assert_eq!(call.wait_timeout(Duration::from_secs(5)).ok(), Some(3));
+        // A wait that times out while the value comes still takes it.
+        let (tx, call) = pair::<u32>();
+        let filler = std::thread::spawn(move || {
+            while !tx.slot.cell.has_waiter() {
+                std::thread::yield_now();
+            }
+            tx.fill(4);
+        });
+        let mut call = call;
+        let value = loop {
+            match call.wait_timeout(Duration::from_micros(50)) {
+                Ok(value) => break value,
+                Err(back) => call = back,
+            }
+        };
+        assert_eq!(value, 4);
+        filler.join().unwrap();
     }
 }
