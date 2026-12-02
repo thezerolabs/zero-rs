@@ -10,6 +10,13 @@ use std::mem::MaybeUninit;
 use crate::pad::CachePadded;
 use crate::sync::{Arc, AtomicU64, Ordering, UnsafeCell, owned_u64, spin_loop};
 
+// Said here, where the reason is, rather than left to an unresolved import of
+// `AtomicU64` that gives none.
+#[cfg(not(target_has_atomic = "64"))]
+compile_error!(
+    "zero-rs-base needs atomics of 64 bits: the positions of its queue of many producers are 64 bits wide on every target, so that no position ever reaches the bit that marks the queue closed"
+);
+
 /// Set in `tail` once the receiver has closed the queue.
 ///
 /// Positions are 64 bits wide on every target, whatever the width of a
