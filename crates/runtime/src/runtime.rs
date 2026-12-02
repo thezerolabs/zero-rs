@@ -353,12 +353,15 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         for partition in 0..cfg.partitions {
             let failed = |error| RuntimeError::Partition { partition, error };
-            // The application's hooks are made before the starting thread
-            // moves, and its views and sinks after it is back: a thread
-            // they start with std's spawn takes the processors of the
-            // thread that starts it, and would be left on the partition's
-            // alone (DX12204).
-            let partition_hooks = hooks(partition);
+            // Where the starting thread visits the partition's processor,
+            // the application's hooks are made before it moves, and its
+            // views and sinks after it is back: a thread they start with
+            // std's spawn takes the processors of the thread that starts
+            // it, and would be left on the partition's alone (DX12204).
+            // Elsewhere the hooks are made once the log, the snapshots and
+            // the latest snapshot are open, so that a partition that does
+            // not open makes none (DX12210).
+            let early_hooks = Placing::visits(&cfg).then(|| hooks(partition));
             // With `local_memory`, on the partition's processor while its
             // log, its engine and its queue are made.
             let placing = Placing::start(&cfg, partition, &mut notes);
@@ -371,6 +374,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 Some(store) => store.latest()?,
                 None => None,
             };
+            let partition_hooks = early_hooks.unwrap_or_else(|| hooks(partition));
             let engine_cfg = EngineConfig {
                 partition,
                 ..cfg.engine.clone()
@@ -621,6 +625,12 @@ struct Placing {
 }
 
 impl Placing {
+    /// Whether the settings ask the starting thread to visit each
+    /// partition's processor while that partition is opened.
+    fn visits(cfg: &RuntimeConfig) -> bool {
+        cfg.local_memory && cfg.pin_from.is_some()
+    }
+
     /// Moves the starting thread to partition `partition`'s processor, if
     /// the settings ask for it and it can be done.
     fn start(cfg: &RuntimeConfig, partition: PartitionId, notes: &mut Notes) -> Placing {
