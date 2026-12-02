@@ -1,4 +1,4 @@
 protocol: http3
-date: 2026-12-02T18:37:22Z
-commit: 4b64793
+date: 2026-12-02T19:20:07Z
+commit: f000adf
 result: skipped: an HTTP/3 client (curl built with HTTP/3, aioquic's http3_client.py, or quiche-client) missing
