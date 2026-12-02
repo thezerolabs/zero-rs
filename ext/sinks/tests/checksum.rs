@@ -107,6 +107,11 @@ fn a_changed_last_line_is_reported_and_not_cut_off_as_a_torn_end() {
     let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
     assert_eq!(sink.position(0).unwrap(), Lsn(2));
     assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=2));
+    // The open says so.
+    let kept = fs::read(&first).unwrap().len();
+    assert_eq!(sink.cut_at_open(), (changed.len() - 1 - kept) as u64);
+    assert!(sink.cut_at_open() > 0);
+    assert!(!sink.mended_at_open());
 }
 
 #[test]
@@ -136,6 +141,9 @@ fn a_last_line_that_lost_only_its_line_feed_is_kept_and_its_line_feed_put_back()
         let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
         assert_eq!(sink.position(0).unwrap(), Lsn(3), "case {case}");
         assert_eq!(fs::read(&first).unwrap(), whole, "case {case}");
+        // The open says so, and that nothing was cut.
+        assert!(sink.mended_at_open(), "case {case}");
+        assert_eq!(sink.cut_at_open(), 0, "case {case}");
         // The next record goes after the line kept, on a line of its own.
         deliver(&mut sink, &run(0, 3..=4)).unwrap();
         assert_eq!(sink.repeats(), 1, "case {case}");
@@ -150,6 +158,8 @@ fn a_last_line_that_lost_only_its_line_feed_is_kept_and_its_line_feed_put_back()
         let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
         assert_eq!(sink.position(0).unwrap(), Lsn(4), "case {case}");
         assert_eq!(fs::read(&first).unwrap(), before, "case {case}");
+        assert!(!sink.mended_at_open(), "case {case}");
+        assert_eq!(sink.cut_at_open(), 0, "case {case}");
     }
 
     // A line of a file written before lines carried checksums cannot be
@@ -164,6 +174,8 @@ fn a_last_line_that_lost_only_its_line_feed_is_kept_and_its_line_feed_put_back()
     let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
     assert_eq!(sink.position(0).unwrap(), Lsn(2));
     assert_eq!(fs::read_to_string(&first).unwrap(), kept);
+    assert_eq!(sink.cut_at_open(), (old.len() - 1 - kept.len()) as u64);
+    assert!(!sink.mended_at_open());
 }
 
 #[test]

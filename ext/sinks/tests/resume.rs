@@ -328,22 +328,28 @@ fn crashes_and_restarts_at_any_point_lose_nothing_and_repeat_nothing() {
                     let text = common::lines(batch);
                     let cut = rng.below(text.len() as u64 + 1) as usize;
                     append(&file(&dir, number), &text.as_bytes()[..cut]);
+                    let mut zeros = 0;
                     if rng.chance(1, 3) {
-                        append(&file(&dir, number), &vec![0u8; rng.range(1, 600) as usize]);
+                        zeros = rng.range(1, 600) as usize;
+                        append(&file(&dir, number), &vec![0u8; zeros]);
                     }
                     sink = open(&dir, limit);
                     following = followers();
-                    // The whole lines among them are records, and count.
+                    // The whole lines among them are records, and count. So
+                    // does a last one that lacks only its line feed, with
+                    // nothing after it or one zero byte in its place.
                     let whole = text.as_bytes()[..cut]
                         .iter()
                         .filter(|byte| **byte == b'\n')
                         .count() as u64;
+                    let mended = text.as_bytes().get(cut) == Some(&b'\n') && zeros <= 1;
+                    assert_eq!(sink.mended_at_open(), mended);
                     assert_eq!(
                         sink.position(partition as PartitionId).unwrap().0,
-                        at[partition] + whole
+                        at[partition] + whole + u64::from(mended)
                     );
                     torn += 1;
-                    found_whole += whole;
+                    found_whole += whole + u64::from(mended);
                 }
                 // It stops while the next file is being made, which leaves
                 // that file under its temporary name.

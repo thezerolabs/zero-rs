@@ -90,17 +90,24 @@
 //! the torn end of a write that a crash interrupted; it is cut off. So is
 //! everything from a line that holds a zero byte, which is what a
 //! filesystem can leave after a power failure where data was never written
-//! and which this sink never writes. What remains is synced before any
-//! position is reported. A whole line whose checksum does not match its
-//! bytes is no torn end, even the last: it changed after it was written,
-//! and `open` fails with an error that names the file and the line.
+//! and which this sink never writes. A last line whose checksum shows it
+//! whole is no torn end: a record that lost only its line feed, or whose
+//! line feed turned into another byte, is kept, and its line feed written
+//! again. What remains is synced before any position is reported, and
+//! [`JsonlSink::cut_at_open`] and [`JsonlSink::mended_at_open`] say what
+//! was done. A whole line whose checksum does not match its bytes is no
+//! torn end, even the last: it changed after it was written, and `open`
+//! fails with an error that names the file and the line.
 //!
 //! A batch is written and then synced once, and [`Sink::deliver`] returns
 //! `Ok` only after the sync. A record at or below its partition's position
 //! is left out, so when the engine delivers a record again, as it may, the
 //! files still hold it once. Together: across restarts and crashes at any
 //! point, every delivered record is in the files exactly once and in
-//! order.
+//! order. Bytes that change on the disk after they were synced are another
+//! matter, set out under "Limits": the sink then refuses to open, except
+//! in two cases where it cuts off records it had acknowledged and opens at
+//! a lower position.
 //!
 //! A record above the next position its partition expects, which is one
 //! after the partition's position and 1 for a partition the sink holds
@@ -147,9 +154,9 @@
 //! base64, with a position above the last of its partition and, in a file
 //! with checksums, a checksum that matches. So whatever the sink counts as
 //! delivered is a line any reader of JSON can read. A file that holds
-//! anything else, apart from the two kinds of torn end described above,
-//! makes `open` fail and is left untouched: it is not this sink's to
-//! repair.
+//! anything else, apart from the two kinds of torn end and the lost line
+//! feed described above, makes `open` fail and is left untouched: it is
+//! not this sink's to repair.
 //!
 //! # Limits
 //!
@@ -181,10 +188,17 @@
 //!   feed.
 //! * Only the newest file is read at a start. A changed line in an older
 //!   one is found only by a reader that checks it.
-//! * A zero byte is taken for a hole a power failure left. A byte of a
-//!   synced line of the newest file that turns to zero is therefore cut off
-//!   with the rest of the file after it, not reported, and the records cut
-//!   off are written again when the engine delivers them again.
+//! * Two changes to synced lines of the newest file are taken for what a
+//!   crash leaves, and cut off: a byte that turns to zero, which is taken
+//!   for a hole a power failure left, cuts its line and the rest of the
+//!   file after it; and a last line whose bytes changed and which lost its
+//!   line feed as well is a torn end. Neither is an error.
+//!   [`JsonlSink::cut_at_open`] says how many bytes went, and the
+//!   positions are those of the records before them, below what was
+//!   acknowledged. Under the runtime the follower then delivers those
+//!   records again if the log still holds them. The runtime may have
+//!   released the log up to the position the sink acknowledged, and then
+//!   the next start fails with `RuntimeError::Behind`.
 //! * Files written before lines carried checksums are read without them. In
 //!   such a newest file, a digit changed in the last position of a
 //!   partition, or in the header for a partition with no record in the
@@ -449,6 +463,8 @@ pub struct JsonlSink {
     reached: BTreeMap<PartitionId, Lsn>,
     /// How many records were given again and left out.
     repeats: u64,
+    /// What putting the newest file right took when the sink opened.
+    repair: Repair,
     /// The lock file, locked for as long as the sink lives, for a sink
     /// opened by its path.
     lock: Option<fs::File>,
@@ -457,8 +473,10 @@ pub struct JsonlSink {
 impl JsonlSink {
     /// Opens the sink: creates the directory and the first file if they are
     /// missing, takes the lock of the directory and name, and then finds the
-    /// newest file, reads how far each partition got, and cuts off a torn
-    /// end.
+    /// newest file, reads how far each partition got, cuts off a torn end,
+    /// and writes again the line feed of a last record that lost it.
+    /// [`JsonlSink::cut_at_open`] and [`JsonlSink::mended_at_open`] then say
+    /// which of the two it did.
     ///
     /// The lock is an exclusive lock on the file `<name>.lock` in the
     /// directory, which is created if it is missing and never removed. The
@@ -499,7 +517,7 @@ impl JsonlSink {
         config: JsonlConfig,
         lock: Option<fs::File>,
     ) -> Result<JsonlSink, SinkError> {
-        let (durable, file) = recover(&*dir, &config, true)?;
+        let (durable, file, repair) = recover(&*dir, &config, true)?;
         let checked = durable.checked;
         let mut sink = JsonlSink {
             config,
@@ -509,6 +527,7 @@ impl JsonlSink {
             fresh: Vec::new(),
             reached: BTreeMap::new(),
             repeats: 0,
+            repair,
             lock,
         };
         if !checked {
@@ -536,6 +555,25 @@ impl JsonlSink {
         self.repeats
     }
 
+    /// How many bytes were cut off the end of the newest file when the sink
+    /// opened: a torn end, or a line that holds a zero byte and all after
+    /// it. Zero if nothing was cut.
+    ///
+    /// The records of the lines cut off count as not delivered, and the
+    /// positions are those of the records before them. Records that had
+    /// been acknowledged can be among them: see the module's "Limits".
+    pub fn cut_at_open(&self) -> u64 {
+        self.repair.cut
+    }
+
+    /// Whether, when the sink opened, the last line of the newest file was a
+    /// record whose checksum matched and which had lost only its line feed,
+    /// or whose line feed had turned into another byte. Such a record is
+    /// kept, and its line feed written again.
+    pub fn mended_at_open(&self) -> bool {
+        self.repair.mended
+    }
+
     /// Makes sure the file is open. After a failure this is where the files
     /// are put right and read again.
     fn ready(&mut self) -> Result<(), SinkError> {
@@ -551,7 +589,9 @@ impl JsonlSink {
             self.durable.number,
             self.durable.len,
         )?;
-        let (found, file) = recover(&*self.dir, &self.config, false)?;
+        // The cut just made leaves nothing to put right: what `recover` did
+        // here is not reported.
+        let (found, file, _) = recover(&*self.dir, &self.config, false)?;
         // Once open, the sink writes only files with checksums. A newest
         // file without them is not one it wrote.
         if found.positions != self.durable.positions || !found.checked {
@@ -693,6 +733,8 @@ impl fmt::Debug for JsonlSink {
             .field("durable", &self.durable)
             .field("open", &self.writer.is_some())
             .field("repeats", &self.repeats)
+            .field("cut_at_open", &self.repair.cut)
+            .field("mended_at_open", &self.repair.mended)
             .field("locked", &self.lock.is_some())
             .finish_non_exhaustive()
     }
@@ -1071,16 +1113,17 @@ fn cut_back(dir: &dyn Dir, config: &JsonlConfig, number: u64, len: u64) -> Resul
     file.sync().map_err(|error| failed("sync", &path, error))
 }
 
-/// Finds the newest file, reads it, and cuts off a torn end. With
-/// `create_first`, a directory that holds no file of this sink gets the
-/// first one.
+/// Finds the newest file, reads it, cuts off a torn end, and writes again
+/// the line feed of a last record that lost it. With `create_first`, a
+/// directory that holds no file of this sink gets the first one.
 ///
-/// Returns what the files hold and the end of the newest file.
+/// Returns what the files hold, the end of the newest file, and what
+/// putting that file right took.
 fn recover(
     dir: &dyn Dir,
     config: &JsonlConfig,
     create_first: bool,
-) -> Result<(Durable, Appender), SinkError> {
+) -> Result<(Durable, Appender, Repair), SinkError> {
     let number = match newest(dir, config)? {
         Some(number) => number,
         None if create_first => {
@@ -1104,14 +1147,24 @@ fn recover(
         at: 0,
     };
     let scanned = scan(reader, &path, config.max_partitions)?;
+    let actual = file
+        .len()
+        .map_err(|error| failed("measure", &path, error))?;
     // A torn end is cut off. The cut is made when there is none too: what
     // an earlier start cut off may still be on the disk, as in `cut_back`.
+    // A record that lost its line feed is cut back to its last byte before
+    // the line feed, and the line feed written after it.
     let cut = match scanned.torn {
         true => "cut the torn end off",
         false => "cut back",
     };
-    file.set_len(scanned.len)
+    let records_end = scanned.len - u64::from(scanned.mended);
+    file.set_len(records_end)
         .map_err(|error| failed(cut, &path, error))?;
+    if scanned.mended {
+        file.write_at(records_end, b"\n")
+            .map_err(|error| failed("write", &path, error))?;
+    }
     // Lines found here may come from a process that stopped before it
     // synced them. From now on they count as delivered, so they are made
     // durable first, and so is the file's name.
@@ -1128,7 +1181,20 @@ fn recover(
         file,
         at: scanned.len,
     };
-    Ok((durable, end))
+    let repair = Repair {
+        cut: actual.saturating_sub(scanned.len),
+        mended: scanned.mended,
+    };
+    Ok((durable, end, repair))
+}
+
+/// What putting the newest file right took when the sink opened.
+#[derive(Debug, Clone, Copy)]
+struct Repair {
+    /// How many bytes were cut off its end.
+    cut: u64,
+    /// Whether its last record had lost its line feed, and got it back.
+    mended: bool,
 }
 
 /// What reading a file found.
@@ -1144,6 +1210,10 @@ struct Scanned {
     torn: bool,
     /// Whether the file's lines carry checksums, as its header says.
     checked: bool,
+    /// Whether the last record lost only its line feed, or its line feed
+    /// turned into another byte. The record is kept, and the last byte of
+    /// `len` is its line feed, to be written again.
+    mended: bool,
 }
 
 /// What is kept of a line while it goes by: where a reader of records is in
@@ -1310,6 +1380,10 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         false => Line::new(),
     };
     let mut line = next_line();
+    // The last byte of a line that has no line feed yet, held back from it:
+    // if the file ends there, it may be the line's line feed, turned into
+    // another byte.
+    let mut held: Option<u8> = None;
     'file: loop {
         loop {
             match reader.fill_buf() {
@@ -1325,17 +1399,19 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         let mut used = 0;
         while used < buffer.len() {
             let rest = &buffer[used..];
+            if let Some(byte) = held.take() {
+                line.push(&[byte]);
+            }
             let Some(at) = rest.iter().position(|byte| *byte == b'\n') else {
-                line.push(rest);
+                if let Some((last, before)) = rest.split_last() {
+                    line.push(before);
+                    held = Some(*last);
+                }
                 break;
             };
             line.push(&rest[..at]);
             used += at + 1;
-            let whole = match line.record() {
-                Some((partition, lsn)) => advance(&mut positions, partition, lsn, max_partitions)
-                    .map_err(|TooMany| too_many(path, max_partitions))?,
-                None => false,
-            };
+            let whole = in_order(&line, &mut positions, path, max_partitions)?;
             if whole {
                 records += 1;
                 len = taken + used as u64;
@@ -1359,9 +1435,27 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         reader.consume(consumed);
         taken += consumed as u64;
     }
-    // A last line with no line feed is the torn end of a write.
-    if line.len > 0 {
-        torn = true;
+    // A last line with no line feed is the torn end of a write, unless its
+    // checksum shows it whole: a record that lost only its line feed, or
+    // whose line feed turned into another byte. That line is kept, and its
+    // line feed is to be written again.
+    let mut mended = false;
+    if let Some(last) = held {
+        let mut whole = false;
+        if checked {
+            whole = in_order(&line, &mut positions, path, max_partitions)?;
+            if !whole {
+                line.push(&[last]);
+                whole = in_order(&line, &mut positions, path, max_partitions)?;
+            }
+        }
+        if whole {
+            records += 1;
+            len += line.len + 1;
+            mended = true;
+        } else {
+            torn = true;
+        }
     }
     Ok(Scanned {
         positions,
@@ -1369,7 +1463,23 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         records,
         torn,
         checked,
+        mended,
     })
+}
+
+/// Whether a line is a record, with a position above its partition's last,
+/// which it then becomes.
+fn in_order(
+    line: &Line,
+    positions: &mut BTreeMap<PartitionId, Lsn>,
+    path: &Path,
+    max_partitions: usize,
+) -> Result<bool, SinkError> {
+    match line.record() {
+        Some((partition, lsn)) => advance(positions, partition, lsn, max_partitions)
+            .map_err(|TooMany| too_many(path, max_partitions)),
+        None => Ok(false),
+    }
 }
 
 /// A whole line whose checksum does not match its bytes: they changed after
@@ -1521,29 +1631,50 @@ mod tests {
     }
 
     /// Checks what reading the first `cut` bytes of the sample file found.
+    /// In a file with checksums, a last record that lacks only its line
+    /// feed is kept.
     fn check_cut(found: Result<Scanned, SinkError>, cut: usize, records: &[Rec], ends: &[usize]) {
         if cut < ends[0] {
             assert!(found.is_err(), "cut at {cut}");
             return;
         }
         let found = found.unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
-        let whole = ends.iter().filter(|end| **end <= cut).count() - 1;
+        let mended = found.checked && ends[1..].contains(&(cut + 1));
+        let whole = ends
+            .iter()
+            .filter(|end| **end <= cut + usize::from(mended))
+            .count()
+            - 1;
         assert_eq!(found.len, ends[whole] as u64, "cut at {cut}");
         assert_eq!(found.records, whole as u64, "cut at {cut}");
         assert_eq!(found.torn, cut > ends[whole], "cut at {cut}");
+        assert_eq!(found.mended, mended, "cut at {cut}");
         assert_eq!(found.positions, expected(records, whole), "cut at {cut}");
     }
 
     /// What holds of every reading that did not fail, whatever was read.
     fn check_sound(found: &Scanned, input: &[u8], max_partitions: usize) {
         let len = found.len as usize;
-        assert!(len <= input.len());
-        assert_eq!(input[len - 1], b'\n');
-        assert_eq!(found.torn, len < input.len());
+        // What is kept: the start of what was read, with the line feed of a
+        // last record that lost it put back.
+        let mut kept = input[..len.min(input.len())].to_vec();
+        if found.mended {
+            assert!(found.checked);
+            assert!(!found.torn);
+            assert!(len == input.len() || len == input.len() + 1);
+            assert_ne!(input.get(len - 1), Some(&b'\n'));
+            kept.truncate(len - 1);
+            kept.push(b'\n');
+        } else {
+            assert!(len <= input.len());
+            assert_eq!(found.torn, len < input.len());
+        }
+        assert_eq!(kept[len - 1], b'\n');
         assert!(found.positions.len() <= max_partitions);
         // What is kept reads back whole, and as the same.
-        let again = scan(&input[..len], name(), max_partitions).unwrap();
+        let again = scan(&kept[..], name(), max_partitions).unwrap();
         assert!(!again.torn);
+        assert!(!again.mended);
         assert_eq!(again.len, found.len);
         assert_eq!(again.records, found.records);
         assert_eq!(again.positions, found.positions);
@@ -2165,14 +2296,14 @@ mod tests {
     }
 
     #[test]
-    fn every_changed_byte_of_a_file_with_checksums_is_refused_or_cut_off_with_its_line() {
+    fn every_changed_byte_of_a_checked_file_is_refused_or_cut_off_but_a_last_line_feed_put_back() {
         let records = vec![
             rec(0, 42, "k1", &["fact"]),
             rec(5, 1, "", &[]),
             rec(0, 43, "k2", &["a", "b\tc"]),
         ];
         let (bytes, ends) = checked_file(&HEADER, &records);
-        let (mut cut, mut damaged) = (0, 0);
+        let (mut cut, mut damaged, mut mended) = (0, 0, 0);
         for at in 0..bytes.len() {
             // Where the line that holds the changed byte begins.
             let start = ends.iter().copied().filter(|end| *end <= at).max();
@@ -2183,6 +2314,16 @@ mod tests {
                 let mut changed = bytes.clone();
                 changed[at] = value;
                 match scan(&changed[..], name(), 16) {
+                    Ok(found) if at == bytes.len() - 1 => {
+                        // The last line feed, whatever it turned into, is
+                        // put back, and every record kept.
+                        check_sound(&found, &changed, 16);
+                        assert!(found.mended, "{value} at {at}");
+                        assert!(!found.torn, "{value} at {at}");
+                        assert_eq!(found.len, bytes.len() as u64, "{value} at {at}");
+                        assert_eq!(found.records, 3, "{value} at {at}");
+                        mended += 1;
+                    }
                     Ok(found) => {
                         check_sound(&found, &changed, 16);
                         // Never in the header, and never more than the
@@ -2190,6 +2331,7 @@ mod tests {
                         let start = start.unwrap_or_else(|| panic!("{value} at {at}"));
                         assert!(found.len <= start as u64, "{value} at {at}");
                         assert!(found.torn, "{value} at {at}");
+                        assert!(!found.mended, "{value} at {at}");
                         cut += 1;
                     }
                     Err(error) => {
@@ -2202,9 +2344,11 @@ mod tests {
                 }
             }
         }
-        // Every zero byte after the header, and more.
-        assert!(cut >= bytes.len() - ends[0], "{cut}");
+        // Every zero byte after the header but one in place of the last line
+        // feed, which is put back as for any other byte there.
+        assert!(cut >= bytes.len() - ends[0] - 1, "{cut}");
         assert!(damaged > 1_000, "{damaged}");
+        assert_eq!(mended, 255);
     }
 
     #[test]
@@ -2241,9 +2385,24 @@ mod tests {
         for _ in 0..200 {
             let cut = rng.range(ends[0] as u64, bytes.len() as u64) as usize;
             let found = scan(&bytes[..cut], name(), 2).unwrap();
-            let whole = ends.iter().filter(|end| **end <= cut).count() - 1;
+            let mended = ends[1..].contains(&(cut + 1));
+            let whole = ends
+                .iter()
+                .filter(|end| **end <= cut + usize::from(mended))
+                .count()
+                - 1;
             assert_eq!(found.len, ends[whole] as u64);
             assert_eq!(found.torn, cut > ends[whole]);
+            assert_eq!(found.mended, mended);
+        }
+        // Each line without its line feed is kept, and its line feed put
+        // back.
+        for (whole, end) in ends.iter().enumerate().skip(1) {
+            let found = scan(&bytes[..end - 1], name(), 2).unwrap();
+            assert_eq!(
+                (found.len, found.records, found.torn, found.mended),
+                (*end as u64, whole as u64, false, true)
+            );
         }
         // A letter changed deep in a long line leaves a line that reads as a
         // record. Only its checksum tells.

@@ -88,13 +88,11 @@ fn the_position_survives_a_restart() {
 fn a_torn_final_line_is_cut_off() {
     let whole = run(0, 1..=3);
     let next = common::line(&Rec::plain(0, 4));
-    let pieces: [&[u8]; 8] = [
+    let pieces: [&[u8]; 7] = [
         b"{",
         &next.as_bytes()[..14],
         &next.as_bytes()[..next.len() / 2],
         &next.as_bytes()[..next.len() - 2],
-        // All of the line but its line feed.
-        &next.as_bytes()[..next.len() - 1],
         b"\xFF\xFE not even text",
         b" ",
         b"]}",
@@ -107,6 +105,8 @@ fn a_torn_final_line_is_cut_off() {
         let mut sink = open(&dir);
         assert_eq!(sink.position(0).unwrap(), Lsn(3), "piece {case}");
         assert_eq!(fs::read(first(&dir)).unwrap(), before, "piece {case}");
+        assert_eq!(sink.cut_at_open(), piece.len() as u64, "piece {case}");
+        assert!(!sink.mended_at_open(), "piece {case}");
 
         // The record whose line was torn comes again and is written whole.
         deliver(&mut sink, &[Rec::plain(0, 4)]).unwrap();
@@ -115,6 +115,19 @@ fn a_torn_final_line_is_cut_off() {
         drop(sink);
         assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=4));
     }
+
+    // All of the line but its line feed is no torn end: its checksum shows
+    // it whole, so it is kept and its line feed put back.
+    let dir = holding("torn-line-feed", &whole);
+    append(&first(&dir), &next.as_bytes()[..next.len() - 1]);
+    let mut sink = open(&dir);
+    assert_eq!(sink.position(0).unwrap(), Lsn(4));
+    assert_eq!(sink.cut_at_open(), 0);
+    assert!(sink.mended_at_open());
+    deliver(&mut sink, &[Rec::plain(0, 4)]).unwrap();
+    assert_eq!(sink.repeats(), 1);
+    drop(sink);
+    assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=4));
 }
 
 #[test]
@@ -189,7 +202,14 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
             continue;
         }
         let mut sink = opened.unwrap_or_else(|error| panic!("cut at {cut}: {error}"));
-        let whole = ends.iter().filter(|end| **end <= cut).count() - 1;
+        // A last record that lacks only its line feed is kept, and its line
+        // feed put back.
+        let mended = ends[1..].contains(&(cut + 1));
+        let whole = ends
+            .iter()
+            .filter(|end| **end <= cut + usize::from(mended))
+            .count()
+            - 1;
         let mut expected = [0u64; 4];
         for record in &records[..whole] {
             expected[record.partition as usize] = record.lsn;
@@ -200,6 +220,9 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
             &bytes[..ends[whole]],
             "cut at {cut}"
         );
+        assert_eq!(sink.mended_at_open(), mended, "cut at {cut}");
+        let cut_off = if mended { 0 } else { cut - ends[whole] };
+        assert_eq!(sink.cut_at_open(), cut_off as u64, "cut at {cut}");
         // Now and then the records that were lost come again, and the file
         // comes out as it was.
         if cut % 8 == 0 {
@@ -235,6 +258,7 @@ fn zero_bytes_left_by_a_power_failure_are_cut_off() {
         let mut sink = open(&dir);
         assert_eq!(sink.position(0).unwrap(), Lsn(2), "tail {case}");
         assert_eq!(fs::read(first(&dir)).unwrap(), before, "tail {case}");
+        assert_eq!(sink.cut_at_open(), tail.len() as u64, "tail {case}");
         deliver(&mut sink, &run(0, 3..=4)).unwrap();
         drop(sink);
         assert_eq!(common::read_sink(&dir, "facts"), run(0, 1..=4));
@@ -317,8 +341,19 @@ fn open_over(dir: &Path, bytes: &[u8]) -> bool {
             false
         }
         Ok(mut sink) => {
-            assert!(bytes.starts_with(&after));
+            // What it kept is the start of what it found, but for the line
+            // feed of a last record that lost it, which it put back.
             assert_eq!(after.last(), Some(&b'\n'));
+            if sink.mended_at_open() {
+                let kept = &after[..after.len() - 1];
+                assert!(bytes.starts_with(kept));
+                assert!(bytes.len() - kept.len() <= 1);
+                assert_ne!(bytes.last(), Some(&b'\n'));
+                assert_eq!(sink.cut_at_open(), 0);
+            } else {
+                assert!(bytes.starts_with(&after));
+                assert_eq!(sink.cut_at_open(), (bytes.len() - after.len()) as u64);
+            }
             // What it kept is a file a reader of JSON can read, and its
             // positions are the ones in it.
             let (header, records) = common::read_file(&first(dir));
