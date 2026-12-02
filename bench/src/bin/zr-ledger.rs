@@ -105,7 +105,9 @@ impl WsSession for EchoSession {
 /// The one credential the mail mode knows: the password of AUTH, or the
 /// bearer token. AUTH with any other is refused, and so is any message that
 /// carries another; a session with no credential is let through, as a
-/// gateway with no check lets it.
+/// gateway with no check lets it. It is a fixed test value in the source:
+/// the mail mode takes mail from anyone who can reach its address, so bind
+/// it to a loopback address and use it for tests only.
 const MAIL_CREDENTIAL: &[u8] = b"token-1";
 
 struct KnownCredential;
@@ -209,6 +211,9 @@ fn main() {
         } else {
             println!("{protocol:?} on {at}");
         }
+    }
+    if args.get("mail-http").is_some() && args.get("mail-accept").is_none() {
+        eprintln!("zr-ledger: --mail-http does nothing without --mail-accept");
     }
     let mail = args
         .get("mail-accept")
