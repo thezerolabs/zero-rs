@@ -334,6 +334,7 @@ cleanup() {
   for pf in "$STATE"/*.pid; do
     [ -f "$pf" ] || continue
     p=$(cat "$pf" 2>/dev/null)
+    [ -f "${pf%.pid}.rc" ] && continue
     [ -n "$p" ] && kill -9 "$p" 2>/dev/null
   done
   rm -rf "$STATE"
@@ -590,7 +591,7 @@ run_proc() {
       if [ -n "$rp_pid" ]; then
         kill "$rp_pid" 2> /dev/null
         sleep 1
-        kill -9 "$rp_pid" 2> /dev/null
+        [ -f "$STATE/$rp_tag.rc" ] || kill -9 "$rp_pid" 2> /dev/null
       fi
       rp_i=0
       while [ ! -f "$STATE/$rp_tag.rc" ] && [ "$rp_i" -lt 25 ]; do
@@ -606,7 +607,10 @@ run_proc() {
     RC=$(cat "$STATE/$rp_tag.rc" 2> /dev/null)
     [ -n "$RC" ] || RC=unknown
   fi
-  rm -f "$STATE/$rp_tag.rc" "$STATE/$rp_tag.pid"
+  # A process that outlived its kill keeps its pid file, so that cleanup still sees it.
+  if [ -f "$STATE/$rp_tag.rc" ]; then
+    rm -f "$STATE/$rp_tag.rc" "$STATE/$rp_tag.pid"
+  fi
 }
 
 # The verdict of a process that ran: its exit status, then its output against the kind's rules.
@@ -771,7 +775,7 @@ do_case() {
   if [ "$(now)" -gt $((dc_at + 2)) ]; then
     report "$dc_name" "$dc_round" "$dc_build" "failed: this machine reached the case after its start, and does not run it late" -
   else
-    run_proc case $((dc_end - 1)) "$dc_file" "$dc_bin" "$@"
+    run_proc "case$SLOT" $((dc_end - 1)) "$dc_file" "$dc_bin" "$@"
     verdict_of "$dc_vkind" "$dc_file"
     report "$dc_name" "$dc_round" "$dc_build" "$VERDICT" "$dc_file"
   fi
