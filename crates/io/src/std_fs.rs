@@ -1809,4 +1809,24 @@ mod tests {
         );
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn a_level_holding_only_directories_holds_no_file_and_a_file_three_levels_down_ends_the_walk() {
+        let root = root_with_a_file("deep");
+        let (a, b) = (root.join("a"), root.join("a").join("b"));
+        let below_a = a.join("s").join("t").join("u");
+        let below_b = b.join("x").join("y").join("z");
+        fs::create_dir_all(&below_a).unwrap();
+        fs::create_dir_all(&below_b).unwrap();
+        // Directories however deep, and no file: each level is synced.
+        assert_eq!(syncs_of_opening(&b), vec![a.clone(), root.clone()]);
+        // A file three levels below the level above the path ends the walk
+        // at that level.
+        drop(fs::File::create(below_a.join("f")).unwrap());
+        assert_eq!(syncs_of_opening(&b), vec![a.clone()]);
+        // One three levels below the path itself costs no sync at all.
+        drop(fs::File::create(below_b.join("f")).unwrap());
+        assert_eq!(syncs_of_opening(&b), Vec::<PathBuf>::new());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
