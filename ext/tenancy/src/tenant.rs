@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use zr_core::{Refusal, RefusalCode};
-use zr_gateway::{Check, CheckCtx, Message, Verdict};
+use zr_gateway::{Check, CheckCtx, Lineup, Message, Verdict};
 
 use crate::error::ConfigError;
 use crate::key::{SEPARATOR, valid_tenant};
@@ -25,15 +25,18 @@ pub const MAX_SERVER_NAME_LEN: usize = 255;
 const DETAIL_MISSING: &str = "tenant required";
 /// What a client is told when its message carries an unusable tenant name.
 const DETAIL_INVALID: &str = "invalid tenant";
+/// What a client that sent no credential is told where anonymous use is
+/// not meant: what an authentication check tells it.
+const DETAIL_NO_CREDENTIAL: &str = "credential required";
 
 /// Which messages may take their tenant from the server name the client
 /// asked for. See [`TenantCheck`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ServerNameRule {
     /// A server name that maps to a tenant gives that tenant to a message
-    /// without a principal and without a credential, which only a listener
-    /// that takes anonymous traffic lets through, and to a message whose
-    /// principal the table maps to that same tenant. A message whose
+    /// whose principal the table maps to that same tenant, and to a message
+    /// without a principal and without a credential where anonymous use is
+    /// meant: see [`TenantCheck::allow_anonymous`]. A message whose
     /// credential names that same tenant keeps it. Any other message that
     /// comes with that server name is refused, a message with a credential
     /// but no principal among them. The default.
@@ -66,11 +69,12 @@ pub enum ServerNameRule {
 ///
 /// Under [`ServerNameRule::Checked`], the default, a server name in the
 /// table gives its tenant only to an anonymous message, one without a
-/// principal and without a credential, or to one whose principal the table
-/// maps to the same tenant; a message from any other principal that comes
-/// with that server name is refused, rather than given its principal's
-/// tenant or the default, since the client asked for a tenant it may not
-/// have. So is a message with a credential that no check turned into a
+/// principal and without a credential, where anonymous use is meant (see
+/// [`allow_anonymous`](TenantCheck::allow_anonymous)), or to one whose
+/// principal the table maps to the same tenant; a message from any other
+/// principal that comes with that server name is refused, rather than
+/// given its principal's tenant or the default, since the client asked for
+/// a tenant it may not have. So is a message with a credential that no check turned into a
 /// principal, as when the listener has no authentication check or one
 /// passes a credential without naming its sender: such a message is not
 /// anonymous, and nothing says it may have the tenant. A server name that
@@ -87,8 +91,11 @@ pub enum ServerNameRule {
 /// message that comes with it is then given its tenant by its credential,
 /// the principal table or the default, as if no server name were known.
 ///
-/// A message that none of the sources gives a tenant, or that the rule
-/// refuses, is refused with [`RefusalCode::Forbidden`] and the detail
+/// An anonymous message that comes with a server name in the table where
+/// anonymous use is not meant is refused as a missing credential is, with
+/// [`RefusalCode::Unauthorized`] and the detail `credential required`.
+/// Any other message that none of the sources gives a tenant, or that the
+/// rule refuses, is refused with [`RefusalCode::Forbidden`] and the detail
 /// `tenant required`. So is a message whose tenant is not a
 /// [valid tenant name](crate::valid_tenant): longer than
 /// [`MAX_TENANT_LEN`](crate::MAX_TENANT_LEN) bytes or containing the
@@ -123,6 +130,10 @@ pub struct TenantCheck {
     default: Option<Vec<u8>>,
     isolate: bool,
     rule: ServerNameRule,
+    /// Whether anonymous use was allowed here.
+    anonymous: bool,
+    /// What the checks of the edge core are, as last told.
+    lineup: Lineup,
 }
 
 impl Default for TenantCheck {
@@ -142,6 +153,8 @@ impl TenantCheck {
             default: None,
             isolate: true,
             rule: ServerNameRule::Checked,
+            anonymous: false,
+            lineup: Lineup::default(),
         }
     }
 
@@ -207,6 +220,31 @@ impl TenantCheck {
         self
     }
 
+    /// Sets whether a message without a principal and without a credential
+    /// may take the tenant of the server name it came with, under
+    /// [`ServerNameRule::Checked`]. Off unless set here, and then such a
+    /// message takes it only where another check of the edge core says it
+    /// lets anonymous messages in on purpose
+    /// ([`Check::allows_anonymous`]), as `TokenAuth::allow_anonymous(true)`
+    /// does: a tenant is never given because a line of configuration is
+    /// missing. Elsewhere such a message is refused as a missing credential
+    /// is, with [`RefusalCode::Unauthorized`] and `credential required`.
+    ///
+    /// Where server names are mapped to tenants and no check of the edge
+    /// core authenticates or lets anonymous messages in, every message
+    /// that comes with such a name would be refused, and a server refuses
+    /// to start (see [`Check::misconfigured`]): add an authentication
+    /// check, or this setting.
+    pub fn allow_anonymous(mut self, allow: bool) -> TenantCheck {
+        self.anonymous = allow;
+        self
+    }
+
+    /// Whether anonymous use is meant: allowed here, or by another check.
+    fn anonymous_meant(&self) -> bool {
+        self.anonymous || self.lineup.anonymous
+    }
+
     /// The tenant the tables give a message with this principal on a
     /// connection that asked for this server name, if any.
     fn lookup(&self, principal: &[u8], server_name: &str) -> Option<&[u8]> {
@@ -214,7 +252,11 @@ impl TenantCheck {
         let found = match (self.rule, named) {
             (ServerNameRule::Anyone, _) => self.by_principal(principal).or(named),
             (ServerNameRule::Checked, None) => self.by_principal(principal),
-            (ServerNameRule::Checked, Some(named)) if principal.is_empty() => Some(named),
+            (ServerNameRule::Checked, Some(named)) if principal.is_empty() => {
+                // Anonymous use takes the name's tenant only where it is
+                // meant, and is given no other.
+                return self.anonymous_meant().then_some(named);
+            }
             // A principal that asked for a tenant it may not have is given
             // no other.
             (ServerNameRule::Checked, Some(named)) => {
@@ -268,13 +310,20 @@ impl Check for TenantCheck {
         if message.tenant.is_empty() {
             if self.rule == ServerNameRule::Checked
                 && message.principal.is_empty()
-                && !message.credential.is_empty()
                 && self.by_server_name(&ctx.conn.server_name).is_some()
             {
-                // A message that came with a credential is not anonymous,
-                // even when no check said who sent it, so the name it asked
-                // for gives it no tenant.
-                return refuse(DETAIL_MISSING);
+                if !message.credential.is_empty() {
+                    // A message that came with a credential is not
+                    // anonymous, even when no check said who sent it, so
+                    // the name it asked for gives it no tenant.
+                    return refuse(DETAIL_MISSING);
+                }
+                if !self.anonymous_meant() {
+                    return Verdict::Refuse(Refusal::new(
+                        RefusalCode::Unauthorized,
+                        DETAIL_NO_CREDENTIAL,
+                    ));
+                }
             }
             match self.lookup(&message.principal, &ctx.conn.server_name) {
                 Some(tenant) => message.tenant = tenant.to_vec().into(),
@@ -298,6 +347,26 @@ impl Check for TenantCheck {
             message.key = key.into();
         }
         Verdict::Pass
+    }
+
+    fn joined(&mut self, lineup: Lineup) {
+        self.lineup = lineup;
+    }
+
+    fn misconfigured(&self) -> Option<String> {
+        let refuses_all = self.rule == ServerNameRule::Checked
+            && !self.server_names.is_empty()
+            && !self.anonymous
+            && !self.lineup.authenticates
+            && !self.lineup.anonymous;
+        refuses_all.then(|| {
+            "the tenant check maps server names to tenants, and no check authenticates the \
+             messages that come with them or lets them in as anonymous, so every one of them \
+             would be refused: add an authentication check in Slot::Authenticate, or call \
+             allow_anonymous(true) on the tenant check to give a name's tenant to clients that \
+             send no credential"
+                .to_string()
+        })
     }
 }
 
@@ -381,7 +450,7 @@ mod tests {
 
     #[test]
     fn the_server_name_table_is_bounded() {
-        let mut check = TenantCheck::new();
+        let mut check = TenantCheck::new().allow_anonymous(true);
         for i in 0..MAX_SERVER_NAMES {
             check = check
                 .server_name(&format!("t{i}.example.com"), "acme")
@@ -440,7 +509,8 @@ mod tests {
             .server_name("globex.example.com", "globex")
             .unwrap()
             .default_tenant("public")
-            .unwrap();
+            .unwrap()
+            .allow_anonymous(true);
         assert_eq!(check.rule, ServerNameRule::Checked);
         // A principal, a server name, and the tenant the tables give them.
         type Case<'a> = (&'a [u8], &'a str, Option<&'a [u8]>);
@@ -495,5 +565,38 @@ mod tests {
         }
         // A name too long to be in the table is not looked up at all.
         assert_eq!(check.by_server_name(&"a".repeat(100_000)), None);
+    }
+
+    #[test]
+    fn lookup_gives_an_anonymous_message_the_tenant_of_a_name_only_where_it_is_meant() {
+        let mut check = TenantCheck::new()
+            .server_name("globex.example.com", "globex")
+            .unwrap()
+            .default_tenant("public")
+            .unwrap();
+        assert_eq!(check.lookup(b"", "globex.example.com"), None);
+        assert_eq!(check.lookup(b"", "other.example.com"), Some(&b"public"[..]));
+        // Told that nothing lets anonymous messages in, and then that an
+        // authentication check does not, it still gives nothing.
+        let mut lineup = Lineup::default();
+        check.joined(lineup);
+        assert_eq!(check.lookup(b"", "globex.example.com"), None);
+        lineup.authenticates = true;
+        check.joined(lineup);
+        assert_eq!(check.lookup(b"", "globex.example.com"), None);
+        lineup.anonymous = true;
+        check.joined(lineup);
+        assert_eq!(
+            check.lookup(b"", "globex.example.com"),
+            Some(&b"globex"[..])
+        );
+        let allowed = TenantCheck::new()
+            .server_name("globex.example.com", "globex")
+            .unwrap()
+            .allow_anonymous(true);
+        assert_eq!(
+            allowed.lookup(b"", "globex.example.com"),
+            Some(&b"globex"[..])
+        );
     }
 }

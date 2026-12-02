@@ -116,7 +116,8 @@ fn each_source_works_on_its_own() {
 
     let mut by_name = TenantCheck::new()
         .server_name("acme.example.com", "acme")
-        .unwrap();
+        .unwrap()
+        .allow_anonymous(true);
     let mut m = message("", "");
     assert_eq!(run(&mut by_name, &mut m, "acme.example.com"), Verdict::Pass);
     assert_eq!(&m.tenant[..], b"acme");
@@ -170,7 +171,8 @@ fn a_principal_is_refused_the_tenant_of_another_tenants_server_name_by_default()
         .server_name("acme.example.com", "acme")
         .unwrap()
         .server_name("globex.example.com", "globex")
-        .unwrap();
+        .unwrap()
+        .allow_anonymous(true);
     // A principal of acme, and one the table does not know, that connect
     // with globex's server name.
     for principal in ["alice", "mallory"] {
@@ -201,7 +203,8 @@ fn a_credential_let_through_without_a_principal_is_not_given_the_tenant_of_a_ser
         .server_name("globex.example.com", "globex")
         .unwrap()
         .default_tenant("public")
-        .unwrap();
+        .unwrap()
+        .allow_anonymous(true);
     // An authenticator that passes a credential without naming who sent
     // it: nothing says the sender is anonymous.
     let mut m = message("", "");
@@ -231,6 +234,121 @@ fn a_credential_let_through_without_a_principal_is_not_given_the_tenant_of_a_ser
         Verdict::Pass
     );
     assert_eq!(&m.tenant[..], b"globex");
+}
+
+/// An authentication check that lets every message through and names
+/// nobody, and says, as `allows`, whether it means to let anonymous
+/// messages in.
+struct PassAll {
+    allows: bool,
+}
+
+impl Check for PassAll {
+    fn name(&self) -> &'static str {
+        "pass-all"
+    }
+
+    fn check(&mut self, _: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+
+    fn allows_anonymous(&self) -> bool {
+        self.allows
+    }
+}
+
+fn named_globex() -> TenantCheck {
+    TenantCheck::new()
+        .server_name("globex.example.com", "globex")
+        .unwrap()
+        .default_tenant("public")
+        .unwrap()
+}
+
+#[test]
+fn an_anonymous_message_takes_the_tenant_of_its_server_name_only_where_anonymous_use_is_meant() {
+    let no_credential = Refusal::new(RefusalCode::Unauthorized, "credential required");
+    // On its own, with nothing said about anonymous use, the check refuses
+    // it as a missing credential is refused, and changes nothing.
+    let mut alone = named_globex();
+    let mut m = message("", "");
+    let before = m.clone();
+    assert_eq!(
+        run(&mut alone, &mut m, "globex.example.com"),
+        Verdict::Refuse(no_credential.clone())
+    );
+    assert_eq!(m, before, "a refused message must not be changed");
+    // A server name that is not in the table gives nothing, so the default
+    // is taken as before.
+    let mut m = message("", "");
+    assert_eq!(run(&mut alone, &mut m, "other.example.com"), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"public");
+
+    let conn = conn("globex.example.com");
+    let ctx = CheckCtx {
+        conn: &conn,
+        now: 0,
+        wall: Timestamp(0),
+    };
+    // Behind an authentication check that lets it through without saying
+    // that anonymous use is meant, it is refused all the same.
+    let mut checks = Checks::new()
+        .with(Slot::Tenant, Box::new(named_globex()))
+        .with(Slot::Authenticate, Box::new(PassAll { allows: false }));
+    let mut m = Message::query(1, "q", "k", "");
+    assert_eq!(checks.run(&mut m, &ctx), Verdict::Refuse(no_credential));
+    // Behind one that says so, or with the setting on the tenant check, it
+    // takes the name's tenant.
+    let mut checks = Checks::new()
+        .with(Slot::Tenant, Box::new(named_globex()))
+        .with(Slot::Authenticate, Box::new(PassAll { allows: true }));
+    let mut m = Message::query(2, "q", "k", "");
+    assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"globex");
+    let mut checks = Checks::new()
+        .with(Slot::Authenticate, Box::new(PassAll { allows: false }))
+        .with(Slot::Tenant, Box::new(named_globex().allow_anonymous(true)));
+    let mut m = Message::query(3, "q", "k", "");
+    assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"globex");
+    // The rule of earlier versions gives it the name's tenant anyway.
+    let mut anyone = named_globex().server_names(ServerNameRule::Anyone);
+    let mut m = message("", "");
+    assert_eq!(
+        run(&mut anyone, &mut m, "globex.example.com"),
+        Verdict::Pass
+    );
+    assert_eq!(&m.tenant[..], b"globex");
+}
+
+#[test]
+fn a_tenant_check_that_would_refuse_every_message_of_its_server_names_says_why() {
+    let alone = Checks::new().with(Slot::Tenant, Box::new(named_globex()));
+    let why = alone
+        .misconfigured()
+        .expect("no check lets the names' messages in");
+    assert!(why.contains("Slot::Authenticate"), "{why}");
+    assert!(why.contains("allow_anonymous(true)"), "{why}");
+    // An authentication check, one that lets anonymous messages in, the
+    // setting, the rule of earlier versions, or no server names at all,
+    // and some message can take a name's tenant.
+    let fine = [
+        Checks::new()
+            .with(Slot::Tenant, Box::new(named_globex()))
+            .with(Slot::Authenticate, Box::new(PassAll { allows: false })),
+        Checks::new()
+            .with(Slot::Custom, Box::new(PassAll { allows: true }))
+            .with(Slot::Tenant, Box::new(named_globex())),
+        Checks::new().with(Slot::Tenant, Box::new(named_globex().allow_anonymous(true))),
+        Checks::new().with(
+            Slot::Tenant,
+            Box::new(named_globex().server_names(ServerNameRule::Anyone)),
+        ),
+        Checks::new().with(Slot::Tenant, Box::new(TenantCheck::new())),
+    ];
+    for (n, checks) in fine.iter().enumerate() {
+        assert_eq!(checks.misconfigured(), None, "{n}");
+    }
 }
 
 #[test]
@@ -343,7 +461,8 @@ fn two_tenants_never_end_up_with_the_same_key() {
 fn server_names_are_matched_without_regard_to_case() {
     let mut check = TenantCheck::new()
         .server_name("Acme.Example.com", "acme")
-        .unwrap();
+        .unwrap()
+        .allow_anonymous(true);
     for name in ["acme.example.com", "ACME.EXAMPLE.COM", "Acme.example.Com"] {
         let mut m = message("", "");
         assert_eq!(run(&mut check, &mut m, name), Verdict::Pass, "{name}");

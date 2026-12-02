@@ -282,6 +282,13 @@ impl Check for TokenAuth {
     fn credential_only(&self) -> bool {
         true
     }
+
+    /// What [`allow_anonymous`](TokenAuth::allow_anonymous) was set to: a
+    /// listener with this check lets anonymous messages in on purpose, so
+    /// the tenant check may give one the tenant of its server name.
+    fn allows_anonymous(&self) -> bool {
+        self.anonymous
+    }
 }
 
 #[cfg(test)]

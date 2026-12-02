@@ -80,6 +80,49 @@ pub trait Check: Send + 'static {
     fn credential_only(&self) -> bool {
         false
     }
+
+    /// Whether the check lets a message that comes with no credential
+    /// through as anonymous because it was set up to, as
+    /// `TokenAuth::allow_anonymous(true)` is. A check that says so tells
+    /// the others of its edge core, through [`Lineup::anonymous`], that
+    /// anonymous messages are meant there. A custom check returns true only
+    /// when it was set up to let such messages through, and false
+    /// otherwise, as the default does: a check that never says so is never
+    /// taken to allow anonymous use.
+    fn allows_anonymous(&self) -> bool {
+        false
+    }
+
+    /// Tells the check what the checks of its edge core are, itself among
+    /// them. [`Checks::add`] calls it on every check each time one is
+    /// added, so the last call describes them all. A custom check whose
+    /// work does not depend on the others keeps the default, which does
+    /// nothing.
+    fn joined(&mut self, lineup: Lineup) {
+        let _ = lineup;
+    }
+
+    /// Why the check, among the others it was told of by
+    /// [`joined`](Check::joined), would refuse every message of a kind its
+    /// settings are there to let through, if it would. A server refuses to
+    /// start with such a check on a listener where it matters. A custom
+    /// check returns a reason that says what to add only in that case, and
+    /// none otherwise, as the default does.
+    fn misconfigured(&self) -> Option<String> {
+        None
+    }
+}
+
+/// What the checks of one edge core are, as each of them is told by
+/// [`Check::joined`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Lineup {
+    /// Whether a check sits in [`Slot::Authenticate`].
+    pub authenticates: bool,
+    /// Whether a check says it lets messages with no credential through as
+    /// anonymous because it was set up to: see [`Check::allows_anonymous`].
+    pub anonymous: bool,
 }
 
 /// The checks of one edge core, in slot order.
@@ -98,7 +141,8 @@ impl Checks {
     }
 
     /// Adds a check to a slot. Checks in the same slot run in the order they
-    /// were added.
+    /// were added. Every check is then told what the checks are now: see
+    /// [`Check::joined`].
     pub fn add(&mut self, slot: Slot, check: Box<dyn Check>) {
         let at = self.checks.partition_point(|(s, _)| *s <= slot);
         self.checks.insert(at, (slot, check));
@@ -107,6 +151,28 @@ impl Checks {
             .iter()
             .take_while(|(_, check)| check.credential_only())
             .count();
+        let lineup = Lineup {
+            authenticates: self
+                .checks
+                .iter()
+                .any(|(slot, _)| *slot == Slot::Authenticate),
+            anonymous: self
+                .checks
+                .iter()
+                .any(|(_, check)| check.allows_anonymous()),
+        };
+        for (_, check) in &mut self.checks {
+            check.joined(lineup);
+        }
+    }
+
+    /// The first reason a check gives that it would refuse every message
+    /// of a kind its settings are there to let through, among the others:
+    /// see [`Check::misconfigured`].
+    pub fn misconfigured(&self) -> Option<String> {
+        self.checks
+            .iter()
+            .find_map(|(_, check)| check.misconfigured())
     }
 
     /// Adds a check to a slot.
@@ -282,5 +348,65 @@ mod tests {
             .with(Slot::Authenticate, Box::new(Token("a")));
         assert_eq!(lead(&checks), 0);
         assert_eq!(lead(&Checks::new()), 0);
+    }
+
+    /// Keeps what it was last told of the others, and says it lets
+    /// anonymous messages in when `anonymous`.
+    struct Told {
+        anonymous: bool,
+        lineup: std::sync::Arc<std::sync::Mutex<Lineup>>,
+    }
+    impl Check for Told {
+        fn name(&self) -> &'static str {
+            "told"
+        }
+        fn check(&mut self, _: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+            Verdict::Pass
+        }
+        fn allows_anonymous(&self) -> bool {
+            self.anonymous
+        }
+        fn joined(&mut self, lineup: Lineup) {
+            *self.lineup.lock().unwrap() = lineup;
+        }
+        fn misconfigured(&self) -> Option<String> {
+            (!self.lineup.lock().unwrap().authenticates).then(|| "alone".to_string())
+        }
+    }
+
+    #[test]
+    fn every_check_is_told_what_the_checks_are_as_each_is_added() {
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Lineup::default()));
+        let mut checks = Checks::new().with(
+            Slot::Tenant,
+            Box::new(Told {
+                anonymous: false,
+                lineup: told.clone(),
+            }),
+        );
+        assert_eq!(*told.lock().unwrap(), Lineup::default());
+        assert_eq!(checks.misconfigured().as_deref(), Some("alone"));
+        // A check in another slot is neither.
+        checks.add(Slot::Custom, Box::new(Tag("x")));
+        assert_eq!(*told.lock().unwrap(), Lineup::default());
+        checks.add(Slot::Authenticate, Box::new(Tag("a")));
+        let lineup = *told.lock().unwrap();
+        assert!(lineup.authenticates && !lineup.anonymous, "{lineup:?}");
+        assert_eq!(checks.misconfigured(), None);
+        checks.add(
+            Slot::Custom,
+            Box::new(Told {
+                anonymous: true,
+                lineup: std::sync::Arc::new(std::sync::Mutex::new(Lineup::default())),
+            }),
+        );
+        let lineup = *told.lock().unwrap();
+        assert!(lineup.authenticates && lineup.anonymous, "{lineup:?}");
+        // A check that never heard of these is told nothing it reads, says
+        // it lets nobody in as anonymous and has nothing to say against
+        // itself.
+        let tag = Tag("t");
+        assert!(!tag.allows_anonymous());
+        assert_eq!(tag.misconfigured(), None);
     }
 }

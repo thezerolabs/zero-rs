@@ -767,7 +767,8 @@ fn in_its_slot_after_the_tenant_check() {
             Box::new(
                 TenantCheck::new()
                     .server_name("acme.example.com", "acme")
-                    .unwrap(),
+                    .unwrap()
+                    .allow_anonymous(true),
             ),
         );
     assert_eq!(checks.len(), 2);

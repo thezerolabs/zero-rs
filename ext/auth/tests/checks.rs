@@ -299,6 +299,17 @@ fn garbage_credentials_never_pass() {
 }
 
 #[test]
+fn the_token_check_says_whether_it_lets_anonymous_messages_in() {
+    assert!(!TokenAuth::new(keys()).allows_anonymous());
+    assert!(
+        TokenAuth::new(keys())
+            .allow_anonymous(true)
+            .allows_anonymous()
+    );
+    assert!(!Acl::new().allows_anonymous());
+}
+
+#[test]
 fn the_checks_have_names() {
     assert_eq!(TokenAuth::new(keys()).name(), "token-auth");
     assert_eq!(Acl::new().name(), "acl");
