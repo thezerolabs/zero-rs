@@ -129,7 +129,7 @@ struct Group {
     listeners: Vec<Option<TcpListener>>,
     /// Sockets the group keeps bound as long as it lasts, so that the
     /// system cannot give their ports to another test while a node here may
-    /// still dial them (see [`Group::close`]).
+    /// still dial them (see [`Group::close`] and [`Group::hold`]).
     _held: Vec<socket2::Socket>,
 }
 
@@ -175,6 +175,21 @@ impl Group {
         self.peers[at] = socket.local_addr().unwrap().as_socket().unwrap();
         self.listeners[at] = None;
         self._held.push(socket);
+    }
+
+    /// Keeps every listener of the group open until the group is dropped,
+    /// which a test does after its nodes: the node on one may stop, but its
+    /// port is not given back while the others may still dial it, and such
+    /// a dial waits unanswered until its node stops. For a test whose nodes
+    /// go on sending while the others stop, as replicas do; a test that
+    /// checks what a node's stop does to a connection it has not taken yet
+    /// needs the listener closed with the node. For a group none of whose
+    /// nodes has been made.
+    fn hold(&mut self) {
+        for listener in self.listeners.iter().flatten() {
+            let kept = listener.try_clone().unwrap();
+            self._held.push(socket2::Socket::from(kept));
+        }
     }
 }
 
@@ -1068,6 +1083,9 @@ fn balance(nodes: &[Runtime<Ledger>], key: &str) -> u64 {
 fn a_group_of_three_over_tls_on_one_machine_decides_for_every_partition() {
     let ours = Authority::new("ours");
     let mut group = Group::new();
+    // The replicas stop one at a time and go on sending to each other until
+    // they do, so the group keeps their ports until all have stopped.
+    group.hold();
     let mut links = Vec::new();
     let nodes: Vec<Runtime<Ledger>> = (0..3u16)
         .map(|me| {
