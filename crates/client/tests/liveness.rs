@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_client::{
-    Client, ClientError, FrameLimits, IdemKey, Kind, Message, Outbound, Position, Reply,
+    BatchCmd, Client, ClientError, FrameLimits, IdemKey, Kind, Message, Outbound, Position, Reply,
 };
 use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
 use zr_runtime::{Outcome, Runtime, RuntimeError, Storage};
@@ -676,6 +676,151 @@ fn with_reconnect_requests_in_flight_are_sent_again_or_reported_each_on_its_own(
     assert_eq!(proxy.commands("carol"), 2);
     assert_eq!(proxy.commands("dave"), 1);
     assert_eq!(live.balance("carol"), 2);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_a_pipeline_reports_the_request_it_may_not_send_again_and_counts_it_answered() {
+    let (logs, live, proxy, mut client) = restartable();
+    proxy.hold_new(true);
+    proxy.set(Pass::Forward, Pass::Hold);
+    let call = thread::spawn(move || {
+        let mut pipeline = client.pipeline(4);
+        let bare = pipeline
+            .send(Message::command(0, "deposit", "hal", "1"))
+            .unwrap();
+        let keyed = pipeline
+            .send(Message::command(0, "deposit", "hal", "2").with_idem(IdemKey(11)))
+            .unwrap();
+        let got = [pipeline.recv(), pipeline.recv()];
+        let left = pipeline.in_flight();
+        drop(pipeline);
+        (client, bare, keyed, got, left)
+    });
+    until("the server has carried out the commands", || {
+        live.balance("hal") == 3
+    });
+    let live = restart(&logs, live, &proxy);
+
+    let (_client, bare, keyed, [first, second], left) = within(move || call.join().unwrap());
+    let lost = first.unwrap_err();
+    assert!(
+        matches!(
+            wire(&lost),
+            Some(ClientError::OutcomeUnknown { request: Some(r), .. }) if *r == bare
+        ),
+        "{lost}"
+    );
+    let second = second.unwrap();
+    assert_eq!(second.request, keyed);
+    assert!(matches!(&second.reply, Reply::Accepted { body, .. } if number(body) == 3));
+    assert_eq!(left, 0);
+    assert_eq!(live.balance("hal"), 3);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_a_batch_reports_the_command_it_may_not_send_again_and_keeps_the_others() {
+    let (logs, live, proxy, mut client) = restartable();
+    proxy.hold_new(true);
+    proxy.set(Pass::Forward, Pass::Hold);
+    let call = thread::spawn(move || {
+        let commands = [
+            BatchCmd::new("deposit", "ivy", "1"),
+            BatchCmd::new("deposit", "ivy", "2").with_idem(IdemKey(12)),
+        ];
+        let replies = client.command_batch(&commands);
+        (client, replies)
+    });
+    until("the server has carried out the commands", || {
+        live.balance("ivy") == 3
+    });
+    let live = restart(&logs, live, &proxy);
+
+    let (mut client, replies) = within(move || call.join().unwrap());
+    // The first request of the connection is the first of the batch.
+    let error = replies.unwrap_err();
+    assert!(
+        matches!(
+            wire(&error),
+            Some(ClientError::OutcomeUnknown { request: Some(1), .. })
+        ),
+        "{error}"
+    );
+    let other = client.recv().unwrap();
+    assert_eq!(other.request, 2);
+    assert!(matches!(&other.reply, Reply::Accepted { body, .. } if number(body) == 3));
+    assert_eq!(client.waiting(), 0);
+    // The batch went on the first connection, the command that may be sent
+    // again on the second as well.
+    assert_eq!(proxy.commands("ivy"), 3);
+    assert_eq!(live.balance("ivy"), 3);
+    drop(client);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_a_server_that_does_not_come_back_fails_the_call_once_the_time_given_has_passed()
+{
+    let window = Duration::from_secs(1);
+    let (_logs, live, proxy, mut client) = restartable();
+    client.set_reconnect(Some(window)).unwrap();
+    // The network goes, and a new connection is taken but never answered.
+    proxy.hold_new(true);
+    proxy.cut();
+    let started = Instant::now();
+    let (mut client, error) = within(move || {
+        let error = client.query("balance", "jo", "").unwrap_err();
+        (client, error)
+    });
+    let took = started.elapsed();
+    assert!(
+        matches!(
+            wire(&error),
+            Some(ClientError::OutcomeUnknown { request: None, .. })
+        ),
+        "{error}"
+    );
+    // The silence is found out first, then the client tries for the time
+    // it was given.
+    assert!(took >= KEEPALIVE + PONG_WAIT + window, "{took:?}");
+    assert!(
+        took < KEEPALIVE + PONG_WAIT + window + Duration::from_secs(3),
+        "{took:?}"
+    );
+    assert!(proxy.accepted() >= 2);
+    // The client has given up, and says so at once.
+    let started = Instant::now();
+    let again = client.query("balance", "jo", "").unwrap_err();
+    assert!(
+        matches!(
+            wire(&again),
+            Some(ClientError::OutcomeUnknown { request: None, .. })
+        ),
+        "{again}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    live.stop();
+}
+
+#[test]
+fn connecting_again_is_turned_on_before_the_first_request_or_not_at_all() {
+    let live = Live::start(&logs());
+    let mut client = Client::connect(live.addr()).unwrap();
+    for refused in [
+        client.set_reconnect(Some(Duration::ZERO)).unwrap_err(),
+        client.set_pong_wait(Some(Duration::ZERO)).unwrap_err(),
+    ] {
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+    }
+    client.set_pong_wait(None).unwrap();
+    client.query("balance", "kim", "").unwrap();
+    let refused = client.set_reconnect(Some(PATIENCE)).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{refused}");
+    // Turning it off is always allowed, and the client goes on as it was.
+    client.set_reconnect(None).unwrap();
+    client.query("balance", "kim", "").unwrap();
+    drop(client);
     live.stop();
 }
 
