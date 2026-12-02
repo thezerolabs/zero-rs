@@ -255,10 +255,11 @@ impl QuicSide {
     }
 }
 
-/// A connection in the edge's table.
+/// A connection in the edge's table. Each is out of line, so that the table
+/// growing never moves a connection, and moves only a pointer for each.
 enum Entry {
-    Tcp(Conn),
-    Quic(QConn),
+    Tcp(Box<Conn>),
+    Quic(Box<QConn>),
 }
 
 /// One HTTP/3 connection: its carrier and what the gateway keeps for it.
@@ -787,7 +788,7 @@ impl<A: App> Edge<A> {
         }
         conn.queued = true;
         let label = conn.label;
-        let taken = self.conns.insert(Entry::Tcp(conn)).ok();
+        let taken = self.conns.insert(Entry::Tcp(Box::new(conn))).ok();
         debug_assert_eq!(taken, Some(id));
         if taken.is_none() {
             self.sources.leave(source);
@@ -1355,7 +1356,7 @@ impl<A: App> Edge<A> {
                 let made = self.conns.insert_with(|id| {
                     conn.set_id(id);
                     let info = conn.info().clone();
-                    Entry::Quic(QConn {
+                    Entry::Quic(Box::new(QConn {
                         side: s,
                         handle,
                         carrier: make_h3_carrier(shared, web, listener, &info),
@@ -1367,7 +1368,7 @@ impl<A: App> Edge<A> {
                         hard_deadline: None,
                         filed: None,
                         queued: true,
-                    })
+                    }))
                 });
                 let Some(id) = made else {
                     side.endpoint.remove(handle);
@@ -1747,7 +1748,7 @@ mod tests {
         for (name, size, bound) in [
             ("Conn", conn, 440),
             ("QConn", quic, 296),
-            ("Entry", entry, 440),
+            ("Entry", entry, 16),
         ] {
             assert!(size <= bound, "{name} is {size} bytes, over {bound}");
         }
@@ -1794,7 +1795,7 @@ mod tests {
             // socket: what is counted is where the connection is, not what
             // it is connected to.
             let conn = a_conn(socket.try_clone().unwrap());
-            let Ok(id) = conns.insert(Entry::Tcp(conn)) else {
+            let Ok(id) = conns.insert(Entry::Tcp(Box::new(conn))) else {
                 panic!("the table is full before {N} connections");
             };
             for (id, at) in &mut seen {
