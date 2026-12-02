@@ -284,9 +284,8 @@ fn take_fact<'a>(p: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
 
 /// Takes `len` bytes from `p` after the first `used`.
 fn take<'a>(p: &mut &'a [u8], used: usize, len: u64) -> Result<&'a [u8], CodecError> {
-    let whole: &'a [u8] = *p;
-    let rest = whole.get(used..).ok_or_else(truncated)?;
     let len = usize::try_from(len).map_err(|_| truncated())?;
+    let rest = p.get(used..).ok_or_else(truncated)?;
     let (head, tail) = rest.split_at_checked(len).ok_or_else(truncated)?;
     *p = tail;
     Ok(head)
