@@ -157,6 +157,11 @@ fn left_on_a_partitions_processor(uring: bool) -> Option<(Vec<Thread>, Vec<Threa
         ..zr_io::StdOptions::default()
     };
     let storage = zero_rs_runtime::DirStorage::open_with(&root, options).unwrap();
+    // The tests run one at a time, but a thread of the one before may not
+    // be gone from the process's list yet (a partition's, or the system's
+    // worker for its ring, which runs where the partition did): only the
+    // threads started from here on are this test's.
+    let earlier: Vec<u32> = threads().into_iter().map(|(_, id, _)| id).collect();
     let started = Started::default();
     let (from_hooks, from_sinks) = (started.clone(), started.clone());
     let runtime = Runtime::builder(Ledger)
@@ -202,8 +207,9 @@ fn left_on_a_partitions_processor(uring: bool) -> Option<(Vec<Thread>, Vec<Threa
         .collect();
     let left = all
         .iter()
-        .filter(|(name, _, list)| {
-            list.len() == 1
+        .filter(|(name, id, list)| {
+            !earlier.contains(id)
+                && list.len() == 1
                 && cores.contains(&list[0])
                 && !name.starts_with("zr-part-")
                 && !own.contains(name)

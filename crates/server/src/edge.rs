@@ -1817,9 +1817,42 @@ mod tests {
         found
     }
 
+    /// Whether this process runs the test `name` of this module alone. If
+    /// not, runs it so, in a process of the same test binary, and checks
+    /// that it passed. A test that tells a runtime's threads by their names
+    /// can count only its own where no other test of the binary runs one.
+    #[cfg(target_os = "linux")]
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "ZR_SERVER_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test = format!("{module}::{name}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let (out, errors) = (
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            output.status.success() && out.contains("1 passed"),
+            "{test}, run alone:\n{out}\n{errors}"
+        );
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn with_the_edges_pinned_the_runtimes_unpinned_threads_keep_off_their_processors() {
+        if !alone("with_the_edges_pinned_the_runtimes_unpinned_threads_keep_off_their_processors") {
+            return;
+        }
         let allowed: Vec<usize> = zr_io::thread::allowed_cores().unwrap().iter().collect();
         if allowed.len() < 3 {
             println!("skipped: this needs three processors, and there is {allowed:?}");
@@ -1866,30 +1899,29 @@ mod tests {
         server.shutdown();
         runtime.shutdown();
         let _ = std::fs::remove_dir_all(&root);
-        // This runtime's are those kept off its partition's processor: the
-        // runtimes of the tests that run beside this one keep off none.
-        let ours: Vec<_> = threads
-            .into_iter()
-            .filter(|(_, _, cores)| !cores.contains(&partition))
-            .collect();
+        // The test runs alone in its process, so every such thread is this
+        // runtime's.
         for named in ["zr-sync", "zr-follow-0"] {
             assert!(
-                ours.iter().any(|(name, ..)| name == named),
-                "no thread {named} keeps off processor {partition}: {ours:?}"
+                threads.iter().any(|(name, ..)| name == named),
+                "no thread {named}: {threads:?}"
             );
         }
-        for (name, id, cores) in &ours {
-            assert!(
-                !cores.contains(&edge),
-                "{name} (thread {id}) may run on processor {edge}, the edge's: {cores:?}"
-            );
+        for (name, id, cores) in &threads {
+            for (core, whose) in [(edge, "the edge's"), (partition, "the partition's")] {
+                assert!(
+                    !cores.contains(&core),
+                    "{name} (thread {id}) may run on processor {core}, {whose}: {cores:?}"
+                );
+            }
         }
     }
 
     /// Another test of this binary may run a runtime that keeps its threads
     /// off the last processor only, as the latency half of
     /// `an_idle_edge_sleeps_in_the_frugal_profile_and_polls_without_waiting_in_the_latency_one`
-    /// does. Its threads are not the test's to count.
+    /// does. Its threads are not the test above's to count, and the test
+    /// tells them from its own only by running alone in its process.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_test_of_where_unpinned_threads_are_kept_counts_no_other_runtimes_threads() {
