@@ -1096,7 +1096,8 @@ impl<A: App> Handle<A> {
 
     /// Asks a question that must see at least what `after` saw: the position
     /// returned with an earlier outcome. Refused if `after` is from another
-    /// partition or the partition has not reached it.
+    /// partition or the partition has not reached it, with the same refusal
+    /// either way, the one a client of a server is given.
     pub fn query_after(
         &self,
         key: impl Into<SmallBytes>,
@@ -1105,10 +1106,7 @@ impl<A: App> Handle<A> {
     ) -> Call<Outcome<A>> {
         let key = key.into();
         if after.partition != self.shared.partition_of(&key) {
-            return self.spun(slot::done(Outcome::Refused(Refusal::new(
-                RefusalCode::BadMessage,
-                "the position is from another partition than the key's",
-            ))));
+            return self.spun(slot::done(Outcome::Refused(Refusal::no_such_position())));
         }
         self.query_from(Origin::key(key), Some(after.lsn), query)
     }
@@ -1160,7 +1158,8 @@ impl<A: App> Handle<A> {
     /// never on the partition's, and only once it is durable.
     ///
     /// Refused if `after` is from another partition than the key's, or the
-    /// partition has not reached it. If the log no longer holds the records
+    /// partition has not reached it, with the same refusal either way, the
+    /// one a client of a server is given. If the log no longer holds the records
     /// after it, as after a snapshot let them go, the subscription ends at
     /// once with [`Outcome::Lagged`]: read the state again, and subscribe
     /// from its position.
@@ -1171,11 +1170,7 @@ impl<A: App> Handle<A> {
     pub fn subscribe_after(&self, key: impl Into<SmallBytes>, after: Position) -> Subscription<A> {
         let key = key.into();
         if after.partition != self.shared.partition_of(&key) {
-            let refusal = Refusal::new(
-                RefusalCode::BadMessage,
-                "the position is from another partition than the key's",
-            );
-            return Subscription::refused(&self.shared, key, refusal);
+            return Subscription::refused(&self.shared, key, Refusal::no_such_position());
         }
         Subscription::open(&self.shared, key, Some(after.lsn))
     }
