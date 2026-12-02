@@ -3,71 +3,75 @@
 # suite is the client, and it opens one connection for each case to ws://<host>:CONF_HTTP_PORT/ws
 # on the plain HTTP listener of the sample server (RFC 6455).
 #
-# /ws of the sample server is not an echo server. Its messages are gateway messages, and a text
-# message closes the connection with code 1003, one that cannot be decoded with 1007. The cases of
-# the suite that need a message echoed back (the groups 1, 5.3 and after, 6, 9, 10, 12 and 13)
-# would fail for that reason alone, and tell nothing about the framing. So by default the script
-# runs the cases that need no echo: the answers to ping (2), the connections a server must fail
-# for reserved bits and opcodes (3 and 4), a fragmented control frame (5.1 and 5.2), and the
-# handling of close frames (7.3, 7.5.1, 7.7, 7.9 and 7.13). CONFORMANCE_WS_CASES replaces the
-# list, as the comma-separated patterns of the suite's own `cases` ("*" is all of them).
+# /ws of the sample server is not an echo server. Its messages are gateway messages: a text message
+# closes the connection with 1003, a binary one that cannot be decoded with 1007. A case that sends a
+# valid message first and expects it echoed before the violation would fail for that reason alone, and
+# tell nothing about the framing. A later lane adds an echo endpoint to the example server; until
+# then the default list is the cases that need no echo, and then the list is a setting to widen:
+#   CONFORMANCE_WS_CASES   the comma-separated patterns of the suite's own `cases` (`*` is all of them)
+#   CONFORMANCE_WS_PATH    the path of the endpoint (default /ws); the echo endpoint's path goes here
 #
-# A case passes when the suite gives it OK, NON-STRICT or INFORMATIONAL, for its behaviour and
-# for its close. FAILED is a failure. UNIMPLEMENTED (the suite could not run the case, as with an
-# extension the server does not offer) counts as neither passed nor failed.
+# The default list, and why each group is in it (the numbering is from memory of the suite):
+#   2.*        answers to ping and pong frames: no data message is sent at all.
+#   3.1 3.5-3.7  a frame with reserved bits set, sent first: the server must fail the connection.
+#              (3.2 to 3.4 send a text message first and expect it echoed: left out.)
+#   4.1.1 4.1.2 4.2.1 4.2.2  reserved opcodes, sent first: the server must fail the connection.
+#              (4.1.3 to 4.1.5 and 4.2.3 to 4.2.5 send a text message first: left out.)
+#   5.1 5.2    a ping or a pong that is fragmented: a protocol error.
+#   5.9-5.14, 5.16-5.18  a continuation frame with nothing to continue, or a second text frame where a
+#              continuation is due: a protocol error.
+#   6.3 6.4 6.8 6.12-6.16  invalid UTF-8 in a text message: the server answers 1007 (RFC 6455 8.1)
+#              before the handler would answer 1003 for any text message. Which cases of group 6 are
+#              the invalid ones is from memory.
+#   7.1.2-7.1.5  frames after a close, two closes, a fragment before and after a close: no echo needed.
+#              (7.1.1 and 7.1.6 need an echo: left out.)
+#   7.3.* 7.5.1 7.7.* 7.9.* 7.13.*  the payload and the code of close frames.
+# Left out because they need an echo: groups 1, 5.3-5.8, 5.15, 5.19, 5.20, the valid cases of 6, 9 and
+# 10, and 12 and 13 (the extension is not offered). The list was chosen by reading the suite's case
+# descriptions from memory and is unverified until a first run with the tool.
 #
-# The list was chosen by reading the suite's case numbers, not by running it: a case of these
-# groups that sends a text message first (some of 3 and 4 do) is closed by the server with 1003 and
-# will show as FAILED for that reason. Treat the list as unverified until a first run with the tool.
+# A case passes when the suite gives it OK, NON-STRICT or INFORMATIONAL, for its behaviour and for its
+# close. FAILED is a failure. UNIMPLEMENTED counts as neither passed nor failed. A report that cannot
+# be read is a failure (autobahn_report.py). The report and the output of wstest are kept in the folder
+# the runner prints.
 #
-# Needs wstest from the Autobahn|Testsuite and python3 (to read its report). Without wstest the
-# script is skipped.
+# Needs wstest from the Autobahn|Testsuite and python3. Without them the script is skipped. wstest
+# is Python 2 software and may be run from a container image on the machine that has the tools: then
+# `wstest` on the PATH is a wrapper that does that.
 . "$(dirname "$0")/lib.sh"
 conf_begin websocket
 command -v wstest > /dev/null 2>&1 || conf_skip wstest
 command -v python3 > /dev/null 2>&1 || conf_skip python3
-version="$(wstest --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+# `-a` (`--autobahnversion`) is Autobahn's own version flag, from memory; `--version` of a program built
+# on Twisted's option parser is Twisted's. If `-a` says nothing the version is unknown.
+version="$(conf_probe wstest -a | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 host="${CONF_HOST:-127.0.0.1}"
-cases="${CONFORMANCE_WS_CASES:-2.*,3.*,4.*,5.1,5.2,7.3.*,7.5.1,7.7.*,7.9.*,7.13.*}"
+path="${CONFORMANCE_WS_PATH:-/ws}"
+cases="${CONFORMANCE_WS_CASES:-2.*,3.1,3.5,3.6,3.7,4.1.1,4.1.2,4.2.1,4.2.2,5.1,5.2,5.9,5.10,5.11,5.12,5.13,5.14,5.16,5.17,5.18,6.3.*,6.4.*,6.8.*,6.12.*,6.13.*,6.14.*,6.15.*,6.16.*,7.1.2,7.1.3,7.1.4,7.1.5,7.3.*,7.5.1,7.7.*,7.9.*,7.13.*}"
 out="$conf_work/autobahn"
 mkdir -p "$out"
 
-python3 -I - "$out/fuzzingclient.json" "$out/report" "$host" "$CONF_HTTP_PORT" "$cases" << 'EOF'
+python3 -I - "$out/fuzzingclient.json" "$out/report" "$host" "$CONF_HTTP_PORT" "$path" "$cases" << 'PY'
 import json, sys
-path, outdir, host, port, cases = sys.argv[1:6]
+spec_path, outdir, host, port, path, cases = sys.argv[1:7]
 spec = {
     "outdir": outdir,
-    "servers": [{"agent": "zero-rs", "url": "ws://%s:%s/ws" % (host, port)}],
+    "servers": [{"agent": "zero-rs", "url": "ws://%s:%s%s" % (host, port, path)}],
     "cases": cases.split(","),
     "exclude-cases": [],
     "exclude-agent-cases": {},
 }
-json.dump(spec, open(path, "w"))
-EOF
+json.dump(spec, open(spec_path, "w"))
+PY
 
 conf_run wstest -m fuzzingclient -s "$out/fuzzingclient.json" > "$out/wstest.out" 2>&1
 code=$?
 if [ "$code" -ne 0 ]; then
   conf_case fail "wstest ran to its end" "exit $code: $(tail -n 3 "$out/wstest.out" | tr '\n' ' ')"
-elif [ ! -f "$out/report/index.json" ]; then
-  conf_case fail "wstest wrote its report" "no index.json"
 else
-  python3 -I - "$out/report/index.json" > "$out/cases.txt" << 'EOF'
-import json, sys
-index = json.load(open(sys.argv[1]))
-good = ("OK", "NON-STRICT", "INFORMATIONAL")
-for agent in index.values():
-    for case, result in sorted(agent.items(), key=lambda kv: [int(p) if p.isdigit() else 0 for p in kv[0].split(".")]):
-        behaviour, close = result.get("behavior"), result.get("behaviorClose")
-        if "UNIMPLEMENTED" in (behaviour, close):
-            print("skipped|1|%s|unimplemented" % case)
-        elif behaviour in good and close in good:
-            print("pass|1|%s|" % case)
-        else:
-            print("fail|1|%s|behaviour %s, close %s, the server's close code %s" % (case, behaviour, close, result.get("remoteCloseCode")))
-EOF
-  cat "$out/cases.txt" >> "$conf_cases"
-  [ -s "$out/cases.txt" ] || conf_case fail "the report holds cases" "none of the patterns $cases matched"
+  python3 -I "$conf_dir/autobahn_report.py" "$out/report/index.json" > "$out/cases.txt" 2> "$out/cases.err" ||
+    conf_case fail "the report was read" "the reader failed: $(tail -n 2 "$out/cases.err" | tr '\n' ' ')"
+  conf_append "$out/cases.txt"
 fi
-conf_end "wstest $version (Autobahn|Testsuite)" "cases run: $cases" \
+conf_end "wstest ${version:-unknown} (Autobahn|Testsuite)" "cases run: $cases" \
   "/ws is not an echo endpoint, so the cases that need an echo are not in the default list"
