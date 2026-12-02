@@ -18,7 +18,9 @@
 //!
 //! - the carrier must be done;
 //! - every byte it held for the client must be back in the server's budget,
-//!   before the carrier is dropped and after;
+//!   before the carrier is dropped and after, but for what the target says
+//!   the carrier keeps for its client to come back to ([`Edge::keeps`]),
+//!   which must be back once the carrier is dropped;
 //! - the drives it took and the bytes it sent must be within bounds that
 //!   grow with the input.
 //!
@@ -658,6 +660,8 @@ pub struct Edge {
     /// The carrier's count of its subscriptions, when the counts are held
     /// to each other.
     tally: Option<Tally>,
+    /// What the carrier keeps of the budget once its connection has closed.
+    kept: Option<Box<dyn FnOnce() -> usize>>,
 }
 
 impl Edge {
@@ -710,6 +714,7 @@ impl Edge {
             taken_in: 0,
             peak: 0,
             tally: None,
+            kept: None,
         }
     }
 
@@ -722,6 +727,15 @@ impl Edge {
     /// the client does.
     pub fn watch_subscriptions(&mut self, tally: Tally) {
         self.tally = Some(tally);
+    }
+
+    /// Lets the carrier hold, once its connection has closed, what `held`
+    /// gives when the run ends: the bytes of the budget it keeps for its
+    /// client to come back to, as an MQTT server keeps a session. They must
+    /// be back in the budget once the carrier is dropped. `held` is called
+    /// once, and dropped before the carrier is.
+    pub fn keeps(&mut self, held: Box<dyn FnOnce() -> usize>) {
+        self.kept = Some(held);
     }
 
     /// The subscribes the backend took.
@@ -1074,8 +1088,10 @@ impl Edge {
     }
 
     /// Ends the run: the client closes the connection if it is still open,
-    /// and everything the carrier held must go back. Returns what the server
-    /// sent on the connection's one stream, if that was kept.
+    /// and everything the carrier held must go back: at once, but for what
+    /// it keeps ([`Edge::keeps`]), and all of it once the carrier is dropped.
+    /// Returns what the server sent on the connection's one stream, if that
+    /// was kept.
     pub fn finish(mut self) -> Vec<u8> {
         if !self.is_over() {
             self.client.close(0, b"");
@@ -1103,10 +1119,12 @@ impl Edge {
                 self.name
             );
         }
+        let kept = self.kept.take().map_or(0, |held| held());
         assert_eq!(
             self.budget.used(),
-            0,
-            "{}: the carrier holds bytes of the budget after the connection closed",
+            kept,
+            "{}: the carrier holds bytes of the budget after the connection closed, \
+             besides the {kept} it keeps for its client",
             self.name
         );
         drop(carrier);

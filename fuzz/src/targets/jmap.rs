@@ -17,8 +17,14 @@
 //! a Response object with one method response for each call, in order and
 //! with its id, an echo answered with its own arguments, and the
 //! `createdIds` sent; or one of JMAP's request-level problems, with no call
-//! made. The gateway must be handed only commands and queries that the
-//! request asked for, in order, each for the account its arguments name.
+//! made: `notJSON` for a request that does not say it is JSON, and 425 for
+//! one that arrived as early data. The gateway must be handed only commands
+//! and queries that the request asked for, in order, each for the account
+//! its arguments name. A GET of the Session asks the application once, so
+//! that the gateway's checks judge the caller, and is answered as the reply
+//! says; an upload stores its body as one blob and a download loads the
+//! blob its URL names, each answered as the reply says; the event source is
+//! answered 501; and nothing else asks the gateway for anything.
 //! The response can be no larger than what the request and the answers
 //! hold and what the request's budget lets its references copy (D470),
 //! and the allocations stay within a bound that grows with all of these.
@@ -27,12 +33,12 @@ use std::io::Write as _;
 
 use bytes::Bytes;
 use serde_json::Value;
-use zr_core::{Lsn, Position};
+use zr_core::{BlobRef, Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
 use zr_jmap::{
-    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, SESSION_PATH, UPLOAD_PATH,
-    WELL_KNOWN_PATH,
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, SESSION_PATH,
+    SESSION_QUERY, UPLOAD_PATH, WELL_KNOWN_PATH,
 };
 
 use crate::input::{Input, Script};
@@ -254,6 +260,7 @@ pub fn run(data: &[u8]) {
     let config = config(&mut input);
     let budget = config.max_size_request;
     let max_calls = config.max_calls_in_request;
+    let max_upload = usize::try_from(config.max_size_upload).unwrap_or(usize::MAX);
     let binding = JmapBinding::new(config);
     let request = http_request(&mut input);
     let sent = request.clone();
@@ -264,7 +271,7 @@ pub fn run(data: &[u8]) {
         allocations,
         (data.len() + given + budget) as u64,
     );
-    check(&sent, &outcome, max_calls);
+    check(&sent, &outcome, max_calls, budget, max_upload);
     // The response is what the request and the answers hold, what the
     // references may copy, a comma for each item they copy, and a little
     // for each response; anything more is copying that nothing pays for.
@@ -717,11 +724,23 @@ fn path(input: &mut Input<'_>) -> Vec<u8> {
 }
 
 /// How an exchange ended: the response, the messages the gateway was
-/// handed, in order, and the bytes of the answers it gave.
+/// handed, in order, the blobs it was asked to store and to load, each with
+/// the credential presented, the last reply it gave, and the bytes of the
+/// answers it gave.
 struct Outcome {
     response: HttpResponse,
     messages: Vec<Message>,
+    stored: Vec<(Bytes, Bytes)>,
+    loaded: Vec<(BlobRef, Bytes)>,
+    last: Option<Reply>,
     replied: usize,
+}
+
+impl Outcome {
+    /// Whether the gateway was asked for nothing.
+    fn asked_nothing(&self) -> bool {
+        self.messages.is_empty() && self.stored.is_empty() && self.loaded.is_empty()
+    }
 }
 
 /// Runs an exchange to its end, with the application's answers read from
@@ -732,30 +751,53 @@ fn exchange(
     input: &mut Input<'_>,
     max_calls: usize,
 ) -> Outcome {
-    let mut messages = Vec::new();
-    let mut replied = 0;
+    let mut outcome = Outcome {
+        response: HttpResponse::new(0),
+        messages: Vec::new(),
+        stored: Vec::new(),
+        loaded: Vec::new(),
+        last: None,
+        replied: 0,
+    };
     let mut step = binding.start(request, &ConnInfo::memory(1));
     loop {
-        match step {
+        let (reply, state) = match step {
             Step::Respond(response) => {
-                return Outcome {
-                    response,
-                    messages,
-                    replied,
-                };
+                outcome.response = response;
+                return outcome;
             }
             Step::Submit { message, state } => {
                 assert!(
-                    messages.len() < max_calls,
+                    outcome.messages.len() < max_calls,
                     "more calls made than a request may hold"
                 );
                 let reply = reply(input, &message);
-                replied += reply_len(&reply);
-                messages.push(message);
-                step = binding.resume(state, reply);
+                outcome.messages.push(message);
+                (reply, state)
             }
-            _ => panic!("a JMAP exchange only responds and submits"),
-        }
+            Step::StoreBlob {
+                data,
+                credential,
+                state,
+            } => {
+                assert!(outcome.asked_nothing(), "a request stores one blob at most");
+                outcome.stored.push((data, credential));
+                (blob_reply(input, true), state)
+            }
+            Step::LoadBlob {
+                blob,
+                credential,
+                state,
+            } => {
+                assert!(outcome.asked_nothing(), "a request loads one blob at most");
+                outcome.loaded.push((blob, credential));
+                (blob_reply(input, false), state)
+            }
+            _ => panic!("a JMAP exchange only responds, submits, and stores and loads blobs"),
+        };
+        outcome.replied += reply_len(&reply);
+        outcome.last = Some(reply.clone());
+        step = binding.resume(state, reply);
     }
 }
 
@@ -787,6 +829,22 @@ fn reply(input: &mut Input<'_>, message: &Message) -> Reply {
             body: answer(input),
         },
         6 => Reply::Refused(values::refusal(input)),
+        _ => values::reply(input),
+    }
+}
+
+/// What the gateway says to a blob being stored, or loaded: a reply of the
+/// kind asked for, a refusal, or any reply.
+fn blob_reply(input: &mut Input<'_>, store: bool) -> Reply {
+    match input.byte() % 4 {
+        0 | 1 if store => Reply::BlobStored {
+            blob: values::blob(input),
+        },
+        0 | 1 => Reply::Blob {
+            blob: values::blob(input),
+            body: Bytes::copy_from_slice(input.piece()),
+        },
+        2 => Reply::Refused(values::refusal(input)),
         _ => values::reply(input),
     }
 }
@@ -848,47 +906,224 @@ fn problem(response: &HttpResponse) -> Value {
     body
 }
 
+/// The answer to a request the gateway refused: the status the refusal's
+/// code calls for, a problem, a challenge with 401, and with any other
+/// status the time to wait, if the refusal gives one.
+fn check_refused(response: &HttpResponse, refusal: &Refusal) {
+    let status = match refusal.code {
+        RefusalCode::Unauthorized => 401,
+        RefusalCode::Forbidden => 403,
+        RefusalCode::NotFound => 404,
+        RefusalCode::BadMessage => 400,
+        RefusalCode::TooLarge => 413,
+        RefusalCode::TooEarly => 425,
+        RefusalCode::RateLimited => 429,
+        RefusalCode::Unsupported => 501,
+        RefusalCode::Internal => 500,
+        _ => 503,
+    };
+    assert_eq!(response.status, status, "{refusal:?}");
+    problem(response);
+    if status == 401 {
+        assert_eq!(response.headers.get_str("www-authenticate"), Some("Bearer"));
+    } else if refusal.retry_after_ms > 0 {
+        let seconds = refusal.retry_after_ms.div_ceil(1000).to_string();
+        assert_eq!(
+            response.headers.get_str("retry-after"),
+            Some(seconds.as_str())
+        );
+    }
+}
+
+/// The answer to a request whose reply answers nothing it asked.
+fn check_lost(response: &HttpResponse) {
+    assert_eq!(response.status, 500, "{response:?}");
+    problem(response);
+}
+
+/// Whether a request carries no credential the binding could find: it has
+/// no `authorization` field at all.
+fn no_credential(request: &HttpRequest) -> bool {
+    request.headers.get("authorization").is_none()
+}
+
 /// Checks the outcome of an exchange against the request.
-fn check(request: &HttpRequest, outcome: &Outcome, max_calls: usize) {
+fn check(
+    request: &HttpRequest,
+    outcome: &Outcome,
+    max_calls: usize,
+    budget: usize,
+    max_upload: usize,
+) {
     let response = &outcome.response;
     let method = request.method_str();
-    let nothing_made = || {
+    let path = request.path_str();
+    let read = method == "GET" || method == "HEAD";
+    let nothing_asked = || {
         assert!(
-            outcome.messages.is_empty(),
-            "a call was made for a request that makes none"
+            outcome.asked_nothing(),
+            "the gateway was asked for something for a request that asks nothing"
         );
     };
-    match request.path_str() {
-        API_PATH if method == "POST" => check_api(request, outcome, max_calls),
+    match path {
+        API_PATH if method == "POST" => check_api(request, outcome, max_calls, budget),
         API_PATH => {
-            nothing_made();
+            nothing_asked();
             assert_eq!(response.status, 405);
             problem(response);
         }
+        SESSION_PATH | WELL_KNOWN_PATH if read => check_session(request, outcome),
         SESSION_PATH | WELL_KNOWN_PATH => {
-            nothing_made();
-            if method == "GET" || method == "HEAD" {
-                assert_eq!(response.status, 200);
-                assert!(json(response)["apiUrl"].is_string());
-            } else {
-                assert_eq!(response.status, 405);
-                problem(response);
-            }
+            nothing_asked();
+            assert_eq!(response.status, 405);
+            problem(response);
         }
+        EVENT_SOURCE_PATH => {
+            nothing_asked();
+            assert_eq!(response.status, 501);
+            problem(response);
+        }
+        _ if path.starts_with(UPLOAD_PATH) => check_upload(request, outcome, max_upload),
+        _ if path.starts_with(DOWNLOAD_PATH) => check_download(request, outcome),
         _ => {
-            nothing_made();
+            nothing_asked();
             assert_eq!(response.status, 404);
             problem(response);
         }
     }
 }
 
+/// Checks the outcome of a GET or HEAD of the Session: the application is
+/// asked once, with the request's credential, so that the gateway's checks
+/// judge the caller; the response is the caller's Session, the Session that
+/// is the same for everyone when the application does not describe its
+/// callers, or what a refusal or a rejection calls for.
+fn check_session(request: &HttpRequest, outcome: &Outcome) {
+    let response = &outcome.response;
+    assert!(outcome.stored.is_empty() && outcome.loaded.is_empty());
+    assert_eq!(outcome.messages.len(), 1, "the caller is judged once");
+    let message = &outcome.messages[0];
+    assert_eq!(message.kind, Kind::Query);
+    assert_eq!(message.name_str(), SESSION_QUERY);
+    assert_eq!(message.early, request.early);
+    if no_credential(request) {
+        assert!(message.credential.is_empty(), "a credential nobody sent");
+    }
+    let session = || {
+        assert_eq!(response.status, 200, "{response:?}");
+        assert!(json(response)["apiUrl"].is_string());
+    };
+    match outcome.last.as_ref().expect("the application answered") {
+        Reply::Refused(refusal) if refusal.code == RefusalCode::Unsupported => session(),
+        Reply::Refused(refusal) => check_refused(response, refusal),
+        Reply::Answer { .. } if response.status == 200 => session(),
+        Reply::Rejected { .. } => {
+            assert_eq!(response.status, 403, "{response:?}");
+            problem(response);
+        }
+        _ => check_lost(response),
+    }
+}
+
+/// Checks the outcome of a request under the upload path: a POST to an
+/// account's URL, within the limit, stores its body as one blob with the
+/// request's credential and is answered with the blob's details or as the
+/// reply calls for; any other request stores nothing.
+fn check_upload(request: &HttpRequest, outcome: &Outcome, max_upload: usize) {
+    let response = &outcome.response;
+    assert!(outcome.messages.is_empty() && outcome.loaded.is_empty());
+    let Some((data, credential)) = outcome.stored.first() else {
+        assert!(matches!(response.status, 400 | 404 | 405), "{response:?}");
+        problem(response);
+        return;
+    };
+    assert_eq!(request.method_str(), "POST");
+    assert!(
+        request.body.len() <= max_upload,
+        "an upload over the limit stored"
+    );
+    assert_eq!(data, &request.body, "the blob stored is the body");
+    if no_credential(request) {
+        assert!(credential.is_empty(), "a credential nobody sent");
+    }
+    match outcome.last.as_ref().expect("the gateway answered") {
+        Reply::BlobStored { blob } => {
+            assert_eq!(response.status, 201, "{response:?}");
+            let body = json(response);
+            assert!(body["accountId"].is_string(), "{body}");
+            assert!(body["type"].is_string(), "{body}");
+            assert_eq!(body["blobId"], format!("{}-{}", blob.hex(), blob.len));
+            assert_eq!(body["size"], blob.len);
+        }
+        Reply::Refused(refusal) => check_refused(response, refusal),
+        _ => check_lost(response),
+    }
+}
+
+/// Checks the outcome of a request under the download path: a GET or HEAD
+/// of a URL that names a blob loads that blob with the request's
+/// credential, and is answered with its content or as the reply calls for;
+/// any other request loads nothing.
+fn check_download(request: &HttpRequest, outcome: &Outcome) {
+    let response = &outcome.response;
+    assert!(outcome.messages.is_empty() && outcome.stored.is_empty());
+    let Some((blob, credential)) = outcome.loaded.first() else {
+        assert!(matches!(response.status, 404 | 405), "{response:?}");
+        problem(response);
+        return;
+    };
+    let method = request.method_str();
+    assert!(method == "GET" || method == "HEAD", "{method}");
+    assert!(
+        request
+            .path_str()
+            .to_ascii_lowercase()
+            .contains(&blob.hex()),
+        "the blob loaded is the one the URL names"
+    );
+    if no_credential(request) {
+        assert!(credential.is_empty(), "a credential nobody sent");
+    }
+    match outcome.last.as_ref().expect("the gateway answered") {
+        Reply::Blob { body, .. } => {
+            assert_eq!(response.status, 200, "{response:?}");
+            assert_eq!(&response.body, body, "the content is the blob's");
+            assert!(response.headers.get_str("content-type").is_some());
+            let disposition = response.headers.get("content-disposition");
+            assert!(disposition.is_some_and(|value| value.starts_with(b"attachment")));
+        }
+        Reply::Refused(refusal) => check_refused(response, refusal),
+        _ => check_lost(response),
+    }
+}
+
+/// Whether a request says its body is JSON: its content type, without
+/// parameters and in any case, is `application/json`.
+fn says_json(request: &HttpRequest) -> bool {
+    request.headers.get("content-type").is_some_and(|value| {
+        let essence = value.split(|&byte| byte == b';').next().unwrap_or_default();
+        essence
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"application/json")
+    })
+}
+
 /// Checks the outcome of a request to the API endpoint: a Response object
 /// that answers each call in order, or a problem with no call made.
-fn check_api(request: &HttpRequest, outcome: &Outcome, max_calls: usize) {
+fn check_api(request: &HttpRequest, outcome: &Outcome, max_calls: usize, budget: usize) {
     let response = &outcome.response;
+    assert!(outcome.stored.is_empty() && outcome.loaded.is_empty());
+    if request.early {
+        // Which of the calls could safely be made twice is not known
+        // before the request is read: none is made.
+        assert!(outcome.messages.is_empty(), "a call made from early data");
+        assert_eq!(response.status, 425, "{response:?}");
+        problem(response);
+        return;
+    }
     match response.status {
         200 => {
+            assert!(says_json(request), "a request not said to be JSON was read");
             assert_eq!(
                 response.headers.get_str("content-type"),
                 Some("application/json")
@@ -956,6 +1191,11 @@ fn check_api(request: &HttpRequest, outcome: &Outcome, max_calls: usize) {
                 ),
                 "{kind}"
             );
+            if request.body.len() > budget {
+                assert_eq!(kind, "limit");
+            } else if !says_json(request) {
+                assert_eq!(kind, "notJSON");
+            }
             assert!(
                 outcome.messages.is_empty(),
                 "a call of a bad request was made"
@@ -1116,6 +1356,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // The answer to Foo/get: an object with ids.
     script.byte(0).byte(4 | 1 << 3);
     seeds.push(script.build());
+
     // The request of the binding's tests as early data and with no content
     // type; the session for a caller, refused, and shared; the event
     // source; an upload; and a download.

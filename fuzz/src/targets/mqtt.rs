@@ -283,8 +283,13 @@ fn config(input: &mut Input<'_>, small: bool) -> MqttConfig {
 fn connection(input: &mut Input<'_>, units: u64) {
     let setup = Setup::read(input);
     let small = input.bool();
-    let carrier = MqttCarrier::new(config(input, small));
+    let config = config(input, small);
+    // The carrier has a table of sessions of its own, which goes with it.
+    // The sessions it keeps outlive the connection, charged to the budget.
+    let sessions = config.sessions.clone();
+    let carrier = MqttCarrier::new(config);
     let mut edge = Edge::new("mqtt", Box::new(carrier), &setup, false, BOUNDS, units);
+    edge.keeps(Box::new(move || sessions.kept_bytes()));
     edge.start();
     let s = StreamId::SINGLE;
     while !input.is_empty() {
