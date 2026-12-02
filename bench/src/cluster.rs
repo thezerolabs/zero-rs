@@ -25,8 +25,8 @@ use zr_base::Histogram;
 use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
-    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PartitionStats, Runtime,
-    TcpLinks,
+    DirStorage, GroupConfig, Handle, Health, LinkConfig, LinkStats, Outcome, PartitionStats,
+    Runtime, RuntimeConfig, TcpLinks,
 };
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Query;
@@ -89,6 +89,17 @@ impl LocalGroup {
     /// node `n` keeps them in `dirs[n]`. A directory a run left is taken up
     /// where that run ended.
     pub fn start(partitions: u32, dirs: &[Arc<StdDir>]) -> io::Result<LocalGroup> {
+        LocalGroup::start_with(partitions, dirs, |_, _| {})
+    }
+
+    /// Starts a group as [`LocalGroup::start`] does, with the settings of
+    /// each node's runtime changed by `configure`, which is given the
+    /// node's number.
+    pub fn start_with(
+        partitions: u32,
+        dirs: &[Arc<StdDir>],
+        configure: impl Fn(usize, &mut RuntimeConfig),
+    ) -> io::Result<LocalGroup> {
         if !dirs.is_empty() && dirs.len() != REPLICAS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -120,7 +131,9 @@ impl LocalGroup {
             )?);
             let mut cfg = GroupConfig::new(CLUSTER_ID, me, REPLICAS as u16);
             cfg.new_group = true;
-            let builder = Runtime::builder(Ledger).partitions(partitions);
+            let builder = Runtime::builder(Ledger)
+                .partitions(partitions)
+                .configure(|cfg| configure(usize::from(me), cfg));
             let builder = match dirs.get(usize::from(me)) {
                 Some(dir) => builder.storage(DirStorage::new(dir.clone())),
                 None => builder.memory(),
@@ -134,6 +147,12 @@ impl LocalGroup {
             group.links.push(links);
         }
         Ok(group)
+    }
+
+    /// How each node is doing, by its number in the group, with the
+    /// settings its runtime was refused.
+    pub fn health(&self) -> Vec<Health> {
+        self.runtimes.iter().map(Runtime::health).collect()
     }
 
     /// The handle of each node, by its number in the group.

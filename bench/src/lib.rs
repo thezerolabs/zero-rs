@@ -73,7 +73,7 @@ use load::IdemKeys;
 
 pub use cluster::{LocalGroup, REPLICAS, group_loop};
 pub use load::{Counted, Listeners, Load};
-pub use options::Options;
+pub use options::{Options, Placement};
 
 /// What one run measured.
 pub struct Report {

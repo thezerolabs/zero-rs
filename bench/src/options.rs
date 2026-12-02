@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+use zr_runtime::{Profile, RuntimeConfig};
+use zr_server::ServerConfig;
+
 use crate::{Args, Load};
 
 /// The runs `zr-bench` has, but for `compare`, which reads its own options.
@@ -30,6 +33,8 @@ const KNOWN: &[&str] = &[
     "bell",
     "profile",
     "pin-from",
+    "edge-pin-from",
+    "prefault",
     "dir",
     "sync",
     "uring",
@@ -150,6 +155,76 @@ impl Options {
     }
 }
 
+/// `--profile`, `--pin-from`, `--edge-pin-from` and `--prefault`: the
+/// runtime's profile, the processors its partitions and the server's edges
+/// are pinned to, and whether it touches its memory at the start. They are
+/// read apart from [`Options`], and a line that gives none of them builds
+/// the runtime and the server as they always were.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// `--profile frugal|latency`: frugal unless given.
+    pub profile: Profile,
+    /// `--pin-from`: the processor of the first partition, or of node 0's
+    /// first partition in a group.
+    pub pin_from: Option<usize>,
+    /// `--edge-pin-from`: the processor of the server's first edge. The
+    /// runtime's threads that are not pinned keep off the edges'
+    /// processors too.
+    pub edge_pin_from: Option<usize>,
+    /// `--prefault on|off`, where it is given; otherwise as the profile
+    /// chooses.
+    pub prefault: Option<bool>,
+}
+
+impl Placement {
+    /// Reads them from a command line. Panics on a value that cannot be
+    /// read.
+    pub fn from_args(args: &Args) -> Placement {
+        let profile = match args.get("profile") {
+            None | Some("frugal") => Profile::Frugal,
+            Some("latency") => Profile::Latency,
+            Some(other) => panic!("--profile {other}: frugal or latency"),
+        };
+        Placement {
+            profile,
+            pin_from: args.get("pin-from").map(|_| args.num("pin-from", 0)),
+            edge_pin_from: args
+                .get("edge-pin-from")
+                .map(|_| args.num("edge-pin-from", 0)),
+            prefault: args.get("prefault").map(|_| args.switch("prefault", false)),
+        }
+    }
+
+    /// Whether the line gave none of them.
+    pub fn is_default(&self) -> bool {
+        *self == Placement::default()
+    }
+
+    /// Sets a runtime's settings as the line says: the profile, with the
+    /// settings it chooses, then the partitions' processors, moved on by
+    /// `offset` (for node `n` of a group of nodes with `p` partitions each,
+    /// `n * p`), the processors of the server's `edges` edges to keep off,
+    /// and `prefault` where it is given.
+    pub fn configure(&self, cfg: &mut RuntimeConfig, offset: usize, edges: usize) {
+        cfg.set_profile(self.profile);
+        cfg.pin_from = self.pin_from.map(|first| first + offset);
+        cfg.keep_off = self.edges(edges).edge_cores();
+        if let Some(prefault) = self.prefault {
+            cfg.prefault = prefault;
+        }
+    }
+
+    /// The server's settings for `edges` edges, pinned from
+    /// `--edge-pin-from` where it is given.
+    pub fn edges(&self, edges: usize) -> ServerConfig {
+        ServerConfig {
+            edges,
+            pin_from: self.edge_pin_from,
+            ..ServerConfig::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +315,71 @@ mod tests {
             options(&["open", "--duration", "0.25"]).duration(),
             Duration::from_millis(250)
         );
+    }
+
+    fn placement(words: &[&str]) -> Placement {
+        Placement::from_args(&Args::from_words(words.iter().map(|w| w.to_string())))
+    }
+
+    #[test]
+    fn a_line_without_a_placement_leaves_the_runtime_and_the_server_as_they_were() {
+        let none = placement(&["network", "--edges", "2", "--uring", "off"]);
+        assert!(none.is_default());
+        let mut cfg = RuntimeConfig::default();
+        none.configure(&mut cfg, 0, 2);
+        let default = RuntimeConfig::default();
+        assert_eq!(
+            (cfg.profile, cfg.pin_from, cfg.keep_off, cfg.prefault),
+            (
+                default.profile,
+                default.pin_from,
+                default.keep_off,
+                default.prefault
+            )
+        );
+        assert_eq!(cfg.call_spin, default.call_spin);
+        let server = none.edges(2);
+        assert_eq!((server.edges, server.pin_from), (2, None));
+        assert!(server.edge_cores().is_empty());
+    }
+
+    #[test]
+    fn the_edges_processors_are_kept_off_and_each_node_of_a_group_has_its_own() {
+        let given = placement(&[
+            "network",
+            "--profile",
+            "latency",
+            "--pin-from",
+            "8",
+            "--edge-pin-from",
+            "6",
+            "--prefault",
+            "off",
+        ]);
+        assert!(!given.is_default());
+        let mut cfg = RuntimeConfig::default();
+        given.configure(&mut cfg, 0, 2);
+        assert_eq!(cfg.profile, Profile::Latency);
+        assert_eq!(cfg.pin_from, Some(8));
+        assert_eq!(cfg.keep_off.to_string(), "6-7");
+        // The line's prefault is taken over the profile's; the profile's
+        // other settings are kept.
+        assert!(!cfg.prefault && cfg.huge_pages && cfg.local_memory);
+        let server = given.edges(2);
+        assert_eq!((server.edges, server.pin_from), (2, Some(6)));
+        // Node 2 of a group of nodes of four partitions, with no server.
+        let mut node = RuntimeConfig::default();
+        placement(&["cluster", "--pin-from", "0"]).configure(&mut node, 8, 0);
+        assert_eq!(
+            (node.profile, node.pin_from, node.keep_off.is_empty()),
+            (Profile::Frugal, Some(8), true)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "--prefault maybe: on or off")]
+    fn a_prefault_that_is_neither_on_nor_off_is_refused() {
+        placement(&["--prefault", "maybe"]);
     }
 
     #[test]

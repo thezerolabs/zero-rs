@@ -8,7 +8,8 @@
 //!          [--dir PATH] [--sync full|os] [--uring on|off]
 //!          [--ring deferred|single|coop|plain] [--direct-io on|off]
 //!          [--shared-flush on|off] [--bell on|off]
-//!          [--profile frugal|latency] [--pin-from N]
+//!          [--profile frugal|latency] [--pin-from N] [--edge-pin-from N]
+//!          [--prefault on|off]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -87,6 +88,15 @@
 //! runtime in the latency profile, its partitions pinned to processors `N`
 //! on, where they never sleep. The default, `--profile frugal`, is the
 //! runtime as it always was; `--pin-from` pins its partitions too.
+//! `--edge-pin-from E` pins the edges of the server that `network` and `h3`
+//! start to processors `E` on, and the runtime's threads that are not
+//! pinned keep off those processors from its start; a run with a server in
+//! the latency profile needs it, on processors no partition is pinned to.
+//! `--prefault on|off` sets whether the runtime touches its memory at the
+//! start, over what the profile chooses. In `cluster`, `--pin-from N` pins
+//! node `n`'s partitions from processor `N + n * partitions`; the latency
+//! profile is refused for the replicas of a group. A line that gives none
+//! of these four builds the runtime and the server as it always did.
 //!
 //! Each run ends with what the storage did and how the partitions slept,
 //! counted from the start, so that a comparison can see that its options
@@ -237,8 +247,8 @@ use zero_rs_bench::drive::{
 use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
-    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, REPLICAS, closed_loop, group_loop,
-    h3, network, open_loop,
+    Args, Caller, Counted, Listeners, Load, LocalGroup, Options, Placement, REPLICAS, closed_loop,
+    group_loop, h3, network, open_loop,
 };
 use zr_base::alloc::Counting;
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
@@ -309,20 +319,23 @@ fn main() {
     let load = options.load;
 
     let bell = options.bell;
-    let profile = match args.get("profile") {
-        None | Some("frugal") => Profile::Frugal,
-        Some("latency") => Profile::Latency,
-        Some(other) => panic!("--profile {other}: frugal or latency"),
-    };
-    let pin_from = args.get("pin-from").map(|_| args.num("pin-from", 0usize));
+    let placement = Placement::from_args(&args);
+    let Placement {
+        profile, pin_from, ..
+    } = placement;
+    let serves = ["network", "h3", "all"].contains(&what);
+    assert!(
+        !(profile == Profile::Latency && serves && placement.edge_pin_from.is_none()),
+        "--profile latency with a server needs its edges pinned too: --edge-pin-from N, on \
+         processors that no partition is pinned to"
+    );
     let builder = Runtime::builder(Ledger)
         .partitions(partitions)
         .configure(|cfg| cfg.bell = bell);
-    let builder = match (profile, pin_from) {
-        (Profile::Frugal, None) => builder,
-        _ => builder
-            .profile(profile)
-            .configure(|cfg| cfg.pin_from = pin_from),
+    let builder = if placement.is_default() {
+        builder
+    } else {
+        builder.configure(|cfg| placement.configure(cfg, 0, options.edges))
     };
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
@@ -350,6 +363,7 @@ fn main() {
             pin_from.map_or("none".to_string(), |first| first.to_string())
         );
     }
+    print_placement(&placement, options.edges);
     for (setting, why) in runtime.health().refused {
         println!("refused {setting}: {why}");
     }
@@ -406,7 +420,10 @@ fn main() {
         let batch = options.batch;
         let server = Server::builder(&runtime)
             .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
-            .configure(|c| c.edges = options.edges)
+            .configure(|c| {
+                c.edges = options.edges;
+                c.pin_from = placement.edge_pin_from;
+            })
             .start()
             .expect("the server did not start");
         let addr = server.addr(Protocol::Native).expect("a native listener");
@@ -424,7 +441,10 @@ fn main() {
         let server = Server::builder(&runtime)
             .tls(TlsSettings::self_signed(&["localhost"]).expect("a certificate"))
             .listen(Protocol::Http3, "127.0.0.1:0".parse().expect("address"))
-            .configure(|c| c.edges = options.edges)
+            .configure(|c| {
+                c.edges = options.edges;
+                c.pin_from = placement.edge_pin_from;
+            })
             .start()
             .expect("the server did not start");
         let addr = server.addr(Protocol::Http3).expect("an HTTP/3 listener");
@@ -588,11 +608,38 @@ fn cluster(args: &Args, options: &Options) {
         }
         None => (Vec::new(), "memory".to_string()),
     };
-    let group = LocalGroup::start(partitions, &dirs).expect("the group did not start");
+    // Node `n`'s partitions are pinned from `--pin-from` plus `n` times the
+    // partitions, so that no two nodes share a processor.
+    let placement = Placement::from_args(args);
+    let group = if placement.is_default() {
+        LocalGroup::start(partitions, &dirs)
+    } else {
+        LocalGroup::start_with(partitions, &dirs, |node, cfg| {
+            placement.configure(cfg, node * partitions as usize, 0)
+        })
+    }
+    .expect("the group did not start");
     println!(
         "zero-rs {}: a group of {REPLICAS} on the loopback interface, {partitions} partitions, storage {storage}",
         env!("CARGO_PKG_VERSION"),
     );
+    let Placement {
+        profile, pin_from, ..
+    } = placement;
+    if let (Profile::Latency, _) | (_, Some(_)) = (profile, pin_from) {
+        println!(
+            "profile {profile:?}, the partitions of node n pinned from processor {}",
+            pin_from.map_or("none".to_string(), |first| format!(
+                "{first} + {partitions}n"
+            ))
+        );
+    }
+    print_placement(&placement, 0);
+    for (node, health) in group.health().into_iter().enumerate() {
+        for (setting, why) in health.refused {
+            println!("node {node} refused {setting}: {why}");
+        }
+    }
     let primaries = group
         .wait_ready(Duration::from_secs(30))
         .expect("the group did not become ready");
@@ -1041,4 +1088,21 @@ fn print_storage(what: &str, dir: &StdDir) {
 /// How a switch is written on the command line.
 fn on(switch: bool) -> &'static str {
     if switch { "on" } else { "off" }
+}
+
+/// Prints what the line gave of the placement besides the profile and the
+/// partitions' processors: where the server's `edges` edges are pinned (none
+/// for a run without a server), and `--prefault`. A line that gives neither
+/// prints nothing more than it did.
+fn print_placement(placement: &Placement, edges: usize) {
+    if let Some(first) = placement.edge_pin_from.filter(|_| edges > 0) {
+        println!(
+            "edges pinned from processor {first}; the runtime's threads that are not pinned keep \
+             off {}",
+            placement.edges(edges).edge_cores()
+        );
+    }
+    if let Some(prefault) = placement.prefault {
+        println!("prefault {}", on(prefault));
+    }
 }

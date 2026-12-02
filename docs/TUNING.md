@@ -42,7 +42,12 @@ chooses (the table below). A setting changed after that keeps the change.
 
 A server follows the profile of the runtime it serves unless
 `ServerConfig::profile` says otherwise. The bench takes
-`zr-bench <mode> --profile latency --pin-from N`.
+`zr-bench <mode> --profile latency --pin-from N`, and for a run with a
+server (`network`, `h3`, `all`) `--edge-pin-from E` as well, which pins the
+server's edges from processor `E` and puts their processors in the
+runtime's `keep_off`. `--prefault on|off` overrides the profile's choice of
+`prefault`. In `zr-bench cluster`, `--pin-from N` pins node `n`'s partitions
+from processor `N + n * partitions`.
 
 ### What the latency profile refuses
 
