@@ -1,7 +1,9 @@
 //! The Session object (RFC 8620 section 2).
 //!
-//! It is made once, from the settings, and served as it is: what it says
-//! does not depend on who asks.
+//! It is made once, from the settings, and served as it is, unless the
+//! settings say to ask the application for each caller's accounts: then the
+//! binding puts what the application answers in place of the accounts, the
+//! primary accounts and the user name made here.
 
 use std::collections::BTreeMap;
 

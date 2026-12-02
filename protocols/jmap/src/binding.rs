@@ -1,14 +1,18 @@
-//! The binding: the Session resource and the API endpoint.
+//! The binding: the Session resource, the API endpoint, and the upload and
+//! download of blobs.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::vec;
 
 use bytes::Bytes;
+use serde_json::Value;
+use zr_core::{BlobRef, IdemKey, Refusal, hash64};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
-use zr_http::{Headers, HttpBinding, HttpRequest, HttpResponse, State, Step};
+use zr_http::{Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, percent_decode};
 
-use crate::config::{CORE_CAPABILITY, JmapConfig, MethodKind};
+use crate::config::{CORE_CAPABILITY, JmapConfig, JsonObject, MethodKind};
 use crate::error::{self, MethodError};
 use crate::json::{self, ARGUMENTS_CEILING, DEPTH_CEILING};
 use crate::reference::{self, Response};
@@ -25,6 +29,31 @@ pub const SESSION_PATH: &str = "/jmap/session";
 /// The path of the API endpoint: where requests are posted.
 pub const API_PATH: &str = "/jmap/api";
 
+/// Where blobs are uploaded: a `POST` to this path followed by the account
+/// id and a slash.
+pub const UPLOAD_PATH: &str = "/jmap/upload/";
+
+/// Where blobs are downloaded: a `GET` of this path followed by the account
+/// id, the blob id and a file name, with slashes between them.
+pub const DOWNLOAD_PATH: &str = "/jmap/download/";
+
+/// The path of the event source, which this binding does not serve: it is
+/// answered 501.
+pub const EVENT_SOURCE_PATH: &str = "/jmap/eventsource/";
+
+/// The name of the query that asks the application for a caller's accounts,
+/// when [`JmapConfig::session_per_caller`] is set.
+pub const SESSION_QUERY: &str = "jmap.session";
+
+/// The header field that carries the id a client gives a request.
+const REQUEST_ID: &str = "idempotency-key";
+
+/// The media type of bytes whose type nobody stated.
+const OCTETS: &str = "application/octet-stream";
+
+/// How long a client may keep what it downloaded: a blob never changes.
+const BLOB_CACHING: &str = "private, immutable, max-age=31536000";
+
 /// The method the binding answers by itself (RFC 8620 section 4).
 const ECHO: &str = "Core/echo";
 
@@ -37,12 +66,15 @@ const LEAST_DEPTH: usize = 4;
 /// How much of what the JSON parser says about a bad request is passed on.
 const FAULT_SHOWN: usize = 200;
 
-/// JMAP over HTTP (RFC 8620): the Session resource and the API endpoint.
+/// JMAP over HTTP (RFC 8620): the Session resource, the API endpoint, and
+/// the upload and download of blobs.
 ///
 /// `GET` on [`WELL_KNOWN_PATH`] or [`SESSION_PATH`] is answered with the
 /// Session object. `POST` on [`API_PATH`] carries a Request object: its
 /// method calls are made one after the other, each as one gateway message,
-/// and the answers come back together as one Response object.
+/// and the answers come back together as one Response object. A `POST`
+/// under [`UPLOAD_PATH`] stores its body as a blob, and a `GET` under
+/// [`DOWNLOAD_PATH`] loads one.
 ///
 /// The binding keeps nothing between requests and nothing per connection, so
 /// one value serves every connection.
@@ -50,6 +82,9 @@ const FAULT_SHOWN: usize = 200;
 pub struct JmapBinding {
     /// The Session object, as it is served.
     session: Bytes,
+    /// The Session object as members, when the application is asked for
+    /// each caller's accounts.
+    per_caller: Option<JsonObject>,
     /// The `state` of the Session object.
     state: String,
     /// The capabilities a request may name in `using`.
@@ -59,12 +94,15 @@ pub struct JmapBinding {
     max_size_request: usize,
     max_calls_in_request: usize,
     max_depth: usize,
+    max_size_upload: usize,
 }
 
 /// What an exchange remembers from one method call to the next.
 struct Exchange {
     /// The calls still to make, in order.
     calls: vec::IntoIter<Call>,
+    /// The place in the request of the next call: 0 for the first.
+    place: u64,
     /// The name and the id of the call the gateway has been handed.
     waiting: Option<(String, String)>,
     /// The responses so far, in order.
@@ -73,10 +111,30 @@ struct Exchange {
     created_ids: Option<Bytes>,
     /// The bearer token of the request.
     credential: Bytes,
-    /// Whether the request arrived as early data.
-    early: bool,
+    /// The id the client gave the request, if it gave one.
+    request_id: Option<Bytes>,
     /// What the result references of the request may still read, in bytes.
     budget: usize,
+}
+
+/// What a request other than one to the API endpoint waits for.
+enum Ask {
+    /// The caller's part of the Session object.
+    Session,
+    /// A blob to be stored for an upload.
+    Upload {
+        /// The account the URL names.
+        account: String,
+        /// The media type of the upload.
+        media_type: String,
+    },
+    /// A blob to be loaded for a download.
+    Download {
+        /// The media type the client asked for.
+        media_type: String,
+        /// The file name the URL names.
+        name: String,
+    },
 }
 
 impl Exchange {
@@ -99,30 +157,180 @@ impl JmapBinding {
     /// A binding with the given settings.
     pub fn new(config: JmapConfig) -> JmapBinding {
         let (session, state) = session::build(&config, API_PATH);
+        let per_caller = config
+            .session_per_caller
+            .then(|| match serde_json::from_str(&session) {
+                Ok(Value::Object(object)) => object,
+                _ => JsonObject::new(),
+            });
         let mut capabilities: BTreeSet<String> = config.capabilities.into_keys().collect();
         capabilities.insert(CORE_CAPABILITY.to_string());
         JmapBinding {
             session: Bytes::from(session),
+            per_caller,
             state,
             capabilities,
             methods: config.methods,
             max_size_request: config.max_size_request,
             max_calls_in_request: config.max_calls_in_request,
             max_depth: config.max_depth.clamp(LEAST_DEPTH, DEPTH_CEILING),
+            max_size_upload: usize::try_from(config.max_size_upload).unwrap_or(usize::MAX),
         }
     }
 
-    /// Answers a request for the Session resource.
-    fn session(&self, method: &str) -> HttpResponse {
-        match method {
-            "GET" | "HEAD" => HttpResponse::json(200, self.session.clone())
-                .header("cache-control", "no-cache, no-store, must-revalidate"),
-            _ => not_allowed("GET, HEAD"),
+    /// Starts on a request for the Session resource. Unless the application
+    /// is asked for each caller's accounts, it is answered at once.
+    fn session(&self, request: &HttpRequest) -> Step {
+        let method = request.method_str();
+        if method != "GET" && method != "HEAD" {
+            return Step::Respond(not_allowed("GET, HEAD"));
+        }
+        if self.per_caller.is_none() {
+            return Step::Respond(session_response(self.session.clone()));
+        }
+        let credential = bearer_token(&request.headers);
+        if credential.is_empty() {
+            let detail = "The Session resource is served only with a bearer token.";
+            return Step::Respond(unauthorized(detail));
+        }
+        let mut message = Message::new(Kind::Query, 0);
+        message.name = Bytes::from_static(SESSION_QUERY.as_bytes());
+        message.payload = Bytes::from_static(b"{}");
+        message.credential = credential;
+        message.early = request.early;
+        Step::Submit {
+            message,
+            state: Box::new(Ask::Session),
+        }
+    }
+
+    /// The Session object for a caller, from the application's answer to
+    /// [`SESSION_QUERY`].
+    fn caller_session(&self, reply: Reply) -> HttpResponse {
+        let Some(base) = &self.per_caller else {
+            return lost();
+        };
+        match reply {
+            Reply::Answer { body, .. } => match caller_part(&body) {
+                Some(part) => {
+                    let mut session = base.clone();
+                    session.extend(part);
+                    session_response(Bytes::from(Value::Object(session).to_string()))
+                }
+                None => {
+                    let detail = "The application described the caller's accounts with \
+                                  something other than a JSON object of accounts, \
+                                  primaryAccounts and username.";
+                    error::problem(500, error::PLAIN, detail)
+                }
+            },
+            Reply::Rejected { body } => {
+                let text = String::from_utf8_lossy(&body);
+                error::problem(403, error::PLAIN, json::clip(&text, FAULT_SHOWN))
+            }
+            _ => {
+                let detail = "The application gave a reply that is no answer to a query.";
+                error::problem(500, error::PLAIN, detail)
+            }
+        }
+    }
+
+    /// Starts on an upload: the body is stored as a blob.
+    fn upload(&self, request: HttpRequest) -> Step {
+        let Some(account) = upload_account(request.path_str()) else {
+            return not_found();
+        };
+        if request.method_str() != "POST" {
+            return Step::Respond(not_allowed("POST"));
+        }
+        if request.body.len() > self.max_size_upload {
+            let detail = "The upload is larger than the server is willing to store.";
+            return Step::Respond(error::over_limit("maxSizeUpload", detail));
+        }
+        let media_type = request.headers.get("content-type");
+        let media_type = media_type.and_then(|value| media_type_of(value));
+        let ask = Ask::Upload {
+            account,
+            media_type: media_type.unwrap_or(OCTETS).to_string(),
+        };
+        Step::StoreBlob {
+            credential: bearer_token(&request.headers),
+            data: request.body,
+            state: Box::new(ask),
+        }
+    }
+
+    /// Starts on a download: the blob the URL names is loaded.
+    fn download(&self, request: &HttpRequest) -> Step {
+        let Some((blob, name)) = download_target(request.path_str()) else {
+            return not_found();
+        };
+        let method = request.method_str();
+        if method != "GET" && method != "HEAD" {
+            return Step::Respond(not_allowed("GET, HEAD"));
+        }
+        let accept = request.query_param("accept");
+        let media_type = accept.as_deref().and_then(media_type_of);
+        let ask = Ask::Download {
+            media_type: media_type.unwrap_or(OCTETS).to_string(),
+            name,
+        };
+        Step::LoadBlob {
+            blob,
+            credential: bearer_token(&request.headers),
+            state: Box::new(ask),
+        }
+    }
+
+    /// Ends a request that waited for something other than a method call.
+    fn finish(&self, ask: Ask, reply: Reply) -> HttpResponse {
+        if let Reply::Refused(refusal) = &reply {
+            return refused(refusal);
+        }
+        match (ask, reply) {
+            (Ask::Session, reply) => self.caller_session(reply),
+            (
+                Ask::Upload {
+                    account,
+                    media_type,
+                },
+                Reply::BlobStored { blob },
+            ) => {
+                let mut body = Vec::with_capacity(160 + account.len() + media_type.len());
+                body.extend_from_slice(b"{\"accountId\":");
+                json::quote(&mut body, &account);
+                body.extend_from_slice(b",\"blobId\":");
+                json::quote(&mut body, &blob_id(&blob));
+                body.extend_from_slice(b",\"type\":");
+                json::quote(&mut body, &media_type);
+                body.extend_from_slice(b",\"size\":");
+                body.extend_from_slice(blob.len.to_string().as_bytes());
+                body.push(b'}');
+                HttpResponse::json(201, body)
+            }
+            (Ask::Download { media_type, name }, Reply::Blob { body, .. }) => {
+                HttpResponse::new(200)
+                    .header("content-type", media_type)
+                    .header("content-disposition", disposition(&name))
+                    .header("cache-control", BLOB_CACHING)
+                    .body(body)
+            }
+            _ => {
+                let detail = "The server gave a reply that does not answer the request.";
+                error::problem(500, error::PLAIN, detail)
+            }
         }
     }
 
     /// Starts on a request to the API endpoint.
     fn api(&self, http: HttpRequest) -> Step {
+        if http.early {
+            // A request may hold commands, and which of them could be sent
+            // again safely is not known before it is read: none is made.
+            let detail = "The request arrived as early data. Send it again once the \
+                          handshake is complete.";
+            return Step::Respond(error::problem(425, error::PLAIN, detail));
+        }
         let body = &http.body;
         if body.len() > self.max_size_request {
             let detail = "The request is larger than the server is willing to process.";
@@ -166,10 +374,11 @@ impl JmapBinding {
         let exchange = Exchange {
             responses: Vec::with_capacity(request.calls.len()),
             calls: request.calls.into_iter(),
+            place: 0,
             waiting: None,
             created_ids: request.created_ids,
             credential: bearer_token(&http.headers),
-            early: http.early,
+            request_id: request_id(&http.headers),
             budget: self.max_size_request,
         };
         self.run(Box::new(exchange))
@@ -178,6 +387,8 @@ impl JmapBinding {
     /// Makes the calls that are left, up to the first that needs the gateway.
     fn run(&self, mut exchange: Box<Exchange>) -> Step {
         while let Some(call) = exchange.calls.next() {
+            let place = exchange.place;
+            exchange.place += 1;
             let resolved =
                 reference::resolve(&call.arguments, &exchange.responses, &mut exchange.budget);
             let arguments = match resolved {
@@ -201,12 +412,17 @@ impl JmapBinding {
                 exchange.fail(call.id, &error);
                 continue;
             };
-            let mut message = Message::new(self.kind_of(&call.name), 0);
+            let kind = self.kind_of(&call.name);
+            let mut message = Message::new(kind, 0);
             message.name = Bytes::copy_from_slice(call.name.as_bytes());
             message.key = account;
             message.payload = arguments;
             message.credential = exchange.credential.clone();
-            message.early = exchange.early;
+            if kind == Kind::Command
+                && let Some(id) = &exchange.request_id
+            {
+                message.idem = Some(idem_key(id, place));
+            }
             exchange.waiting = Some((call.name, call.id));
             return Step::Submit {
                 message,
@@ -268,49 +484,232 @@ impl JmapBinding {
 
 impl HttpBinding for JmapBinding {
     fn matches(&self, head: &HttpRequest) -> bool {
-        matches!(head.path_str(), WELL_KNOWN_PATH | SESSION_PATH | API_PATH)
+        let path = head.path_str();
+        matches!(
+            path,
+            WELL_KNOWN_PATH | SESSION_PATH | API_PATH | EVENT_SOURCE_PATH
+        ) || path.starts_with(UPLOAD_PATH)
+            || path.starts_with(DOWNLOAD_PATH)
     }
 
     fn body_limit(&self, head: &HttpRequest) -> Option<usize> {
-        match head.path_str() {
+        let path = head.path_str();
+        match path {
             API_PATH => Some(self.max_size_request),
-            WELL_KNOWN_PATH | SESSION_PATH => Some(0),
+            WELL_KNOWN_PATH | SESSION_PATH | EVENT_SOURCE_PATH => Some(0),
+            _ if path.starts_with(UPLOAD_PATH) => Some(self.max_size_upload),
+            _ if path.starts_with(DOWNLOAD_PATH) => Some(0),
             _ => None,
         }
     }
 
     fn start(&self, request: HttpRequest, _conn: &ConnInfo) -> Step {
-        match request.path_str() {
-            WELL_KNOWN_PATH | SESSION_PATH => Step::Respond(self.session(request.method_str())),
+        let path = request.path_str();
+        match path {
+            WELL_KNOWN_PATH | SESSION_PATH => self.session(&request),
             API_PATH if request.method_str() == "POST" => self.api(request),
             API_PATH => Step::Respond(not_allowed("POST")),
-            _ => {
-                let detail = "There is no JMAP resource at this path.";
-                Step::Respond(error::problem(404, error::PLAIN, detail))
+            EVENT_SOURCE_PATH => {
+                let detail = "This server has no event source. Changes are found with the \
+                              /changes methods.";
+                Step::Respond(error::problem(501, error::PLAIN, detail))
             }
+            _ if path.starts_with(UPLOAD_PATH) => self.upload(request),
+            _ if path.starts_with(DOWNLOAD_PATH) => self.download(&request),
+            _ => not_found(),
         }
     }
 
     fn resume(&self, state: State, reply: Reply) -> Step {
-        let lost = || {
-            let detail = "The server lost track of the request.";
-            Step::Respond(error::problem(500, error::PLAIN, detail))
+        let state = match state.downcast::<Exchange>() {
+            Ok(mut exchange) => {
+                let Some((name, id)) = exchange.waiting.take() else {
+                    return Step::Respond(lost());
+                };
+                exchange.responses.push(method_response(name, id, reply));
+                return self.run(exchange);
+            }
+            Err(state) => state,
         };
-        let Ok(mut exchange) = state.downcast::<Exchange>() else {
-            return lost();
-        };
-        let Some((name, id)) = exchange.waiting.take() else {
-            return lost();
-        };
-        exchange.responses.push(method_response(name, id, reply));
-        self.run(exchange)
+        match state.downcast::<Ask>() {
+            Ok(ask) => Step::Respond(self.finish(*ask, reply)),
+            Err(_) => Step::Respond(lost()),
+        }
     }
+}
+
+/// The answer to a request the binding lost track of.
+fn lost() -> HttpResponse {
+    let detail = "The server lost track of the request.";
+    error::problem(500, error::PLAIN, detail)
+}
+
+/// The answer to a request for a path where the binding has nothing.
+fn not_found() -> Step {
+    let detail = "There is no JMAP resource at this path.";
+    Step::Respond(error::problem(404, error::PLAIN, detail))
 }
 
 /// The answer to a request with a method the resource does not have.
 fn not_allowed(allow: &'static str) -> HttpResponse {
     let detail = "The resource does not have this method.";
     error::problem(405, error::PLAIN, detail).header("allow", allow)
+}
+
+/// The answer to a request without a credential where one is needed.
+fn unauthorized(detail: &str) -> HttpResponse {
+    error::problem(401, error::PLAIN, detail).header("www-authenticate", "Bearer")
+}
+
+/// The answer to a request that the gateway refused.
+fn refused(refusal: &Refusal) -> HttpResponse {
+    let status = error::refusal_status(refusal.code);
+    if status == 401 {
+        return unauthorized(&refusal.detail);
+    }
+    let response = error::problem(status, error::PLAIN, &refusal.detail);
+    match refusal.retry_after_ms {
+        0 => response,
+        ms => response.header("retry-after", ms.div_ceil(1000).to_string()),
+    }
+}
+
+/// The Session object as it is served.
+fn session_response(body: Bytes) -> HttpResponse {
+    HttpResponse::json(200, body).header("cache-control", "no-cache, no-store, must-revalidate")
+}
+
+/// The members of the application's answer to [`SESSION_QUERY`] that take
+/// the place of those the settings give: `accounts`, an object of objects;
+/// `primaryAccounts`, an object of strings; and `username`, a string. Other
+/// members are not used. `None` if the answer is not a JSON object or one of
+/// the three has another type.
+fn caller_part(body: &[u8]) -> Option<JsonObject> {
+    let Ok(Value::Object(answer)) = serde_json::from_slice(body) else {
+        return None;
+    };
+    let mut part = JsonObject::new();
+    for (name, value) in answer {
+        let fits = match name.as_str() {
+            "accounts" => value
+                .as_object()
+                .is_some_and(|accounts| accounts.values().all(Value::is_object)),
+            "primaryAccounts" => value
+                .as_object()
+                .is_some_and(|primary| primary.values().all(Value::is_string)),
+            "username" => value.is_string(),
+            _ => continue,
+        };
+        if !fits {
+            return None;
+        }
+        part.insert(name, value);
+    }
+    Some(part)
+}
+
+/// The id a client gave a request in the `idempotency-key` header field,
+/// without the space around it. `None` if there is none or it is empty.
+fn request_id(headers: &Headers) -> Option<Bytes> {
+    let value = headers.get(REQUEST_ID)?;
+    let id = value.trim_ascii();
+    (!id.is_empty()).then(|| value.slice_ref(id))
+}
+
+/// The idempotency key of the call at `place` in a request with the id
+/// `id`. Each call of a request has its own, and the same request sent
+/// again gives its calls the same keys.
+fn idem_key(id: &[u8], place: u64) -> IdemKey {
+    let mut input = Vec::with_capacity(9 + id.len());
+    input.push(3);
+    input.extend_from_slice(&place.to_be_bytes());
+    input.extend_from_slice(id);
+    let high = hash64(&input);
+    input[0] = 4;
+    let low = hash64(&input);
+    IdemKey((u128::from(high) << 64) | u128::from(low))
+}
+
+/// The account of an upload URL: what follows [`UPLOAD_PATH`], without one
+/// slash at its end, percent-decoded. `None` if it is empty, holds a slash
+/// or is not UTF-8.
+fn upload_account(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(UPLOAD_PATH)?;
+    let segment = rest.strip_suffix('/').unwrap_or(rest);
+    if segment.is_empty() || segment.contains('/') {
+        return None;
+    }
+    let account = String::from_utf8(percent_decode(segment.as_bytes(), false).into_owned()).ok()?;
+    (!account.is_empty()).then_some(account)
+}
+
+/// The blob and the file name of a download URL: an account, a blob id and
+/// a name after [`DOWNLOAD_PATH`]. `None` if there are not three parts, the
+/// account is empty, or the blob id is not one this binding writes.
+fn download_target(path: &str) -> Option<(BlobRef, String)> {
+    let rest = path.strip_prefix(DOWNLOAD_PATH)?;
+    let mut parts = rest.split('/');
+    let (account, id, name) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || account.is_empty() {
+        return None;
+    }
+    let blob = parse_blob_id(id.as_bytes())?;
+    let name = String::from_utf8_lossy(&percent_decode(name.as_bytes(), false)).into_owned();
+    Some((blob, name))
+}
+
+/// The id of a blob, as uploads report it and download URLs carry it: the
+/// 64 hex digits of its hash, a hyphen and its length.
+fn blob_id(blob: &BlobRef) -> String {
+    format!("{}-{}", blob.hex(), blob.len)
+}
+
+/// Reads a blob id written by [`blob_id`].
+fn parse_blob_id(id: &[u8]) -> Option<BlobRef> {
+    if id.len() < 66 || id.len() > 85 || id[64] != b'-' {
+        return None;
+    }
+    let digits = &id[65..];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let len = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    BlobRef::from_hex(std::str::from_utf8(&id[..64]).ok()?, len)
+}
+
+/// A media type that may be written in a header field as it is: printable
+/// ASCII with a slash before any parameter, at most 255 bytes.
+fn media_type_of(value: &[u8]) -> Option<&str> {
+    let value = value.trim_ascii();
+    let printable = value.iter().all(|&byte| (b' '..=b'~').contains(&byte));
+    if value.is_empty() || value.len() > 255 || !printable {
+        return None;
+    }
+    let text = std::str::from_utf8(value).ok()?;
+    let essence = text.split(';').next().unwrap_or_default().trim();
+    let (kind, subtype) = essence.split_once('/')?;
+    let token = |part: &str| !part.is_empty() && !part.contains([' ', '/']);
+    (token(kind) && token(subtype)).then_some(text)
+}
+
+/// The `content-disposition` of a download named `name`: an attachment,
+/// with the name in the form of RFC 8187.
+fn disposition(name: &str) -> String {
+    let mut out = String::from("attachment");
+    if name.is_empty() {
+        return out;
+    }
+    out.push_str("; filename*=UTF-8''");
+    for &byte in name.as_bytes() {
+        let plain = byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte);
+        if plain {
+            out.push(char::from(byte));
+        } else {
+            // Writing to a String does not fail.
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Whether the request says that its body is JSON, or does not say what it
@@ -431,6 +830,127 @@ mod tests {
         assert_eq!(&token("Bearertoken")[..], b"");
         assert_eq!(&token("")[..], b"");
         assert_eq!(&bearer_token(&Headers::new())[..], b"");
+    }
+
+    #[test]
+    fn request_ids() {
+        let id = |value: &'static str| request_id(&headers("idempotency-key", value));
+        assert_eq!(id("abc").as_deref(), Some(&b"abc"[..]));
+        assert_eq!(id("  a b \t").as_deref(), Some(&b"a b"[..]));
+        assert_eq!(id(""), None);
+        assert_eq!(id(" \t "), None);
+        assert_eq!(request_id(&Headers::new()), None);
+        // Each place has its own key, and so has each id.
+        let keys: BTreeSet<u128> = (0..64u64)
+            .flat_map(|place| [idem_key(b"a", place).0, idem_key(b"b", place).0])
+            .collect();
+        assert_eq!(keys.len(), 128);
+        assert_eq!(idem_key(b"a", 3), idem_key(b"a", 3));
+    }
+
+    #[test]
+    fn blob_ids() {
+        let hex = "0123456789abcdef".repeat(4);
+        let blob = parse_blob_id(format!("{hex}-0").as_bytes()).unwrap();
+        assert_eq!((blob.hex(), blob.len), (hex.clone(), 0));
+        let most = parse_blob_id(format!("{hex}-18446744073709551615").as_bytes()).unwrap();
+        assert_eq!(most.len, u64::MAX);
+        assert_eq!(parse_blob_id(blob_id(&most).as_bytes()), Some(most));
+        for id in [
+            String::new(),
+            hex.clone(),
+            format!("{hex}-"),
+            format!("{hex}-x"),
+            format!("{hex}--1"),
+            format!("{hex}-+1"),
+            format!("{hex}-1 "),
+            format!("{hex}-18446744073709551616"),
+            format!("{hex}-123456789012345678901"),
+            format!("{hex}:12"),
+            format!("{}-12", &hex[1..]),
+            format!("{hex}0-12"),
+            format!("{}g-12", &hex[1..]),
+        ] {
+            assert_eq!(parse_blob_id(id.as_bytes()), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn upload_and_download_urls() {
+        assert_eq!(upload_account("/jmap/upload/A1/").as_deref(), Some("A1"));
+        assert_eq!(upload_account("/jmap/upload/A1").as_deref(), Some("A1"));
+        assert_eq!(
+            upload_account("/jmap/upload/a%20b/").as_deref(),
+            Some("a b")
+        );
+        for path in [
+            "/jmap/upload/",
+            "/jmap/upload//",
+            "/jmap/upload/A1//",
+            "/jmap/upload/A1/x",
+            "/jmap/upload/%ff/",
+            "/jmap/upload/%00/x",
+            "/jmap/uploadA1/",
+        ] {
+            assert_eq!(upload_account(path), None, "{path}");
+        }
+        let hex = "ab".repeat(32);
+        let (blob, name) =
+            download_target(&format!("/jmap/download/A1/{hex}-3/a%2Fb.txt")).unwrap();
+        assert_eq!((blob.hex(), blob.len), (hex.clone(), 3));
+        assert_eq!(name, "a/b.txt");
+        let (_, name) = download_target(&format!("/jmap/download/A1/{hex}-3/")).unwrap();
+        assert_eq!(name, "");
+        for path in [
+            format!("/jmap/download//{hex}-3/n"),
+            format!("/jmap/download/A1/{hex}-3"),
+            format!("/jmap/download/A1/{hex}-3/n/m"),
+            format!("/jmap/download/A1/{hex}/n"),
+            "/jmap/download/".to_string(),
+        ] {
+            assert!(download_target(&path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn media_types() {
+        let media = |value: &'static str| media_type_of(value.as_bytes());
+        assert_eq!(media("image/png"), Some("image/png"));
+        assert_eq!(
+            media(" text/plain; charset=utf-8 "),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            media("application/vnd.a+json"),
+            Some("application/vnd.a+json")
+        );
+        for value in [
+            "",
+            "png",
+            "/png",
+            "image/",
+            "image/png/x",
+            "ima ge/png",
+            "text/plain\r\nx-evil: 1",
+            "text/plain\u{e9}",
+            "; image/png",
+        ] {
+            assert_eq!(media(value), None, "{value:?}");
+        }
+        assert_eq!(media_type_of(&[b'a'; 300]), None);
+    }
+
+    #[test]
+    fn dispositions() {
+        assert_eq!(disposition(""), "attachment");
+        assert_eq!(
+            disposition("the report.pdf"),
+            "attachment; filename*=UTF-8''the%20report.pdf"
+        );
+        assert_eq!(
+            disposition("\"x\";\r\n\u{e9}.txt"),
+            "attachment; filename*=UTF-8''%22x%22%3B%0D%0A%C3%A9.txt"
+        );
     }
 
     #[test]

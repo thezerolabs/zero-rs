@@ -7,8 +7,8 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 use support::*;
 use zero_rs_jmap::{
-    API_PATH, Account, CORE_CAPABILITY, JmapBinding, JmapConfig, JsonObject, MethodKind,
-    SESSION_PATH, WELL_KNOWN_PATH,
+    API_PATH, Account, CORE_CAPABILITY, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, JsonObject,
+    MethodKind, SESSION_PATH, WELL_KNOWN_PATH,
 };
 use zr_core::RefusalCode;
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
@@ -202,9 +202,19 @@ fn the_api_endpoint_takes_post_only() {
 }
 
 #[test]
-fn the_binding_takes_its_three_paths_and_no_others() {
+fn the_binding_takes_its_paths_and_no_others() {
     let binding = binding();
-    for path in [WELL_KNOWN_PATH, SESSION_PATH, API_PATH] {
+    for path in [
+        WELL_KNOWN_PATH,
+        SESSION_PATH,
+        API_PATH,
+        EVENT_SOURCE_PATH,
+        "/jmap/upload/A1/",
+        "/jmap/upload/x",
+        "/jmap/upload/",
+        "/jmap/download/A1/b1/name",
+        "/jmap/download/",
+    ] {
         for method in ["GET", "POST", "HEAD", "DELETE", "OPTIONS"] {
             assert!(binding.matches(&request(method, path)), "{method} {path}");
         }
@@ -226,9 +236,11 @@ fn the_binding_takes_its_three_paths_and_no_others() {
         "/.well-known/JMAP",
         "/x/jmap/api",
         "jmap/api",
-        "/jmap/download/A1/b1/name",
-        "/jmap/upload/A1/",
-        "/jmap/eventsource/",
+        "/jmap/download",
+        "/jmap/upload",
+        "/jmap/eventsource",
+        "/jmap/eventsource/x",
+        "/x/jmap/upload/A1/",
         "/jmap%2Fapi",
     ] {
         assert!(!binding.matches(&request("GET", path)), "{path}");
@@ -253,12 +265,31 @@ fn the_body_limit_is_the_size_limit_of_a_request() {
         Some(0)
     );
     assert_eq!(binding.body_limit(&request("POST", "/elsewhere")), None);
+    // An upload may be as large as maxSizeUpload; the other paths take no
+    // body.
+    assert_eq!(
+        binding.body_limit(&request("POST", "/jmap/upload/A1/")),
+        Some(50_000_000)
+    );
+    assert_eq!(
+        binding.body_limit(&request("GET", "/jmap/download/A1/b/n")),
+        Some(0)
+    );
+    assert_eq!(
+        binding.body_limit(&request("GET", EVENT_SOURCE_PATH)),
+        Some(0)
+    );
 
     let small = JmapBinding::new(JmapConfig {
         max_size_request: 1234,
+        max_size_upload: 99,
         ..JmapConfig::default()
     });
     assert_eq!(small.body_limit(&request("POST", API_PATH)), Some(1234));
+    assert_eq!(
+        small.body_limit(&request("POST", "/jmap/upload/A1/")),
+        Some(99)
+    );
 }
 
 // The envelope.
@@ -625,27 +656,15 @@ fn the_bearer_token_is_the_credential_of_every_call() {
 }
 
 #[test]
-fn a_request_in_early_data_marks_its_messages() {
+fn a_request_in_early_data_makes_no_call() {
     let mut request =
         calls(r#"[["Foo/get",{"accountId":"A1"},"a"],["Foo/set",{"accountId":"A1"},"b"]]"#);
     request.early = true;
-    let outcome = exchange(&binding(), request, |message| {
-        assert!(message.early);
-        match message.kind {
-            Kind::Query => answered("{}"),
-            // What may not be repeated is not done on early data.
-            _ => refused(RefusalCode::TooEarly, "early data"),
-        }
-    });
-    let responses = outcome.responses();
-    assert_eq!(responses[0], json!(["Foo/get", {}, "a"]));
-    assert_eq!(
-        error_of(&responses[1]),
-        (
-            "serverUnavailable".to_string(),
-            Some("early data".to_string())
-        )
-    );
+    // Nothing reaches the gateway: the request as a whole waits for the
+    // handshake.
+    let response = respond(&binding(), request);
+    assert_eq!(response.status, 425);
+    assert_eq!(problem(&response)["type"], "about:blank");
 }
 
 // One call at a time.

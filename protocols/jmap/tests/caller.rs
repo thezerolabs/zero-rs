@@ -1,0 +1,211 @@
+//! The Session object made for each caller: served only with a bearer token,
+//! with the accounts the application gives the caller.
+
+mod support;
+
+use serde_json::{Value, json};
+use support::*;
+use zero_rs_jmap::{JmapBinding, JmapConfig, SESSION_PATH, SESSION_QUERY, WELL_KNOWN_PATH};
+use zr_core::{Refusal, RefusalCode};
+use zr_gateway::{Kind, Reply};
+use zr_http::HttpRequest;
+
+/// The server under test, which asks the application for each caller's
+/// accounts.
+fn per_caller() -> JmapBinding {
+    JmapBinding::new(JmapConfig {
+        session_per_caller: true,
+        username: "nobody".to_string(),
+        ..config()
+    })
+}
+
+/// A request for the Session resource with a bearer token.
+fn with_token(method: &str, path: &str, token: &str) -> HttpRequest {
+    let mut request = request(method, path);
+    request
+        .headers
+        .push("authorization", format!("Bearer {token}"));
+    request
+}
+
+/// The accounts of one caller, as an application gives them.
+fn ada() -> Value {
+    json!({
+        "accounts": {
+            "A7": {
+                "name": "ada@example.com",
+                "isPersonal": true,
+                "isReadOnly": false,
+                "accountCapabilities": {MAIL: {}},
+            },
+        },
+        "primaryAccounts": {MAIL: "A7"},
+        "username": "ada@example.com",
+    })
+}
+
+#[test]
+fn by_default_the_session_is_served_to_anyone() {
+    let response = respond(&binding(), request("GET", SESSION_PATH));
+    assert_eq!(response.status, 200);
+    assert!(json(&response)["apiUrl"].is_string());
+}
+
+#[test]
+fn a_caller_without_a_token_is_asked_for_one() {
+    let binding = per_caller();
+    for path in [WELL_KNOWN_PATH, SESSION_PATH] {
+        for method in ["GET", "HEAD"] {
+            let mut requests = vec![request(method, path)];
+            let mut basic = request(method, path);
+            basic.headers.push("authorization", "Basic dXNlcjpwYXNz");
+            requests.push(basic);
+            requests.push(with_token(method, path, ""));
+            for request in requests {
+                // Nothing reaches the gateway.
+                let response = respond(&binding, request);
+                assert_eq!(response.status, 401);
+                assert_eq!(response.headers.get_str("www-authenticate"), Some("Bearer"));
+                problem(&response);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_caller_with_a_token_gets_the_accounts_the_application_gives_it() {
+    let outcome = exchange(
+        &per_caller(),
+        with_token("GET", SESSION_PATH, "t0ken"),
+        |_| answered(ada().to_string()),
+    );
+    assert_eq!(outcome.messages.len(), 1);
+    let asked = &outcome.messages[0];
+    assert_eq!(asked.kind, Kind::Query);
+    assert_eq!(asked.name_str(), SESSION_QUERY);
+    assert_eq!(&asked.credential[..], b"t0ken");
+    // The token is the credential and nothing else: it is not the key.
+    assert!(asked.key.is_empty());
+    assert_eq!(&asked.payload[..], b"{}");
+    assert_eq!(asked.idem, None);
+
+    let response = &outcome.response;
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.headers.get_str("cache-control"),
+        Some("no-cache, no-store, must-revalidate")
+    );
+    let session = json(response);
+    let ada = ada();
+    assert_eq!(session["accounts"], ada["accounts"]);
+    assert_eq!(session["primaryAccounts"], ada["primaryAccounts"]);
+    assert_eq!(session["username"], "ada@example.com");
+    // The rest is the server's.
+    let everyone = json(&respond(&binding(), request("GET", SESSION_PATH)));
+    for name in [
+        "capabilities",
+        "apiUrl",
+        "downloadUrl",
+        "uploadUrl",
+        "eventSourceUrl",
+        "state",
+    ] {
+        assert_eq!(session[name], everyone[name], "{name}");
+    }
+    assert_eq!(session["state"], STATE);
+}
+
+#[test]
+fn what_the_application_leaves_out_is_what_the_settings_say() {
+    let binding = per_caller();
+    let outcome = exchange(&binding, with_token("GET", SESSION_PATH, "t"), |_| {
+        answered(r#"{"username":"ada"}"#)
+    });
+    let session = outcome.json();
+    assert_eq!(session["username"], "ada");
+    assert_eq!(session["accounts"], json!({}));
+    assert_eq!(session["primaryAccounts"], json!({}));
+}
+
+#[test]
+fn the_application_cannot_change_the_rest_of_the_session() {
+    let binding = per_caller();
+    let answer = json!({
+        "username": "ada",
+        "apiUrl": "https://elsewhere.example/api",
+        "state": "mine",
+        "capabilities": {},
+    });
+    let outcome = exchange(&binding, with_token("GET", SESSION_PATH, "t"), |_| {
+        answered(answer.to_string())
+    });
+    let session = outcome.json();
+    assert_eq!(session["username"], "ada");
+    assert_eq!(session["apiUrl"], "/jmap/api");
+    assert_eq!(session["state"], STATE);
+    assert!(session["capabilities"][CORE].is_object());
+}
+
+#[test]
+fn an_answer_of_the_wrong_shape_is_a_failure_of_the_server() {
+    let binding = per_caller();
+    for answer in [
+        "",
+        "[]",
+        "null",
+        r#"{"username":5}"#,
+        r#"{"accounts":[]}"#,
+        r#"{"accounts":{"A1":"ada"}}"#,
+        r#"{"primaryAccounts":{"urn:x":7}}"#,
+        r#"{"primaryAccounts":"A1"}"#,
+        "{",
+    ] {
+        let outcome = exchange(&binding, with_token("GET", SESSION_PATH, "t"), |_| {
+            answered(answer)
+        });
+        assert_eq!(outcome.response.status, 500, "{answer}");
+        problem(&outcome.response);
+    }
+}
+
+#[test]
+fn a_refused_or_rejected_caller_gets_an_http_error() {
+    let binding = per_caller();
+    for (reply, status) in [
+        (refused(RefusalCode::Unauthorized, "no"), 401),
+        (refused(RefusalCode::Forbidden, "no"), 403),
+        (refused(RefusalCode::TooEarly, "no"), 425),
+        (refused(RefusalCode::RateLimited, "no"), 429),
+        (refused(RefusalCode::Overloaded, "no"), 503),
+        (refused(RefusalCode::NotLeader, "no"), 503),
+        (refused(RefusalCode::Internal, "no"), 500),
+        (rejected("no"), 403),
+    ] {
+        let outcome = exchange(&binding, with_token("GET", SESSION_PATH, "t"), |_| {
+            reply.clone()
+        });
+        let response = &outcome.response;
+        assert_eq!(response.status, status, "{reply:?}");
+        assert_eq!(problem(response)["detail"], "no");
+        let challenge = response.headers.get_str("www-authenticate");
+        assert_eq!(challenge.is_some(), status == 401, "{reply:?}");
+    }
+    // A wait that the gateway asks for is passed on.
+    let mut busy = Refusal::new(RefusalCode::Overloaded, "busy");
+    busy.retry_after_ms = 1500;
+    let outcome = exchange(&binding, with_token("GET", SESSION_PATH, "t"), |_| {
+        Reply::Refused(busy.clone())
+    });
+    assert_eq!(outcome.response.headers.get_str("retry-after"), Some("2"));
+}
+
+#[test]
+fn only_get_and_head_ask_the_application() {
+    let binding = per_caller();
+    for method in ["POST", "PUT", "DELETE"] {
+        let response = respond(&binding, with_token(method, SESSION_PATH, "t"));
+        assert_eq!(response.status, 405);
+        assert_eq!(response.headers.get_str("allow"), Some("GET, HEAD"));
+    }
+}

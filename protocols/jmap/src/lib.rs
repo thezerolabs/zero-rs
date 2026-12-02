@@ -4,14 +4,19 @@
 //! [`JmapBinding`] serves the two resources every JMAP server has: the
 //! Session resource, which tells a client what the server can do and where,
 //! and the API endpoint, to which a client posts a batch of method calls.
-//! What the methods are and what they mean is up to the application behind
-//! the gateway. The binding knows the envelope, and the one method the core
-//! specification defines, `Core/echo`.
+//! It also serves the upload and the download of blobs (RFC 8620 section
+//! 6) through the blob store of the gateway. What the methods are and what
+//! they mean is up to the application behind the gateway. The binding knows
+//! the envelope, and the one method the core specification defines,
+//! `Core/echo`.
 //!
 //! | Request | What it gets |
 //! |---|---|
-//! | `GET /.well-known/jmap`, `GET /jmap/session` | the Session object, made from [`JmapConfig`] |
+//! | `GET /.well-known/jmap`, `GET /jmap/session` | the Session object, made from [`JmapConfig`], and with [`JmapConfig::session_per_caller`] from the application's answer to the query [`SESSION_QUERY`] |
 //! | `POST /jmap/api` with a Request object | a Response object: one gateway message per method call, in order |
+//! | `POST /jmap/upload/{accountId}/` | the body stored as a blob; 201 with `accountId`, `blobId`, `type` and `size` |
+//! | `GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}` | the blob, as an attachment of the type asked for |
+//! | `/jmap/eventsource/` | 501: the binding has no event source |
 //!
 //! | Of a method call | In the gateway message |
 //! |---|---|
@@ -20,6 +25,7 @@
 //! | the arguments | the payload, as JSON text |
 //! | a name ending in `/get`, `/query`, `/changes` or `/queryChanges` | a query, and any other name a command, unless [`JmapConfig::methods`] says otherwise |
 //! | the bearer token of the HTTP request | the credential |
+//! | for a command, the `idempotency-key` header field of the HTTP request and the call's place in the request | the idempotency key |
 //!
 //! | Reply | Method response |
 //! |---|---|
@@ -64,13 +70,38 @@
 //!
 //! # Choices worth knowing
 //!
-//! * The Session object is the same for everyone and is served without a
-//!   credential. Only what [`JmapConfig`] holds is in it.
+//! * By default the Session object is the same for everyone and is served
+//!   without a credential: only what [`JmapConfig`] holds is in it. With
+//!   [`JmapConfig::session_per_caller`] it is served only with a bearer
+//!   token, and the application, which sees the caller's principal, says
+//!   which accounts it shows. Its `state` is the server's either way.
+//! * A request that arrives as TLS early data is answered 425 as a whole,
+//!   before any of it is read: which of its calls could be repeated safely
+//!   is not known until it is.
+//! * A client that may send a request again, after a lost connection, gives
+//!   it an id in the `idempotency-key` header field. Each command of the
+//!   request then gets an idempotency key made from the id and the call's
+//!   place in the request, so that the engine carries out a command sent
+//!   again only once and answers it as it did the first time. Queries and
+//!   `Core/echo` get none. A request without the field gets no keys, as
+//!   before. The keys are a hash of the id that anyone can compute, so a
+//!   client that knows another's id could make a key collide with one of
+//!   its keys; the id should be random.
 //! * Of the limits in the Session object, the binding enforces
-//!   `maxSizeRequest` and `maxCallsInRequest`. The others are announced for
-//!   the application and the server around it to keep.
-//! * The download, upload and event source URLs are announced only. This
-//!   crate serves none of them.
+//!   `maxSizeRequest`, `maxCallsInRequest` and `maxSizeUpload`. The others
+//!   are announced for the application and the server around it to keep.
+//! * An upload is held in memory whole until it is stored. A blob id is the
+//!   hash of the blob and its length, as the blob store names it; blobs are
+//!   not kept apart by account, and the account in an upload or a download
+//!   URL is not checked against the blob. Whether a caller may store or
+//!   load a blob is for the gateway to say, from the credential.
+//! * The upload and download URLs of the Session object are served where
+//!   the default templates put them. A template that points elsewhere is
+//!   for the server there to answer.
+//! * The event source is answered 501. The events the HTTP layer streams
+//!   are not the `state` events of JMAP, so a client is told plainly that
+//!   there are none rather than given a stream it cannot read; it finds
+//!   changes with the `/changes` methods.
 //! * Because the binding reports `maxSizeRequest` as its body limit, an HTTP
 //!   layer that honours body limits answers a longer body with 413 before
 //!   the binding sees it. The `limit` problem is what a longer body gets
@@ -112,5 +143,8 @@ mod reference;
 mod request;
 mod session;
 
-pub use binding::{API_PATH, JmapBinding, SESSION_PATH, WELL_KNOWN_PATH};
+pub use binding::{
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, SESSION_PATH, SESSION_QUERY,
+    UPLOAD_PATH, WELL_KNOWN_PATH,
+};
 pub use config::{Account, CORE_CAPABILITY, JmapConfig, JsonObject, MethodKind};

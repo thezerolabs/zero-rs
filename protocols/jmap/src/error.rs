@@ -26,6 +26,27 @@ pub(crate) const LIMIT: &str = "urn:ietf:params:jmap:error:limit";
 /// The problem type for an HTTP error that is not one of JMAP's own.
 pub(crate) const PLAIN: &str = "about:blank";
 
+/// The HTTP status for a refusal of a request that is not a method call: a
+/// download, an upload or the Session object.
+pub(crate) fn refusal_status(code: RefusalCode) -> u16 {
+    match code {
+        RefusalCode::Unauthorized => 401,
+        RefusalCode::Forbidden => 403,
+        RefusalCode::NotFound => 404,
+        RefusalCode::BadMessage => 400,
+        RefusalCode::TooLarge => 413,
+        RefusalCode::TooEarly => 425,
+        RefusalCode::RateLimited => 429,
+        RefusalCode::Unsupported => 501,
+        RefusalCode::Internal => 500,
+        RefusalCode::Overloaded
+        | RefusalCode::Stopped
+        | RefusalCode::ShuttingDown
+        | RefusalCode::NotLeader
+        | RefusalCode::Unknown => 503,
+    }
+}
+
 /// A problem details response: `type`, `status` and `detail`.
 pub(crate) fn problem(status: u16, kind: &str, detail: &str) -> HttpResponse {
     respond(status, kind, None, detail)

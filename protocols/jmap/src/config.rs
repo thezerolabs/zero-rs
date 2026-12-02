@@ -53,18 +53,25 @@ pub struct JmapConfig {
     /// `https://jmap.example.com`, for clients that want absolute ones.
     pub base_url: String,
     /// The `downloadUrl` template. It must have the variables `accountId`,
-    /// `blobId`, `type` and `name`.
+    /// `blobId`, `type` and `name`. The binding serves downloads under
+    /// `/jmap/download/`, which the default names; a template that names
+    /// another place is for a server there to answer.
     pub download_url: String,
-    /// The `uploadUrl` template. It must have the variable `accountId`.
+    /// The `uploadUrl` template. It must have the variable `accountId`. The
+    /// binding serves uploads under `/jmap/upload/`, which the default
+    /// names.
     pub upload_url: String,
     /// The `eventSourceUrl` template. It must have the variables `types`,
-    /// `closeafter` and `ping`.
+    /// `closeafter` and `ping`. The binding answers `/jmap/eventsource/`,
+    /// which the default names, with 501: it has no event source.
     pub event_source_url: String,
     /// The `state` of the Session object and the `sessionState` of every
     /// response. Empty means: make it from everything else in the Session
     /// object, so that it changes exactly when something else does.
     pub state: String,
-    /// `maxSizeUpload`: the largest upload, in bytes. Only announced.
+    /// `maxSizeUpload`: the largest upload, in bytes. It is the body limit
+    /// of an upload, and the whole body is held in memory until it is
+    /// stored.
     pub max_size_upload: u64,
     /// `maxConcurrentUpload`: uploads at once. Only announced.
     pub max_concurrent_upload: u64,
@@ -91,6 +98,16 @@ pub struct JmapConfig {
     /// How deep the arrays and objects of a request may nest. Taken as at
     /// least 4, which the smallest method call needs, and at most 127.
     pub max_depth: usize,
+    /// Whether the Session object is served only to a caller with a bearer
+    /// token, with the accounts the application gives that caller. When
+    /// set, a request for the Session resource without a token is answered
+    /// 401, and one with a token becomes a query named `jmap.session` with
+    /// the token as its credential and `{}` as its payload. The answer is a
+    /// JSON object whose `accounts`, `primaryAccounts` and `username`, those
+    /// it has, take the place of the ones above; anything else in it is not
+    /// used, and the `state` stays the server's. Off by default: the Session
+    /// object is the same for everyone and is served without a credential.
+    pub session_per_caller: bool,
 }
 
 impl Default for JmapConfig {
@@ -98,7 +115,7 @@ impl Default for JmapConfig {
     /// state made from the rest, the limits RFC 8620 suggests as minimums
     /// (50 MB uploads, 4 at once; 10 MB requests, 4 at once, 16 calls each;
     /// 500 objects in a get or a set), no collations, no methods out of the
-    /// ordinary, and nesting up to 64 deep.
+    /// ordinary, nesting up to 64 deep, and one Session object for everyone.
     fn default() -> JmapConfig {
         JmapConfig {
             capabilities: BTreeMap::new(),
@@ -121,6 +138,7 @@ impl Default for JmapConfig {
             collation_algorithms: Vec::new(),
             methods: BTreeMap::new(),
             max_depth: 64,
+            session_per_caller: false,
         }
     }
 }
