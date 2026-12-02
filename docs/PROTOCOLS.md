@@ -1,8 +1,9 @@
 # Protocols
 
-Each protocol zero-rs speaks is a subset chosen on purpose (`D63`, `D64`,
-`D65`, `D125`, `D126`, `D127`; for the HTTP pages also `D103`, `D120` and
-`D140`): what maps onto a gateway message is served, and what would need
+Each protocol zero-rs speaks is a subset chosen on purpose (`D63`, `D64`
+as changed by `D186`, `D191` and `D193`, `D65`, `D125`, `D126`, `D127`;
+for the HTTP pages also `D103`, `D120` and `D140`): what maps onto a
+gateway message is served, and what would need
 semantics the engine does not have is left out. This page has one section
 for each of HTTP/1.1, HTTP/2, HTTP/3, the web binding (the plain requests,
 the WebSocket and server-sent events, over all three versions of HTTP), MQTT
@@ -109,7 +110,7 @@ h2spec is not installed yet. The nightly step runs the script once it is.
 
 | What | Checked by |
 |---|---|
-| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. h2spec 2.6.0 passed 145 of 146 cases over TLS, none failing, and the one it skipped is 6.9.2/2: that is the figure `D140` records, on 30 November 2026, and no run of the script shows it yet. The script's last result is a skip (h2spec is not installed), and the nightly step runs it again once it is. | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
+| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. `D140`, which entered the decisions on 30 November 2026, records h2spec 2.6.0 over TLS: 145 of 146 cases passed, none failed, and 6.9.2/2 was skipped. No run of the script shows that figure yet: its last result is a skip (h2spec is not installed), and the nightly step runs it once it is. | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
 | Every frame type, checked as section 6 asks; errors answered as section 5.4 asks. Frames of unknown types are ignored. | `protocols/h2/tests/carrier/framing.rs`, `robustness.rs` |
 | Up to 128 streams at once (`max_concurrent_streams`), flow control both ways, a 1 MiB stream window and a 4 MiB connection window. | `protocols/h2/tests/carrier/flow.rs`, `session.rs` |
 | HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs` |
@@ -185,7 +186,7 @@ is installed yet. The nightly step runs the script once one is.
 
 | What | Checked by |
 |---|---|
-| Requests on the client's bidirectional streams; its control stream and its two QPACK streams; SETTINGS, GOAWAY and MAX_PUSH_ID on the control stream; frames and streams of unknown types skipped or refused politely, as section 9 asks. | `protocols/h3/tests/exchange.rs`, `errors.rs`; `scripts/conformance/http3.sh` |
+| Requests on the client's bidirectional streams; its control stream and its two QPACK streams; SETTINGS, GOAWAY and MAX_PUSH_ID on the control stream; frames and streams of unknown types skipped or refused politely, as section 9 asks. | `protocols/h3/tests/exchange.rs`, `errors.rs`; `scripts/conformance/http3.sh` (requests, from clients from outside the project) |
 | QPACK with no dynamic table in either direction (capacity zero, no blocked streams). | `protocols/h3/tests/exchange.rs`, `errors.rs` |
 | The checks of a request of section 4, shared with HTTP/2 (HTTP/1.1 shares the check of an authority and of `content-length`). The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/3 as by HTTP/1.1 and HTTP/2; outside the table the versions differ where their RFCs do. | `protocols/h3/tests/errors.rs`, `conformance.rs` |
 | Extended `CONNECT` (RFC 9220), for the WebSocket. | `protocols/h3/tests/tunnel.rs` |
@@ -271,14 +272,15 @@ only. The sample server's `/ws` is not an echo, so the script runs the
 cases of the suite that need no echo. The last result is in
 `scripts/conformance/results/websocket.txt`: skipped, because `wstest` is
 not installed yet. The nightly step runs the script once it is. The other
-lines of this table have no script and are checked by the tests they name.
+lines of this table are checked by the tests they name; the first is also
+run over HTTP/3 by `scripts/conformance/http3.sh`.
 
 | What | Checked by |
 |---|---|
-| `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs` |
+| `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs`; over HTTP/3, `scripts/conformance/http3.sh` (`/healthz`, a command, a query) |
 | The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key`, and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
 | Subscriptions that resume from `Last-Event-ID` or `after`: what was published after that position first, from the log, then the live items. | `protocols/web/tests/events.rs` |
-| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs`; over HTTP/1.1, `scripts/conformance/websocket.sh` |
+| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs`; `scripts/conformance/websocket.sh` (the framing of RFC 6455, over HTTP/1.1) |
 | An origin policy for each listener: by default a WebSocket handshake, or a request with any method but GET, HEAD, OPTIONS and TRACE, whose `Origin` is not the server's own is answered 403; an `https` origin is let in on a request that arrived as `http`, for a proxy in front that ends TLS. A listener can let in more origins or any, name the hosts it answers for, and require a media type for commands. | `protocols/web/tests/policy.rs` |
 | Refusals of the gateway as HTTP statuses with one JSON body, `{"error": ..., "detail": ...}`, and retry hints in `retry-after` and `zr-retry-after-ms`. | `protocols/web/tests/handler.rs` |
 
@@ -494,7 +496,7 @@ the others are checked by the tests.
 
 | What | How | Checked by |
 |---|---|---|
-| Commands | HELO, EHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY (252) | `protocols/smtp/tests/carrier.rs`, `session.rs`; `scripts/conformance/smtp.sh` |
+| Commands | HELO, EHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY (252) | `protocols/smtp/tests/carrier.rs`, `session.rs`; `scripts/conformance/smtp.sh` (all but HELO and VRFY) |
 | Extensions | SIZE, 8BITMIME, PIPELINING, ENHANCEDSTATUSCODES, STARTTLS where the connection can turn into TLS, AUTH where it is encrypted | `carrier.rs`, `starttls.rs`, `auth.rs`; `scripts/conformance/smtp.sh` |
 | AUTH | PLAIN, OAUTHBEARER and XOAUTH2; the password or bearer token is the session's credential, judged by the gateway's checks | `auth.rs`; `scripts/conformance/smtp.sh` (PLAIN, and AUTH before TLS) |
 | Recipients judged one by one | Each RCPT is judged by the gateway's checks as a query, `smtp.envelope`, before any content is taken | `envelope.rs` |
