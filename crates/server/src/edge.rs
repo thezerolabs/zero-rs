@@ -1727,9 +1727,9 @@ mod tests {
         println!("size_of: Conn {conn} bytes, QConn {quic} bytes, Entry {entry} bytes");
         #[cfg(target_pointer_width = "64")]
         for (name, size, bound) in [
-            ("Conn", conn, 4096),
-            ("QConn", quic, 4096),
-            ("Entry", entry, 4096),
+            ("Conn", conn, 440),
+            ("QConn", quic, 296),
+            ("Entry", entry, 440),
         ] {
             assert!(size <= bound, "{name} is {size} bytes, over {bound}");
         }
