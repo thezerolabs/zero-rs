@@ -4045,3 +4045,68 @@ impl Replica {
         out.push(Output::Installed { lsn: Lsn(id.lsn) });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLUSTER: u64 = 7;
+
+    fn message(from: u16, view: u64, body: Body) -> Message {
+        Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from,
+            view,
+            body,
+        }
+    }
+
+    /// A backup that hears its primary through the headers of the log it
+    /// follows drops the pre-vote under way: the answers gathered came
+    /// while it had not heard. Nothing outside shows the drop, for its wait
+    /// runs out again an election timeout later at the soonest, and the
+    /// round has run out by then too.
+    #[test]
+    fn a_backup_that_hears_its_primary_through_headers_drops_the_pre_vote_under_way() {
+        let cfg = Config::new(CLUSTER, 0, 1, 3, 5);
+        let election = cfg.election_timeout;
+        let boot = Boot {
+            superblock: Some(SuperblockState {
+                cluster_id: CLUSTER,
+                ..SuperblockState::default()
+            }),
+            batches: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut r = Replica::new(cfg, boot, 0, &mut out).expect("it starts");
+        let commit = Body::Commit {
+            commit: 0,
+            head: 0,
+            round: 1,
+        };
+        r.receive(1, message(0, 0, commit), &mut out);
+        assert_eq!(r.role(), Role::Backup);
+
+        // Its wait runs out, and it asks its peers.
+        let later = 1 + 2 * election;
+        r.tick(later, &mut out);
+        assert!(r.asking.is_some(), "it asks its peers");
+
+        // Then the headers of its primary's log arrive.
+        let headers = Body::Headers {
+            normal: true,
+            log_view: 0,
+            head: 0,
+            head_hash: 0,
+            after: 0,
+            after_hash: 0,
+            base: 0,
+            base_hash: 0,
+            headers: Vec::new(),
+        };
+        r.receive(later + 1, message(0, 0, headers), &mut out);
+        assert!(r.asking.is_none(), "the round under way is dropped");
+        assert_eq!(r.role(), Role::Backup);
+    }
+}
