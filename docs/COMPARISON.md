@@ -106,13 +106,21 @@ level. The times are in nanoseconds, from the run's `compare ` line;
 **missed** is refused, unanswered and unsent together; **length** is the
 run's `T`, after its warm-up.
 
+zero-rs's writer runs in the primary's process at every level, `disk` and
+`quorum` included, so its acknowledgement crosses no socket; at `quorum`
+the three nodes talk over TCP on the loopback interface, but the writer
+does not. Every other row but Chronicle Queue's and the Disruptor's
+includes the client's hop to the system and back: over TCP or UDP on the
+loopback interface, or for Aeron over shared memory through a media driver
+to another process. Rows of different transport are not like for like.
+
 ### 100 bytes, 10,000 a second
 
 | System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -129,7 +137,7 @@ run's `T`, after its warm-up.
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -146,7 +154,7 @@ run's `T`, after its warm-up.
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -163,7 +171,7 @@ run's `T`, after its warm-up.
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -180,7 +188,7 @@ run's `T`, after its warm-up.
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -197,7 +205,7 @@ run's `T`, after its warm-up.
 |---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
-| zero-rs | `quorum` | `inproc` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, UDP | `none` | `udp` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron Archive | `disk` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
