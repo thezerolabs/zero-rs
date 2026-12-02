@@ -12,7 +12,8 @@ use bytes::Bytes;
 use zero_rs_server::{PeerTls, ServerError, TlsLinks, TlsSettings};
 use zr_core::{IdemKey, RefusalCode};
 use zr_runtime::{
-    GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, ReplicaConfig, Runtime, TcpLinks,
+    GroupConfig, Inbound, LinkConfig, LinkStats, Outcome, PeerLinks, ReplicaConfig, Runtime,
+    TcpLinks,
 };
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -1204,11 +1205,16 @@ struct Flood {
 
 impl Flood {
     /// Starts keeping up to `most` connections open to `to`. None where
-    /// [`FLOOD_FROM`] cannot be bound, as on macOS unless it is set up.
+    /// [`FLOOD_FROM`] cannot be bound, as on macOS unless it is set up; on
+    /// Linux it fails instead, as [`loopback`] does.
     fn start(to: SocketAddr, most: usize) -> Option<Flood> {
-        if let Err(e) = bound(FLOOD_FROM, to) {
-            println!("skipped: {FLOOD_FROM} cannot be bound on this system: {e}");
-            return None;
+        match bound(FLOOD_FROM, to) {
+            Ok(_) => {}
+            Err(e) if cfg!(target_os = "linux") => panic!("{FLOOD_FROM} cannot be bound: {e}"),
+            Err(e) => {
+                println!("skipped: {FLOOD_FROM} cannot be bound on this system: {e}");
+                return None;
+            }
         }
         let stop = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicU64::new(0));
@@ -1260,25 +1266,35 @@ impl Drop for Flood {
     }
 }
 
-/// How long replica 1 takes to hear replica 0, which sends as the protocol
-/// does, again until a message arrives. It fails if that takes `limit`.
+/// Checks that replica 1 hears replica 0, which sends as the protocol does,
+/// again until a message arrives, on the first connection replica 0 makes:
+/// the first message heard is the first sent, and replica 0 has made one
+/// connection, with no failure. A connection the node refused shows at
+/// once: over TLS replica 0's setup fails; over plain links the message
+/// written to it is lost, and replica 0 dials again. `stats` are replica
+/// 0's. Returns how long the first message took to arrive.
 #[track_caller]
-fn heard_within(la: &dyn PeerLinks, cb: &Collect, limit: Duration) -> Duration {
+fn heard_on_the_first_connection(
+    la: &dyn PeerLinks,
+    stats: &dyn Fn() -> LinkStats,
+    cb: &Collect,
+) -> Duration {
     let began = Instant::now();
     let mut v = 100;
     while cb.count() == 0 {
-        let took = began.elapsed();
-        assert!(took < limit, "not heard in {took:?}");
+        let now = stats();
+        assert!(now.failed == 0 && now.connects <= 1, "{now:?}");
+        assert!(began.elapsed() < PATIENCE, "never heard: {now:?}");
         v += 1;
         la.send(1, message(0, v));
         std::thread::sleep(Duration::from_millis(10));
     }
-    began.elapsed()
+    let took = began.elapsed();
+    assert_eq!(view(&cb.got()[0]), 101, "{:?}", stats());
+    let now = stats();
+    assert_eq!((now.failed, now.connects), (0, 1), "{now:?}");
+    took
 }
-
-/// What the test below waits at most for replica 1 to hear replica 0: half
-/// the two seconds a connection that says nothing holds a slot.
-const HEARD_WITHIN: Duration = Duration::from_secs(1);
 
 #[test]
 fn a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_connections_that_say_nothing()
@@ -1294,9 +1310,8 @@ fn a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_con
     // Once the node has closed one of its connections as it came, the
     // address holds every slot it may.
     wait_for(|| flood.closed() >= 1);
-    let took = heard_within(&la, &cb, HEARD_WITHIN);
+    let took = heard_on_the_first_connection(&la, &|| la.stats(), &cb);
     println!("heard in {took:?}");
-    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
     // What the address opened past its share was closed as it came.
     let stats = lb.stats();
     assert!(stats.refused_per_address >= 1, "{stats:?}");
@@ -1367,9 +1382,8 @@ fn over_plain_links_a_peer_is_heard_at_once_while_one_address_holds_all_the_slot
         return;
     };
     wait_for(|| flood.closed() >= 1);
-    let took = heard_within(&la, &cb, HEARD_WITHIN);
+    let took = heard_on_the_first_connection(&la, &|| la.stats(), &cb);
     println!("heard in {took:?}");
-    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
     let stats = lb.stats();
     assert!(stats.refused_per_address >= 1, "{stats:?}");
     drop(flood);
