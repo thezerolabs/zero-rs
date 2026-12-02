@@ -14,6 +14,3 @@ zr-core.workspace = true
 bytes.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-
-[dev-dependencies]
-zr-web.workspace = true
