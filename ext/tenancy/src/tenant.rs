@@ -222,13 +222,13 @@ impl TenantCheck {
 
     /// Sets whether a message without a principal and without a credential
     /// may take the tenant of the server name it came with, under
-    /// [`ServerNameRule::Checked`]. Off unless set here, and then such a
-    /// message takes it only where another check of the edge core says it
-    /// lets anonymous messages in on purpose
+    /// [`ServerNameRule::Checked`]. Either this setting or another check of
+    /// the edge core that says it lets anonymous messages in on purpose
     /// ([`Check::allows_anonymous`]), as `TokenAuth::allow_anonymous(true)`
-    /// does: a tenant is never given because a line of configuration is
-    /// missing. Elsewhere such a message is refused as a missing credential
-    /// is, with [`RefusalCode::Unauthorized`] and `credential required`.
+    /// does, is enough. With neither, the default, such a message is
+    /// refused as a missing credential is, with
+    /// [`RefusalCode::Unauthorized`] and `credential required`: a tenant is
+    /// never given because a line of configuration is missing.
     ///
     /// Where server names are mapped to tenants and no check of the edge
     /// core authenticates or lets anonymous messages in, every message
