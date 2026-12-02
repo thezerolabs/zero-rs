@@ -1771,4 +1771,22 @@ mod tests {
         );
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn a_sibling_opened_first_leaves_no_level_above_the_path_unsynced() {
+        let root = root_with_a_file("sibling");
+        let part = root.join("data").join("p0");
+        // An opening made data/p0/log and its process died before any sync.
+        fs::create_dir_all(part.join("log")).unwrap();
+        // The next process opens a sibling first, then that path.
+        let mut synced = syncs_of_opening(&part.join("snap"));
+        synced.extend(syncs_of_opening(&part.join("log")));
+        for level in [part.clone(), root.join("data"), root.clone()] {
+            assert!(
+                synced.contains(&level),
+                "{level:?} is not synced: {synced:?}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
