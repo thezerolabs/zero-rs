@@ -181,10 +181,15 @@ pub struct LinkConfig {
     /// takes a kept slot when the room for connections from any address is
     /// full, or its address holds as many there as it may, up to as many at
     /// once as there are replicas at that address; each is counted in
-    /// [`LinkStats::taken_into_reserve`]. Connections from other addresses
-    /// never take them. A connection in a kept slot that proves which
-    /// replica it is gives the kept slot back and keeps its slot of
-    /// `max_inbound`, as any proven connection does.
+    /// [`LinkStats::taken_into_reserve`]. Connections not yet proven from
+    /// other addresses never take them. A connection in a kept slot that
+    /// proves which replica it is gives the kept slot back and keeps its
+    /// slot of `max_inbound`, as any proven connection does, so proven
+    /// connections, from any address, leave fewer kept slots free: while
+    /// the room is full and every peer holds a proven connection, a replica
+    /// that dials anew before its old connection is closed finds a kept
+    /// slot only if more are kept than the group has peers (the default of
+    /// 16 leaves two in a group of fifteen).
     ///
     /// It is a mitigation, not a proof. An address proves nothing of who
     /// sends from it: whoever can send from a replica's address, as another
@@ -295,7 +300,10 @@ pub struct LinkStats {
     pub taken_into_reserve: u64,
     /// The connections from peers read now, each in one of the
     /// [`LinkConfig::max_inbound`] slots. Not a count from the start: it
-    /// goes down as connections close.
+    /// goes down as connections close. A setup in progress at a stop of the
+    /// links may hold its slot up to two seconds after
+    /// [`PeerLinks::stop`] returns, while it writes to a peer that does not
+    /// read.
     pub inbound: u64,
     /// Of [`inbound`](Self::inbound), those that have not yet proved which
     /// replica they are.
