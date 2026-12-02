@@ -252,8 +252,10 @@ pub struct RuntimeConfig {
     ///
     /// `None`, the default, gives a tenant half the port's share, at least
     /// one: 3,584 of the 7,168 places one port has with the default queue.
-    /// A part at or above the share sets none, and the share alone bounds a
-    /// tenant.
+    /// Behind checks that give every request the same tenant, a port then
+    /// has only that half of its share in a partition's queue. A part at or
+    /// above the share sets none, and the share alone bounds a tenant: a
+    /// part of `request_queue` gives such a port its whole share back.
     pub tenant_share: Option<std::num::NonZeroUsize>,
 }
 
