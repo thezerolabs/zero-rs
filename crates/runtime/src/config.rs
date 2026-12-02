@@ -222,11 +222,11 @@ pub struct RuntimeConfig {
     /// How long shutdown waits for a write that is in flight before it gives
     /// up on it.
     pub shutdown_grace: Duration,
-    /// The most requests one edge port may have waiting for their answers
-    /// from one partition: the port's share of that partition's queue. A
-    /// request past it is refused as overloaded, while the other ports still
-    /// enter. A request that has left the queue counts until it is answered,
-    /// so this also bounds the port's requests that wait to be made durable.
+    /// The most of one edge port's requests that may be in one partition's
+    /// queue at once: the port's share of that queue. A request past it is
+    /// refused as overloaded, while the other ports still enter. A request
+    /// gives its place back when the partition takes it from the queue; one
+    /// that waits to be made durable holds none.
     ///
     /// `None`, the default, gives each port an even part of the queue after
     /// an eighth of it is kept back, with the embedding program's own calls
