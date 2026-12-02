@@ -94,8 +94,8 @@
 //! the latency profile needs it, on processors no partition is pinned to.
 //! `--prefault on|off` sets whether the runtime touches its memory at the
 //! start, over what the profile chooses, and `--direct-io on|off` whether
-//! it has its logs written past the page cache (on in the latency profile,
-//! where the files under `--dir` can be). In `cluster`, `--pin-from N` pins
+//! it has its logs written past the page cache (off unless given, in both
+//! profiles; where the files under `--dir` can be). In `cluster`, `--pin-from N` pins
 //! node `n`'s partitions from processor `N + n * partitions`; the latency
 //! profile is refused for the replicas of a group. A line that gives none
 //! of these five builds the runtime and the server as it always did.

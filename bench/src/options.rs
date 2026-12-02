@@ -175,9 +175,9 @@ pub struct Placement {
     /// `--prefault on|off`, where it is given; otherwise as the profile
     /// chooses.
     pub prefault: Option<bool>,
-    /// `--direct-io on|off`, where it is given; otherwise as the profile
-    /// chooses. The same switch has the files under `--dir` written past
-    /// the page cache from the start.
+    /// `--direct-io on|off`, where it is given; otherwise off, which
+    /// neither profile changes. The same switch has the files under `--dir`
+    /// written past the page cache from the start.
     pub direct_io: Option<bool>,
 }
 

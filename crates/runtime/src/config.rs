@@ -173,9 +173,11 @@ pub struct RuntimeConfig {
     /// runtime starts ([`Storage::write_direct`](crate::Storage::write_direct)).
     /// Where it cannot, the logs write through the page cache, and
     /// [`Health::refused`](crate::Health::refused) names `direct_io` with
-    /// why. Off by default; on in the latency profile. It does not reach a
-    /// replica of a group, which keeps its log apart, as files of batches,
-    /// and is named as refused there.
+    /// why. Off in both profiles: measured on one virtual machine's disk
+    /// only, it showed no lower tail than the page cache in the latency
+    /// profile (`docs/TUNING.md`), so it is for an application to try on its
+    /// own storage. It does not reach a replica of a group, which keeps its log
+    /// apart, as files of batches, and is named as refused there.
     pub direct_io: bool,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group
@@ -272,9 +274,9 @@ impl RuntimeConfig {
     /// every memory setting on ([`lock_memory`](RuntimeConfig::lock_memory),
     /// [`prefault`](RuntimeConfig::prefault),
     /// [`huge_pages`](RuntimeConfig::huge_pages),
-    /// [`local_memory`](RuntimeConfig::local_memory)), and the logs written
-    /// past the page cache ([`direct_io`](RuntimeConfig::direct_io)). Every
-    /// other setting is left as it is; the latency profile needs
+    /// [`local_memory`](RuntimeConfig::local_memory)). Every other setting,
+    /// [`direct_io`](RuntimeConfig::direct_io) among them, is left as it
+    /// is; the latency profile needs
     /// [`pin_from`](RuntimeConfig::pin_from) set as well. Each of the
     /// settings it chooses can be changed afterwards.
     pub fn set_profile(&mut self, profile: Profile) {
@@ -289,7 +291,6 @@ impl RuntimeConfig {
         self.prefault = latency;
         self.huge_pages = latency;
         self.local_memory = latency;
-        self.direct_io = latency;
     }
 
     /// Checks that the profile can work here, before anything is opened.
