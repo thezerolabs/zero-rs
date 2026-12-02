@@ -87,6 +87,9 @@
 //!   before. The keys are a hash of the id that anyone can compute, so a
 //!   client that knows another's id could make a key collide with one of
 //!   its keys; the id should be random.
+//!   Keys are not kept apart by caller either: when two callers on the same
+//!   accounts send the same id, the later one is given the earlier one's
+//!   answers, and its commands are taken as repeats and not carried out.
 //! * Of the limits in the Session object, the binding enforces
 //!   `maxSizeRequest`, `maxCallsInRequest` and `maxSizeUpload`. The others
 //!   are announced for the application and the server around it to keep.

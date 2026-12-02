@@ -172,7 +172,7 @@ application's.
 | The API endpoint | `POST /jmap/api`. A request is checked as a whole before any call is made; calls are made in order, with result references | `binding.rs`, `robustness.rs` |
 | Core/echo | Answered by the binding | `binding.rs` |
 | Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store. An upload may have any content type, which becomes the blob's type | `blobs.rs` |
-| A request sent again | With an `Idempotency-Key` header field, each command gets a key from the caller's bearer token, the id and its place in the request, and is carried out once. Another caller that sends the same id gets keys of its own; callers without a token share one set | `repeat.rs` |
+| A request sent again | With an `Idempotency-Key` header field, each command gets a key from the id and its place in the request, and is carried out once | `repeat.rs` |
 
 ### Refused, and how the client is told
 
@@ -195,6 +195,12 @@ application's.
   content-addressed; the gateway judges each store and load by the
   credential.
 - **Following created ids.** `createdIds` comes back as it was sent.
+- **Keys kept apart by caller.** A command's key is made from the request's
+  id and the call's place, not from who sent it: when two callers on the
+  same accounts send the same id, the later one is given the earlier one's
+  answers, and its commands are taken as repeats and not carried out. Until
+  callers are told apart by the principal the checks establish, the id must
+  be random.
 
 ### What a client must do to be safe
 

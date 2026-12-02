@@ -160,31 +160,3 @@ fn a_request_in_early_data_is_answered_425_and_makes_no_call() {
         assert_eq!(body["type"], "about:blank");
     }
 }
-
-#[test]
-fn a_caller_that_sends_the_id_of_another_callers_request_gets_nothing_of_its() {
-    let binding = binding();
-    let mut application = Application::default();
-    let from = |token: &str| {
-        let mut request = five(Some("request-1"));
-        request
-            .headers
-            .push("authorization", format!("Bearer {token}"));
-        request
-    };
-    let ada = exchange(&binding, from("ada's"), |m| application.answer(m));
-    // Another caller, on the same accounts, sends a request with the same
-    // id. Its commands are made, and it is told about its own.
-    let bob = exchange(&binding, from("bob's"), |m| application.answer(m));
-    assert!(
-        application.made.values().all(|&n| n == 2),
-        "{:?}",
-        application.made
-    );
-    assert_ne!(ada.responses(), bob.responses());
-    // And the first caller's request sent again is still made once, and
-    // told what it was told the first time.
-    let again = exchange(&binding, from("ada's"), |m| application.answer(m));
-    assert!(application.made.values().all(|&n| n == 2));
-    assert_eq!(again.responses(), ada.responses());
-}

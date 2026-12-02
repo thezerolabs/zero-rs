@@ -425,7 +425,7 @@ impl JmapBinding {
             if kind == Kind::Command
                 && let Some(id) = &exchange.request_id
             {
-                message.idem = Some(idem_key(&exchange.credential, id, place));
+                message.idem = Some(idem_key(id, place));
             }
             exchange.waiting = Some((call.name, call.id));
             return Step::Submit {
@@ -621,28 +621,15 @@ fn request_id(headers: &Headers) -> Option<Bytes> {
 }
 
 /// The idempotency key of the call at `place` in a request with the id
-/// `id`, from the caller who presented `credential`. Each call of a request
-/// has its own, the same request sent again by the same caller gives its
-/// calls the same keys, and another caller who sends the same id gets keys
-/// of its own. A caller with no credential gets the keys it got before
-/// keys were told apart by caller.
-fn idem_key(credential: &[u8], id: &[u8], place: u64) -> IdemKey {
-    let lanes = if credential.is_empty() {
-        [3, 4]
-    } else {
-        [5, 6]
-    };
-    let mut input = Vec::with_capacity(17 + credential.len() + id.len());
-    input.push(lanes[0]);
+/// `id`. Each call of a request has its own, and the same request sent
+/// again gives its calls the same keys.
+fn idem_key(id: &[u8], place: u64) -> IdemKey {
+    let mut input = Vec::with_capacity(9 + id.len());
+    input.push(3);
     input.extend_from_slice(&place.to_be_bytes());
-    if !credential.is_empty() {
-        let len = u64::try_from(credential.len()).unwrap_or(u64::MAX);
-        input.extend_from_slice(&len.to_be_bytes());
-        input.extend_from_slice(credential);
-    }
     input.extend_from_slice(id);
     let high = hash64(&input);
-    input[0] = lanes[1];
+    input[0] = 4;
     let low = hash64(&input);
     IdemKey((u128::from(high) << 64) | u128::from(low))
 }
@@ -858,32 +845,12 @@ mod tests {
         assert_eq!(id(""), None);
         assert_eq!(id(" \t "), None);
         assert_eq!(request_id(&Headers::new()), None);
-        // Each place has its own key, and so has each id and each caller.
+        // Each place has its own key, and so has each id.
         let keys: BTreeSet<u128> = (0..64u64)
-            .flat_map(|place| {
-                [
-                    idem_key(b"", b"a", place).0,
-                    idem_key(b"", b"b", place).0,
-                    idem_key(b"ada", b"a", place).0,
-                    idem_key(b"bob", b"a", place).0,
-                ]
-            })
+            .flat_map(|place| [idem_key(b"a", place).0, idem_key(b"b", place).0])
             .collect();
-        assert_eq!(keys.len(), 256);
-        assert_eq!(idem_key(b"", b"a", 3), idem_key(b"", b"a", 3));
-        assert_eq!(idem_key(b"ada", b"a", 3), idem_key(b"ada", b"a", 3));
-        // A credential is not run into the id: "ab" with "c" is not "a"
-        // with "bc".
-        assert_ne!(idem_key(b"ab", b"c", 3), idem_key(b"a", b"bc", 3));
-        // The keys of a caller with no credential are those from before.
-        let mut input = vec![3];
-        input.extend_from_slice(&3u64.to_be_bytes());
-        input.extend_from_slice(b"a");
-        let high = hash64(&input);
-        input[0] = 4;
-        let low = hash64(&input);
-        let before = (u128::from(high) << 64) | u128::from(low);
-        assert_eq!(idem_key(b"", b"a", 3).0, before);
+        assert_eq!(keys.len(), 128);
+        assert_eq!(idem_key(b"a", 3), idem_key(b"a", 3));
     }
 
     #[test]
