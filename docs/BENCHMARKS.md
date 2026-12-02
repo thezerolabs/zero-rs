@@ -746,22 +746,29 @@ divides between the disk, the link and the engine.
 
 ## Connections held
 
-What one held connection costs a server in resident memory, for the native
-protocol over plain TCP. Measured on 2 December 2026 on the Linux server of
-the table at the top, which other work shared: its one-minute load was 0.3
-to 2.7 before a run. The runs were made with release builds of the commit
-that became `b3ad0f2`; the two differ only in the counters of a group's
-replica. Both ends of every connection were on that machine, over the
-loopback interface: a server with one edge thread, and a holder that opens
-the connections and keeps them, two processes of `zr-bench connections`.
+What one held connection of the native protocol costs a server: resident
+memory over plain TCP and over TLS, the processor time of making one and of
+a ping, what many held ones take from a few busy ones, and how long 50,000
+take to come back at once. Measured on 2 December 2026 on the Linux server
+of the table at the top, which other work shared. Both ends of every
+connection were on that machine, over the loopback interface: a server with
+one edge thread, unless a table says otherwise, and a holder that opens the
+connections and keeps them, two processes of `zr-bench connections`,
+release builds. The figures are for the connections that were held, and are
+no claim for more. One run each, unless more are shown.
+
+### Resident memory over plain TCP
+
+The runs were made with the commit that became `b3ad0f2`; the two differ
+only in the counters of a group's replica. The machine's one-minute load
+was 0.3 to 2.7 before a run.
 
 A figure is the server's resident memory (`VmRSS` in `/proc/<pid>/status`)
 with N connections held, less that with none, over N. A fresh connection is
 set up and has had one request of 4 bytes answered. The kernel's memory for
 the sockets is not in the figures: for the whole machine, with both ends of
 every connection on it, `Slab` in `/proc/meminfo` grew by about 8.5 kB for
-each connection held. The figures are for the connections that were held,
-and are no claim for more.
+each connection held.
 
 | Connections held | Fresh | After one request of 65,536 bytes and its answer of as many on each | The same 20 s later |
 |--:|--:|--:|--:|
@@ -785,16 +792,164 @@ A connection keeps four times what it carried each way, up to a request and
 an answer just under 64 KiB, after which it keeps about 262 kB. After ones
 of exactly 65,536 bytes it keeps two times 64 KiB. None of it was given
 back in the 20 s a connection was watched. Larger requests were not
-measured, and the two smaller ones were not held by more than 10,000
-connections.
+measured.
 
-To run it, raise the limit on open files in the shell and start the two
-processes, the server first:
+The largest of these was held by 50,000 connections as well: after 65,000
+bytes each way a connection kept 261,773 bytes, and the server's resident
+memory was 13.1 GB.
+
+### Resident memory over TLS
+
+The same server takes the native protocol over TLS when it is given
+`--cert`: TLS 1.3 with `TLS13_AES_256_GCM_SHA384` and X25519, a certificate
+for `localhost` signed by its own ECDSA P-256 key. The figures are counted
+as above.
+
+| Connections held | Fresh | After 60,000 bytes each way | After 65,536 bytes each way |
+|--:|--:|--:|--:|
+| 10,000 | 10,343 and 10,362 bytes | 192,985 bytes | 228,729 bytes |
+| 50,000 | 10,186 and 10,189 bytes | 192,644 bytes | 227,496 bytes |
+| 100,000 | 10,163 bytes | not held | not held |
+
+A fresh connection over TLS costs the server about 8.6 kB more than one
+over plain TCP. After an exchange the two do not move alike: over TLS the
+larger exchange keeps more, 228 kB against 193 kB, and over plain TCP it
+keeps less, 133 kB against 242 kB. Nothing was given back in the 20 s a
+connection was watched, and the two rungs agree within 0.6%.
+
+The exchanges were not made at 100,000. A client of zero-rs that is dropped
+says in TLS that it is leaving, so over TLS the holder keeps every client,
+and a client kept 126 to 137 kB of the holder's resident memory after such
+an exchange (29 kB before it). With both ends on one machine, 100,000
+connections would have taken 32 to 36 GB of the 36 GB it had available.
+
+### Processor time
+
+The server's processor time is its user and system time in
+`/proc/<pid>/stat`, read before and after and divided by what was done in
+between. The runs were made at different times of the day, the later ones
+while no other measurement, build or test was at work on the machine.
+
+| What the server did | Its processor time for one | Runs |
+|---|--:|--:|
+| Took a connection over plain TCP | 98 to 151 µs | 19 |
+| Took a connection over TLS | 314 to 347 µs | 7 |
+| A handshake of TLS alone, in full | 178 to 217 µs, mean 194 | 6 |
+| A handshake of TLS alone, resumed | 175 to 207 µs, mean 188 | 6 |
+| Answered a ping, with 10,000 held | 19.6 and 21.5 µs | 2 |
+| Answered a ping, with 50,000 held | 22.4 and 23.5 µs | 2 |
+| Answered a ping, with 99,996 held | 21.2 to 22.9 µs | 7 |
+
+To take a connection the server accepts it, sets the protocol up and
+answers one request of 4 bytes; over TLS a handshake in full comes first.
+The holder made them from 4 threads, 10,000 to 100,000 in a run, at 9,758
+to 18,690 a second over plain TCP and 3,435 to 4,167 over TLS.
+
+A handshake alone is a connection made and ended as soon as the handshake
+is over and the server's session tickets are read, 20,000 in a run from 4
+threads. A client of zero-rs builds its TLS settings anew for every
+connection and so resumes no session; the resumed handshakes were made
+with the TLS library itself and one store of sessions for all of them.
+The twelve runs alternated, full and resumed, six against each of two
+servers. A resumed handshake cost the server what a full one did, to
+within what the runs can tell: the means differ by 3%, and runs of one
+kind by up to 22%. In TLS 1.3 a resumed handshake still exchanges keys,
+and what it saves this server is one signature with an ECDSA P-256 key. A
+server with an RSA key was not measured. Nine runs earlier in the day gave
+195 to 252 µs in full, six of them, and 193 to 231 µs resumed.
+
+A ping costs the server the same whatever it holds. Every held connection
+sent one in turn, 200,000 to 500,000 in a run from 4 threads, and had its
+answer in 72 to 84 µs at the median and 144 to 320 µs at p99. Four more
+runs with 99,996 held gave 25.4 to 29.8 µs: three beside a build or
+another benchmark, one in a run of the slow kind described below. A client
+pings by itself only while a call waits for the server; one that is left
+unused sends nothing and is closed after a minute, unless the program
+calls `Client::ping` on it. A program that pings each of 100,000 unused
+clients every 20 s gives the server 5,000 pings a second, a ninth of one
+processor.
+
+Connections that said nothing cost no processor time that could be seen:
+the server used 15 to 20 ms a second with 10,000 held and with 100,000.
+
+### A few busy connections beside those held
+
+Four connections each sent requests of 4 bytes one at a time for 10 s,
+first with no other connection open, then beside 99,996 held ones that
+said nothing: 100,000 in all, the most one edge takes. The same server
+process and the same four connections both times, and between the making
+of the 99,996 and the second measurement a wait of 15 to 75 s. Each run
+had the machine to itself. Latency in µs.
+
+| Wait | Held | Requests/s | p50 | p90 | p99 | p99.9 |
+|--:|--:|--:|--:|--:|--:|--:|
+| 15 s | none | 54,633 | 54.3 | 94.2 | 477.4 | 1,260.6 |
+| | 99,996 | 64,634 | 53.5 | 79.0 | 189.3 | 720.9 |
+| 30 s | none | 64,677 | 53.1 | 81.5 | 210.8 | 741.5 |
+| | 99,996 | 67,316 | 51.7 | 76.7 | 161.5 | 677.2 |
+| 45 s | none | 34,768 | 59.1 | 215.4 | 948.4 | 2,159.0 |
+| | 99,996 | 54,551 | 54.8 | 99.5 | 424.1 | 1,159.9 |
+| 75 s | none | 66,836 | 53.4 | 78.0 | 152.7 | 589.9 |
+| | 99,996 | 55,181 | 55.0 | 87.5 | 432.1 | 1,535.2 |
+
+The held connections took nothing from the busy ones that this measurement
+can show: with none held it gave 34,768 to 66,836 requests a second, and
+with 99,996 held 54,551 to 67,316. Every held connection was still open at
+the end of each run and answered a ping. The spread is the measurement's
+own on this machine. It has a slow kind: the run of 34,768 above had none
+held and nothing else at work on the machine. What makes a run slow was
+not found. Seven more pairs were taken earlier in the day, when other work
+shared the machine at times. With nothing else seen at work they gave
+63,333 to 73,272 with none held and 55,430 and 62,582 with 99,996 held,
+and the slow kind once in each state: 40,816 with none held, 27,376 with
+99,996. Beside another benchmark both states gave 47,811 to 56,637. While
+all processors were busy with a build both fell alike, to 34,445 to 39,910
+a second with a p99 over 1 ms: with 99,996 held, with 1,000 held and with
+none.
+
+### All connections back at once
+
+50,000 held connections were ended at once and made again by 32 threads of
+the holder, each with one request of 4 bytes answered and, over TLS, a
+handshake in full. The time is from the first connection ended to the last
+one back, so the server is still clearing the old ones away when the new
+ones arrive. Two runs each.
+
+| Carrier | Edge threads | All 50,000 back after | Server's processor time for each |
+|---|--:|--:|--:|
+| plain TCP | 1 | 3.52 and 3.59 s | 78.0 and 80.6 µs |
+| plain TCP | 4 | 2.05 and 1.61 s | 133.0 and 112.0 µs |
+| TLS | 1 | 10.87 and 13.15 s | 251.8 and 275.8 µs |
+| TLS | 4 | 5.42 and 4.49 s | 360.8 and 304.2 µs |
+
+With one edge thread the server's processor time over the storm was a
+little more than the time that passed: the one thread was the limit, not
+the holder. With four over TLS the holder's 32 threads used 5 processors
+of the 12 that both ends shared, and the server 3.3. No connection was
+refused: the threads are fewer than the 128 connections a listener lets
+wait.
+
+### Running it
+
+Raise the limit on open files in the shell and start the two processes,
+the server first. `A` stands for the addresses, as many as the count needs
+at 20,000 a listening address: `127.14.0.1:24101,...,127.14.0.1:24108`.
 
 ```text
 ulimit -n 400000
-target/release/zr-bench connections --listen 127.14.0.1:24101,...,127.14.0.1:24108 --idle-timeout 3600 --stop-after 420
-target/release/zr-bench connections --to 127.14.0.1:24101,...,127.14.0.1:24108 --count 100000 --exchange 65536 --server-pid PID --threads 4 --settle 5 --hold 20 --stop-after 400
+target/release/zr-bench connections --listen A --idle-timeout 3600 --stop-after 420
+target/release/zr-bench connections --to A --server-pid PID --count 100000 --exchange 65536 --threads 4 --settle 5 --hold 20 --stop-after 400
+```
+
+Over TLS both are given `--cert FILE`: the server writes its certificate
+there and the holder trusts it. `--edges 4` gives the server four edge
+threads. The other measurements are options of the holder:
+
+```text
+--cert FILE --handshakes 20000 --threads 4               handshakes alone, in full
+--cert FILE --handshakes 20000 --resume 1 --threads 4    the same, resumed
+--count 99996 --busy 4 --busy-seconds 10 --pings 2 --threads 4 --settle 5 --hold 10
+--count 50000 --storm 32 --threads 4 --settle 5
 ```
 
 The server listens at eight addresses because one address of a machine
