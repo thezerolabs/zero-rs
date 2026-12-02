@@ -225,3 +225,139 @@ fn a_peer_says_no_until_it_has_itself_waited_an_election_timeout_whatever_a_new_
     assert_eq!(answer(&mut g, b, p, 5), Some(true));
     assert_eq!(g.replica(b).view(), view + 1);
 }
+
+/// Cuts replica `b` off and steps until it asks its peers. Returns the
+/// number of its round and the time it asked.
+fn asks(g: &mut Group, b: usize) -> (u64, u64) {
+    g.isolate(b, true);
+    g.sent.clear();
+    g.recording = true;
+    let asked = |g: &Group| {
+        g.sent.iter().find_map(|(from, _, m, _)| match m.body {
+            Body::PreVote { nonce } if *from as usize == b => Some(nonce),
+            _ => None,
+        })
+    };
+    assert!(g.run_until(2_000, |g| asked(g).is_some()), "it asks");
+    g.recording = false;
+    (asked(g).unwrap(), g.now)
+}
+
+#[test]
+fn a_yes_to_a_pre_vote_counts_only_while_its_round_lasts() {
+    let (mut g, p, view) = settled_group(5, 56);
+    let (b, c, d) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5);
+    let election = g.config(b).election_timeout;
+    g.run(20);
+
+    // A backup that hears no one asks, and one peer says yes: with two
+    // needed, it waits for another.
+    let (nonce, since) = asks(&mut g, b);
+    let raised = g.replica(b).counters().view_changes;
+    hand(&mut g, b, c, view, Body::PreVoteAnswer { nonce, yes: true });
+    assert_eq!(g.replica(b).view(), view);
+
+    // The round is an election timeout old, and the replica has not run
+    // its timers since: a yes in it comes too late to count, and the one
+    // given at its start no longer counts either.
+    g.now = since + election;
+    hand(&mut g, b, d, view, Body::PreVoteAnswer { nonce, yes: true });
+    assert_eq!(
+        (g.replica(b).view(), g.replica(b).counters().view_changes),
+        (view, raised),
+        "it raised its view on a round that had run out"
+    );
+}
+
+#[test]
+fn a_backup_that_hears_its_primary_through_headers_counts_no_yes_of_the_round_before() {
+    let (mut g, p, view) = settled_group(5, 57);
+    let (b, c, d) = ((p + 1) % 5, (p + 2) % 5, (p + 3) % 5);
+    let election = g.config(b).election_timeout;
+    g.run(20);
+
+    // It asks, and one peer says yes.
+    let (nonce, _) = asks(&mut g, b);
+    let raised = g.replica(b).counters().view_changes;
+    hand(&mut g, b, c, view, Body::PreVoteAnswer { nonce, yes: true });
+    assert_eq!(g.replica(b).view(), view);
+
+    // Then it hears its primary, through the headers of its log alone.
+    let (head, hash) = {
+        let r = g.replica(p);
+        (r.head().0, r.hash_at(r.head()).unwrap())
+    };
+    let after = g.replica(b).head();
+    let after_hash = g.replica(b).hash_at(after).unwrap();
+    let headers = Body::Headers {
+        normal: true,
+        log_view: view,
+        head,
+        head_hash: hash,
+        after: after.0,
+        after_hash,
+        base: 0,
+        base_hash: 0,
+        headers: Vec::new(),
+    };
+    hand(&mut g, b, p, view, headers);
+
+    // Its wait runs out again, at most two election timeouts later, and
+    // before its timers run an answer of the earlier round arrives: it
+    // does not count with the yes that round had.
+    g.now += 2 * election + 1_000_000;
+    hand(&mut g, b, d, view, Body::PreVoteAnswer { nonce, yes: true });
+    assert_eq!(
+        (g.replica(b).view(), g.replica(b).counters().view_changes),
+        (view, raised),
+        "it raised its view on yes answers of a round from before it heard its primary"
+    );
+}
+
+#[test]
+fn a_new_primary_that_can_never_take_its_view_up_is_let_go_once_its_own_wait_runs_out() {
+    let (mut g, p, view) = settled_group(3, 58);
+    // The primary of the next view is `q`.
+    let (q, r) = ((p + 1) % 3, (p + 2) % 3);
+
+    // `q` is cut off from the primary and falls behind: the primary
+    // commits with `r` alone.
+    g.cut(p, q, true);
+    let committed = g.commit_batches(3);
+    assert!(g.replica(q).head() < g.replica(r).head());
+
+    // The primary stops. The others take the next view up, and `q`, its
+    // primary, chooses the longer log, `r`'s, and asks `r` for it.
+    g.crash(p);
+    g.cut(p, q, false);
+    g.sent.clear();
+    g.recording = true;
+    let asked = |g: &Group| {
+        g.sent.iter().any(|(from, to, m, _)| {
+            (*from as usize, *to as usize, m.view) == (q, r, view + 1)
+                && matches!(m.body, Body::HeadersRequest { .. })
+        })
+    };
+    assert!(g.run_until(5_000, asked), "it takes the log of r up");
+    g.recording = false;
+
+    // `r` stops before it answers: `q` can never finish. The old primary
+    // starts again and takes the view up as well. What `q` sends it puts
+    // its wait off; `q`'s own wait is put off by nothing, for nothing
+    // comes, and when it runs out `q` asks, and is told yes once the other
+    // has had the view for an election timeout.
+    g.crash(r);
+    g.start(p);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    let lead = g.primary().unwrap();
+    assert!(g.replica(lead).view() > view + 1);
+    assert!(
+        !g.nodes[q].roles.contains(&(view + 1, Role::Primary)),
+        "it took the view up"
+    );
+    for &(lsn, hash) in &committed {
+        assert_eq!(g.replica(lead).hash_at(lsn), Some(hash));
+        assert_eq!(g.replica(q).hash_at(lsn), Some(hash));
+    }
+    g.commit_batches(1);
+}
