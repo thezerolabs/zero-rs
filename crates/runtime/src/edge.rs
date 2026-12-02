@@ -706,3 +706,225 @@ impl<A: App> Drop for EdgePort<A> {
 pub(crate) fn no_blobs() -> Refusal {
     Refusal::new(RefusalCode::Unsupported, "no blob store is configured")
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
+    use zr_io::{Faults, SimClock, SimDisk};
+
+    use super::{EdgeEvent, EdgePort, Origin};
+    use crate::{DirStorage, Runtime};
+
+    /// Far longer than anything here takes when it works.
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// The command [`Held`] waits with until its gate is opened.
+    const WAIT: u64 = 99;
+
+    /// Holds up whoever waits at it until it is opened, and counts them.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: Condvar,
+        waiting: AtomicUsize,
+    }
+
+    impl Gate {
+        fn wait(&self) {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + LONG;
+            let mut open = self.open.lock().unwrap();
+            while !*open && Instant::now() < deadline {
+                open = self.opened.wait_timeout(open, LONG).unwrap().0;
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// An application that adds up what it is sent, and holds its
+    /// partition's thread on the command [`WAIT`] until its gate opens.
+    struct Held {
+        gate: Arc<Gate>,
+    }
+
+    impl App for Held {
+        type Command = u64;
+        type Query = ();
+        type Fact = u64;
+        type Reply = u64;
+        type Answer = u64;
+        type Rejection = ();
+        type State = u64;
+
+        fn init(&self, _partition: PartitionId) -> u64 {
+            0
+        }
+
+        fn decide(
+            &self,
+            state: &u64,
+            command: &u64,
+            _ctx: &DecideCtx<'_>,
+            facts: &mut Vec<u64>,
+        ) -> Result<u64, ()> {
+            if *command == WAIT {
+                self.gate.wait();
+            }
+            facts.push(*command);
+            Ok(state + command)
+        }
+
+        fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
+            *state += fact;
+        }
+
+        fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
+            *state
+        }
+
+        fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
+            out.extend_from_slice(&fact.to_le_bytes());
+        }
+
+        fn decode_fact(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+            bytes
+                .try_into()
+                .map(u64::from_le_bytes)
+                .map_err(|_| CodecError::new("not eight bytes"))
+        }
+
+        fn encode_reply(&self, reply: &u64, out: &mut Vec<u8>) {
+            out.extend_from_slice(&reply.to_le_bytes());
+        }
+
+        fn decode_reply(&self, bytes: &[u8]) -> Result<u64, CodecError> {
+            self.decode_fact(bytes)
+        }
+    }
+
+    /// A runtime of one partition on a disk in memory whose writes take no
+    /// time, that takes one request a turn, so that what is sent while its
+    /// thread is held up stays in its queue.
+    fn held(gate: &Arc<Gate>) -> Runtime<Held> {
+        let disk = SimDisk::new(1, SimClock::new(0));
+        disk.set_faults(Faults {
+            latency: (0, 0),
+            ..Faults::default()
+        });
+        Runtime::builder(Held { gate: gate.clone() })
+            .partitions(1)
+            .configure(|cfg| cfg.intake_burst = 1)
+            .storage(DirStorage::new(disk.dir("data")))
+            .start()
+            .unwrap()
+    }
+
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + LONG;
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Polls `port` until it has nothing outstanding, and returns how many
+    /// answers came.
+    fn drain(port: &mut EdgePort<Held>) -> usize {
+        let mut answers = 0;
+        let deadline = Instant::now() + LONG;
+        while port.outstanding() > 0 {
+            match port.poll() {
+                Some(event @ EdgeEvent::Outcome { .. }) => {
+                    answers += usize::from(event.is_answer())
+                }
+                Some(_) => panic!("no blob was asked for"),
+                None => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{} requests were never answered",
+                        port.outstanding()
+                    );
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+        }
+        answers
+    }
+
+    /// Sends commands on `port` for connection `conn` from request `from`
+    /// on, until one is refused, and then as many again nine times over:
+    /// ten times what the partition took. Returns how many were taken and
+    /// how many refused, and checks that every refusal is `Overloaded`.
+    fn flood(port: &mut EdgePort<Held>, conn: u64, from: u64) -> (usize, usize) {
+        let (mut taken, mut refused) = (0, 0);
+        let mut request = from;
+        loop {
+            match port.command(conn, request, Origin::key("a"), None, 1) {
+                Ok(()) => taken += 1,
+                Err(refusal) => {
+                    assert_eq!(refusal.code, RefusalCode::Overloaded, "{refusal:?}");
+                    refused += 1;
+                    break;
+                }
+            }
+            request += 1;
+        }
+        for _ in 0..9 * taken.max(1) {
+            request += 1;
+            match port.command(conn, request, Origin::key("a"), None, 1) {
+                Ok(()) => taken += 1,
+                Err(refusal) => {
+                    assert_eq!(refusal.code, RefusalCode::Overloaded, "{refusal:?}");
+                    refused += 1;
+                }
+            }
+        }
+        (taken, refused)
+    }
+
+    #[test]
+    fn a_second_edge_still_gets_into_a_partition_that_a_first_edge_floods() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held(&gate);
+        let mut first = runtime.edge(|| {}).unwrap();
+        let mut second = runtime.edge(|| {}).unwrap();
+        // The partition's thread is held up in its first command, so what
+        // follows stays in its queue.
+        first.command(1, 0, Origin::key("a"), None, WAIT).unwrap();
+        first.flush();
+        wait_for("the partition to take the first command", || {
+            gate.waiting.load(Ordering::SeqCst) == 1
+        });
+        let (taken, refused) = flood(&mut first, 1, 1);
+        assert!(
+            refused > 9 * taken / 10,
+            "the first edge was not refused: {taken} taken, {refused} refused"
+        );
+
+        // The second edge sends what an edge that keeps to its share sends.
+        let mut overloaded = 0;
+        for request in 0..1_000 {
+            if let Err(refusal) = second.command(2, request, Origin::key("a"), None, 1) {
+                assert_eq!(refusal.code, RefusalCode::Overloaded, "{refusal:?}");
+                overloaded += 1;
+            }
+        }
+        second.flush();
+        assert_eq!(
+            overloaded, 0,
+            "the first edge took {taken} places in the partition's queue, and 1000 commands of a second edge were refused {overloaded} times"
+        );
+
+        gate.open();
+        assert_eq!(drain(&mut first), taken + 1);
+        assert_eq!(drain(&mut second), 1_000);
+    }
+}
