@@ -130,8 +130,9 @@ pub struct TenantCheck {
     default: Option<Vec<u8>>,
     isolate: bool,
     rule: ServerNameRule,
-    /// Whether anonymous use was allowed here.
-    anonymous: bool,
+    /// Whether anonymous use was allowed or refused here; unset leaves it
+    /// to the other checks.
+    anonymous: Option<bool>,
     /// What the checks of the edge core are, as last told.
     lineup: Lineup,
 }
@@ -153,7 +154,7 @@ impl TenantCheck {
             default: None,
             isolate: true,
             rule: ServerNameRule::Checked,
-            anonymous: false,
+            anonymous: None,
             lineup: Lineup::default(),
         }
     }
@@ -222,27 +223,31 @@ impl TenantCheck {
 
     /// Sets whether a message without a principal and without a credential
     /// may take the tenant of the server name it came with, under
-    /// [`ServerNameRule::Checked`]. Either this setting or another check of
-    /// the edge core that says it lets anonymous messages in on purpose
-    /// ([`Check::allows_anonymous`]), as `TokenAuth::allow_anonymous(true)`
-    /// does, is enough. With neither, the default, such a message is
-    /// refused as a missing credential is, with
+    /// [`ServerNameRule::Checked`]. Once set, this setting decides, whatever
+    /// the other checks of the edge core say: `false` refuses such a message
+    /// even where another check lets anonymous messages in. Unset, the
+    /// default, it is left to the others: such a message may take the
+    /// name's tenant where another check says it lets anonymous messages in
+    /// on purpose ([`Check::allows_anonymous`]), as
+    /// `TokenAuth::allow_anonymous(true)` does, and is refused where none
+    /// does. A refused one is refused as a missing credential is, with
     /// [`RefusalCode::Unauthorized`] and `credential required`: a tenant is
     /// never given because a line of configuration is missing.
     ///
     /// Where server names are mapped to tenants and no check of the edge
-    /// core authenticates or lets anonymous messages in, every message
-    /// that comes with such a name would be refused, and a server refuses
-    /// to start (see [`Check::misconfigured`]): add an authentication
-    /// check, or this setting.
+    /// core authenticates, and anonymous messages are not let in, every
+    /// message that comes with such a name would be refused, and a server
+    /// refuses to start (see [`Check::misconfigured`]): add an
+    /// authentication check, or allow anonymous use here.
     pub fn allow_anonymous(mut self, allow: bool) -> TenantCheck {
-        self.anonymous = allow;
+        self.anonymous = Some(allow);
         self
     }
 
-    /// Whether anonymous use is meant: allowed here, or by another check.
+    /// Whether anonymous use is meant: as set here, or, if nothing was set
+    /// here, as another check says.
     fn anonymous_meant(&self) -> bool {
-        self.anonymous || self.lineup.anonymous
+        self.anonymous.unwrap_or(self.lineup.anonymous)
     }
 
     /// The tenant the tables give a message with this principal on a
@@ -356,9 +361,8 @@ impl Check for TenantCheck {
     fn misconfigured(&self) -> Option<String> {
         let refuses_all = self.rule == ServerNameRule::Checked
             && !self.server_names.is_empty()
-            && !self.anonymous
-            && !self.lineup.authenticates
-            && !self.lineup.anonymous;
+            && !self.anonymous_meant()
+            && !self.lineup.authenticates;
         refuses_all.then(|| {
             "the tenant check maps server names to tenants, and no check authenticates the \
              messages that come with them or lets them in as anonymous, so every one of them \
