@@ -183,6 +183,10 @@ fn probe_direct(file: &fs::File, path: &Path) -> Option<Direct> {
 /// The name of the file [`try_direct`] makes and removes.
 const PROBE: &str = ".direct-probe";
 
+// Every processor a `CoreSet` can hold fits the set the kernel is given for
+// a ring's workers (`keep_workers`).
+const _: () = assert!(8 * std::mem::size_of::<libc::cpu_set_t>() >= crate::thread::MAX_CORES);
+
 /// Finds by trying whether the files of the directory at `dir` can be
 /// written past the page cache: makes a file there, opens it as
 /// [`probe_direct`] does, writes one aligned block to it that way, and
@@ -464,6 +468,9 @@ impl UringFile {
         let Some(cores) = crate::std_fs::ring_workers_kept_on() else {
             return;
         };
+        // A `CoreSet` holds processors below `MAX_CORES`, 1 024, as many as
+        // a `cpu_set_t` holds, so the filter below leaves none out: it keeps
+        // `CPU_SET` within the set were either to change.
         let room = 8 * std::mem::size_of::<libc::cpu_set_t>();
         // SAFETY: `cpu_set_t` is a plain array of bits, valid when zeroed.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -688,12 +695,16 @@ impl UringFile {
         }
         .user_data(WRITE);
         // SAFETY: the write reads either the operation's buffer, a heap
-        // allocation owned by `self.in_flight`, or the staging memory, and
-        // neither is changed nor let go of until its completion is collected
-        // (`stage` runs only with nothing in flight, and `poll_write_sync`,
-        // `drop` and `abandon` leak the memory if the kernel cannot be shown
-        // to be done with it); the file it writes to, registered or not,
-        // stays open for as long as the ring.
+        // allocation owned by `self.in_flight`, or the staging memory, owned
+        // by `self.staging`, and neither is changed nor let go of until its
+        // completion is collected: `stage` runs only with nothing in flight,
+        // and where the completion is not collected, because
+        // `poll_write_sync` is called on a thread other than the ring's or
+        // because `abandon` (which `drop` calls) cannot drain the ring, both
+        // the operation's buffer and, for a direct write, the staging memory
+        // are leaked, never freed, and the file takes no more writes; the
+        // file it writes to, registered or not, stays open for as long as
+        // the ring.
         let queued = unsafe {
             let mut sq = self.ring().submission();
             sq.is_empty() && sq.push(&entry).is_ok()
@@ -892,10 +903,15 @@ impl File for UringFile {
         if !self.on_owner() {
             // The completion may never come to this thread, so rather than
             // wait for it forever the write fails. The kernel may still be
-            // using the buffer, so it is left to it, and the ring takes
-            // nothing more.
+            // using the buffer, and for a direct write the staging memory
+            // it may have been copied to, so both are left to it, as
+            // `abandon` leaves them, and the ring takes nothing more.
             let op = self.in_flight.take()?;
             std::mem::forget(op.buf);
+            if op.direct {
+                std::mem::forget(self.staging.take());
+                self.fixed_buf = false;
+            }
             self.spoiled = true;
             return Some((
                 IoBuf::new(),
