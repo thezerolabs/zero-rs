@@ -1780,14 +1780,40 @@ mod tests {
         // still be in the queue: the others' share does not grow.
         drop(second);
         assert_eq!(first.share(), 4_778);
-        // Every call counts in the number of ports made, the ones refused
-        // too, but the share is worked out for at most the most there can
-        // be, so the refused calls take nothing from it.
+        // A call past the most ports is refused and not counted, and the
+        // share is worked out for at most the most there can be, so the
+        // refused calls take nothing from it.
         let third = runtime.edge(|| {}).unwrap();
         for _ in 0..10 {
             assert!(runtime.edge(|| {}).is_err());
         }
         assert_eq!((first.share(), third.share()), (3_584, 3_584));
+        let made = runtime.shared.next_edge.load(Ordering::SeqCst);
+        // However high the count of ports were to stand, as after 2^32
+        // refused calls, no number is given out twice.
+        runtime.shared.next_edge.store(u32::MAX, Ordering::SeqCst);
+        for _ in 0..2 {
+            if let Ok(port) = runtime.edge(|| {}) {
+                panic!("port {} was given out again", port.id());
+            }
+        }
+        assert_eq!(made, 3);
+    }
+
+    #[test]
+    fn a_port_whose_place_is_taken_already_is_refused_rather_than_given_out_unseen() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.max_edges = 3);
+        let _first = runtime.edge(|| {}).unwrap();
+        // The place of the next port is filled already, as a second port
+        // with its number would find it: answers for that number would go
+        // to the other port.
+        let (_other, me) = EdgePort::new(1, runtime.shared.clone(), Box::new(|| {}));
+        assert!(runtime.shared.edges[1].set(me).is_ok());
+        match runtime.edge(|| {}) {
+            Ok(port) => panic!("port {} was given out with no place of its own", port.id()),
+            Err(error) => assert!(matches!(error, RuntimeError::Config(_)), "{error:?}"),
+        }
     }
 
     #[test]
