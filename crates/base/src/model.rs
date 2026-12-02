@@ -1,11 +1,12 @@
-//! Models of the two queues under loom.
+//! Models of the two queues and of the wait cell under loom.
 //!
 //! loom runs the body of a model once for every order in which its threads
 //! can take their steps, and with every value a load may return under the
 //! ordering it asks for. It reports a slot that two threads touch at once,
 //! a thread that waits for good, and a value that is never dropped. The
-//! queues are the code of `crate::mpsc` and `crate::spsc` itself: built
-//! with `--cfg loom`, `crate::sync` gives them loom's atomics and cells.
+//! queues and the cell are the code of `crate::mpsc`, `crate::spsc` and
+//! `crate::wait_cell` itself: built with `--cfg loom`, `crate::sync` gives
+//! them loom's atomics, cells, threads and parking.
 //!
 //! The models are built and run by nothing but this command, from the root
 //! of the repository:
@@ -22,10 +23,13 @@
 //! the processor while it could still run. Three is what a model uses when
 //! the variable is not set.
 
-use loom::sync::Arc;
+use std::task::{Wake, Waker};
+
 use loom::sync::atomic::{AtomicU8, AtomicUsize, Ordering, fence};
+use loom::sync::{Arc, Mutex};
 use loom::thread;
 
+use crate::wait_cell::{WaitCell, Waiter};
 use crate::{mpsc, spsc};
 
 /// Runs `body` under every schedule within the bound on preemptions.
@@ -295,5 +299,307 @@ fn a_ring_dropped_with_values_in_it_drops_them() {
         drop(rx.pop());
         drop(rx);
         producer.join().unwrap();
+    });
+}
+
+// ---- the cell a waiter waits on
+//
+// The reply slot and the subscription stream of `crates/runtime` keep what
+// is waited for under a mutex of their own, signal the cell while they hold
+// it, and wake the waiter the signal hands back once they have let it go.
+// Where a model needs those steps they are written out again here, over the
+// cell itself, as `src/slot.rs` and `src/stream.rs` take them, because those
+// are private to that crate. If they change there, they have to change here.
+//
+// loom has no `park_timeout`, so a wait that ends on a timeout is modelled
+// by its last step, `WaitCell::cancel`, and not by the park before it.
+
+/// A waker that counts its wake-ups. It holds a value that loom counts, so a
+/// waker that is never dropped makes the model fail.
+struct Counted(Arc<AtomicUsize>);
+
+impl Wake for Counted {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A waker, and the count of its wake-ups.
+fn counted_waker() -> (Waker, Arc<AtomicUsize>) {
+    let woken = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(std::sync::Arc::new(Counted(woken.clone())));
+    (waker, woken)
+}
+
+/// Wakes what a signal handed back. Returns whether there was a waiter.
+fn wake_taken(waiter: Option<Waiter>) -> bool {
+    match waiter {
+        Some(waiter) => {
+            waiter.wake();
+            true
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn a_thread_that_registers_and_sleeps_is_woken_by_the_signal_and_sees_what_came_before_it() {
+    check(|| {
+        let cell = Arc::new(WaitCell::new());
+        let value = Arc::new(AtomicUsize::new(0));
+        // The signal comes before the registration, in the middle of it, or
+        // after it, as loom chooses.
+        let waiter = {
+            let (cell, value) = (cell.clone(), value.clone());
+            thread::spawn(move || {
+                cell.wait();
+                value.load(Ordering::Relaxed)
+            })
+        };
+        value.store(7, Ordering::Relaxed);
+        wake_taken(cell.signal());
+        assert_eq!(waiter.join().unwrap(), 7);
+    });
+}
+
+#[test]
+fn a_signal_before_the_waiter_registers_wakes_nobody_and_the_waiter_does_not_sleep() {
+    check(|| {
+        let cell = Arc::new(WaitCell::new());
+        let signaller = {
+            let cell = cell.clone();
+            thread::spawn(move || wake_taken(cell.signal()))
+        };
+        assert!(!signaller.join().unwrap(), "nobody was registered");
+        let (waker, woken) = counted_waker();
+        assert!(!cell.register_waker(&waker));
+        drop(waker);
+        cell.wait();
+        assert_eq!(woken.load(Ordering::Relaxed), 0);
+    });
+}
+
+/// What the stream does with an item: queues it and signals while it holds
+/// the lock, and wakes the waiter once it has let the lock go.
+fn offer(items: &Mutex<Vec<usize>>, cell: &WaitCell, item: usize) {
+    let waiter = {
+        let mut items = items.lock().unwrap();
+        items.push(item);
+        cell.signal()
+    };
+    wake_taken(waiter);
+}
+
+#[test]
+fn every_item_of_two_producers_reaches_a_consumer_that_waits_between_them() {
+    check(|| {
+        let items = Arc::new(Mutex::new(Vec::new()));
+        let cell = Arc::new(WaitCell::new());
+        // The consumer looks, waits when it finds nothing, and makes the cell
+        // new before it looks again, as `Subscription::recv` does.
+        let consumer = {
+            let (items, cell) = (items.clone(), cell.clone());
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                loop {
+                    got.append(&mut items.lock().unwrap());
+                    if got.len() == 2 {
+                        break;
+                    }
+                    cell.wait();
+                    drop(cell.reset());
+                }
+                got.sort_unstable();
+                got
+            })
+        };
+        let producer = {
+            let (items, cell) = (items.clone(), cell.clone());
+            thread::spawn(move || offer(&items, &cell, 1))
+        };
+        offer(&items, &cell, 2);
+        producer.join().unwrap();
+        assert_eq!(consumer.join().unwrap(), [1, 2]);
+    });
+}
+
+#[test]
+fn two_signals_at_once_wake_a_registered_waker_once() {
+    check(|| {
+        let cell = Arc::new(WaitCell::new());
+        let signallers: Vec<_> = (0..2)
+            .map(|_| {
+                let cell = cell.clone();
+                thread::spawn(move || wake_taken(cell.signal()))
+            })
+            .collect();
+        let (waker, woken) = counted_waker();
+        let registered = cell.register_waker(&waker);
+        drop(waker);
+        let took: usize = signallers
+            .into_iter()
+            .map(|signaller| usize::from(signaller.join().unwrap()))
+            .sum();
+        assert_eq!(
+            took,
+            usize::from(registered),
+            "a waker that stayed registered is taken by one signal, and no other is"
+        );
+        assert_eq!(woken.load(Ordering::Relaxed), took);
+        assert!(cell.is_signalled() && !cell.has_waiter());
+    });
+}
+
+#[test]
+fn a_waiter_that_goes_away_as_the_signal_comes_is_woken_only_if_the_signal_took_it() {
+    check(|| {
+        let cell = Arc::new(WaitCell::new());
+        let (waker, woken) = counted_waker();
+        assert!(cell.register_waker(&waker));
+        drop(waker);
+        let signaller = {
+            let cell = cell.clone();
+            thread::spawn(move || wake_taken(cell.signal()))
+        };
+        let signalled = cell.cancel();
+        let took = signaller.join().unwrap();
+        assert!(
+            !took || signalled,
+            "a waiter that the signal took hears of it"
+        );
+        assert_eq!(woken.load(Ordering::Relaxed), usize::from(took));
+        assert!(cell.is_signalled() && !cell.has_waiter());
+        assert!(cell.reset().is_none());
+        assert!(!cell.is_signalled());
+    });
+}
+
+#[test]
+fn a_waker_replaced_by_another_is_never_woken_in_its_place() {
+    check(|| {
+        let cell = Arc::new(WaitCell::new());
+        let (first, first_woken) = counted_waker();
+        let (second, second_woken) = counted_waker();
+        assert!(cell.register_waker(&first));
+        drop(first);
+        let signaller = {
+            let cell = cell.clone();
+            thread::spawn(move || wake_taken(cell.signal()))
+        };
+        let registered = cell.register_waker(&second);
+        drop(second);
+        let took = signaller.join().unwrap();
+        let first = first_woken.load(Ordering::Relaxed);
+        let second = second_woken.load(Ordering::Relaxed);
+        if registered {
+            assert_eq!((first, second), (0, 1), "the second took the first's place");
+        } else {
+            // The signal came before the second registration was done: it
+            // took the first waker, or found the cell busy and took nothing,
+            // and the caller was told not to sleep.
+            assert_eq!(second, 0);
+            assert_eq!(first, usize::from(took));
+        }
+    });
+}
+
+/// A reply slot as `crates/runtime` keeps one: under its mutex, the
+/// generation of its present use and the value; beside it, the cell.
+struct Slot {
+    inner: Mutex<(u64, Option<usize>)>,
+    cell: WaitCell,
+}
+
+impl Slot {
+    fn new() -> Slot {
+        Slot {
+            inner: Mutex::new((0, None)),
+            cell: WaitCell::new(),
+        }
+    }
+
+    /// Starts a use of the slot. Returns its generation.
+    fn begin(&self) -> u64 {
+        self.inner.lock().unwrap().0
+    }
+
+    /// A sender of the use `generation` gives its value. Only the first
+    /// counts, and a use that is over takes none.
+    fn fill(&self, generation: u64, value: usize) {
+        let waiter = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.0 != generation || inner.1.is_some() {
+                return;
+            }
+            inner.1 = Some(value);
+            self.cell.signal()
+        };
+        wake_taken(waiter);
+    }
+
+    /// Ends the use, and hands back its value if it came: the caller took
+    /// it, or went away.
+    fn end(&self) -> Option<usize> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.0 += 1;
+        drop(self.cell.reset());
+        inner.1.take()
+    }
+
+    /// The caller waits for the value, then ends the use.
+    fn wait(&self) -> usize {
+        self.cell.wait();
+        self.end()
+            .expect("a slot that is signalled holds its value")
+    }
+}
+
+#[test]
+fn a_slot_used_again_waits_for_its_own_value_whatever_the_last_sender_does_late() {
+    check(|| {
+        let slot = Arc::new(Slot::new());
+        // The first call's sender gives a value and then tries again, which
+        // may come once the slot is in its next use. Its wake-up may come
+        // then too.
+        let first = slot.begin();
+        {
+            let slot = slot.clone();
+            thread::spawn(move || {
+                slot.fill(first, 1);
+                slot.fill(first, 9);
+            });
+        }
+        assert_eq!(slot.wait(), 1);
+        let second = slot.begin();
+        {
+            let slot = slot.clone();
+            thread::spawn(move || slot.fill(second, 2));
+        }
+        assert_eq!(slot.wait(), 2, "the next call ends on its own value");
+    });
+}
+
+#[test]
+fn a_slot_whose_caller_went_away_takes_nothing_from_its_late_sender() {
+    check(|| {
+        let slot = Arc::new(Slot::new());
+        let first = slot.begin();
+        {
+            let slot = slot.clone();
+            thread::spawn(move || slot.fill(first, 1));
+        }
+        // The first caller polls once, then goes away, with or without its
+        // value.
+        let (waker, woken) = counted_waker();
+        let _ = slot.cell.register_waker(&waker);
+        drop(waker);
+        let _ = slot.end();
+        let second = slot.begin();
+        {
+            let slot = slot.clone();
+            thread::spawn(move || slot.fill(second, 2));
+        }
+        assert_eq!(slot.wait(), 2);
+        assert!(woken.load(Ordering::Relaxed) <= 1);
     });
 }

@@ -1,6 +1,7 @@
-//! The types the queues are built from: the atomics, the cell that holds a
-//! slot, the shared pointer to a queue, and the hint of a loop that waits
-//! for another thread.
+//! The types the queues and the wait cell are built from: the atomics, the
+//! cell that holds a slot or a waiter, the shared pointer to a queue, the
+//! hint of a loop that waits for another thread, and a thread's handle and
+//! its parking.
 //!
 //! In every build but one they are the standard library's. In this crate's
 //! own tests built with `--cfg loom` they are loom's instead, so that the
@@ -13,6 +14,7 @@ mod types {
     pub(crate) use std::hint::spin_loop;
     pub(crate) use std::sync::Arc;
     pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
+    pub(crate) use std::thread::{Thread, current, park};
 
     /// The standard library's cell, reached the way loom's is: through a
     /// function that is given the pointer. That is all the difference there
@@ -51,6 +53,7 @@ mod types {
     pub(crate) use loom::hint::spin_loop;
     pub(crate) use loom::sync::Arc;
     pub(crate) use loom::sync::atomic::{AtomicUsize, Ordering};
+    pub(crate) use loom::thread::{Thread, current, park};
 
     /// The value of an atomic that no other thread can reach any more.
     pub(crate) fn owned(atomic: &mut AtomicUsize) -> usize {
