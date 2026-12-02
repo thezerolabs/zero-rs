@@ -1346,4 +1346,32 @@ mod tests {
         assert_eq!(store.held(), vec![Lsn(1), Lsn(2)]);
         assert!(store.check(Lsn(1)).unwrap());
     }
+
+    #[test]
+    fn a_save_after_the_store_is_opened_again_leaves_a_snapshot_below_it_that_reads_back() {
+        let disk = disk();
+        let dir = disk.dir("s");
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        store.save(Lsn(10), b"ten").unwrap();
+        store.save(Lsn(20), b"twenty").unwrap();
+        drop(store);
+        // The newer decays where it lies, and a new process opens the store:
+        // nothing has read either file since.
+        assert!(disk.corrupt("s", &snapshot_name(20), 34, 0x08));
+        let mut store = FileSnapshotStore::open(dir.clone(), 2).unwrap();
+        assert_eq!(store.held(), vec![Lsn(10), Lsn(20)]);
+        store.save(Lsn(30), b"thirty").unwrap();
+        // The one at 10, the last that read back before the save, is still
+        // there to fall back on: the damaged file did not make room for the
+        // new one at its cost.
+        assert_eq!(
+            FileSnapshotStore::read_intact(&*dir).unwrap(),
+            vec![(Lsn(10), b"ten".to_vec()), (Lsn(30), b"thirty".to_vec())]
+        );
+        // So when the new one decays too, there is still one to start from.
+        assert!(disk.corrupt("s", &snapshot_name(30), 34, 0x08));
+        drop(store);
+        let mut store = FileSnapshotStore::open(dir, 2).unwrap();
+        assert_eq!(store.latest().unwrap(), Some((Lsn(10), b"ten".to_vec())));
+    }
 }
