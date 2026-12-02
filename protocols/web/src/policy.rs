@@ -31,6 +31,12 @@
 //! listener that trusts addresses inside a network names the hosts it
 //! answers for with [`OriginPolicy::allow_host`]; a request for any other is
 //! answered 421.
+//!
+//! An `Origin` of `null` is refused, and cannot be let in: any page can make
+//! itself one, by a sandbox for instance. A browser also sends `null` on
+//! the `POST` of a form from a page served with `Referrer-Policy:
+//! no-referrer`, even to the page's own server, so pages that post forms to
+//! the server keep another referrer policy.
 
 use std::fmt;
 
@@ -79,6 +85,12 @@ impl OriginPolicy {
 
     /// Lets in requests from any origin: the check as it was before there
     /// was one. Answers for any host.
+    ///
+    /// Only for a listener that takes no request on the strength of what a
+    /// browser sends by itself: a cookie, HTTP authentication, a client
+    /// certificate, or an address inside a network. With every origin let
+    /// in, any page that a user of such a listener opens can send it
+    /// commands and open WebSockets as that user.
     pub const fn any_origin() -> OriginPolicy {
         OriginPolicy {
             any_origin: true,
@@ -89,7 +101,8 @@ impl OriginPolicy {
 
     /// Lets in `origin` as well, given as a browser sends it:
     /// `https://app.example` or `http://localhost:8080`. `*` lets in any
-    /// origin.
+    /// origin, which is safe only where
+    /// [`OriginPolicy::any_origin`] says.
     ///
     /// `null`, the origin of a sandboxed page, a file or a redirect across
     /// sites, cannot be let in: any page can make itself one.
@@ -109,6 +122,11 @@ impl OriginPolicy {
     /// host given with no port, `api.example`, is answered on every port;
     /// one given with a port, `api.example:8443`, only on that port, where a
     /// request that names no port names the default port of its scheme.
+    ///
+    /// That scheme is the one the request arrived with. Behind a proxy that
+    /// ends TLS, a request arrives as `http`, and one that names no port is
+    /// taken as on port 80, not 443, although an `https` origin is let in
+    /// on it: there, name the host with no port.
     pub fn allow_host(mut self, host: &str) -> Result<OriginPolicy, PolicyError> {
         let host = Host::parse(host).ok_or_else(|| PolicyError::host(host))?;
         if !self.hosts.contains(&host) {

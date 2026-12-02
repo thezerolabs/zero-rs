@@ -22,10 +22,22 @@ pub struct H3Config {
     /// with `H3_REQUEST_REJECTED`, which tells the client that it may send
     /// the request again. The transport's own limit on two-way streams
     /// should be no higher than this.
+    ///
+    /// A stream refused for this limit counts against the limit on resets
+    /// ([`H3Carrier::with_reset_limit`](crate::H3Carrier::with_reset_limit)),
+    /// which is fair only while a client cannot meet this limit by keeping
+    /// to the transport's: nothing tells an HTTP/3 client of this one. With
+    /// the transport's limit higher, a client that opens all the streams it
+    /// is allowed has each refusal counted, and with them its retries.
     pub max_request_streams: usize,
     /// How many of the open request streams may hold a request that has not
     /// arrived in full. While that many do, a new stream is refused with
     /// `H3_REQUEST_REJECTED`.
+    ///
+    /// A stream refused for this limit counts against the limit on resets
+    /// too, and nothing tells a client of it either: set below
+    /// `max_request_streams`, it can count a client that keeps to every
+    /// limit it was told of.
     pub max_partial_requests: usize,
     /// How long a request that is still arriving, or output that waits for
     /// the client, may go with nothing moving at the minimum rate. When that
