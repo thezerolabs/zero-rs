@@ -545,6 +545,11 @@ pub struct Replica {
     sync: Option<Sync>,
     early: BTreeMap<u64, (BatchHeader, Bytes)>,
     // In a view change.
+    /// It started, in a group of more than one, from a superblock that
+    /// says it voted in the last view, whose primary it is: it may have led
+    /// that view already, and the view cannot be handed on, so it never
+    /// leads it (DX15128).
+    barred: bool,
     deadline: Nanos,
     svc: u32,
     svc_sent: Option<Nanos>,
@@ -647,6 +652,7 @@ impl Replica {
             asking: None,
             sync: None,
             early: BTreeMap::new(),
+            barred: false,
             deadline: now,
             svc: 0,
             svc_sent: None,
@@ -735,9 +741,14 @@ impl Replica {
                 // that view: what it may have promised is to help no view
                 // after a later one form, and the next view cannot form once
                 // a later one has (D382). So it hands the view on at once,
-                // unless that view is the last there is.
+                // unless that view is the last there is. Then it may have led
+                // that view with a log some backup holds past what its own
+                // log kept, and leading it again would start one view with
+                // two logs: it stays in the view and never leads it
+                // (DX15128). A group of one has no other log.
                 let led = r.primary_of(r.view) == r.cfg.replica;
                 if !(led && r.raise(now, out)) {
+                    r.barred = led && r.cfg.replicas > 1;
                     r.deadline = now + r.spread();
                     out.push(Output::Role {
                         view: r.view,
@@ -2241,7 +2252,10 @@ impl Replica {
     fn view_change_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let me = self.cfg.replica;
         let primary = self.primary_of(self.view);
-        if !self.anchored || self.sb_durable.voted_view < self.view {
+        if !self.anchored || self.sb_durable.voted_view < self.view || self.barred {
+            // A barred replica takes no part in forming its view: it chooses
+            // no log, and so never comes to lead it. It still serves its
+            // peers' requests for headers, batches and snapshots.
             return;
         }
         if self.svc_sent.is_none() {
