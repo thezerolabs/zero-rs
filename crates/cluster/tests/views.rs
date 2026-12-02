@@ -43,9 +43,17 @@ fn hand(g: &mut Group, to: usize, from: u16, view: u64, body: Body) -> usize {
     g.sent.len()
 }
 
+/// The log view and the view of the superblock a disk holds, if it holds
+/// one.
+type Stored = Option<(u64, u64)>;
+
+/// What is seen of one replica: its view, its role, and what its disk
+/// holds.
+type Seen = (u64, Role, Stored);
+
 /// Of each replica: its view, its role, and the log view and the view of
 /// the superblock its disk holds.
-fn state(g: &Group) -> Vec<(u64, Role, Option<(u64, u64)>)> {
+fn state(g: &Group) -> Vec<Seen> {
     (0..g.nodes.len())
         .map(|i| {
             let stored = g.nodes[i]
