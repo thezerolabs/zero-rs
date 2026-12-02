@@ -14,7 +14,9 @@
 #       order above.
 #
 # The output of each step goes to target/gate/<step>.log (GATE_LOGS). A step that fails prints
-# the lines of its log that say what failed, and then the end of the log.
+# the lines of its log that say what failed, what each test that failed printed (its panic
+# message included), and then the end of the log. The next run overwrites the log, so a failure
+# that comes now and then is known only from what the gate printed.
 #
 # Needs the stable toolchain with rustfmt and clippy, and nothing else. The script says nothing
 # about the machine it runs on: what a runner has to declare, such as ZR_EXPECT_URING=1 where
@@ -74,6 +76,9 @@ run() {
   fi
   echo "gate: $1: FAILED with exit $code, ${took}s$(counts "$log")"
   grep -E '^(error|warning)|^test .* FAILED$|panicked at|^Diff in ' "$log" | head -n 40
+  # The test harness gives back what a failed test printed between `---- <name> stdout ----`
+  # and the list that starts with `failures:`.
+  awk '/^---- .* stdout ----$/ { p = 1 } /^failures:$/ { p = 0 } p' "$log" | head -n 200
   echo "gate: $1: the end of $log:"
   tail -n 25 "$log"
   failed="$failed $1"
