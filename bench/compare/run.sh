@@ -31,7 +31,9 @@
 #   compare: <system>: skipped: <what is missing>
 #
 # and goes on. A run that a system cannot make (a level it does not have, a message it cannot hold)
-# is printed as `compare: <run>: not run: <why>`. Neither makes the runner fail.
+# is printed as `compare: <run>: not run: <why>`. Neither makes the runner fail, unless the system is
+# named in COMPARE_REQUIRE: then a missing install is a failure, so that a system that goes away
+# turns the list red instead of a quiet "skipped".
 #
 # A run is named <system>-<level>-<S>-<R>-<T>. Its whole output goes to DIR/<run>.txt (DIR is --out,
 # target/compare by default), after a head that says what ran, on which machine and on how many
@@ -48,9 +50,16 @@
 # the loopback interface for them and gives them to the driver, and the output says which; zero-rs
 # runs its three nodes in its one process, on ports it takes itself.
 #
+# The logs of a system's own processes (a broker, a media driver, a replica) go to DIR/<run>.logs,
+# which is removed when the run passed and kept when it failed.
+#
 # A run fails when its driver exits with a status other than 0, hits its time limit, prints no
-# `compare ` line, or leaves a process that cannot be stopped. The runner then prints the end of
-# the run's output, goes on with the other runs, and exits 1 at the end. It exits 2 for a mistake in
+# `compare ` line, prints one that is not in the README's form (its 23 fields in their order, this
+# run's system, level, size and rate, whole numbers where the README has counts, and every message
+# of the run counted once: scheduled = acked + refused + unanswered + unsent, missed = refused +
+# unanswered + unsent, one latency for each acknowledgement), or leaves a process that cannot be
+# stopped. A line the runner cannot read is never taken for a pass. The runner then prints the end
+# of the run's output, goes on with the other runs, and exits 1 at the end. It exits 2 for a mistake in
 # its options or a tool it needs that is missing (timeout, setsid, pgrep, pkill; taskset with
 # COMPARE_CPUS), and 0 otherwise.
 #
@@ -64,6 +73,8 @@
 #   COMPARE_COMMIT   the commit each output names (default: that of the clone, else `unknown`)
 #   COMPARE_ZR_BENCH a zr-bench built already, used in place of building one
 #   COMPARE_KEEP_DATA=1 keeps each run's data folder
+#   COMPARE_REQUIRE  systems whose missing install is a failure: `all`, or names of systems or of
+#                    their folders, separated by spaces or commas
 # and the variables each driver's README names, which say where each system is installed.
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -300,6 +311,58 @@ fail() {
   failed=$((failed + 1))
 }
 
+# required <system>: whether COMPARE_REQUIRE names it, its folder, or `all`.
+required() {
+  for r in $(echo "${COMPARE_REQUIRE:-}" | tr ',' ' '); do
+    case "$r" in all | "$1" | "$(dir_of "$1")") return 0 ;; esac
+  done
+  return 1
+}
+
+# skip <system> <what is missing>: the system cannot be run here.
+skip() {
+  if required "$1"; then
+    fail "$1" "$2, and COMPARE_REQUIRE asks for it"
+  else
+    echo "compare: $1: skipped: $2"
+    skipped=$((skipped + 1))
+  fi
+}
+
+# The fields of the `compare ` line, in the README's order.
+FIELDS="system version level nodes transport payload rate seconds warmup scheduled acked refused"
+FIELDS="$FIELDS unanswered unsent missed behind_max_ns count mean_ns p50_ns p99_ns p99.9_ns"
+FIELDS="$FIELDS p99.99_ns max_ns"
+
+# check_line <line> <system> <level> <payload> <rate>: whether the line is in the README's form,
+# for this run. Prints what is wrong when it is not.
+check_line() {
+  printf '%s\n' "$1" | awk -v want="$FIELDS" -v sys="$2" -v lvl="$3" -v pay="$4" -v rate="$5" '
+    function bad(why) { print why; wrong = 1; exit 1 }
+    {
+      n = split(want, w, " ")
+      if ($1 != "compare") bad("it does not begin with compare")
+      if (NF - 1 < n) bad("it has " NF - 1 " fields, fewer than the " n " the README lists")
+      for (i = 1; i <= n; i++) {
+        f = $(i + 1)
+        k = index(f, "=")
+        if (k == 0 || substr(f, 1, k - 1) != w[i]) bad("its field " i " is " f ", where the README has " w[i] "=")
+        v[w[i]] = substr(f, k + 1)
+        if (v[w[i]] == "") bad(w[i] " has no value")
+        if (i >= 10 && v[w[i]] !~ /^[0-9]+$/) bad(w[i] "=" v[w[i]] " is not a whole number")
+      }
+      for (i = n + 2; i <= NF; i++) if (index($i, "=") < 2) bad("its own field " $i " is not name=value")
+      if (v["system"] != sys) bad("system=" v["system"] ", but the run is of " sys)
+      if (v["level"] != lvl) bad("level=" v["level"] ", but the run is at " lvl)
+      if (v["payload"] + 0 != pay + 0) bad("payload=" v["payload"] ", but the run sends " pay " bytes")
+      if (v["rate"] + 0 != rate + 0) bad("rate=" v["rate"] ", but the run is at " rate " a second")
+      if (v["missed"] + 0 != v["refused"] + v["unanswered"] + v["unsent"]) bad("missed is not refused + unanswered + unsent")
+      if (v["scheduled"] + 0 != v["acked"] + v["missed"]) bad("scheduled is not acked + missed")
+      if (v["count"] + 0 != v["acked"] + 0) bad("count is not acked: each acknowledgement has one latency")
+    }
+    END { if (NR != 1 && !wrong) { print "it is not one line"; exit 1 } }'
+}
+
 zrbench=""
 zrbench_ok=no
 # prepare_zero_rs: builds zr-bench in release, or takes COMPARE_ZR_BENCH.
@@ -365,6 +428,9 @@ run_one() {
       set -- "$@" --dir "$dir"
     fi
   else
+    logs="$out/$run.logs"
+    rm -rf "$logs"
+    mkdir -p "$logs"
     ports="$(free_ports 24)"
     nodes_said="1, on this machine"
     if [ "$level" = quorum ]; then
@@ -372,7 +438,7 @@ run_one() {
     fi
     export COMPARE_PAYLOAD="$payload" COMPARE_RATE="$rate" COMPARE_SECONDS="$seconds"
     export COMPARE_WARMUP="$warmup" COMPARE_GRACE="$grace" COMPARE_DATA="$dir" COMPARE_PORTS="$ports"
-    export COMPARE_CLASSES="$out/classes"
+    export COMPARE_CLASSES="$out/classes" COMPARE_LOGS="$logs"
     set -- sh "$here/$(dir_of "$name")/driver.sh" run "$name" "$level"
   fi
   if [ -n "${COMPARE_CPUS:-}" ]; then
@@ -407,6 +473,8 @@ run_one() {
   current_dir=""
   rm -f "$sidfile"
   made=$((made + 1))
+  before=$failed
+  lines="$(grep -c '^compare ' "$file")"
   line="$(grep '^compare ' "$file" | tail -n 1)"
   if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
     fail "$run" "it hit its limit of $limit s" "$file"
@@ -414,6 +482,11 @@ run_one() {
     fail "$run" "its driver exited with status $code" "$file"
   elif [ -z "$line" ]; then
     fail "$run" "its driver printed no compare line" "$file"
+  elif [ "$lines" -ne 1 ]; then
+    fail "$run" "its driver printed $lines compare lines, not one" "$file"
+  elif ! wrong="$(check_line "$line" "$name" "$level" "$payload" "$rate")"; then
+    echo "$line"
+    fail "$run" "its compare line is not in the README's form: ${wrong:-the check could not read it}" "$file"
   elif [ "$stopped" -ne 0 ]; then
     echo "$line"
     fail "$run" "it left processes that could not be stopped" "$file"
@@ -422,6 +495,14 @@ run_one() {
   fi
   if [ "${COMPARE_KEEP_DATA:-0}" != 1 ]; then
     rm -rf "$dir"
+  fi
+  if [ -n "${logs:-}" ]; then
+    if [ "$failed" -eq "$before" ]; then
+      rm -rf "$logs"
+    else
+      echo "compare: $run: the logs of its processes are kept in $logs"
+    fi
+    logs=""
   fi
 }
 
@@ -441,13 +522,11 @@ for name in $chosen; do
     fi
   else
     if [ ! -f "$here/$d/driver.sh" ]; then
-      echo "compare: $name: skipped: its driver, $d/driver.sh, is not in this checkout"
-      skipped=$((skipped + 1))
+      skip "$name" "its driver, $d/driver.sh, is not in this checkout"
       continue
     fi
     if ! missing="$(sh "$here/$d/driver.sh" find "$name" 2>&1)"; then
-      echo "compare: $name: skipped: $missing"
-      skipped=$((skipped + 1))
+      skip "$name" "${missing:-its driver did not find it, and did not say what is missing}"
       continue
     fi
     version="$(sh "$here/$d/driver.sh" version "$name" 2> /dev/null)"
@@ -495,7 +574,8 @@ for name in $chosen; do
 done
 
 if [ "$list" = yes ]; then
-  echo "compare: listed; $notrun runs could not be made and $skipped systems would be skipped"
+  echo "compare: listed; $notrun runs could not be made, $skipped systems would be skipped and $failed would fail"
+  [ "$failed" -eq 0 ] || exit 1
   exit 0
 fi
 echo "compare: $made runs made, $failed failed, $notrun not run, $skipped systems skipped"
