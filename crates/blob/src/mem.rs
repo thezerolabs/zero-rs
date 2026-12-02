@@ -697,4 +697,28 @@ mod tests {
         );
         assert_eq!(store.lock().added.len(), 65_536);
     }
+
+    #[test]
+    fn a_tenant_that_has_added_nothing_is_not_kept_among_the_counted() {
+        let mut store = MemBlobStore::with_config(BlobConfig {
+            scope: crate::BlobScope::TenantKeyed {
+                secret: crate::BlobSecret::new([3u8; 32]),
+            },
+            max_added_bytes_per_tenant: Some(10),
+            ..BlobConfig::default()
+        })
+        .unwrap();
+        // An empty blob adds nothing, and nor does one that is there
+        // already.
+        let id = store.begin_for(b"a").unwrap();
+        store.finish(id).unwrap();
+        assert!(store.lock().added.is_empty());
+        for _ in 0..2 {
+            let id = store.begin_for(b"b").unwrap();
+            store.write(id, b"kept").unwrap();
+            store.finish(id).unwrap();
+        }
+        let counted: Vec<u64> = store.lock().added.values().copied().collect();
+        assert_eq!(counted, [4]);
+    }
 }

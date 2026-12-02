@@ -5277,4 +5277,34 @@ mod tests {
         assert_eq!(store.shared.added().len(), 65_536);
         assert!(!store.is_failed());
     }
+
+    #[test]
+    fn a_tenant_left_with_nothing_counted_is_not_kept_among_the_counted() {
+        let disk = disk();
+        let mut config = keyed(3);
+        config.max_added_bytes_per_tenant = Some(100);
+        let mut store = FileBlobStore::open(disk.dir("b"), config.clone()).unwrap();
+        // An empty blob adds nothing.
+        put_for(&mut store, b"a", b"");
+        assert!(store.shared.added().is_empty());
+        // A blob refused past the limit adds nothing.
+        let id = store.begin_for(b"a").unwrap();
+        store.write(id, &[1u8; 101]).unwrap();
+        let refused = store.finish(id);
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(_))),
+            "{refused:?}"
+        );
+        assert!(store.shared.added().is_empty());
+        put_for(&mut store, b"a", b"kept");
+        assert_eq!(store.shared.added().len(), 1);
+        // Once the store is opened again, a blob that is there already adds
+        // nothing, and the tenant whose count it took up for a while is
+        // let go again.
+        drop(store);
+        let mut store = FileBlobStore::open(disk.dir("b"), config).unwrap();
+        put_for(&mut store, b"a", b"kept");
+        assert!(store.shared.added().is_empty());
+        assert_eq!(store.tenant_use(b"a").added_bytes, 0);
+    }
 }
