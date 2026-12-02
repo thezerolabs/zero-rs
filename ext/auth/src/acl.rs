@@ -9,8 +9,13 @@ use zr_gateway::{Check, CheckCtx, Kind, Message, Verdict};
 /// The most rules an [`Acl`] holds.
 pub const MAX_RULES: usize = 1024;
 
-/// The longest principal, name or name prefix a rule may hold, in bytes.
+/// The longest principal, name, name prefix, tenant or key prefix a rule
+/// may hold, in bytes.
 pub const MAX_PATTERN_LEN: usize = 255;
+
+/// The byte the tenant check puts between a tenant and the key the client
+/// sent when it isolates keys: `<tenant> 0x1F <key>`.
+const SEPARATOR: u8 = 0x1F;
 
 /// Which senders a rule covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +90,10 @@ impl Kinds {
     /// Requests to subscribe.
     pub const SUBSCRIBE: Kinds = Kinds(1 << 3);
     /// Requests to end a subscription.
+    ///
+    /// The gateway ends a subscription without running the checks, so no
+    /// rule ever holds for this kind: a rule on it alone is refused with
+    /// [`AclError::Unsubscribe`]. In a set with other kinds it does nothing.
     pub const UNSUBSCRIBE: Kinds = Kinds(1 << 4);
     /// Every kind.
     pub const ALL: Kinds = Kinds(0b1_1111);
@@ -119,14 +128,18 @@ impl BitOr for Kinds {
 pub enum AclError {
     /// The table already holds [`MAX_RULES`] rules.
     Full,
-    /// A principal, name or prefix is longer than [`MAX_PATTERN_LEN`].
+    /// A principal, name, tenant or prefix is longer than
+    /// [`MAX_PATTERN_LEN`].
     TooLong,
     /// The rule names an empty principal. Use [`Who::Anyone`] to cover
     /// messages without one.
     EmptyPrincipal,
-    /// The rule names no kind but [`Kinds::UNSUBSCRIBE`].
+    /// The rule names no kind but [`Kinds::UNSUBSCRIBE`], and so could
+    /// never hold: the gateway ends a subscription without running the
+    /// checks.
     Unsubscribe,
-    /// The rule names an empty tenant, or one that holds the byte `0x1F`.
+    /// The rule names an empty tenant, or one that holds the byte `0x1F`,
+    /// which no tenant the tenant check lets through does.
     Tenant,
 }
 
@@ -136,18 +149,38 @@ impl fmt::Display for AclError {
             AclError::Full => write!(f, "the table already holds {MAX_RULES} rules"),
             AclError::TooLong => write!(
                 f,
-                "a principal, name or prefix is longer than {MAX_PATTERN_LEN} bytes"
+                "a principal, name, tenant or prefix is longer than {MAX_PATTERN_LEN} bytes"
             ),
             AclError::EmptyPrincipal => f.write_str("a rule cannot name an empty principal"),
-            AclError::Unsubscribe => f.write_str("a rule cannot be on UNSUBSCRIBE alone"),
-            AclError::Tenant => f.write_str("a rule cannot name an empty tenant or one with 0x1F"),
+            AclError::Unsubscribe => f.write_str(
+                "a rule cannot be on UNSUBSCRIBE alone: ending a subscription is never checked",
+            ),
+            AclError::Tenant => {
+                f.write_str("a rule cannot name an empty tenant or one with the byte 0x1F")
+            }
         }
     }
 }
 
 impl std::error::Error for AclError {}
 
-/// One rule of an [`Acl`].
+/// One rule of an [`Acl`]: who may send messages of which kinds and names,
+/// and, if the rule says so, on which port, for which tenant and on which
+/// keys. Added with [`Acl::allow_rule`].
+///
+/// ```
+/// use zero_rs_auth::{Acl, Kinds, Names, Rule, Who};
+///
+/// // Acme's people may send order commands on acme's order keys.
+/// let acl = Acl::new()
+///     .allow_rule(
+///         Rule::new(Who::Authenticated, Kinds::COMMAND, Names::prefix("orders."))
+///             .tenant("acme")
+///             .key_prefix("orders/"),
+///     )
+///     .unwrap();
+/// # let _ = acl;
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     who: Who,
@@ -174,22 +207,63 @@ impl Rule {
         }
     }
 
-    /// The rule holds on the local port `port` only.
+    /// The rule holds on the local port `port` only, as one added with
+    /// [`Acl::allow_on`] does.
     pub fn on_port(mut self, port: u16) -> Rule {
         self.port = Some(port);
         self
     }
 
-    /// The rule holds for messages of `tenant` only.
+    /// The rule holds for messages of `tenant` only: those the tenant check
+    /// gave that tenant. A message without a tenant never matches.
     pub fn tenant(mut self, tenant: impl Into<Vec<u8>>) -> Rule {
         self.tenant = Some(tenant.into());
         self
     }
 
-    /// The rule holds for keys that start with `prefix` only.
+    /// The rule holds for keys that start with `prefix` only, compared
+    /// under the message's tenant.
+    ///
+    /// A message with a tenant matches when its routing key is the tenant,
+    /// the byte `0x1F` and then bytes that start with `prefix`: the form the
+    /// tenant check gives every key when it isolates keys, which it does
+    /// unless told not to. A message whose key does not have that form does
+    /// not match, so with isolation turned off a rule with a key prefix
+    /// lets no message with a tenant through. A message without a tenant,
+    /// where no tenant check runs, matches when its key starts with
+    /// `prefix`.
+    ///
+    /// A request to store or load a blob has an empty key, so only an empty
+    /// prefix covers it.
     pub fn key_prefix(mut self, prefix: impl Into<Vec<u8>>) -> Rule {
         self.keys = Some(prefix.into());
         self
+    }
+
+    /// Whether the rule holds for a message of this tenant and key, or,
+    /// when they are not known, whether it names neither.
+    fn covers_place(&self, place: Option<(&[u8], &[u8])>) -> bool {
+        let Some((tenant, key)) = place else {
+            return self.tenant.is_none() && self.keys.is_none();
+        };
+        if self
+            .tenant
+            .as_ref()
+            .is_some_and(|want| want.as_slice() != tenant)
+        {
+            return false;
+        }
+        let Some(prefix) = &self.keys else {
+            return true;
+        };
+        // The key below the tenant, as the tenant check isolates it.
+        let below = if tenant.is_empty() {
+            Some(key)
+        } else {
+            key.strip_prefix(tenant)
+                .and_then(|rest| rest.strip_prefix(&[SEPARATOR]))
+        };
+        below.is_some_and(|below| below.starts_with(prefix))
     }
 }
 
@@ -241,6 +315,14 @@ impl Rule {
 /// such a rule holds for every protocol the server serves on that port, and
 /// on every address. Connections that exist only in memory have port 0.
 ///
+/// A rule added with [`Acl::allow_rule`] may also name a tenant
+/// ([`Rule::tenant`]) and a key prefix ([`Rule::key_prefix`]). They are
+/// compared with what the tenant check, in the slot before, left on the
+/// message: the tenant it gave the message and the key it isolated under
+/// that tenant. A rule on [`Kinds::UNSUBSCRIBE`] alone is refused with
+/// [`AclError::Unsubscribe`], since the gateway ends a subscription without
+/// running the checks.
+///
 /// The table is fixed once built and holds at most [`MAX_RULES`] rules. A
 /// message is compared with each rule in turn. The table keeps no state
 /// between messages, so every edge core can have its own clone.
@@ -257,7 +339,7 @@ impl Acl {
 
     /// Adds a rule: `who` may send messages of `kinds` named by `names`.
     pub fn allow(self, who: Who, kinds: Kinds, names: Names) -> Result<Acl, AclError> {
-        self.add(who, kinds, names, None)
+        self.allow_rule(Rule::new(who, kinds, names))
     }
 
     /// Adds a rule that holds on one local port only: `who` may send
@@ -271,32 +353,19 @@ impl Acl {
         kinds: Kinds,
         names: Names,
     ) -> Result<Acl, AclError> {
-        self.add(who, kinds, names, Some(port))
+        self.allow_rule(Rule::new(who, kinds, names).on_port(port))
     }
 
-    /// Adds `rule`.
-    pub fn allow_rule(self, rule: Rule) -> Result<Acl, AclError> {
-        let Rule {
-            who,
-            kinds,
-            names,
-            port,
-            ..
-        } = rule;
-        self.add(who, kinds, names, port)
-    }
-
-    fn add(
-        mut self,
-        who: Who,
-        kinds: Kinds,
-        names: Names,
-        port: Option<u16>,
-    ) -> Result<Acl, AclError> {
+    /// Adds `rule`. It has the limits of [`Acl::allow`], and a tenant or
+    /// key prefix may be at most [`MAX_PATTERN_LEN`] bytes long.
+    pub fn allow_rule(mut self, rule: Rule) -> Result<Acl, AclError> {
         if self.rules.len() >= MAX_RULES {
             return Err(AclError::Full);
         }
-        if let Who::Principal(principal) = &who {
+        if rule.kinds == Kinds::UNSUBSCRIBE {
+            return Err(AclError::Unsubscribe);
+        }
+        if let Who::Principal(principal) = &rule.who {
             if principal.is_empty() {
                 return Err(AclError::EmptyPrincipal);
             }
@@ -304,41 +373,63 @@ impl Acl {
                 return Err(AclError::TooLong);
             }
         }
-        if let Names::Exact(pattern) | Names::Prefix(pattern) = &names
+        if let Names::Exact(pattern) | Names::Prefix(pattern) = &rule.names
             && pattern.len() > MAX_PATTERN_LEN
         {
             return Err(AclError::TooLong);
         }
-        self.rules.push(Rule {
-            who,
-            kinds,
-            names,
-            port,
-            tenant: None,
-            keys: None,
-        });
+        if let Some(tenant) = &rule.tenant {
+            if tenant.is_empty() || tenant.contains(&SEPARATOR) {
+                return Err(AclError::Tenant);
+            }
+            if tenant.len() > MAX_PATTERN_LEN {
+                return Err(AclError::TooLong);
+            }
+        }
+        if rule
+            .keys
+            .as_ref()
+            .is_some_and(|keys| keys.len() > MAX_PATTERN_LEN)
+        {
+            return Err(AclError::TooLong);
+        }
+        self.rules.push(rule);
         Ok(self)
     }
 
     /// Whether `principal` may send a message of `kind` named `name`,
     /// whatever port it comes in on. Rules that hold on one port only do not
-    /// count; [`Acl::permits_on`] asks about a port.
+    /// count; [`Acl::permits_on`] asks about a port. Nor do rules that name
+    /// a tenant or a key prefix, which only the check is given.
     pub fn permits(&self, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
-        self.matches(None, principal, kind, name)
+        self.matches(None, principal, kind, name, None)
     }
 
     /// Whether `principal` may send a message of `kind` named `name` on a
-    /// connection to the local port `port`. This is what the check asks.
+    /// connection to the local port `port`. Rules that name a tenant or a
+    /// key prefix do not count: the check gives them the message's tenant
+    /// and key.
     pub fn permits_on(&self, port: u16, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
-        self.matches(Some(port), principal, kind, name)
+        self.matches(Some(port), principal, kind, name, None)
     }
 
-    fn matches(&self, port: Option<u16>, principal: &[u8], kind: Kind, name: &[u8]) -> bool {
+    /// Whether a rule holds. `place` is the message's tenant and key, or
+    /// `None` when they are not known, and then only the rules that name
+    /// neither count.
+    fn matches(
+        &self,
+        port: Option<u16>,
+        principal: &[u8],
+        kind: Kind,
+        name: &[u8],
+        place: Option<(&[u8], &[u8])>,
+    ) -> bool {
         self.rules.iter().any(|rule| {
             rule.port.is_none_or(|want| port == Some(want))
                 && rule.kinds.contains(kind)
                 && rule.who.covers(principal)
                 && rule.names.covers(name)
+                && rule.covers_place(place)
         })
     }
 
@@ -360,7 +451,14 @@ impl Check for Acl {
 
     fn check(&mut self, message: &mut Message, ctx: &CheckCtx<'_>) -> Verdict {
         let port = ctx.conn.local.port();
-        if self.permits_on(port, &message.principal, message.kind, &message.name) {
+        let place = Some((&message.tenant[..], &message.key[..]));
+        if self.matches(
+            Some(port),
+            &message.principal,
+            message.kind,
+            &message.name,
+            place,
+        ) {
             Verdict::Pass
         } else {
             Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "not allowed"))
