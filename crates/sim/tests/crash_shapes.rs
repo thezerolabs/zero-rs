@@ -17,7 +17,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use zr_core::{Log, Records};
+use zr_core::{Log, LogError, LogReader, Records};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_wal::{Wal, WalConfig};
 
@@ -252,4 +252,157 @@ fn a_log_in_a_new_directory_goes_with_it_at_a_crash_unless_the_directories_above
         // the ones above them.
         assert_eq!(wal.last(), if synced { Lsn(1) } else { Lsn::ZERO });
     }
+}
+
+/// The name of segment `seq` of a log.
+fn segment(seq: u64) -> String {
+    format!("{seq:010}.seg")
+}
+
+/// Whether a file of the log's directory above segment `last` holds bytes.
+fn prepared_above(disk: &SimDisk, last: u64) -> bool {
+    (last + 1..=last + 3).any(|seq| {
+        disk.read_file("wal", &segment(seq))
+            .is_some_and(|bytes| !bytes.is_empty())
+    })
+}
+
+/// Makes the next call of one kind in the log's directory fail, or none.
+fn fail_one(disk: &SimDisk, rng: &mut Rng) {
+    match rng.below(6) {
+        0 => disk.fail_next_set_lens_in("wal", 1),
+        1 => disk.fail_next_syncs_in("wal", 1),
+        2 => disk.fail_next_removes_in("wal", 1),
+        3 => disk.fail_next_dir_syncs_in("wal", 1),
+        4 => disk.fail_next_creates_in("wal", 1),
+        _ => {}
+    }
+}
+
+/// Takes back a failure that no call met.
+fn fail_none(disk: &SimDisk) {
+    disk.fail_next_set_lens_in("wal", 0);
+    disk.fail_next_syncs_in("wal", 0);
+    disk.fail_next_removes_in("wal", 0);
+    disk.fail_next_dir_syncs_in("wal", 0);
+    disk.fail_next_creates_in("wal", 0);
+}
+
+#[test]
+fn a_crash_across_the_removal_of_blank_segments_leaves_no_log_that_ends_early_without_a_report() {
+    // A log whose last written segment has one prepared segment after it,
+    // or two, as a crash that took the first write of the one after the
+    // last leaves them. The open removes them; a call fails as it does, and
+    // the machine crashes, with the process started again in between or
+    // not. On a third of the seeds the segment written last then loses its
+    // file, when a prepared one is above it to show that it was there.
+    let all = seeds(23_000, 600);
+    let count = all.len() as u64;
+    let runs = each(all, |seed| {
+        let mut rng = Rng::new(seed ^ 0x6b1a_5e03_c2d7_9f41);
+        let clock = SimClock::new(0);
+        let disk = SimDisk::new(seed, clock.clone());
+        let dir = disk.dir("wal");
+        let cfg = WalConfig { segment_size: 4096 };
+        let mut wal = Wal::open(dir.clone(), cfg.clone()).unwrap();
+        let acknowledged = 10 + rng.below(20);
+        for n in 1..=acknowledged {
+            let mut records = Records::new();
+            records.push(&[n as u8; 700]);
+            wal.begin_append(&records).unwrap();
+            loop {
+                if let Some(result) = wal.poll_append() {
+                    result.unwrap();
+                    break;
+                }
+                clock.advance(25_000);
+            }
+        }
+        // Nothing was released: the segments are 1 to the one written last.
+        let last = wal.segments() as u64;
+        drop(wal);
+        assert!(dir.exists(&segment(last + 1)).unwrap(), "seed {seed}");
+        if rng.chance(1, 2) {
+            let mut file = dir.create(&segment(last + 2)).unwrap();
+            file.set_len(4096).unwrap();
+            file.sync().unwrap();
+            dir.sync().unwrap();
+        }
+        let mut failed_opens = 0;
+        fail_one(&disk, &mut rng);
+        failed_opens += u64::from(Wal::open(dir.clone(), cfg.clone()).is_err());
+        fail_none(&disk);
+        if rng.chance(1, 2) {
+            disk.crash_process();
+            fail_one(&disk, &mut rng);
+            failed_opens += u64::from(Wal::open(dir.clone(), cfg.clone()).is_err());
+            fail_none(&disk);
+        }
+        disk.crash();
+        let leftovers = u64::from((last + 1..=last + 3).any(|seq| {
+            disk.read_file("wal", &segment(seq))
+                .is_some_and(|b| b.is_empty())
+        }));
+        let lost = rng.chance(1, 3) && prepared_above(&disk, last);
+        if lost {
+            dir.remove(&segment(last)).unwrap();
+            dir.sync().unwrap();
+        }
+        // Opens that end the log early without a report, refusals of a log
+        // that lost nothing, reports of the segment that was lost, and logs
+        // that opened whole.
+        let (mut early, mut refused, mut reported, mut whole) = (0, 0, 0, 0);
+        match Wal::open(dir.clone(), cfg.clone()) {
+            Ok(wal) if wal.last().0 < acknowledged => {
+                println!(
+                    "seed {seed}: the log opened and ends at {:?}, with {acknowledged} records acknowledged",
+                    wal.last()
+                );
+                early += 1;
+            }
+            Ok(wal) => {
+                assert!(!lost, "seed {seed}");
+                let mut reader = wal.reader().unwrap();
+                let mut at = wal.first();
+                while at.0 <= acknowledged {
+                    let next = reader
+                        .read(at, 8, &mut |lsn, payload| {
+                            assert_eq!(payload, &[lsn.0 as u8; 700][..], "seed {seed}");
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert!(next > at, "seed {seed}: nothing read at {at:?}");
+                    at = next;
+                }
+                whole += 1;
+            }
+            Err(LogError::Corrupt { .. }) if lost => reported += 1,
+            Err(e) => {
+                println!("seed {seed}: a log that lost nothing was refused: {e:?}");
+                refused += 1;
+            }
+        }
+        [early, refused, reported, whole, leftovers, failed_opens]
+    });
+    let [early, refused, reported, whole, leftovers, failed_opens] = total(&runs);
+    println!("{count} seeds, a crash across the removal of the segments without a header:");
+    println!(
+        "  {early} opens ended the log early without a report, {refused} refused a log that lost nothing; {reported} reported the segment written last missing, {whole} opened whole"
+    );
+    println!(
+        "  {failed_opens} opens failed on the call that failed, {leftovers} crashes left an emptied segment behind"
+    );
+    assert_eq!(early, 0, "opens ended the log early without a report");
+    assert_eq!(refused, 0, "logs that lost nothing were refused");
+    if one_seed() {
+        return;
+    }
+    assert!(
+        reported >= count / 10 && whole >= count / 2,
+        "only {reported} reported and {whole} whole"
+    );
+    assert!(
+        leftovers > 0 && failed_opens >= count / 10,
+        "only {leftovers} crashes left an emptied segment and {failed_opens} opens failed"
+    );
 }
