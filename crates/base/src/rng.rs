@@ -118,4 +118,62 @@ mod tests {
         r.fill(&mut buf);
         assert!(buf.iter().any(|b| *b != 0));
     }
+
+    #[test]
+    fn range_covers_the_whole_of_u64() {
+        let mut r = Rng::new(9);
+        let mut high = false;
+        for _ in 0..64 {
+            let v = r.range(0, u64::MAX);
+            high |= v > u64::MAX / 2;
+            let w = r.range(5, u64::MAX);
+            assert!(w >= 5);
+            assert_eq!(r.range(u64::MAX, u64::MAX), u64::MAX);
+            assert_eq!(r.range(0, 0), 0);
+        }
+        assert!(high, "the upper half of the range is reached");
+    }
+
+    #[test]
+    fn range_with_bounds_the_wrong_way_round_gives_the_lower_bound() {
+        let mut r = Rng::new(9);
+        let mut same = Rng::new(9);
+        assert_eq!(r.range(8, 3), 8);
+        assert_eq!(r.next_u64(), same.next_u64(), "no number was drawn");
+    }
+
+    #[test]
+    fn range_draws_the_values_it_drew_before_the_ends_were_made_total() {
+        let bounds = [
+            (1, 6),
+            (0, 999),
+            (10, 1_000_000_007),
+            (3, 3),
+            (0, u64::MAX - 1),
+            (7, 1 << 63),
+        ];
+        let mut r = Rng::new(2024);
+        let mut fold = 0xcbf2_9ce4_8422_2325u64;
+        let mut first = Vec::new();
+        for i in 0..300 {
+            let (lo, hi) = bounds[i % bounds.len()];
+            let v = r.range(lo, hi);
+            if i < 6 {
+                first.push(v);
+            }
+            fold = (fold ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        assert_eq!(
+            first,
+            vec![
+                1,
+                782,
+                72_054_949,
+                3,
+                14_271_330_741_670_775_462,
+                2_258_546_705_306_200_704
+            ]
+        );
+        assert_eq!(fold, 0x56c5_090a_cb64_8dc5);
+    }
 }

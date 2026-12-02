@@ -257,4 +257,39 @@ mod tests {
         assert_eq!(slab.get(k2), Some(&k2));
         assert_ne!(k, k2);
     }
+
+    #[test]
+    fn a_slot_used_as_often_as_a_generation_can_count_is_never_handed_out_again() {
+        let mut slab = Slab::new(2);
+        let old = slab.insert("old").unwrap();
+        slab.remove(old);
+        // Make the slot look as if it had been used 2^32 - 1 times.
+        match &mut slab.entries[slot(old) as usize] {
+            Entry::Free { generation, .. } => *generation = u32::MAX,
+            _ => unreachable!("the slot was just emptied"),
+        }
+        let last = slab.insert("last").unwrap();
+        assert_eq!(slot(last), slot(old));
+        assert_eq!((last >> 32) as u32, u32::MAX);
+        assert_eq!(slab.remove(last), Some("last"));
+        assert_eq!(slab.get(last), None);
+        let next = slab.insert("next").unwrap();
+        assert_ne!(
+            slot(next),
+            slot(old),
+            "a slot at the end of its counting is retired"
+        );
+        assert_eq!(
+            slab.get(old),
+            None,
+            "a key that is 2^32 uses old must not name the value that took the slot"
+        );
+        assert_eq!(slab.get(next), Some(&"next"));
+        assert_eq!(slab.len(), 1);
+        assert!(slab.is_full(), "a retired slot counts against the limit");
+        assert_eq!(slab.insert("more"), Err("more"));
+        assert_eq!(slab.keys(), vec![next]);
+        assert_eq!(slab.key_at(slot(old)), None);
+        assert_eq!(slab.remove(old), None);
+    }
 }
