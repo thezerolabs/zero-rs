@@ -288,6 +288,157 @@ mod tests {
         assert_eq!((t.len(), t.bytes), (1, 8 + 5));
     }
 
+    /// What `t` lists, oldest first: each entry's idempotency key, routing
+    /// key, position and reply.
+    fn listed(t: &IdemTable) -> Vec<(u128, Vec<u8>, Lsn, Vec<u8>)> {
+        t.entries()
+            .map(|(k, e)| (k.0, e.key.to_vec(), e.lsn, e.reply.to_vec()))
+            .collect()
+    }
+
+    /// The table a snapshot of `t` restores: its entries inserted again, in
+    /// order, into a table of the same limits.
+    fn restored(t: &IdemTable) -> IdemTable {
+        let mut copy = IdemTable::new(t.max_entries, t.max_bytes);
+        for (k, e) in t.entries() {
+            copy.insert(k, &e.key, e.lsn, &e.reply);
+        }
+        copy
+    }
+
+    /// Checks that `t` counts what it lists, and that a snapshot of it
+    /// restores the same table.
+    fn consistent(t: &IdemTable) {
+        assert_eq!(
+            t.len(),
+            t.entries().count(),
+            "the table counts other than it lists"
+        );
+        let bytes: usize = t.entries().map(|(_, e)| e.size()).sum();
+        assert_eq!(t.bytes, bytes, "the table counts other bytes than it lists");
+        let copy = restored(t);
+        assert_eq!(
+            listed(&copy),
+            listed(t),
+            "a snapshot restores another table"
+        );
+        assert_eq!((copy.len(), copy.bytes), (t.len(), t.bytes));
+        for (k, e) in t.entries() {
+            let found = t.get(k, &e.key).expect("a listed entry is found");
+            assert_eq!((found.lsn, &found.reply), (e.lsn, &e.reply));
+        }
+    }
+
+    #[test]
+    fn both_of_two_routing_keys_with_the_same_hash_are_remembered() {
+        let (one, two) = colliding();
+        let mut t = IdemTable::new(10, 1000);
+        t.insert(IdemKey(1), &one, Lsn(1), b"first");
+        t.insert(IdemKey(1), &two, Lsn(2), b"second");
+        let first = t.get(IdemKey(1), &one).expect("the first is remembered");
+        assert_eq!((first.lsn, &*first.reply), (Lsn(1), &b"first"[..]));
+        let second = t
+            .get(IdemKey(1), &two)
+            .expect("the second is remembered too");
+        assert_eq!((second.lsn, &*second.reply), (Lsn(2), &b"second"[..]));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
+        consistent(&t);
+    }
+
+    #[test]
+    fn an_entry_costs_no_more_memory_for_routing_keys_that_can_share_a_hash() {
+        // What one entry holds apart from its routing key and reply: the
+        // map's key and value, and the element of the queue of the oldest.
+        // It was 128 bytes on a 64-bit target while of two routing keys with
+        // the same hash only the first could be remembered.
+        let per_entry = size_of::<(Scoped, Entry)>() + size_of::<(u64, Scoped)>();
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(per_entry, 128);
+        }
+    }
+
+    #[test]
+    fn of_two_routing_keys_with_the_same_hash_each_is_forgotten_in_its_turn() {
+        let (one, two) = colliding();
+
+        // By count, the older first: the other is still found, and goes in
+        // its turn.
+        let mut t = IdemTable::new(2, 1000);
+        t.insert(IdemKey(1), &one, Lsn(1), b"a");
+        t.insert(IdemKey(1), &two, Lsn(2), b"b");
+        t.insert(IdemKey(2), b"x", Lsn(3), b"c");
+        assert!(t.get(IdemKey(1), &one).is_none());
+        assert_eq!(&*t.get(IdemKey(1), &two).unwrap().reply, b"b");
+        consistent(&t);
+        t.insert(IdemKey(3), b"y", Lsn(4), b"d");
+        assert!(t.get(IdemKey(1), &two).is_none());
+        let keys: Vec<u128> = t.entries().map(|(k, _)| k.0).collect();
+        assert_eq!(keys, vec![2, 3]);
+        consistent(&t);
+
+        // The first recorded again is the newer, so the second goes first.
+        let mut t = IdemTable::new(2, 1000);
+        t.insert(IdemKey(1), &one, Lsn(1), b"a");
+        t.insert(IdemKey(1), &two, Lsn(2), b"b");
+        t.insert(IdemKey(1), &one, Lsn(3), b"aa");
+        assert_eq!((t.len(), t.bytes), (2, 8 + 2 + 8 + 1));
+        assert_eq!(t.get(IdemKey(1), &one).unwrap().lsn, Lsn(3));
+        let lsns: Vec<Lsn> = t.entries().map(|(_, e)| e.lsn).collect();
+        assert_eq!(lsns, vec![Lsn(2), Lsn(3)]);
+        consistent(&t);
+        t.insert(IdemKey(2), b"x", Lsn(4), b"c");
+        assert!(t.get(IdemKey(1), &two).is_none());
+        assert_eq!(&*t.get(IdemKey(1), &one).unwrap().reply, b"aa");
+        consistent(&t);
+
+        // By bytes.
+        let mut t = IdemTable::new(10, 8 + 1 + 8 + 1 + 3);
+        t.insert(IdemKey(1), &one, Lsn(1), b"a");
+        t.insert(IdemKey(1), &two, Lsn(2), b"b");
+        t.insert(IdemKey(2), b"", Lsn(3), b"cccc");
+        assert!(t.get(IdemKey(1), &one).is_none());
+        assert_eq!(&*t.get(IdemKey(1), &two).unwrap().reply, b"b");
+        assert_eq!((t.len(), t.bytes), (2, 8 + 1 + 4));
+        consistent(&t);
+
+        // A new reply that cannot fit takes away the old one of its own
+        // command only, whichever of the two it is.
+        for (gone, kept) in [(&one, &two), (&two, &one)] {
+            let mut t = IdemTable::new(10, 100);
+            t.insert(IdemKey(1), &one, Lsn(1), b"a");
+            t.insert(IdemKey(1), &two, Lsn(2), b"b");
+            t.insert(IdemKey(1), gone, Lsn(3), &[0u8; 100]);
+            assert!(t.get(IdemKey(1), gone).is_none(), "no stale reply is left");
+            assert!(t.get(IdemKey(1), kept).is_some());
+            assert_eq!((t.len(), t.bytes), (1, 8 + 1));
+            consistent(&t);
+            t.insert(IdemKey(1), gone, Lsn(4), b"c");
+            assert_eq!(&*t.get(IdemKey(1), gone).unwrap().reply, b"c");
+            assert!(t.get(IdemKey(1), kept).is_some());
+            let lsns: Vec<Lsn> = t.entries().map(|(_, e)| e.lsn).collect();
+            assert_eq!(lsns.last(), Some(&Lsn(4)));
+            assert_eq!(t.len(), 2);
+            consistent(&t);
+        }
+    }
+
+    #[test]
+    fn a_log_that_decided_the_second_of_two_such_commands_again_replays_to_its_later_record() {
+        // Before both could be remembered, a repeat of the second was
+        // decided again and recorded. Replay takes the later record for it.
+        let (one, two) = colliding();
+        let mut t = IdemTable::new(10, 1000);
+        t.insert(IdemKey(1), &one, Lsn(1), b"first");
+        t.insert(IdemKey(1), &two, Lsn(2), b"second");
+        t.insert(IdemKey(1), &two, Lsn(3), b"again");
+        assert_eq!(t.len(), 2);
+        let second = t.get(IdemKey(1), &two).unwrap();
+        assert_eq!((second.lsn, &*second.reply), (Lsn(3), &b"again"[..]));
+        let lsns: Vec<Lsn> = t.entries().map(|(_, e)| e.lsn).collect();
+        assert_eq!(lsns, vec![Lsn(1), Lsn(3)]);
+        consistent(&t);
+    }
+
     #[test]
     fn a_table_of_no_entries_remembers_nothing() {
         let mut t = IdemTable::new(0, 1000);
