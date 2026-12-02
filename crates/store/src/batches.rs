@@ -56,6 +56,10 @@ pub const RECEIVED_SNAPSHOT: &str = "received.part";
 
 const SECTOR: usize = 512;
 
+/// The name a start copies the file of the log's last batch to before it
+/// renames the copy over that file. No batch's file has it.
+const REMADE: &str = "remade.part";
+
 /// The name of the file of the batch that starts at `first`.
 pub fn batch_file(first: u64) -> String {
     format!("{first:020}.batch")
@@ -317,6 +321,19 @@ impl BatchStore {
     /// found. Everything it reports is durable when this returns: a replica
     /// that started after its process died, with the machine still up, may
     /// find writes that were never synced, and acts on them.
+    ///
+    /// A sync of the directory that fails settles there and then which of
+    /// the changes to its names since the last one that succeeded a crash
+    /// of the machine keeps. No later sync changes that, and the cache
+    /// still shows every change. The store stops at such a failure, so the
+    /// only names in doubt are that of the file it made last, which holds
+    /// the log's last batch, and that of the file a cut removed last, which
+    /// held the batch after it. A start makes both again, so that its own
+    /// sync of the directory settles them: the last file is copied under
+    /// another name and the copy renamed over it, and a file is made under
+    /// the name after it and removed. The names a release removed are not
+    /// made again: a start removes any that comes back, below the base its
+    /// superblock names.
     pub fn boot(
         log: Arc<dyn Dir>,
         meta: Arc<dyn Dir>,
@@ -360,6 +377,8 @@ impl BatchStore {
         let mut batches = Vec::with_capacity(names.len());
         let mut held = Vec::new();
         let last = names.len().checked_sub(1);
+        // The name of the file of the last batch reported.
+        let mut last_name = None;
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
@@ -405,6 +424,33 @@ impl BatchStore {
                 }
             }
             file.sync()?;
+            last_name = Some(name);
+        }
+        if log.exists(REMADE)? {
+            log.remove(REMADE)?;
+        }
+        if let Some(name) = last_name {
+            let bytes = read_all(&*log.open(name)?)?;
+            let mut copy = log.create(REMADE)?;
+            copy.write_at(0, &bytes)?;
+            copy.sync()?;
+            drop(copy);
+            log.rename(REMADE, name)?;
+        }
+        // Where the batch after the last one reported starts, if that is
+        // known: after the base, in a log that holds no batch.
+        let next = match batches.last() {
+            Some(Found {
+                header: Some(h), ..
+            }) => Some(h.last().0.saturating_add(1)),
+            Some(_) => None,
+            None => Some(base.saturating_add(1)),
+        };
+        if let Some(gone) = next.map(batch_file)
+            && !log.exists(&gone)?
+        {
+            drop(log.create(&gone)?);
+            log.remove(&gone)?;
         }
         log.sync()?;
         let boot = Boot {
