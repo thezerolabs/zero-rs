@@ -137,8 +137,9 @@ impl Node {
     /// Waits until the client has gone and returns what the node took that
     /// the test had not looked at.
     fn done(self) -> Vec<Message> {
-        self.thread.join().expect("the node's script");
-        self.taken()
+        let Node { thread, seen } = self;
+        thread.join().expect("the node's script");
+        seen.try_iter().collect()
     }
 }
 
