@@ -26,14 +26,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
-    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, PeerLinks, Runtime, TcpLinks,
+    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PeerLinks, Runtime, TcpLinks,
 };
 use zr_server::{PeerTls, Protocol, Server, TlsLinks};
 use zr_testkit::Ledger;
+use zr_testkit::ledger::Query;
 
-use crate::Args;
+use crate::{Args, Counted};
 
 /// The identity of the group, which is the one `zr-bench cluster` gives
 /// its group: every node of a group must be given the same.
@@ -58,6 +60,7 @@ pub const NODE_OPTIONS: &[&str] = &[
     "new-group",
     "wait-for-peers",
     "stop-after",
+    "callers",
     "tls-names",
     "tls-ca",
     "tls-cert",
@@ -109,6 +112,10 @@ pub struct NodeOptions {
     /// `--stop-after`: how long the node runs. Without it, until it is
     /// killed.
     pub stop_after: Option<Duration>,
+    /// `--callers`: whether the node runs the cases of `cluster` with
+    /// callers of its own, if it is the primary of every partition when
+    /// the group has formed. Off unless the line says on.
+    pub callers: bool,
 }
 
 /// The address `text` names: an IP address and a port, or a host name and
@@ -195,6 +202,7 @@ impl NodeOptions {
             wait_for_peers: args.switch("wait-for-peers", true),
             tls,
             stop_after,
+            callers: args.switch("callers", false),
         }
     }
 
@@ -314,6 +322,7 @@ pub fn wait_for_peers(options: &NodeOptions, until: Option<Instant>) -> io::Resu
 /// replicas, and the server that takes the native protocol, if it was
 /// asked for.
 pub struct Node {
+    me: u16,
     runtime: Runtime<Ledger>,
     handle: Handle<Ledger>,
     links: NodeLinks,
@@ -362,6 +371,7 @@ impl Node {
             None => None,
         };
         Ok(Node {
+            me,
             handle: runtime.handle(),
             runtime,
             links,
@@ -372,6 +382,59 @@ impl Node {
     /// The handle of the node's runtime, for callers in its process.
     pub fn handle(&self) -> &Handle<Ledger> {
         &self.handle
+    }
+
+    /// The primary of every partition, as this node's own replicas know
+    /// it, once they know it of every one: waited for at most `patience`.
+    ///
+    /// The node asks its own replicas, with the balance of a key of each
+    /// partition: the replica that is the primary answers, and one that is
+    /// not refuses and names the node it follows. Nothing is asked of
+    /// another node.
+    pub fn primaries(&self, patience: Duration) -> io::Result<Vec<usize>> {
+        let deadline = Instant::now() + patience;
+        let mut primaries = Vec::new();
+        for partition in 0..self.handle.partitions() {
+            let key = (0u64..)
+                .map(|i| format!("ready{i}"))
+                .find(|key| self.handle.partition_of(key.as_bytes()) == partition)
+                .expect("some key falls in every partition");
+            let primary = loop {
+                match self.handle.query(key.as_str(), Query::Balance).wait() {
+                    Outcome::Answer { .. } => break self.me,
+                    Outcome::Refused(refusal) if refusal.code == RefusalCode::NotLeader => {
+                        if let Some(leader) = refusal.leader
+                            && leader != self.me
+                        {
+                            break leader;
+                        }
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "node {}: partition {partition} had no primary in {patience:?}",
+                            self.me
+                        ),
+                    ));
+                }
+                std::thread::sleep(PEER_POLL);
+            };
+            primaries.push(usize::from(primary));
+        }
+        Ok(primaries)
+    }
+
+    /// What the engines of this node have counted so far, over all its
+    /// partitions.
+    pub fn counted(&self) -> Counted {
+        let mut sum = Counted::default();
+        for partition in 0..self.handle.partitions() {
+            sum.add(&self.handle, partition);
+        }
+        sum
     }
 
     /// The address the node takes the native protocol at, if it does.
@@ -431,6 +494,7 @@ mod tests {
                 wait_for_peers: true,
                 tls: None,
                 stop_after: None,
+                callers: false,
             }
         );
         assert_eq!(node.links(), "plain");
@@ -452,6 +516,8 @@ mod tests {
             "off",
             "--stop-after",
             "0.5",
+            "--callers",
+            "on",
             "--tls-names",
             "n0.test, n1.test,n2.test",
             "--tls-ca",
@@ -464,7 +530,7 @@ mod tests {
         assert_eq!(node.id, 2);
         assert_eq!(node.listen, Some("127.0.0.1:7070".parse().unwrap()));
         assert_eq!((node.partitions, node.edges), (1, 2));
-        assert!(!node.new_group && !node.wait_for_peers);
+        assert!(!node.new_group && !node.wait_for_peers && node.callers);
         assert_eq!(node.stop_after, Some(Duration::from_millis(500)));
         assert_eq!(node.links(), "TLS");
         assert_eq!(

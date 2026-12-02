@@ -3,7 +3,8 @@
 //! command, over plain links and over TLS, a node waits for the others
 //! before it starts its replicas, and a node stops after its set time.
 //! `zr-bench drive` runs the cases of `cluster` against such a group, with
-//! its logs in memory and on disk.
+//! its logs in memory and on disk, and with `--callers on` the node that is
+//! the primary runs them with callers of its own.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener};
@@ -95,6 +96,21 @@ impl NodeProcess {
                     return Err(format!("no line with {what:?} in {PATIENCE:?}"));
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(self.end()),
+            }
+        }
+    }
+
+    /// Waits for the node to end by itself, and says whether it ended
+    /// well. A node that does not end in time did not.
+    fn ended_well(&mut self) -> bool {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => return false,
             }
         }
     }
@@ -440,17 +456,113 @@ fn callers_over_the_native_protocol_have_their_commands_committed_by_three_node_
     );
 }
 
-/// The number that the line after the line with `name` begins with: the
-/// commands of the loop that `name` names, in what the driver printed.
-fn commands_of(said: &str, name: &str) -> u64 {
+/// The commands of the loop that `name` names in what a run printed, and
+/// how many of them failed: the two numbers of the line after the line
+/// with `name`.
+fn counts_of(said: &str, name: &str) -> (u64, u64) {
     let mut lines = said.lines().skip_while(|line| !line.contains(name));
     assert!(lines.next().is_some(), "no {name:?} in {said}");
     let line = lines.next().unwrap_or_default();
     assert!(line.contains(" commands in "), "{line:?} in {said}");
-    line.split_whitespace()
-        .next()
-        .and_then(|commands| commands.parse().ok())
-        .unwrap_or_else(|| panic!("no count of commands in {line:?}"))
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let number = |at: usize| {
+        words
+            .get(at)
+            .and_then(|word| word.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("no number at word {at} of {line:?}"))
+    };
+    assert_eq!(words.get(7), Some(&"failed"), "{line:?}");
+    (number(0), number(6))
+}
+
+/// The commands of the loop that `name` names in what a run printed.
+fn commands_of(said: &str, name: &str) -> u64 {
+    counts_of(said, name).0
+}
+
+#[test]
+fn the_node_that_is_the_primary_runs_the_cases_with_callers_of_its_own_and_stops() {
+    // One partition has one primary, so one node runs the cases.
+    let mut group = Group::start(|_| {
+        strings(&[
+            "--partitions",
+            "1",
+            "--callers",
+            "on",
+            "--threads",
+            "2",
+            "--depth",
+            "4",
+            "--keys",
+            "5",
+            "--idem",
+            "on",
+            "--seconds",
+            "0.2",
+        ])
+    });
+    let decided = "primaries of the partitions, by node: ";
+    let lines: Vec<String> = group
+        .nodes
+        .iter_mut()
+        .map(|node| node.line_with(decided).expect("the node decided"))
+        .collect();
+    let runs: Vec<usize> = (0..3)
+        .filter(|&node| lines[node].starts_with(decided))
+        .collect();
+    assert_eq!(runs.len(), 1, "{lines:?}");
+    let primary = runs[0];
+    for (node, line) in lines.iter().enumerate() {
+        // Every node found the same primary, from its own replicas.
+        assert!(line.ends_with(&format!("{decided}[{primary}]")), "{line}");
+        if node != primary {
+            let why = format!("node {node}: its callers do not run, since it is not the primary");
+            assert!(line.starts_with(&why), "{line}");
+        }
+    }
+
+    // The node that ran the cases says what its links did, and stops.
+    let runner = &mut group.nodes[primary];
+    runner
+        .line_with(&format!("links of node {primary}: "))
+        .expect("the line of its links");
+    assert!(runner.ended_well(), "{:?}", runner.said);
+    let said = runner.said.join("\n");
+    let cases = "cluster: a group of 3 in separate processes, callers in the primary's process";
+    let mut accepted = 0;
+    for (callers, at_most) in [("2 threads x 4", 8), ("1 threads x 1", 1)] {
+        let name = format!("{cases}, {callers} on their way, 5 keys, an idempotency key each");
+        let (commands, failed) = counts_of(&said, &name);
+        assert!(commands > 0, "{said}");
+        accepted += commands - failed;
+        let most = format!("commands on their way at a time, of at most {at_most}");
+        assert!(said.contains(&most), "{said}");
+    }
+    assert_eq!(said.matches(cases).count(), 2, "{said}");
+    assert_eq!(said.matches("  load in this loop: ").count(), 2, "{said}");
+
+    // What its callers were answered was committed by the group: the two
+    // nodes that are left hold it, and one of them answers for it.
+    let mut client = group.client();
+    let deposited: u64 = (0..5)
+        .map(|key| balance(&mut client, &format!("k{key}")))
+        .sum();
+    assert!(deposited >= accepted, "{deposited} deposited: {said}");
+}
+
+#[test]
+fn a_node_without_callers_is_refused_the_options_of_their_load() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+        .args(["node", "--id", "0", "--peers", "127.0.0.1:1"])
+        .args(["--stop-after", "0", "--threads", "4"])
+        .output()
+        .expect("the node ran");
+    assert!(!output.status.success());
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        errors.contains("--threads: says what the callers of a node do"),
+        "{errors}"
+    );
 }
 
 #[test]

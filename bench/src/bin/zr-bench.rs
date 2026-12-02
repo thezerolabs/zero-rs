@@ -16,6 +16,8 @@
 //!          [--stop-after SECONDS]
 //!          [--tls-names NAME,NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //!          [--dir PATH] [the options after --dir above] [--config FILE]
+//!          [--callers on [--threads 4] [--depth 64] [--seconds 5]
+//!          [--keys 10000] [--payload BYTES] [--idem on|off]]
 //! zr-bench drive --nodes ADDR,ADDR,ADDR [--partitions 4] [--threads 4]
 //!          [--depth 64] [--seconds 5] [--keys 10000] [--payload BYTES]
 //!          [--idem on|off]
@@ -128,6 +130,20 @@
 //! It runs until it is killed, or for `--stop-after` seconds from when it
 //! was started, and only then says what its storage and its links did
 //! (DX24003).
+//!
+//! With `--callers on`, which is given to every node of the group with the
+//! same options of the load, the callers of the cases run in the process
+//! of the primary, as the callers of `cluster` run in the process of its
+//! group. Each node finds out once, from its own replicas, which node is
+//! the primary of each partition when the group has formed. The node that
+//! is the primary of every partition runs the cases of `cluster` on its
+//! own runtime: `--threads` callers keep `--depth` commands each on their
+//! way, then one caller sends one command at a time. It prints what
+//! `cluster` prints for each loop, then what its storage and its links
+//! did, and stops. Every other node says where the primaries are and goes
+//! on as a node without callers. Where the primaries are on more than one
+//! node, no node runs the cases, and the group has to be started again
+//! (DX24010).
 //!
 //! `drive` is run only when it is asked for, and reads options of its own.
 //! It runs the cases of `cluster` against a group of nodes that were
@@ -534,11 +550,23 @@ fn run_node(args: Args) {
         .iter()
         .chain(["dir"].iter())
         .chain(STORAGE_OPTIONS)
+        .chain(CASE_OPTIONS)
         .copied()
         .collect();
     args.only(&known);
     let options = NodeOptions::from_args(&args);
     let me = options.id;
+    let cases = if options.callers {
+        Some(Cases::from_args(&args))
+    } else {
+        for option in CASE_OPTIONS {
+            assert!(
+                args.get(option).is_none(),
+                "--{option}: says what the callers of a node do, and there is no --callers on"
+            );
+        }
+        None
+    };
     let (dir, storage) = match args.get("dir") {
         Some(path) => {
             let written = std_options(&args);
@@ -573,11 +601,16 @@ fn run_node(args: Args) {
     if let Some(at) = node.clients_at() {
         println!("node {me}: takes the native protocol at {at}");
     }
-    match options.stop_after {
-        Some(time) => std::thread::sleep(time.saturating_sub(started.elapsed())),
-        None => loop {
-            std::thread::park();
-        },
+    // A node that ran the cases has done what it was started for. Any
+    // other runs for its set time, or until it is killed.
+    let ran = cases.is_some_and(|cases| callers_in_the_primary(&node, &options, &cases));
+    if !ran {
+        match options.stop_after {
+            Some(time) => std::thread::sleep(time.saturating_sub(started.elapsed())),
+            None => loop {
+                std::thread::park();
+            },
+        }
     }
     if let Some(dir) = &dir {
         print_storage(&format!("storage of node {me}"), dir);
@@ -588,6 +621,49 @@ fn run_node(args: Args) {
         s.sent, s.received, s.dropped, s.connects, s.refused
     );
     node.shutdown();
+}
+
+/// How long a node that was given callers waits to know the primary of
+/// every partition.
+const PRIMARIES_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Runs the cases of `cluster` with callers in this node's process, if the
+/// node is the primary of every partition once the group has formed, and
+/// says whether it did. A node decides this once (DX24010): one that is
+/// not the primary of every partition says where the primaries are, and
+/// runs no callers later, whatever becomes of the primaries.
+fn callers_in_the_primary(node: &Node, options: &NodeOptions, cases: &Cases) -> bool {
+    let me = usize::from(options.id);
+    let primaries = match node.primaries(PRIMARIES_PATIENCE) {
+        Ok(primaries) => primaries,
+        Err(e) => {
+            println!("node {me}: its callers do not run: {e}");
+            return false;
+        }
+    };
+    if primaries.iter().any(|&primary| primary != me) {
+        println!(
+            "node {me}: its callers do not run, since it is not the primary of every partition: primaries of the partitions, by node: {primaries:?}"
+        );
+        return false;
+    }
+    println!("primaries of the partitions, by node: {primaries:?}");
+    let handle = node.handle();
+    let load = cases.load;
+
+    // Warm up, as `cluster` does.
+    let _ = closed_loop(handle, 1, 16, &load, Duration::from_millis(300));
+    for (threads, depth) in [(cases.threads, cases.depth), (1, 1)] {
+        let began = so_far(node.counted(), None);
+        let mut report = closed_loop(handle, threads, depth, &load, cases.duration);
+        report.name = format!(
+            "cluster: a group of {} in separate processes, callers in the primary's process, {threads} threads x {depth} on their way, {load}",
+            options.peers.len()
+        );
+        println!("{report}");
+        load_in_loop(&load, None, began, node.counted());
+    }
+    true
 }
 
 /// Runs the cases of `cluster` against a group whose nodes are other
