@@ -1266,3 +1266,43 @@ fn a_damaged_batch_below_a_run_without_headers_its_peers_released_past_is_replac
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
 }
+
+#[test]
+fn a_replica_beside_no_superblock_whose_first_batch_lost_its_header_and_whose_peers_released_into_a_higher_run_takes_their_snapshot()
+ {
+    // The backup released its log up to 2 and stopped. Its superblock can
+    // no longer be trusted, its first batch, at 3, lost its header, so the
+    // chain hash where its log starts is not known, and the batches at 5
+    // and 6 lost theirs and are reported as one. Its peers released up to
+    // 5, inside that run.
+    let mut g = Group::tuned(3, 81, small_every);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.run(20);
+    let b = (g.primary().unwrap() + 1) % 3;
+    release_on(&mut g, &[b], 2);
+    g.crash(b);
+    assert_eq!(g.nodes[b].store.batches.keys().next(), Some(&3));
+    for first in [3, 5, 6] {
+        g.nodes[b].store.damage_header(first);
+    }
+    g.nodes[b].store.runs_as_one = true;
+    g.nodes[b].store.superblock = None;
+    peers_release(&mut g, b, 5);
+    g.start(b);
+    assert_eq!(g.replica(b).base(), Lsn(2));
+    assert_eq!(g.replica(b).hash_at(Lsn(2)), None);
+    let run = g.replica(b).batch_holding(Lsn(5)).unwrap();
+    assert_eq!((run.first, run.last, run.intact), (Lsn(5), Lsn(6), false));
+
+    // No probe can ask about the run at 3, nor so about the one the peers
+    // released into; but its commit point is where its log starts, so the
+    // peers' snapshot at 5 is not one it would refuse, and it takes it.
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}

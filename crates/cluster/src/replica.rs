@@ -3349,6 +3349,18 @@ impl Replica {
     /// (DX15134). A request that times out goes to the next peer, and what
     /// was taken of the answers before is dropped, with where the peer said
     /// its log starts (DX15137).
+    ///
+    /// Where the lowest run cannot be asked about, because the chain hash
+    /// below it is not known, a higher run its peers released into is not
+    /// asked about either. No replica is held back by that for longer than
+    /// its requests take, one request timeout for each peer asked in turn.
+    /// Only a log found beside no superblock it can trust starts with a
+    /// chain hash it does not know, and its commit point then starts where
+    /// the log does. A peer's snapshot past the commit point is never one
+    /// it would refuse; and the commit point passes a run no header split
+    /// only where the sync went on from a peer's base at which this log
+    /// knows the chain hash. The repair of such a run, which asks the peers
+    /// in turn, takes that peer's snapshot, which is not refused either.
     fn probe_progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
         let span = if self.status == Status::Normal && self.cfg.replicas > 1 {
             self.probe_span().filter(|&(from, ..)| {
