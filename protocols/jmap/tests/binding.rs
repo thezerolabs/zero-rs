@@ -894,6 +894,43 @@ fn a_request_that_says_it_is_not_json() {
 }
 
 #[test]
+fn a_request_that_does_not_say_it_is_json_makes_no_call() {
+    let binding = binding();
+    let body =
+        format!(r#"{{"using":["{CORE}"],"methodCalls":[["Foo/get",{{"accountId":"A1"}},"c0"]]}}"#);
+    let with = |content_type: Option<&'static str>| {
+        let mut request = post(body.clone());
+        request.headers.remove("content-type");
+        if let Some(value) = content_type {
+            request.headers.push("content-type", value);
+        }
+        exchange(&binding, request, |_| answered(r#"{"list":[]}"#))
+    };
+    for content_type in [
+        None,
+        Some(""),
+        Some("text/plain"),
+        Some("application/jsonx"),
+        Some("application/json-patch+json"),
+    ] {
+        let outcome = with(content_type);
+        assert!(outcome.messages.is_empty(), "{content_type:?}");
+        assert_eq!(outcome.response.status, 400, "{content_type:?}");
+        assert_eq!(jmap_problem(&outcome.response), "notJSON");
+    }
+    for content_type in [
+        "application/json",
+        "APPLICATION/JSON",
+        "application/json; charset=utf-8",
+        "Application/Json;Charset=UTF-8",
+    ] {
+        let outcome = with(Some(content_type));
+        assert_eq!(outcome.messages.len(), 1, "{content_type}");
+        assert_eq!(outcome.response.status, 200, "{content_type}");
+    }
+}
+
+#[test]
 fn json_that_is_not_a_request() {
     let binding = binding();
     for body in [
