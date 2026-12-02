@@ -419,3 +419,88 @@ impl Conn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream as StdStream};
+    use std::thread;
+    use std::time::Duration;
+
+    use zr_transport::TcpLink;
+
+    use super::*;
+
+    /// A connection over the loopback interface with no carrier, and the
+    /// other end of its socket.
+    fn pair() -> (Conn, StdStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("no listener");
+        let address = listener.local_addr().expect("no address");
+        let peer = StdStream::connect(address).expect("no connection");
+        let (socket, _) = listener.accept().expect("nothing accepted");
+        socket.set_nonblocking(true).expect("a blocking socket");
+        let conn = Conn::new(
+            TcpStream::from_std(socket),
+            Box::new(TcpLink::new(ConnInfo::memory(1))),
+            Phase::Closing,
+            0,
+            Nanos::MAX,
+            Budget::unlimited(),
+        );
+        (conn, peer)
+    }
+
+    /// Writes `data` to the connection's link and flushes until the socket
+    /// has taken all of it. Nothing polls the socket here, so it is tried
+    /// again whenever it was full.
+    fn send(conn: &mut Conn, data: &[u8]) {
+        let mut written = 0;
+        for _ in 0..20_000 {
+            if written < data.len() {
+                written += conn
+                    .link
+                    .write(StreamId::SINGLE, &data[written..])
+                    .expect("the link took no bytes");
+            }
+            conn.writable = true;
+            conn.flush();
+            if written == data.len() && conn.flushed() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the socket did not take {} bytes", data.len());
+    }
+
+    #[test]
+    fn bytes_the_socket_has_taken_leave_nothing_behind_whatever_their_number() {
+        // On both sides of 64 KiB, and well under it.
+        for size in [2_000, 60_000, 65_000, 65_536, 300_000] {
+            let (mut conn, mut peer) = pair();
+            let reader = thread::spawn(move || {
+                let mut got = vec![0u8; size];
+                peer.read_exact(&mut got).expect("the peer read too little");
+                got
+            });
+            send(&mut conn, &vec![7u8; size]);
+            assert_eq!(reader.join().expect("the reader failed"), vec![7u8; size]);
+            assert_eq!(conn.out.capacity(), 0, "after {size} bytes");
+            assert_eq!(conn.out_at, 0);
+        }
+    }
+
+    #[test]
+    fn small_writes_keep_the_buffer_from_one_to_the_next() {
+        let (mut conn, mut peer) = pair();
+        send(&mut conn, &[7u8; 300]);
+        let kept = conn.out.capacity();
+        assert!((300..=1024).contains(&kept), "{kept}");
+        for _ in 0..100 {
+            send(&mut conn, &[7u8; 300]);
+            assert_eq!(conn.out.capacity(), kept);
+        }
+        let mut got = vec![0u8; 101 * 300];
+        peer.read_exact(&mut got).expect("the peer read too little");
+        assert_eq!(got, vec![7u8; 101 * 300]);
+    }
+}

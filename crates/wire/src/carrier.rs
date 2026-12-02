@@ -1046,3 +1046,77 @@ impl Carrier for WireCarrier {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use zr_core::{Lsn, Position};
+    use zr_gateway::testing::{MemConn, Recorder};
+
+    use super::*;
+
+    const NOW: Nanos = 1_000_000_000_000;
+
+    /// A carrier whose preface has arrived, on the server end of a
+    /// connection in memory, with the client end and a gateway.
+    fn open() -> (WireCarrier, MemConn, MemConn, Recorder) {
+        let (mut client, mut server) = MemConn::pair_single();
+        let mut carrier = WireCarrier::new(WireConfig::default());
+        let mut gateway = Recorder::new();
+        client.write_all(STREAM, &PREFACE);
+        carrier.drive(&mut server, &mut gateway, NOW);
+        assert!(carrier.is_open());
+        (carrier, client, server, gateway)
+    }
+
+    fn answer(request: RequestId, len: usize) -> Outbound {
+        Outbound {
+            request,
+            reply: Reply::Answer {
+                position: Position {
+                    partition: 3,
+                    lsn: Lsn(1),
+                },
+                body: Bytes::from(vec![b'a'; len]),
+            },
+        }
+    }
+
+    #[test]
+    fn output_the_client_has_taken_leaves_nothing_behind_whatever_its_size() {
+        // On both sides of 64 KiB, and well under it.
+        for size in [2_000, 60_000, 65_000, 65_536, 300_000] {
+            let (mut carrier, mut client, mut server, mut gateway) = open();
+            carrier.deliver(&mut server, &mut gateway, answer(1, size), NOW);
+            let mut read = 0;
+            for _ in 0..64 {
+                read += client.read_available(STREAM).expect("read failed").0.len();
+                carrier.drive(&mut server, &mut gateway, NOW);
+                if carrier.pending_output() == 0 {
+                    break;
+                }
+            }
+            read += client.read_available(STREAM).expect("read failed").0.len();
+            assert!(read > size, "{read} of {size}");
+            assert_eq!(carrier.pending_output(), 0);
+            assert_eq!(carrier.out.capacity(), 0, "after {size} bytes");
+        }
+    }
+
+    #[test]
+    fn small_replies_keep_the_output_buffer_from_one_to_the_next() {
+        let (mut carrier, mut client, mut server, mut gateway) = open();
+        carrier.deliver(&mut server, &mut gateway, answer(1, 300), NOW);
+        assert_eq!(carrier.pending_output(), 0);
+        let kept = carrier.out.capacity();
+        assert!((300..=1024).contains(&kept), "{kept}");
+        for request in 2..100 {
+            carrier.deliver(&mut server, &mut gateway, answer(request, 300), NOW);
+            assert_eq!(carrier.pending_output(), 0);
+            assert_eq!(carrier.out.capacity(), kept);
+            client.read_available(STREAM).expect("read failed");
+            carrier.drive(&mut server, &mut gateway, NOW);
+            assert_eq!(carrier.out.capacity(), kept);
+        }
+    }
+}

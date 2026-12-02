@@ -137,6 +137,39 @@ mod tests {
     }
 
     #[test]
+    fn an_emptied_queue_keeps_nothing_of_what_it_grew_to_whatever_the_size() {
+        // On both sides of 64 KiB, and well under it.
+        for size in [2_000, 60_000, 65_000, 65_536, 300_000] {
+            let mut q = ByteQueue::new();
+            q.push(&vec![7u8; size]);
+            let mut out = Vec::new();
+            while q.pop_to_vec(&mut out, 16 * 1024) > 0 {}
+            assert_eq!(out.len(), size);
+            assert_eq!(q.bytes.capacity(), 0, "after {size} bytes");
+
+            q.push(&vec![7u8; size]);
+            let mut buf = vec![0u8; 16 * 1024];
+            while q.pop_into(&mut buf) > 0 {}
+            assert_eq!(q.bytes.capacity(), 0, "after {size} bytes read in pieces");
+        }
+    }
+
+    #[test]
+    fn a_queue_that_only_carries_little_keeps_its_memory_from_one_time_to_the_next() {
+        let mut q = ByteQueue::new();
+        q.push(&[1u8; 300]);
+        q.consume(300);
+        let kept = q.bytes.capacity();
+        assert!((300..=1024).contains(&kept), "{kept}");
+        for _ in 0..100 {
+            q.push(&[1u8; 300]);
+            assert_eq!(q.bytes.capacity(), kept);
+            q.consume(300);
+            assert_eq!(q.bytes.capacity(), kept);
+        }
+    }
+
+    #[test]
     fn random_pushes_and_pops_match_a_plain_vector() {
         let mut rng = Rng::new(0x51ab);
         let mut q = ByteQueue::new();
