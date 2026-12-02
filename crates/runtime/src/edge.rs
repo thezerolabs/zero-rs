@@ -584,7 +584,11 @@ impl<A: App> EdgePort<A> {
     }
 
     /// Offers a query. With `after`, it is refused unless the partition has
-    /// reached that position.
+    /// reached that position. Under
+    /// [`Durability::Strict`](crate::Durability::Strict) that refusal waits,
+    /// as an answer does, until what the partition decided before it is
+    /// durable, so while a write is held its answer waits for it: it is no
+    /// way to see whether a partition answers.
     pub fn query(
         &mut self,
         conn: u64,
