@@ -197,10 +197,16 @@
 //!   day by default) is ended at the next drive of any MQTT connection
 //!   that shares the table, or at the next CONNECT that names any session,
 //!   whichever comes first, and what it held is given back then. One drive
-//!   ends at most 32, the oldest first, and the next drive goes on; a drive
-//!   with none due locks nothing. Where no MQTT connection is driven, none
-//!   is ended: such sessions stay counted in the table and charged to the
-//!   memory budget until a connection is driven again.
+//!   ends at most 32, the oldest first, and the next drive goes on. When
+//!   none is due, the sweep at the start of a drive takes no lock and costs
+//!   one load of an atomic; the rest of the drive still locks the table for
+//!   what its own connection does. A drive that finds the table locked by
+//!   another connection ends none and does not wait for it, so a session
+//!   can outlive its time by the drives that found the lock taken. A
+//!   CONNECT ends every session that is due, as many as the table's
+//!   `max_kept`, while it holds the lock. Where no MQTT connection is
+//!   driven, none is ended: such sessions stay counted in the table and
+//!   charged to the memory budget until a connection is driven again.
 //! * A signal is pushed only to the connections there are when it is
 //!   signalled: a session does not catch up on signals.
 

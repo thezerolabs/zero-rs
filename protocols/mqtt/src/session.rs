@@ -12,7 +12,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use zr_core::{Nanos, Position};
@@ -91,8 +91,12 @@ pub struct SessionLimits {
     /// ended. It is ended at the next drive of any MQTT connection whose
     /// settings share the table, or at the next CONNECT that names a
     /// session, whichever comes first, and is charged until then. One
-    /// drive ends at most 32, the oldest first, and the next goes on. Where
-    /// no MQTT connection is driven, none is ended: it stays counted in the
+    /// drive ends at most 32, the oldest first, and the next goes on. A
+    /// drive that finds the table locked by another thread ends none and
+    /// does not wait for it, so a session can outlive its time by the
+    /// drives that found the lock taken. A CONNECT ends every session that
+    /// is due, as many as `max_kept`, while it holds the lock. Where no
+    /// MQTT connection is driven, none is ended: it stays counted in the
     /// table and charged to the memory budget until one is. Zero sets no
     /// bound.
     pub max_idle: Nanos,
@@ -134,20 +138,36 @@ struct Shared {
     keys: RandomState,
     table: Mutex<Table>,
     /// When the next kept session falls due to be ended, as the table last
-    /// said under its lock: read without the lock by every drive, so that a
-    /// drive with none due locks nothing. `Nanos::MAX` when none will.
+    /// said under its lock, or `Nanos::MAX` when none will. It is read
+    /// without the lock: when none is due, the sweep at the start of a
+    /// drive takes no lock and costs one load of an atomic; the rest of the
+    /// drive still locks the table for what its own connection does.
     next_sweep: AtomicU64,
-    /// How often the table has been locked, for tests that count it.
+    /// How often the table has been locked, or a lock of it tried, for
+    /// tests that count it.
     #[cfg(test)]
     locks: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
-    /// Locks the table. Every lock of it is taken here.
+    /// Locks the table. Every lock of it is taken here or in `try_table`.
     fn table(&self) -> MutexGuard<'_, Table> {
         #[cfg(test)]
         self.locks.fetch_add(1, Ordering::Relaxed);
         lock(&self.table)
+    }
+
+    /// Locks the table if no other thread holds it, taking what it guards
+    /// as it is if a thread that held it panicked, as `lock` does. None if
+    /// another thread holds it.
+    fn try_table(&self) -> Option<MutexGuard<'_, Table>> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, Ordering::Relaxed);
+        match self.table.try_lock() {
+            Ok(table) => Some(table),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Ends at most `most` of the kept sessions no connection has held for
@@ -430,16 +450,19 @@ impl Sessions {
     }
 
     /// Ends at most `SWEEP_MOST` of the kept sessions no connection has
-    /// held for the bound's time by `now`, the oldest first. Called from
-    /// every drive of a connection: when none is due, which it learns from
-    /// one load of an atomic, it locks nothing. When more are due than it
+    /// held for the bound's time by `now`, the oldest first. Called at the
+    /// start of every drive of a connection. When none is due, which it
+    /// learns from one load of an atomic, it takes no lock. When another
+    /// thread holds the table's lock, it ends none and does not wait: the
+    /// next call that finds one due tries again. When more are due than it
     /// ends, the next call goes on.
     pub(crate) fn sweep(&self, now: Nanos) {
         if now < self.shared.next_sweep.load(Ordering::Relaxed) {
             return;
         }
-        let mut table = self.shared.table();
-        self.shared.expire(&mut table, now, SWEEP_MOST);
+        if let Some(mut table) = self.shared.try_table() {
+            self.shared.expire(&mut table, now, SWEEP_MOST);
+        }
     }
 
     /// Claims the session of the client that presents `password` and
