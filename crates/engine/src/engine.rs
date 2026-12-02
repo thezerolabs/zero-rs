@@ -445,6 +445,17 @@ struct Commit<A: App> {
     facts: Vec<A::Fact>,
 }
 
+/// Why the engine refused to write a record. A client sees the refusal
+/// only.
+enum Cause {
+    /// The record can never be written: it is too large, or the application
+    /// encoded a fact of it by taking away bytes the record held before it.
+    Record,
+    /// There is no room for it: the batch being built is full, and a later
+    /// batch may take it, or the log has no position left for any record.
+    Room,
+}
+
 /// One partition: its state, its log, and everything decided but not yet
 /// released.
 ///
@@ -978,7 +989,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         let lsn = match self.write_record(caller.key, idem, None) {
             Ok(lsn) => lsn,
-            Err(refusal) => {
+            Err((_, refusal)) => {
                 self.facts.clear();
                 return self.refuse(token, refusal);
             }
@@ -1558,19 +1569,23 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Encodes the record for `self.facts` and `self.reply`, and only if it
     /// fits applies the facts and adds the record to the batch being built.
-    /// On a refusal nothing has changed.
+    /// On a refusal nothing has changed, and the `Cause` says whether the
+    /// record can never be written or there is no room for it.
     fn write_record(
         &mut self,
         key: &[u8],
         idem: Option<IdemKey>,
         timer: Option<u64>,
-    ) -> Result<Lsn, Refusal> {
+    ) -> Result<Lsn, (Cause, Refusal)> {
         if self.assigned.0 >= u64::MAX - 1 {
             // No record takes the last position there is, and the log ends
             // just before it (D478).
-            return Err(Refusal::new(
-                RefusalCode::Internal,
-                "the log has no position left for another record",
+            return Err((
+                Cause::Room,
+                Refusal::new(
+                    RefusalCode::Internal,
+                    "the log has no position left for another record",
+                ),
             ));
         }
         self.record.clear();
@@ -1593,26 +1608,32 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         writer.finish();
         if !whole {
-            return Err(Refusal::new(
-                RefusalCode::Internal,
-                "the application encoded a fact by taking away bytes the record held before it",
+            return Err((
+                Cause::Record,
+                Refusal::new(
+                    RefusalCode::Internal,
+                    "the application encoded a fact by taking away bytes the record held before it",
+                ),
             ));
         }
 
         let framed = self.record.len() + 4;
         if framed > self.hard {
-            return Err(Refusal::new(
-                RefusalCode::TooLarge,
-                format!(
-                    "the record would be {framed} bytes and the most is {}",
-                    self.hard
+            return Err((
+                Cause::Record,
+                Refusal::new(
+                    RefusalCode::TooLarge,
+                    format!(
+                        "the record would be {framed} bytes and the most is {}",
+                        self.hard
+                    ),
                 ),
             ));
         }
         if self.building.len() >= self.cfg.max_batch_records
             || self.building.framed_len() + framed > self.hard
         {
-            return Err(Refusal::overloaded(self.cfg.retry_after_ms));
+            return Err((Cause::Room, Refusal::overloaded(self.cfg.retry_after_ms)));
         }
         let lsn = self.assigned.next();
         self.core.commit(
@@ -1861,22 +1882,21 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
             let lsn = match self.write_record(&timer.key, None, Some(timer.id)) {
                 Ok(lsn) => lsn,
-                Err(refusal)
-                    if matches!(refusal.code, RefusalCode::TooLarge | RefusalCode::Internal) =>
-                {
+                Err((Cause::Record, _)) => {
                     // What the timer led to can never be written, on this
                     // tick or a later one: its record is too large, or the
                     // application encoded a fact of it by taking away bytes
                     // the record held before it. The timer is recorded as
-                    // fired with nothing else, and without its key if the
-                    // key is what does not fit, and counted as dropped once
-                    // that record is written. The one other `Internal`, no
-                    // position left, refuses the bare record too, and the
-                    // loop stops as it does when the batch has no room.
+                    // fired with nothing else, without its key only if that
+                    // record can never be written with it, and counted as
+                    // dropped once that record is written. If there is no
+                    // room for it, the loop stops and the timer is tried
+                    // again on a later tick, from the start.
                     self.facts.clear();
-                    let bare = self
-                        .write_record(&timer.key, None, Some(timer.id))
-                        .or_else(|_| self.write_record(b"", None, Some(timer.id)));
+                    let bare = match self.write_record(&timer.key, None, Some(timer.id)) {
+                        Err((Cause::Record, _)) => self.write_record(b"", None, Some(timer.id)),
+                        written => written,
+                    };
                     match bare {
                         Ok(lsn) => {
                             self.stats.timers_dropped += 1;
@@ -1885,8 +1905,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         Err(_) => break,
                     }
                 }
-                // No room in this batch. It fires on a later tick.
-                Err(_) => break,
+                // No room in this batch, and it fires on a later tick, or no
+                // position left for any record.
+                Err((Cause::Room, _)) => break,
             };
             self.stats.timers_fired += 1;
             let position = Position {
