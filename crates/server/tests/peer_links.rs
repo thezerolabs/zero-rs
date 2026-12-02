@@ -1332,3 +1332,147 @@ fn over_plain_links_a_peer_is_heard_at_once_while_one_address_holds_all_the_slot
     assert!(stats.refused_per_address >= 1, "{stats:?}");
     drop(flood);
 }
+
+/// 127.0.0.`n`, an address of the loopback interface other than the
+/// nodes', for connections to `to` to come from. None where it cannot be
+/// bound, as on macOS unless it is set up. On Linux, where it always can,
+/// the test fails instead, so that a run there shows the test ran.
+fn loopback(n: u8, to: SocketAddr) -> Option<IpAddr> {
+    let at = IpAddr::V4(Ipv4Addr::new(127, 0, 0, n));
+    match bound(at, to) {
+        Ok(_) => Some(at),
+        Err(e) if cfg!(target_os = "linux") => panic!("{at} cannot be bound: {e}"),
+        Err(e) => {
+            println!("skipped: {at} cannot be bound on this system: {e}");
+            None
+        }
+    }
+}
+
+/// Opens a connection to `links` from `from` whose first message, from
+/// replica `sender`, the node hands on, and waits until it has: the node
+/// took the connection and reads it.
+#[track_caller]
+fn taken(links: &TcpLinks, cb: &Collect, from: IpAddr, sender: u16) -> TcpStream {
+    let n = cb.count() + 1;
+    let refused = links.stats().refused;
+    let mut conn = connect_from(from, links.local_addr()).unwrap();
+    // A node that refuses the connection may close it before this is
+    // written.
+    let _ = conn.write_all(&frame(&[message(sender, n as u64)]));
+    wait_for(|| cb.count() == n || links.stats().refused > refused);
+    let stats = links.stats();
+    assert_eq!(
+        stats.refused, refused,
+        "a connection from {from} was refused: {stats:?}"
+    );
+    conn
+}
+
+/// Opens a connection to `links` from `from`, and checks that the node
+/// closes it as it comes, and counts it.
+#[track_caller]
+fn refused(links: &TcpLinks, from: IpAddr) {
+    let refused = links.stats().refused;
+    let mut conn = connect_from(from, links.local_addr()).unwrap();
+    wait_for(|| links.stats().refused > refused);
+    closed(&mut conn);
+    assert_eq!(links.stats().refused, refused + 1, "{:?}", links.stats());
+}
+
+#[test]
+fn a_replicas_address_gets_a_kept_slot_while_other_addresses_fill_the_room_for_connections_not_yet_proven()
+ {
+    // Twelve slots: eight for connections not yet proven, two of them per
+    // address, and four kept for the addresses of the replicas.
+    let cfg = LinkConfig {
+        max_inbound: 12,
+        max_unproven_per_address: 2,
+        reserved_for_proven: 4,
+        ..LinkConfig::default()
+    };
+    // Plain links, where a first message that names no replica of the
+    // group leaves a connection unproven for as long as it lasts, and so
+    // holding its slot past the two seconds of a setup.
+    let mut group = Group::new();
+    let (lb, cb) = plain_node(&mut group, 1, cfg);
+    let Some(others) = (2..=6)
+        .map(|n| loopback(n, lb.local_addr()))
+        .collect::<Option<Vec<IpAddr>>>()
+    else {
+        return;
+    };
+    // Replicas 0 and 2 listen at this address, so it may hold two of the
+    // kept slots.
+    let replicas = group.peers[0].ip();
+    // Four other addresses fill the room with two connections each...
+    let mut strangers: Vec<TcpStream> = others[..4]
+        .iter()
+        .flat_map(|&at| [at, at])
+        .map(|at| taken(&lb, &cb, at, 5))
+        .collect();
+    let stats = lb.stats();
+    assert_eq!((stats.inbound, stats.inbound_unproven), (8, 8), "{stats:?}");
+    // ...so that a fifth is refused, while the replicas' address is taken
+    // into the kept slots, as many times as it has replicas.
+    refused(&lb, others[4]);
+    let first = taken(&lb, &cb, replicas, 5);
+    let second = taken(&lb, &cb, replicas, 5);
+    refused(&lb, replicas);
+    let stats = lb.stats();
+    assert_eq!(
+        (
+            stats.inbound,
+            stats.inbound_unproven,
+            stats.taken_into_reserve
+        ),
+        (10, 10, 2),
+        "{stats:?}"
+    );
+    // A connection that closes gives its kept slot back. One that proves
+    // which replica it is gives its address's kept slot back too, and holds
+    // a slot as a proven connection.
+    drop(second);
+    wait_for(|| lb.stats().inbound == 9);
+    let proven = taken(&lb, &cb, replicas, 0);
+    let third = taken(&lb, &cb, replicas, 5);
+    refused(&lb, replicas);
+    let stats = lb.stats();
+    assert_eq!(
+        (
+            stats.inbound,
+            stats.inbound_unproven,
+            stats.taken_into_reserve
+        ),
+        (11, 10, 4),
+        "{stats:?}"
+    );
+    // So it goes in the room for connections not yet proven: one that
+    // proves gives its place there back, and another address takes it.
+    drop(strangers.remove(0));
+    wait_for(|| lb.stats().inbound == 10);
+    let names_two = taken(&lb, &cb, others[0], 2);
+    let fifth = taken(&lb, &cb, others[4], 5);
+    let stats = lb.stats();
+    assert_eq!(
+        (
+            stats.inbound,
+            stats.inbound_unproven,
+            stats.taken_into_reserve
+        ),
+        (12, 10, 4),
+        "{stats:?}"
+    );
+    // Every slot comes back as the connections close.
+    drop((strangers, first, proven, third, names_two, fifth));
+    wait_for(|| {
+        let stats = lb.stats();
+        (stats.inbound, stats.inbound_unproven) == (0, 0)
+    });
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.refused, stats.taken_into_reserve),
+        (3, 4),
+        "{stats:?}"
+    );
+}
