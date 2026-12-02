@@ -1346,6 +1346,7 @@ impl Places {
 
     /// Notes a request that names no tenant just put in `partition`'s queue,
     /// which had then been given `mark` requests.
+    #[cfg(test)]
     fn queued(&mut self, partition: PartitionId, mark: usize) {
         self.queued_for(partition, mark, SmallBytes::new());
     }
