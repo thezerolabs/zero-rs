@@ -259,18 +259,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // The threads started from here on that are not pinned, and the
         // threads those and the partitions' threads start in turn (the
         // ones that write and sync a log where io_uring is not used, and
-        // prepare its files), keep off every partition's processor.
-        let mut kept = cfg.unpinned_cores(allowed.as_ref());
-        if kept.is_some_and(|cores| cores.is_empty()) {
-            // Then they share all of them, rather than each the one of the
-            // partition that starts it.
-            kept = allowed;
-            notes.push((
-                "pin_from",
-                "every processor the runtime may run on has a partition pinned to it, so its \
-                 other threads share them"
-                    .to_string(),
-            ));
+        // prepare its files), keep off every partition's processor and
+        // those of keep_off.
+        let (kept, why) = cfg.kept_cores(allowed.as_ref());
+        if let Some((setting, why)) = why {
+            note(&mut notes, setting, why);
         }
         let _kept = zr_io::thread::keep_unpinned_on(kept);
         if cfg.local_memory {

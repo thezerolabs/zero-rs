@@ -54,7 +54,8 @@ start, before anything is opened, where it cannot have them:
 | `RuntimeConfig::pin_from` not set | `RuntimeError::Config` |
 | A system that cannot pin a thread (any but Linux) | `RuntimeError::Pin` |
 | A replica of a group | `RuntimeError::Config`: a replica's partitions still sleep as in the frugal profile (DX12113) |
-| A latency edge with `ServerConfig::pin_from` not set, on a system that cannot pin, or on a processor a partition is pinned to | `ServerError::Config` |
+| A latency edge with `ServerConfig::pin_from` not set, on a system that cannot pin, on a processor a partition is pinned to, or on one the runtime's `keep_off` does not name | `ServerError::Config` |
+| A partition pinned to a processor `RuntimeConfig::keep_off` names | `RuntimeError::Pin` |
 
 In either profile, a partition's processor outside the set the starting
 thread may run on, or numbered 1 024 or more, refuses the start with
@@ -69,6 +70,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::profile` | `Frugal` | `Latency` | Whether partitions sleep. | | |
 | `RuntimeConfig::pin_from` | not set | must be set | Pins partition `i` to processor `pin_from + i`. | A processor the process may not run on; any system but Linux. | Yes |
 | `ServerConfig::pin_from` | not set | must be set | Pins edge `i` to processor `pin_from + i`. | As above. | Yes |
+| `RuntimeConfig::keep_off` | empty | must hold the edges' processors | Processors the runtime's threads that are not pinned keep off, as they keep off the partitions'. `ServerConfig::edge_cores` gives the edges'. | | Yes, for a latency edge (a `ServerError::Config`) |
 | `RuntimeConfig::call_spin` | 0 | 50 µs | How long a caller waiting for an answer looks for it before it sleeps. Every call a `Handle` gives out carries it, and `Call::wait` spends it on the caller's processor; an answer that comes meanwhile wakes nobody (DX12114, revisited). | | |
 | `RuntimeConfig::huge_pages` | off | on | Offers huge pages to each region of the process's private writable memory that spans 2 MiB or more, at the end of the start, before it is touched. | Transparent huge pages missing or `never`; any system but Linux. | No |
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), and what an edge port adds when it is opened. | Linux before 5.14; any system but Linux. | No |
@@ -93,8 +95,28 @@ io_uring is not used, those that prepare a log's next file, the followers
 and the blob workers) are kept off the partitions' processors and share the
 rest. Where every processor the process may run on has a partition, they
 share all of them, and `Health::refused` names `pin_from` (DX12109,
-DX12110, DX12123). They are not kept off the server's edges' processors
-(DX12127).
+DX12110, DX12123).
+
+The runtime is started before the server, so it is told the edges'
+processors at its start: `RuntimeConfig::keep_off`, which
+`ServerConfig::edge_cores` gives. Its unpinned threads then keep off those
+too, and so do the partitions' threads where the partitions are not pinned.
+A latency edge on a processor `keep_off` does not name refuses the server's
+start; a frugal one does not. Where nothing is left once the partitions'
+processors and those of `keep_off` are taken out, the threads share those
+of `keep_off`, and `Health::refused` names `keep_off` (DX12202).
+
+```rust
+let server = ServerConfig { edges: 2, pin_from: Some(6), ..ServerConfig::default() };
+let runtime = Runtime::builder(app)
+    .dir(path)
+    .profile(Profile::Latency)
+    .configure(|cfg| {
+        cfg.pin_from = Some(2);
+        cfg.keep_off = server.edge_cores();
+    })
+    .start()?;
+```
 
 ## The host
 

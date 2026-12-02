@@ -82,6 +82,24 @@ pub struct RuntimeConfig {
     /// partitions unpinned and says so in
     /// [`Health::refused`](crate::Health::refused).
     pub pin_from: Option<usize>,
+    /// Processors the runtime's threads that have none of their own keep
+    /// off, as they keep off the partitions' processors: those of a
+    /// server's pinned edges (`ServerConfig::edge_cores` in
+    /// `zero-rs-server`), or of any thread of the program that is to have a
+    /// processor to itself. Empty by default, and neither profile changes
+    /// it. Read at the start.
+    ///
+    /// The threads kept off them are those that write and sync a log where
+    /// io_uring is not used, those that prepare a log's next file, the
+    /// followers and the blob workers, and the partitions' own threads where
+    /// [`pin_from`](RuntimeConfig::pin_from) is not set. A partition pinned
+    /// to one of them refuses the start with [`RuntimeError::Pin`]. Where
+    /// every processor the runtime may run on is a partition's or one of
+    /// these, the threads share these, and
+    /// [`Health::refused`](crate::Health::refused) names `keep_off`; where
+    /// the system does not say which processors a thread may run on (any
+    /// but Linux), nothing is kept off them, and it is named too.
+    pub keep_off: CoreSet,
     /// How the partitions wait for work. [`Profile::Frugal`] by default.
     /// [`RuntimeConfig::set_profile`] sets it together with the settings
     /// the profile chooses.
@@ -182,6 +200,7 @@ impl Default for RuntimeConfig {
             max_sleep: Duration::from_millis(50),
             bell: true,
             pin_from: None,
+            keep_off: CoreSet::new(),
             profile: Profile::Frugal,
             call_spin: Duration::ZERO,
             lock_memory: false,
@@ -312,22 +331,99 @@ impl RuntimeConfig {
                     ),
                 });
             }
+            if self.keep_off.contains(core) {
+                return Err(RuntimeError::Pin {
+                    partition,
+                    core,
+                    reason: format!(
+                        "keep_off names it ({}), and the runtime's threads keep off those \
+                         processors",
+                        self.keep_off
+                    ),
+                });
+            }
         }
         Ok(None)
     }
 
-    /// The processors of `allowed` that no partition is pinned to: where
-    /// the threads that are not pinned are kept. `None` when the partitions
-    /// are not pinned, or where the system does not say which processors
-    /// the starting thread may run on. Call it after
-    /// [`check_pins`](RuntimeConfig::check_pins).
+    /// The processors of `allowed` that no partition is pinned to and
+    /// [`keep_off`](RuntimeConfig::keep_off) does not name: where the
+    /// threads that are not pinned are kept. `None` when the partitions are
+    /// not pinned and nothing is to be kept off, or where the system does
+    /// not say which processors the starting thread may run on. Call it
+    /// after [`check_pins`](RuntimeConfig::check_pins).
     pub(crate) fn unpinned_cores(&self, allowed: Option<&CoreSet>) -> Option<CoreSet> {
-        let first = self.pin_from?;
+        if self.pin_from.is_none() && self.keep_off.is_empty() {
+            return None;
+        }
         let mut rest = *allowed?;
-        for partition in 0..self.partitions as usize {
-            rest.remove(first.saturating_add(partition));
+        if let Some(first) = self.pin_from {
+            for partition in 0..self.partitions as usize {
+                rest.remove(first.saturating_add(partition));
+            }
+        }
+        for core in self.keep_off.iter() {
+            rest.remove(core);
         }
         Some(rest)
+    }
+
+    /// Where the threads that are not pinned are kept
+    /// ([`unpinned_cores`](RuntimeConfig::unpinned_cores)), and the setting
+    /// that could not be kept to, with why, for health. Where nothing is
+    /// left, they share the processors of `keep_off` that no partition has;
+    /// where none of those is left either, all of `allowed` (DX12123).
+    pub(crate) fn kept_cores(
+        &self,
+        allowed: Option<&CoreSet>,
+    ) -> (Option<CoreSet>, Option<(&'static str, String)>) {
+        let kept = self.unpinned_cores(allowed);
+        let Some(allowed) = allowed else {
+            let why = (!self.keep_off.is_empty()).then(|| {
+                (
+                    "keep_off",
+                    format!(
+                        "this system does not say which processors a thread may run on, so \
+                         the runtime's threads are not kept off processors {}",
+                        self.keep_off
+                    ),
+                )
+            });
+            return (kept, why);
+        };
+        if !kept.is_some_and(|cores| cores.is_empty()) {
+            return (kept, None);
+        }
+        let mut free = *allowed;
+        if let Some(first) = self.pin_from {
+            for partition in 0..self.partitions as usize {
+                free.remove(first.saturating_add(partition));
+            }
+        }
+        if !free.is_empty() {
+            return (
+                Some(free),
+                Some((
+                    "keep_off",
+                    format!(
+                        "every processor the runtime may run on is a partition's or named in \
+                         keep_off ({}), so its other threads share those it names",
+                        self.keep_off
+                    ),
+                )),
+            );
+        }
+        // Then they share all of them, rather than each the one of the
+        // partition that starts it.
+        (
+            Some(*allowed),
+            Some((
+                "pin_from",
+                "every processor the runtime may run on has a partition pinned to it, so its \
+                 other threads share them"
+                    .to_string(),
+            )),
+        )
     }
 }
 
@@ -419,6 +515,65 @@ mod tests {
             pinned(8, Some(0)).unpinned_cores(Some(&allowed)),
             Some(CoreSet::new())
         );
+    }
+
+    #[test]
+    fn the_threads_that_are_not_pinned_keep_off_the_processors_they_are_told_to() {
+        let allowed: CoreSet = (0..8).collect();
+        let edges: CoreSet = [6, 7].into_iter().collect();
+        let mut cfg = pinned(2, Some(0));
+        cfg.keep_off = edges;
+        let rest: CoreSet = [2, 3, 4, 5].into_iter().collect();
+        assert_eq!(cfg.unpinned_cores(Some(&allowed)), Some(rest));
+        assert_eq!(cfg.kept_cores(Some(&allowed)), (Some(rest), None));
+        assert_eq!(cfg.check_pins(true, Some(&allowed)).unwrap(), None);
+        // With the partitions not pinned, their threads keep off them too.
+        let mut unpinned = pinned(2, None);
+        unpinned.keep_off = edges;
+        assert_eq!(
+            unpinned.kept_cores(Some(&allowed)),
+            (Some((0..6).collect()), None)
+        );
+        // A partition is not pinned to one of them.
+        cfg.pin_from = Some(5);
+        match cfg.check_pins(true, Some(&allowed)) {
+            Err(RuntimeError::Pin {
+                partition: 1,
+                core: 6,
+                reason,
+            }) => assert!(
+                reason.contains("keep_off") && reason.contains("6-7"),
+                "{reason}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        // Where nothing else is left, the threads share them.
+        let mut full = pinned(6, Some(0));
+        full.keep_off = edges;
+        match full.kept_cores(Some(&allowed)) {
+            (Some(kept), Some(("keep_off", why))) => {
+                assert_eq!(kept, edges);
+                assert!(why.contains("6-7"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Where the partitions have every processor, all of them, as
+        // without keep_off.
+        assert_eq!(
+            pinned(8, Some(0)).kept_cores(Some(&allowed)).0,
+            Some(allowed)
+        );
+        assert_eq!(
+            pinned(8, Some(0)).kept_cores(Some(&allowed)).1.unwrap().0,
+            "pin_from"
+        );
+        // Where the system does not say, nothing is kept, and that is named
+        // only where something was to be kept off.
+        assert_eq!(pinned(2, Some(0)).kept_cores(None), (None, None));
+        match unpinned.kept_cores(None) {
+            (None, Some(("keep_off", why))) => assert!(why.contains("6-7"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -1576,6 +1576,7 @@ fn choice_for(protocol: Protocol) -> Choice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zr_runtime::CoreSet;
 
     #[test]
     fn the_first_bytes_tell_http1_from_http2() {
@@ -1643,7 +1644,8 @@ mod tests {
     }
 
     /// Starts a server of one edge in `profile`, pinned from `pin_from`,
-    /// over a frugal runtime.
+    /// over a frugal runtime that keeps its threads off the edge's
+    /// processor.
     fn serve(
         profile: Profile,
         pin_from: Option<usize>,
@@ -1651,6 +1653,7 @@ mod tests {
         let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
             .memory()
             .partitions(1)
+            .configure(|cfg| cfg.keep_off = pin_from.map(CoreSet::one).unwrap_or_default())
             .start()
             .unwrap();
         let server = crate::Server::builder(&runtime)
@@ -1775,6 +1778,7 @@ mod tests {
             .configure(|cfg| {
                 cfg.partitions = 1;
                 cfg.pin_from = Some(partition);
+                cfg.keep_off = CoreSet::one(edge);
             })
             .start()
             .unwrap();

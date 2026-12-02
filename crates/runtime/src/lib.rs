@@ -165,3 +165,5 @@ pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
 pub use zr_cluster::{Config as ReplicaConfig, QueryMode};
 pub use zr_engine::{Durability, EngineConfig, EngineStats, MissingBlob, Outcome};
+/// A set of processors, as [`RuntimeConfig::keep_off`] takes it.
+pub use zr_io::thread::CoreSet;

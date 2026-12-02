@@ -10,7 +10,7 @@ use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_h3::H3Config;
 use zr_mqtt::MqttConfig;
-use zr_runtime::{Profile, RuntimeConfig};
+use zr_runtime::{CoreSet, Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer};
@@ -181,6 +181,11 @@ pub struct ServerConfig {
     /// Elsewhere the first edge serves HTTP/3.
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
+    ///
+    /// The runtime's threads that have no processor of their own keep off
+    /// these processors only if the runtime was told them at its start:
+    /// give it [`ServerConfig::edge_cores`] as
+    /// [`RuntimeConfig::keep_off`].
     pub pin_from: Option<usize>,
     /// How the edge threads wait for work. `None`, the default, is the
     /// profile of the runtime the server serves.
@@ -189,9 +194,10 @@ pub struct ServerConfig {
     /// until a socket, a partition or a timer wakes it. In
     /// [`Profile::Latency`] it never sleeps: it polls without waiting, and
     /// takes a whole processor while it runs. Each edge must then be pinned
-    /// with [`ServerConfig::pin_from`], on a system that can pin, and to a
-    /// processor no partition of the runtime is pinned to; otherwise the
-    /// server refuses to start.
+    /// with [`ServerConfig::pin_from`], on a system that can pin, to a
+    /// processor no partition of the runtime is pinned to and that the
+    /// runtime keeps its other threads off ([`RuntimeConfig::keep_off`]);
+    /// otherwise the server refuses to start.
     pub profile: Option<Profile>,
     /// What the server does when one of its edge threads dies: by a panic
     /// in what the edge runs, the application's checks and bindings among
@@ -374,10 +380,25 @@ impl ServerConfig {
             .unwrap_or_else(|| self.largest_frame().saturating_mul(2))
     }
 
+    /// The processors the edges are pinned to, from
+    /// [`pin_from`](ServerConfig::pin_from), one for each of the
+    /// [`edges`](ServerConfig::edges); none when it is not set. For the
+    /// runtime the server is to serve, as [`RuntimeConfig::keep_off`], so
+    /// that the threads the runtime starts unpinned keep off them.
+    pub fn edge_cores(&self) -> CoreSet {
+        let Some(first) = self.pin_from else {
+            return CoreSet::new();
+        };
+        (0..self.edges)
+            .map_while(|edge| first.checked_add(edge))
+            .collect()
+    }
+
     /// The profile the edges run in, given the settings of the runtime the
     /// server serves, checked: in the latency profile each edge must be
-    /// pinned, where pinning can be done, and away from every partition's
-    /// processor, since both would spin there.
+    /// pinned, where pinning can be done, away from every partition's
+    /// processor, since both would spin there, and on a processor the
+    /// runtime keeps its other threads off, which would take turns with it.
     pub(crate) fn edge_profile(
         &self,
         runtime: &RuntimeConfig,
@@ -409,6 +430,16 @@ impl ServerConfig {
                          {partition} is pinned to"
                     )));
                 }
+            }
+        }
+        for edge in 0..self.edges {
+            let core = first.saturating_add(edge);
+            if !runtime.keep_off.contains(core) {
+                return Err(ServerError::Config(format!(
+                    "edge {edge} would be pinned to processor {core}, which the runtime's other \
+                     threads do not keep off: start the runtime with the edges' processors \
+                     (ServerConfig::edge_cores) in RuntimeConfig::keep_off"
+                )));
             }
         }
         Ok(profile)
@@ -514,10 +545,17 @@ mod tests {
 
     #[test]
     fn the_edges_follow_the_runtimes_profile_unless_told_and_spin_only_pinned_off_the_partitions() {
-        let frugal = RuntimeConfig::default();
+        // Both runtimes keep their other threads off the processors the
+        // edges are pinned to below.
+        let edges: CoreSet = [2, 3, 8, 9].into_iter().collect();
+        let frugal = RuntimeConfig {
+            keep_off: edges,
+            ..RuntimeConfig::default()
+        };
         let mut latency = RuntimeConfig::for_profile(Profile::Latency);
         latency.partitions = 4;
         latency.pin_from = Some(4);
+        latency.keep_off = edges;
         let mut config = ServerConfig {
             edges: 2,
             ..ServerConfig::default()
@@ -567,6 +605,43 @@ mod tests {
         assert_eq!(
             config.edge_profile(&latency, true).unwrap(),
             Profile::Latency
+        );
+    }
+
+    #[test]
+    fn a_latency_edge_spins_only_where_the_runtime_keeps_its_other_threads_off() {
+        let mut config = ServerConfig {
+            edges: 2,
+            ..ServerConfig::default()
+        };
+        assert!(config.edge_cores().is_empty());
+        config.pin_from = Some(8);
+        assert_eq!(config.edge_cores(), [8, 9].into_iter().collect());
+        let mut runtime = RuntimeConfig::for_profile(Profile::Latency);
+        runtime.partitions = 4;
+        runtime.pin_from = Some(4);
+        // Not told the edges' processors, or told only one of them.
+        for keep_off in [CoreSet::new(), CoreSet::one(8)] {
+            runtime.keep_off = keep_off;
+            match config.edge_profile(&runtime, true) {
+                Err(ServerError::Config(why)) => assert!(
+                    why.contains("edge_cores") && why.contains("keep_off"),
+                    "{why}"
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        runtime.keep_off = config.edge_cores();
+        assert_eq!(
+            config.edge_profile(&runtime, true).unwrap(),
+            Profile::Latency
+        );
+        // A frugal edge is not held to it.
+        runtime.keep_off = CoreSet::new();
+        config.profile = Some(Profile::Frugal);
+        assert_eq!(
+            config.edge_profile(&runtime, true).unwrap(),
+            Profile::Frugal
         );
     }
 }
