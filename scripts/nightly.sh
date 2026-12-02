@@ -48,7 +48,7 @@ fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
-conformance  scripts/conformance/run.sh
+conformance  scripts/conformance/run.sh selftest && scripts/conformance/run.sh
 EOF
 }
 # Steps that wait for what they would run. Each becomes a line above once it is in the repository:
