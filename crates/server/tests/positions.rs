@@ -1,16 +1,19 @@
 //! What a client of one tenant is told when it asks to read after a position
 //! it cannot read after, end to end over a real socket.
 
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
+use bytes::Bytes;
 use zero_rs_server::{Protocol, Server};
 use zr_client::{Client, Lsn, Message, Outbound, Position, RefusalCode, Reply};
-use zr_gateway::codec::encode_outbound;
+use zr_gateway::codec::{decode_outbound, encode_outbound};
 use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict};
 use zr_runtime::Runtime;
 use zr_tenancy::TenantCheck;
 use zr_testkit::Ledger;
+use zr_wire::{PREFACE, frame};
 
 fn local() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
@@ -37,6 +40,37 @@ fn connect_as(addr: SocketAddr, principal: &str) -> Client {
         .unwrap();
     client.set_credential(principal.to_string());
     client
+}
+
+/// Sends `message` as `principal` on a connection of its own, as the first
+/// request after the opening bytes the client sends, and returns the reply
+/// frame exactly as it was read from the socket.
+fn reply_frame(addr: SocketAddr, principal: &str, message: Message) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut out = PREFACE.to_vec();
+    frame::put_ping(&mut out, frame::HELLO).unwrap();
+    frame::put_message(
+        &mut out,
+        &message.with_credential(principal.to_string()),
+        usize::MAX,
+    )
+    .unwrap();
+    stream.write_all(&out).unwrap();
+    loop {
+        let mut header = [0u8; frame::HEADER_LEN];
+        stream.read_exact(&mut header).unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let mut body = vec![0u8; len - 1];
+        stream.read_exact(&mut body).unwrap();
+        match header[4] {
+            frame::PONG => continue,
+            frame::OUTBOUND => return [&header[..], &body[..]].concat(),
+            other => panic!("expected the reply, got a frame of type {other}"),
+        }
+    }
 }
 
 /// The reply as it goes over the wire, with the request id set aside.
@@ -129,6 +163,31 @@ fn a_tenant_is_told_the_same_of_a_position_not_reached_and_of_another_tenants_po
             "after {after:?}: {reply:?}, and after {:?}: {:?}",
             told[0].0,
             told[0].1
+        );
+    }
+    // The same bytes reach her socket, the frame and all, whichever she
+    // asked after, for a query and for a subscription alike.
+    let mut frames = Vec::new();
+    for after in [of_b, not_reached] {
+        for message in [
+            Message::query(1, "balance", key.clone(), "").with_after(after),
+            Message::subscribe(1, key.clone()).with_after(after),
+        ] {
+            let read = reply_frame(addr, "alice", message);
+            let outbound =
+                decode_outbound(&Bytes::copy_from_slice(&read[frame::HEADER_LEN..])).unwrap();
+            match &outbound.reply {
+                Reply::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::BadMessage),
+                other => panic!("expected a refusal after {after:?}, got {other:?}"),
+            }
+            frames.push((after, read));
+        }
+    }
+    for (after, read) in &frames[1..] {
+        assert_eq!(
+            read, &frames[0].1,
+            "after {after:?}, and after {:?}",
+            frames[0].0
         );
     }
     server.shutdown();
