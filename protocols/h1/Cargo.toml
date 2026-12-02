@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 zr-http.workspace = true
+zr-hcodec.workspace = true
 zr-gateway.workspace = true
 zr-core.workspace = true
 bytes.workspace = true

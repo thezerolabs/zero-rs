@@ -3,10 +3,19 @@
 //! HPACK and QPACK use the same static Huffman code for strings. It lives
 //! here; the two compression formats live with their carriers. So does
 //! [`SlidingCount`], which the carriers count resets with.
+//!
+//! The checks a request has to pass are in [`request`]: HTTP/2 and HTTP/3
+//! take theirs from [`request::request_head`], and HTTP/1.1 the ones it
+//! shares with them. [`conformance`] is a table of inputs that the three
+//! refuse or take alike, which the tests of each carrier run. The format of
+//! the `date` field is in [`date`].
 
 #![forbid(unsafe_code)]
 
+pub mod conformance;
 mod count;
+pub mod date;
+pub mod request;
 mod table;
 
 pub use count::SlidingCount;

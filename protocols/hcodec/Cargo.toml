@@ -1,6 +1,6 @@
 [package]
 name = "zero-rs-hcodec"
-description = "zero-rs: pieces shared by the HTTP carriers: the Huffman code of HPACK and QPACK, and a count over a sliding window."
+description = "zero-rs: pieces shared by the HTTP carriers: the Huffman code of HPACK and QPACK, a count over a sliding window, the checks of a request and the format of a date."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+zr-http.workspace = true
+bytes.workspace = true

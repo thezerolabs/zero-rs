@@ -28,10 +28,13 @@
 //!   block of trailers. It is checked as section 8 asks before a handler
 //!   sees it: the pseudo-header fields a request needs are there, once each
 //!   and before every other field; names are lowercase; no field is about
-//!   the connection, and `te` says nothing but `trailers`; `content-length`
-//!   is the length of the content. A request that fails is malformed: its
-//!   stream is reset with PROTOCOL_ERROR. Trailers are checked and
-//!   discarded.
+//!   the connection, and `te` says nothing but `trailers`; the authority
+//!   holds only what a URI allows there (RFC 3986 section 3.2), without the
+//!   comma; `content-length` is the length of the content. The checks are
+//!   those of `zr_hcodec::request`, which HTTP/3 shares and HTTP/1.1 shares
+//!   in part, so the three refuse the same inputs. A request that fails is
+//!   malformed: its stream is reset with PROTOCOL_ERROR. Trailers are
+//!   checked and discarded.
 //! * A request is handed over when all of it has arrived, with `early` set
 //!   if the connection says its bytes may still be early data. The limit for
 //!   each body comes from the handler; a larger body is answered 413. A
@@ -194,7 +197,6 @@
 
 mod carrier;
 mod config;
-mod date;
 mod frame;
 pub mod hpack;
 mod request;

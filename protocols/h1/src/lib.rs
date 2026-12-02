@@ -22,6 +22,11 @@
 //!   `Content-Length` together with `Transfer-Encoding`, differing or
 //!   malformed `Content-Length` values, a `Transfer-Encoding` that does not
 //!   end in `chunked`, and `Transfer-Encoding` in an HTTP/1.0 request.
+//! * The `Host` field, and the authority of a target in absolute form, hold
+//!   only what a URI allows there (RFC 3986 section 3.2), without the
+//!   comma. That check and the one of a `Content-Length` value are those of
+//!   `zr_hcodec::request`, which HTTP/2 and HTTP/3 use too, so the three
+//!   refuse the same inputs.
 //! * A request the carrier turns down gets 400, 408, 413, 414, 431, 501,
 //!   503 or 505 and the connection is closed after the response.
 //! * Every buffer is bounded and every wait has a deadline. A client that
@@ -83,7 +88,6 @@
 
 mod carrier;
 mod config;
-mod date;
 mod parse;
 
 pub use carrier::H1Carrier;

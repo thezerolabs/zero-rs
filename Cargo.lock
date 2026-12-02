@@ -1146,6 +1146,7 @@ dependencies = [
  "httparse",
  "zero-rs-core",
  "zero-rs-gateway",
+ "zero-rs-hcodec",
  "zero-rs-http",
 ]
 
@@ -1176,6 +1177,10 @@ dependencies = [
 [[package]]
 name = "zero-rs-hcodec"
 version = "0.2.0"
+dependencies = [
+ "bytes",
+ "zero-rs-http",
+]
 
 [[package]]
 name = "zero-rs-http"

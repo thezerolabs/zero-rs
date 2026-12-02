@@ -46,8 +46,12 @@
 //!   asks: the pseudo-header fields a request needs are there, once each
 //!   and before every other field; field names are lowercase tokens; no
 //!   field is about the connection, and `te` says nothing but `trailers`;
-//!   `host` agrees with `:authority`; `content-length` is the length of the
-//!   content. A request that fails is malformed: its stream is reset with
+//!   the authority holds only what a URI allows there (RFC 3986 section
+//!   3.2), without the comma, and `host` agrees with `:authority`;
+//!   `content-length` is the length of the content. The checks are those of
+//!   `zr_hcodec::request`, which HTTP/2 shares and HTTP/1.1 shares in part,
+//!   so the three refuse the same inputs. A request that fails is
+//!   malformed: its stream is reset with
 //!   `H3_MESSAGE_ERROR` and the connection goes on. `cookie` fields that
 //!   were split to compress better are joined again. Trailers are checked
 //!   and discarded.
@@ -204,7 +208,6 @@
 mod carrier;
 mod config;
 mod control;
-mod date;
 pub mod error;
 pub mod frame;
 pub mod qpack;

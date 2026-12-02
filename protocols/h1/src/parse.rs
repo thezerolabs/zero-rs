@@ -5,6 +5,7 @@
 //! reported as a [`Reject`] carrying the status to answer with.
 
 use bytes::{Buf, Bytes, BytesMut};
+use zr_hcodec::request::{content_length, valid_authority};
 use zr_http::{Headers, HttpRequest, Version};
 
 /// The longest method accepted. Longer ones are answered 501.
@@ -255,34 +256,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Whether `value` could be a host with an optional port. This is a check
-/// for stray characters, not a full URI parser.
-fn valid_authority(value: &[u8]) -> bool {
-    value.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'%'
-                    | b':'
-                    | b'['
-                    | b']'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b';'
-                    | b'='
-            )
-    })
-}
-
 /// The value of the `Host` field, checked as RFC 9112 section 3.2 requires:
 /// an HTTP/1.1 request has exactly one, and no request has two.
 fn host_of(headers: &Headers, http10: bool) -> Result<Option<Bytes>, Reject> {
@@ -339,7 +312,7 @@ fn framing_of(headers: &Headers, http10: bool) -> Result<Framing, Reject> {
     let mut length = None;
     for value in headers.get_all("content-length") {
         for item in value.split(|&b| b == b',') {
-            let n = decimal(item.trim_ascii()).ok_or(Reject::new(400, "invalid content-length"))?;
+            let n = content_length(item).map_err(|_| Reject::new(400, "invalid content-length"))?;
             if length.is_some_and(|known| known != n) {
                 return Err(Reject::new(400, "conflicting content-length values"));
             }
@@ -347,21 +320,6 @@ fn framing_of(headers: &Headers, http10: bool) -> Result<Framing, Reject> {
         }
     }
     Ok(Framing::Length(length.unwrap_or(0)))
-}
-
-/// Parses one or more decimal digits, with no sign and no spaces.
-fn decimal(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    for &b in digits {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(value)
 }
 
 /// Where a chunked body has got to.

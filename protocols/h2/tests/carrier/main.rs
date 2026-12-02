@@ -8,6 +8,7 @@ mod wire;
 
 mod basics;
 mod compression;
+mod conformance;
 mod defences;
 mod drain;
 mod flow;

@@ -4,10 +4,10 @@
 
 use bytes::Bytes;
 use zr_gateway::{Budget, Connection, Dispatch, Pace, StreamId};
+use zr_hcodec::date::http_date;
 use zr_http::{Headers, HttpHandler, HttpOut, HttpResponse};
 
 use super::{Closed, H2Carrier, OUT_HIGH_WATER, PendingHead, Recv, Sending, Turn};
-use crate::date::http_date;
 use crate::frame::{self, MAX_FRAME_SIZE, error};
 use crate::request::{self, Kind};
 

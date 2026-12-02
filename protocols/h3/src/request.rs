@@ -1,309 +1,37 @@
 //! Turning a decoded field section into a request (RFC 9114, section 4).
 //!
-//! Everything here is a check the RFC asks for before a request may be
-//! acted on. A request that fails one is malformed, which is a stream error
-//! of type `H3_MESSAGE_ERROR`.
+//! The checks are those of [`zr_hcodec::request`], which HTTP/2 shares,
+//! under the rules of HTTP/3. A request that fails one is malformed, which
+//! is a stream error of type `H3_MESSAGE_ERROR`.
 
 use bytes::Bytes;
-use zr_http::{Headers, HttpRequest, Version};
+use zr_hcodec::request as checks;
+use zr_http::Version;
 
 use crate::qpack::Field;
 
-/// The start of a request: everything but its body.
-#[derive(Debug)]
-pub(crate) struct Head {
-    /// The request, with an empty body.
-    pub request: HttpRequest,
-    /// The value of `content-length`, if the request has one that applies.
-    pub content_length: Option<u64>,
-    /// Whether the method is `CONNECT`. Such a request is complete without
-    /// the end of its stream, and what follows is a tunnel.
-    pub connect: bool,
-    /// Whether the method is `HEAD`, whose response has no body.
-    pub head_method: bool,
-}
+pub(crate) use zr_hcodec::request::{Head, Malformed};
 
-/// A request that breaks a rule of RFC 9114, section 4, and which one.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Malformed(pub &'static str);
-
-/// Whether `b` may appear in a field name or a method: a `tchar` of
-/// RFC 9110, section 5.6.2.
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
-/// Whether `name` is a valid field name for HTTP/3: a token without
-/// uppercase letters.
-fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|&b| is_tchar(b) && !b.is_ascii_uppercase())
-}
-
-/// Whether every byte of `value` is allowed in a field value: visible
-/// characters, space, tab, and bytes above ASCII (RFC 9110, section 5.5).
-fn valid_value(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
-}
-
-/// `value` without the spaces and tabs around it.
-fn trim(value: Bytes) -> Bytes {
-    let trimmed = value.trim_ascii_start();
-    let start = value.len() - trimmed.len();
-    let end = start + trimmed.trim_ascii_end().len();
-    if start == 0 && end == value.len() {
-        value
-    } else {
-        value.slice(start..end)
-    }
-}
-
-/// Whether a field is about one connection rather than the message, and so
-/// has no place in HTTP/3 (RFC 9114, section 4.2). `te` is judged apart.
-fn is_connection_specific(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
-    )
+/// A decoded field as a name and a value.
+fn pair(field: Field) -> (Bytes, Bytes) {
+    (field.name, field.value)
 }
 
 /// Whether a field that a handler supplied may be sent in a response: its
 /// name is a lowercase token, its value has no forbidden character, and it
 /// is not about the connection.
 pub(crate) fn sendable(name: &[u8], value: &[u8]) -> bool {
-    valid_name(name) && valid_value(value) && !is_connection_specific(name)
-}
-
-/// Whether `value` has no byte that would end or confuse a request target
-/// or an authority: no spaces, no control characters.
-fn no_blanks(value: &[u8]) -> bool {
-    value.iter().all(|&b| b > 0x20 && b != 0x7f)
-}
-
-/// Whether `value` can be the host and optional port of a request. The
-/// deprecated user information is not accepted.
-fn valid_authority(value: &[u8]) -> bool {
-    !value.is_empty() && no_blanks(value) && !value.iter().any(|b| b"@/?#".contains(b))
-}
-
-/// Whether `value` is a URI scheme (RFC 3986, section 3.1).
-fn valid_scheme(value: &[u8]) -> bool {
-    value.first().is_some_and(u8::is_ascii_alphabetic)
-        && value
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
-}
-
-/// The number a `content-length` value stands for. A list of equal numbers,
-/// as some senders produce by repeating the field, counts as that number.
-fn content_length(value: &[u8]) -> Result<u64, Malformed> {
-    let mut length = None;
-    for part in value.split(|&b| b == b',') {
-        let digits = part.trim_ascii();
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-            return Err(Malformed("content-length is not a number"));
-        }
-        let mut number = 0u64;
-        for &digit in digits {
-            number = number
-                .checked_mul(10)
-                .and_then(|n| n.checked_add(u64::from(digit - b'0')))
-                .ok_or(Malformed("content-length is too large"))?;
-        }
-        if length.is_some_and(|other| other != number) {
-            return Err(Malformed("content-length values differ"));
-        }
-        length = Some(number);
-    }
-    length.ok_or(Malformed("content-length is empty"))
-}
-
-/// Checks one field that is not a pseudo-header field, in a header or a
-/// trailer section, and returns its value without surrounding blanks.
-fn check_field(name: &[u8], value: Bytes) -> Result<Bytes, Malformed> {
-    if !valid_name(name) {
-        return Err(Malformed("invalid field name"));
-    }
-    if !valid_value(&value) {
-        return Err(Malformed("invalid character in a field value"));
-    }
-    if is_connection_specific(name) {
-        return Err(Malformed("connection-specific field"));
-    }
-    let value = trim(value);
-    if name == b"te" && !value.eq_ignore_ascii_case(b"trailers") {
-        return Err(Malformed("te may only be trailers"));
-    }
-    Ok(value)
+    checks::sendable(name, value, Version::H3)
 }
 
 /// Builds the request that a header section describes.
 pub(crate) fn request_head(fields: Vec<Field>) -> Result<Head, Malformed> {
-    let mut method: Option<Bytes> = None;
-    let mut scheme: Option<Bytes> = None;
-    let mut authority: Option<Bytes> = None;
-    let mut path: Option<Bytes> = None;
-    let mut protocol: Option<Bytes> = None;
-    let mut host: Option<Bytes> = None;
-    let mut length: Option<u64> = None;
-    let mut list: Vec<(Bytes, Bytes)> = Vec::with_capacity(fields.len());
-    // Where the first cookie field is in `list`, and the joined value once
-    // there is more than one.
-    let mut cookie_at: Option<usize> = None;
-    let mut cookies: Vec<u8> = Vec::new();
-
-    for Field { name, value } in fields {
-        if name.first() == Some(&b':') {
-            if !list.is_empty() {
-                return Err(Malformed("pseudo-header field after a field"));
-            }
-            let slot = match &name[..] {
-                b":method" => &mut method,
-                b":scheme" => &mut scheme,
-                b":authority" => &mut authority,
-                b":path" => &mut path,
-                b":protocol" => &mut protocol,
-                _ => return Err(Malformed("unknown pseudo-header field")),
-            };
-            if slot.is_some() {
-                return Err(Malformed("repeated pseudo-header field"));
-            }
-            if !valid_value(&value) {
-                return Err(Malformed("invalid character in a pseudo-header field"));
-            }
-            *slot = Some(value);
-            continue;
-        }
-        let value = check_field(&name, value)?;
-        match &name[..] {
-            b"host" => {
-                if host.as_ref().is_some_and(|other| other != &value) {
-                    return Err(Malformed("host values differ"));
-                }
-                host = Some(value.clone());
-            }
-            b"content-length" => {
-                let number = content_length(&value)?;
-                if length.is_some_and(|other| other != number) {
-                    return Err(Malformed("content-length values differ"));
-                }
-                length = Some(number);
-            }
-            // Cookies may be split into several field lines to compress
-            // better. They are put back together for the application.
-            b"cookie" => {
-                if let Some(at) = cookie_at {
-                    if cookies.is_empty() {
-                        cookies.extend_from_slice(&list[at].1);
-                    }
-                    cookies.extend_from_slice(b"; ");
-                    cookies.extend_from_slice(&value);
-                    continue;
-                }
-                cookie_at = Some(list.len());
-            }
-            _ => {}
-        }
-        list.push((name, value));
-    }
-    if let Some(at) = cookie_at.filter(|_| !cookies.is_empty()) {
-        list[at].1 = Bytes::from(cookies);
-    }
-
-    let method = method.ok_or(Malformed("no :method"))?;
-    if method.is_empty() || !method.iter().all(|&b| is_tchar(b)) {
-        return Err(Malformed("invalid :method"));
-    }
-    let connect = &method[..] == b"CONNECT";
-    if authority.as_ref().is_some_and(|a| !valid_authority(a)) {
-        return Err(Malformed("invalid :authority"));
-    }
-    if host.as_ref().is_some_and(|h| !valid_authority(h)) {
-        return Err(Malformed("invalid host"));
-    }
-    if let (Some(authority), Some(host)) = (&authority, &host)
-        && !authority.eq_ignore_ascii_case(host)
-    {
-        return Err(Malformed(":authority and host differ"));
-    }
-
-    let mut request = HttpRequest {
-        version: Version::H3,
-        method,
-        scheme: Bytes::new(),
-        authority: Bytes::new(),
-        path: Bytes::new(),
-        query: Bytes::new(),
-        protocol: Bytes::new(),
-        headers: Headers::new(),
-        body: Bytes::new(),
-        early: false,
-    };
-    if connect && protocol.is_none() {
-        // A plain CONNECT names only the host and port to connect to.
-        if scheme.is_some() || path.is_some() {
-            return Err(Malformed(":scheme or :path in a CONNECT request"));
-        }
-        request.authority = authority.ok_or(Malformed("no :authority in a CONNECT request"))?;
-    } else {
-        if let Some(protocol) = protocol {
-            // Extended CONNECT (RFC 9220): a CONNECT that names a protocol
-            // and otherwise looks like any other request.
-            if !connect {
-                return Err(Malformed(":protocol without CONNECT"));
-            }
-            if protocol.is_empty() || !protocol.iter().all(|&b| is_tchar(b)) {
-                return Err(Malformed("invalid :protocol"));
-            }
-            request.protocol = protocol;
-        }
-        let scheme = scheme.ok_or(Malformed("no :scheme"))?;
-        if !valid_scheme(&scheme) {
-            return Err(Malformed("invalid :scheme"));
-        }
-        let target = path.ok_or(Malformed("no :path"))?;
-        let asterisk = &target[..] == b"*" && &request.method[..] == b"OPTIONS";
-        if !(asterisk || target.first() == Some(&b'/')) || !no_blanks(&target) {
-            return Err(Malformed("invalid :path"));
-        }
-        let http = scheme.eq_ignore_ascii_case(b"https") || scheme.eq_ignore_ascii_case(b"http");
-        let authority = authority.or(host);
-        if http && authority.is_none() {
-            return Err(Malformed("no :authority and no host"));
-        }
-        request.scheme = scheme;
-        request.authority = authority.unwrap_or_default();
-        match target.iter().position(|&b| b == b'?') {
-            Some(mark) => {
-                request.path = target.slice(..mark);
-                request.query = target.slice(mark + 1..);
-            }
-            None => request.path = target,
-        }
-    }
-    for (name, value) in list {
-        request.headers.push(name, value);
-    }
-    let head_method = &request.method[..] == b"HEAD";
-    Ok(Head {
-        request,
-        // A CONNECT request has no content, whatever it says.
-        content_length: length.filter(|_| !connect),
-        connect,
-        head_method,
-    })
+    checks::request_head(fields.into_iter().map(pair), Version::H3)
 }
 
 /// Checks a trailer section. Its fields are not kept.
 pub(crate) fn check_trailers(fields: Vec<Field>) -> Result<(), Malformed> {
-    for Field { name, value } in fields {
-        if name.first() == Some(&b':') {
-            return Err(Malformed("pseudo-header field in trailers"));
-        }
-        check_field(&name, value)?;
-    }
-    Ok(())
+    checks::check_trailers(fields.into_iter().map(pair), Version::H3)
 }
 
 #[cfg(test)]
@@ -529,7 +257,7 @@ mod tests {
         for bad in ["a\rb", "a\nb", "a\0b", "a\u{7f}b", "a\u{1}b"] {
             assert_eq!(
                 with(&[("x-a", bad)]).unwrap_err(),
-                Malformed("invalid character in a field value"),
+                Malformed("invalid field value"),
                 "{bad:?}"
             );
         }

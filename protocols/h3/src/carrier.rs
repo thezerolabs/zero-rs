@@ -9,11 +9,11 @@ use zr_gateway::{
     StreamId, StreamKind,
 };
 use zr_hcodec::SlidingCount;
+use zr_hcodec::date::{DATE_LEN, http_date};
 use zr_http::{Headers, HttpHandler, HttpOut};
 
 use crate::config::H3Config;
 use crate::control::ControlStream;
-use crate::date::{DATE_LEN, http_date};
 use crate::error::{
     ConnectionError, H3_CLOSED_CRITICAL_STREAM, H3_EXCESSIVE_LOAD, H3_FRAME_ERROR,
     H3_FRAME_UNEXPECTED, H3_INTERNAL_ERROR, H3_MESSAGE_ERROR, H3_NO_ERROR, H3_REQUEST_CANCELLED,
@@ -881,9 +881,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             x.recv == Recv::Content
                 && !x.continued
                 && x.body.is_empty()
-                && x.head
-                    .as_ref()
-                    .is_some_and(|head| head.request.headers.has_token("expect", "100-continue"))
+                && x.head.as_ref().is_some_and(|head| head.expect_continue)
         });
         if !waiting {
             return;

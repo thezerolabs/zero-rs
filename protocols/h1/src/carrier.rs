@@ -8,10 +8,10 @@ use zr_core::Nanos;
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamId,
 };
+use zr_hcodec::date::{DATE_LEN, http_date};
 use zr_http::{Headers, HttpHandler, HttpOut, HttpRequest, HttpResponse, reason};
 
 use crate::config::H1Config;
-use crate::date::{DATE_LEN, http_date};
 use crate::parse::{self, Chunked, Framing, Head, Reject};
 
 /// How much is read from the connection at a time.
