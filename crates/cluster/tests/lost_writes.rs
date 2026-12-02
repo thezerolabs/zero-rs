@@ -8,9 +8,11 @@
 
 mod support;
 
+use bytes::Bytes;
 use support::Group;
-use zero_rs_cluster::{Config, DiskOp, Role};
-use zr_core::Lsn;
+use zero_rs_cluster::{BootError, Config, DiskOp, Role};
+use zr_core::{Lsn, Records};
+use zr_wal::batch::encode_batch;
 
 /// The commit point is written to the superblock at each commit.
 fn every_commit(c: &mut Config) {
@@ -51,6 +53,19 @@ fn marks_itself_recovering_first(g: &Group, i: usize, after: Option<u64>) -> boo
             .any(|op| *op == DiskOp::Truncate { after: a })
     });
     first_is_mark && cut
+}
+
+/// A batch at `first` holding `records`, written in view 1 after the batch
+/// whose chain hash is `parent`, that no replica of the group wrote there:
+/// what an older write to that place, or one meant for another log, left.
+fn stray(first: u64, parent: u64, records: &[&[u8]]) -> Bytes {
+    let mut batch = Records::new();
+    for record in records {
+        batch.push(record);
+    }
+    let mut frame = Vec::new();
+    encode_batch(&mut frame, Lsn(first), 1, parent, &batch);
+    Bytes::from(frame)
 }
 
 /// Checks that every replica that is up holds every batch committed, and
@@ -197,4 +212,136 @@ fn a_replica_that_stops_while_it_recovers_from_a_lost_write_starts_again_as_reco
     g.isolate(b, false);
     assert!(g.run_until(20_000, |g| g.settled()));
     all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_whose_disk_put_a_batch_in_the_place_of_another_recovers_from_its_peers_and_catches_up()
+{
+    for n in [3, 5] {
+        let (mut g, b, committed) = stopped_backup(n, 130 + u64::from(n), every_commit);
+        // The batch at 6 was written to the place of the one at 5: the
+        // store finds there a batch whose header says it starts at 6.
+        let six = g.nodes[b].store.batches[&6].clone();
+        g.nodes[b].store.batches.insert(5, six);
+        g.try_start(b).expect("it starts");
+        assert_eq!(role(&g, b), Some(Role::Recovering));
+        assert!(marks_itself_recovering_first(&g, b, Some(4)));
+        assert!(
+            g.run_until(20_000, |g| g.settled()),
+            "the group of {n} settles"
+        );
+        all_hold(&g, &committed);
+    }
+}
+
+#[test]
+fn a_replica_whose_log_holds_a_batch_that_does_not_chain_onto_the_one_before_recovers_from_its_peers_and_catches_up()
+ {
+    let (mut g, b, committed) = stopped_backup(3, 140, every_commit);
+    g.nodes[b]
+        .store
+        .batches
+        .insert(5, stray(5, 99, &[b"of another log"]));
+    g.try_start(b).expect("it starts");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_whose_batch_without_a_header_lies_just_before_a_misplaced_batch_cuts_its_log_before_both()
+ {
+    let (mut g, b, committed) = stopped_backup(3, 150, every_commit);
+    g.nodes[b].store.damage_header(4);
+    let six = g.nodes[b].store.batches[&6].clone();
+    g.nodes[b].store.batches.insert(5, six);
+    g.try_start(b).expect("it starts");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    // Where the batch at 4 ends is known only from where the batch after
+    // it starts, and that batch is not one the log can take: the log is
+    // cut after 3.
+    assert!(marks_itself_recovering_first(&g, b, Some(3)));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_whose_batch_at_its_commit_point_is_not_the_one_its_superblock_records_recovers_from_its_peers_and_catches_up()
+ {
+    let (mut g, b, committed) = stopped_backup(3, 160, every_commit);
+    assert_eq!(g.nodes[b].store.superblock.unwrap().commit_lsn, Lsn(10));
+    // It follows on from the batch at 9, as the group's does, and holds
+    // another record.
+    g.nodes[b]
+        .store
+        .batches
+        .insert(10, stray(10, committed[8].1, &[b"of another log"]));
+    g.try_start(b).expect("it starts");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert!(marks_itself_recovering_first(&g, b, None));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_whose_batch_at_its_commit_point_goes_on_past_it_recovers_from_its_peers_and_catches_up()
+ {
+    let (mut g, b, committed) = stopped_backup(3, 170, every_commit);
+    // It follows on from the batch at 9 and holds two records, so no
+    // batch of the log ends at 10.
+    g.nodes[b]
+        .store
+        .batches
+        .insert(10, stray(10, committed[8].1, &[b"one", b"two"]));
+    g.try_start(b).expect("it starts");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert!(marks_itself_recovering_first(&g, b, None));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_alone_whose_disk_lost_or_misplaced_a_write_does_not_start_and_names_the_damage() {
+    let damage = [
+        "the log's batches do not follow each other",
+        "a batch's header names another position",
+        "the log's chain hashes do not follow each other",
+        "the log ends before the superblock's commit point",
+        "no batch ends at the superblock's commit point",
+        "the chain hash at the commit point is not the superblock's",
+    ];
+    for (case, named) in damage.into_iter().enumerate() {
+        let mut g = Group::tuned(1, 180 + case as u64, every_commit);
+        assert!(g.run_until(5_000, |g| g.settled()));
+        let committed = g.commit_batches(10);
+        g.run(20);
+        g.crash(0);
+        assert_eq!(g.nodes[0].store.superblock.unwrap().commit_lsn, Lsn(10));
+        let batches = &mut g.nodes[0].store.batches;
+        match case {
+            0 => {
+                batches.remove(&5);
+            }
+            1 => {
+                let six = batches[&6].clone();
+                batches.insert(5, six);
+            }
+            2 => {
+                batches.insert(5, stray(5, 99, &[b"of another log"]));
+            }
+            3 => {
+                for first in 7..=10 {
+                    batches.remove(&first);
+                }
+            }
+            4 => {
+                batches.insert(10, stray(10, committed[8].1, &[b"one", b"two"]));
+            }
+            _ => {
+                batches.insert(10, stray(10, committed[8].1, &[b"of another log"]));
+            }
+        }
+        assert_eq!(g.try_start(0).err(), Some(BootError(named)));
+    }
 }
