@@ -19,8 +19,18 @@ pub fn slot(key: Key) -> u32 {
 }
 
 enum Entry<T> {
-    Full { generation: u32, value: T },
-    Free { generation: u32, next: u32 },
+    Full {
+        generation: u32,
+        value: T,
+    },
+    Free {
+        generation: u32,
+        next: u32,
+    },
+    /// A slot whose generation reached the end of what a key can count. It
+    /// is never handed out again, so a key from before cannot name a later
+    /// value.
+    Retired,
 }
 
 const NONE: u32 = u32::MAX;
@@ -30,6 +40,9 @@ pub struct Slab<T> {
     entries: Vec<Entry<T>>,
     free: u32,
     len: usize,
+    /// Slots that are retired. They count against the limit, so no slot
+    /// number passes it.
+    retired: usize,
     limit: usize,
 }
 
@@ -40,6 +53,7 @@ impl<T> Slab<T> {
             entries: Vec::new(),
             free: NONE,
             len: 0,
+            retired: 0,
             limit: limit.min(NONE as usize - 1),
         }
     }
@@ -54,9 +68,11 @@ impl<T> Slab<T> {
         self.len == 0
     }
 
-    /// Whether the table is at its limit.
+    /// Whether the table is at its limit. A slot that has been used as often
+    /// as its generation can count is retired for good, and counts here as
+    /// if it held a value.
     pub fn is_full(&self) -> bool {
-        self.len >= self.limit
+        self.len + self.retired >= self.limit
     }
 
     /// Stores a value and returns its key, or hands the value back if the
@@ -94,7 +110,9 @@ impl<T> Slab<T> {
         if self.free != NONE {
             match &self.entries[self.free as usize] {
                 Entry::Free { generation, .. } => make(self.free, *generation),
-                Entry::Full { .. } => unreachable!("free list points at a full slot"),
+                Entry::Full { .. } | Entry::Retired => {
+                    unreachable!("free list points at a slot that is not free")
+                }
             }
         } else {
             make(self.entries.len() as u32, 0)
@@ -156,18 +174,25 @@ impl<T> Slab<T> {
             _ => return None,
         }
         let generation = (key >> 32) as u32;
-        let old = std::mem::replace(
-            &mut self.entries[index as usize],
-            Entry::Free {
-                generation: generation.wrapping_add(1),
-                next: self.free,
-            },
-        );
-        self.free = index;
+        let emptied = match generation.checked_add(1) {
+            Some(generation) => {
+                let free = Entry::Free {
+                    generation,
+                    next: self.free,
+                };
+                self.free = index;
+                free
+            }
+            None => {
+                self.retired += 1;
+                Entry::Retired
+            }
+        };
+        let old = std::mem::replace(&mut self.entries[index as usize], emptied);
         self.len -= 1;
         match old {
             Entry::Full { value, .. } => Some(value),
-            Entry::Free { .. } => unreachable!("checked above"),
+            Entry::Free { .. } | Entry::Retired => unreachable!("checked above"),
         }
     }
 
@@ -183,7 +208,7 @@ impl<T> Slab<T> {
             .enumerate()
             .filter_map(|(i, e)| match e {
                 Entry::Full { generation, value } => Some((make(i as u32, *generation), value)),
-                Entry::Free { .. } => None,
+                Entry::Free { .. } | Entry::Retired => None,
             })
     }
 
@@ -194,7 +219,7 @@ impl<T> Slab<T> {
             .enumerate()
             .filter_map(|(i, e)| match e {
                 Entry::Full { generation, value } => Some((make(i as u32, *generation), value)),
-                Entry::Free { .. } => None,
+                Entry::Free { .. } | Entry::Retired => None,
             })
     }
 }

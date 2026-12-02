@@ -52,10 +52,17 @@ impl Rng {
         ((self.next_u64() as u128 * n as u128) >> 64) as u64
     }
 
-    /// A number in `lo..=hi`.
+    /// A number in `lo..=hi`, for any bounds, the whole of `u64` included.
+    /// Bounds the wrong way round (`lo > hi`) give `lo` and draw nothing.
     pub fn range(&mut self, lo: u64, hi: u64) -> u64 {
-        debug_assert!(lo <= hi);
-        lo + self.below(hi - lo + 1)
+        if lo > hi {
+            return lo;
+        }
+        match (hi - lo).checked_add(1) {
+            Some(span) => lo + self.below(span),
+            // The span is 2^64, so every draw is in bounds (and `lo` is 0).
+            None => self.next_u64(),
+        }
     }
 
     /// True `num` times out of `den`.
