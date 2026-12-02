@@ -2,7 +2,10 @@
 //!
 //! A slot is used again once its call is over: each thread keeps a few idle
 //! slots for the calls it makes next, so that a call allocates nothing once
-//! the thread is warm (D251). Each use of a slot has a generation of its
+//! the thread is warm (D251). A call that ends on another thread than the
+//! one that made it sends its slot back to that thread, so that a thread
+//! whose calls are waited on elsewhere allocates nothing either
+//! (DX12007). Each use of a slot has a generation of its
 //! own, and a sender holds the generation it was made for, so a sender that
 //! outlives its call can neither give a value to the call that uses the slot
 //! next nor wake it.
@@ -21,23 +24,51 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use zr_base::{WaitCell, Waiter};
+use zr_base::{WaitCell, Waiter, mpsc};
 
 /// How long a blocking wait looks before it sleeps. A request that needs the
 /// disk takes far longer than this; one that does not is often answered
 /// within it.
 const SPINS: u32 = 200;
 
-/// How many idle slots a thread keeps, of all types together. A thread with
-/// more calls on their way than this makes new slots for the rest.
+/// How many idle slots a thread keeps, of all types together, and how many
+/// can be on their way back to it from other threads. A thread with more
+/// calls on their way than this makes new slots for the rest.
 const IDLE_SLOTS: usize = 64;
+
+/// A slot of any type of value, idle or on its way back to its thread.
+type AnySlot = Arc<dyn Any + Send + Sync>;
+
+/// Where the slots of one thread come back to it from the threads that
+/// ended their calls. Each slot the thread makes holds it.
+struct Home {
+    back: mpsc::Sender<AnySlot>,
+}
+
+/// A thread's own end of its [`Home`].
+struct Returns {
+    home: Arc<Home>,
+    returned: mpsc::Receiver<AnySlot>,
+}
+
+impl Drop for Returns {
+    /// The thread is ending: no slot can come back to it any more, and those
+    /// on their way are let go.
+    fn drop(&mut self) {
+        self.returned.close(drop);
+    }
+}
 
 thread_local! {
     /// The idle slots of this thread, of any type of value.
-    static IDLE: RefCell<Vec<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(Vec::new()) };
+    static IDLE: RefCell<Vec<AnySlot>> = const { RefCell::new(Vec::new()) };
+    /// The slots of this thread whose calls other threads ended. Made with
+    /// the first slot the thread makes.
+    static RETURNS: RefCell<Option<Returns>> = const { RefCell::new(None) };
 }
 
-/// An idle slot of this thread for a value of type `T`, if it has one.
+/// An idle slot of this thread for a value of type `T`, if it has one: one
+/// it kept, or one that another thread sent back.
 fn idle<T: Send + 'static>() -> Option<Arc<Slot<T>>> {
     IDLE.try_with(|slots| {
         let mut slots = slots.try_borrow_mut().ok()?;
@@ -46,12 +77,77 @@ fn idle<T: Send + 'static>() -> Option<Arc<Slot<T>>> {
     })
     .ok()
     .flatten()
+    .or_else(returned)
 }
 
-/// Keeps a slot whose call is over for a later call of this thread, if there
-/// is room. A slot that is not kept is let go once the borrow has ended.
+/// A slot of this thread for a value of type `T` that another thread sent
+/// back, if one has come. The slots of other types that came back before it
+/// are kept, as many as there is room for.
+fn returned<T: Send + 'static>() -> Option<Arc<Slot<T>>> {
+    RETURNS
+        .try_with(|returns| {
+            let mut returns = returns.try_borrow_mut().ok()?;
+            let returns = returns.as_mut()?;
+            while let Some(slot) = returns.returned.pop() {
+                match slot.downcast() {
+                    Ok(slot) => return Some(slot),
+                    Err(other) => keep_here(other),
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+}
+
+/// This thread's home, made the first time the thread makes a slot. `None`
+/// while the thread is ending.
+fn home() -> Option<Arc<Home>> {
+    RETURNS
+        .try_with(|returns| {
+            let mut returns = returns.try_borrow_mut().ok()?;
+            let returns = returns.get_or_insert_with(|| {
+                let (back, returned) = mpsc::channel(IDLE_SLOTS);
+                Returns {
+                    home: Arc::new(Home { back }),
+                    returned,
+                }
+            });
+            Some(returns.home.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Whether `home` is this thread's.
+fn is_here(home: &Arc<Home>) -> bool {
+    RETURNS
+        .try_with(|returns| {
+            returns.try_borrow().is_ok_and(|returns| {
+                returns
+                    .as_ref()
+                    .is_some_and(|returns| Arc::ptr_eq(&returns.home, home))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Keeps a slot whose call is over for a later call of the thread that made
+/// it: among this thread's idle slots if it is this thread's, or sent back
+/// to its own thread. A slot that is not kept, for want of room or because
+/// its thread has ended, is let go.
 fn keep<T: Send + 'static>(slot: Arc<Slot<T>>) {
-    let slot: Arc<dyn Any + Send + Sync> = slot;
+    if slot.home.as_ref().is_some_and(|home| !is_here(home)) {
+        let home = slot.home.clone().expect("the slot has a home");
+        let _not_kept = home.back.push(slot);
+        return;
+    }
+    keep_here(slot);
+}
+
+/// Keeps a slot among this thread's idle slots, if there is room. A slot that
+/// is not kept is let go once the borrow has ended.
+fn keep_here(slot: AnySlot) {
     let _not_kept = IDLE.try_with(move |slots| match slots.try_borrow_mut() {
         Ok(mut slots) if slots.len() < IDLE_SLOTS => {
             slots.push(slot);
@@ -63,7 +159,7 @@ fn keep<T: Send + 'static>(slot: Arc<Slot<T>>) {
 
 /// A slot for a new call: one of this thread's idle slots, or a new one.
 fn free_slot<T: Send + 'static>() -> Arc<Slot<T>> {
-    idle().unwrap_or_else(|| Arc::new(Slot::new()))
+    idle().unwrap_or_else(|| Arc::new(Slot::new(home())))
 }
 
 #[cfg(test)]
@@ -101,10 +197,13 @@ pub(crate) struct Slot<T> {
     /// so whatever it says is about the present use; a sender of an earlier
     /// use, which finds the generation changed, never touches it.
     cell: WaitCell,
+    /// The thread that made the slot, which a call that ends on another
+    /// thread sends it back to.
+    home: Option<Arc<Home>>,
 }
 
 impl<T> Slot<T> {
-    fn new() -> Slot<T> {
+    fn new(home: Option<Arc<Home>>) -> Slot<T> {
         Slot {
             inner: Mutex::new(Inner {
                 generation: 0,
@@ -112,6 +211,7 @@ impl<T> Slot<T> {
                 senders: 0,
             }),
             cell: WaitCell::new(),
+            home,
         }
     }
 
@@ -773,5 +873,50 @@ mod tests {
         };
         assert_eq!(value, 4);
         filler.join().unwrap();
+    }
+
+    #[test]
+    fn a_slot_whose_call_ends_on_another_thread_goes_back_to_the_thread_that_made_it() {
+        IDLE.with(|slots| slots.borrow_mut().clear());
+        let (tx, call) = pair::<u32>();
+        let slot = call.slot_ptr();
+        tx.fill(1);
+        drop(tx);
+        assert_eq!(std::thread::spawn(move || call.wait()).join().unwrap(), 1);
+        let (tx, call) = pair::<u32>();
+        assert_eq!(call.slot_ptr(), slot, "the waiting thread sent it back");
+        std::thread::spawn(move || drop(call)).join().unwrap();
+        drop(tx);
+        let (tx, mut call) = pair::<u32>();
+        assert_eq!(call.slot_ptr(), slot, "and so did a thread that dropped it");
+        let other = std::thread::spawn(move || {
+            let waker = Waker::from(Arc::new(Count(AtomicUsize::new(0))));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut call).poll(&mut cx).is_pending());
+            call
+        });
+        let mut call = other.join().unwrap();
+        tx.fill(2);
+        let waker = Waker::from(Arc::new(Count(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut call).poll(&mut cx), Poll::Ready(2));
+        assert_eq!(
+            idle_slots(),
+            1,
+            "a call that ends at home keeps its slot here"
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn a_slot_whose_thread_has_ended_is_let_go_by_the_thread_that_ends_its_call() {
+        let (tx, call) = std::thread::spawn(pair::<u32>).join().unwrap();
+        let slot = Arc::downgrade(call.slot.as_ref().unwrap());
+        let idle_before = idle_slots();
+        tx.fill(3);
+        drop(tx);
+        assert_eq!(call.wait(), 3);
+        assert!(slot.upgrade().is_none(), "nobody is left to use it again");
+        assert_eq!(idle_slots(), idle_before, "nor is it kept here");
     }
 }
