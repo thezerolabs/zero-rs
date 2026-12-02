@@ -55,12 +55,14 @@ fn run(vars: &[(&str, String)]) -> (bool, String) {
     (out.status.success(), text)
 }
 
-/// The seeds on the line of `text` that begins with `label`.
+/// The seeds on the line of `text` that holds `label`. The harness prints
+/// the test's name before the first line the test prints, on the same
+/// line, so the label is looked for anywhere in a line.
 fn printed(text: &str, label: &str) -> Vec<u64> {
     let prefix = format!("{label} [");
     let line = text
         .lines()
-        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .find_map(|line| line.split_once(prefix.as_str()).map(|(_, rest)| rest))
         .unwrap_or_else(|| panic!("nothing was printed for {label}:\n{text}"));
     let list = line.trim_end_matches(']');
     if list.is_empty() {
