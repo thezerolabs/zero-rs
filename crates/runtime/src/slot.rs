@@ -970,6 +970,48 @@ mod tests {
     }
 
     #[test]
+    fn slots_sent_back_beyond_those_a_thread_keeps_are_let_go() {
+        // On a thread of its own, so that every slot it makes is new.
+        std::thread::spawn(|| {
+            let (txs, calls): (Vec<SlotTx<u32>>, Vec<Call<u32>>) =
+                (0..IDLE_SLOTS + 2).map(|_| pair::<u32>()).unzip();
+            // Weak handles keep the memory of a slot that is let go from
+            // being taken by a new one.
+            let made: Vec<_> = calls
+                .iter()
+                .map(|call| Arc::downgrade(call.slot.as_ref().unwrap()))
+                .collect();
+            for tx in &txs {
+                tx.fill(7);
+            }
+            drop(txs);
+            std::thread::spawn(move || {
+                for call in calls {
+                    assert_eq!(call.wait(), 7);
+                }
+            })
+            .join()
+            .unwrap();
+            let kept = made.iter().filter(|slot| slot.strong_count() > 0).count();
+            assert_eq!(
+                kept, IDLE_SLOTS,
+                "as many came back as the thread keeps, and the rest were let go"
+            );
+            let again: Vec<Call<u32>> = (0..IDLE_SLOTS + 2).map(|_| pair::<u32>().1).collect();
+            let used_again = again
+                .iter()
+                .filter(|call| {
+                    let slot = Arc::downgrade(call.slot.as_ref().unwrap());
+                    made.iter().any(|made| made.ptr_eq(&slot))
+                })
+                .count();
+            assert_eq!(used_again, IDLE_SLOTS, "and those were used again");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
     fn a_slot_whose_thread_has_ended_is_let_go_by_the_thread_that_ends_its_call() {
         let (tx, call) = std::thread::spawn(pair::<u32>).join().unwrap();
         let slot = Arc::downgrade(call.slot.as_ref().unwrap());

@@ -14,8 +14,12 @@ static ALLOCATOR: Counting = Counting::new();
 
 /// How many calls can be on their way to the thread that waits on them. The
 /// channel between the two threads is made with room for this many, so it
-/// allocates nothing for each call.
-const DEPTH: usize = 64;
+/// allocates nothing for each call. With the call the waiting thread holds
+/// and the one the making thread holds while the channel is full, at most 64
+/// calls are on their way at once: as many slots as a thread keeps for its
+/// next calls. A thread with more calls on their way makes new slots for the
+/// rest each time they all end before it makes the next.
+const DEPTH: usize = 62;
 
 /// What the thread that makes the calls sends to the one that waits on them.
 enum Sent {
