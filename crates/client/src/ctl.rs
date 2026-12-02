@@ -743,10 +743,29 @@ fn status_of(line: &str) -> Option<u16> {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
+    let at = haystack
         .windows(needle.len())
-        .position(|window| window == needle)
+        .position(|window| window == needle);
+    parsed(at.map_or(haystack.len(), |at| at + needle.len()));
+    at
 }
+
+#[cfg(test)]
+thread_local! {
+    /// How many bytes of answers have been looked at on this thread.
+    static PARSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` bytes of an answer as looked at, for the tests that check
+/// that each byte is looked at once.
+#[cfg(test)]
+fn parsed(n: usize) {
+    PARSED.with(|count| count.set(count.get() + n as u64));
+}
+
+/// Counts nothing outside the tests.
+#[cfg(not(test))]
+fn parsed(_: usize) {}
 
 /// The content of a chunked body, if all of it is there.
 fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, String> {
@@ -787,6 +806,7 @@ fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, String> {
         if &body[size..size + 2] != b"\r\n" {
             return Err("a chunk does not end where its size says".to_string());
         }
+        parsed(size + 2);
         out.extend_from_slice(&body[..size]);
         body = &body[size + 2..];
     }
@@ -1588,6 +1608,62 @@ mod tests {
         assert!(dechunk(b"5\r\nhello!\r\n0\r\n\r\n").is_err());
         assert!(dechunk(b"x\r\n").is_err());
         assert!(dechunk(b"ffffffffffffffffff\r\n").is_err());
+    }
+
+    #[test]
+    fn the_longest_answer_is_read_with_each_byte_looked_at_once() {
+        use std::cell::Cell;
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::thread;
+
+        // A chunked answer as long as an answer may be, head and all, in
+        // chunks of a mebibyte whose data ends in a line break of its own.
+        // Each chunk takes 12 bytes besides its data: a size of eight
+        // digits and two line breaks.
+        const CHUNK: usize = 1 << 20;
+        let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+        let end = b"0\r\n\r\n";
+        let mut answer = Vec::with_capacity(MAX_RESPONSE);
+        answer.extend_from_slice(head);
+        let mut data_len = 0;
+        let mut left = MAX_RESPONSE - head.len() - end.len();
+        while left > 0 {
+            let data = if left >= 12 + CHUNK + 14 {
+                CHUNK
+            } else {
+                left - 12
+            };
+            answer.extend_from_slice(format!("{data:08x}\r\n").as_bytes());
+            answer.resize(answer.len() + data - 2, b'z');
+            answer.extend_from_slice(b"\r\n\r\n");
+            data_len += data;
+            left -= 12 + data;
+        }
+        answer.extend_from_slice(end);
+        assert_eq!(answer.len(), MAX_RESPONSE);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The request ends with an empty line.
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            stream.write_all(&answer).unwrap();
+        });
+        let before = PARSED.with(Cell::get);
+        let response = get(&addr, "/metrics", Duration::from_secs(60), &Link::Plain).unwrap();
+        let looked_at = PARSED.with(Cell::get) - before;
+        server.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.len(), data_len);
+        assert!(response.body.ends_with(b"zz\r\n"));
+        assert_eq!(looked_at, MAX_RESPONSE as u64);
     }
 
     #[test]

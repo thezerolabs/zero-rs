@@ -170,6 +170,17 @@ pub enum ClientError {
     Truncated,
     /// The server ended the connection without saying why.
     Closed,
+    /// A request was sent and no answer to it can come: the connection
+    /// was lost, or the server went silent, while the request was in
+    /// flight. The server may or may not have carried it out. The codec
+    /// never returns this; a client that keeps the connection does.
+    OutcomeUnknown {
+        /// The request, or `None` for every request in flight on the
+        /// connection.
+        request: Option<RequestId>,
+        /// What happened, for a person.
+        why: String,
+    },
 }
 
 impl ClientError {
@@ -200,6 +211,17 @@ impl fmt::Display for ClientError {
             }
             ClientError::Truncated => f.write_str("the connection ended inside a frame"),
             ClientError::Closed => f.write_str("the server closed the connection"),
+            ClientError::OutcomeUnknown {
+                request: Some(request),
+                why,
+            } => write!(
+                f,
+                "whether the server carried out request {request} is unknown: {why}"
+            ),
+            ClientError::OutcomeUnknown { request: None, why } => write!(
+                f,
+                "whether the server carried out the requests in flight is unknown: {why}"
+            ),
         }
     }
 }

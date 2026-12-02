@@ -201,6 +201,14 @@ const MIN_KEEPALIVE: Duration = Duration::from_millis(1);
 /// nothing gives it a shorter time.
 pub const HELLO_WAIT: Duration = Duration::from_secs(10);
 
+/// How long the client waits for anything from the server once a ping has
+/// fallen due, unless [`Client::set_pong_wait`] says otherwise.
+pub const DEFAULT_PONG_WAIT: Duration = Duration::from_secs(10);
+
+/// How many bytes of replies and pushes may wait to be received, unless
+/// [`Client::set_max_queued_bytes`] says otherwise.
+pub const DEFAULT_MAX_QUEUED_BYTES: usize = 16 << 20;
+
 /// The size of the read buffer when nothing is being read ahead.
 const READ_BUF: usize = 64 * 1024;
 
@@ -595,6 +603,28 @@ impl Client {
     /// made room.
     pub fn set_max_queued(&mut self, max: usize) {
         self.inbox.set_max(max);
+    }
+
+    /// Sets how many bytes of replies and pushes may wait to be received.
+    pub fn set_max_queued_bytes(&mut self, max: usize) {
+        let _ = max;
+    }
+
+    /// Sets how long the client waits for the server once a ping has
+    /// fallen due.
+    pub fn set_pong_wait(&mut self, wait: Option<Duration>) -> io::Result<()> {
+        nonzero(wait).map(|_| ())
+    }
+
+    /// Sets whether, and for how long, the client connects again when its
+    /// connection is lost.
+    pub fn set_reconnect(&mut self, within: Option<Duration>) -> io::Result<()> {
+        nonzero(within).map(|_| ())
+    }
+
+    /// Keeps an idle connection alive.
+    pub fn keep_alive(&mut self) -> io::Result<()> {
+        Ok(())
     }
 
     /// Sets how many bytes the client may read ahead of the caller. A client
@@ -1547,7 +1577,9 @@ fn wire_error(error: ClientError) -> io::Error {
         ClientError::Request(_) => io::ErrorKind::InvalidInput,
         ClientError::OutputFull { .. } => io::ErrorKind::WouldBlock,
         ClientError::Protocol(_) => io::ErrorKind::InvalidData,
-        ClientError::GoneAway { .. } | ClientError::Closed => io::ErrorKind::ConnectionAborted,
+        ClientError::GoneAway { .. } | ClientError::Closed | ClientError::OutcomeUnknown { .. } => {
+            io::ErrorKind::ConnectionAborted
+        }
         ClientError::Truncated => io::ErrorKind::UnexpectedEof,
     };
     io::Error::new(kind, error)

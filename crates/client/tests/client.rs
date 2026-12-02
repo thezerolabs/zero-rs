@@ -1470,6 +1470,48 @@ fn replies_nobody_takes_are_held_to_a_limit_and_none_is_lost() {
 }
 
 #[test]
+fn replies_nobody_takes_are_held_to_a_limit_of_bytes_as_well_and_none_is_lost() {
+    const BODY: usize = 256 * 1024;
+    let answer = |request: RequestId| Reply::Answer {
+        position: at(request),
+        body: vec![request as u8; BODY].into(),
+    };
+    let (mut client, server) = connect(move |mut peer| {
+        for request in 1..=6 {
+            assert_eq!(peer.message().request, request);
+        }
+        for request in 1..=6 {
+            peer.reply(request, answer(request));
+        }
+        peer.expect_end();
+    });
+    // Room for many by their number, for two by their bytes.
+    client.set_max_queued(100);
+    client.set_max_queued_bytes(2 * BODY);
+    for _ in 0..5 {
+        client.send(Message::query(0, "get", "k", "")).unwrap();
+    }
+
+    // The sixth is a call, and its reply is behind five large ones.
+    let error = client.query("get", "k", "").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+    assert!(wire(&error).is_none());
+    assert_eq!(client.waiting(), 2);
+    assert_eq!(client.last_request(), 6);
+
+    for request in 1..=6 {
+        assert_eq!(
+            client.recv().unwrap(),
+            Outbound {
+                request,
+                reply: answer(request),
+            }
+        );
+    }
+    server.done(client);
+}
+
+#[test]
 fn a_ping_waits_for_its_own_answer() {
     let (mut client, server) = connect(|mut peer| {
         let ClientFrame::Ping(body) = peer.frame() else {
