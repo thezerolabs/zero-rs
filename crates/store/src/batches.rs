@@ -923,6 +923,98 @@ mod tests {
         assert!(!BatchStore::formatted(&*disk.dir(META)).unwrap());
     }
 
+    /// The first position of each batch a start reported.
+    fn firsts(found: &Boot) -> Vec<u64> {
+        found.batches.iter().map(|b| b.first).collect()
+    }
+
+    /// Whether the names the log's directory shows differ from those a
+    /// crash of the machine now would leave.
+    fn in_doubt(disk: &SimDisk) -> bool {
+        let mut shown = disk.dir(LOG).list().unwrap();
+        let mut kept = disk.durable_names(LOG);
+        shown.sort_unstable();
+        kept.sort_unstable();
+        shown != kept
+    }
+
+    #[test]
+    fn a_batch_whose_name_a_failed_directory_sync_left_in_doubt_is_kept_once_a_start_reported_it() {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(500 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 3, b"kept");
+            let parent = check_batch(&frames[2]).unwrap().hash();
+            let (four, hash) = frame(4, parent, b"in doubt");
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            let op = DiskOp::Append {
+                first: 4,
+                frame: four,
+            };
+            assert_eq!(store.run(op), DiskDone::Failed);
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            // The process starts again on the machine's cache, which shows
+            // the batch: the start reports it, and the replica appends
+            // after it.
+            disk.crash_process();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4], "seed {seed}");
+            let (five, _) = frame(5, hash, b"after");
+            let op = DiskOp::Append {
+                first: 5,
+                frame: five,
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4, 5], "seed {seed}");
+        }
+        assert!(doubted > 0, "no failed sync left a name in doubt");
+    }
+
+    #[test]
+    fn a_batch_whose_removal_a_failed_directory_sync_left_in_doubt_never_comes_back_once_a_start_passed()
+     {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(600 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 5, b"cut");
+            // A cut removes the last batch first, and the sync of the
+            // directory after that removal fails.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Failed);
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            disk.crash_process();
+            let (mut store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4], "seed {seed}");
+            // The replica cuts again, and the batch after the cut is a
+            // longer one this time: it holds the position of the batch
+            // whose removal was in doubt.
+            assert_eq!(store.run(DiskOp::Truncate { after: 3 }), DiskDone::Done);
+            let parent = check_batch(&frames[2]).unwrap().hash();
+            let mut records = Records::new();
+            records.push(b"four");
+            records.push(b"five");
+            let mut long = Vec::new();
+            encode_batch(&mut long, Lsn(4), 2, parent, &records);
+            let op = DiskOp::Append {
+                first: 4,
+                frame: Bytes::from(long),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [1, 2, 3, 4], "seed {seed}");
+        }
+        assert!(doubted > 0, "no failed sync left a removal in doubt");
+    }
+
     #[test]
     fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
         let disk = formatted(3);
