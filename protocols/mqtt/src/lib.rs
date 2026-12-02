@@ -132,16 +132,18 @@
 //! its own, password or not. One principal in two tenants is two callers.
 //! Where the checks establish no principal (they let the client through
 //! without saying who it is, or the gateway does not say), the caller is
-//! the password the client presented: two passwords are two callers, and
-//! every such client without a password is the same caller. The same
-//! identifier under another caller is another session, which neither takes
-//! over nor ends the first. On a server whose checks accept any password
-//! and establish no principal, each password is a caller with a share of
-//! its own, so only the table's totals bound a flood of kept sessions: a
-//! full table refuses new kept sessions until old ones have been idle for
-//! [`SessionLimits::max_idle`]. The table holds keyed digests of principals
-//! and passwords, never a principal or a password. A session is the
-//! client's subscriptions,
+//! the password the client presented, within the tenant the checks gave
+//! it, if they gave one: two passwords are two callers, clients of two
+//! tenants are two callers whatever they present, and every such client
+//! of one tenant, or of none, without a password is the same caller. The
+//! same identifier under another caller is another session, which neither
+//! takes over nor ends the first. On a server whose checks accept any
+//! password and establish no principal, each password is a caller with a
+//! share of its own, so only the table's totals bound a flood of kept
+//! sessions: a full table refuses new kept sessions until old ones have
+//! been idle for [`SessionLimits::max_idle`]. The table holds keyed
+//! digests of principals, tenants and passwords, never a principal, a
+//! tenant or a password. A session is the client's subscriptions,
 //! each with the QoS granted and, at QoS 1, the position in the log up to
 //! which the client has had everything: the position the subscription was
 //! made at, then that of the last record whose pushes were all
@@ -179,8 +181,8 @@
 //!   refused CONNECT is, and changes nothing. A CONNECT with the flag on
 //!   for an identifier no judged client holds is not judged; its session
 //!   lasts as long as its connection, under its password, and a later
-//!   CONNECT with the same identifier and password, judged as any
-//!   principal, takes it over.
+//!   CONNECT with the same identifier and password, judged and given any
+//!   principal or tenant, takes it over.
 //! * Sessions are held in memory: a server that restarts has none, and
 //!   says so. What a kept session holds is charged to the server's memory
 //!   budget from the moment it is kept, and counted against the bounds of

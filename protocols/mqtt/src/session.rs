@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -38,7 +38,8 @@ pub(crate) const SWEEP_MOST: usize = 32;
 
 /// Who a session belongs to: a keyed digest of the principal and tenant the
 /// gateway's checks established for its client, or, where they established
-/// no principal, of the password the client presented.
+/// no principal, of the tenant they gave, if any, and the password the
+/// client presented.
 type Caller = [u8; CALLER_BYTES];
 
 /// What the gateway made of the client that claims a session.
@@ -72,10 +73,12 @@ pub struct SessionLimits {
     /// caller, and a client the checks know by its connection, as by a
     /// certificate, is a caller of its own. Where the checks establish no
     /// principal, or the gateway does not say, the caller is the password
-    /// the client presented: each password is a caller of its own, and
-    /// every such client without a password is the same caller. Where the
-    /// checks accept any password and establish no principal, only
-    /// `max_kept` and `max_bytes` bound a flood of kept sessions.
+    /// the client presented, within the tenant the checks gave, if they
+    /// gave one: each password is a caller of its own in each tenant, and
+    /// every such client of one tenant, or of none, without a password is
+    /// the same caller. Where the checks accept any password and establish
+    /// no principal, only `max_kept` and `max_bytes` bound a flood of kept
+    /// sessions.
     pub max_kept_per_caller: usize,
     /// The most bytes one caller's kept sessions may be counted as holding.
     pub max_bytes_per_caller: usize,
@@ -447,8 +450,9 @@ impl Sessions {
     ///
     /// `judgement` says whether the gateway has judged the password and
     /// accepted it, and who the checks said the client is. A session
-    /// belongs to the principal they established, within its tenant, and
-    /// to the password where they established none. Without a judgement, a
+    /// belongs to the principal they established, within its tenant; where
+    /// they established none, to the password, within the tenant they
+    /// gave, if they gave one. Without a judgement, a
     /// claim that would keep a session, or end or take over one there is,
     /// is not made; nor is one for a client identifier that a client the
     /// gateway judged has claimed, since only the checks can say whether
@@ -473,6 +477,9 @@ impl Sessions {
             Judgement::Accepted(Some(who)) if !who.principal.is_empty() => {
                 (true, self.principal(who))
             }
+            Judgement::Accepted(Some(who)) if !who.tenant.is_empty() => {
+                (true, self.anonymous(&who.tenant, password))
+            }
             Judgement::Accepted(_) => (true, by_password),
         };
         let name = name_of(&caller, client_id);
@@ -495,9 +502,9 @@ impl Sessions {
             }
             table.add(&caller, 1, bytes);
         }
-        // A connection nobody judged, made with the same password, is this
-        // client's as far as anyone can tell, as it was when the password
-        // was the caller: it goes. It kept nothing.
+        // A connection nobody judged under the same password and client
+        // identifier cannot be told apart from this client: it goes. It
+        // kept nothing.
         if caller != by_password {
             let unjudged = name_of(&by_password, client_id);
             if table
@@ -587,42 +594,53 @@ impl Sessions {
         })
     }
 
-    /// The digest that stands for the caller who presents `credential`:
-    /// two lanes of the table's keyed hash, each over the credential after
-    /// a byte of its own. From it the credential cannot be read back, and
-    /// without the table's keys no credential can be found that gives it.
-    fn caller(&self, credential: &[u8]) -> Caller {
-        let lane = |n: u8| {
-            let mut hasher = self.shared.keys.build_hasher();
-            hasher.write_u8(n);
-            hasher.write(credential);
-            hasher.finish().to_be_bytes()
-        };
+    /// Two lanes of the table's keyed hash, each over the byte `lanes`
+    /// gives it and then what `parts` writes. Each kind of caller has lane
+    /// bytes of its own, so no caller of one kind gives the digest of a
+    /// caller of another. From a digest nothing it was made of can be read
+    /// back, and without the table's keys nothing can be found that gives
+    /// it.
+    fn digest(&self, lanes: [u8; 2], parts: impl Fn(&mut DefaultHasher)) -> Caller {
         let mut caller = [0; CALLER_BYTES];
-        caller[..8].copy_from_slice(&lane(1));
-        caller[8..].copy_from_slice(&lane(2));
+        for (half, lane) in caller.chunks_exact_mut(8).zip(lanes) {
+            let mut hasher = self.shared.keys.build_hasher();
+            hasher.write_u8(lane);
+            parts(&mut hasher);
+            half.copy_from_slice(&hasher.finish().to_be_bytes());
+        }
         caller
     }
 
+    /// The digest that stands for the caller who presents `credential`,
+    /// where the checks gave neither a principal nor a tenant: the lanes 1
+    /// and 2, over the credential.
+    fn caller(&self, credential: &[u8]) -> Caller {
+        self.digest([1, 2], |hasher| hasher.write(credential))
+    }
+
     /// The digest that stands for the caller the checks established as
-    /// `who`: two lanes of the table's keyed hash, each over a byte of its
-    /// own, the length of the tenant, the tenant and the principal. The
-    /// lanes' bytes are not those of a password's digest, so no password
-    /// gives the digest of a principal; and the length tells apart a tenant
-    /// and principal that meet at another place.
+    /// `who`: the lanes 3 and 4, over the length of the tenant, the tenant
+    /// and the principal. The length tells apart a tenant and principal
+    /// that meet at another place.
     fn principal(&self, who: &Judged) -> Caller {
-        let lane = |n: u8| {
-            let mut hasher = self.shared.keys.build_hasher();
-            hasher.write_u8(n);
+        self.digest([3, 4], |hasher| {
             hasher.write_usize(who.tenant.len());
             hasher.write(&who.tenant);
             hasher.write(&who.principal);
-            hasher.finish().to_be_bytes()
-        };
-        let mut caller = [0; CALLER_BYTES];
-        caller[..8].copy_from_slice(&lane(3));
-        caller[8..].copy_from_slice(&lane(4));
-        caller
+        })
+    }
+
+    /// The digest that stands for a client of `tenant` that presents
+    /// `credential`, where the checks gave a tenant and no principal: the
+    /// lanes 5 and 6, over the length of the tenant, the tenant and the
+    /// credential. Clients of two tenants are two callers, whatever they
+    /// present.
+    fn anonymous(&self, tenant: &[u8], credential: &[u8]) -> Caller {
+        self.digest([5, 6], |hasher| {
+            hasher.write_usize(tenant.len());
+            hasher.write(tenant);
+            hasher.write(credential);
+        })
     }
 }
 
