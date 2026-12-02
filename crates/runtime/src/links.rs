@@ -174,7 +174,8 @@ impl LinkConfig {
     }
 }
 
-/// What a node's links did, counted from their start.
+/// What a node's links did, counted from their start, and the connections
+/// from peers they read now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkStats {
     /// Messages written to a peer's connection.
@@ -202,6 +203,17 @@ pub struct LinkStats {
     /// proved which replica they are as
     /// [`LinkConfig::max_unproven_per_address`] allows.
     pub refused_per_address: u64,
+    /// Connections from a peer's address taken into the slots kept for the
+    /// group's replicas, because the room for connections not yet proven
+    /// was full, or their address held as many there as it may.
+    pub taken_into_reserve: u64,
+    /// The connections from peers read now, each in one of the
+    /// [`LinkConfig::max_inbound`] slots. Not a count from the start: it
+    /// goes down as connections close.
+    pub inbound: u64,
+    /// Of [`inbound`](Self::inbound), those that have not yet proved which
+    /// replica they are.
+    pub inbound_unproven: u64,
 }
 
 /// How long a link thread waits before it looks whether it is to stop.
@@ -233,6 +245,7 @@ struct State {
     failed: AtomicU64,
     refused: AtomicU64,
     refused_per_address: AtomicU64,
+    taken_into_reserve: AtomicU64,
     /// The connections from peers being read.
     held: Mutex<Held>,
 }
@@ -463,6 +476,10 @@ impl TcpLinks {
     /// What the links have done.
     pub fn stats(&self) -> LinkStats {
         let s = &self.state;
+        let (inbound, inbound_unproven) = {
+            let held = lock(&s.held);
+            (held.all as u64, held.unproven as u64)
+        };
         LinkStats {
             sent: s.sent.load(Ordering::Relaxed),
             received: s.received.load(Ordering::Relaxed),
@@ -471,6 +488,9 @@ impl TcpLinks {
             failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
             refused_per_address: s.refused_per_address.load(Ordering::Relaxed),
+            taken_into_reserve: s.taken_into_reserve.load(Ordering::Relaxed),
+            inbound,
+            inbound_unproven,
         }
     }
 }

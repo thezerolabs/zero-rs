@@ -793,6 +793,129 @@ fn stopping_tls_links_ends_their_threads_even_in_the_middle_of_a_setup() {
     drop(mute);
 }
 
+/// How long a test waits to see a connection closed: long past the two
+/// seconds a setup may take, short of [`PATIENCE`].
+const CLOSE_WITHIN: Duration = Duration::from_secs(10);
+
+/// Checks what a read of a connection the node should have closed found:
+/// the end of the stream, or an error, and not a read that only timed out.
+#[track_caller]
+fn gone(read: io::Result<usize>) {
+    match read {
+        Ok(0) => {}
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("the node did not close the connection: {other:?}"),
+    }
+}
+
+/// Checks that the node closes `conn` within [`CLOSE_WITHIN`].
+#[track_caller]
+fn closed(conn: &mut TcpStream) {
+    conn.set_read_timeout(Some(CLOSE_WITHIN)).unwrap();
+    gone(conn.read(&mut [0u8; 1]));
+}
+
+/// How often a [`Drip`] sends a byte: far more often than a read of the
+/// node times out.
+const DRIP_EVERY: Duration = Duration::from_millis(5);
+
+/// A connection to a node that begins a TLS record of 12 KiB, the first of
+/// a handshake, and then brings it a byte at a time, one every
+/// [`DRIP_EVERY`], from a thread of its own: it would take a minute to
+/// finish the record. It stops when dropped, or when the node closes the
+/// connection.
+struct Drip {
+    conn: TcpStream,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drip {
+    fn start(to: SocketAddr) -> Drip {
+        let conn = TcpStream::connect(to).unwrap();
+        let mut out = conn.try_clone().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut sent = out.write_all(&[0x16, 0x03, 0x01, 0x30, 0x00]);
+            while sent.is_ok() && !stopping.load(Ordering::Relaxed) {
+                std::thread::sleep(DRIP_EVERY);
+                sent = out.write_all(&[0]);
+            }
+        });
+        Drip {
+            conn,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Drip {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_setup_whose_bytes_come_one_at_a_time_is_closed_when_its_two_seconds_are_up() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), LinkConfig::default());
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    // The clock starts before the connection exists, as above.
+    let began = Instant::now();
+    let mut drip = Drip::start(lb.local_addr());
+    // The node has taken it: it holds a slot and has proved nothing.
+    wait_for(|| lb.stats().inbound_unproven == 1);
+    // Its bytes keep coming, yet the node closes it when its setup has
+    // taken two seconds. The node does so within a read's timeout, 50 ms,
+    // of the two seconds; the test allows far more, for a busy machine.
+    closed(&mut drip.conn);
+    let held = began.elapsed();
+    println!("closed after {held:?}");
+    assert!(
+        held >= Duration::from_millis(1900) && held < CLOSE_WITHIN,
+        "{held:?}"
+    );
+    wait_for(|| lb.stats().refused == 1);
+    // Its slot is given back, and a peer of the group takes one.
+    wait_for(|| lb.stats().inbound == 0);
+    until_heard(&la, &cb);
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.inbound, stats.inbound_unproven, stats.refused),
+        (1, 0, 1),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, _cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let mut drip = Drip::start(lb.local_addr());
+    wait_for(|| lb.stats().inbound_unproven == 1);
+    let stopping = Instant::now();
+    lb.stop();
+    // The setup ends with the stop, within a read's timeout of it; the
+    // test allows far more, for a busy machine.
+    closed(&mut drip.conn);
+    let took = stopping.elapsed();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    // It gives its slot back, and is not counted against the peer.
+    wait_for(|| lb.stats().inbound == 0);
+    assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
+}
+
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
     c.heartbeat = 20 * MS;
