@@ -345,6 +345,11 @@ struct Disk {
     /// Why the preparation failed, while `spare` says it did.
     failure: Option<io::Error>,
     counters: SegmentCounters,
+    /// Whether each write is one write-and-sync in flight, polled
+    /// ([`SegmentStore::poll_writes`]).
+    polled: bool,
+    /// The segment whose file has a write-and-sync in flight.
+    in_flight: Option<u64>,
 }
 
 impl Disk {
@@ -401,9 +406,14 @@ impl Disk {
         }
     }
 
-    /// Lets the preparation under way go on for a moment.
+    /// Lets the write in flight, or else the preparation under way, go on
+    /// for a moment.
     fn wait(&mut self) {
-        if let Some(handle) = self.preparing.as_mut() {
+        if let Some(seq) = self.in_flight
+            && let Some(file) = self.files.get_mut(&seq)
+        {
+            file.wait_write_sync(Duration::from_micros(100));
+        } else if let Some(handle) = self.preparing.as_mut() {
             handle.wait(Duration::from_micros(100));
         }
     }
@@ -411,6 +421,12 @@ impl Disk {
     /// Issues `io`: its change reaches the cache.
     fn issue(&mut self, io: &Io) -> io::Result<()> {
         match io {
+            Io::Write { seq, at, bytes } if self.polled => {
+                let offset = self.shape.at(*at);
+                self.file(*seq)?.begin_write_sync(offset, bytes.clone())?;
+                self.in_flight = Some(*seq);
+                Ok(())
+            }
             Io::Write { seq, at, bytes } => {
                 let offset = self.shape.at(*at);
                 self.file(*seq)?.write_at(offset, bytes)
@@ -471,10 +487,17 @@ impl Disk {
     }
 
     /// Makes `io`, which was issued, durable. Returns `false` if it is
-    /// waiting for a file that is still being prepared: nothing was done,
-    /// and it is to be called again.
+    /// waiting for a file that is still being prepared, or for its write
+    /// in flight: nothing more was done, and it is to be called again.
     fn settle(&mut self, io: &Io) -> io::Result<bool> {
         match io {
+            Io::Write { seq, .. } if self.polled => match self.file(*seq)?.poll_write_sync() {
+                None => Ok(false),
+                Some((_, result)) => {
+                    self.in_flight = None;
+                    result.map(|()| true)
+                }
+            },
             Io::Write { seq, .. } | Io::Fill { seq, .. } => {
                 self.file(*seq)?.sync()?;
                 Ok(true)
@@ -832,6 +855,8 @@ impl SegmentStore {
             preparing: None,
             failure: None,
             counters: SegmentCounters::default(),
+            polled: false,
+            in_flight: None,
         };
         // What the rule asks for, as steps.
         let mut ios = Vec::new();
@@ -1122,6 +1147,18 @@ impl SegmentStore {
     /// store nobody asks holds nothing that grows.
     pub fn track_held(&mut self) {
         self.tracked = true;
+    }
+
+    /// From now on makes each write of the log durable as one
+    /// write-and-sync in flight, which [`SegmentStore::step`] looks at and
+    /// does not wait for: a step that finds it still in flight returns
+    /// `None`, to be taken again later, and [`SegmentStore::run`] waits on
+    /// it between steps. A write that never completes holds its operation,
+    /// and every one after it, for as long as the store is kept. For a
+    /// driver that takes each step as time passes, as the simulated
+    /// cluster does, on a disk whose writes and syncs may hang.
+    pub fn poll_writes(&mut self) {
+        self.disk.polled = true;
     }
 
     /// The changes in which batches it holds durable since this was last
