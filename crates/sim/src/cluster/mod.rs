@@ -978,6 +978,11 @@ impl ClusterWorld {
                     }
                     if let Body::PrepareOk { head, .. } = &message.body {
                         self.history.acknowledged(i, *head);
+                        let faulty = self.nodes[i]
+                            .replica
+                            .as_ref()
+                            .and_then(|r| r.first_faulty());
+                        self.history.held_to(i, *head, faulty.map(|l| l.0), false);
                     }
                     self.encoded.clear();
                     message.encode(&mut self.encoded);
@@ -1015,6 +1020,11 @@ impl ClusterWorld {
                     };
                     let hash = r.hash_at(lsn);
                     history.committed(i, lsn.0, hash, &|at| r.hash_at(Lsn(at)));
+                    if r.role() == Role::Primary && r.config().replicas > 1 && r.held() >= lsn {
+                        // It counted its own copy toward this commit point.
+                        let faulty = r.first_faulty().map(|l| l.0);
+                        history.held_to(i, lsn.0, faulty, true);
+                    }
                 }
                 Output::ReadReady { id, lsn } => {
                     self.mix((id << 16) ^ lsn.0);

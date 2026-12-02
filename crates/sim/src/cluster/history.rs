@@ -44,7 +44,9 @@ pub enum ClusterRule {
     /// A replica acknowledges a batch to its primary only once its own
     /// store has answered its write of that batch, and of every batch
     /// before it: an append or a repair that was only given to the store
-    /// is not yet held.
+    /// is not yet held. Nor does a replica acknowledge a batch, or a
+    /// primary count its own copy of one, at or past a batch of its log
+    /// that it knows is damaged or whose chain hash it does not know.
     OwnWrite,
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one
@@ -196,6 +198,27 @@ impl History {
                 ),
             );
         }
+    }
+
+    /// A replica counted its log as held up to `upto`: it acknowledged it
+    /// to its primary, or, as the primary, counted its own copy toward a
+    /// commit point there. `faulty` is the first position of its lowest
+    /// batch that it knows is damaged or whose chain hash it does not know.
+    pub fn held_to(&mut self, node: usize, upto: u64, faulty: Option<u64>, primary: bool) {
+        let Some(first) = faulty.filter(|&first| first <= upto) else {
+            return;
+        };
+        let what = if primary {
+            "as the primary counted its own copy toward the commit point at"
+        } else {
+            "acknowledged its log up to"
+        };
+        self.broke(
+            ClusterRule::OwnWrite,
+            format!(
+                "replica {node} {what} position {upto}, past the batch at {first}, which it knows is damaged or of unknown chain hash"
+            ),
+        );
     }
 
     pub fn next(&mut self) -> u64 {
@@ -471,5 +494,26 @@ mod tests {
         h.acknowledged(0, 20);
         assert_eq!(h.violations.len(), 2);
         assert_eq!(h.acks, 7);
+    }
+
+    #[test]
+    fn a_copy_counted_at_or_past_a_batch_its_replica_knows_is_damaged_breaks_the_rule() {
+        let mut h = History::new(3);
+        // Replica 1 knows the batch at 6 is damaged: up to 5 it may count.
+        h.held_to(1, 5, Some(6), false);
+        h.held_to(2, 40, None, false);
+        h.held_to(0, 5, Some(6), true);
+        assert!(h.violations.is_empty(), "{:?}", h.violations);
+        h.held_to(1, 6, Some(6), false);
+        h.held_to(0, 9, Some(6), true);
+        assert_eq!(h.violations.len(), 2);
+        assert!(h.violations.iter().all(|v| v.rule == ClusterRule::OwnWrite));
+        assert!(
+            h.violations[0]
+                .detail
+                .contains("acknowledged its log up to position 6")
+        );
+        assert!(h.violations[1].detail.contains("its own copy"));
+        assert!(h.violations[1].detail.contains("the batch at 6"));
     }
 }

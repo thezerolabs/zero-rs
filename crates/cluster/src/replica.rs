@@ -1217,6 +1217,26 @@ impl Replica {
         self.log.faulty().union(self.log.unknown()).count()
     }
 
+    /// The first position of the lowest of the batches that `faulty`
+    /// counts, if there is one.
+    pub fn first_faulty(&self) -> Option<Lsn> {
+        let faulty = self.log.faulty().first();
+        let unknown = self.log.unknown().first();
+        faulty
+            .into_iter()
+            .chain(unknown)
+            .min()
+            .map(|&first| Lsn(first))
+    }
+
+    /// How far its store is known to hold its log: the end of the longest
+    /// run of batches from the start of its log that are whole, of known
+    /// chain hash and written. A backup acknowledges no further, and a
+    /// primary counts its own copy no further.
+    pub fn held(&self) -> Lsn {
+        Lsn(self.held)
+    }
+
     /// The batches of its log, in order.
     pub fn batches(&self) -> impl Iterator<Item = BatchState> + '_ {
         self.log.entries().iter().map(|e| BatchState {
