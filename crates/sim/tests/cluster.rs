@@ -799,10 +799,30 @@ fn cut_off_and_healed(seed: u64, replicas: u16) {
             world.tail(60)
         );
     };
+    // Two batches through the primary, which must take them and commit
+    // them with the quorum it kept.
+    let writes = |world: &mut ClusterWorld, when: &str| {
+        for _ in 0..2 {
+            let taken = world.write(p);
+            let committed = taken.as_ref().is_ok_and(|&last| {
+                let end = world.now() + 2_000 * MS;
+                while world.now() < end && world.replica(p).is_some_and(|r| r.commit() < last) {
+                    world.advance(MS);
+                }
+                world.replica(p).is_some_and(|r| r.commit() >= last)
+            });
+            assert!(
+                committed,
+                "seed {seed}: the primary that kept its quorum did not commit a write {when}: \
+                 {taken:?}; cut off: {apart:?}\n{}",
+                world.tail(60)
+            );
+        }
+    };
     sever(&mut world, true);
     for _ in 0..3 + seed % 5 {
         still_leads(&world, "while they were cut off");
-        commit_writes(&mut world, p, 2);
+        writes(&mut world, "while they were cut off");
         world.advance(200 * MS);
     }
     still_leads(&world, "while they were cut off");
@@ -810,7 +830,7 @@ fn cut_off_and_healed(seed: u64, replicas: u16) {
     for _ in 0..4 {
         world.advance(200 * MS);
         still_leads(&world, "once they were healed");
-        commit_writes(&mut world, p, 2);
+        writes(&mut world, "once they were healed");
     }
     settle(&mut world);
     still_leads(&world, "once they were healed");
