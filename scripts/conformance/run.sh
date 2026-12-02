@@ -1,0 +1,159 @@
+#!/bin/sh
+# Runs the protocol conformance scripts against the sample server, with tools from outside the
+# project.
+#
+#   scripts/conformance/run.sh [<protocol>...]
+#       Builds zr-ledger in release, starts it on loopback ports that are free, waits for its
+#       listeners, runs the script of each protocol named (all of them by default, in the order
+#       of PROTOCOLS below), stops the server, and prints one line for each protocol:
+#
+#         conformance: <protocol>: passed <n>, failed <n>, tool <name> <version>
+#         conformance: <protocol>: skipped: <tool> missing
+#
+#       A case that failed is printed after its protocol's line. The result of each protocol is
+#       also written to scripts/conformance/results/<protocol>.txt (date, commit, tool and
+#       version, counts, and each case that failed), and the files are printed at the end, so a
+#       log of a run holds them. Nothing here commits them. Exit status: 0 if no case failed
+#       in any protocol, else 1; 2 if the server could not be built or started.
+#
+# The tools are not part of this repository and are never installed by it: a script finds its tool
+# with `command -v` and prints the skipped line if it is not there. A tool that is there and
+# fails a case makes the run fail. The scripts, what each runs and which tools they need:
+#
+#   http2.sh       h2spec (2.6.0 is the version of the run recorded in the decisions)
+#   http3.sh       two independent HTTP/3 clients: curl built with HTTP/3, aioquic's
+#                  http3_client.py, quiche-client
+#   websocket.sh   the Autobahn test suite (wstest) in its fuzzingclient mode
+#   mqtt.sh        the MQTT interoperability tests of Eclipse Paho (paho.mqtt.testing)
+#   smtp.sh        python3 and its smtplib
+#
+# What sets a run:
+#   CONFORMANCE_LEDGER         a built zr-ledger to use instead of building one (default: build it)
+#   CONFORMANCE_SERVER_SECONDS how long the server lives at most, as its --seconds (default 7200); it
+#                              is stopped as soon as the scripts are done, and ends by itself if
+#                              this script is killed
+#   CONFORMANCE_TOOL_SECONDS   the limit of one run of a tool, in seconds (default 900)
+#   CONFORMANCE_COMMIT         the commit named in the results (default: that of the clone)
+#   CONFORMANCE_RESULTS        where the results go (default: scripts/conformance/results)
+set -u
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+here="$root/scripts/conformance"
+PROTOCOLS="http2 http3 websocket mqtt smtp"
+host=127.0.0.1
+
+if [ "$#" -eq 0 ]; then
+  set -- $PROTOCOLS
+fi
+for p in "$@"; do
+  case " $PROTOCOLS " in
+    *" $p "*) ;;
+    *)
+      echo "conformance: no protocol named $p; the protocols are: $PROTOCOLS" >&2
+      exit 2
+      ;;
+  esac
+done
+
+work="$(mktemp -d)"
+server=""
+stop_server() {
+  if [ -n "$server" ] && kill -0 "$server" 2> /dev/null; then
+    kill "$server" 2> /dev/null
+    n=0
+    while kill -0 "$server" 2> /dev/null && [ "$n" -lt 50 ]; do
+      sleep 0.2
+      n=$((n + 1))
+    done
+    kill -9 "$server" 2> /dev/null
+    wait "$server" 2> /dev/null
+  fi
+  server=""
+}
+finish() {
+  stop_server
+  rm -rf "$work"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+
+ledger="${CONFORMANCE_LEDGER:-}"
+if [ -z "$ledger" ]; then
+  if ! (cd "$root" && cargo build --release --locked -p zero-rs-bench --bin zr-ledger) \
+    > "$work/build.log" 2>&1; then
+    echo "conformance: the sample server did not build; the end of its log:" >&2
+    tail -n 30 "$work/build.log" >&2
+    exit 2
+  fi
+  ledger="$root/target/release/zr-ledger"
+fi
+
+# Five ports of this machine that are free: the TCP and UDP side of the HTTPS one together. With
+# python3 they are asked of the system; without it they are counted up from a number taken from
+# the process id.
+if command -v python3 > /dev/null 2>&1; then
+  ports="$(python3 -I -c '
+import socket
+held, ports = [], []
+while len(ports) < 5:
+    tcp = socket.socket(); tcp.bind(("127.0.0.1", 0)); port = tcp.getsockname()[1]
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        udp.bind(("127.0.0.1", port))
+    except OSError:
+        tcp.close(); udp.close(); continue
+    held += [tcp, udp]; ports.append(port)
+print(*ports)')"
+else
+  base=$((20000 + $$ % 20000))
+  ports="$base $((base + 1)) $((base + 2)) $((base + 3)) $((base + 4))"
+fi
+set -- $ports "$@"
+http_port=$1
+https_port=$2
+mqtt_port=$3
+smtp_port=$4
+smtps_port=$5
+shift 5
+
+"$ledger" --http "$host:$http_port" --https "$host:$https_port" --h3 "$host:$https_port" \
+  --mqtt "$host:$mqtt_port" --smtp "$host:$smtp_port" --smtps "$host:$smtps_port" \
+  --seconds "${CONFORMANCE_SERVER_SECONDS:-7200}" > "$work/server.log" 2>&1 &
+server=$!
+n=0
+until [ "$(grep -c " on $host:" "$work/server.log")" -ge 6 ]; do
+  if ! kill -0 "$server" 2> /dev/null || [ "$n" -ge 120 ]; then
+    echo "conformance: the sample server did not come up; its output:" >&2
+    cat "$work/server.log" >&2
+    exit 2
+  fi
+  sleep 0.5
+  n=$((n + 1))
+done
+
+export CONF_HOST="$host" CONF_HTTP_PORT="$http_port" CONF_HTTPS_PORT="$https_port"
+export CONF_MQTT_PORT="$mqtt_port" CONF_SMTP_PORT="$smtp_port" CONF_SMTPS_PORT="$smtps_port"
+export CONF_WORK="$work"
+export CONFORMANCE_RESULTS="${CONFORMANCE_RESULTS:-$here/results}"
+mkdir -p "$CONFORMANCE_RESULTS"
+CONFORMANCE_COMMIT="${CONFORMANCE_COMMIT:-$(git -C "$root" rev-parse --short HEAD 2> /dev/null || echo unknown)}"
+export CONFORMANCE_COMMIT
+
+status=0
+for p in "$@"; do
+  sh "$here/$p.sh" > "$work/$p.out" 2> "$work/$p.err"
+  code=$?
+  cat "$work/$p.out"
+  if [ "$code" -ne 0 ] && ! grep -q "^conformance: $p: passed" "$work/$p.out"; then
+    echo "conformance: $p: failed: its script exited with $code; the end of what it said: $(tail -n 5 "$work/$p.err" | tr '\n' ' ')"
+  fi
+  [ "$code" -eq 0 ] || status=1
+done
+
+stop_server
+for p in "$@"; do
+  if [ -f "$CONFORMANCE_RESULTS/$p.txt" ]; then
+    echo "--- $CONFORMANCE_RESULTS/$p.txt"
+    cat "$CONFORMANCE_RESULTS/$p.txt"
+  fi
+done
+exit "$status"
