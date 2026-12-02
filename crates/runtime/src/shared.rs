@@ -269,9 +269,10 @@ impl<A: App> Shared<A> {
                 let refusal = if part.tx.is_closed() {
                     part.closed(self.shutdown.load(Ordering::SeqCst))
                 } else {
-                    // A drop is not answered, so it is not counted: its
-                    // sender keeps it, or lets it go, and nobody is refused.
-                    if !matches!(request, Request::Drop { .. }) {
+                    // A drop or an unsubscribe is not refused for this: its
+                    // sender keeps it until there is room, or lets a drop
+                    // go, so it is not counted.
+                    if !matches!(request, Request::Drop { .. } | Request::Unsubscribe { .. }) {
                         part.queue_refused.fetch_add(1, Ordering::Relaxed);
                     }
                     Refusal::overloaded(self.cfg.engine.retry_after_ms)

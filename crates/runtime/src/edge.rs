@@ -62,8 +62,7 @@
 //! takes them, so the port reads it only when its own count has reached its
 //! share, and a request below the share costs no read of what another
 //! thread writes. So the port's count may be too high for a while, and is
-//! never too low. A partition's marks are at most its share, with the
-//! unsubscribes past it.
+//! never too low. A partition's marks are at most its share.
 //!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
@@ -77,9 +76,31 @@
 //! them is answered: a count may be too high for a while, and never too
 //! low.
 //!
-//! An unsubscribe is counted and never refused at the share or at a
-//! tenant's limit, since it can only reduce work, and a drop is neither
-//! counted nor refused, since nothing answers it.
+//! A drop or an unsubscribe can only reduce work, so it is never refused at
+//! the share, at a tenant's limit or for a full queue, and it is never lost:
+//! it takes a place in the share as any request does, and past the share or
+//! with the queue full it waits at the port, behind any other drop or
+//! unsubscribe that waits for the same partition. What waits is sent, oldest
+//! first, each time a poll finds nothing waiting and before any other
+//! request the port sends that partition; a new request for the partition
+//! goes only once all that waits has gone, and is refused as overloaded
+//! otherwise, so that what waits is never passed.
+//! What waits at a port is bounded: the unsubscribes by the port's bound on
+//! the requests that wait for their answers, since an unsubscribe counts
+//! there from the moment it is taken, and the drops by the subscriptions the
+//! port's connections hold, one drop for each. If the partition's queue
+//! closes, a drop that waits is let go, since the partition and its
+//! subscriptions are going away, and an unsubscribe that waits is answered
+//! by the port with the queue's refusal.
+//!
+//! One sender is held to no share: the embedding program. What it sends
+//! through its handle, the subscriptions it makes and the drops of those it
+//! lets go go into the queue at once and are refused only when it is full; a
+//! drop of its own that finds the queue full is let go, and the partition
+//! ends that subscription the next time it has an item for it. The default
+//! share counts the embedding program as one more port and keeps an eighth
+//! of the queue back (see [`RuntimeConfig::edge_share`]); a share set by
+//! hand may leave it less.
 //!
 //! [`RuntimeConfig::edge_share`]: crate::RuntimeConfig::edge_share
 //! [`RuntimeConfig::tenant_in_flight`]: crate::RuntimeConfig::tenant_in_flight
@@ -285,9 +306,13 @@ pub struct EdgePort<A: App> {
     rx: mpsc::Receiver<EdgeEvent<A>>,
     outstanding: usize,
     limit: usize,
-    /// Drops that found their partition's queue full, oldest first. They
-    /// are sent again whenever `poll` finds nothing waiting.
-    undropped: VecDeque<(PartitionId, Request<A>)>,
+    /// For each partition, the drops and unsubscribes that wait at the port
+    /// for room in its queue, oldest first (see the module's
+    /// documentation). They are sent whenever `poll` finds nothing waiting,
+    /// and before anything else the port sends that partition.
+    held: Box<[VecDeque<Request<A>>]>,
+    /// How many wait in `held`, in all.
+    held_count: usize,
     /// The partitions sent to since the port was last flushed, each once.
     touched: Vec<PartitionId>,
     /// Whether each partition is in `touched`.
@@ -334,7 +359,8 @@ impl<A: App> EdgePort<A> {
                 rx,
                 outstanding: 0,
                 limit,
-                undropped: VecDeque::new(),
+                held: (0..parts).map(|_| VecDeque::new()).collect(),
+                held_count: 0,
                 touched: Vec::with_capacity(parts),
                 in_touched: vec![false; parts].into_boxed_slice(),
                 places,
@@ -445,24 +471,26 @@ impl<A: App> EdgePort<A> {
 
     /// Queues `request`, sent under `id`, the connection and its request id,
     /// for `partition`, and counts it under `tenant` (see
-    /// [`EdgePort::counted`]). When `refusable`, it is refused if it would
-    /// take the port past its share of the partition's queue or the tenant
-    /// past its limit.
+    /// [`EdgePort::counted`]). It is refused if the tenant has its most
+    /// waiting, if drops or unsubscribes wait at the port for the partition
+    /// and cannot all go first, or if it would take the port past its share
+    /// of the partition's queue.
     fn send(
         &mut self,
         id: (u64, u64),
         partition: PartitionId,
         tenant: SmallBytes,
         request: Request<A>,
-        refusable: bool,
     ) -> Result<(), Refusal> {
-        if refusable {
-            let ports = self.ports();
-            let retry = self.shared.cfg.engine.retry_after_ms;
-            let part = &self.shared.parts[partition as usize];
-            self.places
-                .admit(partition, &tenant, ports, retry, || part.tx.taken())?;
+        let retry = self.shared.cfg.engine.retry_after_ms;
+        if let Err(blocked) = self.send_held(partition) {
+            self.places.admit_tenant(&tenant, retry)?;
+            return Err(self.refuse_blocked(partition, blocked));
         }
+        let ports = self.ports();
+        let part = &self.shared.parts[partition as usize];
+        self.places
+            .admit(partition, &tenant, ports, retry, || part.tx.taken())?;
         match self.shared.enqueue(partition, request) {
             Ok(()) => {
                 self.queued(partition);
@@ -542,7 +570,7 @@ impl<A: App> EdgePort<A> {
             idem,
             command,
         };
-        self.send((conn, request), partition, counted, message, true)
+        self.send((conn, request), partition, counted, message)
     }
 
     /// Offers a query. With `after`, it is refused unless the partition has
@@ -572,7 +600,7 @@ impl<A: App> EdgePort<A> {
             after,
             query,
         };
-        self.send((conn, request), partition, counted, message, true)
+        self.send((conn, request), partition, counted, message)
     }
 
     /// Passes `payload` on to the subscribers of `key`, as
@@ -606,7 +634,7 @@ impl<A: App> EdgePort<A> {
         let partition = self.shared.partition_of(&key);
         let counted = self.counted(&tenant.into());
         let message = Request::Signal { to, key, payload };
-        self.send((conn, request), partition, counted, message, true)
+        self.send((conn, request), partition, counted, message)
     }
 
     /// Subscribes the request to `key`. Items and notices for it come back
@@ -655,14 +683,17 @@ impl<A: App> EdgePort<A> {
         let partition = self.shared.partition_of(&key);
         let counted = self.counted(&tenant.into());
         let message = Request::Subscribe { to, key, after };
-        self.send((conn, request), partition, counted, message, true)
+        self.send((conn, request), partition, counted, message)
     }
 
     /// Ends the subscription that was made with this connection, request and
     /// key. Answered with `Unsubscribed`.
     ///
-    /// It is never refused at the port's share of the partition's queue: it
-    /// can only reduce work.
+    /// It can only reduce work, so it is never refused at the port's share
+    /// of the partition's queue or for the queue being full: it waits at the
+    /// port as a drop does (see [`EdgePort::drop_subscription`]). It is
+    /// refused only when the port has its most requests waiting for their
+    /// answers ([`EdgePort::limit`]) or the partition's queue has closed.
     pub fn unsubscribe(
         &mut self,
         conn: u64,
@@ -673,22 +704,21 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        let message = Request::Unsubscribe { to, key };
-        self.send(
-            (conn, request),
-            partition,
-            SmallBytes::new(),
-            message,
-            false,
-        )
+        self.put(partition, Request::Unsubscribe { to, key })?;
+        self.outstanding += 1;
+        Ok(())
     }
 
     /// Ends a subscription without an answer, for a connection that is gone.
     ///
-    /// If the partition's queue is full, the port keeps the drop and sends
-    /// it again each time [`EdgePort::poll`] finds nothing waiting, until
-    /// the partition takes it; [`EdgePort::undropped`] counts those kept.
-    /// Returns whether it was sent at once.
+    /// It is never refused. Past the port's share of the partition's queue,
+    /// or with the queue full, the port keeps it, behind any other drop or
+    /// unsubscribe that waits for the partition, and sends it once there is
+    /// room: each time [`EdgePort::poll`] finds nothing waiting, and before
+    /// any other request the port sends the partition.
+    /// [`EdgePort::undropped`] counts those kept. A drop for a partition
+    /// whose queue has closed is let go, since the partition and its
+    /// subscriptions are going away. Returns whether it was sent at once.
     pub fn drop_subscription(
         &mut self,
         conn: u64,
@@ -698,40 +728,121 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        self.send_drop(partition, Request::Drop { to, key })
+        self.put(partition, Request::Drop { to, key })
+            .unwrap_or(false)
     }
 
-    /// How many drops are waiting for room in their partition's queue. While
-    /// there are any, poll again soon even if nothing arrives.
+    /// How many drops and unsubscribes wait at the port for room in their
+    /// partition's queue. While there are any, poll again soon even if
+    /// nothing arrives.
     pub fn undropped(&self) -> usize {
-        self.undropped.len()
+        self.held_count
     }
 
-    /// Sends a drop, or keeps it if the queue is full. A drop for a
-    /// partition whose queue has closed is let go, since the partition and
-    /// its subscriptions are going away.
-    fn send_drop(&mut self, partition: PartitionId, request: Request<A>) -> bool {
-        match self.shared.enqueue(partition, request) {
-            Ok(()) => {
-                self.touch(partition);
-                true
-            }
-            Err((request, _)) => {
-                if !self.shared.parts[partition as usize].tx.is_closed() {
-                    self.undropped.push_back((partition, request));
+    /// Sends a drop or an unsubscribe, or keeps it at the port if it cannot
+    /// go yet: if others wait for the partition still, if the port has its
+    /// whole share of the partition's queue in use or if the queue is full.
+    /// Returns whether it was sent at once, or the refusal of a partition
+    /// whose queue has closed, in which case it is let go.
+    fn put(&mut self, partition: PartitionId, request: Request<A>) -> Result<bool, Refusal> {
+        if self.send_held(partition).is_ok() {
+            let ports = self.ports();
+            let part = &self.shared.parts[partition as usize];
+            if self.places.has_room(partition, ports, || part.tx.taken()) {
+                match self.shared.enqueue(partition, request) {
+                    Ok(()) => {
+                        self.queued(partition);
+                        return Ok(true);
+                    }
+                    Err((request, refusal)) => {
+                        if self.shared.parts[partition as usize].tx.is_closed() {
+                            return Err(refusal);
+                        }
+                        self.hold(partition, request);
+                        return Ok(false);
+                    }
                 }
-                false
             }
+        }
+        self.hold(partition, request);
+        Ok(false)
+    }
+
+    /// Keeps a drop or an unsubscribe at the port, behind any other that
+    /// waits for its partition.
+    fn hold(&mut self, partition: PartitionId, request: Request<A>) {
+        self.held[partition as usize].push_back(request);
+        self.held_count += 1;
+    }
+
+    /// Sends what waits at the port for `partition`, oldest first, while
+    /// there is room for it, and says what stopped it if any is left. When
+    /// the partition's queue has closed, a drop is let go, and an
+    /// unsubscribe is answered here with the queue's refusal, as the
+    /// partition answers what is in its queue when it closes: it was taken,
+    /// and is owed its answer.
+    fn send_held(&mut self, partition: PartitionId) -> Result<(), Blocked> {
+        let at = partition as usize;
+        if self.held[at].is_empty() {
+            return Ok(());
+        }
+        let ports = self.ports();
+        while let Some(request) = self.held[at].pop_front() {
+            let part = &self.shared.parts[at];
+            if !self.places.has_room(partition, ports, || part.tx.taken()) {
+                self.held[at].push_front(request);
+                return Err(Blocked::Share);
+            }
+            match self.shared.enqueue(partition, request) {
+                Ok(()) => {
+                    self.held_count -= 1;
+                    self.queued(partition);
+                }
+                Err((request, refusal)) => {
+                    if !self.shared.parts[at].tx.is_closed() {
+                        self.held[at].push_front(request);
+                        return Err(Blocked::Full);
+                    }
+                    self.held_count -= 1;
+                    if let Request::Unsubscribe {
+                        to: Token::Edge { conn, request, .. },
+                        ..
+                    } = request
+                    {
+                        self.me.spill(EdgeEvent::Outcome {
+                            conn,
+                            request,
+                            outcome: Outcome::Refused(refusal),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends what waits at the port for every partition, as far as each
+    /// has room.
+    fn send_all_held(&mut self) {
+        for partition in 0..self.held.len() {
+            // What is left waits for the next try.
+            let _ = self.send_held(partition as PartitionId);
         }
     }
 
-    /// Sends again each drop that found its queue full.
-    fn send_undropped(&mut self) {
-        for _ in 0..self.undropped.len() {
-            let Some((partition, request)) = self.undropped.pop_front() else {
-                break;
-            };
-            self.send_drop(partition, request);
+    /// The refusal of a request for `partition` that cannot go before what
+    /// waits at the port for that partition.
+    fn refuse_blocked(&mut self, partition: PartitionId, blocked: Blocked) -> Refusal {
+        let retry = self.shared.cfg.engine.retry_after_ms;
+        match blocked {
+            Blocked::Share => self.places.refuse_share(retry),
+            Blocked::Full => {
+                // Counted as the queue counts a request it has no room for.
+                self.shared.parts[partition as usize]
+                    .queue_refused
+                    .fetch_add(1, Ordering::Relaxed);
+                Refusal::overloaded(retry)
+            }
         }
     }
 
@@ -814,15 +925,15 @@ impl<A: App> EdgePort<A> {
         self.places.sent(id, true, tenant);
     }
 
-    /// The next event, if one is waiting. When none is, the drops that
-    /// found their queue full are sent again and the port is flushed: a
-    /// caller that polls until its answers come wakes the partitions it
-    /// sent to.
+    /// The next event, if one is waiting. When none is, the drops and
+    /// unsubscribes that wait at the port are sent as far as there is room,
+    /// and the port is flushed: a caller that polls until its answers come
+    /// wakes the partitions it sent to.
     pub fn poll(&mut self) -> Option<EdgeEvent<A>> {
         let event = self.next_event();
         if event.is_none() {
-            if !self.undropped.is_empty() {
-                self.send_undropped();
+            if self.held_count > 0 {
+                self.send_all_held();
             }
             self.flush();
         }
@@ -907,6 +1018,15 @@ fn default_share(queue: usize, ports: usize) -> usize {
 /// so they are compared by their difference.
 fn out_of_queue(mark: usize, taken: usize) -> bool {
     taken.wrapping_sub(mark) as isize >= 0
+}
+
+/// What keeps the drops and unsubscribes that wait at a port for a
+/// partition from going.
+enum Blocked {
+    /// The port has its whole share of the partition's queue in use.
+    Share,
+    /// The partition's queue is full.
+    Full,
 }
 
 /// The tenants of the requests that wait for their answers under one
@@ -1672,9 +1792,11 @@ mod tests {
         );
         assert_eq!(port.share_refused(), 1);
         // An unsubscribe is taken past the share, since it can only reduce
-        // work, and counted while it is in the queue.
+        // work, and waits at the port: it takes no place in the queue past
+        // the share, and counts among the requests that wait for answers.
         port.unsubscribe(1, 5, held_key).unwrap();
-        assert_eq!(port.waiting_in(0), 4);
+        assert_eq!(port.waiting_in(0), 3);
+        assert_eq!((port.undropped(), port.outstanding()), (1, 5));
 
         // The other partition takes what the port sends it, and each place
         // comes back as it is taken, before its answer is read.
