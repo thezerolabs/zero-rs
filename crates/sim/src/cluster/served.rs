@@ -34,13 +34,12 @@ use zr_engine::{
     Replica as Standby,
 };
 use zr_io::SimDisk;
-use zr_store::batches::BatchReader;
 use zr_testkit::Ledger;
 use zr_testkit::ledger::{Answer, Command, Query};
 use zr_wal::batch::batch_records;
 
 use super::history::{Batch, ClusterRule, History};
-use super::store::{CLUSTER_LOG_DIR, CLUSTER_SNAP_DIR, Held};
+use super::store::{CLUSTER_SNAP_DIR, Held};
 use super::{ClusterPlan, MS};
 use crate::history::{Rule, name};
 use crate::snapshots::SnapshotFiles;
@@ -230,7 +229,6 @@ pub(crate) struct Served {
     app: Arc<Ledger>,
     cfg: EngineConfig,
     rng: Rng,
-    disks: Vec<SimDisk>,
     files: Vec<SnapshotFiles>,
     /// A standby saves a snapshot once it has applied this many records
     /// since its last one.
@@ -318,7 +316,6 @@ impl Served {
             hosts: (0..n).map(|_| None).collect(),
             files,
             every,
-            disks,
             clients,
             asked: BTreeMap::new(),
             next_token: 1,
@@ -415,10 +412,10 @@ impl Served {
     }
 
     /// Replica `i` started: a member with no engine, and a standby from the
-    /// newest snapshot on its disk.
-    pub(crate) fn started(&mut self, i: usize, protocol: &mut History) {
+    /// newest snapshot on its disk, each reading the log through `open`,
+    /// which its store gave.
+    pub(crate) fn started(&mut self, i: usize, open: OpenReader, protocol: &mut History) {
         let point = ReadPoint::new();
-        let open: OpenReader = BatchReader::opener(self.disks[i].dir(CLUSTER_LOG_DIR));
         match self.standby(i, &open, &point) {
             Ok(standby) => {
                 let member = Member::new(self.cfg.clone(), point, open.clone());

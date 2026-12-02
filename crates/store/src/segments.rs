@@ -1,6 +1,7 @@
 //! The store that keeps one replica's log in segments, with its superblock:
 //! the work of [`BatchStore`](crate::batches::BatchStore) on files that are
-//! made ahead and written in place. Nothing uses it yet.
+//! made ahead and written in place. The simulated cluster runs on it; a
+//! runtime does not yet.
 //!
 //! The log is a row of files of one size, each named by a sequence number
 //! ([`segment_file`]) and laid out in units of one size, the larger of 4096
@@ -132,6 +133,12 @@ impl Shape {
     /// How many units a segment has.
     pub fn segment_units(self) -> u32 {
         self.segment_units
+    }
+
+    /// The layout of the log's frames and marks: the size of a unit, and
+    /// the secret they are sealed under.
+    pub fn layout(self) -> Layout {
+        self.layout
     }
 
     /// The size of a segment in bytes.
@@ -2028,6 +2035,227 @@ impl LogReader for SegmentReader {
     }
 }
 
+/// The bytes of a mark before its copies of headers, as
+/// [`zr_wal::segments::Mark`] lays it out.
+const MARK_HEAD: usize = 48;
+/// One copy of a header in a mark: the unit its frame starts at, in 4
+/// bytes, then the header.
+const MARK_COPY: usize = 4 + FRAME_HEADER;
+/// The bytes of a batch's header.
+const FRAME_HEADER: usize = 48;
+
+/// What one part of a file of a segment is, as [`parts`] tells them apart.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PartKind {
+    /// The header of the segment, in its first unit, whole or not.
+    SegmentHeader,
+    /// A mark, but for its copies of headers.
+    Mark,
+    /// The copy a mark holds of the header of the batch at `first`.
+    HeaderCopy {
+        /// The first position of the batch.
+        first: u64,
+    },
+    /// The header of the frame of the batch at `first`.
+    FrameHeader {
+        /// The first position of the batch.
+        first: u64,
+    },
+    /// The body of the frame of the batch at `first`: its records.
+    Body {
+        /// The first position of the batch.
+        first: u64,
+    },
+    /// The zeros after the body of the frame of the batch at `first`, to
+    /// the end of its last unit.
+    Padding {
+        /// The first position of the batch.
+        first: u64,
+    },
+    /// Units of zeros after the last unit of the file that is not zero:
+    /// where the writes still to come go. All of a file that holds nothing
+    /// else.
+    Free,
+    /// Anything else: units that read as no header, mark or frame of this
+    /// log, and zeros with something after them.
+    Other,
+}
+
+/// Where one part of a file of a segment lies, and what it is.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The offset of its first byte in the file.
+    pub at: u64,
+    /// How many bytes it takes.
+    pub len: u64,
+    /// What it is.
+    pub kind: PartKind,
+}
+
+/// Where the parts of `bytes`, all of the file of segment `seq` of a log of
+/// the shape `shape`, lie, in order, without gaps or overlaps.
+///
+/// A frame is found by its own header, or by the copy of it in a mark when
+/// its own header no longer reads; one that neither tells of is not found.
+/// Every body is taken as it is, whole or not. Nothing is read but `bytes`
+/// and nothing is changed: it is for a test that aims damage at one kind of
+/// part, and for a check that reads a log's frames from its files.
+pub fn parts(shape: Shape, seq: u64, bytes: &[u8]) -> Vec<Part> {
+    let layout = shape.layout;
+    let read = |at: u64, buf: &mut [u8]| -> Result<(), std::convert::Infallible> {
+        let from = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
+        let to = from.saturating_add(buf.len()).min(bytes.len());
+        buf[..to - from].copy_from_slice(&bytes[from..to]);
+        buf[to - from..].fill(0);
+        Ok(())
+    };
+    // Bodies are not read: every one is taken as whole.
+    let len = bytes.len() as u64;
+    let Ok(scan) = scan_segment(layout, shape.segment_units, seq, len, u64::MAX, read);
+    // The frames the marks tell of, by the unit each starts at.
+    let mut told: BTreeMap<u32, BatchHeader> = BTreeMap::new();
+    for item in &scan.items {
+        if let ItemKind::Mark(mark) = &item.kind {
+            for copy in &mark.copies {
+                told.entry(copy.unit).or_insert(copy.header);
+            }
+        }
+    }
+    let mut out = Parts {
+        list: Vec::new(),
+        len,
+        unit: shape.unit() as u64,
+    };
+    if scan.units > 0 {
+        let kind = if scan.blank {
+            PartKind::Free
+        } else {
+            PartKind::SegmentHeader
+        };
+        out.push(0, out.unit, kind);
+    }
+    // The first unit not yet told of.
+    let mut next = 1u32;
+    for item in &scan.items {
+        let end = item.at + item.units;
+        let mut at = item.at.max(next);
+        while at < end {
+            let own = at == item.at && matches!(item.kind, ItemKind::Frame { .. });
+            if let (false, Some(h)) = (own, told.get(&at)) {
+                at += out.frame(layout, at, h);
+                continue;
+            }
+            match &item.kind {
+                ItemKind::Frame { header, .. } if own => at += out.frame(layout, at, header),
+                ItemKind::Mark(mark) => {
+                    out.mark(at, mark);
+                    at += 1;
+                }
+                ItemKind::Zero => {
+                    // Up to a frame a mark tells of that starts in them.
+                    let stop = told.range(at + 1..end).next().map_or(end, |(&u, _)| u);
+                    out.push(out.at(at), out.at(stop), PartKind::Free);
+                    at = stop;
+                }
+                // A unit that reads as nothing, or what is left of a frame
+                // past one a mark told of that started inside it.
+                ItemKind::Frame { .. } | ItemKind::Other => {
+                    out.push(out.at(at), out.at(at + 1), PartKind::Other);
+                    at += 1;
+                }
+            }
+        }
+        next = next.max(at);
+    }
+    // Zeros with something after them are not where writes go.
+    let mut list = out.list;
+    let tail = list
+        .iter()
+        .rposition(|p| p.kind != PartKind::Free)
+        .map_or(0, |k| k + 1);
+    for part in &mut list[..tail] {
+        if part.kind == PartKind::Free {
+            part.kind = PartKind::Other;
+        }
+    }
+    let mut merged: Vec<Part> = Vec::with_capacity(list.len());
+    for part in list {
+        match merged.last_mut() {
+            Some(last) if last.kind == part.kind && last.at + last.len == part.at => {
+                last.len += part.len;
+            }
+            _ => merged.push(part),
+        }
+    }
+    merged
+}
+
+/// The parts of one file as [`parts`] finds them.
+struct Parts {
+    list: Vec<Part>,
+    /// The length of the file.
+    len: u64,
+    /// The size of a unit.
+    unit: u64,
+}
+
+impl Parts {
+    /// The offset of unit `unit`.
+    fn at(&self, unit: u32) -> u64 {
+        u64::from(unit) * self.unit
+    }
+
+    /// Adds the part from `at` to `end`, as much of it as the file holds,
+    /// joined to the one before it if that is of the same kind.
+    fn push(&mut self, at: u64, end: u64, kind: PartKind) {
+        let end = end.min(self.len);
+        if at >= end {
+            return;
+        }
+        match self.list.last_mut() {
+            Some(last) if last.kind == kind && last.at + last.len == at => last.len += end - at,
+            _ => self.list.push(Part {
+                at,
+                len: end - at,
+                kind,
+            }),
+        }
+    }
+
+    /// Adds the parts of the frame at unit `at` whose header says `h`, and
+    /// returns the units it takes.
+    fn frame(&mut self, layout: Layout, at: u32, h: &BatchHeader) -> u32 {
+        let first = h.first.0;
+        let start = self.at(at);
+        let units = layout.frame_units(h.len());
+        let header_end = start + FRAME_HEADER as u64;
+        let body_end = start + h.len() as u64;
+        self.push(start, header_end, PartKind::FrameHeader { first });
+        self.push(header_end, body_end, PartKind::Body { first });
+        self.push(body_end, self.at(at + units), PartKind::Padding { first });
+        units.max(1)
+    }
+
+    /// Adds the parts of `mark`, at unit `at`: the mark, and the copies of
+    /// headers in it.
+    fn mark(&mut self, at: u32, mark: &Mark) {
+        let start = self.at(at);
+        let mut from = start;
+        for (i, copy) in mark.copies.iter().enumerate() {
+            let copy_at = start + (MARK_HEAD + i * MARK_COPY + 4) as u64;
+            let first = copy.header.first.0;
+            self.push(from, copy_at, PartKind::Mark);
+            self.push(
+                copy_at,
+                copy_at + FRAME_HEADER as u64,
+                PartKind::HeaderCopy { first },
+            );
+            from = copy_at + FRAME_HEADER as u64;
+        }
+        self.push(from, self.at(at + 1), PartKind::Mark);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::Range;
@@ -2242,6 +2470,91 @@ mod tests {
         assert_eq!(found.batches.len(), 3);
         assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(stats, BootStats::default());
+    }
+
+    /// The kinds of the parts of `bytes`, the file of segment 1, after a
+    /// check that they follow each other from the start of the file to its
+    /// end.
+    fn kinds(bytes: &[u8]) -> Vec<PartKind> {
+        let found = parts(shape(16), 1, bytes);
+        let mut at = 0;
+        for part in &found {
+            assert_eq!(part.at, at, "{found:?}");
+            assert!(part.len > 0, "{found:?}");
+            at += part.len;
+        }
+        assert_eq!(at, bytes.len() as u64, "{found:?}");
+        found.iter().map(|p| p.kind).collect()
+    }
+
+    /// The first part of `kind` in `bytes`, the file of segment 1.
+    fn part(bytes: &[u8], kind: PartKind) -> Part {
+        let found = parts(shape(16), 1, bytes);
+        found
+            .into_iter()
+            .find(|p| p.kind == kind)
+            .unwrap_or_else(|| panic!("no {kind:?}"))
+    }
+
+    #[test]
+    fn the_parts_of_a_segment_are_told_apart_and_a_frame_is_found_by_its_copy_once_its_header_is_lost()
+     {
+        use PartKind as K;
+        let disk = formatted(51);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, &[5u8; 300]);
+        drop(store);
+        let read = || disk.read_file(LOG, &segment_file(1)).unwrap();
+        let bytes = read();
+        // Each batch: the mark at the head of its write, its frame, and the
+        // mark that covers it, which holds a copy of its header.
+        let mut want = vec![K::SegmentHeader];
+        for first in 1..=3 {
+            want.extend([
+                K::Mark,
+                K::FrameHeader { first },
+                K::Body { first },
+                K::Padding { first },
+                K::Mark,
+                K::HeaderCopy { first },
+            ]);
+        }
+        want.extend([K::Mark, K::Free]);
+        // A mark that follows a mark is one part with it.
+        want.dedup();
+        assert_eq!(kinds(&bytes), want);
+        for (k, frame) in frames.iter().enumerate() {
+            let first = k as u64 + 1;
+            let at = |kind| part(&bytes, kind).at as usize;
+            let (header, copy) = (at(K::FrameHeader { first }), at(K::HeaderCopy { first }));
+            // The copy is the header, sealed as the frame's is.
+            assert_eq!(bytes[header..header + 48], bytes[copy..copy + 48]);
+            let body = part(&bytes, K::Body { first });
+            let len = body.at + body.len - header as u64;
+            assert_eq!(len, frame.len() as u64);
+            assert_eq!(bytes[header + 48..header + frame.len()], frame[48..]);
+        }
+        let free = part(&bytes, K::Free);
+        assert_eq!(free.at + free.len, shape(16).segment_bytes());
+
+        // The header of the second frame is lost: the copy still tells
+        // where its parts lie.
+        let header = part(&bytes, K::FrameHeader { first: 2 });
+        assert!(disk.corrupt(LOG, &segment_file(1), header.at + 9, 0x20));
+        assert_eq!(kinds(&read()), want);
+        // And once the copy is lost too, with the mark that holds it,
+        // nothing tells of it.
+        let copy = part(&bytes, K::HeaderCopy { first: 2 });
+        assert!(disk.corrupt(LOG, &segment_file(1), copy.at + 3, 0x01));
+        let after = kinds(&read());
+        assert!(!after.contains(&K::Body { first: 2 }), "{after:?}");
+        assert!(after.contains(&K::Body { first: 3 }), "{after:?}");
+        assert!(after.contains(&K::Other), "{after:?}");
+
+        // A file of nothing but zeros is all free, and the segment made
+        // ahead is such a file.
+        assert_eq!(kinds(&[0u8; 3 * 4096]), [K::Free]);
+        assert_eq!(kinds(&[]), Vec::<PartKind>::new());
     }
 
     #[test]

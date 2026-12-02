@@ -1,20 +1,32 @@
 //! The store that keeps one replica's log and superblock on its simulated
-//! disk (D317): the cluster's batch store, the one a runtime runs, with
-//! the phases of each operation spread over simulated time, so that a crash
-//! can fall between any two of them.
+//! disk (D317), with the phases of each operation spread over simulated
+//! time, so that a crash can fall between any two of them. It is either of
+//! two stores, as the group's configuration says ([`LogStore`]): the
+//! cluster's batch store, a file for each batch, the one a runtime runs; or
+//! the store that keeps the log in segments made ahead and written in place.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::sync::Arc;
 
+use bytes::Bytes;
 use zr_base::Rng;
-use zr_cluster::{Boot, DiskDone, DiskOp};
+use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
 use zr_core::Nanos;
-use zr_io::SimDisk;
+use zr_io::{Dir, SimDisk};
 pub(crate) use zr_store::batches::Held;
+use zr_store::batches::{self, BatchReader, BatchStore};
 pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_of};
-use zr_store::batches::{BatchStore, Pending};
+use zr_store::segments::{
+    self, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
+};
+use zr_wal::LogSecret;
+use zr_wal::batch::decode_batch_header;
+use zr_wal::segments::replica_frame_batch;
 
-/// The directory of a replica's log on its disk: one file per batch.
+use super::SIM_CLUSTER;
+
+/// The directory of a replica's log on its disk.
 pub const CLUSTER_LOG_DIR: &str = "log";
 
 /// The directory of a replica's superblock on its disk.
@@ -25,52 +37,149 @@ pub const CLUSTER_META_DIR: &str = "meta";
 /// receives from a peer.
 pub const CLUSTER_SNAP_DIR: &str = "snap";
 
-struct Work {
-    pending: Pending,
-    due: Nanos,
+/// The setting that names the store of a new group.
+const SETTING: &str = "ZR_SIM_STORE";
+
+/// Which store each replica of a group keeps its log in.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LogStore {
+    /// A file for each batch: the store a runtime runs.
+    Batches,
+    /// Segments of this shape, made ahead and written in place. The shape
+    /// is the same at every start of every replica of the group.
+    Segments(Shape),
+}
+
+impl LogStore {
+    /// The store the setting `ZR_SIM_STORE` names: a file for each batch
+    /// if it is unset or `batches`, and segments of a shape drawn from
+    /// `seed` if it is `segments`. Anything else is refused with a panic
+    /// that names the setting.
+    pub fn from_env(seed: u64) -> LogStore {
+        let Some(value) = std::env::var_os(SETTING) else {
+            return LogStore::Batches;
+        };
+        match value.to_str() {
+            Some("batches") => LogStore::Batches,
+            Some("segments") => LogStore::segments(seed),
+            _ => panic!(
+                "{SETTING} is {value:?}, which names no store: it is batches, for a file per batch, or segments"
+            ),
+        }
+    }
+
+    /// Segments of a shape drawn from `seed`: units of 4096 or 8192 bytes,
+    /// 8 to 128 units to a segment, and a secret of the seed's. Every
+    /// choice is drawn apart from the group's others, so a seed runs as it
+    /// does on the other store until the stores differ.
+    pub fn segments(seed: u64) -> LogStore {
+        let mut rng = Rng::new(seed ^ 0x5e67_e275_70be_d0c5);
+        let unit = [4096, 4096, 8192][rng.below(3) as usize];
+        let units = [8, 12, 32, 128][rng.below(4) as usize];
+        let secret = LogSecret::new(rng.next_u64());
+        match Shape::new(unit, units, secret, SIM_CLUSTER) {
+            Some(shape) => LogStore::Segments(shape),
+            None => LogStore::Batches,
+        }
+    }
+
+    /// The largest batch the store takes, in bytes, if it takes fewer than
+    /// a replica might send: a frame and what goes with it must fit a
+    /// segment.
+    pub fn max_batch_bytes(self) -> Option<usize> {
+        match self {
+            LogStore::Batches => None,
+            LogStore::Segments(shape) => {
+                // The segment's header, the mark at the head of the write,
+                // and the three units kept free after every frame.
+                let units = shape.segment_units().saturating_sub(5) as usize;
+                Some(units * shape.unit())
+            }
+        }
+    }
+}
+
+/// One store, with the operation under way on it, if one is.
+enum Inner {
+    Batches {
+        store: BatchStore,
+        log: Arc<dyn Dir>,
+        pending: Option<batches::Pending>,
+    },
+    Segments {
+        store: SegmentStore,
+        pending: Option<segments::Pending>,
+    },
 }
 
 /// One replica's store, while the replica runs.
 pub struct ReplicaStore {
-    store: BatchStore,
+    inner: Inner,
     rng: Rng,
     latency: (Nanos, Nanos),
     queue: VecDeque<DiskOp>,
-    work: Option<Work>,
+    /// When the operation under way takes its next step.
+    due: Option<Nanos>,
 }
 
 impl ReplicaStore {
-    /// Formats the superblock of a new replica on `disk`: view 0 of the
-    /// cluster and partition given, written once so that both copies are
-    /// whole (D310).
-    pub fn format(disk: &SimDisk, cluster_id: u64, partition: u32) -> io::Result<()> {
-        BatchStore::format(
-            &*disk.dir(CLUSTER_LOG_DIR),
-            disk.dir(CLUSTER_META_DIR),
-            cluster_id,
-            partition,
-        )
+    /// Formats the superblock of a new replica on `disk`, whose log is to
+    /// be kept in `store`: view 0 of the cluster and partition given,
+    /// written once so that both copies are whole (D310).
+    pub fn format(
+        disk: &SimDisk,
+        store: LogStore,
+        cluster_id: u64,
+        partition: u32,
+    ) -> io::Result<()> {
+        let (log, meta) = (disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR));
+        match store {
+            LogStore::Batches => BatchStore::format(&*log, meta, cluster_id, partition),
+            LogStore::Segments(_) => SegmentStore::format(&*log, meta, cluster_id, partition),
+        }
     }
 
-    /// Opens the store on `disk` as a replica starts, and says what it
-    /// found. Everything it reports is durable when this returns: a replica
-    /// that started after its process died, with the machine still up, may
-    /// find writes that were never synced, and acts on them.
+    /// Opens `store` on `disk` as a replica starts, and says what it found.
+    /// Everything it reports is durable when this returns: a replica that
+    /// started after its process died, with the machine still up, may find
+    /// writes that were never synced, and acts on them.
     pub fn boot(
         disk: &SimDisk,
+        store: LogStore,
         seed: u64,
         latency: (Nanos, Nanos),
     ) -> io::Result<(ReplicaStore, Boot, BootStats)> {
-        let (mut store, boot, stats) =
-            BatchStore::boot(disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR))?;
-        store.keep_snapshots(disk.dir(CLUSTER_SNAP_DIR))?;
-        store.track_held();
+        let (log, meta) = (disk.dir(CLUSTER_LOG_DIR), disk.dir(CLUSTER_META_DIR));
+        let snap = disk.dir(CLUSTER_SNAP_DIR);
+        let (inner, boot, stats) = match store {
+            LogStore::Batches => {
+                let (mut store, boot, stats) = BatchStore::boot(log.clone(), meta)?;
+                store.keep_snapshots(snap)?;
+                store.track_held();
+                let inner = Inner::Batches {
+                    store,
+                    log,
+                    pending: None,
+                };
+                (inner, boot, stats)
+            }
+            LogStore::Segments(shape) => {
+                let (mut store, boot, stats) = SegmentStore::boot(log, meta, shape)?;
+                store.keep_snapshots(snap)?;
+                store.track_held();
+                let inner = Inner::Segments {
+                    store,
+                    pending: None,
+                };
+                (inner, boot, stats)
+            }
+        };
         let store = ReplicaStore {
-            store,
+            inner,
             rng: Rng::new(seed),
             latency,
             queue: VecDeque::new(),
-            work: None,
+            due: None,
         };
         Ok((store, boot, stats))
     }
@@ -78,46 +187,82 @@ impl ReplicaStore {
     /// Takes an operation at time `now`. It starts at once if nothing else
     /// is under way.
     pub fn give(&mut self, op: DiskOp, now: Nanos) {
-        if self.store.stopped() {
+        if self.stopped() {
             return;
         }
         self.queue.push_back(op);
-        if self.work.is_none() {
+        if self.due.is_none() {
             self.start_next(now);
         }
     }
 
     /// When the operation under way takes its next step, if one is.
     pub fn due(&self) -> Option<Nanos> {
-        self.work.as_ref().map(|w| w.due)
+        self.due
     }
 
     /// Whether the store has stopped after a failure.
     pub fn stopped(&self) -> bool {
-        self.store.stopped()
+        match &self.inner {
+            Inner::Batches { store, .. } => store.stopped(),
+            Inner::Segments { store, .. } => store.stopped(),
+        }
     }
 
     /// What the store has done.
     pub fn stats(&self) -> &StoreStats {
-        self.store.stats()
+        match &self.inner {
+            Inner::Batches { store, .. } => store.stats(),
+            Inner::Segments { store, .. } => store.stats(),
+        }
+    }
+
+    /// What only the store of segments counts; nothing for a file per
+    /// batch.
+    pub fn counters(&self) -> SegmentCounters {
+        match &self.inner {
+            Inner::Batches { .. } => SegmentCounters::default(),
+            Inner::Segments { store, .. } => store.counters().clone(),
+        }
+    }
+
+    /// Opens readers of the log this store keeps. A reader of segments
+    /// finds its batches through the store's own index, so it is to be
+    /// opened from the store that runs, and not used once it is gone.
+    pub fn opener(&self) -> OpenReader {
+        match &self.inner {
+            Inner::Batches { log, .. } => BatchReader::opener(log.clone()),
+            Inner::Segments { store, .. } => store.opener(),
+        }
     }
 
     /// The changes in which batches it holds durable since this was last
     /// called.
     pub(crate) fn take_held(&mut self) -> Vec<Held> {
-        self.store.take_held()
+        match &mut self.inner {
+            Inner::Batches { store, .. } => store.take_held(),
+            Inner::Segments { store, .. } => store.take_held(),
+        }
     }
 
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done; the next operation
     /// then starts at once.
     pub fn advance(&mut self, now: Nanos) -> Option<DiskDone> {
-        let mut work = self.work.take()?;
-        let Some(done) = self.store.step(&mut work.pending) else {
-            work.due = now + self.delay();
-            self.work = Some(work);
+        self.due?;
+        let stepped = match &mut self.inner {
+            Inner::Batches { store, pending, .. } => pending.as_mut().map(|p| store.step(p)),
+            Inner::Segments { store, pending } => pending.as_mut().map(|p| store.step(p)),
+        };
+        let Some(done) = stepped.flatten() else {
+            self.due = Some(now + self.delay());
             return None;
         };
+        match &mut self.inner {
+            Inner::Batches { pending, .. } => *pending = None,
+            Inner::Segments { pending, .. } => *pending = None,
+        }
+        self.due = None;
         if done == DiskDone::Failed {
             self.queue.clear();
         } else {
@@ -137,9 +282,11 @@ impl ReplicaStore {
         let Some(op) = self.queue.pop_front() else {
             return;
         };
-        let pending = self.store.begin(op);
-        let due = now + self.delay();
-        self.work = Some(Work { pending, due });
+        match &mut self.inner {
+            Inner::Batches { store, pending, .. } => *pending = Some(store.begin(op)),
+            Inner::Segments { store, pending } => *pending = Some(store.begin(op)),
+        }
+        self.due = Some(now + self.delay());
     }
 }
 
@@ -173,13 +320,230 @@ pub(crate) fn across_commit(boot: &Boot) -> u64 {
     across as u64
 }
 
+/// How many batches `boot` reports joined to the batch before them, in runs
+/// of batches without a header: k - 1 for a run of k. The batches of a run
+/// are those `archive`, every batch a store was given by chain hash, holds
+/// on the chain that ends at the last batch reported with a header. A run
+/// after that batch is not counted, nor is the last batch of the log, whose
+/// end a report does not say.
+pub(crate) fn joined(boot: &Boot, archive: &BTreeMap<u64, Bytes>) -> u64 {
+    let lost = |b: &Found| b.header.is_none();
+    let Some(low) = boot.batches.iter().find(|b| lost(b)).map(|b| b.first) else {
+        return 0;
+    };
+    let Some(last) = boot.batches.iter().rev().find_map(|b| b.header) else {
+        return 0;
+    };
+    // The first positions of the batches on the chain, from the last one
+    // with a header down to the first run.
+    let mut firsts = BTreeSet::new();
+    let mut hash = last.parent;
+    while let Some(h) = archive.get(&hash).and_then(|b| decode_batch_header(b).ok()) {
+        if h.first.0 < low || !firsts.insert(h.first.0) {
+            break;
+        }
+        hash = h.parent;
+    }
+    boot.batches
+        .windows(2)
+        .filter(|w| lost(&w[0]))
+        .map(|w| {
+            let k = firsts.range(w[0].first..w[1].first).count() as u64;
+            k.saturating_sub(1)
+        })
+        .sum()
+}
+
+/// Where one frame lies in the files of a log of segments.
+#[derive(Clone, Debug)]
+pub(crate) struct FrameAt {
+    /// The first position of its batch.
+    pub(crate) first: u64,
+    /// The sequence number of its segment.
+    pub(crate) seq: u64,
+    /// The offset of its first byte in the segment's file.
+    pub(crate) at: u64,
+    /// The offset after its header and body.
+    pub(crate) body_end: u64,
+    /// The offset after its padding.
+    pub(crate) end: u64,
+    /// The offset of the first copy of its header in a mark of the same
+    /// file, if one is there.
+    pub(crate) copy: Option<u64>,
+}
+
+/// The sequence numbers of the files of segments on `disk`, in order.
+fn segment_files(disk: &SimDisk) -> Vec<u64> {
+    let mut seqs: Vec<u64> = disk
+        .dir(CLUSTER_LOG_DIR)
+        .list()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| segment_of(name))
+        .collect();
+    seqs.sort_unstable();
+    seqs
+}
+
+/// The frames on `disk` in the files of segments of `shape`, in order of
+/// file and of place in it, each found by its own header or by a copy of
+/// it, as a read would see the files now.
+pub(crate) fn frames_on(disk: &SimDisk, shape: Shape) -> Vec<FrameAt> {
+    let mut frames: Vec<FrameAt> = Vec::new();
+    for seq in segment_files(disk) {
+        let bytes = disk
+            .read_file(CLUSTER_LOG_DIR, &segment_file(seq))
+            .unwrap_or_default();
+        let from = frames.len();
+        let mut copies: Vec<(u64, u64)> = Vec::new();
+        for part in parts(shape, seq, &bytes) {
+            let end = part.at + part.len;
+            match part.kind {
+                PartKind::FrameHeader { first } => frames.push(FrameAt {
+                    first,
+                    seq,
+                    at: part.at,
+                    body_end: end,
+                    end,
+                    copy: None,
+                }),
+                PartKind::Body { first } | PartKind::Padding { first } => {
+                    if let Some(f) = frames[from..].last_mut().filter(|f| f.first == first) {
+                        f.end = end;
+                        if matches!(part.kind, PartKind::Body { .. }) {
+                            f.body_end = end;
+                        }
+                    }
+                }
+                PartKind::HeaderCopy { first } => copies.push((first, part.at)),
+                _ => {}
+            }
+        }
+        for (first, at) in copies {
+            if let Some(f) = frames[from..]
+                .iter_mut()
+                .find(|f| f.first == first && f.copy.is_none())
+            {
+                f.copy = Some(at);
+            }
+        }
+    }
+    frames
+}
+
+/// The first positions of the batches on `disk`, a replica's whose log is
+/// kept in `store`, in order: the names of the files of a file per batch,
+/// and the frames found in segments.
+pub(crate) fn firsts_on(disk: &SimDisk, store: LogStore) -> Vec<u64> {
+    let mut firsts: Vec<u64> = match store {
+        LogStore::Batches => disk
+            .dir(CLUSTER_LOG_DIR)
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| batch_of(name))
+            .collect(),
+        LogStore::Segments(shape) => frames_on(disk, shape).iter().map(|f| f.first).collect(),
+    };
+    firsts.sort_unstable();
+    firsts.dedup();
+    firsts
+}
+
+/// The length of the file of the batch at `first` on `disk`, a replica's
+/// whose log is kept in `store`, or the length it would have in the batch
+/// store: [`BATCH_AT`] and the batch. 0 if the disk holds no such batch.
+pub(crate) fn file_len(disk: &SimDisk, store: LogStore, first: u64) -> u64 {
+    match store {
+        LogStore::Batches => disk
+            .read_file(CLUSTER_LOG_DIR, &batch_file(first))
+            .map_or(0, |b| b.len() as u64),
+        LogStore::Segments(shape) => frames_on(disk, shape)
+            .iter()
+            .find(|f| f.first == first)
+            .map_or(0, |f| BATCH_AT + (f.body_end - f.at)),
+    }
+}
+
+/// The batches on `disk`, a replica's whose log is kept in `store`, in
+/// order: for each, its first position as the disk tells it, and the batch
+/// as replicas send it, or why its frame cannot be one.
+pub(crate) fn batches_on(disk: &SimDisk, store: LogStore) -> Vec<(u64, Result<Vec<u8>, String>)> {
+    match store {
+        LogStore::Batches => firsts_on(disk, store)
+            .into_iter()
+            .map(|first| {
+                let bytes = disk
+                    .read_file(CLUSTER_LOG_DIR, &batch_file(first))
+                    .unwrap_or_default();
+                let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]).to_vec();
+                (first, Ok(frame))
+            })
+            .collect(),
+        LogStore::Segments(shape) => {
+            let mut out = Vec::new();
+            let mut file: Option<(u64, Vec<u8>)> = None;
+            for f in frames_on(disk, shape) {
+                if file.as_ref().is_none_or(|(seq, _)| *seq != f.seq) {
+                    let bytes = disk
+                        .read_file(CLUSTER_LOG_DIR, &segment_file(f.seq))
+                        .unwrap_or_default();
+                    file = Some((f.seq, bytes));
+                }
+                let bytes = file.as_ref().map_or(&[][..], |(_, b)| &b[..]);
+                let frame = bytes.get(f.at as usize..f.end as usize).unwrap_or(&[]);
+                let batch = replica_frame_batch(frame, shape.layout()).ok_or_else(|| {
+                    format!(
+                        "its frame at byte {} of segment {} does not check",
+                        f.at, f.seq
+                    )
+                });
+                out.push((f.first, batch));
+            }
+            out
+        }
+    }
+}
+
+/// Where byte `offset` of the batch at `first` lies on `disk`, a replica's
+/// whose log is kept in `store`: the file, and the offset in it. The offset
+/// is that of the file of the batch store: bytes from [`BATCH_AT`] on are
+/// those of the batch, and the first 48 bytes those of the copy of its
+/// header the store keeps. In segments the copy is the one in the mark
+/// that covers the frame, and the bytes between have no place. `None` if
+/// the byte has none.
+pub(crate) fn place_of(
+    disk: &SimDisk,
+    store: LogStore,
+    first: u64,
+    offset: u64,
+) -> Option<(String, u64)> {
+    let LogStore::Segments(shape) = store else {
+        return Some((batch_file(first), offset));
+    };
+    let f = frames_on(disk, shape)
+        .into_iter()
+        .find(|f| f.first == first)?;
+    let at = if offset >= BATCH_AT {
+        let k = offset - BATCH_AT;
+        (k < f.body_end - f.at).then_some(f.at + k)?
+    } else if offset < 48 {
+        f.copy? + offset
+    } else {
+        return None;
+    };
+    Some((segment_file(f.seq), at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use zr_core::{Lsn, Records};
     use zr_io::SimClock;
     use zr_wal::{SUPERBLOCK_NAME, SuperblockState, encode_batch};
+
+    /// The tests below are of the batch store's files.
+    const STORE: LogStore = LogStore::Batches;
 
     fn frame(first: u64, parent: u64, payloads: &[&[u8]]) -> (Bytes, u64) {
         let mut records = Records::new();
@@ -193,8 +557,12 @@ mod tests {
 
     fn disk() -> SimDisk {
         let disk = SimDisk::new(3, SimClock::new(0));
-        ReplicaStore::format(&disk, 9, 0).unwrap();
+        ReplicaStore::format(&disk, STORE, 9, 0).unwrap();
         disk
+    }
+
+    fn boot(disk: &SimDisk) -> io::Result<(ReplicaStore, Boot, BootStats)> {
+        ReplicaStore::boot(disk, STORE, 1, (10, 100))
     }
 
     /// Runs every operation given to completion and returns the reports.
@@ -213,10 +581,10 @@ mod tests {
     #[test]
     fn a_completed_append_survives_a_crash_and_reads_back() {
         let disk = disk();
-        let (mut store, boot, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert!(boot.batches.is_empty());
+        let (mut store, boot_found, _) = boot(&disk).unwrap();
+        assert!(boot_found.batches.is_empty());
         assert!(
-            boot.superblock.is_some(),
+            boot_found.superblock.is_some(),
             "a formatted superblock is trusted"
         );
         let (a, ha) = frame(1, 0, &[b"one", b"two"]);
@@ -237,16 +605,16 @@ mod tests {
         );
         drop(store);
         disk.crash();
-        let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert_eq!(boot.batches.len(), 2);
-        assert!(boot.batches.iter().all(|b| b.intact));
+        let (_, found, stats) = boot(&disk).unwrap();
+        assert_eq!(found.batches.len(), 2);
+        assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(stats, BootStats::default());
     }
 
     #[test]
     fn an_append_that_never_completed_is_dropped_and_a_damaged_batch_is_faulty() {
         let disk = disk();
-        let (mut store, _, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let (mut store, _, _) = boot(&disk).unwrap();
         let (a, ha) = frame(1, 0, &[&[7u8; 900]]);
         store.give(DiskOp::Append { first: 1, frame: a }, 0);
         finish(&mut store);
@@ -263,11 +631,11 @@ mod tests {
         // Damage to the body of the batch that completed.
         assert!(disk.corrupt(CLUSTER_LOG_DIR, &batch_file(1), 600, 0x04));
         disk.crash();
-        let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert_eq!(boot.batches.len(), 1);
-        let found = &boot.batches[0];
-        assert_eq!((found.first, found.intact), (1, false));
-        assert_eq!(found.header.map(|h| h.first), Some(Lsn(1)));
+        let (_, found, stats) = boot(&disk).unwrap();
+        assert_eq!(found.batches.len(), 1);
+        let one = &found.batches[0];
+        assert_eq!((one.first, one.intact), (1, false));
+        assert_eq!(one.header.map(|h| h.first), Some(Lsn(1)));
         assert_eq!((stats.faulty, stats.dropped), (1, 1));
         assert!(!disk.durable_names(CLUSTER_LOG_DIR).contains(&batch_file(2)));
     }
@@ -275,27 +643,27 @@ mod tests {
     #[test]
     fn a_batch_whose_record_was_never_written_gets_one_at_start() {
         let disk = disk();
-        let (mut store, _, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let (mut store, _, _) = boot(&disk).unwrap();
         let (a, _) = frame(1, 0, &[b"one"]);
         store.give(DiskOp::Append { first: 1, frame: a }, 0);
         // The process dies after the first phase, with the machine up: the
         // cache holds the whole batch and no record.
         drop(store);
-        let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert_eq!(boot.batches.len(), 1);
-        assert!(boot.batches[0].intact);
+        let (_, found, stats) = boot(&disk).unwrap();
+        assert_eq!(found.batches.len(), 1);
+        assert!(found.batches[0].intact);
         assert_eq!(stats.recorded, 1);
         // What the start reported is durable.
         disk.crash();
-        let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert!(boot.batches[0].intact);
+        let (_, found, stats) = boot(&disk).unwrap();
+        assert!(found.batches[0].intact);
         assert_eq!(stats.recorded, 0);
     }
 
     #[test]
     fn truncation_removes_from_the_top_and_a_failed_write_stops_the_store() {
         let disk = disk();
-        let (mut store, _, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let (mut store, _, _) = boot(&disk).unwrap();
         let mut parent = 0;
         for first in 1..=4 {
             let (f, h) = frame(first, parent, &[b"x"]);
@@ -319,7 +687,7 @@ mod tests {
     #[test]
     fn a_run_of_batches_whose_headers_are_lost_can_be_reported_as_one_batch() {
         let disk = disk();
-        let (mut store, _, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let (mut store, _, _) = boot(&disk).unwrap();
         let mut parent = 0;
         for first in 1..=7 {
             let (f, h) = frame(first, parent, &[b"x"]);
@@ -335,7 +703,7 @@ mod tests {
             assert!(disk.corrupt(CLUSTER_LOG_DIR, &batch_file(first), BATCH_AT + 10, 0x01));
         }
         let firsts = |boot: &Boot| boot.batches.iter().map(|b| b.first).collect::<Vec<u64>>();
-        let (_, found, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let (_, found, _) = boot(&disk).unwrap();
         assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 6, 7]);
         let lost: Vec<u64> = found
             .batches
@@ -347,20 +715,62 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact == b.header.is_some()));
 
         // Batches 2 to 4 are one run; batch 7 is the last of the log.
-        let mut boot = found.clone();
-        runs_as_one(&mut boot);
-        assert_eq!(firsts(&boot), [1, 2, 5, 6, 7]);
-        assert!(boot.batches[1].header.is_none() && !boot.batches[1].intact);
+        let mut joined = found.clone();
+        runs_as_one(&mut joined);
+        assert_eq!(firsts(&joined), [1, 2, 5, 6, 7]);
+        assert!(joined.batches[1].header.is_none() && !joined.batches[1].intact);
 
-        assert_eq!(across_commit(&boot), 0);
+        assert_eq!(across_commit(&joined), 0);
 
         // A run goes on past the commit point.
-        let mut boot = found.clone();
-        boot.superblock.as_mut().unwrap().commit_lsn = Lsn(3);
-        assert_eq!(across_commit(&boot), 0);
-        runs_as_one(&mut boot);
-        assert_eq!(firsts(&boot), [1, 2, 5, 6, 7]);
-        assert_eq!(across_commit(&boot), 1);
+        let mut joined = found.clone();
+        joined.superblock.as_mut().unwrap().commit_lsn = Lsn(3);
+        assert_eq!(across_commit(&joined), 0);
+        runs_as_one(&mut joined);
+        assert_eq!(firsts(&joined), [1, 2, 5, 6, 7]);
+        assert_eq!(across_commit(&joined), 1);
+    }
+
+    #[test]
+    fn a_run_reported_as_one_batch_counts_the_batches_joined_to_its_first() {
+        let mut archive = BTreeMap::new();
+        let mut headers = Vec::new();
+        let mut parent = 0;
+        for first in 1..=7 {
+            let (f, h) = frame(first, parent, &[b"x"]);
+            headers.push(decode_batch_header(&f).unwrap());
+            archive.insert(h, f);
+            parent = h;
+        }
+        let found = |first: u64, with: bool| Found {
+            first,
+            header: with.then(|| headers[first as usize - 1]),
+            intact: with,
+        };
+        let boot = |batches: Vec<Found>| Boot {
+            superblock: None,
+            batches,
+        };
+        // Batches 2 to 4 as one, and 6 and 7 as one at the end of the log.
+        let b = boot(vec![
+            found(1, true),
+            found(2, false),
+            found(5, true),
+            found(6, false),
+        ]);
+        assert_eq!(joined(&b, &archive), 2);
+        // Batches without headers, each by itself.
+        let b = boot(vec![found(1, true), found(2, false), found(3, true)]);
+        assert_eq!(joined(&b, &archive), 0);
+        // A run after the last batch with a header is not counted.
+        let b = boot(vec![
+            found(1, true),
+            found(2, false),
+            found(5, false),
+            found(7, false),
+        ]);
+        assert_eq!(joined(&b, &archive), 0);
+        assert_eq!(joined(&boot(Vec::new()), &archive), 0);
     }
 
     #[test]
@@ -368,8 +778,57 @@ mod tests {
         let disk = disk();
         assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 20, 0x01));
         assert!(disk.corrupt(CLUSTER_META_DIR, SUPERBLOCK_NAME, 520, 0x01));
-        let (_, boot, stats) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
-        assert!(boot.superblock.is_none());
+        let (_, found, stats) = boot(&disk).unwrap();
+        assert!(found.superblock.is_none());
         assert_eq!(stats.remade, 1);
+    }
+
+    /// Appends `count` batches of one record each through a store of
+    /// segments of eight units on a new disk, and returns the disk.
+    fn on_segments(count: u64) -> (SimDisk, LogStore) {
+        let shape = Shape::new(4096, 8, LogSecret::new(77), SIM_CLUSTER).unwrap();
+        let store = LogStore::Segments(shape);
+        let disk = SimDisk::new(4, SimClock::new(0));
+        ReplicaStore::format(&disk, store, SIM_CLUSTER, 0).unwrap();
+        let (mut s, _, _) = ReplicaStore::boot(&disk, store, 1, (10, 100)).unwrap();
+        let mut parent = 0;
+        for first in 1..=count {
+            let (f, h) = frame(first, parent, &[&[first as u8; 500]]);
+            parent = h;
+            s.give(DiskOp::Append { first, frame: f }, 0);
+        }
+        assert_eq!(finish(&mut s), vec![DiskDone::Done; count as usize]);
+        assert!(s.counters().frames >= count);
+        (disk, store)
+    }
+
+    #[test]
+    fn the_batches_in_segments_are_found_in_order_and_each_byte_named_has_its_place() {
+        let (disk, store) = on_segments(5);
+        assert_eq!(firsts_on(&disk, store), [1, 2, 3, 4, 5]);
+        let found = batches_on(&disk, store);
+        let mut parent = 0;
+        for (k, (first, batch)) in found.iter().enumerate() {
+            let (want, hash) = frame(k as u64 + 1, parent, &[&[*first as u8; 500]]);
+            parent = hash;
+            assert_eq!(batch.as_deref(), Ok(&want[..]), "batch {first}");
+        }
+        // A byte of the body is a byte of the frame; one of the copy of
+        // the header is a byte of the mark that covers it.
+        let (name, at) = place_of(&disk, store, 3, BATCH_AT + 100).unwrap();
+        assert!(disk.corrupt(CLUSTER_LOG_DIR, &name, at, 0x08));
+        let found = batches_on(&disk, store);
+        assert!(found[2].1.is_err(), "{:?}", found[2].1);
+        assert!(found.iter().filter(|(_, b)| b.is_err()).count() == 1);
+        let (name, at) = place_of(&disk, store, 4, 10).unwrap();
+        assert!(disk.corrupt(CLUSTER_LOG_DIR, &name, at, 0x08));
+        // The frame is whole and is still found by its own header.
+        assert_eq!(firsts_on(&disk, store), [1, 2, 3, 4, 5]);
+        assert!(batches_on(&disk, store)[3].1.is_ok());
+        // Bytes past the batch, and between the copy and the batch, have
+        // no place.
+        assert_eq!(place_of(&disk, store, 4, 200), None);
+        assert_eq!(place_of(&disk, store, 4, BATCH_AT + 4096), None);
+        assert_eq!(place_of(&disk, store, 9, BATCH_AT), None);
     }
 }
