@@ -48,11 +48,11 @@ fuzz     scripts/fuzz.sh run all "$fuzz_seconds"
 soak     ZR_SIM_SEEDS="$soak_seeds" ZR_SIM_STEPS="$soak_steps" cargo test -p zero-rs-sim --release --test soak -- --nocapture
 cluster  ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test cluster -- --nocapture
 served   ZR_SIM_SEEDS="$cluster_seeds" cargo test -p zero-rs-sim --release --test served -- --nocapture
+conformance  scripts/conformance/run.sh
 EOF
 }
 # Steps that wait for what they would run. Each becomes a line above once it is in the repository:
 #   a test of 100,000 connections held at once
-#   the protocol conformance scripts, one for each protocol (scripts/conformance/)
 #   the upgrade tests, and the tests of nodes of two versions in one group
 #   a dependency audit (cargo deny check)
 #   the public API compared with the last release's
@@ -76,7 +76,7 @@ run() {
     echo "nightly: $1: FAILED with exit $code, ${took}s"
     failed="$failed $1"
   fi
-  grep -E '^fuzz: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
+  grep -E '^fuzz: |^conformance: |^test result: | seeds of [0-9]+ steps|^test .* FAILED$|panicked at|^error' "$log" |
     head -n 60
   if [ "$code" -ne 0 ]; then
     # The test harness gives back what a failed test printed between `---- <name> stdout ----`
