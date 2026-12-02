@@ -821,4 +821,89 @@ mod tests {
             assert!(!name.windows(password.len()).any(|w| w == password));
         }
     }
+
+    /// The digest of `password` for a client with no principal and no
+    /// tenant: two lanes of the table's keyed hash, over the bytes 1 and 2
+    /// and the password.
+    fn password_digest(sessions: &Sessions, password: &[u8]) -> Vec<u8> {
+        let mut digest = Vec::new();
+        for lane in [1, 2] {
+            let mut hasher = sessions.shared.keys.build_hasher();
+            hasher.write_u8(lane);
+            hasher.write(password);
+            digest.extend_from_slice(&hasher.finish().to_be_bytes());
+        }
+        digest
+    }
+
+    #[test]
+    fn a_client_with_no_principal_and_no_tenant_is_named_by_its_password_digest() {
+        let budget = Budget::unlimited();
+        let no_one = Judged::default();
+        let judgements = [
+            Judgement::Unjudged,
+            Judgement::Accepted(None),
+            Judgement::Accepted(Some(&no_one)),
+        ];
+        for judgement in judgements {
+            let sessions = Sessions::default();
+            let keep = !matches!(judgement, Judgement::Unjudged);
+            let claimed = sessions.claim(b"pw", judgement, b"k", keep, &budget, 0);
+            let claimed = claimed.expect("claimed");
+            let mut name = password_digest(&sessions, b"pw");
+            name.extend_from_slice(b"k");
+            let table = sessions.shared.table();
+            let names: Vec<Vec<u8>> = table.entries.keys().map(|n| n.to_vec()).collect();
+            assert_eq!(names, [name], "{judgement:?}");
+            drop(table);
+            drop(claimed);
+        }
+    }
+
+    #[test]
+    fn a_sweep_that_finds_the_table_locked_ends_nothing_and_waits_for_nothing() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let sessions = Sessions::with_limits(SessionLimits {
+            max_idle: 1_000,
+            ..SessionLimits::default()
+        });
+        let budget = Budget::new(1 << 20);
+        let claimed = sessions.claim(b"pw", Judgement::Accepted(None), b"k", true, &budget, 0);
+        drop(claimed.expect("room for a session"));
+        let released = Arc::new(AtomicBool::new(false));
+        let (held, is_held) = mpsc::channel();
+        let (release, until_released) = mpsc::channel::<()>();
+        let holder = {
+            let sessions = sessions.clone();
+            let released = Arc::clone(&released);
+            thread::spawn(move || {
+                let table = sessions.shared.table();
+                held.send(())
+                    .expect("the test waits for the lock to be held");
+                // Held until the test lets go, or for five seconds: a sweep
+                // that waited for the lock would go on only then.
+                let _ = until_released.recv_timeout(Duration::from_secs(5));
+                released.store(true, Ordering::SeqCst);
+                drop(table);
+            })
+        };
+        is_held.recv().expect("the lock is held");
+        sessions.sweep(1_000);
+        let waited = released.load(Ordering::SeqCst);
+        let _ = release.send(());
+        holder.join().expect("the holder ends");
+        assert!(!waited, "the sweep waited for the lock");
+        assert_eq!(
+            sessions.kept(),
+            1,
+            "nothing is ended while the lock is held"
+        );
+        // With the lock free, the next sweep ends what is due.
+        sessions.sweep(1_000);
+        assert_eq!(sessions.kept(), 0);
+        assert_eq!(budget.used(), 0);
+    }
 }

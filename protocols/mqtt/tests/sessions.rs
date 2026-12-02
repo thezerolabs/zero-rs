@@ -1331,6 +1331,48 @@ fn a_principal_of_another_tenant_is_another_caller() {
 }
 
 #[test]
+fn anonymous_clients_of_two_tenants_are_two_callers_whatever_their_password() {
+    // The checks let both through without saying who they are, but say
+    // which tenant each belongs to, as by the name of the server it asked
+    // for.
+    let anonymous = |tenant: &'static str| Some(Judged::new("", tenant));
+    for password in [None, Some("the same")] {
+        let config = per_caller(1);
+        let connect = |id: &str| match password {
+            Some(password) => with_password(keeping(id), password),
+            None => keeping(id),
+        };
+        let (mut a, answer) = join_as(&config, connect("k"), anonymous("acme"));
+        assert_eq!(answer, connack(false), "{password:?}");
+        a.send(&subscribe(1, &[("t/room", 1)]));
+        let request = a.gateway.take()[0].request;
+        a.deliver(request, Reply::Subscribed { position: at(10) });
+        assert_eq!(a.packets(), [suback(1, &[1])]);
+        // The same client identifier in another tenant finds no session,
+        // and takes nothing over.
+        let (mut b, answer) = join_as(&config, connect("k"), anonymous("globex"));
+        assert_eq!(answer, connack(false), "{password:?}");
+        assert!(still_open(&mut a), "{password:?}");
+        assert!(still_open(&mut b), "{password:?}");
+        assert_eq!(config.sessions.kept(), 2);
+        // Each tenant's clients have a share of their own, which each has
+        // filled.
+        let (_c, answer) = join_as(&config, connect("l"), anonymous("acme"));
+        assert_eq!(
+            answer,
+            turned_away(ReturnCode::ServerUnavailable),
+            "{password:?}"
+        );
+        // Neither ended the other.
+        cut_off(&mut a);
+        let (mut a, answer) = join_as(&config, connect("k"), anonymous("acme"));
+        assert_eq!(answer, connack(true), "{password:?}");
+        assert_eq!(a.gateway.take()[0].after, Some(at(10)));
+        assert!(still_open(&mut b), "{password:?}");
+    }
+}
+
+#[test]
 fn a_connection_nobody_judged_is_taken_over_by_its_password_judged_as_a_principal() {
     let config = MqttConfig::default();
     // A clean session for an identifier no session has: not judged.
