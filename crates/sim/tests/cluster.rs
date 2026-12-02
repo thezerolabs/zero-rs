@@ -791,29 +791,29 @@ fn cut_off_and_healed(seed: u64, replicas: u16) {
             }
         }
     };
-    sever(&mut world, true);
-    for _ in 0..3 + seed % 5 {
-        commit_writes(&mut world, p, 2);
-        world.advance(200 * MS);
-    }
-    sever(&mut world, false);
-    for _ in 0..4 {
-        world.advance(200 * MS);
+    let still_leads = |world: &ClusterWorld, when: &str| {
         assert_eq!(
             (world.primary(), world.replica(p).map(|r| r.view())),
             (Some(p), view),
-            "seed {seed}: the primary that kept its quorum was deposed by {apart:?}\n{}",
+            "seed {seed}: the primary that kept its quorum lost its view {when}; cut off: {apart:?}\n{}",
             world.tail(60)
         );
+    };
+    sever(&mut world, true);
+    for _ in 0..3 + seed % 5 {
+        still_leads(&world, "while they were cut off");
+        commit_writes(&mut world, p, 2);
+        world.advance(200 * MS);
+    }
+    still_leads(&world, "while they were cut off");
+    sever(&mut world, false);
+    for _ in 0..4 {
+        world.advance(200 * MS);
+        still_leads(&world, "once they were healed");
         commit_writes(&mut world, p, 2);
     }
     settle(&mut world);
-    assert_eq!(
-        (world.primary(), world.replica(p).map(|r| r.view())),
-        (Some(p), view),
-        "seed {seed}: the primary that kept its quorum was deposed by {apart:?}\n{}",
-        world.tail(60)
-    );
+    still_leads(&world, "once they were healed");
     for (&a, &before) in apart.iter().zip(&raised) {
         assert_eq!(
             world.counters(a).view_changes,
