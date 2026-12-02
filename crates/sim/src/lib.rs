@@ -105,8 +105,8 @@ use zr_io::Faults;
 pub use cluster::{
     BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, ClusterConfig,
     ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterViolation, ClusterWorld,
-    ReplicaStore, SIM_CLUSTER, ServedCounts, StoreStats, batch_file, batch_of, run_cluster,
-    run_served,
+    LogStore, ReplicaStore, SIM_CLUSTER, ServedCounts, StoreStats, batch_file, batch_of,
+    run_cluster, run_served,
 };
 pub use follow::{Delivered, Followers, SINK_DIR, VIEW_DIR};
 pub use history::{Checked, Rule, Violation};
