@@ -2106,6 +2106,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_share_set_above_the_queue_counts_as_the_queue_and_keeps_no_more_marks_than_it() {
+        let queue = 8;
+        let mut places = Places::new(1, queue, 1, Some(usize::MAX), None);
+        assert_eq!(places.share(1), queue);
+        let tenant = SmallBytes::new();
+        // The partition takes each request four requests later, and the
+        // port sends many more than the queue holds.
+        for request in 0..10_000usize {
+            let taken = request.saturating_sub(4);
+            places.admit(0, &tenant, 1, 1, || taken).unwrap();
+            places.queued(0, request + 1);
+            assert!(
+                places.in_queue[0].len() <= queue,
+                "{} marks kept after {request} requests",
+                places.in_queue[0].len()
+            );
+        }
+        assert_eq!(places.in_queue(0, 10_000), 0);
+    }
+
     /// Stores `data` for `tenant` through `port` and waits for the answer.
     fn store_for(
         port: &mut EdgePort<Held>,
