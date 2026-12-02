@@ -8,16 +8,32 @@
 use std::mem::MaybeUninit;
 
 use crate::pad::CachePadded;
-use crate::sync::{Arc, AtomicUsize, Ordering, UnsafeCell, owned, spin_loop};
+use crate::sync::{Arc, AtomicU64, Ordering, UnsafeCell, owned_u64, spin_loop};
 
-/// Set in `tail` once the receiver has closed the queue. Positions never get
-/// near this bit.
-const CLOSED: usize = 1 << (usize::BITS - 1);
+/// Set in `tail` once the receiver has closed the queue.
+///
+/// Positions are 64 bits wide on every target, whatever the width of a
+/// pointer, so that no position reaches this bit: that takes 2^63 pushes,
+/// about 89,000 years at 3,274,480 a second (the fastest rate of a whole
+/// server that `docs/BENCHMARKS.md` reports) and about 292 years at a
+/// billion a second. Positions as wide as a `usize` reached it after 2^31
+/// pushes on a 32-bit target, about 11 minutes at that rate; the queue then
+/// refused every push as if it were closed, and [`Receiver::close`] never
+/// ended.
+const CLOSED: u64 = 1 << 63;
+
+/// The slot of position `pos`. The mask is below the number of slots, so
+/// only the low bits of a position count, and the cast to a `usize` keeps
+/// them on every target.
+#[inline(always)]
+fn index(pos: u64, mask: usize) -> usize {
+    pos as usize & mask
+}
 
 struct Slot<T> {
     /// `pos` when the slot is free for the producer at `pos`; `pos + 1` when
     /// it holds the value written at `pos`.
-    seq: AtomicUsize,
+    seq: AtomicU64,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
@@ -25,9 +41,9 @@ struct Queue<T> {
     slots: Box<[Slot<T>]>,
     mask: usize,
     /// Next position to write. Advanced by producers with compare-and-swap.
-    tail: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicU64>,
     /// Next position to read. Written only by the consumer.
-    head: CachePadded<AtomicUsize>,
+    head: CachePadded<AtomicU64>,
 }
 
 // SAFETY: a producer writes a slot only after winning the compare-and-swap
@@ -40,10 +56,10 @@ unsafe impl<T: Send> Sync for Queue<T> {}
 
 impl<T> Drop for Queue<T> {
     fn drop(&mut self) {
-        let mut head = owned(&mut self.head);
+        let mut head = owned_u64(&mut self.head);
         loop {
-            let slot = &mut self.slots[head & self.mask];
-            if owned(&mut slot.seq) != head.wrapping_add(1) {
+            let slot = &mut self.slots[index(head, self.mask)];
+            if owned_u64(&mut slot.seq) != head.wrapping_add(1) {
                 break;
             }
             // SAFETY: the sequence number says the slot holds a value that
@@ -71,31 +87,47 @@ impl<T> Clone for Sender<T> {
 /// The receiving end.
 pub struct Receiver<T> {
     queue: Arc<Queue<T>>,
-    head: usize,
+    head: u64,
 }
 
 /// Creates a queue that holds at least `capacity` values. The capacity is
 /// rounded up to a power of two.
 pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
+    starting_at(capacity, 0)
+}
+
+/// A queue whose positions start at `start`, as if `start` values had
+/// already passed through it.
+fn starting_at<T>(capacity: usize, start: u64) -> (Sender<T>, Receiver<T>) {
     let cap = capacity.max(2).next_power_of_two();
+    let mask = cap - 1;
     let slots = (0..cap)
         .map(|i| Slot {
-            seq: AtomicUsize::new(i),
+            // The position of `start..start + cap` whose slot this is.
+            seq: AtomicU64::new(start + ((i as u64).wrapping_sub(start) & mask as u64)),
             value: UnsafeCell::new(MaybeUninit::uninit()),
         })
         .collect();
     let queue = Arc::new(Queue {
         slots,
-        mask: cap - 1,
-        tail: CachePadded::new(AtomicUsize::new(0)),
-        head: CachePadded::new(AtomicUsize::new(0)),
+        mask,
+        tail: CachePadded::new(AtomicU64::new(start)),
+        head: CachePadded::new(AtomicU64::new(start)),
     });
     (
         Sender {
             queue: queue.clone(),
         },
-        Receiver { queue, head: 0 },
+        Receiver { queue, head: start },
     )
+}
+
+/// A queue whose positions start at `start`, so that a test or a model can
+/// take them across a count a few values away instead of billions.
+#[cfg(test)]
+pub(crate) fn channel_starting_at<T>(capacity: usize, start: u64) -> (Sender<T>, Receiver<T>) {
+    assert_eq!(start & CLOSED, 0, "a position starts below the closed flag");
+    starting_at(capacity, start)
 }
 
 impl<T> Sender<T> {
@@ -107,9 +139,10 @@ impl<T> Sender<T> {
             if pos & CLOSED != 0 {
                 return Err(value);
             }
-            let slot = &q.slots[pos & q.mask];
+            let slot = &q.slots[index(pos, q.mask)];
             let seq = slot.seq.load(Ordering::Acquire);
-            let diff = seq.wrapping_sub(pos) as isize;
+            // Signed at the width of the positions, not of a pointer.
+            let diff = seq.wrapping_sub(pos) as i64;
             if diff == 0 {
                 match q.tail.compare_exchange_weak(
                     pos,
@@ -154,7 +187,8 @@ impl<T> Sender<T> {
     pub fn len(&self) -> usize {
         let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
         let head = self.queue.head.load(Ordering::Relaxed);
-        tail.wrapping_sub(head).min(self.queue.mask + 1)
+        // Never above the capacity, which is a `usize`.
+        tail.wrapping_sub(head).min(self.queue.mask as u64 + 1) as usize
     }
 
     /// Whether the receiver has closed the queue. A closed queue takes no
@@ -173,14 +207,16 @@ impl<T> Sender<T> {
     /// it is past the position that push wrote: the value is out of the
     /// queue once [`Sender::taken`] has reached it.
     pub fn pushed(&self) -> usize {
-        self.queue.tail.load(Ordering::Relaxed) & !CLOSED
+        // The position is 64 bits wide; its low bits are the count that
+        // wraps at the top of a `usize`.
+        (self.queue.tail.load(Ordering::Relaxed) & !CLOSED) as usize
     }
 
     /// How many values the receiver has taken since the queue was made,
     /// wrapping as [`Sender::pushed`] does. It may lag behind the receiver,
     /// and never runs ahead of it.
     pub fn taken(&self) -> usize {
-        self.queue.head.load(Ordering::Relaxed)
+        self.queue.head.load(Ordering::Relaxed) as usize
     }
 }
 
@@ -191,7 +227,7 @@ impl<T> Receiver<T> {
     /// slot, even if later slots are complete.
     pub fn pop(&mut self) -> Option<T> {
         let q = &*self.queue;
-        let slot = &q.slots[self.head & q.mask];
+        let slot = &q.slots[index(self.head, q.mask)];
         if slot.seq.load(Ordering::Acquire) != self.head.wrapping_add(1) {
             return None;
         }
@@ -201,7 +237,7 @@ impl<T> Receiver<T> {
             .value
             .with(|held| unsafe { (*held).assume_init_read() });
         slot.seq
-            .store(self.head.wrapping_add(q.mask + 1), Ordering::Release);
+            .store(self.head.wrapping_add(q.mask as u64 + 1), Ordering::Release);
         self.head = self.head.wrapping_add(1);
         q.head.store(self.head, Ordering::Relaxed);
         Some(value)
@@ -210,7 +246,10 @@ impl<T> Receiver<T> {
     /// Whether nothing is ready to read right now.
     pub fn is_empty(&self) -> bool {
         let q = &*self.queue;
-        q.slots[self.head & q.mask].seq.load(Ordering::Acquire) != self.head.wrapping_add(1)
+        q.slots[index(self.head, q.mask)]
+            .seq
+            .load(Ordering::Acquire)
+            != self.head.wrapping_add(1)
     }
 
     /// Closes the queue and hands every value still in it to `each`.

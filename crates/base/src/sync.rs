@@ -13,7 +13,7 @@
 mod types {
     pub(crate) use std::hint::spin_loop;
     pub(crate) use std::sync::Arc;
-    pub(crate) use std::sync::atomic::{AtomicUsize, Ordering};
+    pub(crate) use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     pub(crate) use std::thread::{Thread, current, park};
 
     /// The standard library's cell, reached the way loom's is: through a
@@ -45,6 +45,12 @@ mod types {
     pub(crate) fn owned(atomic: &mut AtomicUsize) -> usize {
         *atomic.get_mut()
     }
+
+    /// The value of a 64-bit atomic that no other thread can reach any more.
+    #[inline(always)]
+    pub(crate) fn owned_u64(atomic: &mut AtomicU64) -> u64 {
+        *atomic.get_mut()
+    }
 }
 
 #[cfg(all(test, loom))]
@@ -52,11 +58,16 @@ mod types {
     pub(crate) use loom::cell::UnsafeCell;
     pub(crate) use loom::hint::spin_loop;
     pub(crate) use loom::sync::Arc;
-    pub(crate) use loom::sync::atomic::{AtomicUsize, Ordering};
+    pub(crate) use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     pub(crate) use loom::thread::{Thread, current, park};
 
     /// The value of an atomic that no other thread can reach any more.
     pub(crate) fn owned(atomic: &mut AtomicUsize) -> usize {
+        atomic.with_mut(|value| *value)
+    }
+
+    /// The value of a 64-bit atomic that no other thread can reach any more.
+    pub(crate) fn owned_u64(atomic: &mut AtomicU64) -> u64 {
         atomic.with_mut(|value| *value)
     }
 }
