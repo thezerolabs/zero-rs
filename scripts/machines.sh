@@ -700,6 +700,12 @@ do_case() {
     report "$dc_name" "$dc_round" "$dc_build" "idle (this machine has no part in the case)" -
     return
   fi
+  # A build with no node command is older than the output this script reads: none of its cases is
+  # run, since each would read as failed, and some of its options (batches) are ignored.
+  if ! has_tool "$dc_build" node; then
+    report "$dc_name" "$dc_round" "$dc_build" "skipped: this build is older than the output this script reads (it has no node command)" -
+    return
+  fi
   if [ -n "$dc_tool" ] && ! has_tool "$dc_build" "$dc_tool"; then
     report "$dc_name" "$dc_round" "$dc_build" "skipped: this build has no $dc_tool command (the slot is kept, so that the machines stay in step)" -
     return
