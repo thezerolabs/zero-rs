@@ -1841,15 +1841,22 @@ impl Replica {
                 Status::Recovering | Status::Stopped => return false,
             }
         }
+        self.heard_at(now);
+        true
+    }
+
+    /// It heard from the primary of its view, or took a view up: its wait
+    /// starts again, and a pre-vote under way is dropped, for the answers
+    /// it gathered came while it had not heard.
+    fn heard_at(&mut self, now: Nanos) {
         self.last_heard = now;
         self.asking = None;
-        true
     }
 
     fn become_backup(&mut self, now: Nanos, out: &mut Vec<Output>) {
         self.status = Status::Normal;
         self.patience = self.spread();
-        self.last_heard = now;
+        self.heard_at(now);
         let s = self.new_sync(self.primary_of(self.view), false);
         self.sync = Some(s);
         out.push(Output::Role {
@@ -2052,7 +2059,7 @@ impl Replica {
         self.clear_view_state(out);
         self.counters.view_changes += 1;
         self.deadline = now + self.spread();
-        self.last_heard = now;
+        self.heard_at(now);
         self.write_superblock(out);
         out.push(Output::Role {
             view,
@@ -2158,8 +2165,8 @@ impl Replica {
     }
 
     /// An answer to this replica's pre-vote, counted only in the round it
-    /// answers. With f peers saying yes, the wait still run out and no
-    /// promise in the way, the view is raised.
+    /// answers and while that round lasts. With f peers saying yes, the
+    /// wait still run out and no promise in the way, the view is raised.
     fn on_pre_vote_answer(
         &mut self,
         now: Nanos,
@@ -2168,10 +2175,13 @@ impl Replica {
         yes: bool,
         out: &mut Vec<Output>,
     ) {
+        let round = self.cfg.election_timeout;
         let Some(a) = self.asking.as_mut() else {
             return;
         };
-        if a.nonce != nonce {
+        if a.nonce != nonce || now >= a.since.saturating_add(round) {
+            // Another round's, or one that has run out: a yes is never
+            // counted an election timeout after its round began.
             return;
         }
         if yes {
@@ -2764,7 +2774,7 @@ impl Replica {
             if !normal || self.status != Status::Normal {
                 return;
             }
-            self.last_heard = now;
+            self.heard_at(now);
         }
         let Some(s) = self.sync.as_mut() else {
             return;
