@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{DirStorage, Handle, Origin, Outcome, Runtime};
+use zero_rs_runtime::{DirStorage, Handle, Outcome, Runtime};
 use zr_base::Rng;
-use zr_core::{Lsn, RefusalCode};
+use zr_core::{IdemKey, Lsn};
 use zr_io::{Dir, Doorbell, Faults, File, IoBuf, Pending, SimClock, SimDisk, StdDir, StdOptions};
 use zr_testkit::ledger::{Answer, Balance, Command, Ledger, Query};
 
@@ -201,19 +201,33 @@ fn held_runtime(disk: &SimDisk, hold: &Arc<AtomicBool>) -> Runtime<Ledger> {
         .unwrap()
 }
 
+/// The idempotency key of the partition's first command.
+const FIRST: IdemKey = IdemKey(1);
+
 /// Asks the partition something only its thread can answer, and returns how
-/// long the answer took. It is a query after a position the partition has
-/// not reached, which its thread refuses at once, even while a write is
-/// held. (The partition's counters are no longer asked of its thread: they
-/// are read from what it last published.)
+/// long the answer took. It is the first command again, with its idempotency
+/// key: that command is durable, so the thread answers with its stored reply
+/// at once, even while a write is held. (The partition's counters are no
+/// longer asked of its thread: they are read from what it last published.
+/// Nor is a position the partition has not reached: its refusal waits for
+/// the write, as an answer does.) An answer that does not come within
+/// `TOO_LONG` fails the test rather than hanging it.
 fn ask(handle: &Handle<Ledger>) -> Duration {
     let start = Instant::now();
     let outcome = handle
-        .query_from(Origin::key("a"), Some(Lsn(u64::MAX)), Query::Balance)
-        .wait();
+        .command_once("a", FIRST, Command::Deposit(1))
+        .wait_timeout(TOO_LONG)
+        .unwrap_or_else(|_| panic!("no answer within {TOO_LONG:?}"));
     let took = start.elapsed();
     assert!(
-        matches!(&outcome, Outcome::Refused(refusal) if refusal.code == RefusalCode::BadMessage),
+        matches!(
+            &outcome,
+            Outcome::Accepted {
+                reply: Balance(1),
+                duplicate: true,
+                ..
+            }
+        ),
         "{outcome:?}"
     );
     took
@@ -229,7 +243,7 @@ fn a_partition_asleep_in_its_log_is_woken_by_every_request() {
     let hold = Arc::new(AtomicBool::new(false));
     let runtime = held_runtime(&disk, &hold);
     let handle = runtime.handle();
-    accepted(handle.command("a", Command::Deposit(1)).wait());
+    accepted(handle.command_once("a", FIRST, Command::Deposit(1)).wait());
     // From here on the log's write never ends, and the partition's thread,
     // with nothing else to do, sleeps in its log.
     hold.store(true, Ordering::SeqCst);
