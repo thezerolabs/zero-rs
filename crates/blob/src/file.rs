@@ -274,6 +274,21 @@ pub struct BlobConfig {
     /// file are found when the blob is read instead (DX20006). The store
     /// in memory keeps no files and takes no notice of it.
     pub read_back: bool,
+    /// Under tenant keying, the most blobs one tenant may have staged at
+    /// once, besides [`BlobConfig::max_staged`] for every tenant together.
+    /// Default `None`: no limit for one tenant but that one. At least 1
+    /// when set. See Staging in [`crate::file`].
+    pub max_staged_per_tenant: Option<usize>,
+    /// Under tenant keying, the most bytes of content one tenant may have
+    /// staged at once, besides [`BlobConfig::max_staged_bytes`] for every
+    /// tenant together. Default `None`: no limit for one tenant but that
+    /// one.
+    pub max_staged_bytes_per_tenant: Option<u64>,
+    /// Under tenant keying, the most bytes of new blobs that one tenant may
+    /// have kept for good by `finish` since the store was opened. Default
+    /// `None`: no limit. The count starts again from nothing each time the
+    /// store is opened. See Tenants in [`crate::file`].
+    pub max_added_bytes_per_tenant: Option<u64>,
 }
 
 impl Default for BlobConfig {
@@ -287,6 +302,9 @@ impl Default for BlobConfig {
             max_staged_bytes: 16 << 30,
             verify_on_read: false,
             read_back: true,
+            max_staged_per_tenant: None,
+            max_staged_bytes_per_tenant: None,
+            max_added_bytes_per_tenant: None,
         }
     }
 }
