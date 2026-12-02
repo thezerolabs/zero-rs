@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="Generic" package="generic/3.5" tests="2" failures="0" skipped="0">
+    <testcase classname="generic/3.5" name="Sends a SETTINGS frame" time="0.01"></testcase>
+    <testcase classname="generic/3.5" name="Sends a SETTINGS frame with ACK" time="0.01"></testcase>
+  </testsuite>
+  <testsuite name="HTTP/2" package="http2/3.5" tests="2" failures="0" skipped="0">
+    <testcase classname="http2/3.5" name="Sends client connection preface" time="0.01"></testcase>
+    <testcase classname="http2/3.5" name="Sends invalid connection preface" time="0.01"></testcase>
+  </testsuite>
+  <testsuite name="HTTP/2" package="http2/6.9.2" tests="1" failures="0" skipped="1">
+    <testcase classname="http2/6.9.2" name="Sends a SETTINGS_INITIAL_WINDOW_SIZE settings with an exceeded maximum window size value" time="0"><skipped></skipped></testcase>
+  </testsuite>
+</testsuites>

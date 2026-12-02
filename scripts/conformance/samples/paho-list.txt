@@ -1,0 +1,4 @@
+# a hand-written list for the self-test
+test_basic|publishes to a topic that is not bound
+test_retained_message|a list entry that passes in the sample
+test_will_message|a will is refused

@@ -1,0 +1,6 @@
+{"zero-rs": {
+  "2.1": {"behavior": "OK", "behaviorClose": "OK", "remoteCloseCode": 1000},
+  "3.1": {"behavior": "FAILED", "behaviorClose": "OK", "remoteCloseCode": 1003},
+  "5.9": {"behavior": "NON-STRICT", "behaviorClose": "INFORMATIONAL", "remoteCloseCode": 1002},
+  "12.1.1": {"behavior": "UNIMPLEMENTED", "behaviorClose": "OK", "remoteCloseCode": null}
+}}

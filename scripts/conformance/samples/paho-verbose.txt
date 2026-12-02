@@ -1,0 +1,16 @@
+test_basic (__main__.Test.test_basic) ... FAIL
+test_keepalive (__main__.Test.test_keepalive) ... ok
+test_retained_message (__main__.Test.test_retained_message) ... ok
+test_unsubscribe (__main__.Test.test_unsubscribe) ... FAIL
+test_will_message (__main__.Test.test_will_message) ... FAIL
+test_dollar_topics (__main__.Test.test_dollar_topics) ... skipped 'not wanted'
+
+======================================================================
+FAIL: test_basic (__main__.Test.test_basic)
+----------------------------------------------------------------------
+AssertionError
+
+----------------------------------------------------------------------
+Ran 6 tests in 3.210s
+
+FAILED (failures=3, skipped=1)

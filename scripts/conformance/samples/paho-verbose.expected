@@ -1,0 +1,6 @@
+expected|1|MQTT 3.1.1: test_basic|publishes to a topic that is not bound
+skipped|1|MQTT 3.1.1: test_dollar_topics|
+fail|1|MQTT 3.1.1: test_retained_message|it is on the list of expected failures and passed
+fail|1|MQTT 3.1.1: test_unsubscribe|FAIL, and it is not on the list of expected failures
+expected|1|MQTT 3.1.1: test_will_message|a will is refused
+pass|1|MQTT 3.1.1: the cases that passed|
