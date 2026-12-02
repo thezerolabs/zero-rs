@@ -73,7 +73,7 @@ fn a_new_sink_begins_its_first_file_with_an_empty_header() {
 }
 
 #[test]
-fn a_record_is_one_line_with_its_five_fields_in_order() {
+fn a_record_is_one_line_with_its_five_fields_in_order_and_its_checksum_last() {
     let records = [
         Rec {
             partition: 3,
