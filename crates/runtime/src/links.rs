@@ -1027,6 +1027,54 @@ mod tests {
     }
 
     #[test]
+    fn one_address_never_holds_all_the_room_for_connections_not_yet_proven() {
+        // With 8 per address and 16 slots kept, as by default, the kept
+        // slots give way first: the room left is always more than one
+        // address may hold, and twice as much where there are slots for it.
+        for (max_inbound, room) in [(9, 9), (20, 16), (24, 16), (25, 16), (64, 48)] {
+            let cfg = LinkConfig {
+                max_inbound,
+                ..LinkConfig::default()
+            };
+            assert_eq!(cfg.unproven_room(), room, "{max_inbound} slots");
+            assert!(room > cfg.max_unproven_per_address, "{max_inbound} slots");
+        }
+        // Where the slots are no more than one address may hold, links are
+        // not made, and the error names the settings.
+        let made = |cfg: LinkConfig| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = listener.local_addr().unwrap();
+            TcpLinks::new(0, listener, vec![at, at], cfg)
+        };
+        for (max_inbound, max_unproven_per_address) in [(8, 8), (2, 8), (0, 8), (1, 0)] {
+            let cfg = LinkConfig {
+                max_inbound,
+                max_unproven_per_address,
+                ..LinkConfig::default()
+            };
+            let Err(e) = made(cfg) else {
+                panic!("{max_inbound} slots and {max_unproven_per_address} per address were taken");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
+            let said = e.to_string();
+            assert!(
+                said.contains("max_inbound") && said.contains("max_unproven_per_address"),
+                "{said}"
+            );
+        }
+        // One more slot than an address may hold is enough; 0 per address
+        // is taken as 1.
+        for (max_inbound, max_unproven_per_address) in [(9, 8), (2, 0)] {
+            let cfg = LinkConfig {
+                max_inbound,
+                max_unproven_per_address,
+                ..LinkConfig::default()
+            };
+            assert!(made(cfg).is_ok(), "{max_inbound} slots");
+        }
+    }
+
+    #[test]
     fn an_ipv4_address_written_as_ipv6_is_the_same_address() {
         let at = |s: &str| address(s.parse().unwrap());
         assert_eq!(at("[::ffff:127.0.0.2]:7"), at("127.0.0.2:9"));
