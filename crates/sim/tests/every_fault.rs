@@ -20,8 +20,8 @@
 //! with the named faults and no others, and `ZR_SIM_NOT` turns the named
 //! faults off; all three take the names of the fields
 //! of `Faults`, separated by commas, and four names more: `unpadded` (one
-//! node: the log does not pad its appends), `released` (groups: bits rot
-//! also where logs are released),
+//! node: the log does not pad its appends), `released` (groups: bits rot,
+//! and writes are lost or misplaced, also where logs are released),
 //! `damage_snapshot` (groups: snapshot files of the damaged
 //! replicas are damaged) and `tear_block_everywhere` (groups: every disk
 //! tears by blocks, not only those of the damaged replicas).
@@ -295,31 +295,25 @@ fn group(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// The faults of the disks of the replicas that may be damaged, at most f
-/// of them, on top of the group's: writes torn by blocks of 4 KiB, resizes
-/// that fail, and, where the logs are kept whole (`kept`), bits that rot.
-/// A replica whose disk refuses a call stops and starts again, and the
-/// group goes on without it meanwhile.
+/// of them, on top of the group's: writes torn by blocks of 4 KiB;
+/// resizes, creations, renamings, removals and reads that fail, and a disk
+/// that fills up; and, where the logs are kept whole (`kept`), bits that
+/// rot and writes reported durable that the disk lost or put in another
+/// place. A replica whose disk refuses a call stops and starts again, and
+/// the group goes on without it meanwhile. One whose log shows that its
+/// disk lost or misplaced a write recovers from its peers.
 ///
 /// Out of the default set (DX16023):
 ///
-/// - `create_fail`, `rename_fail`, `remove_fail`, `read_fail` and `full`:
-///   each alone breaks no rule in thousands of seeds, and with the five
-///   together one group of three in 10,000 does not settle: a replica is
-///   left a backup with damaged batches above the head of every other
-///   replica, which no one can repair for it and it does not drop.
 /// - `dir_sync_fail`: a replica whose directory sync failed and whose
 ///   process then starts again with the cache as it was acts on changes to
 ///   the directory that the failed sync left in doubt. A later crash of
 ///   the machine keeps some of them and not others, and the replica finds
 ///   batches that do not follow each other and does not start.
-/// - `released`: where logs are released behind snapshots, nothing rots.
-///   Rot can take a snapshot, and a replica that released its log and
-///   finds no snapshot whole has nothing to start from and does not ask a
-///   peer for one.
-/// - `lost_write` and `misdirected_write`: for that reason, and because a
-///   replica whose disk lost a write it reported durable can find a log
-///   that ends before the commit point its superblock records, or batches
-///   that do not follow each other, and then does not start.
+/// - `released`: where logs are released behind snapshots, nothing rots
+///   and no write is lost or misplaced. Each of these can take a snapshot,
+///   and a replica that released its log and finds no snapshot whole has
+///   nothing to start from and does not ask a peer for one.
 fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
     let kept_or_asked = kept || on("released", false);
     Faults {
@@ -330,41 +324,41 @@ fn faults_of_a_damaged_replica(kept: bool, base: Faults) -> Faults {
         },
         set_len_fail: when("set_len_fail", true, (1, 20)),
         rot: when("rot", kept_or_asked, (1, 2000)),
-        lost_write: when("lost_write", false, (1, 300)),
-        misdirected_write: when("misdirected_write", false, (1, 300)),
-        create_fail: when("create_fail", false, (1, 200)),
-        rename_fail: when("rename_fail", false, (1, 100)),
-        remove_fail: when("remove_fail", false, (1, 200)),
-        read_fail: when("read_fail", false, (1, 400)),
-        full: when("full", false, (1, 2000)),
+        lost_write: when("lost_write", kept_or_asked, (1, 300)),
+        misdirected_write: when("misdirected_write", kept_or_asked, (1, 300)),
+        create_fail: when("create_fail", true, (1, 200)),
+        rename_fail: when("rename_fail", true, (1, 100)),
+        remove_fail: when("remove_fail", true, (1, 200)),
+        read_fail: when("read_fail", true, (1, 400)),
+        full: when("full", true, (1, 2000)),
         dir_sync_fail: when("dir_sync_fail", false, (1, 200)),
         ..base
     }
 }
 
-/// One kind of call more that the disk of a damaged replica refuses, a
-/// different kind on each seed: creations, renamings, removals, reads, or
-/// the disk fills up.
+/// One kind of call that the disk of a damaged replica refuses twice as
+/// often as the others, a different kind on each seed: creations,
+/// renamings, removals, reads, or the disk fills up.
 fn refusing_one_kind_more(seed: u64, base: Faults) -> Faults {
     match seed % 5 {
         0 => Faults {
-            create_fail: (1, 200),
+            create_fail: (1, 100),
             ..base
         },
         1 => Faults {
-            rename_fail: (1, 100),
+            rename_fail: (1, 50),
             ..base
         },
         2 => Faults {
-            remove_fail: (1, 200),
+            remove_fail: (1, 100),
             ..base
         },
         3 => Faults {
-            read_fail: (1, 400),
+            read_fail: (1, 200),
             ..base
         },
         _ => Faults {
-            full: (1, 2000),
+            full: (1, 1000),
             ..base
         },
     }
@@ -471,12 +465,12 @@ fn a_group_of_five_keeps_every_rule_while_disks_tear_and_some_rot_and_refuse_cal
     groups(5, 35_000_000, SEEDS_OF_FIVE, false);
 }
 
-/// Groups of three again, and on each seed the disks of the damaged
-/// replicas refuse one kind of call more: creations, renamings, removals,
-/// reads, or the disk fills up. One kind at a time breaks no rule; the
-/// five together are out of the default set, as said above. A replica
-/// whose disk refuses a call to what stands beside its log has to stop and
-/// start again with no rule broken (DX16024), and some here do.
+/// Groups of three again, over more seeds, and on each seed the disks of
+/// the damaged replicas refuse one kind of call twice as often as the
+/// others: creations, renamings, removals, reads, or the disk fills up.
+/// `ZR_SIM_NOT` with the five names refuses one kind alone on each seed. A
+/// replica whose disk refuses a call to what stands beside its log has to
+/// stop and start again with no rule broken (DX16024), and some here do.
 #[test]
 fn groups_of_three_keep_every_rule_when_a_disk_refuses_one_kind_of_call_more() {
     groups(3, 33_000_000, SEEDS_OF_ONE_KIND_MORE, true);
