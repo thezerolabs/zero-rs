@@ -1,0 +1,525 @@
+# The native protocol
+
+This is the specification of the native protocol of zero-rs, version 2: the
+binary protocol a client speaks to a server's native listener, its TLS
+listener under the protocol identifier `zr1`, or its QUIC listener. It is
+written to build a client from. Where this document and the code disagree,
+the code in `crates/wire` and `crates/gateway/src/codec.rs` is what runs, and
+the disagreement is a bug in one of them.
+
+The Rust crates `zero-rs-wire` (the protocol with no I/O) and
+`zero-rs-client` (a blocking client) implement it.
+
+## 1. Conventions
+
+* All integers of fixed size are unsigned and little-endian: `u8`, `u16`,
+  `u32`, `u64`, `u128`.
+* `var` is an unsigned LEB128 integer of at most 64 bits: seven bits to a
+  byte, the lowest first, the top bit set on every byte but the last, at
+  most ten bytes. A sender writes the shortest form. A receiver also takes
+  longer forms of the same number, and ignores the bits of a tenth byte
+  that do not fit 64 bits.
+* `bytes` is a `var` length, then that many bytes.
+* `position` is a `u32` partition number, then a `u64` log sequence number:
+  12 bytes. It names a place in a partition's log.
+* Lengths of frames are given as the value of the frame's length field,
+  which counts the type byte and the body (section 3).
+
+## 2. Transports
+
+The protocol runs on one reliable, ordered stream of bytes in each
+direction:
+
+* **TCP**, on a native listener. Everything travels in clear.
+* **TLS** over TCP, on a TLS listener, with the application protocol
+  `zr1` negotiated by ALPN. A TLS listener that serves HTTPS as well picks
+  the protocol by ALPN.
+* **QUIC**, with the application protocol `zr1`. The protocol runs on the
+  first bidirectional stream the client opens, stream 0. Any other stream
+  the client opens is refused: the server stops it, and resets it if it is
+  bidirectional, both with the application error code 2. When the server
+  gives a connection up (section 9) it closes it with the application error
+  code 1.
+
+Under TLS 1.3 and QUIC a server may take a client's first bytes as early
+data. The server marks every message that arrives that way, and refuses one
+that is not safe to repeat with `TooEarly` (section 7.4).
+
+## 3. Frames
+
+After the preface (section 4), each direction is a sequence of frames:
+
+```text
+frame:
+  u32  length   the number of bytes that follow this field: 1 or more
+  u8   type
+  ...  body     length - 1 bytes
+```
+
+A frame's type says which body follows and how long the frame may be. The
+two directions have frame types of their own; a number may mean one thing
+to the server and another to the client.
+
+### 3.1 Two classes of type
+
+* Types `0x01` to `0x7F` must be understood. A receiver that gets one it
+  does not know ends the connection (section 9).
+* Types `0x80` to `0xFF` may be skipped. A receiver that gets one it does
+  not know discards it and goes on, as long as its length is within the
+  receiver's frame limit for a `MESSAGE` (section 8). No such type is
+  defined yet. A sender sends one only on a connection whose version is 2
+  or more (section 4.3), since a receiver of version 1 ends the connection
+  on any type it does not know.
+* Type `0x00` is never used.
+
+### 3.2 Frames a client sends
+
+| Type | Name | Body | Largest length |
+|---|---|---|---|
+| 1 | `MESSAGE` | a message (section 5) | the server's `max_frame` |
+| 2 | `STORE_BLOB` | `u64` request id, `u16` length of the credential, the credential, then the blob's content to the end of the body | the server's `max_blob_frame` |
+| 3 | `LOAD_BLOB` | `u64` request id, 32 bytes of the blob's hash, `u64` length of the blob, `u16` length of the credential, the credential. The body is exactly that long: 50 bytes and the credential | 51 + the credential, at most 65,586 |
+| 4 | `PING` | 0 to 16 bytes of the client's choosing; as the first frame, the client's hello (section 4) | 17 |
+| 6 | `MESSAGE_BATCH` | `u16` count of messages, `u16` length of the shared credential, the shared credential, then for each message an entry: `var` length and the message (section 5). Nothing follows the last entry | the server's `max_batch_frame` |
+
+Type 5 and type 7 are not used in this direction, and a server ends the
+connection on them.
+
+### 3.3 Frames a server sends
+
+| Type | Name | Body | Largest length |
+|---|---|---|---|
+| 1 | `OUTBOUND` | a reply or a push (section 6) | see section 8.2 |
+| 4 | `PONG` | the body of the `PING` it answers | 17 |
+| 5 | `GOAWAY` | `u8` refusal code (section 6.2), then 0 to 1024 bytes of UTF-8 text for a person | 1026 |
+| 7 | `OUTBOUND_BATCH` | `u16` count, then for each reply or push an entry: `var` length and the reply or push as `OUTBOUND` carries it. Nothing follows the last entry | 65,536 (section 8.2) |
+| 8 | `HELLO` | the server's hello (section 4.2) | 1025 |
+
+A batch frame of either direction carries 1 to `max_batch` entries, and each
+entry is 1 byte or longer and no longer than the body of the frame its
+content would otherwise travel in: a `MESSAGE` for a `MESSAGE_BATCH`, an
+`OUTBOUND` for an `OUTBOUND_BATCH`. A batch whose layout breaks these rules
+is a protocol error, and none of it is taken.
+
+## 4. The start of a connection
+
+```text
+client                                        server
+  "ZRW1"                          ------>
+  PING (the client's hello)       ------>
+  requests, pings                 ------>
+                                  <------     HELLO, or PONG from a server of version 1
+                                  <------     OUTBOUND, PONG, OUTBOUND_BATCH ...
+```
+
+1. The client sends the four bytes `ZRW1`, the preface. The server sends
+   nothing before it has the whole preface. If anything else arrives first,
+   or the preface is not complete within the server's preface timeout (5
+   seconds unless set otherwise), the server closes the connection without
+   a word.
+2. A client of version 2 sends its hello as its first frame. A client that
+   sends no hello speaks version 1, the protocol of zero-rs 0.2, and is sent
+   nothing version 1 does not have (section 4.4).
+3. The client may send requests at once, without waiting for the answer to
+   its hello, but it sends a `MESSAGE_BATCH` only once the server has named
+   `CAP_BATCHES` (section 4.3), and it holds what it sends to the limits it
+   knows (section 8.1).
+4. A server of version 2 answers the hello with a `HELLO`, the first frame
+   it sends. A server of version 1 answers it with a `PONG` that carries the
+   hello's body, as it answers any ping; the connection then speaks
+   version 1. A server that is closing may send a `GOAWAY` in place of
+   either, which ends the connection.
+
+### 4.1 The client's hello
+
+The body of the first `PING` after the preface, 13 to 16 bytes:
+
+```text
+  4 bytes  "ZRHI"
+  u8       version: the highest the client speaks, 2 for this version
+  u32      capabilities: section 4.3
+  u32      the largest frame the client takes, as a length field's value
+  ...      0 to 3 bytes for a later version; a server ignores them
+```
+
+A `PING` whose body is shorter, does not start with `ZRHI`, or names version
+0 is an ordinary ping. So is any `PING` after the first frame, whatever its
+body: the server answers it with a `PONG`.
+
+### 4.2 The server's hello
+
+The body of a `HELLO`, at most 1024 bytes:
+
+```text
+  u8      version: the highest the server speaks, 2 or more
+  u32     capabilities: section 4.3
+  fields, to the end of the body, each:
+    var     id
+    var     length of the value
+    ...     the value
+```
+
+The fields are the server's limits, each a `var` that fills its value
+exactly. A field the server does not send has no announced value. A client
+skips a field whose id it does not know; a field cut short, or a known
+field whose value is not one `var`, is a protocol error.
+
+| Id | Name | What it limits |
+|---|---|---|
+| 1 | `max_frame` | the longest `MESSAGE` the server takes |
+| 2 | `max_blob_frame` | the longest `STORE_BLOB` the server takes |
+| 3 | `max_batch_frame` | the longest `MESSAGE_BATCH` the server takes |
+| 4 | `max_batch` | the most messages in a `MESSAGE_BATCH` |
+| 5 | `max_in_flight` | the most requests the server works on at once for the connection (section 8.3) |
+| 6 | `max_subscriptions` | the most subscriptions the connection may have |
+| 7 | | kept for the largest payload of a message; not sent yet |
+
+A server of this version sends fields 1 to 6.
+
+### 4.3 Version and capabilities
+
+Each side speaks the lower of the two versions: the client the lower of its
+own and the server's hello, the server the lower of its own and the client's
+hello. With no hello, or with an echo for an answer, the version is 1.
+
+A capability is a bit. It is in use on a connection only when both hellos
+name it. Bits a side does not know are ignored.
+
+| Bit | Name | When it is in use |
+|---|---|---|
+| 0 (value 1) | `CAP_BATCHES` | The server takes `MESSAGE_BATCH` frames, and gathers what it sends into `OUTBOUND_BATCH` frames of at most 65,536 bytes and 4096 entries. A client names it only if it takes frames that large. |
+| 1 (value 2) | `CAP_NOT_LEADER` | The client reads the refusal code 13, `NotLeader`, and its hint (section 6.2). |
+
+### 4.4 A client and a server of different versions
+
+* **A client of version 1 at a server of version 2.** It sends no hello. The
+  server sends it no `HELLO`, no `OUTBOUND_BATCH` until it has sent a
+  `MESSAGE_BATCH` itself, no refusal code it cannot read (`NotLeader`
+  becomes `Stopped`, section 6.2), no reply of a tag it cannot read, and no
+  `OUTBOUND` longer than 16 MiB and 65,599 bytes, the most a client of
+  zero-rs 0.2 takes. A reply that would need a longer frame is replaced by
+  a refusal with the code `TooLarge`.
+* **A client of version 2 at a server of version 1.** The server echoes the
+  hello in a `PONG`. The client then sends no `MESSAGE_BATCH`, since that
+  server does not know the type and ends the connection on it, and holds
+  its requests to what zero-rs 0.2 took by default: a `MESSAGE` of at most
+  1 MiB and 64 bytes and a `STORE_BLOB` of at most 16 MiB and 65,599
+  bytes.
+* Until 1.0 a server also takes two signs from a client of version 1 that
+  came before the hello: a `PING` whose body is `zr1 reads 13`, at any
+  point, says the client reads `NotLeader`, and a `MESSAGE_BATCH` turns on
+  gathered replies for the rest of the connection. They will be removed at
+  1.0.
+
+## 5. Messages
+
+The body of a `MESSAGE`, and each entry of a `MESSAGE_BATCH`:
+
+```text
+  u8        kind
+  u8        flags
+  var       request id
+  u128      idempotency key          if flag bit 0
+  position  "after"                  if flag bit 1
+  bytes     name, which is UTF-8
+  bytes     key
+  bytes     credential
+  bytes     payload
+  ...       what flag bits 4 to 7 bring, to the end of the body
+```
+
+| Kind | Name | What it asks | Its answer (section 6) |
+|---|---|---|---|
+| 1 | command | to change state: the outcome is written to the log before it is answered | `Accepted`, `Rejected` or `Refused` |
+| 2 | query | to read state: nothing is written | `Answer` or `Refused` |
+| 3 | signal | to pass something to the subscribers of the key, in order with the key's commands; never written | `Signalled` or `Refused` |
+| 4 | subscribe | to receive what is published for the key (section 7.3) | `Subscribed`, then pushes; or `Refused` |
+| 5 | unsubscribe | to end the subscription whose request id it carries; its key is the subscription's | `Unsubscribed` or `Refused` |
+
+The name says which handler of the application the message is for, and the
+key which entity, which decides the partition it goes to. The credential is
+what the server's checks see; an empty one is no credential. In a
+`MESSAGE_BATCH` a message with an empty credential is sent with the shared
+credential of the batch. The payload is the application's.
+
+The flags:
+
+| Bit | Meaning |
+|---|---|
+| 0 | An idempotency key follows (section 7.4). |
+| 1 | An "after" position follows: a subscribe receives what was published for its key after that position (section 7.3). |
+| 2, 3 | Not defined. They must be understood. |
+| 4 to 7 | Not defined. They may be skipped, with what they bring after the payload. |
+
+Bytes after the payload are allowed only when one of bits 4 to 7 is set.
+
+A message of a kind, or with a flag bit 2 or 3, that the server does not
+know is refused alone with `BadMessage`, in a `MESSAGE` or in a batch, as
+long as its request id can be read. Any other message that cannot be read,
+in either kind of frame, is a protocol error.
+
+The fields of a message that say who sent it and whether it arrived as
+early data are never on the wire: the server sets them.
+
+## 6. Replies and pushes
+
+The body of an `OUTBOUND`, and each entry of an `OUTBOUND_BATCH`:
+
+```text
+  u8    tag
+  var   request id
+  ...   by tag, below
+```
+
+| Tag | Name | Fields after the request id | Answers |
+|---|---|---|---|
+| 1 | `Accepted` | `position`, `bytes` body | a command that was carried out, at that position of the log |
+| 2 | `Rejected` | `bytes` body | a command the application turned down; nothing was written |
+| 3 | `Answer` | `position`, `bytes` body | a query, as of that position |
+| 4 | `Signalled` | none | a signal |
+| 5 | `Subscribed` | `position` | a subscribe: the subscription starts after that position |
+| 6 | `Unsubscribed` | none | an unsubscribe |
+| 7 | `Push` | `bytes` topic, `position`, `bytes` body | nothing: something published for a subscription, at that position |
+| 8 | `Lagged` | `bytes` topic, `position` | nothing: the server ended the subscription because the client fell behind; the client reads the state at or after the position, then subscribes again |
+| 9 | `Refused` | `u8` code, `u32` milliseconds to wait before trying again (0 for no hint), `bytes` detail (UTF-8 text for a person), then fields of the code | any request |
+| 10 | `BlobStored` | 32 bytes hash, `u64` length | a blob to store |
+| 11 | `Blob` | 32 bytes hash, `u64` length, `bytes` content | a blob to load |
+
+Nothing follows the fields of a tag, except after a refusal code the reader
+does not know (section 6.2).
+
+A reply of a tag the client does not know, whose request id can be read, is
+taken as a refusal with the code `Unknown` for that request: the server did
+something with the request, and the client cannot tell what. A server sends
+a tag above 11 only to a client that has said it reads it; this version
+defines no such tag.
+
+### 6.1 Blob names
+
+A blob is named by the SHA-256 of its content and its length. A server that
+keeps tenants' blobs apart puts a name derived from the SHA-256 with a key
+of the tenant's in place of the hash. A client loads a blob by the name the
+server gave it.
+
+### 6.2 Refusal codes
+
+| Code | Name | Meaning | May a command it answers have been carried out? |
+|---|---|---|---|
+| 1 | `Overloaded` | a queue was full; try again after the hint | no |
+| 2 | `Stopped` | the partition has stopped, or, for a client that does not read code 13, the replica is not the primary; the detail names the primary when it is known | yes: the outcome is not known |
+| 3 | `Unauthorized` | no valid credential | no |
+| 4 | `Forbidden` | the caller may not do this | no |
+| 5 | `TooLarge` | over a limit (section 8) | no |
+| 6 | `BadMessage` | the message cannot be taken as it is | no |
+| 7 | `TooEarly` | it arrived as early data and is not safe to repeat; send it again after the handshake | no |
+| 8 | `RateLimited` | the caller is over a rate limit, or the connection has as many subscriptions as it may | no |
+| 9 | `NotFound` | the thing named does not exist | no |
+| 10 | `Unsupported` | not supported here | no |
+| 11 | `ShuttingDown` | the server is shutting down | yes, for a command that was already on its way to the log |
+| 12 | `Internal` | a fault inside the server, such as a handler that panicked | yes: the outcome is not known |
+| 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
+
+A client takes a code it does not know as `Unknown` and skips the rest of
+the reply, so that a later code may carry fields of its own. Code 0 is
+never a code. A server sends code 13 only to a client that named
+`CAP_NOT_LEADER` or sent the ping of section 4.4, and code 2 to any other,
+since a client of zero-rs 0.2 fails on a code it does not know. A code
+above 13 will likewise go only to a client that has said it reads it.
+
+Where the outcome is not known, a command with an idempotency key can be
+sent again, to the primary where one is named, to learn it (section 7.4).
+
+## 7. Requests
+
+### 7.1 Request ids
+
+Every `MESSAGE`, `STORE_BLOB` and `LOAD_BLOB` is a request and carries a
+request id that the client chooses, from 0 to 2^64 - 1: a `var` in a
+message, a `u64` in a blob frame. The answer to a request carries the same
+id. A client may send any number of requests without waiting, and the
+answers come back as they are ready, in any order.
+
+* An id must be unique among the client's open requests and
+  subscriptions. Two requests that share an id and are not subscriptions
+  are not told apart by the server, nor are their answers.
+* An unsubscribe is the one message that reuses an id: it carries the id
+  of the subscription it ends. Any other request under the id of a
+  subscription that has not ended is refused with `BadMessage` under that
+  id, from the subscribe on, answered or not.
+* The id of a subscribe must be greater than the id of every request the
+  client has sent before it on the connection: requests of every kind,
+  blobs among them, answered or not, taken or refused. A subscribe under
+  any other id is refused with `BadMessage`. So an id names at most one
+  subscription for as long as the connection lasts, and nothing sent
+  before a subscribe can be answered under its id. A client that numbers
+  its requests upward keeps the rule without knowing it.
+
+### 7.2 Pings
+
+A `PING` is answered by a `PONG` with the same body, in order with the
+replies to the requests sent before it: a client that has its pong has
+every answer the server had queued before the ping. A server answers pings
+while it works on requests, but not while it has stopped reading the
+connection (section 8.3).
+
+### 7.3 Subscriptions
+
+A subscribe is answered with `Subscribed`, which gives the position the
+subscription starts after. Pushes with the same id follow, in log order,
+until a final reply for that id: `Unsubscribed`, `Lagged` or `Refused`.
+
+* `Unsubscribed` answers the client's unsubscribe.
+* `Lagged` and `Refused` come when the server ends the subscription itself,
+  and answer no request: the client was too slow for it, or the partition
+  stopped, stepped down or is shutting down.
+* A `Refused` that answers an unsubscribe ends the subscription too: the
+  server refuses an unsubscribe it has taken only when it holds the
+  subscription no longer.
+* If the server ends a subscription while the client's unsubscribe for it
+  is on its way, the client is sent one final reply for the id, the answer
+  to the unsubscribe. A client that has sent an unsubscribe and is sent
+  `Lagged` for the subscription is still sent the answer to the
+  unsubscribe after it.
+
+A subscribe with an "after" position receives first what was published for
+its key after that position, read from the server's log, then the live
+pushes, each once and in order. A client that lost its connection
+subscribes again after the position of the last push it had, and misses
+nothing. If the log no longer holds what came after that position, the
+subscription ends at once with `Lagged`; the client reads the state again
+and subscribes from its position.
+
+### 7.4 Idempotency keys and what may be sent again
+
+A command with an idempotency key is carried out at most once for that key
+and its routing key while the server remembers the key: a server that has
+carried out a command with the same key answers as it did then, without
+carrying it out again. The rules of how long keys are remembered, and
+across which restarts and changes of primary, are those of
+`docs/GUARANTEES.md`, "Idempotency".
+
+So a client may send again, after a lost connection or an answer whose
+outcome is not known: a query, a signal it does not mind repeating, a
+subscribe (with its "after" position), and a command with an idempotency
+key. A command without one, sent again, may be carried out twice. A message
+that is not safe to repeat is refused with `TooEarly` when it arrives as
+early data.
+
+### 7.5 Blobs
+
+A blob request carries a credential as a message does, and the server's
+checks see it as a command named `zr.blob.store` or a query named
+`zr.blob.load`. A blob is stored whole or not at all, and is never stored
+from early data.
+
+## 8. Limits
+
+### 8.1 What a client sends
+
+The server's frame limits, with their defaults:
+
+| Setting | Default | Limits |
+|---|---|---|
+| `max_frame` | 1,064,960 (1 MiB + 16 KiB) | a `MESSAGE`, each entry of a `MESSAGE_BATCH` (its body), and a frame of a skippable type |
+| `max_blob_frame` | 67,174,463 (64 MiB + 65,599) | a `STORE_BLOB` |
+| `max_batch_frame` | 4,194,368 (4 MiB + 64) | a `MESSAGE_BATCH` |
+| `max_batch` | 4096 | the messages of a `MESSAGE_BATCH`, 1 to 65,535 |
+
+No frame limit is below 1024. The server's gateway also limits each part of
+a message: by default a name of 256 bytes, a key of 1024, a credential of
+8 KiB, a payload of 1 MiB and a blob of 64 MiB. A part over its limit is
+refused with `TooLarge`. A server refuses to start if its gateway allows a
+message or a blob that does not fit its frames.
+
+A client learns the server's limits from its hello and holds what it sends
+to them. What happens to a frame over its limit:
+
+* A `MESSAGE` or a `STORE_BLOB` over its limit by up to four times it is
+  read and thrown away as it arrives, and its request is refused with
+  `TooLarge`. The connection goes on. Its request id is read from its first
+  12 bytes; if it cannot be, the connection ends.
+* Anything longer, and a `LOAD_BLOB`, `PING` or `MESSAGE_BATCH` over its
+  limit, or a frame of a skippable type over `max_frame`, is a protocol
+  error.
+
+### 8.2 What a server sends
+
+The largest `OUTBOUND` the server sends is the larger of its `max_frame`
+and its `max_blob_frame`, lowered to the largest frame the client takes:
+what the client said in its hello, never taken to be less than 1024, or,
+with no hello, 16 MiB and 65,599 bytes. A reply that would be longer is
+replaced by a refusal with the code `TooLarge`. A push that would be longer
+ends the connection with a `GOAWAY` of the code `TooLarge`, since dropping
+it would leave a gap the client could not see.
+
+An `OUTBOUND_BATCH` is at most 65,536 bytes and 4096 entries, and no more
+than the server's own `max_batch_frame` and `max_batch`, whichever client
+it goes to.
+
+### 8.3 Flow and time
+
+| Setting | Default | What happens at it |
+|---|---|---|
+| `max_in_flight` | 1024 | When this many requests are unanswered, the server stops reading the connection until it has answered one. A client that goes on sending is held back by the transport's flow control. The server looks between frames, so a batch can take the count past it; the gateway still refuses each message past its own limit. |
+| `max_subscriptions` | 1024 | A subscribe beyond it is refused with `RateLimited`. |
+| `max_pending_output` | 4 MiB | While this much output waits for the client to take it, the server reads no further requests. Replies are never dropped. A push that leaves more than this waiting closes the connection without a word: the client is too slow for its subscriptions. |
+| `idle_timeout` | 60 s | A connection with no complete frame from the client for this long is closed without a word. Time during which the client waits for the server, with a request unanswered or output still on its way, does not count. A client with nothing to say sends a `PING`. |
+| `min_rate` | 1024 bytes a second | A frame that has begun to arrive is held to this rate in place of the idle timeout: it may stand still for as long as the idle timeout, and the bytes that arrive buy time only at this rate. One that arrives more slowly is closed without a word. Output that waits for the client is held to the same rate with the write timeout. |
+| `write_timeout` | 30 s | Output that the client does not take for this long, at the rate above, closes the connection without a word. It is also the longest a server waits for a client to take what was queued ahead of a `GOAWAY`. |
+| `preface_timeout` | 5 s | Section 4. |
+
+A server under memory pressure may send a `GOAWAY` with the code
+`Overloaded` and close the connection, or, if it cannot hold even that,
+close it without a word.
+
+## 9. Errors and closing
+
+A protocol error is any of: a frame whose length is zero; a frame of a type
+that must be understood and is not known, in the direction it travels; a
+frame over its limit, beyond what is refused alone (section 8.1); a body
+that cannot be read; a hello field that cannot be read; and a stream that
+ends inside a frame.
+
+* **A server** answers a protocol error with a `GOAWAY` of the code
+  `BadMessage`, whose detail says what was wrong, and reads nothing more.
+* **A client** gives up the connection on a protocol error from the server.
+
+A `GOAWAY` is the last frame a server sends. The frames queued before it are
+sent first, then the `GOAWAY`, then the server ends its side of the stream.
+Requests that were not answered by then get no answer: the outcome of each
+is not known. A server sends one on its own account too: `ShuttingDown`
+when it shuts down, `Overloaded` when it is short of memory, `TooLarge` for
+a push that does not fit a frame.
+
+A server closes a connection without a `GOAWAY` on a bad preface, at the
+preface, idle, minimum-rate and write timeouts, and for a client too slow
+for its pushes (section 8.3). A client cannot tell these from a lost
+connection; for all of them, the outcome of every request it has not had
+an answer to is not known.
+
+A client that has finished ends its side of the stream between frames. The
+server then answers the requests it still holds and ends its own side. A
+client that ends its side inside a frame is sent a `GOAWAY` of the code
+`BadMessage`.
+
+## 10. What a client keeps to
+
+A short list for a client written from this document:
+
+1. Send `ZRW1`, then the hello as the first frame.
+2. Number requests upward from 1, one id each; an unsubscribe carries the
+   id of its subscription.
+3. Until the server's answer to the hello, send no `MESSAGE_BATCH`, and keep
+   to the limits of version 1 (section 4.4) or lower.
+4. Take a `HELLO` or the echo of the hello as the answer; take an `OUTBOUND`
+   or `OUTBOUND_BATCH` entry of a tag you do not know as a refusal whose
+   outcome is not known; skip a frame of a type from `0x80` to `0xFF` you do
+   not know; give up on any other frame you do not know.
+5. Take a refusal code you do not know as one that may pass later, and skip
+   what follows its detail.
+6. Send a `PING` when you have sent nothing for a while, well within the
+   server's idle timeout; a missing `PONG` says the server or the path to
+   it has gone.
+7. After a `GOAWAY`, or a connection lost in any other way, take the outcome
+   of every unanswered request as not known. Send again only what is safe
+   to (section 7.4), and subscribe again after the last position you had.
