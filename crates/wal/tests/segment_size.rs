@@ -209,7 +209,11 @@ fn a_segment_of_format_3_that_holds_only_its_header_is_followed_from_its_positio
 
 #[test]
 fn a_segment_of_an_earlier_format_that_holds_only_its_header_is_followed_from_its_position() {
-    // A log that a build of format 1 or 2 made and wrote nothing to.
+    // A log that a build of format 1 or 2 made and wrote nothing to. Its
+    // first append starts a segment of format 3 whatever the sizes, as any
+    // append after a last segment of an earlier format does (D294): here
+    // the format makes the new segment, and the case of format 3 above
+    // checks the one the size makes.
     for format in [1u8, 2] {
         let (disk, clock) = sim(u64::from(format));
         put(&disk, 1, &header(format, 1, 1, SMALL, 0), SMALL);
