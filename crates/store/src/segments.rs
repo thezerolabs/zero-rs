@@ -18,16 +18,18 @@
 //! [`SegmentStore::step`] makes the one issued durable and issues the next,
 //! so a simulator can let a crash fall between any two. A start runs the
 //! steps its rule asks for through the same code. A write, a sync, a change
-//! of length or a removal that fails is never tried again: the store
-//! reports it and stops, and starting it again reads back what the files
-//! really hold.
+//! of length, a removal or a preparation of a file that fails is never
+//! tried again: the store reports it and stops, and starting it again reads
+//! back what the files really hold.
 //!
 //! * An append is one write of a mark and the frame, then one write of the
 //!   mark that covers the frame, and is answered when that mark is durable.
 //!   A frame that does not fit the rest of its segment goes into the next,
 //!   after a mark that ends the segment. The file of the next segment is
 //!   prepared ahead, so that no file is made and no directory synced on the
-//!   way of an append that finds it ready.
+//!   way of an append that finds it ready. A preparation that failed stops
+//!   the store at the first operation that looks at it: the append that
+//!   needs the file, or a cut that takes it away.
 //! * A cut removes the files above it, highest first, shortens the segment
 //!   it falls in to where the first frame cut away starts, writes a mark
 //!   there, and makes the segment long again with zeros.
@@ -161,8 +163,6 @@ pub struct SegmentCounters {
     pub waited_for_segment: u64,
     /// Files prepared for a next segment.
     pub prepared: u64,
-    /// Preparations that failed and were tried once more.
-    pub retried: u64,
     /// The durable writes appends waited for, all of them together: two
     /// for a batch, and one more for each segment it ended.
     pub append_syncs: u64,
@@ -286,11 +286,12 @@ enum Spare {
     /// None was asked for.
     None,
     /// It is being made.
-    Preparing { seq: u64, retried: bool },
+    Preparing { seq: u64 },
     /// It is there: a whole segment of zeros, durable with its name.
     Ready(u64),
-    /// It could not be made.
-    Failed { seq: u64, retried: bool },
+    /// It could not be made, and is not made again: the next look at it
+    /// stops the store (DX15237).
+    Failed { seq: u64 },
 }
 
 impl Spare {
@@ -298,9 +299,7 @@ impl Spare {
     fn seq(self) -> Option<u64> {
         match self {
             Spare::None => None,
-            Spare::Preparing { seq, .. } | Spare::Ready(seq) | Spare::Failed { seq, .. } => {
-                Some(seq)
-            }
+            Spare::Preparing { seq } | Spare::Ready(seq) | Spare::Failed { seq } => Some(seq),
         }
     }
 }
@@ -319,10 +318,10 @@ enum Io {
     /// A removal, then a sync of the directory.
     Unlink { seq: u64, spare: bool },
     /// The file of segment `seq`, prepared: waited for if it is being
-    /// made, asked for if it is not.
+    /// made, asked for if it is not. A preparation that failed fails it.
     Prepare { seq: u64 },
-    /// Whatever is being prepared has come to an end, one way or the
-    /// other.
+    /// Whatever is being prepared has come to an end. A preparation that
+    /// failed fails it.
     Quiet,
 }
 
@@ -336,6 +335,8 @@ struct Disk {
     spare: Spare,
     /// The preparation under way, while `spare` says there is one.
     preparing: Option<Box<dyn zr_io::Pending>>,
+    /// Why the preparation failed, while `spare` says it did.
+    failure: Option<io::Error>,
     counters: SegmentCounters,
 }
 
@@ -348,26 +349,30 @@ impl Disk {
     }
 
     /// Starts making the file of segment `seq`.
-    fn prepare(&mut self, seq: u64, retried: bool) {
+    fn prepare(&mut self, seq: u64) {
         let handle = self
             .dir
             .begin_prepare(&segment_file(seq), self.shape.segment_bytes());
         self.preparing = Some(handle);
-        self.spare = Spare::Preparing { seq, retried };
+        self.spare = Spare::Preparing { seq };
     }
 
-    /// Makes the file of segment `seq` once more, after a preparation that
-    /// failed: what it left under the name goes first.
-    fn prepare_again(&mut self, seq: u64) -> io::Result<()> {
-        remove_if_present(&*self.dir, &segment_file(seq))?;
-        self.counters.retried += 1;
-        self.prepare(seq, true);
-        Ok(())
+    /// The error a look at a preparation that failed stops the store with.
+    /// Nothing of it is tried again: after a sync that failed, one that
+    /// succeeds proves nothing of what the first left, and the next start,
+    /// which syncs and reads back every file, is the only second try.
+    fn failed(&self, seq: u64) -> io::Error {
+        let why = self.failure.as_ref().map(|e| (e.kind(), e.to_string()));
+        let (kind, why) = why.unwrap_or((io::ErrorKind::Other, String::new()));
+        io::Error::new(
+            kind,
+            format!("the file of segment {seq} could not be prepared: {why}"),
+        )
     }
 
     /// Looks whether the preparation under way has ended.
     fn poll_spare(&mut self) {
-        let Spare::Preparing { seq, retried } = self.spare else {
+        let Spare::Preparing { seq } = self.spare else {
             return;
         };
         let result = match self.preparing.as_mut() {
@@ -381,9 +386,10 @@ impl Disk {
                 self.counters.prepared += 1;
                 self.spare = Spare::Ready(seq);
             }
-            Some(Err(_)) => {
+            Some(Err(e)) => {
                 self.preparing = None;
-                self.spare = Spare::Failed { seq, retried };
+                self.failure = Some(e);
+                self.spare = Spare::Failed { seq };
             }
         }
     }
@@ -438,24 +444,18 @@ impl Disk {
                 self.poll_spare();
                 match self.spare {
                     Spare::Ready(ready) if ready == *seq => Ok(()),
-                    Spare::Preparing { seq: making, .. } if making == *seq => {
+                    Spare::Preparing { seq: making } if making == *seq => {
                         self.counters.waited_for_segment += 1;
                         Ok(())
-                    }
-                    Spare::Failed {
-                        seq: failed,
-                        retried: false,
-                    } if failed == *seq => {
-                        self.counters.waited_for_segment += 1;
-                        self.prepare_again(*seq)
                     }
                     Spare::None => {
                         self.counters.waited_for_segment += 1;
-                        self.prepare(*seq, false);
+                        self.prepare(*seq);
                         Ok(())
                     }
+                    Spare::Failed { seq: failed } => Err(self.failed(failed)),
                     _ => Err(io::Error::other(
-                        "the file prepared is not the next segment's, or could not be made",
+                        "the file prepared is not the next segment's",
                     )),
                 }
             }
@@ -486,22 +486,19 @@ impl Disk {
                 match self.spare {
                     Spare::Ready(ready) if ready == *seq => Ok(true),
                     Spare::Preparing { .. } => Ok(false),
-                    Spare::Failed {
-                        seq: failed,
-                        retried: false,
-                    } if failed == *seq => {
-                        // Once more, and no more than that.
-                        self.prepare_again(*seq)?;
-                        Ok(false)
-                    }
+                    Spare::Failed { seq: failed } => Err(self.failed(failed)),
                     _ => Err(io::Error::other(
-                        "the file of the next segment could not be prepared",
+                        "the file prepared is not the next segment's",
                     )),
                 }
             }
             Io::Quiet => {
                 self.poll_spare();
-                Ok(!matches!(self.spare, Spare::Preparing { .. }))
+                match self.spare {
+                    Spare::Preparing { .. } => Ok(false),
+                    Spare::Failed { seq: failed } => Err(self.failed(failed)),
+                    Spare::None | Spare::Ready(_) => Ok(true),
+                }
             }
         }
     }
@@ -822,6 +819,7 @@ impl SegmentStore {
             files: BTreeMap::new(),
             spare: Spare::None,
             preparing: None,
+            failure: None,
             counters: SegmentCounters::default(),
         };
         // What the rule asks for, as steps.
@@ -1648,7 +1646,7 @@ impl SegmentStore {
                     // waited for.
                     let next = seq.saturating_add(1);
                     self.fresh_from = self.fresh_from.max(next.saturating_add(1));
-                    self.disk.prepare(next, false);
+                    self.disk.prepare(next);
                 }
             }
             After::Repair {
@@ -2606,7 +2604,6 @@ mod tests {
         // Only the first segment was not made ahead.
         assert_eq!(counters.waited_for_segment, 1);
         assert_eq!(counters.prepared, 3);
-        assert_eq!(counters.retried, 0);
         for (k, frame) in frames.iter().enumerate() {
             let first = k as u64 + 1;
             assert_eq!(
