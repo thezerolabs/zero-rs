@@ -43,15 +43,21 @@ fn connect_as(addr: SocketAddr, principal: &str) -> Client {
 }
 
 /// Sends `message` as `principal` on a connection of its own, as the first
-/// request after the opening bytes the client sends, and returns the reply
-/// frame exactly as it was read from the socket.
+/// request after the opening bytes and the hello of a client of this version
+/// that takes no batches, so that the reply is a frame of its own, and
+/// returns the reply frame exactly as it was read from the socket.
 fn reply_frame(addr: SocketAddr, principal: &str, message: Message) -> Vec<u8> {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let mut out = PREFACE.to_vec();
-    frame::put_ping(&mut out, frame::HELLO).unwrap();
+    let hello = frame::ClientHello {
+        version: zr_wire::VERSION,
+        capabilities: frame::CAP_NOT_LEADER,
+        max_frame: 1 << 20,
+    };
+    frame::put_ping(&mut out, &hello.encode()).unwrap();
     frame::put_message(
         &mut out,
         &message.with_credential(principal.to_string()),
@@ -66,7 +72,7 @@ fn reply_frame(addr: SocketAddr, principal: &str, message: Message) -> Vec<u8> {
         let mut body = vec![0u8; len - 1];
         stream.read_exact(&mut body).unwrap();
         match header[4] {
-            frame::PONG => continue,
+            frame::PONG | frame::HELLO => continue,
             frame::OUTBOUND => return [&header[..], &body[..]].concat(),
             other => panic!("expected the reply, got a frame of type {other}"),
         }
