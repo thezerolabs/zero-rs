@@ -44,6 +44,18 @@ pub enum RuntimeError {
     },
     /// A thread could not be started.
     Thread(std::io::Error),
+    /// A partition's thread could not be pinned to the processor the
+    /// settings give it: the processor is not one the process may run on,
+    /// the system refused the pin, or the system cannot pin at all and the
+    /// profile needs it.
+    Pin {
+        /// The partition.
+        partition: PartitionId,
+        /// The processor it was to be pinned to.
+        core: usize,
+        /// Why it could not be.
+        reason: String,
+    },
 }
 
 impl fmt::Display for RuntimeError {
@@ -72,11 +84,37 @@ impl fmt::Display for RuntimeError {
                  now starts at position {first}, so it can never catch up"
             ),
             RuntimeError::Thread(e) => write!(f, "a thread could not be started: {e}"),
+            RuntimeError::Pin {
+                partition,
+                core,
+                reason,
+            } => write!(
+                f,
+                "partition {partition} cannot be pinned to processor {core}: {reason}"
+            ),
         }
     }
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl RuntimeError {
+    /// Why the thread of `partition` could not be started: [`Pin`] if its
+    /// pin failed, [`Thread`] otherwise.
+    ///
+    /// [`Pin`]: RuntimeError::Pin
+    /// [`Thread`]: RuntimeError::Thread
+    pub(crate) fn starting(partition: PartitionId, error: std::io::Error) -> RuntimeError {
+        match zr_io::thread::pin_error(&error) {
+            Some(pin) => RuntimeError::Pin {
+                partition,
+                core: pin.core,
+                reason: pin.reason.clone(),
+            },
+            None => RuntimeError::Thread(error),
+        }
+    }
+}
 
 impl From<StoreError> for RuntimeError {
     fn from(e: StoreError) -> RuntimeError {

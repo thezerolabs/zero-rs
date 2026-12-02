@@ -1,19 +1,24 @@
 //! Where the threads of a runtime run: a partition is pinned to the
 //! processor it is given, and only to one the process may run on, or the
-//! runtime does not start.
+//! runtime does not start. Where nothing can be pinned, it runs unpinned and
+//! says so.
 //!
-//! Linux only, where threads can be pinned. The tests read the process's
-//! threads from `/proc` and pin threads, so they run one at a time, in a
-//! test binary of their own.
-#![cfg(target_os = "linux")]
+//! The tests that pin read the process's threads from `/proc` and pin
+//! threads, so they run on Linux only, one at a time, in a test binary of
+//! their own.
 
+#[cfg(target_os = "linux")]
 use std::sync::{Mutex, MutexGuard};
 
 use zero_rs_runtime::Runtime;
+#[cfg(target_os = "linux")]
+use zero_rs_runtime::RuntimeError;
 use zr_testkit::ledger::Ledger;
 
+#[cfg(target_os = "linux")]
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+#[cfg(target_os = "linux")]
 fn one_at_a_time() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME
         .lock()
@@ -21,6 +26,7 @@ fn one_at_a_time() -> MutexGuard<'static, ()> {
 }
 
 /// A list of processors as `/proc` writes it, such as `0-3,8`.
+#[cfg(target_os = "linux")]
 fn parse_list(text: &str) -> Vec<usize> {
     let mut cores = Vec::new();
     for part in text.trim().split(',').filter(|part| !part.is_empty()) {
@@ -35,6 +41,7 @@ fn parse_list(text: &str) -> Vec<usize> {
 }
 
 /// The processors a thread may run on, from its `status` file.
+#[cfg(target_os = "linux")]
 fn allowed_in(status: &str) -> Vec<usize> {
     let line = status
         .lines()
@@ -44,12 +51,14 @@ fn allowed_in(status: &str) -> Vec<usize> {
 }
 
 /// The processors the calling thread may run on.
+#[cfg(target_os = "linux")]
 fn allowed_here() -> Vec<usize> {
     allowed_in(&std::fs::read_to_string("/proc/thread-self/status").unwrap())
 }
 
 /// The threads of this process named `name`, each with its id and the
 /// processors it may run on.
+#[cfg(target_os = "linux")]
 fn threads_named(name: &str) -> Vec<(u32, Vec<usize>)> {
     let mut found = Vec::new();
     for task in std::fs::read_dir("/proc/self/task").unwrap() {
@@ -71,6 +80,7 @@ fn threads_named(name: &str) -> Vec<(u32, Vec<usize>)> {
     found
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_runtime_pinned_to_a_processor_the_machine_does_not_have_refuses_to_start() {
     let _one = one_at_a_time();
@@ -90,10 +100,23 @@ fn a_runtime_pinned_to_a_processor_the_machine_does_not_have_refuses_to_start() 
         Err(error) => {
             let text = error.to_string();
             assert!(text.contains(&core.to_string()), "{text}");
+            assert!(
+                matches!(
+                    error,
+                    RuntimeError::Pin {
+                        partition: 0,
+                        core: 1000,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
         }
     }
+    assert!(threads_named("zr-part-0").is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_runtime_started_on_a_thread_kept_to_one_processor_pins_no_partition_to_another() {
     let _one = one_at_a_time();
@@ -122,11 +145,76 @@ fn a_runtime_started_on_a_thread_kept_to_one_processor_pins_no_partition_to_anot
                      and processors {partition:?}"
                 ))
             }
-            Err(error) => Ok(error.to_string()),
+            Err(error) => Ok(error),
         }
     })
     .join()
     .unwrap();
-    let text = outcome.unwrap();
+    let error = outcome.unwrap();
+    let text = error.to_string();
     assert!(text.contains(&other.to_string()), "{text}");
+    match error {
+        RuntimeError::Pin {
+            partition: 0,
+            core,
+            reason,
+        } => {
+            assert_eq!(core, other);
+            assert!(reason.contains(&mine.to_string()), "{reason}");
+        }
+        error => panic!("{error:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_runtime_pinned_to_processors_it_may_run_on_runs_each_partition_on_its_own() {
+    let _one = one_at_a_time();
+    let allowed = allowed_here();
+    let Some(first) = allowed
+        .iter()
+        .copied()
+        .find(|core| allowed.contains(&(core + 1)))
+    else {
+        println!("skipped: this needs two processors in a row, and there is {allowed:?}");
+        return;
+    };
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| {
+            cfg.partitions = 2;
+            cfg.pin_from = Some(first);
+        })
+        .start()
+        .unwrap();
+    let placed = [threads_named("zr-part-0"), threads_named("zr-part-1")];
+    let health = runtime.health();
+    runtime.shutdown();
+    assert_eq!(placed[0].len(), 1, "{placed:?}");
+    assert_eq!(placed[0][0].1, vec![first]);
+    assert_eq!(placed[1].len(), 1, "{placed:?}");
+    assert_eq!(placed[1][0].1, vec![first + 1]);
+    assert!(health.refused.is_empty(), "{health:?}");
+    assert!(health.is_ok());
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_runtime_pinned_where_nothing_can_be_pinned_runs_unpinned_and_says_so() {
+    assert!(!zr_io::thread::can_pin());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| {
+            cfg.partitions = 2;
+            cfg.pin_from = Some(0);
+        })
+        .start()
+        .unwrap();
+    let health = runtime.health();
+    runtime.shutdown();
+    assert_eq!(health.refused.len(), 1, "{health:?}");
+    let (setting, why) = &health.refused[0];
+    assert_eq!(*setting, "pin_from");
+    assert!(why.contains("cannot pin"), "{why}");
+    assert!(health.is_ok());
 }

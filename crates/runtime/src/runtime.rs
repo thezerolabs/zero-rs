@@ -216,7 +216,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     pub fn start(self) -> Result<Runtime<A>, RuntimeError> {
         let Builder {
             app,
-            cfg,
+            mut cfg,
             storage,
             mut hooks,
             mut views,
@@ -238,6 +238,19 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.intake_burst == 0 || cfg.max_edges == 0 || cfg.blob_workers == 0 {
             return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
+        // Before anything is opened: a partition pinned where its thread
+        // cannot run refuses the start. Where nothing can be pinned, the
+        // partitions run unpinned and health says so.
+        let allowed = zr_io::thread::allowed_cores();
+        let unpinned = cfg.check_pins(zr_io::thread::can_pin(), allowed.as_ref())?;
+        if unpinned.is_some() {
+            cfg.pin_from = None;
+        }
+        let refused = |runtime: &Runtime<A>| {
+            if let Some(why) = unpinned.clone() {
+                runtime.shared.parts[0].note_refused("pin_from", why);
+            }
+        };
         let Some(storage) = storage else {
             return bad("no storage was given: call dir(), memory() or storage()");
         };
@@ -254,7 +267,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             let Some(clone_hooks) = setup.clone_hooks else {
                 return bad("the hooks were replaced after the group was set: call group() last");
             };
-            return crate::group::start(crate::group::Start {
+            let runtime = crate::group::start(crate::group::Start {
                 app,
                 cfg,
                 storage,
@@ -266,7 +279,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 group: setup.cfg,
                 links: setup.links,
                 threads,
-            });
+            })?;
+            refused(&runtime);
+            return Ok(runtime);
         }
         // Uploads are staged only for an application that says which blobs
         // its facts name, and only in a store that stages. Otherwise every
@@ -455,13 +470,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             links: None,
             down: false,
         };
+        refused(&runtime);
         let thread = RuntimeError::Thread;
         for (partition, (engine, rx)) in engines.into_iter().zip(queues).enumerate() {
             let core = shared.cfg.pin_from.map(|first| first + partition);
             let part = Partition::new(partition as PartitionId, shared.clone(), engine, rx);
             let handle =
                 zr_io::thread::spawn(&format!("zr-part-{partition}"), core, move || part.run())
-                    .map_err(thread)?;
+                    .map_err(|e| RuntimeError::starting(partition as PartitionId, e))?;
             runtime.partitions.push(handle);
         }
         // Every partition has a follower thread, if only to catch
@@ -653,6 +669,16 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         .as_ref()
         .map(|blobs| blobs.failures())
         .unwrap_or_default();
+    let refused = shared
+        .parts
+        .iter()
+        .flat_map(|part| {
+            part.refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+        .collect();
     Health {
         partitions: shared.parts.len() as u32,
         stopped,
@@ -661,6 +687,7 @@ fn health<A: App>(shared: &Shared<A>) -> Health {
         last_missing,
         sweep_error,
         blob_workers,
+        refused,
     }
 }
 
@@ -701,6 +728,15 @@ pub struct Health {
     /// until the process is restarted; the others go on. With none left,
     /// every blob request is refused.
     pub blob_workers: Vec<(usize, String)>,
+    /// The settings the system refused at start, each named as in
+    /// [`RuntimeConfig`] with why: the runtime runs without them. A
+    /// partition pinned with `pin_from` on a system that cannot pin runs
+    /// unpinned, and is listed here.
+    ///
+    /// It does not make the runtime unhealthy: what it runs without is a
+    /// way of running faster, and a setting the runtime cannot run without
+    /// refuses the start instead.
+    pub refused: Vec<(&'static str, String)>,
 }
 
 impl Health {

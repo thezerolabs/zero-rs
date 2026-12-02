@@ -49,6 +49,9 @@ pub(crate) struct PartShared<A: App> {
     /// What reaches the partition from its peers, its disk and its
     /// follower, when it is a replica of a group.
     pub(crate) group: OnceLock<Arc<GroupInbox<A>>>,
+    /// The settings the system refused, each with why, for health. Written
+    /// at start; read by health only.
+    pub(crate) refused: Mutex<Vec<(&'static str, String)>>,
 }
 
 impl<A: App> PartShared<A> {
@@ -65,7 +68,16 @@ impl<A: App> PartShared<A> {
             queue_refused: CachePadded::default(),
             catch_up: CatchUpLink::new(),
             group: OnceLock::new(),
+            refused: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records a setting the system refused, for health.
+    pub(crate) fn note_refused(&self, setting: &'static str, why: String) {
+        self.refused
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((setting, why));
     }
 
     /// The partition's counters, read without asking it.

@@ -432,7 +432,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 steer: steers[index].take(),
                 shared: shared.clone(),
             };
-            let core = shared.config.pin_from.map(|first| first + index);
+            // Where nothing can be pinned, edges run unpinned, as they did.
+            let core = (shared.config.pin_from)
+                .filter(|_| zr_io::thread::can_pin())
+                .map(|first| first + index);
             let all = wakers.clone();
             let thread = zr_io::thread::spawn(&format!("zr-edge-{index}"), core, move || {
                 edge::guarded(parts, all)

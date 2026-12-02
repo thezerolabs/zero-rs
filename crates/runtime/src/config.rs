@@ -3,6 +3,9 @@
 use std::time::Duration;
 
 use zr_engine::EngineConfig;
+use zr_io::thread::{CoreSet, MAX_CORES};
+
+use crate::error::RuntimeError;
 
 /// The settings of a [`Runtime`](crate::Runtime).
 #[derive(Clone, Debug)]
@@ -43,7 +46,15 @@ pub struct RuntimeConfig {
     /// Linux only, and a log writes so only with io_uring (D406).
     pub bell: bool,
     /// Pin partition threads to processor cores, partition `i` to core
-    /// `first + i`. Works on Linux only.
+    /// `first + i`.
+    ///
+    /// The pins are checked: the runtime refuses to start, with
+    /// [`RuntimeError::Pin`], if a partition's processor is not one the
+    /// thread that starts the runtime may run on (a process started under
+    /// `taskset` may pin only within its set), or if the system refuses a
+    /// pin. A system that cannot pin at all (any but Linux) runs the
+    /// partitions unpinned and says so in
+    /// [`Health::refused`](crate::Health::refused).
     pub pin_from: Option<usize>,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group
@@ -115,5 +126,139 @@ impl Default for RuntimeConfig {
             sweep_every: Duration::from_secs(60),
             shutdown_grace: Duration::from_secs(5),
         }
+    }
+}
+
+impl RuntimeConfig {
+    /// Checks the processors the partitions are to be pinned to, before
+    /// anything is opened. Each must be one that `allowed`, the processors
+    /// the thread that starts the runtime may run on (where the system
+    /// says), holds: a partition's thread inherits that set, and cannot be
+    /// pinned outside it.
+    ///
+    /// Where the system cannot pin at all, the partitions run unpinned:
+    /// what is returned then is why, for health.
+    pub(crate) fn check_pins(
+        &self,
+        can_pin: bool,
+        allowed: Option<&CoreSet>,
+    ) -> Result<Option<String>, RuntimeError> {
+        let Some(first) = self.pin_from else {
+            return Ok(None);
+        };
+        if !can_pin {
+            return Ok(Some(format!(
+                "the partitions were not pinned to processors from {first} on: this system \
+                 cannot pin a thread to a processor"
+            )));
+        }
+        for partition in 0..self.partitions {
+            let Some(core) = first
+                .checked_add(partition as usize)
+                .filter(|core| *core < MAX_CORES)
+            else {
+                return Err(RuntimeError::Pin {
+                    partition,
+                    core: first.saturating_add(partition as usize),
+                    reason: format!("processors are numbered below {MAX_CORES}"),
+                });
+            };
+            if let Some(allowed) = allowed
+                && !allowed.contains(core)
+            {
+                return Err(RuntimeError::Pin {
+                    partition,
+                    core,
+                    reason: format!(
+                        "the thread that starts the runtime may run on processors {allowed} \
+                         only, and a partition's thread may run only where it may"
+                    ),
+                });
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pinned(partitions: u32, first: Option<usize>) -> RuntimeConfig {
+        RuntimeConfig {
+            partitions,
+            pin_from: first,
+            ..RuntimeConfig::default()
+        }
+    }
+
+    #[test]
+    fn partitions_that_are_not_pinned_need_nothing_of_the_system() {
+        let none = CoreSet::new();
+        assert_eq!(pinned(4, None).check_pins(false, None).unwrap(), None);
+        assert_eq!(pinned(4, None).check_pins(true, Some(&none)).unwrap(), None);
+    }
+
+    #[test]
+    fn partitions_are_pinned_only_to_processors_the_starting_thread_may_run_on() {
+        let allowed: CoreSet = [2, 3, 4, 5].into_iter().collect();
+        let cfg = pinned(4, Some(2));
+        assert_eq!(cfg.check_pins(true, Some(&allowed)).unwrap(), None);
+        // Where the system does not say, the pin itself is checked later.
+        assert_eq!(cfg.check_pins(true, None).unwrap(), None);
+        match pinned(4, Some(3)).check_pins(true, Some(&allowed)) {
+            Err(RuntimeError::Pin {
+                partition: 3,
+                core: 6,
+                reason,
+            }) => assert!(reason.contains("2-5"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        let error = pinned(1, Some(0)).check_pins(true, Some(&allowed));
+        assert!(matches!(
+            error,
+            Err(RuntimeError::Pin {
+                partition: 0,
+                core: 0,
+                ..
+            })
+        ));
+        assert!(
+            error
+                .unwrap_err()
+                .to_string()
+                .contains("partition 0 cannot be pinned to processor 0")
+        );
+    }
+
+    #[test]
+    fn a_processor_beyond_any_the_system_numbers_is_refused() {
+        let all: CoreSet = (0..MAX_CORES).collect();
+        // The last partition is the one past the end, and with the first
+        // past it, the first.
+        for (first, partition, core) in [
+            (MAX_CORES - 1, 1, MAX_CORES),
+            (usize::MAX - 1, 0, usize::MAX - 1),
+            (usize::MAX, 0, usize::MAX),
+        ] {
+            match pinned(2, Some(first)).check_pins(true, Some(&all)) {
+                Err(RuntimeError::Pin {
+                    partition: refused,
+                    core: at,
+                    reason,
+                }) => {
+                    assert_eq!((refused, at), (partition, core));
+                    assert!(reason.contains("1024"), "{reason}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_system_that_cannot_pin_runs_the_partitions_unpinned_and_says_why() {
+        let why = pinned(2, Some(5)).check_pins(false, None).unwrap().unwrap();
+        assert!(why.contains("cannot pin"), "{why}");
+        assert!(why.contains('5'), "{why}");
     }
 }

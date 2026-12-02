@@ -238,6 +238,7 @@ mod tests {
             last_missing: Vec::new(),
             sweep_error: None,
             blob_workers: Vec::new(),
+            refused: Vec::new(),
         }
     }
 
