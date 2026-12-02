@@ -18,11 +18,13 @@ mod common;
 use common::{each, one_seed, soak_seeds, soak_steps, total};
 use zero_rs_sim::{
     BATCH_AT, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
-    NetFaults, run_cluster,
+    LogStore, NetFaults, SIM_CLUSTER, run_cluster,
 };
 use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
+use zr_store::segments::{SegmentCounters, Shape};
+use zr_wal::LogSecret;
 
 const MS: Nanos = 1_000_000;
 /// How long a group may take to settle in a scenario written by hand.
@@ -1243,4 +1245,102 @@ fn a_cluster_replica_that_lost_the_headers_of_neighbouring_batches_has_each_writ
     each(soak_seeds(75_000_000, SEEDS_OF_FIVE), |seed| {
         run_of_lost_headers(seed, 5)
     });
+}
+
+/// A calm group whose replicas keep their logs in segments of `units`
+/// units of 4096 bytes.
+fn calm_on_segments(seed: u64, replicas: u16, units: u32) -> ClusterConfig {
+    let mut cfg = calm_config(seed, replicas);
+    let shape = Shape::new(4096, units, LogSecret::new(seed), SIM_CLUSTER)
+        .expect("the store takes segments of that size");
+    cfg.store = LogStore::Segments(shape);
+    cfg
+}
+
+#[test]
+fn a_cluster_on_the_segment_store_writes_each_batch_as_a_frame_and_moves_on_to_segments_made_ahead()
+{
+    for replicas in [3u16, 5] {
+        let seed = 60 + u64::from(replicas);
+        // Segments of eight units hold two batches of a unit each, so the
+        // writes fill one segment after another.
+        let mut world = started(calm_on_segments(seed, replicas, 8));
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 30);
+        let log = settle(&mut world);
+        rules_kept(&mut world);
+        let c = world.report().segments;
+        let every = u64::from(replicas) * log.len() as u64;
+        assert!(
+            c.frames >= every,
+            "seed {seed}: {c:?}, for {} batches on each of {replicas} replicas",
+            log.len()
+        );
+        assert!(
+            c.frame_writes > 0 && c.marks_at_head > 0,
+            "seed {seed}: {c:?}"
+        );
+        assert!(c.append_syncs >= 2 * every, "seed {seed}: {c:?}");
+        assert!(c.prepared > 0, "seed {seed}: {c:?}");
+
+        // A group on the store of a file for each batch counts none of it.
+        let mut cfg = calm_config(seed, replicas);
+        cfg.store = LogStore::Batches;
+        let mut world = started(cfg);
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 30);
+        settle(&mut world);
+        assert_eq!(world.report().segments, SegmentCounters::default());
+    }
+}
+
+/// Prints whether a new group keeps its logs in segments, in the
+/// environment the test runs in. The next test runs it in environments of
+/// its own.
+#[test]
+fn prints_the_store_a_new_group_keeps() {
+    let store = ClusterConfig::new(7, 3).store;
+    println!("segments {}", matches!(store, LogStore::Segments(_)));
+}
+
+#[test]
+fn a_new_group_keeps_its_logs_in_the_store_zr_sim_store_names() {
+    let run = |value: Option<&str>| {
+        let exe = std::env::current_exe().expect("a test knows where its program is");
+        let mut command = std::process::Command::new(exe);
+        command.args([
+            "--exact",
+            "prints_the_store_a_new_group_keeps",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        command.env_remove("ZR_SIM_STORE");
+        if let Some(value) = value {
+            command.env("ZR_SIM_STORE", value);
+        }
+        let out = command.output().expect("the test program runs");
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), text)
+    };
+    for (value, segments) in [
+        (None, false),
+        (Some("batches"), false),
+        (Some("segments"), true),
+    ] {
+        let (passed, text) = run(value);
+        assert!(passed, "ZR_SIM_STORE={value:?}:\n{text}");
+        assert!(
+            text.contains(&format!("segments {segments}")),
+            "ZR_SIM_STORE={value:?}:\n{text}"
+        );
+    }
+    for value in ["tape", "", "Segments"] {
+        let (passed, text) = run(Some(value));
+        assert!(!passed, "ZR_SIM_STORE={value:?} was taken:\n{text}");
+        assert!(
+            text.contains("ZR_SIM_STORE"),
+            "ZR_SIM_STORE={value:?} was refused without its name:\n{text}"
+        );
+    }
 }
