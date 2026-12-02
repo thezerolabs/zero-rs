@@ -356,6 +356,12 @@ const SENT_KEPT: usize = 64;
 /// lease has lapsed anyway.
 const SENT_GRAIN: Nanos = 32;
 
+/// The last view a replica can be in. The number after it is the highest a
+/// view's field holds, and a replica in that one could never raise its view
+/// again: so no replica takes it up, none writes it, and a frame or a
+/// superblock that carries it is refused.
+const LAST_VIEW: u64 = u64::MAX - 1;
+
 /// Where the log starts beside a superblock it cannot trust: the number of
 /// the batches the store found that it leaves out, the position before the
 /// first it keeps, and the chain hash there, if it is known.
@@ -674,6 +680,11 @@ impl Replica {
                 if sb.view > sb.voted_view {
                     return Err(BootError("the superblock's log view is after its view"));
                 }
+                if sb.voted_view > LAST_VIEW {
+                    return Err(BootError(
+                        "the superblock's view is one no replica can be in",
+                    ));
+                }
                 let c = sb.commit_lsn.0;
                 if c < base {
                     return Err(BootError(
@@ -717,13 +728,13 @@ impl Replica {
                 // It may have followed a later view than its superblock
                 // says, and promised that view's primary, before it stopped.
                 r.promise_at_start(now);
-                if r.primary_of(r.view) == r.cfg.replica {
-                    // It made no promise in the view it voted in, as that
-                    // view's primary: what it may have promised is to help
-                    // no view after a later one form, and the next view
-                    // cannot form once a later one has (D382).
-                    r.start_view_change(now, r.view + 1, out);
-                } else {
+                // As the primary of the view it voted in it made no promise in
+                // that view: what it may have promised is to help no view
+                // after a later one form, and the next view cannot form once
+                // a later one has (D382). So it hands the view on at once,
+                // unless that view is the last there is.
+                let led = r.primary_of(r.view) == r.cfg.replica;
+                if !(led && r.raise(now, out)) {
                     r.deadline = now + r.spread();
                     out.push(Output::Role {
                         view: r.view,
@@ -796,11 +807,12 @@ impl Replica {
                     if self.snapshot_commit().is_some() {
                         self.try_commit(now, out);
                     }
-                    if self.blocked(now) {
-                        self.start_view_change(now, self.view + 1, out);
-                    } else if self.deserted(now) {
-                        self.counters.step_downs += 1;
-                        self.start_view_change(now, self.view + 1, out);
+                    let blocked = self.blocked(now);
+                    let deserted = !blocked && self.deserted(now);
+                    if (blocked || deserted) && self.raise(now, out) {
+                        if deserted {
+                            self.counters.step_downs += 1;
+                        }
                     } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
@@ -839,6 +851,15 @@ impl Replica {
             || from >= self.cfg.replicas
             || from == self.cfg.replica
         {
+            return;
+        }
+        // No replica is ever in the view after the last, and none has a
+        // log view after its view: a frame that says so was sent by none,
+        // and nothing in it is followed.
+        let beyond = view > LAST_VIEW
+            || matches!(body, Body::DoViewChange { log_view, .. } if log_view > view);
+        if beyond {
+            self.counters.anomalies += 1;
             return;
         }
         match body {
@@ -1996,6 +2017,21 @@ impl Replica {
 
     // ----- View change -----
 
+    /// The view after this one, unless this is the last view there is.
+    fn next_view(&self) -> Option<u64> {
+        self.view.checked_add(1).filter(|&next| next <= LAST_VIEW)
+    }
+
+    /// Starts the change to the next view. Returns whether there is one:
+    /// the last view is never left.
+    fn raise(&mut self, now: Nanos, out: &mut Vec<Output>) -> bool {
+        let Some(next) = self.next_view() else {
+            return false;
+        };
+        self.start_view_change(now, next, out);
+        true
+    }
+
     fn start_view_change(&mut self, now: Nanos, view: u64, out: &mut Vec<Output>) {
         self.view = view;
         self.status = Status::ViewChange;
@@ -2053,9 +2089,13 @@ impl Replica {
     /// timeout starts with no answer counted, so that a yes is never used
     /// long after it was given.
     fn ask(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        let Some(next) = self.next_view() else {
+            // The last view is never left: there is nothing to ask for.
+            return;
+        };
         if self.f == 0 {
             // No peer's word is needed.
-            self.start_view_change(now, self.view + 1, out);
+            self.start_view_change(now, next, out);
             return;
         }
         let nonce = match self.asking {
@@ -2127,7 +2167,7 @@ impl Replica {
         }
         let agreed = a.yes.count_ones() as usize >= self.f;
         if agreed && self.overdue(now) && !self.promised(now) {
-            self.start_view_change(now, self.view + 1, out);
+            self.raise(now, out);
         }
     }
 
@@ -2340,7 +2380,7 @@ impl Replica {
         self.counters.recoveries += 1;
         if self.cfg.replicas == 1 {
             // A group of one has no one to ask and no one to mislead.
-            self.start_view_change(now, self.view + 1, out);
+            self.raise(now, out);
             return;
         }
         self.clear_view_state(out);
