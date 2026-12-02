@@ -2747,10 +2747,19 @@ impl Replica {
         self.append_arrived(now, out);
         self.request_wanted(now, out);
         let window = self.cfg.fetch_window;
+        let base = self.log.base();
+        let base_known = self.log.base_hash().is_some();
         let Some(s) = self.sync.as_mut() else {
             return;
         };
-        if s.asked.is_none() && s.want.len() < window && s.shown < s.goal {
+        // A log that does not know the chain hash at its base follows from
+        // there, and learns it from the source's headers after the base
+        // (D369): it asks for them also where the source's log ends at its
+        // base, as it does once no command comes. Until it knows it, it
+        // takes no view as its log view, and what lies past the source's
+        // head is neither dropped nor taken as the view's.
+        let learn_base = !base_known && s.shown == base;
+        if s.asked.is_none() && s.want.len() < window && (s.shown < s.goal || learn_base) {
             let after = s.shown;
             s.asked = Some((after, now));
             let source = s.source;
