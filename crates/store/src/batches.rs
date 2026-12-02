@@ -894,6 +894,26 @@ mod tests {
     }
 
     #[test]
+    fn a_format_refuses_a_directory_that_holds_batches_and_changes_nothing() {
+        let disk = formatted(4);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, b"kept");
+        drop(store);
+        // The superblock is lost and the batches are not. A format makes a
+        // new replica, whose log is empty: over these files it would make
+        // them its log.
+        let meta = disk.dir(META);
+        meta.remove(SUPERBLOCK_NAME).unwrap();
+        meta.sync().unwrap();
+        let before = disk.dir(LOG).list().unwrap();
+        assert!(!before.is_empty());
+        let refused = BatchStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(disk.dir(LOG).list().unwrap(), before);
+        assert!(!BatchStore::formatted(&*disk.dir(META)).unwrap());
+    }
+
+    #[test]
     fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
         let disk = formatted(3);
         let (mut store, _, _) = boot(&disk);
