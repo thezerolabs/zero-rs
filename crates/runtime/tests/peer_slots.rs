@@ -1,5 +1,5 @@
 //! The connections a node's plain links take from peers: how long one that
-//! has not yet said anything may hold a slot.
+//! has not yet said anything may hold a slot, and how long one that has.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -225,6 +225,33 @@ fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_t
     assert_eq!(
         (stats.refused, stats.refused_per_address),
         (1, 1),
+        "{stats:?}"
+    );
+}
+
+#[test]
+fn a_newer_plain_connection_from_a_replica_replaces_the_older() {
+    let (_la, _ca, lb, cb) = pair(LinkConfig::default());
+    // A connection whose first message names replica 0, then nothing more,
+    // as a connection whose replica went away without a word would...
+    let mut older = TcpStream::connect(lb.local_addr()).unwrap();
+    older.write_all(&frame(&[message(0, 1)])).unwrap();
+    wait_for(|| cb.count() == 1);
+    // ...and replica 0 dials anew while it is still open.
+    let mut newer = TcpStream::connect(lb.local_addr()).unwrap();
+    newer.write_all(&frame(&[message(0, 2)])).unwrap();
+    wait_for(|| cb.count() == 2);
+    // The older is closed and gives its slot back, and is not counted as
+    // refused.
+    closed(&mut older);
+    wait_for(|| lb.stats().inbound == 1);
+    // The newer carries on.
+    newer.write_all(&frame(&[message(0, 3)])).unwrap();
+    wait_for(|| cb.count() == 3);
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.inbound, stats.inbound_unproven, stats.refused),
+        (1, 0, 0),
         "{stats:?}"
     );
 }

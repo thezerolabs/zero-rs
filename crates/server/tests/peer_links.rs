@@ -916,6 +916,48 @@ fn stopping_tls_links_ends_a_setup_whose_bytes_come_one_at_a_time() {
     assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
 }
 
+#[test]
+fn a_newer_connection_that_proves_the_same_replica_replaces_the_older() {
+    let ours = Authority::new("ours");
+    let mut group = Group::new();
+    let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
+    let replica_0 = || client(&ours, Some(ours.issue(&[NAMES[0]])));
+    // Replica 0 proves who it is, then says nothing, as a connection whose
+    // replica went away without a word would...
+    let (said, mut older) = intrude(lb.local_addr(), replica_0(), NAMES[1], 0, &[]);
+    assert_eq!(said, Some(1));
+    wait_for(|| {
+        let stats = lb.stats();
+        (stats.inbound, stats.inbound_unproven) == (1, 0)
+    });
+    // ...and dials anew while it is still open, and is heard.
+    let (said, mut newer) = intrude(
+        lb.local_addr(),
+        replica_0(),
+        NAMES[1],
+        0,
+        &frame(&[message(0, 1)]),
+    );
+    assert_eq!(said, Some(1));
+    wait_for(|| cb.count() == 1);
+    // The older is closed and gives its slot back, and is not counted as
+    // refused.
+    older.sock.set_read_timeout(Some(CLOSE_WITHIN)).unwrap();
+    gone(older.read(&mut [0u8; 1]));
+    wait_for(|| lb.stats().inbound == 1);
+    // The newer carries on.
+    newer.write_all(&frame(&[message(0, 2)])).unwrap();
+    newer.flush().unwrap();
+    wait_for(|| cb.count() == 2);
+    assert_eq!(cb.got().iter().map(view).collect::<Vec<_>>(), vec![1, 2]);
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.inbound, stats.inbound_unproven, stats.refused),
+        (1, 0, 0),
+        "{stats:?}"
+    );
+}
+
 /// Timers for a group that notices a lost primary quickly.
 fn quick(c: &mut ReplicaConfig) {
     c.heartbeat = 20 * MS;
