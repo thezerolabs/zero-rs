@@ -2257,6 +2257,23 @@ mod tests {
         file
     }
 
+    /// Checks that a write went over durable data since the disk was asked
+    /// to keep such writes, and that each one lies inside the units
+    /// `at..at + units` of segment `seq`.
+    fn only_over(disk: &SimDisk, seq: u64, at: u32, units: u32) {
+        let from = u64::from(at) * UNIT;
+        let to = from + u64::from(units) * UNIT;
+        let rewrites = disk.take_rewrites();
+        assert!(!rewrites.is_empty());
+        for (dir, name, span) in rewrites {
+            assert_eq!((dir.as_str(), name), (LOG, segment_file(seq)));
+            assert!(
+                from <= span.start && span.end <= to,
+                "a write over {span:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
         let disk = formatted(3);
@@ -2268,6 +2285,7 @@ mod tests {
         assert!(disk.corrupt(LOG, &segment_file(seq), damaged, 0x10));
         let before = outside(&disk, seq, at, units);
         let (mut store, found, stats) = boot(&disk);
+        disk.record_rewrites();
         assert_eq!(stats.faulty, 1);
         assert!(!found.batches[1].intact);
         let op = DiskOp::Replace {
@@ -2281,6 +2299,7 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
         assert_eq!(stats.faulty, 0);
         assert_eq!(before, outside(&disk, seq, at, units));
+        only_over(&disk, seq, at, units);
     }
 
     #[test]
@@ -2298,6 +2317,7 @@ mod tests {
             assert!(disk.corrupt(LOG, &segment_file(seq), damaged, 0x01));
             let before = outside(&disk, seq, at, units);
             let (mut store, _, _) = boot(&disk);
+            disk.record_rewrites();
             disk.set_faults(Faults {
                 crash_keep: (0, 1),
                 crash_tear: (1, 1),
@@ -2326,6 +2346,7 @@ mod tests {
             assert_eq!(stats.dropped, 0);
             let after = outside(&disk, seq, at, units);
             assert_eq!(before, after, "seed {seed}: a neighbour changed");
+            only_over(&disk, seq, at, units);
         }
     }
 
@@ -2909,6 +2930,38 @@ mod tests {
         assert_eq!(store.counters().retried, 1);
         assert_eq!(store.stats().failed, 1);
         assert!(disk.dir(LOG).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_full_disk_takes_what_fits_the_segment_made_ahead_and_stops_the_store_at_the_next() {
+        let disk = formatted(28);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let mut frames = append(&mut store, 3, b"room");
+        // The first segment is full and the file of the second is made.
+        // Then the disk has no room for more.
+        disk.set_room(Some(0));
+        // Writing into a file made ahead needs none.
+        extend(&mut store, &mut frames, 3, b"none");
+        assert_eq!(place(&store, 6), (2, 8, 1));
+        // The file of the third segment could not be made, nor made again.
+        let end = check_batch(&frames[5]).unwrap();
+        let (seventh, _) = frame(7, end.hash(), b"seven");
+        let op = || DiskOp::Append {
+            first: 7,
+            frame: seventh.clone(),
+        };
+        assert_eq!(store.run(op()), DiskDone::Failed);
+        assert!(store.stopped());
+        assert_eq!(store.counters().retried, 1);
+        // With room again, a new start finds the log whole, and it goes on.
+        drop(store);
+        disk.set_room(None);
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(store.run(op()), DiskDone::Done);
+        frames.push(seventh.clone());
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
     }
 
     #[test]
@@ -3586,17 +3639,26 @@ mod tests {
         };
         let mut acts = Vec::new();
         let mut truths = vec![truth.clone()];
+        // What the last cut took, while the log still ends where it cut.
+        let mut cut: Vec<(BatchHeader, Bytes)> = Vec::new();
         for k in 0..len {
             let held = truth.batches.len() as u64;
             let roll = if held == 0 || k < 2 { 0 } else { rng.below(12) };
             let act = match roll {
                 0..=5 => {
-                    let (header, frame) = some_batch(&mut rng, truth.end());
+                    // Now and then the batches a cut took come again, the
+                    // same bytes after the same end.
+                    let (header, frame) = if !cut.is_empty() && rng.chance(1, 2) {
+                        cut.remove(0)
+                    } else {
+                        cut.clear();
+                        some_batch(&mut rng, truth.end())
+                    };
                     truth.batches.push((header, frame.clone()));
                     Act::Append(frame)
                 }
                 6 | 7 => {
-                    truth.batches.truncate(rng.below(held) as usize);
+                    cut = truth.batches.split_off(rng.below(held) as usize);
                     Act::Cut(truth.end().0)
                 }
                 8 => {
