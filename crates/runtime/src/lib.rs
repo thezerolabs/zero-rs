@@ -157,7 +157,9 @@ pub use links::{Inbound, LinkConfig, LinkSecurity, LinkStats, LinkStream, PeerLi
 pub use runtime::{Builder, Handle, Health, Runtime, View};
 pub use shared::Sleeps;
 pub use slot::Call;
-pub use stats::PartitionStats;
+pub use stats::{
+    DiskCall, DiskCalls, DiskStats, DiskStep, GroupStats, HandOffs, PartitionStats, Times,
+};
 pub use storage::{DirStorage, ReplicaDirs, Storage};
 pub use stream::{Next, Subscription, TimedOut};
 pub use zr_base::SmallBytes;
