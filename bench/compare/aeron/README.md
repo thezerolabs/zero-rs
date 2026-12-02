@@ -164,9 +164,13 @@ documentation, samples and API and are not checked against 1.47:
 - `AeronArchive.connect` with a `Context` of `aeron(...)`,
   `controlRequestChannel`, `controlRequestStreamId` and
   `controlResponseChannel`, all over IPC; `startRecording(channel, stream,
-  SourceLocation.LOCAL)`; `stopRecording(Publication)`; and
-  `RecordingPos.findCounterIdBySession(CountersReader, int)`, which a
-  recent release may have given another argument (the archive's id);
+  SourceLocation.LOCAL)`; and `stopRecording(Publication)`;
+- `RecordingPos.findCounterIdBySession(counters, publication.sessionId())`
+  at `Main.java:155`: a recent release may have deprecated or removed it
+  in favour of `RecordingPos.findCounterIdBySession(counters,
+  publication.sessionId(), archive.archiveId())`, with the archive's id.
+  Which of the two 1.47 has is not known here, so the line keeps the first
+  until the first compile;
 - that with `file.sync.level` 1 the archive flushes each write before it
   moves the recording's position, so that the position never passes a
   byte not yet flushed;

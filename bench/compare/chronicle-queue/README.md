@@ -84,8 +84,11 @@ of the 5.2x API and documentation and are not checked against 5.25:
 - `SingleChronicleQueueBuilder.single(String).build()` in
   `net.openhft.chronicle.queue.impl.single`, and `ChronicleQueue` being
   `AutoCloseable`;
-- `queue.acquireAppender()`: newer releases may name it
-  `createAppender()` and deprecate or remove the old name;
+- `queue.acquireAppender()` at `Main.java:42`: 5.25 may have deprecated or
+  removed it in favour of `queue.createAppender()`, whose appender the
+  caller closes. If so, line 42 becomes `try (ExcerptAppender appender =
+  queue.createAppender())` around the run. Which of the two 5.25 has is not
+  known here, so the line keeps `acquireAppender()` until the first compile;
 - `appender.writingDocument()` returning a
   `net.openhft.chronicle.wire.DocumentContext` that is `AutoCloseable`, and
   `document.wire().bytes().write(byte[])`;
