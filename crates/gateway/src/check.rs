@@ -104,10 +104,19 @@ pub trait Check: Send + 'static {
 
     /// Why the check, among the others it was told of by
     /// [`joined`](Check::joined), would refuse every message of a kind its
-    /// settings are there to let through, if it would. A server refuses to
-    /// start with such a check on a listener where it matters. A custom
-    /// check returns a reason that says what to add only in that case, and
-    /// none otherwise, as the default does.
+    /// settings are there to let through, if it would. A server acts on a
+    /// reason only when one of its listeners carries the server name a
+    /// client asks for (HTTPS, HTTP/3, SMTPS, SMTP with STARTTLS): it then
+    /// refuses to start and gives the reason. With plain listeners only, a
+    /// reason is not read. So a custom check returns a reason only about
+    /// messages that come with a server name, one that says what to add,
+    /// and none otherwise, as the default does.
+    ///
+    /// A check that wraps another passes
+    /// [`allows_anonymous`](Check::allows_anonymous),
+    /// [`joined`](Check::joined) and this call on to it. A wrapped check
+    /// that is never told of the others refuses what it was set to let
+    /// through, and the server cannot say why at its start.
     fn misconfigured(&self) -> Option<String> {
         None
     }
@@ -168,7 +177,8 @@ impl Checks {
 
     /// The first reason a check gives that it would refuse every message
     /// of a kind its settings are there to let through, among the others:
-    /// see [`Check::misconfigured`].
+    /// see [`Check::misconfigured`]. A server acts on it only when one of
+    /// its listeners carries the server name a client asks for.
     pub fn misconfigured(&self) -> Option<String> {
         self.checks
             .iter()
