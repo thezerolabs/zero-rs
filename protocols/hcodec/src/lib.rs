@@ -1,11 +1,15 @@
-//! Header compression pieces shared by HTTP/2 and HTTP/3.
+//! Pieces shared by the HTTP carriers.
 //!
 //! HPACK and QPACK use the same static Huffman code for strings. It lives
-//! here; the two compression formats live with their carriers.
+//! here; the two compression formats live with their carriers. So does
+//! [`SlidingCount`], which the carriers count resets with.
 
 #![forbid(unsafe_code)]
 
+mod count;
 mod table;
+
+pub use count::SlidingCount;
 
 use std::fmt;
 use std::sync::OnceLock;

@@ -638,8 +638,17 @@ impl Harness {
     /// Like [`Harness::with`], with a carrier that holds the client to
     /// `min_rate` bytes a second.
     pub fn with_min_rate(config: H3Config, min_rate: u32) -> Harness {
+        Harness::with_carrier(config, |carrier| carrier.with_min_rate(min_rate))
+    }
+
+    /// Like [`Harness::with`], with the carrier passed through `build`
+    /// before it is first driven.
+    pub fn with_carrier(
+        config: H3Config,
+        build: impl FnOnce(H3Carrier<Script>) -> H3Carrier<Script>,
+    ) -> Harness {
         let mut h = Harness::bare(config.clone());
-        h.carrier = H3Carrier::new(Script::default(), config).with_min_rate(min_rate);
+        h.carrier = build(H3Carrier::new(Script::default(), config));
         Harness::ready(h)
     }
 

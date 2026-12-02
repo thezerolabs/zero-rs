@@ -1,14 +1,15 @@
 //! A count of events over a window of time that slides, at a cost that does
 //! not grow with the count.
 
-use zr_core::Nanos;
-
 /// How many slices a window is kept in.
 const SLICES: u64 = 8;
 
-/// Counts events over the window of time that ends now (DX11860). The limit
-/// on stream resets and the limit on SETTINGS frames are each held against
-/// one.
+/// Counts events over the window of time that ends now. The HTTP/2 and
+/// HTTP/3 carriers hold the resets a client brings on against one, and
+/// HTTP/2 its SETTINGS frames against another.
+///
+/// Times are in nanoseconds, from any fixed start, as the carriers are
+/// driven with.
 ///
 /// The window is kept as eight slices of equal length with a count for
 /// each. No time is kept for an event, so an event costs the same and the
@@ -21,8 +22,19 @@ const SLICES: u64 = 8;
 /// The slices are laid out afresh from the first event after a time with
 /// nothing to remember, so a burst that follows a quiet time is counted for
 /// the whole window from its first event.
-#[derive(Default)]
-pub(super) struct Window {
+///
+/// ```
+/// use zero_rs_hcodec::SlidingCount;
+///
+/// const SECOND: u64 = 1_000_000_000;
+/// let mut resets = SlidingCount::default();
+/// assert_eq!(resets.count(0, 30 * SECOND), 1);
+/// assert_eq!(resets.count(10 * SECOND, 30 * SECOND), 2);
+/// // A window after the first, both are forgotten.
+/// assert_eq!(resets.count(30 * SECOND, 30 * SECOND), 1);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct SlidingCount {
     /// The events in each slice that is remembered. Slice `n` is kept at
     /// `n % SLICES`.
     slices: [u32; SLICES as usize],
@@ -31,13 +43,14 @@ pub(super) struct Window {
     /// The slice the last event fell in, counted from `since`.
     slice: u64,
     /// When slice 0 began.
-    since: Nanos,
+    since: u64,
 }
 
-impl Window {
+impl SlidingCount {
     /// Counts an event at `now` and returns how many are remembered over a
-    /// window of `window`, this one among them.
-    pub(super) fn count(&mut self, now: Nanos, window: Nanos) -> u32 {
+    /// window of `window` nanoseconds, this one among them. A window of
+    /// zero is taken as one nanosecond.
+    pub fn count(&mut self, now: u64, window: u64) -> u32 {
         // Slice `n` begins `n` eighths of a window after `since`, so eight
         // slices are a window exactly, whatever its length.
         let elapsed = u128::from(now.saturating_sub(self.since));
@@ -72,7 +85,7 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use super::Window;
+    use super::SlidingCount;
 
     /// Numbers that look random and are the same on every run.
     struct Rng(u64);
@@ -91,7 +104,7 @@ mod tests {
         for window in [1, 2, 3, 7, 8, 9, 13, 64, 1_000, 30_000_000_000_u64] {
             for seed in 1..=40_u64 {
                 let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let mut counted = Window::default();
+                let mut counted = SlidingCount::default();
                 // The time of every event that is younger than a window.
                 let mut times: Vec<u64> = Vec::new();
                 let mut now = rng.below(1_000);
@@ -129,21 +142,21 @@ mod tests {
         let (window, limit) = (8_000, 10);
         // One event, and the rest of a burst at the end of the slice that
         // the first began.
-        let burst = |counted: &mut Window| {
+        let burst = |counted: &mut SlidingCount| {
             assert_eq!(counted.count(0, window), 1);
             for n in 2..=limit {
                 assert_eq!(counted.count(999, window), n);
             }
         };
         // Seven eighths of a window after the burst, all of it is counted.
-        let mut counted = Window::default();
+        let mut counted = SlidingCount::default();
         burst(&mut counted);
         assert_eq!(counted.count(999 + 7_000, window), limit + 1);
         // A window after its first event the burst is forgotten whole, the
         // nine that are a little younger with the one. Ten more are counted
         // from nothing, and nineteen events lie within the 7,001 nanoseconds
         // from the nine to the ten.
-        let mut counted = Window::default();
+        let mut counted = SlidingCount::default();
         burst(&mut counted);
         for n in 1..=limit {
             assert_eq!(counted.count(8_000, window), n);

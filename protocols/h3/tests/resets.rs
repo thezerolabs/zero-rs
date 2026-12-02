@@ -86,6 +86,35 @@ fn a_cancel_by_both_reset_and_stop_sending_counts_once() {
     });
     client_reset(&mut h);
     expect_too_many(&mut h);
+
+    // The other way round, for a request the handler holds.
+    let mut h = Harness::new();
+    times(&mut h, LIMIT, |h| {
+        let stream = h.begin(&connect("/later"));
+        h.client.stop(stream, H3_REQUEST_CANCELLED);
+        h.client.reset(stream, H3_REQUEST_CANCELLED);
+        h.drive();
+    });
+    assert_eq!(h.script().closed.len(), LIMIT);
+    client_reset(&mut h);
+    expect_too_many(&mut h);
+}
+
+#[test]
+fn the_limit_and_the_window_can_be_set() {
+    let mut h = Harness::with_carrier(Default::default(), |carrier| {
+        carrier.with_reset_limit(3, SECOND)
+    });
+    times(&mut h, 3, |h| {
+        client_reset(h);
+    });
+    h.advance(SECOND);
+    times(&mut h, 3, |h| {
+        client_reset(h);
+    });
+    h.advance(SECOND / 2);
+    client_reset(&mut h);
+    expect_too_many(&mut h);
 }
 
 #[test]

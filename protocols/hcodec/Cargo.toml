@@ -1,6 +1,6 @@
 [package]
 name = "zero-rs-hcodec"
-description = "zero-rs: the Huffman code shared by HPACK and QPACK."
+description = "zero-rs: pieces shared by the HTTP carriers: the Huffman code of HPACK and QPACK, and a count over a sliding window."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

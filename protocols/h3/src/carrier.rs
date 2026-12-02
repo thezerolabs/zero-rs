@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bytes::{Buf, Bytes};
 use zr_core::Nanos;
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamError, StreamId,
-    StreamKind,
+    Budget, Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamError,
+    StreamId, StreamKind,
 };
+use zr_hcodec::SlidingCount;
 use zr_http::{Headers, HttpHandler, HttpOut};
 
 use crate::config::H3Config;
@@ -39,6 +40,26 @@ const MAX_UNTYPED_STREAMS: usize = 16;
 /// The slowest a client may be, in bytes a second, unless
 /// [`H3Carrier::with_min_rate`] says otherwise.
 const DEFAULT_MIN_RATE: u32 = 1024;
+
+/// How many resets a client may bring on within [`DEFAULT_RESET_WINDOW`],
+/// unless [`H3Carrier::with_reset_limit`] says otherwise.
+const DEFAULT_MAX_RESETS: u32 = 1000;
+
+/// The time over which resets are counted, unless
+/// [`H3Carrier::with_reset_limit`] says otherwise: 30 seconds.
+const DEFAULT_RESET_WINDOW: Nanos = 30_000_000_000;
+
+/// Whether `budget` has no room of its own for `more` bytes, whatever a
+/// budget it is a share of has. A carrier is given its connection's share
+/// of the server's budget, and what is charged to a share is what its own
+/// connection holds: where this is true, the connection is over its share
+/// by what it holds itself, and where a charge was refused and this is
+/// false, the room was short in the server's budget as a whole.
+fn full_by_itself(budget: &Budget, more: usize) -> bool {
+    budget
+        .limit()
+        .is_some_and(|limit| budget.used().saturating_add(more) > limit)
+}
 
 /// Where a request stream is in what the client sends on it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -360,6 +381,13 @@ pub struct H3Carrier<H: HttpHandler> {
     min_rate: u32,
     /// The bytes written on request streams since the connection began.
     written: u64,
+    /// How many resets the client may bring on within `reset_window`.
+    max_resets: u32,
+    /// The time over which resets are counted, at least a nanosecond.
+    reset_window: Nanos,
+    /// The resets the client brought on, over the `reset_window` that ends
+    /// now.
+    resets: SlidingCount,
     /// The time of the latest call.
     now: Nanos,
     /// `drive` has been called at least once.
@@ -455,6 +483,9 @@ impl<H: HttpHandler> H3Carrier<H> {
             config,
             min_rate: DEFAULT_MIN_RATE,
             written: 0,
+            max_resets: DEFAULT_MAX_RESETS,
+            reset_window: DEFAULT_RESET_WINDOW,
+            resets: SlidingCount::default(),
             now: 0,
             started: false,
             wake: true,
@@ -505,6 +536,40 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// whole timeout again, and any byte written does the same for output.
     pub fn with_min_rate(mut self, min_rate: u32) -> H3Carrier<H> {
         self.min_rate = min_rate;
+        self
+    }
+
+    /// Sets how many request streams the client may bring to an end early
+    /// within `window` nanoseconds, before the connection is closed with
+    /// `H3_EXCESSIVE_LOAD`. 1,000 within 30 seconds unless this is called.
+    /// A window of zero is taken as one nanosecond.
+    ///
+    /// Counted is every stream the client gives up on, or has reset for
+    /// what it does: its own reset of a request that is still arriving or of
+    /// a tunnel, its STOP_SENDING for a response, the reset of a request
+    /// that breaks the rules (`H3_MESSAGE_ERROR`, `H3_REQUEST_INCOMPLETE`,
+    /// `QPACK_DECOMPRESSION_FAILED`), of output it did not take in time, of
+    /// streamed output that outgrew [`H3Config::max_pending_output`], of
+    /// output or tunnel bytes its connection's own share of the server's
+    /// budget had no room for, and of a stream opened past
+    /// [`H3Config::max_request_streams`] or
+    /// [`H3Config::max_partial_requests`]. A client that does each of
+    /// these once is counted once for that stream. The count is taken
+    /// before the stream is reset: one too many closes the connection in
+    /// its place. This is the defence against the rapid reset attack.
+    ///
+    /// Not counted: resets the handler asks for or brings on, the carrier's
+    /// own complete answers (408, 413, 431, 503), streams refused after a
+    /// GOAWAY, and output that found the server's budget full while its
+    /// connection kept to its share.
+    ///
+    /// The count is over the `window` that ends at the reset being counted,
+    /// kept in eight slices of it: never more than `max_resets` pass in
+    /// seven eighths of it, and a client that keeps to the limit in every
+    /// stretch of it is never closed.
+    pub fn with_reset_limit(mut self, max_resets: u32, window: Nanos) -> H3Carrier<H> {
+        self.max_resets = max_resets;
+        self.reset_window = window.max(1);
         self
     }
 
@@ -647,7 +712,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 // whether it is one-way.
                 match stream.0 & 3 {
                     0 => {
-                        self.accept_request(conn, stream.0);
+                        self.accept_request(conn, gateway, stream.0);
                         self.read_request(conn, gateway, stream.0, buf)?;
                     }
                     2 => {
@@ -678,7 +743,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                     ));
                 }
                 // The client does not want the rest of a response.
-                self.abandon(conn, gateway, stream.0, code);
+                self.abandon_for_client(conn, gateway, stream.0, code);
             }
             ConnEvent::Closed { .. } => self.teardown(gateway),
         }
@@ -719,15 +784,19 @@ impl<H: HttpHandler> H3Carrier<H> {
 
     /// Starts keeping track of a request stream the client opened, unless
     /// it is known already or has to be refused.
-    fn accept_request(&mut self, conn: &mut dyn Connection, id: u64) {
+    fn accept_request(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
         if id < self.next_request {
             return;
         }
         self.next_request = id.saturating_add(4);
-        let refuse = self.goaway.is_some()
-            || self.requests.len() >= self.config.max_request_streams
+        let over = self.requests.len() >= self.config.max_request_streams
             || self.partial >= self.config.max_partial_requests;
-        if refuse {
+        if self.goaway.is_some() || over {
+            // A stream past the limits is the client's doing; one that
+            // crossed the GOAWAY on its way is not.
+            if self.goaway.is_none() && !self.count_reset(conn, gateway) {
+                return;
+            }
             // Nothing of the request was looked at, so the client may send
             // it again, here or on another connection.
             conn.reset(StreamId(id), H3_REQUEST_REJECTED);
@@ -831,7 +900,8 @@ impl<H: HttpHandler> H3Carrier<H> {
         if x.is_partial() {
             self.refuse(conn, gateway, id, 503);
         } else {
-            self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+            let more = holds.saturating_sub(x.charge.bytes());
+            self.abandon_for_budget(conn, gateway, id, more);
         }
     }
 
@@ -891,7 +961,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             // A number too large to decode is the one decoding failure
             // that concerns only its stream (RFC 9204, section 7.4).
             Err(DecodeError::IntegerOverflow) => {
-                self.abandon(conn, gateway, id, QPACK_DECOMPRESSION_FAILED);
+                self.abandon_for_client(conn, gateway, id, QPACK_DECOMPRESSION_FAILED);
                 return Ok(());
             }
             Err(_) => {
@@ -905,14 +975,14 @@ impl<H: HttpHandler> H3Carrier<H> {
             // Trailers are checked and then dropped.
             match request::check_trailers(fields) {
                 Ok(()) => set_recv(x, &mut self.partial, Recv::Trailers),
-                Err(_) => self.abandon(conn, gateway, id, H3_MESSAGE_ERROR),
+                Err(_) => self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR),
             }
             return Ok(());
         }
         let head = match request::request_head(fields) {
             Ok(head) => head,
             Err(_) => {
-                self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                 return Ok(());
             }
         };
@@ -960,7 +1030,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 if total > x.body_limit {
                     self.refuse(conn, gateway, id, 413);
                 } else if declared.is_some_and(|n| total as u64 > n) {
-                    self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                    self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                 } else {
                     x.body.extend_from_slice(data);
                 }
@@ -998,7 +1068,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         set_recv(x, &mut self.partial, Recv::Closed);
         match was {
             // Not even a header section: there is nothing to answer.
-            Recv::Head => self.abandon(conn, gateway, id, H3_REQUEST_INCOMPLETE),
+            Recv::Head => self.abandon_for_client(conn, gateway, id, H3_REQUEST_INCOMPLETE),
             Recv::Content | Recv::Trailers => {
                 let Some(head) = x.head.take() else {
                     self.abandon(conn, gateway, id, H3_INTERNAL_ERROR);
@@ -1009,7 +1079,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 // it no more.
                 x.charge.shrink(x.holds());
                 if head.content_length.is_some_and(|n| n != body.len() as u64) {
-                    self.abandon(conn, gateway, id, H3_MESSAGE_ERROR);
+                    self.abandon_for_client(conn, gateway, id, H3_MESSAGE_ERROR);
                     return Ok(());
                 }
                 x.live = true;
@@ -1051,7 +1121,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             H3_REQUEST_CANCELLED
         };
         set_recv(x, &mut self.partial, Recv::Closed);
-        self.abandon(conn, gateway, id, code);
+        self.abandon_for_client(conn, gateway, id, code);
     }
 
     /// Starts keeping track of a one-way stream the client opened, unless
@@ -1341,7 +1411,7 @@ impl<H: HttpHandler> H3Carrier<H> {
         self.flush(conn, gateway, id);
         let limit = self.config.max_pending_output;
         if self.requests.get(&id).is_some_and(|x| x.pending > limit) {
-            self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+            self.abandon_for_client(conn, gateway, id, H3_REQUEST_CANCELLED);
         }
     }
 
@@ -1392,19 +1462,24 @@ impl<H: HttpHandler> H3Carrier<H> {
                 }
                 // The connection is closing; an event says so.
                 Err(StreamError::Closed) => break,
+                // The client does not want the rest of the response.
                 Err(StreamError::Stopped(code)) => {
-                    failed = Some(code);
+                    failed = Some((code, true));
                     break;
                 }
                 Err(_) => {
-                    failed = Some(H3_INTERNAL_ERROR);
+                    failed = Some((H3_INTERNAL_ERROR, false));
                     break;
                 }
             }
         }
         self.written = self.written.saturating_add(wrote as u64);
-        if let Some(code) = failed {
-            self.abandon(conn, gateway, id, code);
+        if let Some((code, by_client)) = failed {
+            if by_client {
+                self.abandon_for_client(conn, gateway, id, code);
+            } else {
+                self.abandon(conn, gateway, id, code);
+            }
             return;
         }
         if !x.is_partial() {
@@ -1427,7 +1502,8 @@ impl<H: HttpHandler> H3Carrier<H> {
         if full {
             let holds = x.holds();
             if !x.charge.hold(gateway.budget(), holds) {
-                self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+                let more = holds.saturating_sub(x.charge.bytes());
+                self.abandon_for_budget(conn, gateway, id, more);
             }
             return;
         }
@@ -1439,10 +1515,15 @@ impl<H: HttpHandler> H3Carrier<H> {
         if x.send != Send::Closing {
             return;
         }
+        let reading = x.recv != Recv::Closed;
         if let Err(StreamError::Stopped(code)) = conn.finish(stream) {
+            // The client does not want the end of the response either.
+            if !self.count_reset(conn, gateway) {
+                return;
+            }
             conn.reset(stream, code);
         }
-        if x.recv != Recv::Closed {
+        if reading {
             conn.stop(stream, H3_NO_ERROR);
         }
         self.remove_request(id);
@@ -1510,6 +1591,53 @@ impl<H: HttpHandler> H3Carrier<H> {
         }
     }
 
+    /// Counts a reset the client brought on. Returns false, having closed
+    /// the connection, if that is one too many for the window that ends
+    /// now. This is what stops a client from opening and cancelling
+    /// requests as fast as it can send.
+    fn count_reset(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch) -> bool {
+        if self.resets.count(self.now, self.reset_window) <= self.max_resets {
+            return true;
+        }
+        let error = ConnectionError::new(H3_EXCESSIVE_LOAD, "too many streams reset");
+        self.fail(conn, gateway, error);
+        false
+    }
+
+    /// [`H3Carrier::abandon`], for an exchange the client brought to an end:
+    /// the reset counts against the limit, and one too many closes the
+    /// connection in its place. An exchange already given up is not
+    /// counted again.
+    fn abandon_for_client(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        code: u64,
+    ) {
+        if self.requests.contains_key(&id) && self.count_reset(conn, gateway) {
+            self.abandon(conn, gateway, id, code);
+        }
+    }
+
+    /// Gives up an exchange for which the server's budget had no room for
+    /// `more` bytes. The reset counts against the limit when the room that
+    /// is short is the connection's own share, and not when the budget as
+    /// a whole is full.
+    fn abandon_for_budget(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        more: usize,
+    ) {
+        if full_by_itself(gateway.budget(), more) {
+            self.abandon_for_client(conn, gateway, id, H3_REQUEST_CANCELLED);
+        } else {
+            self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+        }
+    }
+
     /// Does what has come due: answers 408 to requests that stopped
     /// arriving, gives up output the client stopped taking, and lets the
     /// handler do its timed work.
@@ -1526,10 +1654,10 @@ impl<H: HttpHandler> H3Carrier<H> {
             if x.is_partial() {
                 self.refuse(conn, gateway, id, 408);
             } else {
-                self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+                self.abandon_for_client(conn, gateway, id, H3_REQUEST_CANCELLED);
             }
         }
-        if self.handler.next_timeout().is_some_and(|at| at <= now) {
+        if !self.done && self.handler.next_timeout().is_some_and(|at| at <= now) {
             self.handler.tick(now, gateway, &mut self.outs);
             self.apply_outs(conn, gateway);
         }

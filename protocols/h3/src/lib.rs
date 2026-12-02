@@ -170,6 +170,14 @@
 //!   a response gets the stream reset with the code it gave. In the last
 //!   two cases the handler is told through `stream_closed` if it holds the
 //!   exchange.
+//! * Streams the client brings to an end early are counted: its own resets
+//!   and STOP_SENDING frames, the resets for what it gets wrong, for output
+//!   it leaves lying or lets grow past what may wait for it, and for
+//!   streams it opens past the limits. More than 1,000 within 30 seconds,
+//!   or what [`H3Carrier::with_reset_limit`] sets, close the connection with
+//!   `H3_EXCESSIVE_LOAD`. A stream is counted once, however many of these
+//!   it meets. Resets a handler asks for or brings on, the carrier's own
+//!   complete answers and streams refused after a GOAWAY are not counted.
 //! * When a client ends its side of a tunnel the exchange is over: the
 //!   handler is told through `stream_closed`, what it had already sent is
 //!   written, and the stream is finished.

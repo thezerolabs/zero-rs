@@ -2,16 +2,15 @@
 //!
 //! The carrier is split by what it deals with: [`input`] reads the preface
 //! and frames, [`requests`] turns header blocks and DATA into requests,
-//! [`output`] sends what the handler asks for, [`timer`] holds the
-//! deadlines, and [`window`] counts what a client may do only so often.
-//! This file has the state they share and the ways a stream or the
-//! connection ends.
+//! [`output`] sends what the handler asks for, and [`timer`] holds the
+//! deadlines. What a client may do only so often is counted with
+//! [`SlidingCount`]. This file has the state they share and the ways a
+//! stream or the connection ends.
 
 mod input;
 mod output;
 mod requests;
 mod timer;
-mod window;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -25,7 +24,7 @@ use crate::frame::{self, DEFAULT_WINDOW, MAX_FRAME_SIZE, MAX_WINDOW, error, sett
 use crate::hpack::{self, DEFAULT_TABLE_SIZE};
 use crate::request::Kind;
 
-use window::Window;
+use zr_hcodec::SlidingCount;
 
 /// How much is read from the connection at a time.
 const READ_CHUNK: usize = 16 * 1024;
@@ -389,10 +388,10 @@ pub struct H2Carrier<H: HttpHandler> {
 
     /// The stream resets that the client caused, counted over the
     /// `reset_window` that ends now.
-    resets: Window,
+    resets: SlidingCount,
     /// The SETTINGS frames counted over the same length of time: every one
     /// but the two that the start of a connection asks of a client.
-    settings_seen: Window,
+    settings_seen: SlidingCount,
     /// How many times a stream has been visited by a walk that a SETTINGS
     /// frame set off, for the test that counts them.
     #[cfg(test)]
@@ -473,8 +472,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             recv_credit: 0,
             local_window: DEFAULT_WINDOW,
             settings_acked: false,
-            resets: Window::default(),
-            settings_seen: Window::default(),
+            resets: SlidingCount::default(),
+            settings_seen: SlidingCount::default(),
             #[cfg(test)]
             walked: 0,
             empty_frames: 0,
