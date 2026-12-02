@@ -78,9 +78,9 @@
 //!   ends one for any other reason of its own, the connection is closed. A
 //!   client whose session is kept reconnects and is sent again what it may
 //!   not have had (see Sessions below); any other subscribes again.
-//! * A CONNECT with the client identifier and password of a connection that
-//!   is open takes over: the older connection is closed (MQTT 3.1.1
-//!   section 3.1.4).
+//! * A CONNECT with the client identifier of a connection that is open,
+//!   from the same caller (see [Sessions](#sessions)), takes over: the
+//!   older connection is closed (MQTT 3.1.1 section 3.1.4).
 //! * The client is disconnected when nothing arrives for one and a half
 //!   times its keep-alive interval, or for [`MqttConfig::idle_timeout`] if
 //!   it asked for no keep-alive, and when more than
@@ -124,18 +124,24 @@
 //!
 //! A client that connects with the clean-session flag off has its session
 //! kept, in the [`Sessions`] table of the configuration, under its caller
-//! and client identifier. The caller is the password the client presented,
-//! not an identity the gateway's checks establish: two passwords are two
-//! callers, even where the checks take both for one principal, and every
-//! client without a password is the same caller. The same identifier under
-//! another password is another session, which neither takes over nor ends
-//! the first, so a client whose password is a token that rotates finds no
-//! session after the rotation. On a server whose checks accept any
-//! password, each password is a caller with a share of its own, so only the
-//! table's totals bound a flood of kept sessions: a full table refuses new
-//! kept sessions until old ones have been idle for
-//! [`SessionLimits::max_idle`]. The table holds a keyed digest of the
-//! password, never the password. A session is the client's subscriptions,
+//! and client identifier. The caller is the principal the gateway's checks
+//! established when they judged the CONNECT, within its tenant: the
+//! passwords of one principal are one caller, so a client whose password is
+//! a token that rotates finds its session after the rotation, and a client
+//! the checks know by its connection, as by a certificate, is a caller of
+//! its own, password or not. One principal in two tenants is two callers.
+//! Where the checks establish no principal (they let the client through
+//! without saying who it is, or the gateway does not say), the caller is
+//! the password the client presented: two passwords are two callers, and
+//! every such client without a password is the same caller. The same
+//! identifier under another caller is another session, which neither takes
+//! over nor ends the first. On a server whose checks accept any password
+//! and establish no principal, each password is a caller with a share of
+//! its own, so only the table's totals bound a flood of kept sessions: a
+//! full table refuses new kept sessions until old ones have been idle for
+//! [`SessionLimits::max_idle`]. The table holds keyed digests of principals
+//! and passwords, never a principal or a password. A session is the
+//! client's subscriptions,
 //! each with the QoS granted and, at QoS 1, the position in the log up to
 //! which the client has had everything: the position the subscription was
 //! made at, then that of the last record whose pushes were all
@@ -166,8 +172,15 @@
 //! * Nothing is kept, and no session is ended or taken over, for a client
 //!   whose password the gateway has not judged and accepted: a CONNECT
 //!   that would do any of these is judged first, as every CONNECT is where
-//!   a credential is required. One the gateway refuses is answered as a
-//!   refused CONNECT is, and changes nothing.
+//!   a credential is required. So is a CONNECT with the clean-session flag
+//!   on whose client identifier a client the gateway judged has used, under
+//!   any caller, while its session lasts: only the checks can say whether
+//!   it is the same caller. One the gateway refuses is answered as a
+//!   refused CONNECT is, and changes nothing. A CONNECT with the flag on
+//!   for an identifier no judged client holds is not judged; its session
+//!   lasts as long as its connection, under its password, and a later
+//!   CONNECT with the same identifier and password, judged as any
+//!   principal, takes it over.
 //! * Sessions are held in memory: a server that restarts has none, and
 //!   says so. What a kept session holds is charged to the server's memory
 //!   budget from the moment it is kept, and counted against the bounds of

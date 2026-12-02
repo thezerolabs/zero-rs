@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
 use zr_core::{Nanos, Position, Refusal, RefusalCode};
+use zr_gateway::carrier::Judged;
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
     RequestId, StreamId, StreamKind,
@@ -15,7 +16,7 @@ use crate::codec::{
     Suback, Subscribe, Unsubscribe,
 };
 use crate::config::MqttConfig;
-use crate::session::{Claim, Claimed, Kept, Unclaimed};
+use crate::session::{Claim, Claimed, Judgement, Kept, Unclaimed};
 
 const SECOND: Nanos = 1_000_000_000;
 
@@ -673,7 +674,9 @@ impl MqttCarrier {
         if !self.charge.hold(gateway.budget(), held) {
             return self.refuse(ReturnCode::ServerUnavailable, conn, now);
         }
-        let mut judged = false;
+        // Who the gateway's checks found the client to be, once they have
+        // been asked.
+        let mut judged: Option<Option<Judged>> = None;
         if self.config.require_credential {
             // A client with no password has presented nothing to judge.
             if password.is_empty() {
@@ -682,10 +685,10 @@ impl MqttCarrier {
             // Judged before any copy of it is made: one the gateway finds
             // too long is never kept. The checks see it as they will see
             // it on every message that follows (DX11606).
-            if let Err(refusal) = judge_connect(&password, conn, gateway) {
-                return self.refuse(connack_for(refusal.code), conn, now);
+            match judge_connect(&password, conn, gateway) {
+                Ok(caller) => judged = Some(caller),
+                Err(refusal) => return self.refuse(connack_for(refusal.code), conn, now),
             }
-            judged = true;
         }
         self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
         self.last_heard = now;
@@ -694,23 +697,31 @@ impl MqttCarrier {
         // or end or take over one, is made only for a client whose
         // password the gateway has judged and accepted, as one that must
         // sign in has had it judged already. A session is its caller's:
-        // the same identifier under another password is another session.
-        // One that asks for its session to be kept when there is no room
-        // is told the server is unavailable, as it is when the
-        // subscriptions of its session cannot be made again for now.
+        // the principal the checks established, or the password where they
+        // established none, so the same identifier under another caller is
+        // another session. One that asks for its session to be kept when
+        // there is no room is told the server is unavailable, as it is when
+        // the subscriptions of its session cannot be made again for now.
         let mut session_present = false;
         if !connect.client_id.is_empty() {
             let keep = !connect.clean_session;
             let claimed = loop {
                 let sessions = &self.config.sessions;
                 let budget = gateway.budget();
-                match sessions.claim(&password, &connect.client_id, keep, judged, budget, now) {
+                let judgement = match &judged {
+                    None => Judgement::Unjudged,
+                    Some(caller) => Judgement::Accepted(caller.as_ref()),
+                };
+                let id = &connect.client_id;
+                match sessions.claim(&password, judgement, id, keep, budget, now) {
                     Ok(claimed) => break claimed,
-                    Err(Unclaimed::Unjudged) if !judged => {
-                        if let Err(refusal) = judge_connect(&password, conn, gateway) {
-                            return self.refuse(connack_for(refusal.code), conn, now);
+                    Err(Unclaimed::Unjudged) if judged.is_none() => {
+                        match judge_connect(&password, conn, gateway) {
+                            Ok(caller) => judged = Some(caller),
+                            Err(refusal) => {
+                                return self.refuse(connack_for(refusal.code), conn, now);
+                            }
                         }
-                        judged = true;
                     }
                     Err(Unclaimed::LongIdentifier) => {
                         return self.refuse(ReturnCode::IdentifierRejected, conn, now);
@@ -1604,16 +1615,17 @@ impl Carrier for MqttCarrier {
 }
 
 /// Hands the gateway a CONNECT to judge, under the carrier's reserved name,
-/// with `password` as its credential.
+/// with `password` as its credential. Returns who the checks found the
+/// client to be, if the gateway says.
 fn judge_connect(
     password: &Bytes,
     conn: &mut dyn Connection,
     gateway: &mut dyn Dispatch,
-) -> Result<(), Refusal> {
+) -> Result<Option<Judged>, Refusal> {
     let mut ask = Message::query(0, CONNECT_NAME, Bytes::new(), Bytes::new())
         .with_credential(password.clone());
     ask.early = conn.in_early_data();
-    gateway.judge(ask)
+    gateway.judge_caller(ask)
 }
 
 /// The CONNACK return code for a CONNECT the gateway refused with `code`.

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use zr_core::{Nanos, Position};
+use zr_gateway::carrier::Judged;
 use zr_gateway::{Budget, Charge};
 
 /// What a kept session is counted as holding beside the bytes of its name.
@@ -32,9 +33,20 @@ const CALLER_BYTES: usize = 16;
 /// One day, in nanoseconds.
 const DAY: Nanos = 24 * 60 * 60 * 1_000_000_000;
 
-/// Who a session belongs to: a digest of the credential its client
-/// presented.
+/// Who a session belongs to: a keyed digest of the principal and tenant the
+/// gateway's checks established for its client, or, where they established
+/// no principal, of the password the client presented.
 type Caller = [u8; CALLER_BYTES];
+
+/// What the gateway made of the client that claims a session.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Judgement<'a> {
+    /// Its credential has not been judged.
+    Unjudged,
+    /// Its credential was judged and accepted, and this is who the checks
+    /// said the client is, if the gateway said.
+    Accepted(Option<&'a Judged>),
+}
 
 /// The bounds of a table of kept sessions.
 ///
@@ -52,11 +64,15 @@ pub struct SessionLimits {
     /// together.
     pub max_bytes: usize,
     /// The most sessions one caller may have kept at once. A caller is the
-    /// password the client presented with CONNECT, not an identity the
-    /// gateway's checks establish: each password is a caller of its own,
-    /// and every client without a password is the same caller. Where the
-    /// checks accept any password, only `max_kept` and `max_bytes` bound a
-    /// flood of kept sessions.
+    /// principal the gateway's checks established for the client at
+    /// CONNECT, within its tenant: the passwords of one principal are one
+    /// caller, and a client the checks know by its connection, as by a
+    /// certificate, is a caller of its own. Where the checks establish no
+    /// principal, or the gateway does not say, the caller is the password
+    /// the client presented: each password is a caller of its own, and
+    /// every such client without a password is the same caller. Where the
+    /// checks accept any password and establish no principal, only
+    /// `max_kept` and `max_bytes` bound a flood of kept sessions.
     pub max_kept_per_caller: usize,
     /// The most bytes one caller's kept sessions may be counted as holding.
     pub max_bytes_per_caller: usize,
@@ -102,7 +118,7 @@ pub struct Sessions {
 
 struct Shared {
     limits: SessionLimits,
-    /// The keys of the digest of a caller's credential: the table's own,
+    /// The keys of the digest that stands for a caller: the table's own,
     /// drawn when it is made.
     keys: RandomState,
     table: Mutex<Table>,
@@ -117,6 +133,11 @@ struct Table {
     idle: BTreeMap<(Nanos, u64), Bytes>,
     /// What each caller has kept.
     callers: BTreeMap<Caller, Share>,
+    /// How many entries claimed by a client the gateway judged there are
+    /// for each client identifier, whoever their caller. A client whose
+    /// identifier is here is judged before it claims a session, since only
+    /// the checks can say whether it is the caller of one of them.
+    judged_ids: BTreeMap<Bytes, usize>,
     /// How many sessions are kept.
     kept: usize,
     /// The bytes the kept sessions are counted as holding.
@@ -167,6 +188,30 @@ impl Table {
         }
     }
 
+    /// Counts an entry claimed by a client the gateway judged, under `name`.
+    fn judged(&mut self, name: &Bytes) {
+        *self
+            .judged_ids
+            .entry(name.slice(CALLER_BYTES..))
+            .or_default() += 1;
+    }
+
+    /// Takes the entry `name` out of the table, and out of the count of its
+    /// client identifier.
+    fn forget(&mut self, name: &[u8]) -> Option<Entry> {
+        let entry = self.entries.remove(name)?;
+        if entry.judged {
+            let id = &name[CALLER_BYTES..];
+            if let Some(count) = self.judged_ids.get_mut(id) {
+                *count -= 1;
+                if *count == 0 {
+                    self.judged_ids.remove(id);
+                }
+            }
+        }
+        Some(entry)
+    }
+
     /// Ends the kept sessions no connection has held for `max_idle` by
     /// `now`. What they held is given back as they go.
     fn expire(&mut self, max_idle: Nanos, now: Nanos) {
@@ -179,7 +224,7 @@ impl Table {
                 return;
             }
             let name = oldest.remove();
-            if let Some(entry) = self.entries.remove(&name) {
+            if let Some(entry) = self.forget(&name) {
                 let mut state = lock(&entry.state);
                 if state.kept {
                     let bytes = state.charge.bytes();
@@ -194,6 +239,10 @@ impl Table {
 struct Entry {
     /// The claim that holds the session, if one does.
     holder: Option<u64>,
+    /// Whether a client the gateway judged has claimed it. One nobody
+    /// judged lasts as long as its connection, and is named by its
+    /// password.
+    judged: bool,
     /// Tells the holder that a newer connection has taken over.
     taken: Arc<AtomicBool>,
     /// When the session was let go of: its place in `Table::idle`, while no
@@ -257,9 +306,9 @@ pub(crate) struct Claimed {
 /// Why a session was not claimed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Unclaimed {
-    /// The claim would keep a session, or end or take over one there is,
-    /// and the client's credential has not been judged: it must be, and
-    /// accepted, before the claim is made again.
+    /// The claim would keep a session, or end or take over one there is or
+    /// may be, and the client's credential has not been judged: it must
+    /// be, and accepted, before the claim is made again.
     Unjudged,
     /// The client identifier is too long for a kept session.
     LongIdentifier,
@@ -315,21 +364,26 @@ impl Sessions {
         lock(&self.shared.table).bytes
     }
 
-    /// Claims the session of the client that presents `credential` and
+    /// Claims the session of the client that presents `password` and
     /// `client_id`, for a new connection, at `now`. A connection that holds
     /// it is told it has been taken over. With `keep` off, a kept session
     /// is ended, and the new one lasts as long as the connection. With it
     /// on, a session newly kept is charged to `budget`.
     ///
-    /// `judged` says whether the gateway has judged the credential and
-    /// accepted it. Without that, a claim that would keep a session, or
-    /// end or take over one there is, is not made.
+    /// `judgement` says whether the gateway has judged the password and
+    /// accepted it, and who the checks said the client is. A session
+    /// belongs to the principal they established, within its tenant, and
+    /// to the password where they established none. Without a judgement, a
+    /// claim that would keep a session, or end or take over one there is,
+    /// is not made; nor is one for a client identifier that a client the
+    /// gateway judged has claimed, since only the checks can say whether
+    /// this client is the same caller.
     pub(crate) fn claim(
         &self,
-        credential: &[u8],
+        password: &[u8],
+        judgement: Judgement<'_>,
         client_id: &[u8],
         keep: bool,
-        judged: bool,
         budget: &Budget,
         now: Nanos,
     ) -> Result<Claimed, Unclaimed> {
@@ -338,18 +392,22 @@ impl Sessions {
         if keep && client_id.len() > limits.max_client_id {
             return Err(Unclaimed::LongIdentifier);
         }
-        let caller = self.caller(credential);
-        let mut name = BytesMut::with_capacity(CALLER_BYTES + client_id.len());
-        name.put_slice(&caller);
-        name.put_slice(client_id);
-        let name = name.freeze();
+        let by_password = self.caller(password);
+        let (judged, caller) = match judgement {
+            Judgement::Unjudged => (false, by_password),
+            Judgement::Accepted(Some(who)) if !who.principal.is_empty() => {
+                (true, self.principal(who))
+            }
+            Judgement::Accepted(_) => (true, by_password),
+        };
+        let name = name_of(&caller, client_id);
         let mut table = lock(&self.shared.table);
         table.expire(limits.max_idle, now);
         let found = table
             .entries
             .get(&name)
             .map(|entry| lock(&entry.state).kept);
-        if !judged && (keep || found.is_some()) {
+        if !judged && (keep || found.is_some() || table.judged_ids.contains_key(client_id)) {
             return Err(Unclaimed::Unjudged);
         }
         // A session newly kept is counted, and charged, before anything
@@ -362,9 +420,26 @@ impl Sessions {
             }
             table.add(&caller, 1, bytes);
         }
+        // A connection nobody judged, made with the same password, is this
+        // client's as far as anyone can tell, as it was when the password
+        // was the caller: it goes. It kept nothing.
+        if caller != by_password {
+            let unjudged = name_of(&by_password, client_id);
+            if table
+                .entries
+                .get(&unjudged)
+                .is_some_and(|entry| !entry.judged)
+                && let Some(entry) = table.forget(&unjudged)
+            {
+                entry.taken.store(true, Ordering::Release);
+            }
+        }
         table.serial += 1;
         let serial = table.serial;
         let taken = Arc::new(AtomicBool::new(false));
+        if judged && table.entries.get(&name).is_none_or(|entry| !entry.judged) {
+            table.judged(&name);
+        }
         let Table { entries, idle, .. } = &mut *table;
         let (state, present, resume, ended) = match entries.get_mut(&name) {
             Some(entry) => {
@@ -374,6 +449,7 @@ impl Sessions {
                     idle.remove(&entry.idle_since);
                 }
                 entry.holder = Some(serial);
+                entry.judged |= judged;
                 entry.taken = Arc::clone(&taken);
                 let mut state = lock(&entry.state);
                 state.holder = serial;
@@ -407,6 +483,7 @@ impl Sessions {
                 }));
                 let entry = Entry {
                     holder: Some(serial),
+                    judged,
                     taken: Arc::clone(&taken),
                     idle_since: (0, 0),
                     state: Arc::clone(&state),
@@ -449,6 +526,36 @@ impl Sessions {
         caller[8..].copy_from_slice(&lane(2));
         caller
     }
+
+    /// The digest that stands for the caller the checks established as
+    /// `who`: two lanes of the table's keyed hash, each over a byte of its
+    /// own, the length of the tenant, the tenant and the principal. The
+    /// lanes' bytes are not those of a password's digest, so no password
+    /// gives the digest of a principal; and the length tells apart a tenant
+    /// and principal that meet at another place.
+    fn principal(&self, who: &Judged) -> Caller {
+        let lane = |n: u8| {
+            let mut hasher = self.shared.keys.build_hasher();
+            hasher.write_u8(n);
+            hasher.write_usize(who.tenant.len());
+            hasher.write(&who.tenant);
+            hasher.write(&who.principal);
+            hasher.finish().to_be_bytes()
+        };
+        let mut caller = [0; CALLER_BYTES];
+        caller[..8].copy_from_slice(&lane(3));
+        caller[8..].copy_from_slice(&lane(4));
+        caller
+    }
+}
+
+/// The name of the session of `caller` with `client_id`: the caller, then
+/// the client identifier.
+fn name_of(caller: &Caller, client_id: &[u8]) -> Bytes {
+    let mut name = BytesMut::with_capacity(CALLER_BYTES + client_id.len());
+    name.put_slice(caller);
+    name.put_slice(client_id);
+    name.freeze()
 }
 
 impl Default for Sessions {
@@ -584,25 +691,27 @@ impl Claim {
 impl Drop for Claim {
     fn drop(&mut self) {
         let mut table = lock(&self.shared.table);
+        let Some(entry) = table.entries.get(&self.name) else {
+            return;
+        };
+        if entry.holder != Some(self.serial) {
+            return;
+        }
+        if !lock(&entry.state).kept {
+            table.forget(&self.name);
+            return;
+        }
         let Table {
             entries,
             idle,
             serial,
             ..
         } = &mut *table;
-        let Some(entry) = entries.get_mut(&self.name) else {
-            return;
-        };
-        if entry.holder != Some(self.serial) {
-            return;
-        }
-        if lock(&entry.state).kept {
+        if let Some(entry) = entries.get_mut(&self.name) {
             *serial += 1;
             entry.holder = None;
             entry.idle_since = (self.seen, *serial);
             idle.insert(entry.idle_since, self.name.clone());
-        } else {
-            entries.remove(&self.name);
         }
     }
 }
@@ -624,7 +733,8 @@ mod tests {
         let password = b"correct horse battery staple";
         let sessions = Sessions::default();
         let budget = Budget::unlimited();
-        let claimed = sessions.claim(password, b"meter-7", true, true, &budget, 0);
+        let judged = Judgement::Accepted(None);
+        let claimed = sessions.claim(password, judged, b"meter-7", true, &budget, 0);
         let claimed = claimed.expect("room for a session");
         drop(claimed);
         let table = lock(&sessions.shared.table);
