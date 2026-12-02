@@ -1,13 +1,16 @@
 """Reads the index.json of the Autobahn test suite, for scripts/conformance/websocket.sh.
 
-    python3 -I autobahn_report.py <index.json>
+    python3 -I autobahn_report.py <index.json> [<patterns>]
 
 Prints one line for each case: `<pass|fail|skipped>|1|<case>|<detail>`. OK, NON-STRICT and
 INFORMATIONAL (for the behaviour and for the close) pass; UNIMPLEMENTED is skipped; anything else
 fails. A report that is not there to read, or holds no case, is one failed case "could not read the
-tool's output".
+tool's output". <patterns> is the comma-separated list of case patterns the run was given: each that
+matches no case of the report (fnmatch, as the suite reads them) is one failed case, by name, since
+the suite drops such a pattern without a word.
 """
 
+import fnmatch
 import json
 import sys
 
@@ -36,3 +39,6 @@ for case, result in sorted(rows, key=key):
         print("pass|1|%s|" % case)
     else:
         print("fail|1|%s|behaviour %s, close %s, the server's close code %s" % (case, behaviour, close, result.get("remoteCloseCode")))
+for pattern in (sys.argv[2].split(",") if len(sys.argv) > 2 and sys.argv[2] else []):
+    if not any(fnmatch.fnmatchcase(case, pattern) for case, _ in rows):
+        print("fail|1|pattern %s|matches no case of the report" % pattern)

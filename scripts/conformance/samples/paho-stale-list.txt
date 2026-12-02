@@ -1,0 +1,4 @@
+# the list of paho-list.txt with a name that no case has
+test_basic|publishes to a topic that is not bound
+test_retained_messages|a name that no case of the run has
+test_will_message|a will is refused

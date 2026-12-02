@@ -121,11 +121,15 @@ conf_append() {
 }
 
 # conf_end <tool and version> [<note>...]: counts the cases, records them, prints the line, and
-# exits 1 if one failed.
+# exits 1 if one failed, or if none passed.
 conf_end() {
   tool="$1"
   shift
   passed="$(conf_count pass)"
+  if [ "$passed" -eq 0 ]; then
+    # The tool ran and not one case passed: that is a failure, whatever else was recorded.
+    conf_case fail "no case passed" "the tool ran, and nothing it reported passed"
+  fi
   failed="$(conf_count fail)"
   conf_write "passed $passed, failed $failed" "$tool" "$@"
   echo "conformance: $conf_protocol: passed $passed, failed $failed, tool $tool"

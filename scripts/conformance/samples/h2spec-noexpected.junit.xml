@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="HTTP/2" package="http2/3.5" tests="2" failures="0" skipped="0">
+    <testcase classname="http2/3.5" name="Sends client connection preface" time="0.01"></testcase>
+    <testcase classname="http2/3.5" name="Sends a SETTINGS frame" time="0.01"></testcase>
+  </testsuite>
+</testsuites>

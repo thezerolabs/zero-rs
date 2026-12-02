@@ -1,0 +1,3 @@
+pass|1|over cleartext: the cases that passed|
+fail|1|over cleartext: http2/3.5: Sends a SETTINGS frame|Expected: SETTINGS Frame
+fail|1|over cleartext: http2/3.5: invalid connection preface|the expected failure passed

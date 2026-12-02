@@ -29,6 +29,27 @@ check "unittest output with a list of expected failures" paho-verbose.expected \
   $py "$here/unittest_report.py" "$s/paho-verbose.txt" 1 "MQTT 3.1.1" "$s/paho-list.txt"
 check "unittest output with no verdict" paho-noverdict.expected $py "$here/unittest_report.py" "$s/paho-noverdict.txt" 0 "MQTT 3.1.1"
 check "Autobahn index" autobahn-index.expected $py "$here/autobahn_report.py" "$s/autobahn-index.json"
+check "unittest list holds a name that no case has" paho-stale.expected \
+  $py "$here/unittest_report.py" "$s/paho-verbose.txt" 1 "MQTT 3.1.1" "$s/paho-stale-list.txt"
+check "unittest run of no case" paho-zero.expected $py "$here/unittest_report.py" "$s/paho-zero.txt" 0 "MQTT 3.1.1"
+check "h2spec report without the expected case" h2spec-noexpected.expected \
+  $py "$here/junit_report.py" "$s/h2spec-noexpected.junit.xml" 0 "over cleartext" http2/3.5 "invalid connection preface"
+check "h2spec report where the expected case passed" h2spec-expected-passed.expected \
+  $py "$here/junit_report.py" "$s/h2spec-expected-passed.junit.xml" 1 "over cleartext" http2/3.5 "invalid connection preface"
+check "Autobahn pattern that matches no case" autobahn-pattern.expected $py "$here/autobahn_report.py" "$s/autobahn-index.json" "2.*,5.9,9.9.*"
 check "Autobahn index with no case" autobahn-empty.expected $py "$here/autobahn_report.py" "$s/autobahn-empty.json"
+# A report in which nothing passed (h2spec-nopass.junit.xml: its one case is the expected failure) goes
+# through the reader and then conf_end, which must fail it by the name "no case passed".
+work="$(mktemp -d)"
+python3 -I "$here/junit_report.py" "$s/h2spec-nopass.junit.xml" 1 "over cleartext" http2/3.5 "invalid connection preface" > "$work/lines"
+nothing="$(CONF_WORK="$work" CONFORMANCE_RESULTS="$work" sh -c '. "$1/lib.sh"; conf_begin selftest; conf_append "$2/lines"; conf_end "a tool"' sh "$here" "$work")"
+rc=$?
+rm -rf "$work"
+if [ "$rc" -ne 0 ] && echo "$nothing" | grep -q "failed case: no case passed"; then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo "conformance: selftest: failed case: a report in which nothing passed did not fail (status $rc)"
+fi
 echo "conformance: selftest: passed $passed, failed $failed"
 [ "$failed" -eq 0 ]

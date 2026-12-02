@@ -6,8 +6,8 @@ The file of expected failures has one case on each line, `<test name>|<reason>`;
 lines that begin with # are skipped. Prints one line for each case or group of cases:
 `<pass|fail|skipped|expected>|<count>|<name>|<detail>`.
 
-A case that is on the list and fails is `expected`. A case on the list that passes, and a case off
-the list that fails, are both `fail`, by name. The per-case results come from the lines of a verbose
+A case that is on the list and fails is `expected`. A case on the list that passes, a case off the
+list that fails, and a name on the list that matches no case of the run, are all `fail`, by name. The per-case results come from the lines of a verbose
 run (`test_name (module.Class.test_name) ... ok`). The summary (`Ran N tests`, then `OK` or
 `FAILED (...)`) must be there and agree with the exit status and with the cases found; otherwise
 one failed case, "could not read the tool's output", is printed, and never zero failures.
@@ -50,11 +50,14 @@ if verdict == "FAILED" and failures + errors == 0:
 results = {}
 for name, outcome in re.findall(r"^(\w+) \([\w.]+\)(?:\n.*)? \.\.\. (ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)\s*$", text, re.M):
     results[name] = outcome
-if listed and not results:
-    unreadable("no per-case line (`name (class) ... ok`): is a verbose run accepted?")
+if not results:
+    unreadable("no per-case line (`name (class) ... ok`): is a verbose run accepted? A run of no case is not a pass")
 bad = [n for n, o in results.items() if o in ("FAIL", "ERROR")]
-if results and (len(results) != total or len(bad) != failures + errors):
+if len(results) != total or len(bad) != failures + errors:
     unreadable("%d cases run, %d lines of results, %d failed, the summary counts %d" % (total, len(results), len(bad), failures + errors))
+named = set(re.findall(r"^(?:FAIL|ERROR): (\w+) ", text, re.M))
+if named != set(bad):
+    unreadable("the report names %s as failed and the case lines say %s" % (sorted(named), sorted(bad)))
 passed = 0
 for name, outcome in sorted(results.items()):
     if outcome.startswith("skipped"):
@@ -67,9 +70,7 @@ for name, outcome in sorted(results.items()):
         print("fail|1|%s: %s|it is on the list of expected failures and passed" % (label, name))
     else:
         passed += 1
-if not results:
-    print("pass|%d|%s: the cases that passed|" % (total - failures - errors - skipped, label))
-    for name in re.findall(r"^(?:FAIL|ERROR): (\w+) ", text, re.M):
-        print("fail|1|%s: %s|no per-case lines, so the list of expected failures was not applied" % (label, name))
-else:
-    print("pass|%d|%s: the cases that passed|" % (passed, label))
+for name in sorted(listed):
+    if name not in results:
+        print("fail|1|%s: %s|it is on the list of expected failures and no case of the run has that name" % (label, name))
+print("pass|%d|%s: the cases that passed|" % (passed, label))
