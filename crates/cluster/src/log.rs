@@ -228,6 +228,33 @@ impl Log {
         self.entries.insert(i + 1, rest);
     }
 
+    /// Cuts batch `i`, a faulty batch without a header, after position `at`
+    /// inside it, where a batch is known to end without its header being
+    /// known. The first part's chain hash is not known; the second keeps
+    /// what was known of the whole (its end, and its chain hash if the
+    /// batch after it told it). Both stay faulty and without a header.
+    pub fn cut(&mut self, i: usize, at: u64) {
+        let e = &mut self.entries[i];
+        debug_assert!(e.header.is_none() && !e.intact);
+        debug_assert!(e.first <= at && at < e.last);
+        let rest = Entry {
+            first: at + 1,
+            last: e.last,
+            hash: e.hash,
+            header: None,
+            intact: false,
+            written: e.written,
+        };
+        e.last = at;
+        e.hash = None;
+        self.unknown.insert(e.first);
+        self.faulty.insert(rest.first);
+        if rest.hash.is_none() {
+            self.unknown.insert(rest.first);
+        }
+        self.entries.insert(i + 1, rest);
+    }
+
     /// Records that batch `i` was written whole again by operation `seq`.
     pub fn rewritten(&mut self, i: usize, header: BatchHeader, seq: u64) {
         let e = &mut self.entries[i];
@@ -399,6 +426,28 @@ mod tests {
         assert_eq!(log.hash_at(9), None);
         assert_eq!(log.unknown().iter().copied().collect::<Vec<_>>(), [5]);
         assert_eq!(log.faulty().iter().copied().collect::<Vec<_>>(), [1, 5]);
+    }
+
+    #[test]
+    fn a_batch_without_a_header_is_cut_where_a_batch_is_known_to_end_inside_it() {
+        let mut log = Log::default();
+        log.push(entry(1, 2, Some(10), true));
+        log.push(entry(3, 6, Some(30), false));
+        log.push(entry(7, 7, Some(40), true));
+        log.cut(1, 4);
+        let parts: Vec<_> = log.entries().iter().map(|e| (e.first, e.last)).collect();
+        assert_eq!(parts, [(1, 2), (3, 4), (5, 6), (7, 7)]);
+        assert_eq!(log.hash_at(4), None);
+        assert_eq!(log.hash_at(6), Some(30));
+        assert!(log.get(1).header.is_none() && log.get(2).header.is_none());
+        assert_eq!(log.faulty().iter().copied().collect::<Vec<_>>(), [3, 5]);
+        assert_eq!(log.unknown().iter().copied().collect::<Vec<_>>(), [3]);
+        assert_eq!(log.first_without_header(), Some(3));
+
+        // The chain hash of the first part is learned as any other.
+        log.learn(1, 20, None);
+        assert_eq!(log.hash_at(4), Some(20));
+        assert!(log.unknown().is_empty());
     }
 
     #[test]

@@ -709,7 +709,26 @@ impl Replica {
                     ));
                 }
                 if !r.log.ends_at(c) {
-                    return Err(BootError("no batch ends at the superblock's commit point"));
+                    // A store that tells where a batch starts only by its
+                    // header reports neighbouring batches that lost theirs
+                    // as one, and such a run may go on past the commit
+                    // point. A batch ends there: the run is cut at it. The
+                    // part up to it is committed, and learns the
+                    // superblock's chain hash below; the part after it is
+                    // not known to be, and is treated as any batch above
+                    // the commit point without a header: kept if the log
+                    // followed shows that very batch there, cut off with
+                    // what follows otherwise (DX15124, DX15133).
+                    match r.log.index_holding(c) {
+                        Some(i) if r.log.get(i).header.is_none() && !r.log.get(i).intact => {
+                            r.log.cut(i, c);
+                        }
+                        _ => {
+                            return Err(BootError(
+                                "no batch ends at the superblock's commit point",
+                            ));
+                        }
+                    }
                 }
                 if c == base && Some(sb.commit_chain_hash) != base_hash {
                     return Err(BootError(
