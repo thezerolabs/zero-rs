@@ -502,14 +502,15 @@ fn nanos_since(began: Instant) -> u64 {
     nanos_between(began, Instant::now())
 }
 
-/// A directory of a replica's store that counts and times the creations and
-/// the syncs the store asks of it, and hands out files that do the same
-/// (DX22001). Everything else goes to the directory behind it unchanged.
+/// A directory of a replica's store that counts and times the creations,
+/// the syncs and the listings the store asks of it, and hands out files
+/// that do the same (DX22001). Everything else goes to the directory
+/// behind it unchanged.
 ///
 /// Only the thread that runs the store may call it, since the counters are
 /// that thread's: the one that opens the store, and then the partition's
-/// disk thread. Whoever else reads the same directory, as the readers of
-/// the log do, is given the directory behind it.
+/// disk thread. Whoever else reads the same directory is given another:
+/// the readers of the log a [`ListedDir`].
 struct CountedDir {
     inner: Arc<dyn Dir>,
     tally: Arc<AtomicDiskStats>,
@@ -535,7 +536,10 @@ impl CountedDir {
 
 impl Dir for CountedDir {
     fn list(&self) -> io::Result<Vec<String>> {
-        self.inner.list()
+        let began = Instant::now();
+        let names = self.inner.list();
+        self.tally.call(DiskCall::List, nanos_since(began));
+        names
     }
 
     fn exists(&self, name: &str) -> io::Result<bool> {
@@ -587,6 +591,83 @@ impl Dir for CountedDir {
     fn shares_full_flushes(&self) -> bool {
         self.inner.shares_full_flushes()
     }
+}
+
+/// The directory of a replica's log as its readers are given it: it counts
+/// how often it is listed, and everything else goes to the directory
+/// behind it unchanged, its files as they are (DX22021).
+///
+/// The readers run on several threads, the partition's own and its
+/// follower's, so a listing is added to the count as one step. Nothing is
+/// added to a read: a listing is the one call a reader makes that grows
+/// with the log.
+struct ListedDir {
+    inner: Arc<dyn Dir>,
+    tally: Arc<AtomicDiskStats>,
+}
+
+impl ListedDir {
+    fn over(inner: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> Arc<dyn Dir> {
+        Arc::new(ListedDir {
+            inner,
+            tally: tally.clone(),
+        })
+    }
+}
+
+impl Dir for ListedDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.tally.reader_listed();
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.open(name)
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        self.inner.create(name)
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        self.inner.sync()
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(ListedDir::over(self.inner.subdir(name)?, &self.tally))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        self.inner.begin_prepare(name, len)
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.inner.shares_full_flushes()
+    }
+}
+
+/// Opens the readers of a replica's log in `log`, which count their
+/// listings of it into `tally` (DX22021). Only what is opened here is
+/// counted: a reader given the directory itself would list unseen, and
+/// the count would say that nothing was listed.
+fn counted_readers(log: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> OpenReader {
+    BatchReader::opener(ListedDir::over(log, tally))
 }
 
 /// A file of a [`CountedDir`].
@@ -1712,8 +1793,10 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         }
         // The store is handed directories that count its disk work, from
         // here on. The readers of the log, and the standby with its
-        // snapshots, keep the directories themselves: they run on other
-        // threads, and what they do is not the replica's disk work.
+        // snapshots, run on other threads, and what they do is not the
+        // replica's disk work: the standby keeps the directory itself, and
+        // of what the readers do only their listings of the log are
+        // counted.
         let tally = Arc::new(AtomicDiskStats::default());
         let (mut store, boot, _) = BatchStore::boot(
             CountedDir::over(dirs.log.clone(), &tally),
@@ -1735,7 +1818,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         let replica = Replica::new(rc, boot, started, &mut out)
             .map_err(|e| RuntimeError::Config(format!("partition {partition}: {e}")))?;
         let point = ReadPoint::new();
-        let open = BatchReader::opener(dirs.log.clone());
+        let open = counted_readers(dirs.log.clone(), &tally);
         let reader = || committed_reader(&open, &point).map_err(|e| failed(e.into()));
         let engine_cfg = EngineConfig {
             partition,
@@ -2041,6 +2124,7 @@ mod tests {
             dir_syncs: 1,
             write_syncs: 0,
             prepares: 0,
+            lists: 0,
             durable_writes: 2,
         };
         assert_eq!(one.append_calls, calls);
@@ -2087,5 +2171,76 @@ mod tests {
             opened.other_calls.durable_writes + 1
         );
         assert_eq!(three.other_calls.waits(), opened.other_calls.waits() + 1);
+    }
+
+    #[test]
+    fn a_reader_that_seeks_lists_the_log_once_and_one_that_reads_on_lists_nothing() {
+        let disk = SimDisk::new(23, SimClock::new(0));
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
+        let tally = Arc::new(AtomicDiskStats::default());
+        let (mut store, _, _) = BatchStore::boot(
+            CountedDir::over(disk.dir("log"), &tally),
+            CountedDir::over(disk.dir("meta"), &tally),
+        )
+        .unwrap();
+        // The store lists its log once as it opens, to find what it holds.
+        let opened = tally.load();
+        assert_eq!(opened.other_calls.lists, 1);
+        assert_eq!((opened.append_calls.lists, opened.reader_lists), (0, 0));
+
+        // Six batches of one record each. An append lists nothing.
+        let mut parent = 0;
+        for first in 1..=6 {
+            let (bytes, hash) = frame(first, parent);
+            parent = hash;
+            let op = DiskOp::Append {
+                first,
+                frame: bytes,
+            };
+            assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
+        }
+        let appended = tally.load();
+        assert_eq!(appended.appends, 6);
+        assert_eq!(appended.lists(), 1);
+
+        let open = counted_readers(disk.dir("log"), &tally);
+        let mut reader = open().unwrap();
+        let mut read = Vec::new();
+        let mut visit = |lsn: Lsn, _: &[u8]| -> Result<(), LogError> {
+            read.push(lsn.0);
+            Ok(())
+        };
+        // A reader that starts at a position lists the log, once, to find
+        // the batch that holds it.
+        assert_eq!(reader.read(Lsn(3), 1, &mut visit).unwrap(), Lsn(4));
+        assert_eq!(tally.load().reader_lists, 1);
+        // Reading on from where it was, into the batches that follow,
+        // lists nothing; nor does reading again the batch it read last.
+        assert_eq!(reader.read(Lsn(4), 2, &mut visit).unwrap(), Lsn(6));
+        assert_eq!(reader.read(Lsn(5), 1, &mut visit).unwrap(), Lsn(6));
+        assert_eq!(reader.read(Lsn(6), 9, &mut visit).unwrap(), Lsn(7));
+        // Nor does asking for more at the end of the log.
+        assert_eq!(reader.read(Lsn(7), 9, &mut visit).unwrap(), Lsn(7));
+        assert_eq!(tally.load().reader_lists, 1);
+        // A position that is neither in the batch it read last nor right
+        // after it is found by listing again.
+        assert_eq!(reader.read(Lsn(1), 1, &mut visit).unwrap(), Lsn(2));
+        assert_eq!(tally.load().reader_lists, 2);
+        // Every reader lists for its first read.
+        let mut other = open().unwrap();
+        assert_eq!(other.read(Lsn(1), 9, &mut visit).unwrap(), Lsn(7));
+        assert_eq!(tally.load().reader_lists, 3);
+        assert_eq!(read, [3, 4, 5, 5, 6, 1, 1, 2, 3, 4, 5, 6]);
+
+        // The readers' listings are counted apart from the store's own,
+        // which lists again when it releases what a snapshot covers.
+        let read_by_now = tally.load();
+        assert_eq!(read_by_now.other_calls, appended.other_calls);
+        let op = DiskOp::Release { upto: 2 };
+        assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
+        let released = tally.load();
+        assert_eq!(released.other_calls.lists, 2);
+        assert_eq!((released.append_calls.lists, released.reader_lists), (0, 3));
+        assert_eq!(released.lists(), 5);
     }
 }

@@ -27,8 +27,9 @@ const STEPS: [&str; 7] = [
 ];
 
 /// Checks the lines of one loop, the first of `lines`: what a batch took,
-/// then a timed line for an append and for each of its steps in order.
-/// Returns how many lines it read.
+/// then a timed line for an append and for each of its steps in order, the
+/// other operations, and how often a directory was listed. Returns how
+/// many lines it read.
 fn check_loop(lines: &[String], name: &str) -> usize {
     let text = lines.join("\n");
     let head = format!("replicas' disk work in {name}");
@@ -62,6 +63,20 @@ fn check_loop(lines: &[String], name: &str) -> usize {
     at += 1;
     assert!(
         lines[at].trim_start().starts_with("other disk operations "),
+        "{text}"
+    );
+    at += 1;
+    // How often a directory was listed, by the stores and by the readers
+    // of their logs: two counts, whatever they are.
+    let listed = lines[at].trim_start();
+    let counts = listed
+        .strip_prefix("directory listings: ")
+        .and_then(|rest| rest.strip_suffix(" by readers of the log"))
+        .and_then(|rest| rest.split_once(" by the stores' own operations, "));
+    assert!(
+        counts.is_some_and(|(stores, readers)| {
+            stores.parse::<u64>().is_ok() && readers.parse::<u64>().is_ok()
+        }),
         "{text}"
     );
     at + 1

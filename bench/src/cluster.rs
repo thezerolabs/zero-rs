@@ -5,8 +5,10 @@
 //! it starts and after it ends, outside the time it measures, and the
 //! group keeps the difference: the lines of [`LocalGroup::breakdown`],
 //! which [`LocalGroup::shutdown`] prints at the end of a run (DX22009).
-//! They say what an appended batch took of its replica's disk, and what the
-//! replicas' threads handed each other for each round (DX22019).
+//! They say what an appended batch took of its replica's disk, how often
+//! the stores and the readers of their logs listed a directory (DX22021),
+//! and what the replicas' threads handed each other for each round
+//! (DX22019).
 //! The counters are read while the replicas' threads go on, so an append
 //! or a round under way when a loop starts or ends is counted partly with
 //! each side.
@@ -383,6 +385,12 @@ fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> 
         disk.other.mean() / 1000.0,
         micros(disk.other.quantile(0.5)),
         micros(disk.other.quantile(0.99)),
+    ));
+    // A store that finds its batches without a listing shows none here.
+    lines.push(format!(
+        "  directory listings: {} by the stores' own operations, {} by readers of the log",
+        calls.lists + others.lists,
+        disk.reader_lists,
     ));
     if let Some(commits) = journal {
         lines.push(format!(

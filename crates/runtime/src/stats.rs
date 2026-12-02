@@ -261,10 +261,12 @@ pub enum DiskCall {
     /// content, timed from when it was begun until it was found done: not
     /// how long the work took if nobody looked for a while.
     Prepare,
+    /// A listing of the names in a directory.
+    List,
 }
 
 /// How many kinds of [`DiskCall`] there are.
-const CALLS: usize = 6;
+const CALLS: usize = 7;
 
 impl DiskCall {
     const ALL: [DiskCall; CALLS] = [
@@ -274,6 +276,7 @@ impl DiskCall {
         DiskCall::DirSync,
         DiskCall::WriteSync,
         DiskCall::Prepare,
+        DiskCall::List,
     ];
 
     /// What the call is, in words.
@@ -285,6 +288,7 @@ impl DiskCall {
             DiskCall::DirSync => "directory sync",
             DiskCall::WriteSync => "write-and-sync",
             DiskCall::Prepare => "creation ahead",
+            DiskCall::List => "directory listing",
         }
     }
 }
@@ -304,6 +308,8 @@ pub struct DiskCalls {
     pub write_syncs: u64,
     /// Files created ahead of their use.
     pub prepares: u64,
+    /// Listings of a directory (DX22021).
+    pub lists: u64,
     /// Durable writes: syncs of a file that had been written to since its
     /// last sync, and writes that sync their file themselves, each counted
     /// once it succeeded. A sync of a file with nothing new in it is not
@@ -325,6 +331,7 @@ impl DiskCalls {
         self.dir_syncs += other.dir_syncs;
         self.write_syncs += other.write_syncs;
         self.prepares += other.prepares;
+        self.lists += other.lists;
         self.durable_writes += other.durable_writes;
     }
 
@@ -336,6 +343,7 @@ impl DiskCalls {
             dir_syncs: self.dir_syncs.saturating_sub(earlier.dir_syncs),
             write_syncs: self.write_syncs.saturating_sub(earlier.write_syncs),
             prepares: self.prepares.saturating_sub(earlier.prepares),
+            lists: self.lists.saturating_sub(earlier.lists),
             durable_writes: self.durable_writes.saturating_sub(earlier.durable_writes),
         }
     }
@@ -357,6 +365,7 @@ impl AtomicDiskCalls {
             dir_syncs: of(DiskCall::DirSync),
             write_syncs: of(DiskCall::WriteSync),
             prepares: of(DiskCall::Prepare),
+            lists: of(DiskCall::List),
             durable_writes: self.durable.load(Ordering::Relaxed),
         }
     }
@@ -401,10 +410,21 @@ pub struct DiskStats {
     pub other_calls: DiskCalls,
     /// How long each of the other operations took.
     pub other: Times,
+    /// Listings of the log's directory that the readers of the log made,
+    /// on whichever thread reads: the standby, the engine, a subscription
+    /// catching up. The store's own listings are with its calls (DX22021).
+    pub reader_lists: u64,
 }
 
 impl DiskStats {
+    /// How often a directory was listed: by the store, in its appends, its
+    /// other operations and as it opened, and by the readers of its log.
+    pub fn lists(&self) -> u64 {
+        self.append_calls.lists + self.other_calls.lists + self.reader_lists
+    }
+
     fn add(&mut self, other: &DiskStats) {
+        self.reader_lists += other.reader_lists;
         self.appends += other.appends;
         self.append_calls.add(&other.append_calls);
         self.append.add(&other.append);
@@ -443,15 +463,20 @@ impl DiskStats {
             others: self.others.saturating_sub(earlier.others),
             other_calls: self.other_calls.since(&earlier.other_calls),
             other: self.other.since(&earlier.other),
+            reader_lists: self.reader_lists.saturating_sub(earlier.reader_lists),
         }
     }
 }
 
 /// [`DiskStats`] as they are counted. Only the thread that runs the store
 /// writes them: the one that opens it as the runtime starts, and from then
-/// on the partition's disk thread.
+/// on the partition's disk thread. The one exception is the count of the
+/// readers' listings, which whoever reads the log adds to as one step.
 #[derive(Default)]
 pub(crate) struct AtomicDiskStats {
+    /// Listings by the readers of the log, on a line of its own: several
+    /// threads write it.
+    reader_lists: CachePadded<AtomicU64>,
     /// Whether the operation under way is an append.
     appending: AtomicBool,
     /// How many calls of each kind the operation under way has made.
@@ -504,6 +529,11 @@ impl AtomicDiskStats {
         bump(&self.unplaced, 1);
     }
 
+    /// A reader of the log listed its directory. Any thread may say so.
+    pub(crate) fn reader_listed(&self) {
+        self.reader_lists.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A call of the store made a write durable.
     pub(crate) fn durable(&self) {
         if self.appending.load(Ordering::Relaxed) {
@@ -544,6 +574,7 @@ impl AtomicDiskStats {
             others: self.others.load(relaxed),
             other_calls: self.other_calls.load(),
             other: self.other.load(),
+            reader_lists: self.reader_lists.load(relaxed),
         }
     }
 }
@@ -1063,6 +1094,7 @@ mod tests {
             dir_syncs: 2,
             write_syncs: 0,
             prepares: 0,
+            lists: 0,
             durable_writes: 4,
         };
         assert_eq!(stats.append_calls, calls);
@@ -1147,6 +1179,52 @@ mod tests {
                 (DiskCall::DirSync, 1, 1, 2_000),
             ]
         );
+    }
+
+    #[test]
+    fn listings_by_a_store_and_by_the_readers_of_its_log_are_counted_apart_and_add_up() {
+        let tally = AtomicDiskStats::default();
+        // The store lists as it opens, when no operation is under way, and
+        // in an operation that is not an append.
+        tally.call(DiskCall::List, 700);
+        tally.begin(false);
+        tally.call(DiskCall::List, 900);
+        tally.end(1_000);
+        for _ in 0..3 {
+            tally.reader_listed();
+        }
+        let first = tally.load();
+        assert_eq!(first.other_calls.lists, 2);
+        assert_eq!(first.append_calls.lists, 0);
+        assert_eq!(first.reader_lists, 3);
+        assert_eq!(first.lists(), 5);
+        // A listing waits for no device, and is no durable write.
+        assert_eq!(first.other_calls.waits(), 0);
+        assert_eq!(first.other_calls.durable_writes, 0);
+
+        // A listing that an append makes is a step of it, timed like one.
+        tally.begin(true);
+        tally.call(DiskCall::List, 400);
+        tally.end(500);
+        tally.reader_listed();
+        let second = tally.load();
+        assert_eq!(second.append_calls.lists, 1);
+        assert_eq!(steps(&second), [(DiskCall::List, 1, 1, 400)]);
+        assert_eq!(second.lists(), 7);
+
+        let of = |disk: DiskStats| GroupStats {
+            disk,
+            hand: HandOffs::default(),
+        };
+        let since = of(second.clone()).since(&of(first.clone()));
+        assert_eq!(since.disk.append_calls.lists, 1);
+        assert_eq!(since.disk.other_calls.lists, 0);
+        assert_eq!(since.disk.reader_lists, 1);
+        assert_eq!(since.disk.lists(), 2);
+        let mut sum = of(first);
+        sum.add(&of(second));
+        assert_eq!(sum.disk.reader_lists, 7);
+        assert_eq!(sum.disk.lists(), 12);
     }
 
     #[test]
