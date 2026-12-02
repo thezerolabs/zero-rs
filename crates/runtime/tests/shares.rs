@@ -2,10 +2,14 @@
 //! the embedding program's own calls, as one more source beside the edge
 //! ports.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use zero_rs_runtime::{EdgeEvent, EdgePort, Origin, Outcome, Runtime, RuntimeError, Storage};
-use zr_core::{Log, PartitionId, RefusalCode, SnapshotStore, StoreError};
+use zero_rs_runtime::{
+    Call, EdgeEvent, EdgePort, Handle, Origin, Outcome, Runtime, RuntimeConfig, RuntimeError,
+    Storage,
+};
+use zr_core::{Log, PartitionId, Refusal, RefusalCode, SnapshotStore, StoreError};
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Command, Ledger};
 
@@ -125,6 +129,161 @@ fn an_embedding_program_that_floods_a_partition_leaves_an_edge_its_share() {
             "a command the embedding program queued was not accepted"
         );
     }
+    drop(port);
+    runtime.shutdown();
+}
+
+/// A runtime of one partition on `log`, with a queue of 64 and an engine
+/// that takes four commands while the log holds them up, changed by
+/// `change`.
+fn start(log: &MemLog, change: impl FnOnce(&mut RuntimeConfig)) -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .storage(HeldLog(log.clone()))
+        .configure(|cfg| {
+            cfg.request_queue = 64;
+            cfg.engine.max_waiting = 4;
+            change(cfg);
+        })
+        .start()
+        .unwrap()
+}
+
+/// Sends commands through `handle` until one is refused, and returns the
+/// calls that were taken and the refusal. The log must be held up.
+fn flood(handle: &Handle<Ledger>) -> (Vec<Call<Outcome<Ledger>>>, Refusal) {
+    let mut calls = Vec::new();
+    loop {
+        assert!(
+            calls.len() <= 64 + 4,
+            "the embedding program was never turned away"
+        );
+        let call = handle.command("alice", Command::Deposit(1));
+        if call.is_ready() {
+            match call.wait() {
+                Outcome::Refused(refusal) => return (calls, refusal),
+                other => panic!("the embedding program was answered {other:?}"),
+            }
+        }
+        calls.push(call);
+    }
+}
+
+/// Waits for every call, and returns how many were accepted. Any other
+/// answer must be `code`.
+fn accepted_of(calls: Vec<Call<Outcome<Ledger>>>, code: RefusalCode) -> usize {
+    let mut accepted = 0;
+    for call in calls {
+        let Ok(outcome) = call.wait_timeout(LONG) else {
+            panic!("a call was never answered");
+        };
+        match outcome {
+            Outcome::Accepted { .. } => accepted += 1,
+            Outcome::Refused(refusal) => assert_eq!(refusal.code, code, "{refusal:?}"),
+            other => panic!("a call was answered {other:?}"),
+        }
+    }
+    accepted
+}
+
+#[test]
+fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its_own_is_let_go() {
+    let log = MemLog::new();
+    let runtime = start(&log, |_| {});
+    let handle = runtime.handle();
+    // Before a port is made, nothing but the queue bounds it.
+    assert_eq!(handle.share(), None);
+    let port = runtime.edge(|| {}).unwrap();
+    let share = port.share();
+    assert_eq!(handle.share(), Some(share));
+    let mut kept = handle.subscribe("alice");
+    assert!(matches!(
+        kept.recv_timeout(LONG).unwrap(),
+        Some(Outcome::Subscribed { .. })
+    ));
+
+    log.hold(true);
+    let (calls, refusal) = flood(&handle);
+    let mut refused = handle.subscribe("alice");
+    let subscription = refused.recv_timeout(LONG).unwrap();
+    // A drop past the share is let go, not counted.
+    drop(kept);
+    let counted = handle.share_refused(0);
+    let stats = handle.stats_snapshot(0).unwrap();
+    log.hold(false);
+
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert_eq!(
+        refusal.retry_after_ms,
+        runtime.config().engine.retry_after_ms
+    );
+    assert_eq!(
+        refusal.detail,
+        "the embedding program has its whole share of the partition's queue in use"
+    );
+    assert!(
+        calls.len() >= share,
+        "refused after {} of a share of {share}",
+        calls.len()
+    );
+    assert!(stats.queued <= share, "{} queued", stats.queued);
+    match subscription {
+        Some(Outcome::Refused(subscribe)) => assert_eq!(subscribe, refusal),
+        other => panic!("the subscription past the share was answered {other:?}"),
+    }
+    assert_eq!(counted, 2, "the command and the subscription");
+    assert_eq!(stats.queue_refused, 0, "the queue was never full");
+    let queued = calls.len();
+    assert_eq!(accepted_of(calls, RefusalCode::Overloaded), queued);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_share_of_the_whole_queue_holds_the_embedding_program_to_none_of_its_own() {
+    let log = MemLog::new();
+    let runtime = start(&log, |cfg| cfg.edge_share = NonZeroUsize::new(64));
+    let handle = runtime.handle();
+    let port = runtime.edge(|| {}).unwrap();
+    assert_eq!((port.share(), handle.share()), (64, None));
+
+    log.hold(true);
+    let (calls, refusal) = flood(&handle);
+    let stats = handle.stats_snapshot(0).unwrap();
+    log.hold(false);
+
+    assert_eq!(refusal.code, RefusalCode::Overloaded);
+    assert_eq!(refusal.detail, "", "refused for the full queue");
+    assert_eq!(stats.queued, 64);
+    assert_eq!((stats.queue_refused, handle.share_refused(0)), (1, 0));
+    // The queue was full, and the engine had taken at most four.
+    let queued = calls.len();
+    assert!((64..=64 + 4).contains(&queued), "{queued} taken");
+    assert_eq!(accepted_of(calls, RefusalCode::Overloaded), queued);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn an_embedding_program_at_its_share_is_told_that_the_partition_stopped() {
+    let log = MemLog::new();
+    let runtime = start(&log, |_| {});
+    let handle = runtime.handle();
+    let port = runtime.edge(|| {}).unwrap();
+
+    log.hold(true);
+    let (calls, _) = flood(&handle);
+    // The write in flight fails, which stops the partition while the
+    // embedding program has its whole share in its queue.
+    log.fail_next_appends(1);
+    log.hold(false);
+    assert_eq!(accepted_of(calls, RefusalCode::Stopped), 0);
+    wait_for("the partition to stop", || port.is_stopped(0));
+
+    match handle.command("alice", Command::Deposit(1)).wait() {
+        Outcome::Refused(refusal) => assert_eq!(refusal.code, RefusalCode::Stopped),
+        other => panic!("the embedding program was answered {other:?}"),
+    }
+    assert_eq!(handle.share_refused(0), 1, "only the flood's last command");
     drop(port);
     runtime.shutdown();
 }

@@ -804,6 +804,8 @@ fn the_counters_answer_at_once_and_exactly_while_a_partition_queue_is_full() {
         .configure(|cfg| {
             cfg.request_queue = 8;
             cfg.engine.max_waiting = 4;
+            // A share of the whole queue, so that the handle fills it.
+            cfg.edge_share = std::num::NonZeroUsize::new(8);
         })
         .start()
         .unwrap();
