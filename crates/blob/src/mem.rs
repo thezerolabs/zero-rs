@@ -32,8 +32,8 @@ struct Blobs {
     tenants: HashMap<[u8; 32], (usize, u64)>,
     /// Under a limit on the bytes a tenant adds, for each tenant that has
     /// added any, by its key, the bytes of new blobs it has kept for good
-    /// by `finish`: for at most
-    /// [`MAX_COUNTED_TENANTS`](crate::file::MAX_COUNTED_TENANTS) tenants.
+    /// by `finish`: for at most [`BlobConfig::max_counted_tenants`]
+    /// tenants.
     added: HashMap<[u8; 32], u64>,
     writes: BTreeMap<u64, Writing>,
     next_id: u64,
@@ -251,7 +251,7 @@ impl BlobStore for MemBlobStore {
             && let Some(limit) = state.config.max_added_bytes_per_tenant
         {
             let counted = state.added.get(&key).copied();
-            let tenants = state.added.len();
+            let tenants = (state.added.len(), state.config.max_counted_tenants);
             let added = counted.unwrap_or(0);
             if let Some(why) = past_added(limit, added, name.len, counted.is_some(), tenants) {
                 return Err(StoreError::Invalid(why));
@@ -720,5 +720,37 @@ mod tests {
         }
         let counted: Vec<u64> = store.lock().added.values().copied().collect();
         assert_eq!(counted, [4]);
+    }
+
+    #[test]
+    fn the_most_tenants_counted_is_a_setting_within_bounds() {
+        let keyed = |most| BlobConfig {
+            scope: crate::BlobScope::TenantKeyed {
+                secret: crate::BlobSecret::new([3u8; 32]),
+            },
+            max_added_bytes_per_tenant: Some(100),
+            max_counted_tenants: most,
+            ..BlobConfig::default()
+        };
+        for most in [0, (1 << 24) + 1] {
+            let refused = MemBlobStore::with_config(keyed(most)).err();
+            assert!(
+                matches!(&refused, Some(StoreError::Invalid(why)) if why.contains("max_counted_tenants")),
+                "{most}: {refused:?}"
+            );
+        }
+        let mut store = MemBlobStore::with_config(keyed(1)).unwrap();
+        let mut keep = |tenant: &[u8], content: &[u8]| {
+            let id = store.begin_for(tenant).unwrap();
+            store.write(id, content).unwrap();
+            store.finish(id)
+        };
+        keep(b"a", b"first").unwrap();
+        let refused = keep(b"b", b"second");
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("counts what 1 tenants add")),
+            "{refused:?}"
+        );
+        keep(b"a", b"again").unwrap();
     }
 }

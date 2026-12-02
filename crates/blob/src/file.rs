@@ -174,11 +174,15 @@
 //! refused with [`StoreError::Invalid`], not [`StoreError::Full`], since
 //! trying again does not succeed until the store is opened again.
 //!
-//! The store counts what at most [`MAX_COUNTED_TENANTS`] tenants add while
-//! it is open: some 60 bytes each, under 5 MiB in all. A tenant it does not
-//! count yet is refused in the same way once it counts that many, and the
-//! count of a tenant whose bytes all turned out to be there already is
-//! removed.
+//! The store counts what at most [`BlobConfig::max_counted_tenants`]
+//! tenants add while it is open: some 60 bytes each, under 5 MiB in all at
+//! the default of 65,536. A tenant it does not count yet is refused in the
+//! same way once it counts that many. A tenant is counted from its first
+//! finish of a new blob that is not empty, and stops being counted when
+//! its count falls back to nothing, as it does when the bytes of every
+//! blob it was finishing turned out to be there already. A count does not
+//! fall once a blob is in place, so a tenant counted stays counted until
+//! the store is opened again.
 //!
 //! # Opening
 //!
@@ -249,21 +253,20 @@ use crate::scope::{BlobScope, Namer};
 /// [`BlobConfig::max_blob`] cannot be set higher.
 pub const MAX_BLOB_BYTES: u64 = 1 << 40;
 
-/// The most tenants a store counts the added bytes of while it is open,
-/// under [`BlobConfig::max_added_bytes_per_tenant`]. See Tenants in
-/// [`crate::file`].
-pub const MAX_COUNTED_TENANTS: usize = 65_536;
+/// The highest [`BlobConfig::max_counted_tenants`] a store takes: some 60
+/// bytes each, 1 GiB in all.
+const MAX_COUNTED_TENANTS: usize = 1 << 24;
 
 /// Why a blob of `len` bytes may not be added for a tenant that has added
 /// `added` bytes under the limit `limit`, if it may not: `counted` says
 /// whether the store counts the tenant already, among the `tenants` it
-/// counts.
+/// counts of the `most` it may.
 pub(crate) fn past_added(
     limit: u64,
     added: u64,
     len: u64,
     counted: bool,
-    tenants: usize,
+    (tenants, most): (usize, usize),
 ) -> Option<String> {
     if len == 0 {
         return None;
@@ -273,10 +276,9 @@ pub(crate) fn past_added(
             "the tenant has added {added} bytes since the store was opened, and may add {limit}"
         ));
     }
-    if !counted && tenants >= MAX_COUNTED_TENANTS {
+    if !counted && tenants >= most {
         return Some(format!(
-            "the store counts what {MAX_COUNTED_TENANTS} tenants add while it is open, the most \
-             it counts"
+            "the store counts what {most} tenants add while it is open, the most it counts"
         ));
     }
     None
@@ -361,6 +363,13 @@ pub struct BlobConfig {
     /// refused with [`StoreError::Invalid`]. See Tenants in
     /// [`crate::file`].
     pub max_added_bytes_per_tenant: Option<u64>,
+    /// Under [`BlobConfig::max_added_bytes_per_tenant`], the most tenants
+    /// whose added bytes the store counts while it is open. A tenant not
+    /// counted yet is refused with [`StoreError::Invalid`] once the store
+    /// counts this many, until the store is opened again. Default 65,536;
+    /// at least 1 and at most 16,777,216, for some 60 bytes of memory each.
+    /// See Tenants in [`crate::file`].
+    pub max_counted_tenants: usize,
 }
 
 impl Default for BlobConfig {
@@ -377,6 +386,7 @@ impl Default for BlobConfig {
             max_staged_per_tenant: None,
             max_staged_bytes_per_tenant: None,
             max_added_bytes_per_tenant: None,
+            max_counted_tenants: 65_536,
         }
     }
 }
@@ -407,6 +417,12 @@ impl BlobConfig {
             return Err(StoreError::Invalid(
                 "max_staged_per_tenant must be at least 1 when it is set".into(),
             ));
+        }
+        if !(1..=MAX_COUNTED_TENANTS).contains(&self.max_counted_tenants) {
+            return Err(StoreError::Invalid(format!(
+                "max_counted_tenants is {}, and must be from 1 to {MAX_COUNTED_TENANTS}",
+                self.max_counted_tenants
+            )));
         }
         self.scope.check().map_err(StoreError::Invalid)
     }
@@ -990,7 +1006,8 @@ struct Shared {
     swept: Mutex<u64>,
     /// Under tenant keying and a limit on the bytes a tenant adds, the
     /// bytes each tenant has added by `finish` since the store was opened,
-    /// by the tenant's key: for at most [`MAX_COUNTED_TENANTS`] tenants.
+    /// by the tenant's key: for at most [`BlobConfig::max_counted_tenants`]
+    /// tenants.
     added: Mutex<HashMap<[u8; 32], Added>>,
 }
 
@@ -1644,7 +1661,8 @@ impl FileBlobStore {
         let mut added = shared.added();
         let counted = added.get(tenant);
         let taken = counted.map_or(0, |counted| counted.bytes.saturating_add(counted.pending));
-        if let Some(why) = past_added(limit, taken, name.len, counted.is_some(), added.len()) {
+        let tenants = (added.len(), shared.config.max_counted_tenants);
+        if let Some(why) = past_added(limit, taken, name.len, counted.is_some(), tenants) {
             drop(added);
             // A blob that is there already adds nothing.
             if shared.in_place(name)? {
@@ -5306,5 +5324,35 @@ mod tests {
         put_for(&mut store, b"a", b"kept");
         assert!(store.shared.added().is_empty());
         assert_eq!(store.tenant_use(b"a").added_bytes, 0);
+    }
+
+    #[test]
+    fn the_most_tenants_counted_is_a_setting_within_bounds() {
+        let disk = disk();
+        for most in [0, (1 << 24) + 1] {
+            let mut config = keyed(3);
+            config.max_counted_tenants = most;
+            let refused = FileBlobStore::open(disk.dir("b"), config).err();
+            assert!(
+                matches!(&refused, Some(StoreError::Invalid(why)) if why.contains("max_counted_tenants")),
+                "{most}: {refused:?}"
+            );
+        }
+        let mut config = keyed(3);
+        config.max_added_bytes_per_tenant = Some(100);
+        config.max_counted_tenants = 2;
+        let mut store = FileBlobStore::open(disk.dir("b"), config).unwrap();
+        put_for(&mut store, b"a", b"first");
+        put_for(&mut store, b"b", b"second");
+        let id = store.begin_for(b"c").unwrap();
+        store.write(id, b"third").unwrap();
+        let refused = store.finish(id);
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("counts what 2 tenants add")),
+            "{refused:?}"
+        );
+        // A tenant counted already goes on.
+        put_for(&mut store, b"a", b"again");
+        assert_eq!(store.shared.added().len(), 2);
     }
 }

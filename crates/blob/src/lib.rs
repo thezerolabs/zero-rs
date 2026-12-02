@@ -48,6 +48,6 @@ pub mod file;
 pub mod mem;
 pub mod scope;
 
-pub use file::{BlobConfig, FileBlobStore, MAX_BLOB_BYTES, MAX_COUNTED_TENANTS, TenantUse};
+pub use file::{BlobConfig, FileBlobStore, MAX_BLOB_BYTES, TenantUse};
 pub use mem::MemBlobStore;
 pub use scope::{BlobScope, BlobSecret, MIN_SECRET_BYTES};
