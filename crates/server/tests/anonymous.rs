@@ -239,3 +239,90 @@ fn smtp_after_starttls_does_not_give_anonymous_mail_the_tenant_of_its_server_nam
     server.shutdown();
     runtime.shutdown();
 }
+
+/// A loopback address whose port was free a moment ago.
+fn free_address() -> SocketAddr {
+    std::net::TcpListener::bind(local())
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+/// Checks that map the name `localhost` to the tenant `acme`, with no
+/// authentication check: each message that comes with that name would be
+/// refused, unless `anonymous`.
+fn tenants_only(anonymous: bool) -> Checks {
+    let tenant = TenantCheck::new()
+        .server_name("localhost", "acme")
+        .unwrap()
+        .allow_anonymous(anonymous);
+    Checks::new().with(Slot::Tenant, Box::new(tenant))
+}
+
+#[test]
+fn a_server_that_would_refuse_every_message_of_its_server_names_does_not_start() {
+    let runtime = ledger();
+    let (plain, named) = (free_address(), free_address());
+    let refused = Server::builder(&runtime)
+        .listen(Protocol::Http, plain)
+        .listen(Protocol::Https, named)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .configure(|cfg| cfg.edges = 2)
+        .checks(|_| tenants_only(false))
+        .start();
+    let why = match refused {
+        Ok(_) => panic!("the server started"),
+        Err(zero_rs_server::ServerError::Config(why)) => why,
+        Err(other) => panic!("{other:?}"),
+    };
+    assert!(
+        why.contains(&format!("listener 1 (Https on {named})")),
+        "{why}"
+    );
+    assert!(why.contains("Slot::Authenticate"), "{why}");
+    assert!(why.contains("allow_anonymous(true)"), "{why}");
+    // Nothing it bound is left listening.
+    for addr in [plain, named] {
+        drop(std::net::TcpListener::bind(addr).unwrap());
+    }
+
+    // With either line added it starts on the same addresses, and a client
+    // that sends no credential is given the name's tenant where anonymous
+    // use is allowed.
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, plain)
+        .listen(Protocol::Https, named)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .configure(|cfg| cfg.edges = 2)
+        .checks(|_| tenants_only(true))
+        .start()
+        .unwrap();
+    assert_eq!(server.addr(Protocol::Https), Some(named));
+    let mut stream = tls(connect(named), &[b"http/1.1"]);
+    stream
+        .write_all(
+            b"POST /c/deposit?key=erin HTTP/1.1\r\nhost: localhost\r\ncontent-length: 1\r\n\r\n3",
+        )
+        .unwrap();
+    let (status, body) = http_response(&mut BufReader::new(stream));
+    assert_eq!((status, body.as_str()), (200, "3"));
+    server.shutdown();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, plain)
+        .listen(Protocol::Https, named)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(|_| checks())
+        .start()
+        .unwrap();
+    server.shutdown();
+
+    // Where no listener carries a server name, the same checks start.
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Http, local())
+        .listen(Protocol::Native, local())
+        .checks(|_| tenants_only(false))
+        .start()
+        .unwrap();
+    server.shutdown();
+    runtime.shutdown();
+}
