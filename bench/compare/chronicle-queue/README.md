@@ -34,7 +34,7 @@ version on the line is read from the name of the `chronicle-queue` jar.
 | Level | Runs | The acknowledgement promises |
 |---|---|---|
 | `none` | every size and rate of the list | The appender has written the message into the queue's current file, mapped into memory, as the next excerpt, in order; the document is closed and the write is visible to any tailer. The operating system writes the page to the disk later. |
-| `disk` | not run | The open-source queue, as this driver was written for it, has no setting that flushes each write to the device before the append returns: what reaches the disk is left to the operating system. See "Not checked here". |
+| `disk` | not run | The driver has no flush of each write that it can rely on: what reaches the disk is left to the operating system. Whether the open-source builder of 5.25 has one (a sync mode) has not been checked; see "Not checked here". |
 | `quorum` | not run | Replication is not in the open-source queue. |
 
 The configuration is the queue's defaults, as its documentation's first

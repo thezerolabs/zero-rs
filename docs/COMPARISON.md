@@ -247,7 +247,7 @@ of `quorum` here is not a measure of a network.
 | Aeron, IPC and UDP | `disk`, `quorum` | Aeron itself keeps nothing on a disk. `disk` is Aeron Archive, recording the IPC stream on the node that has it; `quorum` is Aeron Cluster. |
 | Aeron Archive | `none`, `quorum` | `none` is Aeron without the archive; `quorum` is Aeron Cluster. Archive over UDP is not run: a local recording of a UDP stream is made from the publisher's own buffers, so its figures would be those of IPC. |
 | Aeron Cluster | `none`, `disk` | A cluster has three members and a log on each; one member is not a cluster. |
-| Chronicle Queue | `disk` | The open-source queue, as its driver was written for it, has no setting that flushes each write to the device before the append returns. Its README says what of this was not checked. |
+| Chronicle Queue | `disk` | Not run: the driver has no flush of each write that it can rely on. Whether the open-source builder of 5.25 has one (a sync mode) has not been checked; if it has, this row changes. |
 | Chronicle Queue | `quorum` | Replication is not in the open-source queue. |
 | LMAX Disruptor | `disk`, `quorum` | The Disruptor is a ring in memory, in one process. |
 | TigerBeetle | every run of the list | A transfer is 128 bytes with fixed fields; the bytes a client may choose freely are its user data, 28 bytes in all. Messages of 100 and 1,024 bytes do not fit, and the load is not bent: TigerBeetle has no row. Its driver runs `disk` and `quorum` with messages of 8 to 28 bytes, which are not runs of the list. |

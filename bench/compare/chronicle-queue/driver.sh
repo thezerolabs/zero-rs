@@ -27,7 +27,7 @@ case "${1:-}" in
     case "${3:-}" in
       none) ;;
       disk)
-        echo "the open-source queue has no setting its driver relies on to flush each write to the device before the append returns (README.md)"
+        echo "the driver has no flush of each write to the device that it can rely on; whether the open-source builder of 5.25 has one is not checked (README.md)"
         exit 1
         ;;
       *)
