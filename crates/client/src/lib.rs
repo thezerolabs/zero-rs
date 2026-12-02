@@ -112,10 +112,12 @@
 //! [`Client::set_reconnect`] has turned that on, before the first request.
 //! It then sends again what is safe to send twice, queries, commands with
 //! an idempotency key and subscribes, and makes its subscriptions again
-//! from after the last push each had. A request that is not safe to send
-//! twice is reported on its own, with [`ClientError::OutcomeUnknown`]
-//! carrying its id, and the client goes on. Only when the connection cannot
-//! be made again in the time given is it over.
+//! from after the last push each had. Signals are not in the server's log,
+//! so those sent while the connection was down are not had. A request that
+//! is not safe to send twice is reported on its own, with
+//! [`ClientError::OutcomeUnknown`] carrying its id, and the client goes on.
+//! Only when the connection cannot be made again in the time given is it
+//! over.
 //!
 //! # Limits
 //!
@@ -180,6 +182,7 @@
 pub mod ctl;
 mod group;
 mod inbox;
+mod replay;
 mod stream;
 #[cfg(feature = "tls")]
 mod tls;
@@ -189,7 +192,6 @@ use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::ops::ControlFlow;
-#[cfg(feature = "tls")]
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -198,6 +200,7 @@ use bytes::Bytes;
 use zr_wire::{ClientCodec, ClientEvent};
 
 use crate::inbox::Inbox;
+use crate::replay::Replay;
 use crate::stream::Stream;
 
 pub use group::{DEFAULT_CONNECT_TIMEOUT, GroupClient};
@@ -337,7 +340,7 @@ struct Again {
     /// When the connection was lost, until an answer comes on a new one.
     since: Option<Instant>,
     /// Why it was lost.
-    why: String,
+    why: Arc<str>,
     /// What is still to be sent again on a new connection, in order.
     backlog: VecDeque<RequestId>,
 }
@@ -352,7 +355,7 @@ impl Again {
             resuming: BTreeSet::new(),
             bytes: 0,
             since: None,
-            why: String::new(),
+            why: Arc::from(""),
             backlog: VecDeque::new(),
         }
     }
@@ -504,8 +507,8 @@ pub struct Client {
     awaiting_pong: Option<[u8; 8]>,
     /// What came on a connection that was lost, and the client's own word
     /// for the requests on it that may not be sent again, to hand out
-    /// before anything else.
-    replay: VecDeque<ClientEvent>,
+    /// before anything else. It counts against the limits of the inbox.
+    replay: Replay,
     /// The requests the client has said, in `replay`, it may not send
     /// again.
     lost: BTreeSet<RequestId>,
@@ -531,11 +534,13 @@ impl Client {
         Client::from_stream(TcpStream::connect(addr)?, ClientConfig::default())
     }
 
-    /// Connects to a server, giving up after `timeout`, and sends the
-    /// protocol's opening bytes.
+    /// Connects to a server and sends the protocol's opening bytes, giving
+    /// up with [`io::ErrorKind::TimedOut`] if connecting and the server's
+    /// answer to the hello together take longer than `timeout`.
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Client> {
+        let deadline = Instant::now() + timeout;
         let stream = TcpStream::connect_timeout(addr, timeout)?;
-        Client::plain(stream, ClientConfig::default(), timeout)
+        Client::plain(stream, ClientConfig::default(), left_until(deadline))
     }
 
     /// Makes a client of a connection that is already open: sends the
@@ -548,7 +553,8 @@ impl Client {
     ///
     /// Waiting for the answer gives up with [`io::ErrorKind::TimedOut`]
     /// after ten seconds, or, for a client made by
-    /// [`connect_timeout`](Client::connect_timeout), after that timeout.
+    /// [`connect_timeout`](Client::connect_timeout), once what is left of
+    /// that timeout has passed.
     ///
     /// The frame limits in `config` are the most the client sends or takes;
     /// the server's own, once it has said them, can only lower what it
@@ -672,11 +678,7 @@ impl Client {
         });
         let stream = tls::TlsStream::connect(stream, name, settings, deadline)?;
         // What is left of the time the handshake had is what the hello has.
-        let hello_wait = deadline.map_or(HELLO_WAIT, |deadline| {
-            deadline
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1))
-        });
+        let hello_wait = deadline.map_or(HELLO_WAIT, left_until);
         Client::over(Stream::Tls(Box::new(stream)), config, hello_wait, dial)
     }
 
@@ -723,7 +725,7 @@ impl Client {
             down: false,
             finished: false,
             awaiting_pong: None,
-            replay: VecDeque::new(),
+            replay: Replay::default(),
             lost: BTreeSet::new(),
         };
         client.inbox.set_max_bytes(DEFAULT_MAX_QUEUED_BYTES);
@@ -918,13 +920,20 @@ impl Client {
     /// - A query, a command with an idempotency key and a subscribe are
     ///   sent again, under the same request id, and answered as they would
     ///   have been. A command with a key is carried out once, however often
-    ///   it is sent.
+    ///   it is sent. What is sent again carries the credential set at the
+    ///   time it is sent again ([`set_credential`](Client::set_credential)),
+    ///   not the one it first went with, so a credential renewed in the
+    ///   meantime is the one the server sees.
     /// - A subscription in place is made again from after the last push the
     ///   client had, as [`subscribe_after`](Client::subscribe_after) makes
-    ///   one, so that no push is missed or had twice. The server's second
-    ///   `Subscribed` is not handed out.
+    ///   one, so that no push published from the log is missed or had
+    ///   twice. The server's second `Subscribed` is not handed out. Signals
+    ///   are the exception: they are not in the log, so those sent while the
+    ///   connection was down are not had at all.
     /// - An unsubscribe is answered `Unsubscribed` by the client itself:
-    ///   the subscription is not made again.
+    ///   the subscription is not made again. If its subscribe was in flight
+    ///   too, that `Unsubscribed` is the one reply for the id, with no
+    ///   `Subscribed` before it.
     /// - Anything else, a command without a key, a signal or a blob, may or
     ///   may not have been carried out and is not sent again. The call that
     ///   waits for it, or [`recv`](Client::recv) in its place, fails with
@@ -934,16 +943,27 @@ impl Client {
     ///
     /// The connection is made again by the next call that needs it, or by
     /// [`keep_alive`](Client::keep_alive), and the call waits while it is.
-    /// A call with a read timeout gives up when that passes, with
-    /// [`io::ErrorKind::TimedOut`], and the next call goes on trying. Once
-    /// `within` has passed since the connection was lost with no answer on
-    /// a new one, the call fails with [`ClientError::OutcomeUnknown`] with
-    /// no request id, and the connection is over.
+    /// Each attempt has what is left of the time, and at most ten seconds,
+    /// to connect, finish a TLS handshake and be answered; an attempt that
+    /// fails for any reason, a certificate that is not accepted among them,
+    /// is followed by another after a pause. A call with a read timeout
+    /// gives up when that passes, with [`io::ErrorKind::TimedOut`], and the
+    /// next call goes on trying. Once `within` has passed since the
+    /// connection was lost with no answer on a new one, the call fails with
+    /// [`ClientError::OutcomeUnknown`] with no request id, whose text says
+    /// what the last attempt met, and the connection is over.
     ///
     /// The messages kept to be sent again count against a limit of 16 MiB.
     /// Past it, a query or a keyed command is kept as one that may not be
     /// sent again, and once even that has no room, sending fails with
-    /// [`io::ErrorKind::WouldBlock`] until replies have been received.
+    /// [`io::ErrorKind::WouldBlock`] until replies have been received. What
+    /// a lost connection leaves to be handed out, the replies read from it
+    /// and the client's word for each request it took, counts against the
+    /// limits of [`set_max_queued`](Client::set_max_queued) and
+    /// [`set_max_queued_bytes`](Client::set_max_queued_bytes) with what is
+    /// waiting already: while the two together are at either limit,
+    /// sending fails with [`io::ErrorKind::WouldBlock`] until some of it
+    /// has been received.
     ///
     /// Connecting again is turned on before the first request is queued, or
     /// not at all, and only for a client that knows where it connected to:
@@ -956,7 +976,7 @@ impl Client {
                 let why = self
                     .again
                     .as_ref()
-                    .map_or_else(String::new, |a| a.why.clone());
+                    .map_or_else(String::new, |a| a.why.to_string());
                 self.failed = Some(Failure::Wire(ClientError::OutcomeUnknown {
                     request: None,
                     why: format!("the connection was lost ({why}) and is not to be made again"),
@@ -1434,11 +1454,7 @@ impl Client {
     /// How many replies and pushes have arrived and wait for
     /// [`recv`](Client::recv).
     pub fn waiting(&self) -> usize {
-        let replayed = self.replay.iter();
-        self.inbox.len()
-            + replayed
-                .filter(|event| matches!(event, ClientEvent::Outbound(_)))
-                .count()
+        self.inbox.len() + self.replay.items()
     }
 
     /// How many bytes of requests are queued and have not been sent yet.
@@ -1462,6 +1478,22 @@ impl Client {
     fn make_room(&mut self) -> io::Result<()> {
         if let Some(failure) = self.failed.as_ref().or(self.write_end.as_ref()) {
             return Err(failure.to_error());
+        }
+        // What a lost connection left to be handed out counts against the
+        // limits of the queue, so that a caller that only sends, across any
+        // number of losses, is told to receive it first.
+        if self.replay.items() > 0 {
+            let items = self.inbox.len() + self.replay.items();
+            let bytes = self.inbox.bytes() + self.replay.bytes();
+            if items >= self.inbox.max() || bytes >= self.inbox.max_bytes() {
+                return Err(receive_first(format!(
+                    "{items} replies and pushes of {bytes} bytes, among them what a lost \
+                     connection left, are waiting to be received and the most allowed is {} of \
+                     {} bytes",
+                    self.inbox.max(),
+                    self.inbox.max_bytes()
+                )));
+            }
         }
         if self.down {
             self.redial(self.deadline(Instant::now()))?;
@@ -1619,12 +1651,18 @@ impl Client {
     /// batch of replies is handed out one at a time, so the rest of one may
     /// be waiting in the codec when the bytes have all been used.
     fn next_event(&mut self) -> io::Result<Option<ClientEvent>> {
-        if let Some(event) = self.replay.pop_front() {
+        if let Some(event) = self.replay.pop() {
             return Ok(Some(event));
         }
         if self.down {
             return Ok(None);
         }
+        self.decode_read()
+    }
+
+    /// The next event decoded from the bytes already read, if they hold
+    /// one, as [`next_event`](Client::next_event) has it after what is kept.
+    fn decode_read(&mut self) -> io::Result<Option<ClientEvent>> {
         while self.rpos < self.rlen || self.codec.pending() > 0 {
             let mut input = &self.rbuf[self.rpos..self.rlen];
             let result = self.codec.receive(&mut input);
@@ -1706,6 +1744,7 @@ impl Client {
     /// made again.
     fn lose(&mut self, why: String) {
         self.salvage();
+        let why: Arc<str> = Arc::from(why);
         if let Some(again) = self.again.as_deref_mut() {
             let blind: Vec<RequestId> = again
                 .open
@@ -1716,17 +1755,17 @@ impl Client {
             for request in blind {
                 again.forget(request);
                 self.lost.insert(request);
-                let refusal = Refusal::new(RefusalCode::Unknown, why.clone());
-                let reply = Reply::Refused(refusal);
-                self.replay
-                    .push_back(ClientEvent::Outbound(Outbound { request, reply }));
+                self.replay.push_lost(request, Arc::clone(&why));
             }
+            // A subscribe and its unsubscribe both in flight end here too:
+            // the subscribe is forgotten with the subscription, and the one
+            // reply for the id is this `Unsubscribed`.
             let ending: Vec<RequestId> = again.ending.iter().copied().collect();
             for request in ending {
                 again.forget(request);
                 let reply = Reply::Unsubscribed;
                 self.replay
-                    .push_back(ClientEvent::Outbound(Outbound { request, reply }));
+                    .push_event(ClientEvent::Outbound(Outbound { request, reply }));
             }
             again.backlog.clear();
             if again.since.is_none() {
@@ -1752,7 +1791,7 @@ impl Client {
             match result {
                 Ok(Some(event @ (ClientEvent::Outbound(_) | ClientEvent::Pong(_)))) => {
                     if self.noted(&event) {
-                        self.replay.push_back(event);
+                        self.replay.push_event(event);
                     }
                 }
                 Ok(Some(ClientEvent::GoAway { .. })) | Err(_) => break,
@@ -1815,11 +1854,12 @@ impl Client {
         }
     }
 
-    /// Makes a new connection to where this one was made, with `left` for
-    /// connecting and the hello.
+    /// Makes a new connection to where this one was made. Connecting, the
+    /// handshake under TLS and the answer to the hello together have `left`,
+    /// and at most [`HELLO_WAIT`]: one deadline, fixed before connecting.
     fn dial_again(&self, left: Duration) -> io::Result<Client> {
-        let left = left.max(Duration::from_millis(1));
-        let hello_wait = left.min(HELLO_WAIT);
+        let budget = left.min(HELLO_WAIT).max(Duration::from_millis(1));
+        let deadline = Instant::now() + budget;
         let config = self.config.clone();
         match &self.dial {
             None => Err(io::Error::new(
@@ -1827,8 +1867,8 @@ impl Client {
                 "the address the connection was made to is not known",
             )),
             Some(Dial::Plain(addr)) => {
-                let stream = TcpStream::connect_timeout(addr, left)?;
-                Client::plain(stream, config, hello_wait)
+                let stream = TcpStream::connect_timeout(addr, budget)?;
+                Client::plain(stream, config, left_until(deadline))
             }
             #[cfg(feature = "tls")]
             Some(Dial::Tls {
@@ -1836,8 +1876,7 @@ impl Client {
                 name,
                 settings,
             }) => {
-                let deadline = Instant::now() + hello_wait;
-                let stream = TcpStream::connect_timeout(addr, left)?;
+                let stream = TcpStream::connect_timeout(addr, budget)?;
                 let (name, settings) = (name.clone(), Arc::clone(settings));
                 Client::over_tls(stream, name, settings, config, Some(deadline))
             }
@@ -1879,7 +1918,7 @@ impl Client {
         // client set, which is never shorter.
         let _ = self.stream.socket().set_write_timeout(Some(tick));
         while let Some(outbound) = inbox.pop() {
-            self.replay.push_back(ClientEvent::Outbound(outbound));
+            self.replay.push_event(ClientEvent::Outbound(outbound));
         }
         self.down = false;
         self.ping_due = None;
@@ -1935,9 +1974,7 @@ impl Client {
                     again.forget(request);
                     self.lost.insert(request);
                     let why = format!("it could not be sent on the new connection: {error}");
-                    let reply = Reply::Refused(Refusal::new(RefusalCode::Unknown, why));
-                    self.replay
-                        .push_back(ClientEvent::Outbound(Outbound { request, reply }));
+                    self.replay.push_lost(request, Arc::from(why));
                 }
                 // The new connection is over too, and says so to the call.
                 Err(_) => {
@@ -2325,19 +2362,33 @@ impl Client {
     /// connection, so this looks through what the server has sent for the
     /// reason, keeps the replies it finds on the way, and returns the error
     /// to report.
+    ///
+    /// A client that connects again keeps them with what it hands out
+    /// first, behind what is kept already: the call that goes on after the
+    /// loss then sees each of them, in the order they came, as it would
+    /// have had they been read while it waited. A client that does not
+    /// keeps them for [`recv`](Client::recv), as far as there is room.
     fn writes_over(&mut self, cause: Failure) -> io::Error {
         self.write_end = Some(cause.clone());
-        if self.read_ahead().is_ok() {
-            while !self.inbox.is_full() {
-                match self.next_event() {
-                    Ok(Some(ClientEvent::Outbound(outbound))) => self.inbox.push(outbound),
-                    Ok(Some(ClientEvent::Pong(_))) => {}
-                    Ok(Some(ClientEvent::GoAway { code, detail })) => {
-                        return self.wire_failure(ClientError::GoneAway { code, detail });
-                    }
-                    Ok(None) => break,
-                    Err(error) => return error,
+        if self.read_ahead().is_err() {
+            return cause.to_error();
+        }
+        let again = self.again.is_some();
+        while again || !self.inbox.is_full() {
+            let event = match again {
+                // What is kept already stays ahead of these.
+                true => self.decode_read(),
+                false => self.next_event(),
+            };
+            match event {
+                Ok(Some(ClientEvent::GoAway { code, detail })) => {
+                    return self.wire_failure(ClientError::GoneAway { code, detail });
                 }
+                Ok(Some(event)) if again => self.replay.push_event(event),
+                Ok(Some(ClientEvent::Outbound(outbound))) => self.inbox.push(outbound),
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => return error,
             }
         }
         cause.to_error()
@@ -2628,6 +2679,14 @@ fn nonzero(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
         )),
         other => Ok(other),
     }
+}
+
+/// What is left until `deadline`, and never less than a millisecond, since a
+/// socket does not take a timeout of zero.
+fn left_until(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1))
 }
 
 #[cfg(test)]

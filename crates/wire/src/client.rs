@@ -26,6 +26,17 @@ const KEEP_OUTPUT: usize = 64 * 1024;
 /// [`frame::LEGACY_MAX_OUTBOUND`], the same as its largest `OUTBOUND`.
 const VERSION_1_MAX_FRAME: usize = (1 << 20) + 64;
 
+/// The limits of `config` as far as a server of version 1 takes them. It
+/// announces none and ends the connection on a frame over its limits, so
+/// requests are held to what zero-rs 0.2 took unless set lower.
+fn version_1_limits(config: FrameLimits) -> FrameLimits {
+    FrameLimits {
+        max_frame: config.max_frame.min(VERSION_1_MAX_FRAME),
+        max_blob_frame: config.max_blob_frame.min(frame::LEGACY_MAX_OUTBOUND),
+        ..config
+    }
+}
+
 /// Limits for the client side of a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
@@ -343,7 +354,9 @@ impl ClientCodec {
     /// once the server has announced its own, the lower of the two. A
     /// server of version 1, which announces none, is sent no `MESSAGE`
     /// longer than 1 MiB and 64 bytes and no `STORE_BLOB` longer than
-    /// [`frame::LEGACY_MAX_OUTBOUND`], what zero-rs 0.2 took by default.
+    /// [`frame::LEGACY_MAX_OUTBOUND`], what zero-rs 0.2 took by default, and
+    /// so are the requests queued after the hello and before its answer,
+    /// while the server's version is not known.
     pub fn limits(&self) -> &FrameLimits {
         &self.limits
     }
@@ -385,16 +398,7 @@ impl ClientCodec {
                     max_batch: lower(config.max_batch, server.max_batch),
                 };
             }
-            // A server of version 1 announces nothing. It ends the connection
-            // on a frame over its limits, so requests are held to what
-            // zero-rs 0.2 took unless set lower.
-            None => {
-                self.limits = FrameLimits {
-                    max_frame: config.max_frame.min(VERSION_1_MAX_FRAME),
-                    max_blob_frame: config.max_blob_frame.min(frame::LEGACY_MAX_OUTBOUND),
-                    ..config
-                };
-            }
+            None => self.limits = version_1_limits(config),
         }
         self.hello = Hello::Answered(hello);
     }
@@ -565,8 +569,10 @@ impl ClientCodec {
     ///
     /// The server's answer is taken by [`receive`](Self::receive), which
     /// returns no event for it. Until it comes,
-    /// [`awaiting_hello`](Self::awaiting_hello) is true and a batch is sent
-    /// as separate messages.
+    /// [`awaiting_hello`](Self::awaiting_hello) is true, a batch is sent as
+    /// separate messages and requests are held to the limits a server of
+    /// version 1 takes (see [`limits`](Self::limits)): the server may be
+    /// one.
     pub fn hello(&mut self) -> Result<(), ClientError> {
         self.ready()?;
         if !self.fresh {
@@ -585,6 +591,7 @@ impl ClientCodec {
         frame::put_ping(&mut self.out, &body).map_err(ClientError::Request)?;
         self.fresh = false;
         self.hello = Hello::Sent(body);
+        self.limits = version_1_limits(self.config_limits);
         Ok(())
     }
 

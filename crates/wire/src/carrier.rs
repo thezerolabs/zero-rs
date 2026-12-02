@@ -841,7 +841,11 @@ impl WireCarrier {
     }
 
     /// Queues a reply as a frame. A reply too large for a frame goes out as
-    /// a refusal that says so, since the client is waiting for an answer.
+    /// a refusal that says so, since the client is waiting for an answer:
+    /// `TooLarge`, which says nothing was done, for anything but a command
+    /// that was carried out, and `Internal`, whose outcome is not known, for
+    /// one that was, so that a client does not take it to be safe to send
+    /// again.
     fn queue(&mut self, outbound: &Outbound) {
         // A client that has not said it reads every refusal code this
         // version sends is sent what a client from before reads (D360).
@@ -853,10 +857,22 @@ impl WireCarrier {
         let max = self.max_out;
         let at = self.out.len();
         if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {
-            let detail = format!("the reply does not fit a frame: {error}");
+            let refusal = match outbound.reply {
+                Reply::Accepted { .. } => Refusal::new(
+                    RefusalCode::Internal,
+                    format!(
+                        "the command was carried out, but its reply does not fit a frame the \
+                         client takes: {error}"
+                    ),
+                ),
+                _ => Refusal::new(
+                    RefusalCode::TooLarge,
+                    format!("the reply does not fit a frame: {error}"),
+                ),
+            };
             let refused = Outbound {
                 request: outbound.request,
-                reply: Reply::Refused(Refusal::new(RefusalCode::TooLarge, detail)),
+                reply: Reply::Refused(refusal),
             };
             // This always fits: a frame limit is never below what a refusal
             // of this size needs.

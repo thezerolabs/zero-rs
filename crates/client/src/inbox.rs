@@ -9,7 +9,7 @@ const KEEP: usize = 64;
 
 /// What an item counts for beyond the bytes it carries: about what holding
 /// one costs.
-const ITEM: usize = 64;
+pub(crate) const ITEM: usize = 64;
 
 /// What has arrived for the caller while a call was waiting for something
 /// else, oldest first.

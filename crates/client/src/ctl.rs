@@ -706,8 +706,10 @@ impl Answer {
         while !input.is_empty() && self.part != Part::Done {
             match self.part {
                 Part::Status | Part::Fields | Part::Size | Part::Trailer => {
+                    // A line that is not whole yet, or that only had a lone
+                    // line feed so far: what follows is read on.
                     let Some(line) = self.take_line(&mut input)? else {
-                        break;
+                        continue;
                     };
                     self.read_line(&line)?;
                 }

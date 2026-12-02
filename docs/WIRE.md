@@ -1,9 +1,9 @@
 # The native protocol
 
 This is the specification of the native protocol of zero-rs, version 2: the
-binary protocol a client speaks to a server's native listener, its TLS
-listener under the protocol identifier `zr1`, or its QUIC listener. It is
-written to build a client from. Where this document and the code disagree,
+binary protocol a client speaks to a server's native listener, or to its TLS
+listener under the protocol identifier `zr1`. It is written to build a
+client from. Where this document and the code disagree,
 the code in `crates/wire` and `crates/gateway/src/codec.rs` is what runs, and
 the disagreement is a bug in one of them.
 
@@ -34,14 +34,17 @@ direction:
 * **TLS** over TCP, on a TLS listener, with the application protocol
   `zr1` negotiated by ALPN. A TLS listener that serves HTTPS as well picks
   the protocol by ALPN.
-* **QUIC**, with the application protocol `zr1`. The protocol runs on the
-  first bidirectional stream the client opens, stream 0. Any other stream
-  the client opens is refused: the server stops it, and resets it if it is
+* **QUIC** is not served yet: a server's QUIC listener offers HTTP/3 alone,
+  and a client that asks it for `zr1` fails the handshake. What follows is
+  how the protocol will run there, and what the server's code for it
+  already does: with the application protocol `zr1`, on the first
+  bidirectional stream the client opens, stream 0. Any other stream the
+  client opens is refused: the server stops it, and resets it if it is
   bidirectional, both with the application error code 2. When the server
   gives a connection up (section 9) it closes it with the application error
   code 1.
 
-Under TLS 1.3 and QUIC a server may take a client's first bytes as early
+Under TLS 1.3 a server may take a client's first bytes as early
 data. The server marks every message that arrives that way, and refuses one
 that is not safe to repeat with `TooEarly` (section 7.4).
 
@@ -146,6 +149,10 @@ A `PING` whose body is shorter, does not start with `ZRHI`, or names version
 0 is an ordinary ping. So is any `PING` after the first frame, whatever its
 body: the server answers it with a `PONG`.
 
+A hello that names version 1 is a hello all the same: a server of version 2
+answers it with a `HELLO`, not an echo, takes the client's capabilities and
+largest frame from it, and the connection speaks version 1 (section 4.3).
+
 ### 4.2 The server's hello
 
 The body of a `HELLO`, at most 1024 bytes:
@@ -198,7 +205,7 @@ name it. Bits a side does not know are ignored.
   becomes `Stopped`, section 6.2), no reply of a tag it cannot read, and no
   `OUTBOUND` longer than 16 MiB and 65,599 bytes, the most a client of
   zero-rs 0.2 takes. A reply that would need a longer frame is replaced by
-  a refusal with the code `TooLarge`.
+  a refusal (section 8.2).
 * **A client of version 2 at a server of version 1.** The server echoes the
   hello in a `PONG`. The client then sends no `MESSAGE_BATCH`, since that
   server does not know the type and ends the connection on it, and holds
@@ -309,14 +316,14 @@ server gave it.
 | 2 | `Stopped` | the partition has stopped, or, for a client that does not read code 13, the replica is not the primary; the detail names the primary when it is known | yes: the outcome is not known |
 | 3 | `Unauthorized` | no valid credential | no |
 | 4 | `Forbidden` | the caller may not do this | no |
-| 5 | `TooLarge` | over a limit (section 8) | no |
+| 5 | `TooLarge` | over a limit (section 8); never in place of the reply to a command that was carried out | no |
 | 6 | `BadMessage` | the message cannot be taken as it is | no |
 | 7 | `TooEarly` | it arrived as early data and is not safe to repeat; send it again after the handshake | no |
 | 8 | `RateLimited` | the caller is over a rate limit, or the connection has as many subscriptions as it may | no |
 | 9 | `NotFound` | the thing named does not exist | no |
 | 10 | `Unsupported` | not supported here | no |
 | 11 | `ShuttingDown` | the server is shutting down | yes, for a command that was already on its way to the log |
-| 12 | `Internal` | a fault inside the server, such as a handler that panicked | yes: the outcome is not known |
+| 12 | `Internal` | a fault inside the server, such as a handler that panicked; also, in place of the reply to a command that was carried out, when that reply is longer than the client takes (section 8.2) | yes: the outcome is not known |
 | 13 | `NotLeader` | the replica is not the primary of its partition's group; one more field follows the detail: a `var` hint, 0 for none, n + 1 for replica n | yes: the outcome is not known |
 
 A client takes a code it does not know as `Unknown` and skips the rest of
@@ -356,11 +363,11 @@ answers come back as they are ready, in any order.
 
 ### 7.2 Pings
 
-A `PING` is answered by a `PONG` with the same body, in order with the
-replies to the requests sent before it: a client that has its pong has
-every answer the server had queued before the ping. A server answers pings
-while it works on requests, but not while it has stopped reading the
-connection (section 8.3).
+A `PING` is answered by a `PONG` with the same body. A client that has its
+pong has every answer the server had queued before the ping; answers to
+requests still being worked on may come after it, in any order (section
+7.1). A server answers pings while it works on requests, but not while it
+has stopped reading the connection (section 8.3).
 
 ### 7.3 Subscriptions
 
@@ -385,9 +392,14 @@ A subscribe with an "after" position receives first what was published for
 its key after that position, read from the server's log, then the live
 pushes, each once and in order. A client that lost its connection
 subscribes again after the position of the last push it had, and misses
-nothing. If the log no longer holds what came after that position, the
-subscription ends at once with `Lagged`; the client reads the state again
-and subscribes from its position.
+nothing that was published to the log. If the log no longer holds what came
+after that position, the subscription ends at once with `Lagged`; the
+client reads the state again and subscribes from its position.
+
+Signals are the exception. A signal is passed to the subscribers of its key
+as it happens and is never written (section 5), so no subscribe reads it
+from the log: the signals sent while a client was away from a subscription
+are not sent again when it subscribes again.
 
 ### 7.4 Idempotency keys and what may be sent again
 
@@ -448,7 +460,9 @@ The largest `OUTBOUND` the server sends is the larger of its `max_frame`
 and its `max_blob_frame`, lowered to the largest frame the client takes:
 what the client said in its hello, never taken to be less than 1024, or,
 with no hello, 16 MiB and 65,599 bytes. A reply that would be longer is
-replaced by a refusal with the code `TooLarge`. A push that would be longer
+replaced by a refusal: `Internal` in place of the reply to a command that
+was carried out, whose outcome the client then takes as not known, and
+`TooLarge` in place of any other. A push that would be longer
 ends the connection with a `GOAWAY` of the code `TooLarge`, since dropping
 it would leave a gap the client could not see.
 
@@ -522,7 +536,8 @@ A short list for a client written from this document:
    it has gone.
 7. After a `GOAWAY`, or a connection lost in any other way, take the outcome
    of every unanswered request as not known. Send again only what is safe
-   to (section 7.4), and subscribe again after the last position you had.
+   to (section 7.4), and subscribe again after the last position you had;
+   the signals sent while you were away do not come again (section 7.3).
    What is sent again on a new connection may keep its request ids if it
    goes in the order of its ids and before anything new, which then has
    higher ids: a subscribe sent again keeps the rule of section 7.1.
