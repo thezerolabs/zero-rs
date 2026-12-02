@@ -93,7 +93,6 @@ decision you can read.
    names the build, the machine, the load on it and the command (D142). A change that does not
    beat the build before it by more than the difference between runs is discarded, and the
    reason is recorded; D243 is an example, where a latch stayed because removing it did not help.
-   Timing runs share nothing with other work: do not run them alongside a gate or a build.
 6. **Lints and formatting have no exceptions without a reason.** Clippy is clean on every crate,
    target and feature. A lint is allowed only at the place, with its reason in a comment next to
    it (D131, D139), and never to hide a warning. The format is rustfmt's defaults, with no
@@ -112,9 +111,6 @@ decision you can read.
   is for and why. Test names are sentences, such as `a_key_whose_new_reply_cannot_fit_is_forgotten`.
 - A bug is shown by a test that fails before the change and passes after it. Keep the test.
 - Never remove an assertion from a test, ignore a test, or weaken one to get green; find the cause.
-- A change that makes a default refuse what the last release accepted, or that changes an on-disk
-  or wire format, says so in its description, and a format change keeps reading the earlier format
-  unless the change says why it does not.
 - A change to what zero-rs promises goes into `docs/GUARANTEES.md` with the change that makes it
   true; a change to how it is built goes into `docs/ARCHITECTURE.md`.
 - A commit message is one plain sentence that says what the commit does.

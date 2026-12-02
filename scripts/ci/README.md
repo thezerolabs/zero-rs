@@ -3,8 +3,7 @@
 Two scripts hold everything that is checked:
 
 - `scripts/gate.sh`: what every commit has to pass. The lock files, the format, the lints, the
-  tests, the documentation build, the check of the fuzz workspace and the tests again under the
-  toolchain of the `rust-version`.
+  tests, the documentation build and the check of the fuzz workspace.
 - `scripts/nightly.sh`: the long checks. Miri, the models of the two queues under loom, every
   fuzz target for a fixed time on the corpus kept from earlier runs, the soak of one node, and
   the chaos runs of a replicated group.
