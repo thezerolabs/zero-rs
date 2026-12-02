@@ -53,21 +53,28 @@ pub struct H2Config {
     /// response that it did not take in time, of streamed output that
     /// outgrew [`H2Config::max_pending_output`], and of output that the
     /// connection's own share of the server's budget had no room for
-    /// (DX11861, DX11862). Not counted are the resets a handler asks for,
-    /// the reset of output that found the server's budget full while its
-    /// connection kept to its share, and the reset that follows a complete
-    /// response to a request still arriving. This is the defence against
-    /// the rapid reset attack.
+    /// (DX11861, DX11862). Not counted are the resets a handler asks for or
+    /// brings on by asking for what the exchange does not allow, the reset
+    /// of output that found the server's budget full while its connection
+    /// kept to its share, and the reset that follows a complete response to
+    /// a request still arriving. This is the defence against the rapid
+    /// reset attack.
     ///
     /// A client that is only slow is counted with the rest. No more
     /// responses than [`H2Config::max_concurrent_streams`] can run out of
-    /// time within one [`H2Config::stream_timeout`], so slowness alone does
-    /// not reach a limit that is well above that number, as the default
-    /// is. With a limit near it or below, a client that leaves that many
-    /// responses lying loses the connection.
+    /// time within one [`H2Config::stream_timeout`]. So where
+    /// [`H2Config::reset_window`] is no longer than that timeout and the
+    /// limit is well above that number, as the defaults have it, responses
+    /// left lying do not reach the limit. With a limit near that number or
+    /// below, or a window several times the timeout, a client that keeps
+    /// leaving its responses lying loses the connection. Output that
+    /// outgrows [`H2Config::max_pending_output`] or the connection's share
+    /// is reset when it does, with no time to wait out first: a client that
+    /// asks for more than it takes can reach the limit that way whatever
+    /// the timeout is.
     ///
     /// The same number is the most SETTINGS frames a client may send within
-    /// that length of time, acknowledgements that answer nothing among
+    /// [`H2Config::reset_window`], acknowledgements that answer nothing among
     /// them. They are counted by themselves, apart from the resets, and the
     /// two that the start of a connection asks of a client are not counted:
     /// its first SETTINGS frame and its acknowledgement of the carrier's.

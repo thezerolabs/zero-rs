@@ -157,9 +157,10 @@
 //!   streamed output that outgrew what may wait for it, and output that the
 //!   connection's own share of the server's budget had no room for. Resets
 //!   the carrier makes for other reasons do not count: a handler's
-//!   `HttpOut::Reset`, output that found the server's budget full while its
-//!   connection kept to its share, and the reset after a complete response
-//!   to a request that is still arriving.
+//!   `HttpOut::Reset`, the reset for something a handler asks that the
+//!   exchange does not allow, output that found the server's budget full
+//!   while its connection kept to its share, and the reset after a complete
+//!   response to a request that is still arriving.
 //! * Which budget was full, the carrier reads from the one that
 //!   [`Dispatch`](zr_gateway::Dispatch) gives it: it takes that one for its
 //!   connection's share, as a server gives it. Where one budget is given to
