@@ -111,7 +111,8 @@ run's output gives them (`processors:` and `system's processes:`). zero-rs
 runs its writer, its runtime and, at `quorum`, all three nodes in one
 process on the writer's cores alone, as Chronicle Queue and the Disruptor
 run in the writer's process; Redpanda, TigerBeetle and Aeron run their
-processes on cores of their own besides.
+processes on cores of their own when their variable is set, and on the
+writer's when it is not.
 
 zero-rs's writer runs in the primary's process at every level, `disk` and
 `quorum` included, so its acknowledgement crosses no socket; at `quorum`

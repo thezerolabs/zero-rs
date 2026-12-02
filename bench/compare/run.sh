@@ -129,7 +129,13 @@ cores_said() {
     *)
       cores_var="COMPARE_$(dir_of "$1" | tr 'a-z-' 'A-Z_')_CPUS"
       eval "cores_val=\${$cores_var:-}"
-      if [ -n "$cores_val" ]; then echo "$cores_var=$cores_val"; else echo "$cores_var is not set: not pinned"; fi
+      if [ -n "$cores_val" ]; then
+        echo "$cores_var=$cores_val"
+      elif [ -n "${COMPARE_CPUS:-}" ]; then
+        echo "$cores_var is not set: on the writer's processors, $COMPARE_CPUS"
+      else
+        echo "$cores_var is not set: not pinned"
+      fi
       ;;
   esac
 }
