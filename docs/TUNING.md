@@ -40,11 +40,15 @@ let runtime = Runtime::builder(app)
 chooses (the table below). A setting changed after that keeps the change.
 `RuntimeConfig::default()` is the frugal profile.
 
-Pin the partitions (`pin_from`) together with the latency profile, or
-measure first: in the frugal profile, pinned partitions gave one caller with
-durable writes twice the median of unpinned ones on the build server. With
-durable writes the latency profile is not yet shown to help either (see
-"What was run").
+In the frugal profile, pin the partitions (`pin_from`) with durable writes
+through io_uring only after measuring: there, the kernel's threads that
+sync a partition's log run on the partition's one processor (see "Threads
+that are not pinned"), and one caller with durable writes had twice the
+median of unpinned partitions on the build server. It is not the pinning
+itself: with `--uring off` pinned and unpinned partitions did the same, and
+so they did once those threads were kept off (see "What was run"). The
+latency profile keeps them off. With durable writes the latency profile is
+not shown to help either.
 
 A server follows the profile of the runtime it serves unless
 `ServerConfig::profile` says otherwise. The bench takes
@@ -122,6 +126,19 @@ rest. Where every processor the process may run on has a partition, the
 frugal profile starts, they share all of them, and `Health::refused` names
 `pin_from` (DX12109, DX12110, DX12123); the latency profile refuses that
 start (DX12209).
+
+The kernel has threads of its own for a partition's io_uring rings
+(`iou-wrk-<the partition thread's id>`), which run each data sync of its
+log and the write linked before it. They may run where the thread that
+made the ring may: a pinned partition's one processor. In the latency
+profile, where that thread never sleeps, they waited there about one second
+in eighteen; each ring of a partition in the latency profile asks the
+kernel, as it is made, to keep them to the processors the runtime's other
+threads keep to (`IORING_REGISTER_IOWQ_AFF`; DX12401, DX12403). Where the
+kernel refuses, they stay where they were; `StdStats::ring_workers_kept`
+and `ring_workers_refused` count the rings that asked, and `zr-bench`
+prints both. The frugal profile asks nothing, so a pinned frugal partition
+still shares its processor with them (DX12404, DX12406).
 
 The runtime is started before the server, so it is told the edges'
 processors at its start: `RuntimeConfig::keep_off`, which
@@ -234,11 +251,21 @@ of a gain:
   29.7 µs, against 31.2 to 79.9 µs without the changes), and no clear
   difference at p99.
 - In the latency profile, one caller with durable writes had a higher p99:
-  1 999 to 3 211 µs, against 393 to 1 638 µs with default settings. Not yet
-  explained.
+  1 999 to 3 211 µs, against 393 to 1 638 µs with default settings. The
+  kernel's threads that sync the log were waiting on the partition's
+  processor behind its thread, which never sleeps (DX12401). With them kept
+  off it (DX12403), a second comparison of 8 interleaved rounds gave p99
+  590 to 2 556 µs (median 1 524), against 2 490 to 2 818 µs (median
+  2 654) before, lower in 7 rounds of 8: the ranges overlap by one round
+  (DX12405). With default settings, 516 to 2 228 µs.
 - In the frugal profile with the partitions pinned, one caller with durable
   writes had twice the median: 401 to 770 µs, against 176 to 377 µs
-  unpinned. Not yet explained.
+  unpinned. The same cause: in the second comparison the median was 434 to
+  786 µs pinned, 434 to 557 µs with the threads of DX12110 let back onto
+  the partitions' processors (so not DX12110), 217 to 770 µs (217 to
+  320 µs in 6 rounds of 8) with the kernel's threads kept off, and 209 to
+  451 µs unpinned; with `--uring off`, 250 to 524 µs pinned against 209
+  to 369 µs unpinned (DX12406). The frugal profile is left as it is.
 
 Whether either change is kept is decided by a run on a machine with
 processors set aside (`TODO.md`, "Measure on real hardware").
