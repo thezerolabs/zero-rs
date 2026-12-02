@@ -1304,3 +1304,127 @@ impl View {
             .ok_or_else(|| StoreError::Invalid(format!("there is no partition {partition}")))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+
+    use super::Runtime;
+    use crate::slot::WAKES;
+    use crate::{Call, Outcome};
+
+    /// How long a slow question takes to be answered: far longer than a
+    /// caller that does not spin takes to go to sleep.
+    const SLOW: Duration = Duration::from_millis(200);
+    /// The time to spin of a runtime whose callers spin: far longer than
+    /// [`SLOW`].
+    const SPIN: Duration = Duration::from_secs(20);
+    /// Far longer than any answer here takes.
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// The questions [`Asked`] answers, each on its partition's thread.
+    enum Ask {
+        /// Answered after [`SLOW`].
+        Slow,
+        /// How many waiters the partition's thread has woken so far.
+        Wakes,
+    }
+
+    /// An application with nothing to decide, whose questions are answered
+    /// on the partition's thread.
+    struct Asked;
+
+    impl App for Asked {
+        type Command = ();
+        type Query = Ask;
+        type Fact = ();
+        type Reply = ();
+        type Answer = u64;
+        type Rejection = ();
+        type State = ();
+
+        fn init(&self, _partition: PartitionId) {}
+
+        fn decide(
+            &self,
+            _state: &(),
+            _command: &(),
+            _ctx: &DecideCtx<'_>,
+            _facts: &mut Vec<()>,
+        ) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn apply(&self, _state: &mut (), _fact: &(), _ctx: &mut ApplyCtx<'_>) {}
+
+        fn query(&self, _state: &(), query: &Ask, _ctx: &QueryCtx<'_>) -> u64 {
+            match query {
+                Ask::Slow => {
+                    std::thread::sleep(SLOW);
+                    0
+                }
+                Ask::Wakes => WAKES.with(|wakes| wakes.get()),
+            }
+        }
+
+        fn encode_fact(&self, _fact: &(), _out: &mut Vec<u8>) {}
+
+        fn decode_fact(&self, _bytes: &[u8]) -> Result<(), CodecError> {
+            Ok(())
+        }
+
+        fn encode_reply(&self, _reply: &(), _out: &mut Vec<u8>) {}
+
+        fn decode_reply(&self, _bytes: &[u8]) -> Result<(), CodecError> {
+            Ok(())
+        }
+    }
+
+    fn answer(outcome: Outcome<Asked>) -> u64 {
+        match outcome {
+            Outcome::Answer { answer, .. } => answer,
+            _ => panic!("the question was not answered"),
+        }
+    }
+
+    /// The answer of a call that is looked at until it has come: its caller
+    /// never sleeps, so the partition wakes nobody for it.
+    fn polled(call: Call<Outcome<Asked>>) -> u64 {
+        let deadline = Instant::now() + LONG;
+        while !call.is_ready() {
+            assert!(Instant::now() < deadline, "no answer in {LONG:?}");
+            std::thread::yield_now();
+        }
+        answer(call.wait())
+    }
+
+    /// How many waiters the partition's thread woke for one slow question
+    /// that its caller waited for with [`Call::wait`], in a runtime whose
+    /// time to spin is `spin`.
+    fn woken_for_a_slow_answer(spin: Duration) -> u64 {
+        let runtime = Runtime::builder(Asked)
+            .memory()
+            .configure(|cfg| cfg.call_spin = spin)
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        let before = polled(handle.query("k", Ask::Wakes));
+        let slow = answer(handle.query("k", Ask::Slow).wait());
+        let after = polled(handle.query("k", Ask::Wakes));
+        runtime.shutdown();
+        assert_eq!(slow, 0);
+        after - before
+    }
+
+    #[test]
+    fn a_caller_looks_for_its_answer_as_long_as_the_runtime_says_before_it_sleeps() {
+        // With no time to spin, as by default, the caller sleeps and is
+        // woken once.
+        assert_eq!(woken_for_a_slow_answer(Duration::ZERO), 1);
+        // With time enough, it takes the answer as it comes, and nobody is
+        // woken.
+        assert_eq!(woken_for_a_slow_answer(SPIN), 0);
+    }
+}
