@@ -6,7 +6,9 @@
 mod support;
 
 use support::{CLUSTER, Group};
-use zero_rs_cluster::{Body, Boot, Config, Found, Message, Replica, Role};
+use zero_rs_cluster::{
+    Body, Boot, BootError, Config, DiskOp, Found, Message, Output, Replica, Role,
+};
 use zr_core::{Lsn, RefusalCode};
 use zr_wal::SuperblockState;
 
@@ -468,14 +470,31 @@ fn superblock(commit: u64, hash: u64) -> SuperblockState {
 }
 
 #[test]
-fn a_log_that_ends_before_its_superblocks_commit_point_is_refused() {
+fn a_log_that_ends_before_its_superblocks_commit_point_is_not_trusted_and_a_replica_alone_refuses_it()
+ {
     let boot = Boot {
         superblock: Some(superblock(5, 99)),
         batches: Vec::new(),
     };
+    // In a group, the replica recovers from its peers, and the first thing
+    // it writes says so.
     let mut out = Vec::new();
     let config = Config::new(CLUSTER, 0, 1, 3, 1);
-    assert!(Replica::new(config, boot, 0, &mut out).is_err());
+    let r = Replica::new(config, boot.clone(), 0, &mut out).expect("it starts");
+    assert_eq!(r.role(), Role::Recovering);
+    let first = out.iter().find_map(|o| match o {
+        Output::Disk(op) => Some(op.clone()),
+        _ => None,
+    });
+    assert!(matches!(first, Some(DiskOp::Superblock(s)) if s.recovering));
+    // Alone, it has no peer to recover from.
+    let alone = Config::new(CLUSTER, 0, 0, 1, 1);
+    assert_eq!(
+        Replica::new(alone, boot, 0, &mut Vec::new()).err(),
+        Some(BootError(
+            "the log ends before the superblock's commit point"
+        ))
+    );
 }
 
 #[test]

@@ -460,6 +460,55 @@ fn anchor(batches: &[Found]) -> (usize, u64, Option<u64>) {
     (start, run[0].first - 1, run[0].header.map(|h| h.parent))
 }
 
+/// How many of the batches found, from the first, make a log after `base`,
+/// whose chain hash is `base_hash` if it is known; and, if any is left
+/// over, what is wrong with the first of those: it does not start where
+/// the one before ends, its header names another position, or it does not
+/// chain onto the one before. Beside a superblock, which says where the log
+/// starts, a crash leaves none of these: the disk lost a write it reported
+/// durable, or put it in another place. A batch without a header
+/// just before such a batch is left over with it, since where it ends is
+/// known only from the batch after it, and so the log taken ends where a
+/// batch with a header ends.
+fn whole(batches: &[Found], base: u64, base_hash: Option<u64>) -> (usize, Option<&'static str>) {
+    let mut head = base;
+    let mut hash = base_hash;
+    for (i, b) in batches.iter().enumerate() {
+        let wrong = if b.first != head + 1 {
+            Some("the log's batches do not follow each other")
+        } else {
+            match b.header {
+                Some(h) if h.first.0 != b.first => Some("a batch's header names another position"),
+                Some(h) if hash.is_some_and(|p| p != h.parent) => {
+                    Some("the log's chain hashes do not follow each other")
+                }
+                Some(h) => {
+                    head = h.last().0;
+                    hash = Some(h.hash());
+                    None
+                }
+                None => match batches.get(i + 1) {
+                    Some(next) if next.first > b.first => {
+                        head = next.first - 1;
+                        hash = None;
+                        None
+                    }
+                    Some(_) => Some("the log's batches do not follow each other"),
+                    None => None,
+                },
+            }
+        };
+        if wrong.is_some() {
+            let mut kept = i;
+            while kept > 0 && batches[kept - 1].header.is_none() {
+                kept -= 1;
+            }
+            return (kept, wrong);
+        }
+    }
+    (batches.len(), None)
+}
+
 /// The log the store found: its batches in order from the position after
 /// `base`, whose chain hash is `base_hash` if it is known. Also whether the
 /// end of the last batch is unknown: it is faulty and its header lost.
@@ -649,7 +698,13 @@ impl Replica {
     /// With a superblock it trusts, the replica takes the view it last
     /// voted in and waits to hear from that view's primary; if it was that
     /// primary, it starts a view change instead (D313). Without one, or
-    /// with one marked as recovering, it recovers first (D311).
+    /// with one marked as recovering, it recovers first (D311). So does one
+    /// whose log shows that its disk lost writes it reported durable, or put
+    /// them in another place: batches that do not follow each other, or a
+    /// log that does not reach the commit point its superblock records with
+    /// the chain hash recorded there. It may have acknowledged what it lost,
+    /// and cannot vouch for its log. A group of one has no peer to
+    /// recover from, and does not start then.
     pub fn new(
         config: Config,
         boot: Boot,
@@ -665,7 +720,14 @@ impl Replica {
             Some(sb) => (0, sb.base.0, Some(sb.base_chain_hash)),
             None => anchor(&boot.batches),
         };
-        let (log, open_end) = load(&boot.batches[skip..], base, base_hash)?;
+        let found = &boot.batches[skip..];
+        // Beside a superblock, the log is what follows on from where it
+        // starts, up to the first batch that a crash cannot have left there.
+        let (kept, broken) = match boot.superblock {
+            Some(_) => whole(found, base, base_hash),
+            None => (found.len(), None),
+        };
+        let (log, open_end) = load(&found[..kept], base, base_hash)?;
         let blank = SuperblockState {
             cluster_id: config.cluster_id,
             partition: config.partition,
@@ -742,7 +804,7 @@ impl Replica {
                 "the superblock is for another cluster or partition",
             ));
         }
-        match boot.superblock {
+        let trusted = match boot.superblock {
             Some(sb) if !sb.recovering => {
                 if sb.view > sb.voted_view {
                     return Err(BootError("the superblock's log view is after its view"));
@@ -758,54 +820,26 @@ impl Replica {
                         "the superblock's commit point is before its log's start",
                     ));
                 }
-                if open_end && c >= r.log.head() {
-                    r.log.set_last_end(c);
-                }
-                if c > r.log.head() {
-                    return Err(BootError(
-                        "the log ends before the superblock's commit point",
-                    ));
-                }
-                if !r.log.ends_at(c) {
-                    // A store that tells where a batch starts only by its
-                    // header reports neighbouring batches that lost theirs
-                    // as one, and such a run may go on past the commit
-                    // point. A batch ends there: the run is cut at it. The
-                    // part up to it is committed, and learns the
-                    // superblock's chain hash below; the part after it is
-                    // not known to be, and is treated as any batch above
-                    // the commit point without a header: kept if the log
-                    // followed shows that very batch there, cut off with
-                    // what follows otherwise (DX15124, DX15133).
-                    match r.log.index_holding(c) {
-                        Some(i) if r.log.get(i).header.is_none() && !r.log.get(i).intact => {
-                            r.log.cut(i, c);
-                        }
-                        _ => {
-                            return Err(BootError(
-                                "no batch ends at the superblock's commit point",
-                            ));
-                        }
-                    }
-                }
                 if c == base && Some(sb.commit_chain_hash) != base_hash {
                     return Err(BootError(
                         "the chain hash at the commit point is not the superblock's",
                     ));
                 }
-                if c > base {
-                    let i = r.log.index_holding(c).unwrap_or(0);
-                    let known = r.log.get(i).hash;
-                    match known {
-                        Some(h) if h != sb.commit_chain_hash => {
-                            return Err(BootError(
-                                "the chain hash at the commit point is not the superblock's",
-                            ));
-                        }
-                        Some(_) => {}
-                        None => r.log.learn(i, sb.commit_chain_hash, None),
-                    }
+                let reached = match broken {
+                    Some(damage) => Err(damage),
+                    None => r.reach(c, sb.commit_chain_hash, open_end),
+                };
+                match reached {
+                    Ok(()) => Some(sb),
+                    Err(damage) if r.cfg.replicas == 1 => return Err(BootError(damage)),
+                    Err(_) => None,
                 }
+            }
+            _ => None,
+        };
+        match trusted {
+            Some(sb) => {
+                let c = sb.commit_lsn.0;
                 r.view = sb.voted_view;
                 r.log_view = sb.view;
                 r.commit = c;
@@ -833,30 +867,87 @@ impl Replica {
                     });
                 }
             }
-            recovering => {
+            None => {
                 r.promise_at_start(now);
                 // In a group of one there is no other log to rank its own
                 // against.
                 r.anchored = r.cfg.replicas == 1;
-                if let Some(sb) = recovering {
+                if let Some(sb) = boot.superblock.filter(|sb| sb.recovering) {
                     r.sb = sb;
                     r.sb_durable = sb;
                 }
+                // A superblock it trusted, beside a log its disk damaged, is
+                // replaced by one marked as recovering before anything in
+                // the log changes: the store carries out what it is given in
+                // order (D308), so no later start trusts that log.
+                let damaged = boot.superblock.is_some_and(|sb| !sb.recovering);
+                let cut = kept < found.len();
                 if skip > 0 && skip == boot.batches.len() {
                     // No batch says where the log starts: every one goes.
                     r.issue(DiskOp::Truncate { after: 0 }, Pending::Truncate, out);
-                } else if (skip > 0 || base > 0) && r.write_superblock(out) && skip > 0 {
-                    // Where the log starts is recorded before the files of
-                    // the batches left out go, so that no start finds them
-                    // again, and every start knows where it starts.
-                    r.issue(DiskOp::Release { upto: base }, Pending::Release, out);
-                    r.releasing = true;
+                } else if (skip > 0 || base > 0 || damaged || cut) && r.write_superblock(out) {
+                    if skip > 0 {
+                        // Where the log starts is recorded before the files
+                        // of the batches left out go, so that no start finds
+                        // them again, and every start knows where it starts.
+                        r.issue(DiskOp::Release { upto: base }, Pending::Release, out);
+                        r.releasing = true;
+                    }
+                    if cut {
+                        // What followed the first batch a crash cannot have
+                        // left goes: the batches the log takes from its
+                        // primary are appended after its head.
+                        let after = r.log.head();
+                        r.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
+                        r.counters.truncated += (found.len() - kept) as u64;
+                    }
                 }
                 r.begin_recovery(now, out);
             }
         }
         r.progress(now, out);
         Ok(r)
+    }
+
+    /// Brings the log a trusted superblock lies beside to the commit point
+    /// `c` it records, with its chain hash `hash` there. Says what is wrong
+    /// if the log does not reach it.
+    fn reach(&mut self, c: u64, hash: u64, open_end: bool) -> Result<(), &'static str> {
+        let base = self.log.base();
+        if open_end && c >= self.log.head() {
+            self.log.set_last_end(c);
+        }
+        if c > self.log.head() {
+            return Err("the log ends before the superblock's commit point");
+        }
+        if !self.log.ends_at(c) {
+            // A store that tells where a batch starts only by its header
+            // reports neighbouring batches that lost theirs as one, and such
+            // a run may go on past the commit point. A batch ends there: the
+            // run is cut at it. The part up to it is committed, and learns
+            // the superblock's chain hash below; the part after it is not
+            // known to be, and is treated as any batch above the commit
+            // point without a header: kept if the log followed shows that
+            // very batch there, cut off with what follows otherwise
+            // (DX15124, DX15133).
+            match self.log.index_holding(c) {
+                Some(i) if self.log.get(i).header.is_none() && !self.log.get(i).intact => {
+                    self.log.cut(i, c);
+                }
+                _ => return Err("no batch ends at the superblock's commit point"),
+            }
+        }
+        if c > base {
+            let i = self.log.index_holding(c).unwrap_or(0);
+            match self.log.get(i).hash {
+                Some(known) if known != hash => {
+                    return Err("the chain hash at the commit point is not the superblock's");
+                }
+                Some(_) => {}
+                None => self.log.learn(i, hash, None),
+            }
+        }
+        Ok(())
     }
 
     // ----- Calls -----
