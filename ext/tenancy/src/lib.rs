@@ -45,4 +45,4 @@ pub mod tenant;
 pub use error::ConfigError;
 pub use key::{MAX_TENANT_LEN, SEPARATOR, join_key, split_key, valid_tenant};
 pub use rate::{Limit, RateLimit, Scope};
-pub use tenant::TenantCheck;
+pub use tenant::{ServerNameRule, TenantCheck};

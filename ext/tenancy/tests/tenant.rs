@@ -1,6 +1,8 @@
 //! The tenant check as the gateway runs it.
 
-use zero_rs_tenancy::{MAX_TENANT_LEN, SEPARATOR, TenantCheck, join_key, split_key, valid_tenant};
+use zero_rs_tenancy::{
+    MAX_TENANT_LEN, SEPARATOR, ServerNameRule, TenantCheck, join_key, split_key, valid_tenant,
+};
 use zr_base::Rng;
 use zr_core::{Refusal, RefusalCode, Timestamp};
 use zr_gateway::{Check, CheckCtx, Checks, ConnInfo, Kind, Message, Slot, Verdict};
@@ -46,7 +48,8 @@ fn message(principal: &str, tenant: &str) -> Message {
     message
 }
 
-/// A check with every source filled in, each naming a different tenant.
+/// A check with every source filled in, each naming a different tenant,
+/// under the rule that lets any principal take the server name's tenant.
 fn every_source() -> TenantCheck {
     TenantCheck::new()
         .principal("alice", "from-principal")
@@ -55,6 +58,7 @@ fn every_source() -> TenantCheck {
         .unwrap()
         .default_tenant("from-default")
         .unwrap()
+        .server_names(ServerNameRule::Anyone)
 }
 
 #[test]
@@ -397,7 +401,8 @@ fn in_its_slot_after_authentication() {
                     .principal("alice", "acme")
                     .unwrap()
                     .server_name("globex.example.com", "globex")
-                    .unwrap(),
+                    .unwrap()
+                    .server_names(ServerNameRule::Anyone),
             ),
         )
         .with(Slot::Authenticate, Box::new(StandInAuth));
@@ -424,6 +429,47 @@ fn in_its_slot_after_authentication() {
         refusal(checks.run(&mut m, &ctx)).code,
         RefusalCode::Forbidden
     );
+
+    // By default the server name gives its tenant to no principal but one
+    // of that tenant, and a credential that names another tenant is
+    // refused too.
+    let mut checks = Checks::new()
+        .with(
+            Slot::Tenant,
+            Box::new(
+                TenantCheck::new()
+                    .principal("alice", "acme")
+                    .unwrap()
+                    .server_name("globex.example.com", "globex")
+                    .unwrap(),
+            ),
+        )
+        .with(Slot::Authenticate, Box::new(StandInAuth));
+    for credential in ["dave", "alice", "carol@initech"] {
+        let mut m = Message::query(5, "q", "k", "").with_credential(credential);
+        assert_eq!(
+            refusal(checks.run(&mut m, &ctx)),
+            Refusal::new(RefusalCode::Forbidden, "tenant required"),
+            "{credential}"
+        );
+    }
+    let mut m = Message::query(6, "q", "k", "").with_credential("carol@globex");
+    assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"globex");
+    assert_eq!(&m.key[..], b"globex\x1Fk");
+
+    // A server name that is not in the table leaves the credential's
+    // tenant as it is.
+    let mut other = ConnInfo::memory(1);
+    other.server_name = "other.example.com".to_string();
+    let ctx = CheckCtx {
+        conn: &other,
+        now: 0,
+        wall: Timestamp(0),
+    };
+    let mut m = Message::query(7, "q", "k", "").with_credential("carol@initech");
+    assert_eq!(checks.run(&mut m, &ctx), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"initech");
 }
 
 #[test]

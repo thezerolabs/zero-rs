@@ -26,6 +26,26 @@ const DETAIL_MISSING: &str = "tenant required";
 /// What a client is told when its message carries an unusable tenant name.
 const DETAIL_INVALID: &str = "invalid tenant";
 
+/// Which messages may take their tenant from the server name the client
+/// asked for. See [`TenantCheck`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerNameRule {
+    /// A server name that maps to a tenant gives that tenant to a message
+    /// without a principal, which only a listener that takes anonymous
+    /// traffic lets through, and to a message whose principal the table
+    /// maps to that same tenant. A message whose credential names that same
+    /// tenant keeps it. Any other message from a principal that comes with
+    /// that server name is refused. The default.
+    #[default]
+    Checked,
+    /// A server name gives its tenant to any message that neither its
+    /// credential nor the principal table gives one, whoever sent it. This
+    /// lets any principal reach a tenant by asking for its server name, and
+    /// is meant only for a deployment whose principals may all use every
+    /// tenant.
+    Anyone,
+}
+
 /// Makes sure every message has a tenant. Belongs in
 /// [`Slot::Tenant`](zr_gateway::Slot::Tenant).
 ///
@@ -33,18 +53,38 @@ const DETAIL_INVALID: &str = "invalid tenant";
 ///
 /// 1. the tenant already on the message, which is the one an authentication
 ///    check took from the credential;
-/// 2. the message's principal, through the table filled with
-///    [`principal`](TenantCheck::principal); a message without a principal
-///    never matches;
-/// 3. the server name the client asked for when it connected
+/// 2. the server name the client asked for when it connected
 ///    ([`ConnInfo::server_name`](zr_gateway::ConnInfo::server_name)),
 ///    through the table filled with
 ///    [`server_name`](TenantCheck::server_name), compared without regard to
-///    ASCII letter case;
+///    ASCII letter case, when the [rule](ServerNameRule) lets it;
+/// 3. the message's principal, through the table filled with
+///    [`principal`](TenantCheck::principal); a message without a principal
+///    never matches;
 /// 4. the [default tenant](TenantCheck::default_tenant), if one is set.
 ///
-/// A message that none of them gives a tenant is refused with
-/// [`RefusalCode::Forbidden`]. So is a message whose tenant is not a
+/// Under [`ServerNameRule::Checked`], the default, a server name in the
+/// table gives its tenant only to a message without a principal or to one
+/// whose principal the table maps to the same tenant; a message from any
+/// other principal that comes with that server name is refused, rather
+/// than given its principal's tenant or the default, since the client
+/// asked for a tenant it may not have. A server name that is not in the
+/// table gives nothing, and the principal and the default are looked at as
+/// before. A tenant a credential names is held to the same rule: it is
+/// taken unless the server name is in the table for another tenant, and
+/// then the message is refused. Under [`ServerNameRule::Anyone`] the
+/// principal table comes before the server name, the server name gives its
+/// tenant to any message the table does not know, and the tenant a
+/// credential names is taken whatever the server name: the rule of earlier
+/// versions.
+///
+/// A host name that serves every tenant should not be in the table: a
+/// message that comes with it is then given its tenant by its credential,
+/// the principal table or the default, as if no server name were known.
+///
+/// A message that none of the sources gives a tenant, or that the rule
+/// refuses, is refused with [`RefusalCode::Forbidden`] and the detail
+/// `tenant required`. So is a message whose tenant is not a
 /// [valid tenant name](crate::valid_tenant): longer than
 /// [`MAX_TENANT_LEN`](crate::MAX_TENANT_LEN) bytes or containing the
 /// separator byte `0x1F`. That rule holds whether or not keys are isolated,
@@ -77,6 +117,7 @@ pub struct TenantCheck {
     server_names: BTreeMap<Vec<u8>, Vec<u8>>,
     default: Option<Vec<u8>>,
     isolate: bool,
+    rule: ServerNameRule,
 }
 
 impl Default for TenantCheck {
@@ -86,15 +127,16 @@ impl Default for TenantCheck {
 }
 
 impl TenantCheck {
-    /// A check with empty tables, no default tenant and key isolation on.
-    /// As it stands it passes only messages whose tenant was set by
-    /// authentication.
+    /// A check with empty tables, no default tenant, key isolation on and
+    /// [`ServerNameRule::Checked`]. As it stands it passes only messages
+    /// whose tenant was set by authentication.
     pub fn new() -> TenantCheck {
         TenantCheck {
             principals: BTreeMap::new(),
             server_names: BTreeMap::new(),
             default: None,
             isolate: true,
+            rule: ServerNameRule::Checked,
         }
     }
 
@@ -153,12 +195,30 @@ impl TenantCheck {
         self
     }
 
+    /// Sets which messages may take their tenant from the server name.
+    /// [`ServerNameRule::Checked`] unless set here.
+    pub fn server_names(mut self, rule: ServerNameRule) -> TenantCheck {
+        self.rule = rule;
+        self
+    }
+
     /// The tenant the tables give a message with this principal on a
     /// connection that asked for this server name, if any.
     fn lookup(&self, principal: &[u8], server_name: &str) -> Option<&[u8]> {
-        self.by_principal(principal)
-            .or_else(|| self.by_server_name(server_name))
-            .or(self.default.as_deref())
+        let named = self.by_server_name(server_name);
+        let found = match (self.rule, named) {
+            (ServerNameRule::Anyone, _) => self.by_principal(principal).or(named),
+            (ServerNameRule::Checked, None) => self.by_principal(principal),
+            (ServerNameRule::Checked, Some(named)) if principal.is_empty() => Some(named),
+            // A principal that asked for a tenant it may not have is given
+            // no other.
+            (ServerNameRule::Checked, Some(named)) => {
+                return self
+                    .by_principal(principal)
+                    .filter(|mapped| *mapped == named);
+            }
+        };
+        found.or(self.default.as_deref())
     }
 
     fn by_principal(&self, principal: &[u8]) -> Option<&[u8]> {
@@ -207,6 +267,13 @@ impl Check for TenantCheck {
             }
         } else if !valid_tenant(&message.tenant) {
             return refuse(DETAIL_INVALID);
+        } else if self.rule == ServerNameRule::Checked
+            && self
+                .by_server_name(&ctx.conn.server_name)
+                .is_some_and(|named| named != &message.tenant[..])
+        {
+            // The client asked for a tenant its credential does not give it.
+            return refuse(DETAIL_MISSING);
         }
         if self.isolate {
             let mut key = Vec::with_capacity(message.tenant.len() + 1 + message.key.len());
@@ -323,7 +390,8 @@ mod tests {
             .server_name("acme.example.com", "from-server-name")
             .unwrap()
             .default_tenant("from-default")
-            .unwrap();
+            .unwrap()
+            .server_names(ServerNameRule::Anyone);
         assert_eq!(
             check.lookup(b"alice", "acme.example.com"),
             Some(&b"from-principal"[..])
@@ -344,6 +412,52 @@ mod tests {
         assert_eq!(
             TenantCheck::new().lookup(b"alice", "acme.example.com"),
             None
+        );
+    }
+
+    #[test]
+    fn under_the_checked_rule_a_server_name_and_a_principal_must_agree() {
+        let check = TenantCheck::new()
+            .principal("alice", "acme")
+            .unwrap()
+            .server_name("acme.example.com", "acme")
+            .unwrap()
+            .server_name("globex.example.com", "globex")
+            .unwrap()
+            .default_tenant("public")
+            .unwrap();
+        assert_eq!(check.rule, ServerNameRule::Checked);
+        // A principal, a server name, and the tenant the tables give them.
+        type Case<'a> = (&'a [u8], &'a str, Option<&'a [u8]>);
+        let cases: [Case<'_>; 10] = [
+            (b"alice", "acme.example.com", Some(b"acme")),
+            (b"alice", "ACME.example.com", Some(b"acme")),
+            (b"alice", "globex.example.com", None),
+            (b"alice", "other.example.com", Some(b"acme")),
+            (b"alice", "", Some(b"acme")),
+            (b"mallory", "globex.example.com", None),
+            (b"mallory", "other.example.com", Some(b"public")),
+            (b"", "globex.example.com", Some(b"globex")),
+            (b"", "other.example.com", Some(b"public")),
+            (b"", "", Some(b"public")),
+        ];
+        for (principal, server_name, tenant) in cases {
+            assert_eq!(
+                check.lookup(principal, server_name),
+                tenant,
+                "{:?} on {server_name:?}",
+                String::from_utf8_lossy(principal)
+            );
+        }
+        // The rule of earlier versions, for every case that differs.
+        let anyone = check.server_names(ServerNameRule::Anyone);
+        assert_eq!(
+            anyone.lookup(b"alice", "globex.example.com"),
+            Some(&b"acme"[..])
+        );
+        assert_eq!(
+            anyone.lookup(b"mallory", "globex.example.com"),
+            Some(&b"globex"[..])
         );
     }
 
