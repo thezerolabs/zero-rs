@@ -10,14 +10,15 @@ use zero_rs_sinks::{JsonlConfig, JsonlSink};
 use zr_base::Rng;
 use zr_core::{Lsn, Sink};
 
-const HEADER: &str = "{\"positions\":[]}\n";
+const HEADER: &str = "{\"positions\":[],\"crc32c\":\"c7dd1acc\"}\n";
 
 fn dir(test: &str) -> PathBuf {
     common::fresh_dir("format", test)
 }
 
 /// Delivers the records to a new sink as one batch, and returns the text of
-/// its file after the header.
+/// its file after the header, with the checksum of each line checked and
+/// taken out.
 fn written(test: &str, records: &[Rec]) -> String {
     let dir = dir(test);
     let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
@@ -25,7 +26,9 @@ fn written(test: &str, records: &[Rec]) -> String {
     let text = fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap();
     text.strip_prefix(HEADER)
         .expect("the file begins with its header")
-        .to_string()
+        .split_inclusive('\n')
+        .map(common::unchecked)
+        .collect()
 }
 
 /// The text one fact is written as: the part of its line between the
@@ -129,7 +132,10 @@ fn text_is_a_string_escaped_only_where_it_must_be() {
     assert_eq!(lines.len(), cases.len());
     for ((fact, expected), line) in cases.iter().zip(&lines) {
         assert_eq!(fact_text(line), *expected, "{fact:?}");
-        assert_eq!(common::decode(line).facts, [fact.as_bytes().to_vec()]);
+        assert_eq!(
+            common::decode_before_checksums(line).facts,
+            [fact.as_bytes().to_vec()]
+        );
     }
 }
 
@@ -177,7 +183,7 @@ fn bytes_that_are_not_plain_text_are_base64() {
                 TIME + index as u64 + 1
             )
         );
-        let read = common::decode(line);
+        let read = common::decode_before_checksums(line);
         assert_eq!(read.key, *bytes);
         assert_eq!(read.facts, [bytes.to_vec()]);
     }

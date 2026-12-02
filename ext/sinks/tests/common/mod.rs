@@ -104,8 +104,59 @@ pub fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// What stands before the checksum at the end of every line of a file that
+/// carries checksums.
+const CHECKSUM: &str = ",\"crc32c\":\"";
+
+/// A whole line of the form before checksums, as the same line with its
+/// checksum: the member `crc32c` last, holding the CRC-32C of the bytes
+/// before it in eight hexadecimal digits.
+fn with_checksum(plain: &str) -> String {
+    let body = plain
+        .strip_suffix("}\n")
+        .unwrap_or_else(|| panic!("not a whole line: {plain}"));
+    let crc = zr_base::crc32c(body.as_bytes());
+    format!("{body}{CHECKSUM}{crc:08x}\"}}\n")
+}
+
+/// A line that carries a checksum, with or without its line feed, as the
+/// line without it, after checking that the checksum is the CRC-32C of the
+/// bytes before it, written as this test expects.
+pub fn unchecked(line: &str) -> String {
+    let (body, feed) = match line.strip_suffix('\n') {
+        Some(body) => (body, "\n"),
+        None => (line, ""),
+    };
+    let at = body
+        .rfind(CHECKSUM)
+        .unwrap_or_else(|| panic!("no checksum in {line}"));
+    let digits = body[at + CHECKSUM.len()..]
+        .strip_suffix("\"}")
+        .unwrap_or_else(|| panic!("the checksum does not end the line {line}"));
+    assert_eq!(digits.len(), 8, "{line}");
+    assert!(
+        digits
+            .bytes()
+            .all(|digit| digit.is_ascii_digit() || (b'a'..=b'f').contains(&digit)),
+        "{line}"
+    );
+    let crc = u32::from_str_radix(digits, 16).unwrap();
+    assert_eq!(
+        crc,
+        zr_base::crc32c(&body.as_bytes()[..at]),
+        "the checksum of {line}"
+    );
+    format!("{}}}{feed}", &body[..at])
+}
+
 /// The line a record should become, put together the slow and obvious way.
 pub fn line(rec: &Rec) -> String {
+    with_checksum(&line_before_checksums(rec))
+}
+
+/// The line a record became in a file written before lines carried
+/// checksums.
+pub fn line_before_checksums(rec: &Rec) -> String {
     let facts: Vec<String> = rec.facts.iter().map(|fact| value(fact)).collect();
     format!(
         "{{\"partition\":{},\"position\":{},\"time\":{},\"key\":{},\"facts\":[{}]}}\n",
@@ -122,9 +173,19 @@ pub fn lines(records: &[Rec]) -> String {
     records.iter().map(line).collect()
 }
 
+/// The lines a run of records became before lines carried checksums.
+pub fn lines_before_checksums(records: &[Rec]) -> String {
+    records.iter().map(line_before_checksums).collect()
+}
+
 /// The header line of a file begun when the partitions were at these
 /// positions.
 pub fn header(positions: &BTreeMap<PartitionId, u64>) -> String {
+    with_checksum(&header_before_checksums(positions))
+}
+
+/// The header line of a file written before lines carried checksums.
+pub fn header_before_checksums(positions: &BTreeMap<PartitionId, u64>) -> String {
     let entries: Vec<String> = positions
         .iter()
         .map(|(partition, lsn)| format!("[{partition},{lsn}]"))
@@ -196,8 +257,32 @@ pub fn unbase64(text: &str) -> Vec<u8> {
     out
 }
 
-/// Reads one record's line the way any reader of JSON would.
+/// The members of a line that carries a checksum, in order of name, after
+/// checking that the line is one JSON object and its checksum a string.
+fn members_with_checksum(line: &str) -> Vec<String> {
+    let value: Value =
+        serde_json::from_str(line).unwrap_or_else(|error| panic!("{error} in {line}"));
+    let object = value.as_object().expect("a line is an object");
+    assert!(object["crc32c"].is_string(), "{line}");
+    let mut members: Vec<String> = object.keys().cloned().collect();
+    members.sort_unstable();
+    members
+}
+
+/// Reads one record's line, with its checksum, the way any reader of JSON
+/// would, and checks the checksum.
 pub fn decode(line: &str) -> Rec {
+    assert_eq!(
+        members_with_checksum(line),
+        ["crc32c", "facts", "key", "partition", "position", "time"],
+        "{line}"
+    );
+    decode_before_checksums(&unchecked(line))
+}
+
+/// Reads the line of a record written before lines carried checksums the
+/// way any reader of JSON would.
+pub fn decode_before_checksums(line: &str) -> Rec {
     let value: Value =
         serde_json::from_str(line).unwrap_or_else(|error| panic!("{error} in {line}"));
     let object = value.as_object().expect("a record is an object");
@@ -234,8 +319,20 @@ fn bytes_of(value: &Value) -> Vec<u8> {
     }
 }
 
-/// Reads a header line the way any reader of JSON would.
+/// Reads a header line, with its checksum, the way any reader of JSON
+/// would, and checks the checksum.
 pub fn decode_header(line: &str) -> BTreeMap<PartitionId, u64> {
+    assert_eq!(
+        members_with_checksum(line),
+        ["crc32c", "positions"],
+        "{line}"
+    );
+    decode_header_before_checksums(&unchecked(line))
+}
+
+/// Reads the header line of a file written before lines carried checksums
+/// the way any reader of JSON would.
+pub fn decode_header_before_checksums(line: &str) -> BTreeMap<PartitionId, u64> {
     let value: Value =
         serde_json::from_str(line).unwrap_or_else(|error| panic!("{error} in {line}"));
     let object = value.as_object().expect("a header is an object");
@@ -260,13 +357,22 @@ pub fn read_file(path: &Path) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
 }
 
 /// What a file of a sink holds, from its bytes, as [`read_file`] reads it.
-/// `what` names the file in a failure.
+/// `what` names the file in a failure. A file whose header carries a
+/// checksum has one on every line, and a file whose header does not has
+/// none.
 pub fn parse_file(bytes: &[u8], what: &str) -> (BTreeMap<PartitionId, u64>, Vec<Rec>) {
     let text = std::str::from_utf8(bytes).unwrap_or_else(|error| panic!("{what}: {error}"));
     assert!(text.ends_with('\n'), "{what} ends in a whole line");
     let mut lines = text.lines();
-    let header = decode_header(lines.next().expect("a file has a header"));
-    (header, lines.map(decode).collect())
+    let first = lines.next().expect("a file has a header");
+    if first.contains(CHECKSUM) {
+        (decode_header(first), lines.map(decode).collect())
+    } else {
+        (
+            decode_header_before_checksums(first),
+            lines.map(decode_before_checksums).collect(),
+        )
+    }
 }
 
 /// The number in the name of a file of the sink called `name`, if it is

@@ -203,7 +203,7 @@ fn every_header_says_where_each_partition_was() {
 #[test]
 fn a_start_goes_on_from_the_newest_file() {
     let dir = dir("newest");
-    let limit = 250;
+    let limit = 300;
     let mut batches: Vec<Vec<Rec>> = (1..=7).map(|lsn| run(0, lsn..=lsn)).collect();
     let mut sink = open(&dir, limit);
     for batch in &batches {

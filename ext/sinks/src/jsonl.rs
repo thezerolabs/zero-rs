@@ -8,25 +8,25 @@
 //! so on. Beside them lies the sink's lock file, `<name>.lock`, which
 //! [`JsonlSink::open`] locks and whose content nothing reads.
 //!
-//! Every line is one JSON value followed by a line feed (0x0A). There
+//! Every line is one JSON object followed by a line feed (0x0A). There
 //! are no spaces between the parts of a line and no other line breaks.
 //!
 //! The first line of every file is its header:
 //!
 //! ```text
-//! {"positions":[[0,41],[3,7]]}
+//! {"positions":[[0,41],[3,7]],"crc32c":"a5af624a"}
 //! ```
 //!
 //! It lists, in order of partition, each partition's last position
 //! delivered before the file was begun, as `[partition,position]`. It is
 //! what lets the sink start again from its newest file alone, so older
 //! files can be moved away or deleted at any time. The header of the first
-//! file is `{"positions":[]}`.
+//! file is `{"positions":[],"crc32c":"c7dd1acc"}`.
 //!
 //! Every other line is one committed record:
 //!
 //! ```text
-//! {"partition":0,"position":42,"time":1764460800000000000,"key":"account-1","facts":["deposited 5",{"b64":"AAEC/w=="}]}
+//! {"partition":0,"position":42,"time":1764460800000000000,"key":"account-1","facts":["deposited 5",{"b64":"AAEC/w=="}],"crc32c":"da30c9ac"}
 //! ```
 //!
 //! | field | value |
@@ -36,11 +36,29 @@
 //! | `time` | the time stamped on the record, in nanoseconds since the Unix epoch |
 //! | `key` | the routing key of the command that caused the record |
 //! | `facts` | the record's facts in order; `[]` for a record with none |
+//! | `crc32c` | the line's checksum |
 //!
-//! All five fields are always present, in this order. The three numbers are
+//! All six fields are always present, in this order. The three numbers are
 //! whole numbers written in full. `time`, and in principle `position`, can
 //! be larger than 2^53, which a reader that keeps numbers as doubles does
 //! not hold exactly.
+//!
+//! # Checksums
+//!
+//! Every line ends with the member `crc32c`, last, the header's as well as
+//! each record's. It holds the CRC-32C (Castagnoli) of the line's bytes
+//! before it, from the opening brace up to and not including the comma
+//! before `"crc32c"`, as eight lowercase hexadecimal digits. The line
+//! `{"positions":[],"crc32c":"c7dd1acc"}` holds the CRC-32C of the 15 bytes
+//! `{"positions":[]`. A reader that checks a line drops the last 21 bytes,
+//! `,"crc32c":"c7dd1acc"}`, takes the CRC-32C of what is left, and compares.
+//!
+//! Files written before lines carried checksums are read as they are: their
+//! header has no `crc32c` member, and neither has any line of theirs. A
+//! header with the member says that every line of its file has it. When the
+//! sink opens and its newest file has no checksums, it writes nothing more
+//! into it and begins the next file at once, so a file is either all of one
+//! form or all of the other.
 //!
 //! A key or a fact is bytes, and is written in one of two ways:
 //!
@@ -73,7 +91,9 @@
 //! everything from a line that holds a zero byte, which is what a
 //! filesystem can leave after a power failure where data was never written
 //! and which this sink never writes. What remains is synced before any
-//! position is reported.
+//! position is reported. A whole line whose checksum does not match its
+//! bytes is no torn end, even the last: it changed after it was written,
+//! and `open` fails with an error that names the file and the line.
 //!
 //! A batch is written and then synced once, and [`Sink::deliver`] returns
 //! `Ok` only after the sync. A record at or below its partition's position
@@ -114,16 +134,21 @@
 //! Reading is strict. A header counts only if it is exactly as this sink
 //! writes one, and a complete line only if it is exactly as this sink
 //! writes a record, down to the escapes in a string and the padding of
-//! base64, with a position above the last of its partition. So whatever the
-//! sink counts as delivered is a line any reader of JSON can read. A file
-//! that holds anything else, apart from the two kinds of torn end described
-//! above, makes `open` fail and is left untouched: it is not this sink's to
+//! base64, with a position above the last of its partition and, in a file
+//! with checksums, a checksum that matches. So whatever the sink counts as
+//! delivered is a line any reader of JSON can read. A file that holds
+//! anything else, apart from the two kinds of torn end described above,
+//! makes `open` fail and is left untouched: it is not this sink's to
 //! repair.
 //!
 //! # Limits
 //!
-//! * One sink at a time may use a directory and name. Nothing stops a
-//!   second one, and two would damage each other's files.
+//! * One sink at a time may use a directory and name. [`JsonlSink::open`]
+//!   makes sure of it with its lock, which holds against sinks in this
+//!   process and in others on the same machine, on a filesystem that locks
+//!   files as a local one does. Some network filesystems do not, and there
+//!   a second sink may get in. [`JsonlSink::open_in`] takes no lock; its
+//!   caller keeps a second sink out.
 //! * Positions are kept for at most [`JsonlConfig::max_partitions`]
 //!   partitions; a record of one more partition is refused.
 //! * Memory does not grow with the size of a file, a batch or a line: files
@@ -134,11 +159,18 @@
 //! * If the process stops in the moment between a failed sync and the cut
 //!   that follows it, and the machine keeps running, the next start can
 //!   count lines as delivered that the failing disk never took.
-//! * Lines carry no checksum. A byte that changes on the disk after it was
-//!   synced is noticed only if the line is then not one this sink writes.
-//!   A digit changed in the last position of a partition, or in the header
-//!   of a file that holds no record of that partition yet, moves where the
-//!   sink resumes: records are then left out, or written again.
+//! * A checksum finds a changed line but does not mend it: the sink does
+//!   not open again until the file is put right by hand. Only the newest
+//!   file is read at a start; a changed line in an older one is found only
+//!   by a reader that checks it.
+//! * A zero byte is taken for a hole a power failure left. A byte of a
+//!   synced line of the newest file that turns to zero is therefore cut off
+//!   with the rest of the file after it, not reported, and the records cut
+//!   off are written again when the engine delivers them again.
+//! * Files written before lines carried checksums are read without them. In
+//!   such a newest file, a digit changed in the last position of a
+//!   partition, or in the header for a partition with no record in the
+//!   file, moves where the sink resumes, and nothing notices.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -178,6 +210,76 @@ const READ_BUFFER: usize = 64 << 10;
 /// What the name of a sink's lock file ends with: `facts.lock` for a sink
 /// named `facts`.
 const LOCK_SUFFIX: &str = ".lock";
+
+/// What stands before the checksum of a line: the last member's name.
+const CHECKSUM_OPEN: &[u8] = b",\"crc32c\":\"";
+
+/// The length of the end of every line of a file with checksums, from the
+/// comma before the member `crc32c` to the closing brace:
+/// `,"crc32c":"1a2b3c4d"}`.
+const CHECKSUM_LEN: usize = CHECKSUM_OPEN.len() + 8 + 2;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// The table of CRC-32C (Castagnoli), the checksum of every line, one byte
+/// at a time.
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+};
+
+/// Continues the CRC-32C of a line over more of its bytes. Starts from 0.
+fn crc32c_append(crc: u32, bytes: &[u8]) -> u32 {
+    let mut state = !crc;
+    for byte in bytes {
+        state = CRC32C_TABLE[((state ^ u32::from(*byte)) & 0xFF) as usize] ^ (state >> 8);
+    }
+    !state
+}
+
+/// The end of a line with this checksum: `,"crc32c":"1a2b3c4d"}`.
+fn checksum_end(crc: u32) -> [u8; CHECKSUM_LEN] {
+    let mut end = [0u8; CHECKSUM_LEN];
+    end[..CHECKSUM_OPEN.len()].copy_from_slice(CHECKSUM_OPEN);
+    for (index, digit) in end[CHECKSUM_OPEN.len()..CHECKSUM_LEN - 2]
+        .iter_mut()
+        .enumerate()
+    {
+        *digit = HEX[((crc >> (28 - 4 * index)) & 0xF) as usize];
+    }
+    end[CHECKSUM_LEN - 2..].copy_from_slice(b"\"}");
+    end
+}
+
+/// The checksum the end of a line holds, if those bytes are exactly an end
+/// that [`checksum_end`] writes.
+fn checksum_of(end: &[u8]) -> Option<u32> {
+    let digits = end
+        .strip_prefix(CHECKSUM_OPEN)?
+        .strip_suffix(b"\"}")
+        .filter(|digits| digits.len() == 8)?;
+    let mut crc = 0u32;
+    for digit in digits {
+        let value = HEX.iter().position(|hex| hex == digit)?;
+        crc = (crc << 4) | value as u32;
+    }
+    Some(crc)
+}
 
 /// Where and how a [`JsonlSink`] writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +376,9 @@ struct Durable {
     len: u64,
     /// The number of records in that file.
     records: u64,
+    /// Whether that file's lines carry checksums. Only a file found at the
+    /// start can lack them: the sink then begins the next file at once.
+    checked: bool,
 }
 
 /// A sink that appends one line of JSON per committed record to numbered
@@ -350,7 +455,8 @@ impl JsonlSink {
         lock: Option<fs::File>,
     ) -> Result<JsonlSink, SinkError> {
         let (durable, file) = recover(&*dir, &config, true)?;
-        Ok(JsonlSink {
+        let checked = durable.checked;
+        let mut sink = JsonlSink {
             config,
             dir,
             durable,
@@ -359,7 +465,14 @@ impl JsonlSink {
             reached: BTreeMap::new(),
             repeats: 0,
             lock,
-        })
+        };
+        if !checked {
+            // The newest file was written before lines carried checksums.
+            // Nothing more goes into it: the next file, which carries them,
+            // is begun now.
+            sink.rotate()?;
+        }
+        Ok(sink)
     }
 
     /// The configuration the sink was opened with.
@@ -394,7 +507,9 @@ impl JsonlSink {
             self.durable.len,
         )?;
         let (found, file) = recover(&*self.dir, &self.config, false)?;
-        if found.positions != self.durable.positions {
+        // Once open, the sink writes only files with checksums. A newest
+        // file without them is not one it wrote.
+        if found.positions != self.durable.positions || !found.checked {
             return Err(SinkError(format!(
                 "the files of sink {} in {} no longer hold what was delivered to it",
                 self.config.name,
@@ -629,13 +744,101 @@ fn append(
     };
     for (record, fresh) in batch.iter().zip(fresh) {
         if *fresh {
-            format::write_record(&mut out, record)?;
+            write_record_line(&mut out, record)?;
         }
     }
     let written = out.written;
     writer.flush()?;
     writer.get_mut().file.sync()?;
     Ok(written)
+}
+
+/// Writes the line of a record, with its checksum.
+fn write_record_line<W: Write>(out: &mut W, record: &Committed<'_>) -> io::Result<()> {
+    let mut line = Checked::new(out);
+    format::write_record(&mut line, record)?;
+    line.finish()
+}
+
+/// Writes the header line of a file begun when the last positions delivered
+/// were `positions`, with its checksum.
+fn write_header_line<W: Write>(
+    out: &mut W,
+    positions: &BTreeMap<PartitionId, Lsn>,
+) -> io::Result<()> {
+    let mut line = Checked::new(out);
+    format::write_header(&mut line, positions)?;
+    line.finish()
+}
+
+/// Gives a line its checksum as it is written. It passes the line on and
+/// takes the CRC-32C of what it passed, but holds back the line's last two
+/// bytes, its closing brace and its line feed; [`Checked::finish`] puts the
+/// member `crc32c` before them. A line of any length goes through it without
+/// being held.
+struct Checked<'a, W> {
+    inner: &'a mut W,
+    crc: u32,
+    /// The last bytes written, not passed on yet.
+    held: [u8; 2],
+    /// How many of them there are.
+    count: usize,
+}
+
+impl<'a, W: Write> Checked<'a, W> {
+    fn new(inner: &'a mut W) -> Checked<'a, W> {
+        Checked {
+            inner,
+            crc: 0,
+            held: [0; 2],
+            count: 0,
+        }
+    }
+
+    fn pass(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.inner.write_all(bytes)?;
+        self.crc = crc32c_append(self.crc, bytes);
+        Ok(())
+    }
+
+    /// Ends the line with its checksum, its closing brace and its line
+    /// feed.
+    fn finish(self) -> io::Result<()> {
+        if self.held[..self.count] != b"}\n"[..] {
+            return Err(io::Error::other(
+                "a line did not end with a closing brace and a line feed",
+            ));
+        }
+        self.inner.write_all(&checksum_end(self.crc))?;
+        self.inner.write_all(b"\n")
+    }
+}
+
+impl<W: Write> Write for Checked<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let total = self.count + bytes.len();
+        if total <= self.held.len() {
+            self.held[self.count..total].copy_from_slice(bytes);
+            self.count = total;
+            return Ok(bytes.len());
+        }
+        // All but the last two of what was held and these bytes go on.
+        let held = self.held;
+        let passed = total - held.len();
+        let from_held = passed.min(self.count);
+        self.pass(&held[..from_held])?;
+        let from_bytes = passed - from_held;
+        self.pass(&bytes[..from_bytes])?;
+        let kept = &held[from_held..self.count];
+        self.held[..kept.len()].copy_from_slice(kept);
+        self.held[kept.len()..].copy_from_slice(&bytes[from_bytes..]);
+        self.count = self.held.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// A writer that counts the bytes it passes on.
@@ -764,7 +967,7 @@ fn create(
         Err(error) => return Err(failed("look for", &path, error)),
     }
     let mut header = Vec::new();
-    format::write_header(&mut header, positions)
+    write_header_line(&mut header, positions)
         .map_err(|error| failed("write the header of", &path, error))?;
     let tmp = format!("{name}.tmp");
     let tmp_path = config.dir.join(&tmp);
@@ -862,6 +1065,7 @@ fn recover(
         number,
         len: scanned.len,
         records: scanned.records,
+        checked: scanned.checked,
     };
     let end = Appender {
         file,
@@ -881,6 +1085,8 @@ struct Scanned {
     records: u64,
     /// Whether anything follows that must be cut off.
     torn: bool,
+    /// Whether the file's lines carry checksums, as its header says.
+    checked: bool,
 }
 
 /// What is kept of a line while it goes by: where a reader of records is in
@@ -890,28 +1096,101 @@ struct Line {
     len: u64,
     /// Whether it holds a zero byte, which no line this sink writes does.
     zero: bool,
+    /// For a line of a file with checksums, what its checksum needs.
+    check: Option<Check>,
+}
+
+/// What a line of a file with checksums keeps for its checksum: the CRC-32C
+/// of the bytes before its last [`CHECKSUM_LEN`], and those last bytes,
+/// which end every such line.
+struct Check {
+    crc: u32,
+    tail: [u8; CHECKSUM_LEN],
+    /// How many bytes of `tail` are taken: fewer than all only while the
+    /// line is shorter than that.
+    held: usize,
 }
 
 impl Line {
+    /// A line of a file written before lines carried checksums.
     fn new() -> Line {
         Line {
             record: RecordLine::new(),
             len: 0,
             zero: false,
+            check: None,
+        }
+    }
+
+    /// A line of a file whose lines carry checksums.
+    fn checked() -> Line {
+        Line {
+            check: Some(Check {
+                crc: 0,
+                tail: [0; CHECKSUM_LEN],
+                held: 0,
+            }),
+            ..Line::new()
         }
     }
 
     /// Takes the next bytes of the line.
     fn push(&mut self, bytes: &[u8]) {
-        self.record.push(bytes);
         self.zero = self.zero || bytes.contains(&0);
         self.len += bytes.len() as u64;
+        let Some(check) = &mut self.check else {
+            self.record.push(bytes);
+            return;
+        };
+        // The last bytes so far are held back: they are the checksum's end
+        // if the line ends here. What goes before them is the record, and
+        // what the checksum covers.
+        let total = check.held + bytes.len();
+        if total <= CHECKSUM_LEN {
+            check.tail[check.held..total].copy_from_slice(bytes);
+            check.held = total;
+            return;
+        }
+        let out = total - CHECKSUM_LEN;
+        if out <= check.held {
+            let gone = &check.tail[..out];
+            self.record.push(gone);
+            check.crc = crc32c_append(check.crc, gone);
+            check.tail.copy_within(out..check.held, 0);
+            check.tail[check.held - out..].copy_from_slice(bytes);
+        } else {
+            let (gone, kept) = bytes.split_at(out - check.held);
+            for gone in [&check.tail[..check.held], gone] {
+                self.record.push(gone);
+                check.crc = crc32c_append(check.crc, gone);
+            }
+            check.tail.copy_from_slice(kept);
+        }
+        check.held = CHECKSUM_LEN;
     }
 
     /// The partition and position, if the line is exactly a record as this
-    /// sink writes one.
+    /// sink writes one, with its checksum if the file carries them.
     fn record(&self) -> Option<(PartitionId, Lsn)> {
-        self.record.record()
+        let Some(check) = &self.check else {
+            return self.record.record();
+        };
+        if check.held < CHECKSUM_LEN || checksum_of(&check.tail) != Some(check.crc) {
+            return None;
+        }
+        // The record's line as it was before the checksum was put in it.
+        let mut record = self.record;
+        record.push(b"}");
+        record.record()
+    }
+
+    /// Whether the line ends with a checksum, and the checksum is not that
+    /// of the bytes before it.
+    fn damaged(&self) -> bool {
+        self.check.as_ref().is_some_and(|check| {
+            check.held == CHECKSUM_LEN
+                && checksum_of(&check.tail).is_some_and(|crc| crc != check.crc)
+        })
     }
 }
 
@@ -923,17 +1202,38 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
     let read = |error| failed("read", path, error);
     let mut reader = BufReader::with_capacity(READ_BUFFER, file);
 
+    let longest = format::header_max_len(max_partitions);
+    let too_long = || {
+        SinkError(format!(
+            "{} does not begin with a header line that fits {max_partitions} partitions",
+            path.display()
+        ))
+    };
     let mut header = Vec::new();
     (&mut reader)
-        .take(format::header_max_len(max_partitions))
+        .take(longest + CHECKSUM_LEN as u64)
         .read_until(b'\n', &mut header)
         .map_err(read)?;
     if header.pop() != Some(b'\n') {
-        return Err(SinkError(format!(
-            "{} does not begin with a header line that fits {max_partitions} partitions",
-            path.display()
-        )));
+        return Err(too_long());
     }
+    // How much of the file has been taken from the reader.
+    let mut taken = header.len() as u64 + 1;
+    // A header that ends with a checksum says the file's lines carry them.
+    let end = header.len().saturating_sub(CHECKSUM_LEN);
+    let checked = match checksum_of(&header[end..]) {
+        Some(crc) => {
+            if crc32c_append(0, &header[..end]) != crc {
+                return Err(damaged(1, path));
+            }
+            // The header as it was before the checksum was put in it.
+            header.truncate(end);
+            header.push(b'}');
+            true
+        }
+        None if taken > longest => return Err(too_long()),
+        None => false,
+    };
     let mut positions = match format::parse_header(&header, max_partitions) {
         Ok(positions) => positions,
         Err(HeaderError::Malformed) => {
@@ -945,12 +1245,14 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         Err(HeaderError::TooManyPartitions) => return Err(too_many(path, max_partitions)),
     };
 
-    // How much of the file has been taken from the reader.
-    let mut taken = header.len() as u64 + 1;
     let mut len = taken;
     let mut records = 0u64;
     let mut torn = false;
-    let mut line = Line::new();
+    let next_line = || match checked {
+        true => Line::checked(),
+        false => Line::new(),
+    };
+    let mut line = next_line();
     'file: loop {
         loop {
             match reader.fill_buf() {
@@ -985,6 +1287,8 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
                 // in what had not been synced. It and all after it go.
                 torn = true;
                 break 'file;
+            } else if line.damaged() {
+                return Err(damaged(records + 2, path));
             } else {
                 return Err(SinkError(format!(
                     "line {} of {} is not a record this sink wrote; the file was left as it is",
@@ -992,7 +1296,7 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
                     path.display()
                 )));
             }
-            line = Line::new();
+            line = next_line();
         }
         let consumed = buffer.len();
         reader.consume(consumed);
@@ -1007,7 +1311,22 @@ fn scan<R: Read>(file: R, path: &Path, max_partitions: usize) -> Result<Scanned,
         len,
         records,
         torn,
+        checked,
     })
+}
+
+/// A whole line whose checksum does not match its bytes: they changed after
+/// it was written.
+fn damaged(line: u64, path: &Path) -> SinkError {
+    let which = match line {
+        1 => ", its header,",
+        _ => "",
+    };
+    SinkError(format!(
+        "line {line} of {}{which} is damaged: its checksum does not match its bytes; \
+         the file was left as it is",
+        path.display()
+    ))
 }
 
 /// The file holds more partitions than the sink may keep.
@@ -1083,6 +1402,16 @@ mod tests {
         let mut out = Vec::new();
         for record in records {
             format::write_record(&mut out, &committed(record)).unwrap();
+        }
+        out
+    }
+
+    /// The lines of these records with their checksums, as the sink writes
+    /// them now.
+    fn checked_lines(records: &[Rec]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for record in records {
+            write_record_line(&mut out, &committed(record)).unwrap();
         }
         out
     }
@@ -1588,6 +1917,347 @@ mod tests {
         assert_eq!(line.record(), None);
     }
 
+    /// The bytes of a file with checksums with this header and these
+    /// records, and where each of its lines ends, the header's end first.
+    fn checked_file(header: &[(PartitionId, u64)], records: &[Rec]) -> (Vec<u8>, Vec<usize>) {
+        let mut bytes = Vec::new();
+        write_header_line(&mut bytes, &positions(header)).unwrap();
+        let mut ends = vec![bytes.len()];
+        for record in records {
+            write_record_line(&mut bytes, &committed(record)).unwrap();
+            ends.push(bytes.len());
+        }
+        (bytes, ends)
+    }
+
+    /// A whole line as written before lines carried checksums, as the same
+    /// line with its checksum, worked out with the CRC-32C of `zr-base`.
+    fn with_checksum(plain: &[u8]) -> Vec<u8> {
+        let body = plain.strip_suffix(b"}\n").unwrap();
+        let mut line = body.to_vec();
+        let end = format!(",\"crc32c\":\"{:08x}\"}}\n", zr_base::crc32c(body));
+        line.extend_from_slice(end.as_bytes());
+        line
+    }
+
+    #[test]
+    fn the_checksum_is_crc32c_in_eight_lowercase_hexadecimal_digits() {
+        assert_eq!(crc32c_append(0, b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_append(0, b""), 0);
+        let mut rng = Rng::new(0xC3C3);
+        for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 1000, 4097] {
+            let mut bytes = vec![0u8; len];
+            rng.fill(&mut bytes);
+            let whole = crc32c_append(0, &bytes);
+            assert_eq!(whole, zr_base::crc32c(&bytes), "{len} bytes");
+            let cut = rng.below(len as u64 + 1) as usize;
+            let first = crc32c_append(0, &bytes[..cut]);
+            assert_eq!(crc32c_append(first, &bytes[cut..]), whole, "{len} bytes");
+        }
+        assert_eq!(&checksum_end(0xE306_9283), b",\"crc32c\":\"e3069283\"}");
+        for crc in [0, 1, 0xE306_9283, 0x0000_FFFF, 0xA5A5_0000, u32::MAX] {
+            assert_eq!(checksum_of(&checksum_end(crc)), Some(crc));
+        }
+        // Only exactly what is written is read.
+        for end in [
+            &b",\"crc32c\":\"E3069283\"}"[..],
+            b",\"crc32c\":\"e306928\"}",
+            b",\"crc32c\":\"e30692833\"}",
+            b",\"crc32c\":\"e306928g\"}",
+            b",\"crc32c\":\"e3069283\" }",
+            b",\"crc32c\":\"+3069283\"}",
+            b",\"crc32C\":\"e3069283\"}",
+            b"\"crc32c\":\"e3069283\"}",
+            b",\"crc32c\":e3069283}",
+            b"",
+        ] {
+            assert_eq!(checksum_of(end), None, "{}", String::from_utf8_lossy(end));
+        }
+    }
+
+    #[test]
+    fn a_line_is_written_with_its_checksum_however_it_is_given() {
+        for record in sample() {
+            let mut plain = Vec::new();
+            format::write_record(&mut plain, &committed(&record)).unwrap();
+            let expected = with_checksum(&plain);
+            let mut whole = Vec::new();
+            write_record_line(&mut whole, &committed(&record)).unwrap();
+            assert_eq!(whole, expected);
+            for size in 1..=plain.len() {
+                let mut out = Vec::new();
+                let mut line = Checked::new(&mut out);
+                for piece in plain.chunks(size) {
+                    line.write_all(piece).unwrap();
+                    line.write_all(b"").unwrap();
+                }
+                line.finish().unwrap();
+                assert_eq!(out, expected, "pieces of {size}");
+            }
+        }
+        let mut plain = Vec::new();
+        format::write_header(&mut plain, &positions(&HEADER)).unwrap();
+        let mut out = Vec::new();
+        write_header_line(&mut out, &positions(&HEADER)).unwrap();
+        assert_eq!(out, with_checksum(&plain));
+        // A line that does not end as every line of this sink does is not
+        // finished.
+        for text in [&b""[..], b"}", b"\n", b"{}", b"{\"a\":1}\n\n", b"}\n}"] {
+            let mut out = Vec::new();
+            let mut line = Checked::new(&mut out);
+            line.write_all(text).unwrap();
+            assert!(line.finish().is_err(), "{}", String::from_utf8_lossy(text));
+        }
+    }
+
+    #[test]
+    fn the_lines_the_documentation_shows_are_the_lines_written() {
+        let mut out = Vec::new();
+        write_header_line(&mut out, &BTreeMap::new()).unwrap();
+        assert_eq!(out, b"{\"positions\":[],\"crc32c\":\"c7dd1acc\"}\n");
+        let mut out = Vec::new();
+        write_header_line(&mut out, &positions(&HEADER)).unwrap();
+        assert_eq!(
+            out,
+            b"{\"positions\":[[0,41],[3,7]],\"crc32c\":\"a5af624a\"}\n"
+        );
+        let facts: [&[u8]; 2] = [b"deposited 5", &[0, 1, 2, 0xFF]];
+        let record = Committed {
+            partition: 0,
+            lsn: Lsn(42),
+            at: Timestamp(1_764_460_800_000_000_000),
+            key: b"account-1",
+            facts: facts.to_vec(),
+        };
+        let mut out = Vec::new();
+        write_record_line(&mut out, &record).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"partition\":0,\"position\":42,\"time\":1764460800000000000,\
+             \"key\":\"account-1\",\"facts\":[\"deposited 5\",{\"b64\":\"AAEC/w==\"}],\
+             \"crc32c\":\"da30c9ac\"}\n"
+        );
+    }
+
+    #[test]
+    fn a_file_with_checksums_is_read_whole_and_at_every_truncation() {
+        let records = sample();
+        let (bytes, ends) = checked_file(&HEADER, &records);
+        let found = scan(&bytes[..], name(), 16).unwrap();
+        assert!(found.checked);
+        assert_eq!(found.positions, expected(&records, records.len()));
+        assert_eq!(
+            (found.len, found.records, found.torn),
+            (bytes.len() as u64, 7, false)
+        );
+        let mut rng = Rng::new(0xC4EC);
+        for cut in 0..=bytes.len() {
+            let found = scan(&bytes[..cut], name(), 16);
+            if let Ok(found) = &found {
+                assert!(found.checked);
+                check_sound(found, &bytes[..cut], 16);
+            }
+            check_cut(found, cut, &records, &ends);
+            let reader = Trickle {
+                bytes: &bytes[..cut],
+                rng: rng.fork(),
+            };
+            check_cut(scan(reader, name(), 16), cut, &records, &ends);
+        }
+
+        let (bytes, _) = checked_file(&[], &[]);
+        let found = scan(&bytes[..], name(), 1).unwrap();
+        assert!(found.checked);
+        assert!(found.positions.is_empty());
+        assert_eq!((found.len, found.records, found.torn), (37, 0, false));
+    }
+
+    #[test]
+    fn a_file_is_read_in_the_form_its_header_has() {
+        let records = sample();
+        let (old, old_ends) = file(&HEADER, &records);
+        let (new, new_ends) = checked_file(&HEADER, &records);
+        let found = scan(&old[..], name(), 16).unwrap();
+        assert!(!found.checked);
+        assert_eq!(found.positions, expected(&records, records.len()));
+        // Lines of the other form after a header are refused.
+        let mut mixed = old[..old_ends[0]].to_vec();
+        mixed.extend_from_slice(&new[new_ends[0]..]);
+        let error = scan(&mixed[..], name(), 16).unwrap_err();
+        assert!(error.0.contains("line 2 of"), "{error}");
+        let mut mixed = new[..new_ends[0]].to_vec();
+        mixed.extend_from_slice(&old[old_ends[0]..]);
+        let error = scan(&mixed[..], name(), 16).unwrap_err();
+        assert!(error.0.contains("line 2 of"), "{error}");
+        // A header with checksum as long as the limit allows is read, and
+        // one entry more is refused.
+        for max_partitions in [1usize, 2, 100, 1024] {
+            let fits: Vec<(PartitionId, u64)> = (0..max_partitions as u32)
+                .map(|i| (u32::MAX - i, u64::MAX))
+                .collect();
+            let (bytes, _) = checked_file(&fits, &[]);
+            let found = scan(&bytes[..], name(), max_partitions).unwrap();
+            assert_eq!(found.positions.len(), max_partitions);
+            assert!(found.checked);
+            let over: Vec<(PartitionId, u64)> = (0..max_partitions as u32 + 1)
+                .map(|i| (u32::MAX - i, u64::MAX))
+                .collect();
+            let (bytes, _) = checked_file(&over, &[]);
+            assert!(scan(&bytes[..], name(), max_partitions).is_err());
+        }
+    }
+
+    #[test]
+    fn every_changed_byte_of_a_file_with_checksums_is_refused_or_cut_off_with_its_line() {
+        let records = vec![
+            rec(0, 42, "k1", &["fact"]),
+            rec(5, 1, "", &[]),
+            rec(0, 43, "k2", &["a", "b\tc"]),
+        ];
+        let (bytes, ends) = checked_file(&HEADER, &records);
+        let (mut cut, mut damaged) = (0, 0);
+        for at in 0..bytes.len() {
+            // Where the line that holds the changed byte begins.
+            let start = ends.iter().copied().filter(|end| *end <= at).max();
+            for value in 0..=255u8 {
+                if value == bytes[at] {
+                    continue;
+                }
+                let mut changed = bytes.clone();
+                changed[at] = value;
+                match scan(&changed[..], name(), 16) {
+                    Ok(found) => {
+                        check_sound(&found, &changed, 16);
+                        // Never in the header, and never more than the
+                        // lines before the changed one.
+                        let start = start.unwrap_or_else(|| panic!("{value} at {at}"));
+                        assert!(found.len <= start as u64, "{value} at {at}");
+                        assert!(found.torn, "{value} at {at}");
+                        cut += 1;
+                    }
+                    Err(error) => {
+                        // A zero byte after the header is a hole, cut off.
+                        assert!(value != 0 || start.is_none(), "{value} at {at}");
+                        if error.0.contains("checksum") {
+                            damaged += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Every zero byte after the header, and more.
+        assert!(cut >= bytes.len() - ends[0], "{cut}");
+        assert!(damaged > 1_000, "{damaged}");
+    }
+
+    #[test]
+    fn long_lines_with_checksums_are_read_in_bounded_memory() {
+        let mut rng = Rng::new(0x10_47);
+        let mut text = vec![0u8; 200_000];
+        rng.fill(&mut text);
+        for byte in &mut text {
+            *byte = b'a' + *byte % 26;
+        }
+        let records = vec![
+            Rec {
+                partition: 0,
+                lsn: 1,
+                key: b"long".to_vec(),
+                facts: vec![text.clone()],
+            },
+            rec(1, 1, "short", &["between"]),
+            Rec {
+                partition: 0,
+                lsn: 2,
+                key: text[..300].to_vec(),
+                facts: vec![text[..150_001].to_vec()],
+            },
+        ];
+        let (bytes, ends) = checked_file(&[], &records);
+        assert!(ends[1] - ends[0] > 3 * READ_BUFFER);
+        let found = scan(&bytes[..], name(), 2).unwrap();
+        assert_eq!(found.positions, positions(&[(0, 2), (1, 1)]));
+        assert_eq!(
+            (found.len, found.records, found.torn),
+            (bytes.len() as u64, 3, false)
+        );
+        for _ in 0..200 {
+            let cut = rng.range(ends[0] as u64, bytes.len() as u64) as usize;
+            let found = scan(&bytes[..cut], name(), 2).unwrap();
+            let whole = ends.iter().filter(|end| **end <= cut).count() - 1;
+            assert_eq!(found.len, ends[whole] as u64);
+            assert_eq!(found.torn, cut > ends[whole]);
+        }
+        // A letter changed deep in a long line leaves a line that reads as a
+        // record. Only its checksum tells.
+        let mut changed = bytes.clone();
+        let at = ends[0] + 100_000;
+        changed[at] = if changed[at] == b'q' { b'r' } else { b'q' };
+        let error = scan(&changed[..], name(), 2).unwrap_err();
+        assert!(error.0.contains("line 2 of"), "{error}");
+        assert!(error.0.contains("checksum"), "{error}");
+
+        // An endless last line is a torn end, and an endless whole line that
+        // is no record is refused.
+        let torn = (&bytes[..]).chain(io::repeat(b'x').take(8 << 20));
+        let found = scan(torn, name(), 2).unwrap();
+        assert!(found.torn);
+        assert_eq!(found.len, bytes.len() as u64);
+        let bad = (&bytes[..])
+            .chain(io::repeat(b'x').take(8 << 20))
+            .chain(&b"\n"[..]);
+        assert!(scan(bad, name(), 2).is_err());
+        // A header that never ends is given up on.
+        let endless = (&b"{\"positions\":[],\"crc32c\":\""[..]).chain(io::repeat(b'0'));
+        assert!(scan(endless, name(), 16).is_err());
+    }
+
+    #[test]
+    fn a_line_with_a_checksum_is_followed_in_pieces_of_any_size() {
+        let mut plain = Vec::new();
+        format::write_record(&mut plain, &committed(&rec(12, 34, "k", &["fact"]))).unwrap();
+        let whole = with_checksum(&plain);
+        let text = &whole[..whole.len() - 1];
+        for size in 1..=text.len() {
+            let mut line = Line::checked();
+            for piece in text.chunks(size) {
+                assert_eq!(line.record(), None);
+                assert!(!line.damaged());
+                line.push(piece);
+                line.push(b"");
+            }
+            assert_eq!(line.record(), Some((12, Lsn(34))), "pieces of {size}");
+            assert!(!line.damaged());
+            assert_eq!(line.len, text.len() as u64);
+            assert!(!line.zero);
+        }
+        // The line without its checksum, a line cut short, and a line too
+        // short to hold a checksum are no records, and not damaged either.
+        for other in [&plain[..plain.len() - 1], &text[..text.len() - 1], b"{}"] {
+            let mut line = Line::checked();
+            line.push(other);
+            assert_eq!(line.record(), None);
+            assert!(!line.damaged(), "{}", String::from_utf8_lossy(other));
+        }
+        // A digit of the position changed, or of the checksum, or a byte
+        // gone from the start: damaged.
+        let digit = text.windows(3).position(|bytes| bytes == b":34").unwrap() + 2;
+        let hex = text.len() - 3;
+        let other_hex = if text[hex] == b'0' { b'1' } else { b'0' };
+        let mut line = Line::checked();
+        line.push(&text[1..]);
+        assert_eq!(line.record(), None);
+        assert!(line.damaged());
+        for (at, value) in [(digit, b'5'), (hex, other_hex)] {
+            let mut changed = text.to_vec();
+            changed[at] = value;
+            let mut line = Line::checked();
+            line.push(&changed);
+            assert_eq!(line.record(), None);
+            assert!(line.damaged(), "{}", String::from_utf8_lossy(&changed));
+        }
+    }
+
     #[test]
     fn file_names_have_one_form() {
         let config = JsonlConfig::new("somewhere");
@@ -1761,7 +2431,7 @@ mod tests {
         deliver(&mut sink, &next_batch()).unwrap();
         assert_eq!(sink.position(0).unwrap(), Lsn(4));
         let mut whole = held.clone();
-        whole.extend_from_slice(&lines(&next_batch()));
+        whole.extend_from_slice(&checked_lines(&next_batch()));
         assert_eq!(fs::read(&path).unwrap(), whole);
         assert_eq!(sink.durable.len, whole.len() as u64);
         assert_eq!(sink.repeats(), 0);
@@ -1785,7 +2455,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), held);
         deliver(&mut sink, &next_batch()).unwrap();
         let mut whole = held.clone();
-        whole.extend_from_slice(&lines(&next_batch()));
+        whole.extend_from_slice(&checked_lines(&next_batch()));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 
@@ -1802,7 +2472,7 @@ mod tests {
         assert_eq!(sink.position(0).unwrap(), Lsn(2));
         assert_eq!(sink.position(1).unwrap(), Lsn(1));
         let mut whole = held.clone();
-        whole.extend_from_slice(&lines(&[rec(1, 1, "other", &["partition"])]));
+        whole.extend_from_slice(&checked_lines(&[rec(1, 1, "other", &["partition"])]));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 
@@ -1839,7 +2509,7 @@ mod tests {
         assert_eq!(sink.position(0).unwrap(), Lsn(2));
         deliver(&mut sink, &next_batch()).unwrap();
         let mut whole = held.clone();
-        whole.extend_from_slice(&lines(&next_batch()));
+        whole.extend_from_slice(&checked_lines(&next_batch()));
         assert_eq!(fs::read(&path).unwrap(), whole);
     }
 

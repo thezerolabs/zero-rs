@@ -11,7 +11,7 @@ use zero_rs_sinks::{JsonlConfig, JsonlSink};
 use zr_base::Rng;
 use zr_core::{Lsn, Sink};
 
-const HEADER: &str = "{\"positions\":[]}\n";
+const HEADER: &str = "{\"positions\":[],\"crc32c\":\"c7dd1acc\"}\n";
 
 fn dir(test: &str) -> PathBuf {
     common::fresh_dir("restart", test)
