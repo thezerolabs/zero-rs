@@ -88,6 +88,15 @@ pub(crate) struct EdgeCounts {
     pub(crate) address_refused: u64,
     /// Reads of its UDP sockets that failed.
     pub(crate) udp_read_errors: u64,
+    /// Connections closed as soon as they were taken in because the edge
+    /// held as many as it may.
+    pub(crate) closed_at_limit: u64,
+    /// Accepts of its listeners that failed for want of something, such as
+    /// file descriptors or memory.
+    pub(crate) accept_errors: u64,
+    /// Datagrams of another edge's HTTP/3 connections it dropped instead of
+    /// passing them on.
+    pub(crate) steering_dropped: u64,
     /// Whether its thread has died. An edge at work never sets it: its
     /// thread does, with [`EdgeBlock::died`], once the edge is over.
     pub(crate) dead: bool,
@@ -144,6 +153,9 @@ impl EdgeCounts {
                     requests: self.requests[label.at()],
                 })
                 .collect(),
+            closed_at_limit: self.closed_at_limit,
+            accept_errors: self.accept_errors,
+            steering_dropped: self.steering_dropped,
         }
     }
 }
@@ -164,6 +176,9 @@ pub(crate) struct EdgeBlock {
     requests: [AtomicU64; LABELS],
     address_refused: AtomicU64,
     udp_read_errors: AtomicU64,
+    closed_at_limit: AtomicU64,
+    accept_errors: AtomicU64,
+    steering_dropped: AtomicU64,
     dead: AtomicBool,
 }
 
@@ -188,6 +203,9 @@ impl EdgeBlock {
             requests,
             address_refused,
             udp_read_errors,
+            closed_at_limit,
+            accept_errors,
+            steering_dropped,
             dead,
         } = counts;
         let relaxed = Ordering::Relaxed;
@@ -207,6 +225,9 @@ impl EdgeBlock {
         }
         self.address_refused.store(*address_refused, relaxed);
         self.udp_read_errors.store(*udp_read_errors, relaxed);
+        self.closed_at_limit.store(*closed_at_limit, relaxed);
+        self.accept_errors.store(*accept_errors, relaxed);
+        self.steering_dropped.store(*steering_dropped, relaxed);
         self.dead.store(*dead, relaxed);
     }
 
@@ -240,6 +261,9 @@ impl EdgeBlock {
             requests: std::array::from_fn(|i| self.requests[i].load(relaxed)),
             address_refused: self.address_refused.load(relaxed),
             udp_read_errors: self.udp_read_errors.load(relaxed),
+            closed_at_limit: self.closed_at_limit.load(relaxed),
+            accept_errors: self.accept_errors.load(relaxed),
+            steering_dropped: self.steering_dropped.load(relaxed),
             dead: self.dead.load(relaxed),
         }
     }
@@ -280,6 +304,26 @@ pub struct EdgeStats {
     /// By protocol: `h1`, `h2`, `h3`, `ws`, `zr1`, `mqtt`, `smtp` and
     /// `smtps`, in that order.
     pub protocols: Vec<ProtocolStats>,
+    /// TCP connections the edge closed as soon as it had taken them in,
+    /// with nothing sent, because it held as many connections as
+    /// [`ServerConfig::max_connections`] allows each edge, since the server
+    /// started.
+    ///
+    /// [`ServerConfig::max_connections`]: crate::ServerConfig::max_connections
+    pub closed_at_limit: u64,
+    /// Accepts of the edge's listeners that failed for want of something,
+    /// such as file descriptors or memory, since the server started. After
+    /// one the edge tries its listeners again 10 ms later, and the
+    /// connection waits in the system's queue meanwhile. A failed accept
+    /// that the system retries by itself, or one whose client had already
+    /// left, is not counted.
+    pub accept_errors: u64,
+    /// Datagrams the edge read for an HTTP/3 connection that another edge
+    /// holds, and dropped instead of passing them on, since the server
+    /// started: too many waited for that edge, the edge had stopped, or the
+    /// datagram was longer than any endpoint lets its peers send. QUIC sends
+    /// what was in them again, as for datagrams the network lost.
+    pub steering_dropped: u64,
 }
 
 impl EdgeStats {
@@ -332,6 +376,9 @@ mod tests {
             requests: std::array::from_fn(|i| 20 + i as u64),
             address_refused: 30,
             udp_read_errors: 31,
+            closed_at_limit: 32,
+            accept_errors: 33,
+            steering_dropped: 34,
             dead: false,
         };
         let block = EdgeBlock::default();
@@ -362,6 +409,14 @@ mod tests {
         );
         assert_eq!(stats.protocol("h4"), None);
         assert_eq!((stats.address_refused, stats.udp_read_errors), (30, 31));
+        assert_eq!(
+            (
+                stats.closed_at_limit,
+                stats.accept_errors,
+                stats.steering_dropped
+            ),
+            (32, 33, 34)
+        );
     }
 
     #[test]
@@ -394,6 +449,9 @@ mod tests {
             requests: std::array::from_fn(|i| 20 + i as u64),
             address_refused: 30,
             udp_read_errors: 31,
+            closed_at_limit: 32,
+            accept_errors: 33,
+            steering_dropped: 34,
             dead: false,
         };
         let block = EdgeBlock::default();
@@ -416,5 +474,13 @@ mod tests {
         assert!(stats.protocols.iter().all(|p| p.open == 0));
         assert_eq!(stats.protocol("ws").unwrap().requests, 23);
         assert_eq!(stats.gateway.routed, 9);
+        assert_eq!(
+            (
+                stats.closed_at_limit,
+                stats.accept_errors,
+                stats.steering_dropped
+            ),
+            (32, 33, 34)
+        );
     }
 }

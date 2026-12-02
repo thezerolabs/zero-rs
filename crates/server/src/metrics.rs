@@ -323,6 +323,24 @@ pub(crate) fn render(
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.udp_read_errors);
     }
+    let name = "zr_edge_closed_at_limit_total";
+    let help = "TCP connections closed as soon as they were taken in, with nothing sent, because the edge held as many connections as each edge may.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.closed_at_limit);
+    }
+    let name = "zr_edge_accept_errors_total";
+    let help = "Accepts of the edge's listeners that failed for want of something, such as file descriptors or memory.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.accept_errors);
+    }
+    let name = "zr_edge_steering_dropped_total";
+    let help = "Datagrams of HTTP/3 connections that another edge holds, dropped instead of being passed on to it.";
+    header(&mut out, name, COUNTER, help);
+    for (i, edge) in edges.iter().enumerate() {
+        let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.steering_dropped);
+    }
     let name = "zr_edge_died_total";
     let help = "Times the edge's thread died, by a panic or because its poll failed. A dead edge is not started again, so 0 or 1.";
     header(&mut out, name, COUNTER, help);
@@ -441,6 +459,9 @@ mod tests {
             requests: std::array::from_fn(|i| base + 20 + i as u64),
             address_refused: base + 30,
             udp_read_errors: base + 31,
+            closed_at_limit: base + 32,
+            accept_errors: base + 33,
+            steering_dropped: base + 34,
             // An edge made from 200 or more is a dead one.
             dead: base >= 200,
         }
@@ -524,6 +545,12 @@ mod tests {
             assert_eq!(refused, base + 30);
             let failed = e("zr_edge_udp_read_errors_total{edge=\"EDGE\"}");
             assert_eq!(failed, base + 31);
+            let at_limit = e("zr_edge_closed_at_limit_total{edge=\"EDGE\"}");
+            assert_eq!(at_limit, base + 32);
+            let accepts = e("zr_edge_accept_errors_total{edge=\"EDGE\"}");
+            assert_eq!(accepts, base + 33);
+            let steering = e("zr_edge_steering_dropped_total{edge=\"EDGE\"}");
+            assert_eq!(steering, base + 34);
             assert_eq!(e("zr_edge_died_total{edge=\"EDGE\"}"), i);
         }
         assert_eq!(sample(&text, "zr_memory_held_bytes"), 4096);
@@ -574,6 +601,6 @@ mod tests {
                 "{name}"
             );
         }
-        assert_eq!(families.len(), PARTITION.len() + 11);
+        assert_eq!(families.len(), PARTITION.len() + 14);
     }
 }
