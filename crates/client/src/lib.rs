@@ -112,9 +112,11 @@
 //! [`Client::set_reconnect`] has turned that on, before the first request.
 //! It then sends again what is safe to send twice, queries, commands with
 //! an idempotency key and subscribes, and makes its subscriptions again
-//! from after the last push each had. Signals are not in the server's log,
-//! so those sent while the connection was down are not had. A request that
-//! is not safe to send twice is reported on its own, with
+//! from after the last push each had: no push of a later record is missed,
+//! but if the connection was lost between two pushes of one record, the
+//! rest of that record's pushes do not come. Signals are not in the
+//! server's log, so those sent while the connection was down are not had.
+//! A request that is not safe to send twice is reported on its own, with
 //! [`ClientError::OutcomeUnknown`] carrying its id, and the client goes on.
 //! Only when the connection cannot be made again in the time given is it
 //! over.
@@ -926,10 +928,12 @@ impl Client {
     ///   meantime is the one the server sees.
     /// - A subscription in place is made again from after the last push the
     ///   client had, as [`subscribe_after`](Client::subscribe_after) makes
-    ///   one, so that no push published from the log is missed or had
-    ///   twice. The server's second `Subscribed` is not handed out. Signals
-    ///   are the exception: they are not in the log, so those sent while the
-    ///   connection was down are not had at all.
+    ///   one, so that no push of a later record is missed and none is had
+    ///   twice. The pushes of one record share its position: if the
+    ///   connection was lost between two of them, the rest of that record's
+    ///   pushes do not come. The server's second `Subscribed` is not handed
+    ///   out. Signals are the exception: they are not in the log, so those
+    ///   sent while the connection was down are not had at all.
     /// - An unsubscribe is answered `Unsubscribed` by the client itself:
     ///   the subscription is not made again. If its subscribe was in flight
     ///   too, that `Unsubscribed` is the one reply for the id, with no

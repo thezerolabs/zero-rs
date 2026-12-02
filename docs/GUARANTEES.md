@@ -68,8 +68,12 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **A subscriber gets every fact for its key, in order,** from its
   `Subscribed` position on. If it falls behind, it is told `Lagged` with the
   position where its subscription ended (D71). It then reads the state at or
-  after that position and subscribes again. It never gets a gap without
-  being told.
+  after that position and subscribes again. While a subscription lasts, it
+  never gets a gap without being told. A client that lost its connection
+  and subscribes again after the position of the last push it had misses
+  no push of a later record and gets none twice; but the pushes of one
+  record share its position, and if the connection was lost between two of
+  them, the rest of that record's pushes do not come.
 - **Views lag the log, but are never wrong.** A view's checkpoint is written
   in the same write as the changes it covers (fixed rule 5). After a crash,
   no fact is projected twice or skipped. To read your own write in a view,

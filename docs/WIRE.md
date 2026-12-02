@@ -540,7 +540,8 @@ A short list for a client written from this document:
 7. After a `GOAWAY`, or a connection lost in any other way, take the outcome
    of every unanswered request as not known. Send again only what is safe
    to (section 7.4), and subscribe again after the last position you had;
-   the signals sent while you were away do not come again (section 7.3).
+   the rest of a record whose pushes the loss cut in two, and the signals
+   sent while you were away, do not come (section 7.3).
    What is sent again on a new connection may keep its request ids if it
    goes in the order of its ids and before anything new, which then has
    higher ids: a subscribe sent again keeps the rule of section 7.1.
