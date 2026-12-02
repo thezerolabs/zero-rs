@@ -47,7 +47,7 @@ fn a_new_sink_begins_its_first_file_with_an_empty_header() {
     assert_eq!(sink.repeats(), 0);
     assert_eq!(sink.position(0).unwrap(), Lsn::ZERO);
     assert_eq!(sink.position(u32::MAX).unwrap(), Lsn::ZERO);
-    assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+    assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     assert_eq!(
         fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap(),
         HEADER

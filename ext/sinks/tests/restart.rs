@@ -65,7 +65,7 @@ fn the_position_survives_a_restart() {
         assert_eq!(sink.repeats(), 0);
     }
     assert_eq!(fs::read(first(&dir)).unwrap(), before);
-    assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+    assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
 
     let all = [run(0, 1..=3), run(1, 1..=2), run(0, 4..=5), run(3, 1..=1)].concat();
     assert_eq!(common::read_sink(&dir, "facts"), all);
@@ -198,7 +198,7 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
             assert_eq!(sink.repeats(), 0);
             assert_eq!(fs::read(first(&dir)).unwrap(), bytes, "cut at {cut}");
         }
-        assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+        assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     }
 }
 
@@ -264,7 +264,7 @@ fn a_whole_line_that_is_not_a_record_is_refused_and_the_file_left_alone() {
             assert!(error.0.contains("facts-000001.jsonl"), "{error}");
             assert_eq!(fs::read(first(&dir)).unwrap(), before, "line {case}");
         }
-        assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+        assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     }
 }
 
@@ -290,7 +290,7 @@ fn a_file_that_does_not_begin_with_a_header_is_refused_and_left_alone() {
         let error = JsonlSink::open(JsonlConfig::new(&dir)).unwrap_err();
         assert!(error.0.contains("header"), "{error}");
         assert_eq!(fs::read(first(&dir)).unwrap(), bytes, "header {case}");
-        assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+        assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     }
 }
 
@@ -301,7 +301,7 @@ fn open_over(dir: &Path, bytes: &[u8]) -> bool {
     fs::write(first(dir), bytes).unwrap();
     let opened = JsonlSink::open(JsonlConfig::new(dir));
     let after = fs::read(first(dir)).unwrap();
-    assert_eq!(common::names(dir), ["facts-000001.jsonl"]);
+    assert_eq!(common::names(dir), ["facts-000001.jsonl", "facts.lock"]);
     match opened {
         Err(_) => {
             assert_eq!(after, bytes);
@@ -584,7 +584,12 @@ fn the_name_of_a_sink_begins_the_names_of_its_files() {
     deliver(&mut europe, &run(1, 1..=2)).unwrap();
     assert_eq!(
         common::names(&dir),
-        ["facts-000001.jsonl", "facts-eu.v2-000001.jsonl"]
+        [
+            "facts-000001.jsonl",
+            "facts-eu.v2-000001.jsonl",
+            "facts-eu.v2.lock",
+            "facts.lock"
+        ]
     );
     drop((facts, europe));
 
@@ -629,7 +634,8 @@ fn files_of_other_names_are_left_alone() {
         );
     }
     assert!(dir.join("facts-old").is_dir());
-    assert_eq!(common::names(&dir).len(), others.len() + 2);
+    assert_eq!(common::names(&dir).len(), others.len() + 3);
+    assert!(dir.join("facts.lock").is_file());
     assert_eq!(common::read_file(&first(&dir)).1, run(0, 1..=2));
 }
 
@@ -640,7 +646,7 @@ fn the_directory_is_made_with_those_above_it() {
     let mut sink = open(&dir);
     deliver(&mut sink, &run(0, 1..=1)).unwrap();
     drop(sink);
-    assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+    assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     assert_eq!(open(&dir).position(0).unwrap(), Lsn(1));
 
     // Where the directory should be there is a file: nothing can be made.

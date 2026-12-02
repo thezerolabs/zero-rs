@@ -5,7 +5,10 @@
 //! A sink writes into one directory. Its files are named
 //! `<name>-<number>.jsonl`, where the number counts from 1 and is written
 //! with at least six digits: `facts-000001.jsonl`, `facts-000002.jsonl` and
-//! so on. Every line is one JSON value followed by a line feed (0x0A). There
+//! so on. Beside them lies the sink's lock file, `<name>.lock`, which
+//! [`JsonlSink::open`] locks and whose content nothing reads.
+//!
+//! Every line is one JSON value followed by a line feed (0x0A). There
 //! are no spaces between the parts of a line and no other line breaks.
 //!
 //! The first line of every file is its header:
@@ -172,6 +175,10 @@ const WRITE_BUFFER: usize = 64 << 10;
 /// The size of the buffer a file is read through at the start.
 const READ_BUFFER: usize = 64 << 10;
 
+/// What the name of a sink's lock file ends with: `facts.lock` for a sink
+/// named `facts`.
+const LOCK_SUFFIX: &str = ".lock";
+
 /// Where and how a [`JsonlSink`] writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonlConfig {
@@ -212,6 +219,12 @@ impl JsonlConfig {
     /// The path of the file with this number.
     pub fn file_path(&self, number: u64) -> PathBuf {
         self.dir.join(self.file_name(number))
+    }
+
+    /// The name of the lock file: `facts.lock` for a sink named `facts`. It
+    /// does not end in `.jsonl`, so it is never taken for one of the files.
+    fn lock_name(&self) -> String {
+        format!("{}{LOCK_SUFFIX}", self.name)
     }
 
     /// The number of the file with this name, if it is one of this sink's.
@@ -286,19 +299,30 @@ pub struct JsonlSink {
     reached: BTreeMap<PartitionId, Lsn>,
     /// How many records were given again and left out.
     repeats: u64,
+    /// The lock file, locked for as long as the sink lives, for a sink
+    /// opened by its path.
+    lock: Option<fs::File>,
 }
 
 impl JsonlSink {
     /// Opens the sink: creates the directory and the first file if they are
-    /// missing, or else finds the newest file, reads how far each partition
-    /// got, and cuts off a torn end.
+    /// missing, takes the lock of the directory and name, and then finds the
+    /// newest file, reads how far each partition got, and cuts off a torn
+    /// end.
     ///
-    /// Fails if the configuration is not valid, if the files cannot be read
-    /// or written, or if the newest file is not one this sink wrote; such a
-    /// file is left untouched.
+    /// The lock is an exclusive lock on the file `<name>.lock` in the
+    /// directory, which is created if it is missing and never removed. The
+    /// sink holds it until it is dropped. Another sink of the same name in
+    /// the same directory, in this process or any other, is refused while
+    /// it is held.
+    ///
+    /// Fails if the configuration is not valid, if another sink holds the
+    /// lock, if the files cannot be read or written, or if the newest file
+    /// is not one this sink wrote; such a file is left untouched.
     pub fn open(config: JsonlConfig) -> Result<JsonlSink, SinkError> {
         config.validate()?;
         make_dir(&config.dir)?;
+        let lock = lock(&config)?;
         let options = StdOptions {
             sync: SyncMode::Full,
             uring: false,
@@ -306,17 +330,25 @@ impl JsonlSink {
         };
         let dir = StdDir::open(&config.dir, options)
             .map_err(|error| failed("open", &config.dir, error))?;
-        JsonlSink::start(Arc::new(PathDir(dir)), config)
+        JsonlSink::start(Arc::new(PathDir(dir)), config, Some(lock))
     }
 
     /// Opens the sink in `dir`, as [`JsonlSink::open`] does in
     /// [`JsonlConfig::dir`]. That path then only names the files in errors.
+    ///
+    /// No lock is taken: a [`Dir`] has no way to lock. Whoever opens a sink
+    /// this way makes sure that no other sink of the same name uses the same
+    /// directory while it does.
     pub fn open_in(dir: Arc<dyn Dir>, config: JsonlConfig) -> Result<JsonlSink, SinkError> {
         config.validate()?;
-        JsonlSink::start(dir, config)
+        JsonlSink::start(dir, config, None)
     }
 
-    fn start(dir: Arc<dyn Dir>, config: JsonlConfig) -> Result<JsonlSink, SinkError> {
+    fn start(
+        dir: Arc<dyn Dir>,
+        config: JsonlConfig,
+        lock: Option<fs::File>,
+    ) -> Result<JsonlSink, SinkError> {
         let (durable, file) = recover(&*dir, &config, true)?;
         Ok(JsonlSink {
             config,
@@ -326,6 +358,7 @@ impl JsonlSink {
             fresh: Vec::new(),
             reached: BTreeMap::new(),
             repeats: 0,
+            lock,
         })
     }
 
@@ -488,6 +521,7 @@ impl fmt::Debug for JsonlSink {
             .field("durable", &self.durable)
             .field("open", &self.writer.is_some())
             .field("repeats", &self.repeats)
+            .field("locked", &self.lock.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -653,6 +687,31 @@ fn make_dir(dir: &Path) -> Result<(), SinkError> {
         cannot_sync_dir(synced).map_err(|error| failed("sync", parent, error))?;
     }
     Ok(())
+}
+
+/// Takes the lock of the sink's directory and name: an exclusive lock on
+/// its lock file, held for as long as the file returned is open. The lock
+/// belongs to the open file and not to the process, so a second sink in the
+/// same process is refused as one in another process is.
+fn lock(config: &JsonlConfig) -> Result<fs::File, SinkError> {
+    let path = config.dir.join(config.lock_name());
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| failed("open", &path, error))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(SinkError(format!(
+            "another sink named {} is using {}: it holds the lock file {}",
+            config.name,
+            config.dir.display(),
+            path.display()
+        ))),
+        Err(fs::TryLockError::Error(error)) => Err(failed("lock", &path, error)),
+    }
 }
 
 /// Some filesystems cannot sync a directory, and need not.
@@ -1572,6 +1631,24 @@ mod tests {
         dotted.name = "facts-eu".to_string();
         assert_eq!(dotted.number_of("facts-eu-000001.jsonl"), Some(1));
         assert_eq!(dotted.number_of("facts-000001.jsonl"), None);
+    }
+
+    #[test]
+    fn the_lock_file_is_never_one_of_the_files() {
+        for name in ["facts", "a", "a-000001", "facts.jsonl", "x-000001.jsonl"] {
+            let mut config = JsonlConfig::new("somewhere");
+            config.name = name.to_string();
+            assert!(config.validate().is_ok(), "{name}");
+            let lock = config.lock_name();
+            assert_eq!(lock, format!("{name}.lock"));
+            assert_eq!(config.number_of(&lock), None, "{lock}");
+            // Nor is it one of another sink's, whatever that one is named.
+            for other in ["facts", "a", "a-000001", "facts.jsonl", "x"] {
+                let mut other_config = JsonlConfig::new("somewhere");
+                other_config.name = other.to_string();
+                assert_eq!(other_config.number_of(&lock), None, "{lock} {other}");
+            }
+        }
     }
 
     #[test]

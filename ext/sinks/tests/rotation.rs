@@ -55,12 +55,14 @@ fn files_for(batches: &[Vec<Rec>], limit: u64) -> Vec<String> {
     files
 }
 
-/// Checks that the directory holds exactly the files those batches make.
+/// Checks that the directory holds exactly the files those batches make,
+/// and the lock file.
 fn check_files(dir: &Path, batches: &[Vec<Rec>], limit: u64) {
     let expected = files_for(batches, limit);
-    let names: Vec<String> = (1..=expected.len() as u64)
+    let mut names: Vec<String> = (1..=expected.len() as u64)
         .map(|number| format!("facts-{number:06}.jsonl"))
         .collect();
+    names.push("facts.lock".to_string());
     assert_eq!(common::names(dir), names);
     for (index, text) in expected.iter().enumerate() {
         let held = fs::read(file(dir, index as u64 + 1)).unwrap();
@@ -301,7 +303,8 @@ fn file_numbers_go_on_past_six_digits() {
         [
             "facts-1000000.jsonl",
             "facts-1000001.jsonl",
-            "facts-999999.jsonl"
+            "facts-999999.jsonl",
+            "facts.lock"
         ]
     );
 
@@ -324,7 +327,7 @@ fn a_file_left_under_its_temporary_name_is_replaced() {
     fs::write(&first_tmp, "{\"posit").unwrap();
     let limit = 100;
     let mut sink = open(&dir, limit);
-    assert_eq!(common::names(&dir), ["facts-000001.jsonl"]);
+    assert_eq!(common::names(&dir), ["facts-000001.jsonl", "facts.lock"]);
     assert_eq!(sink.position(0).unwrap(), Lsn::ZERO);
     deliver(&mut sink, &run(0, 1..=2)).unwrap();
     drop(sink);
@@ -343,7 +346,7 @@ fn a_file_left_under_its_temporary_name_is_replaced() {
     drop(sink);
     assert_eq!(
         common::names(&dir),
-        ["facts-000001.jsonl", "facts-000002.jsonl"]
+        ["facts-000001.jsonl", "facts-000002.jsonl", "facts.lock"]
     );
     check_files(&dir, &[run(0, 1..=2), run(0, 3..=3)], limit);
 }
