@@ -187,9 +187,16 @@
 //! * The client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is recorded, and can be
 //!   read with [`H3Carrier::peer_settings`], but responses are not measured
 //!   against it.
+//! * A request with `expect: 100-continue` is sent 100 (Continue) by the
+//!   carrier, once its header section has been taken and the stream has
+//!   nothing more to read with none of the content there yet, so that a
+//!   client that waits for it sends its body. A request that arrived whole,
+//!   one refused at its head (413 for a `content-length` past the handler's
+//!   limit) and a `CONNECT` are not. The handler interface has no call for
+//!   other interim (1xx) responses, and none are sent.
 //! * No server push, no dynamic table, no prioritisation (PRIORITY_UPDATE
-//!   frames are skipped as unknown), no datagrams, and no interim (1xx)
-//!   responses, for which the handler interface has no call.
+//!   frames are skipped as unknown: priorities are hints a server may
+//!   ignore), and no datagrams.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

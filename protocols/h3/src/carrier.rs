@@ -166,6 +166,8 @@ struct Exchange {
     head_method: bool,
     /// The response has no content, so pieces of a body are not sent.
     bodiless: bool,
+    /// A 100 (Continue) has been sent for the request.
+    continued: bool,
     send: Send,
     /// Output the connection has not taken yet.
     out: VecDeque<Bytes>,
@@ -194,6 +196,7 @@ impl Exchange {
             connect: false,
             head_method: false,
             bodiless: false,
+            continued: false,
             send: Send::Idle,
             out: VecDeque::new(),
             pending: 0,
@@ -857,8 +860,43 @@ impl<H: HttpHandler> H3Carrier<H> {
                 }
             }
         }
+        self.continue_if_waiting(conn, gateway, id);
         self.charge_input(conn, gateway, id);
         Ok(())
+    }
+
+    /// Sends 100 (Continue) on a request stream whose client asked for it
+    /// with `expect: 100-continue` and may be waiting for it: one whose
+    /// header section has been taken and none of whose content has arrived
+    /// by the time the stream has nothing more to read (RFC 9110, section
+    /// 10.1.1). It is sent once, and not at all for a request that arrived
+    /// whole, one that was refused at its head, or a `CONNECT`.
+    fn continue_if_waiting(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+    ) {
+        let waiting = self.requests.get(&id).is_some_and(|x| {
+            x.recv == Recv::Content
+                && !x.continued
+                && x.body.is_empty()
+                && x.head
+                    .as_ref()
+                    .is_some_and(|head| head.request.headers.has_token("expect", "100-continue"))
+        });
+        if !waiting {
+            return;
+        }
+        let date = self.date(gateway);
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        x.continued = true;
+        let mut head = Vec::with_capacity(16);
+        encode_response(100, &Headers::new(), Length::Omit, &date, &mut head);
+        x.queue(head, Bytes::new());
+        self.flush(conn, gateway, id);
     }
 
     /// Moves the wait for a request that is still arriving on by what was
