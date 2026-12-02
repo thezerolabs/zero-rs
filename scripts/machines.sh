@@ -20,9 +20,12 @@
 # server 0 starts the timing end of `link`) --lead seconds later, when the nodes listen and have
 # formed their group. Nothing a machine does waits for another machine, so a case that one machine
 # finds broken is printed as failed there, and the next slot starts on time. The clocks of the
-# machines need to agree to well within --lead (the default is 10 s: keep them within 1 s, which
-# chrony or ptp does by a large margin); no latency uses the clocks of two machines. The times are
-# UTC. A role that reaches a slot after its start never runs it late: it prints the case as failed.
+# machines must agree to well within --gap, the time between the end of one case's nodes and the
+# start of the next case's (3 s unless --gap says; --lead does not widen it). The script cannot
+# detect a difference between the machines' clocks: it assumes there is none. Before a run, check
+# that the clocks agree to within 1 s (chronyc tracking, or date -u +%s read on every machine at
+# once). No latency uses the clocks of two machines. The times are UTC. A role that reaches a
+# slot more than 2 s after its start does not run it: it prints the case as failed.
 #
 # What it runs, in this order, for each round and for each build (the builds are taken in the
 # order given in the first round, in the opposite order in the second, and so on, so that no build
@@ -62,7 +65,9 @@
 #   --out OUT [machines-out]   where the files go (on each machine)
 #   --seconds S [5]            a whole number: the seconds each loop of a case runs
 #   --lead L [10]              seconds from a slot's start to the start of its callers
-#   --tail T [5]               seconds after the callers' loops, at least 3, before the slot ends
+#   --tail T [5]               seconds after the callers' loops before the slot ends; at least --gap
+#   --gap G [3]                seconds between the end of a case's nodes and the end of its slot,
+#                              at least 2: how far two machines' clocks may differ
 #   --partitions P [4]         the partitions of every runtime and node
 #   --edges E [4]              the edge threads of the server that `network` starts
 #   --node-edges E             the edge threads of the native listener of a node (zr-bench's own
@@ -126,6 +131,7 @@ OUT=machines-out
 SECONDS_RUN=5
 LEAD=10
 TAIL=5
+GAP=3
 PARTITIONS=4
 EDGES=4
 NODE_EDGES=
@@ -143,7 +149,7 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     --role | --id | --servers | --client | --link-port | --native-port | --dir | --build | \
-      --rounds | --start-at | --out | --seconds | --lead | --tail | --partitions | --edges | \
+      --rounds | --start-at | --out | --seconds | --lead | --tail | --gap | --partitions | --edges | \
       --node-edges)
       [ $# -ge 2 ] || die "$1 needs a value"
       ;;
@@ -167,6 +173,7 @@ $2"
     --seconds) SECONDS_RUN=$2 ;;
     --lead) LEAD=$2 ;;
     --tail) TAIL=$2 ;;
+    --gap) GAP=$2 ;;
     --partitions) PARTITIONS=$2 ;;
     --edges) EDGES=$2 ;;
     --node-edges) NODE_EDGES=$2 ;;
@@ -192,14 +199,15 @@ esac
 [ -n "$CLIENT" ] || die "--client X is needed"
 [ -n "$BUILDS" ] || die "at least one --build NAME=PATH is needed"
 [ -n "$STARTAT" ] || die "--start-at is needed: the same on every machine"
-for n in "$LPORT" "$NPORT" "$ROUNDS" "$SECONDS_RUN" "$LEAD" "$TAIL" "$PARTITIONS" "$EDGES"; do
+for n in "$LPORT" "$NPORT" "$ROUNDS" "$SECONDS_RUN" "$LEAD" "$TAIL" "$GAP" "$PARTITIONS" "$EDGES"; do
   is_number "$n" || die "$n: not a whole number"
 done
 [ -z "$NODE_EDGES" ] || is_number "$NODE_EDGES" || die "--node-edges $NODE_EDGES: not a whole number"
 [ "$ROUNDS" -ge 1 ] || die "--rounds: at least 1"
 [ "$SECONDS_RUN" -ge 1 ] || die "--seconds: at least 1"
 [ "$LEAD" -ge 2 ] || die "--lead: at least 2"
-[ "$TAIL" -ge 3 ] || die "--tail: at least 3, so that a node ends before its slot does"
+[ "$GAP" -ge 2 ] || die "--gap: at least 2"
+[ "$TAIL" -ge "$GAP" ] || die "--tail: at least --gap ($GAP), so that a node ends before its slot does"
 [ "$PARTITIONS" -ge 1 ] || die "--partitions: at least 1"
 
 # The servers.
@@ -724,7 +732,7 @@ do_case() {
   # The command, when it starts, and what its output is checked as.
   dc_at=$dc_start
   dc_vkind=
-  dc_stop=$((SL - 3))
+  dc_stop=$((SL - GAP))
   case $dc_part in
     single)
       case $dc_kind in
@@ -795,7 +803,7 @@ do_case() {
 # ---------------------------------------------------------------- the run
 
 NSLOTS=$((ROUNDS * NBUILDS * NCASES))
-say "plan: $WHO of $NSERVERS servers (links $PEERS; native $NATIVES) and the client $CLIENT; $ROUNDS rounds of $NBUILDS builds$BUILD_NAMES; $NCASES cases each, in $NSLOTS slots of $SL s (lead $LEAD, loops of $SECONDS_RUN s, tail $TAIL); the first starts at $START (UTC seconds) and the last ends at $((START + NSLOTS * SL))"
+say "plan: $WHO of $NSERVERS servers (links $PEERS; native $NATIVES) and the client $CLIENT; $ROUNDS rounds of $NBUILDS builds$BUILD_NAMES; $NCASES cases each, in $NSLOTS slots of $SL s (lead $LEAD, loops of $SECONDS_RUN s, tail $TAIL, gap $GAP); the first starts at $START (UTC seconds) and the last ends at $((START + NSLOTS * SL))"
 say "clock: this machine reads $(now) (UTC seconds since 1970); the machines' clocks must agree to within a second"
 wait_until $((START - 1))
 
