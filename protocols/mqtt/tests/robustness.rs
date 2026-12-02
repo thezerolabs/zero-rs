@@ -289,6 +289,9 @@ struct Owed {
     subacks: BTreeSet<u16>,
     unsubacks: BTreeSet<u16>,
     pings: usize,
+    /// The identifiers of the pushes sent at QoS 1, none of which the
+    /// client acknowledges.
+    pushes: BTreeSet<u16>,
 }
 
 impl Owed {
@@ -306,7 +309,10 @@ impl Owed {
                 }
                 Packet::Publish(publish) => {
                     assert!(publish.topic.starts_with(b"t/key-"));
-                    assert_eq!(publish.packet_id, None);
+                    // One at QoS 1 has an identifier of its own.
+                    if let Some(packet_id) = publish.packet_id {
+                        assert!(self.pushes.insert(packet_id));
+                    }
                 }
                 other => panic!("the server sent {other:?}"),
             }

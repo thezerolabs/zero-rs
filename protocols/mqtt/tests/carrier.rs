@@ -412,19 +412,13 @@ fn a_refusal_that_may_pass_leaves_a_publish_unacknowledged() {
         h.gateway.refuse.push_back(refusal(code));
         h.send(&publish1("c/pay/acct", 9, "x"));
         assert!(h.gateway.messages.is_empty());
-        assert_eq!(h.read(), [], "{code:?}");
-        assert!(!h.carrier.is_done(), "{code:?}");
-        // The client sends it again, and this time it goes through.
-        h.send(&Packet::Publish(Publish {
-            packet_id: Some(9),
-            dup: true,
-            ..publish_parts("c/pay/acct", "x")
-        }));
-        let request = h.gateway.take()[0].request;
-        h.deliver(request, accepted());
-        assert_eq!(h.packets(), [Packet::Puback { packet_id: 9 }]);
+        // The connection ends cleanly, so that the client sends it again
+        // when it connects again.
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        assert_eq!(h.closed(), None, "{code:?}");
 
-        // At QoS 0 the message is simply lost.
+        // At QoS 0 the message is simply lost, and the connection goes on.
+        let mut h = Harness::connected(MqttConfig::default());
         h.gateway.refuse.push_back(refusal(code));
         h.send(&publish("c/pay/acct", "x"));
         assert!(h.gateway.messages.is_empty());
@@ -463,12 +457,15 @@ fn a_refusal_that_arrives_as_the_reply_is_treated_the_same() {
         // The second is not read while the first is in flight.
         let request = h.gateway.take()[0].request;
         h.deliver(request, refused(code));
-        assert_eq!(h.read(), [], "{code:?}");
-        assert!(!h.carrier.is_done(), "{code:?}");
-        // The publish is no longer in flight: reading goes on.
-        let next = h.gateway.take();
-        assert_eq!(next.len(), 1, "{code:?}");
-        h.deliver(next[0].request, refused(code));
+        // Nothing more is read, and the connection ends cleanly.
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        assert!(h.gateway.messages.is_empty(), "{code:?}");
+
+        // At QoS 0 the connection goes on.
+        let mut h = Harness::connected(MqttConfig::default());
+        h.send(&publish("c/pay/acct", "y"));
+        let request = h.gateway.take()[0].request;
+        h.deliver(request, refused(code));
         assert!(!h.carrier.is_done(), "{code:?}");
     }
     for code in LASTING {
@@ -625,7 +622,10 @@ fn a_push_before_the_subscription_is_in_place_is_not_sent() {
     assert_eq!(h.read(), []);
     h.deliver(request, subscribed());
     h.deliver(request, push("room", "on time"));
-    assert_eq!(h.packets(), [suback(1, &[1]), publish("t/room", "on time")]);
+    assert_eq!(
+        h.packets(),
+        [suback(1, &[1]), publish1("t/room", 1, "on time")]
+    );
 }
 
 #[test]
@@ -675,7 +675,10 @@ fn unsubscribe_names_the_request_of_its_subscribe() {
     assert_ne!(again[0].request, request);
     h.deliver(again[0].request, subscribed());
     h.deliver(again[0].request, push("room", "fresh"));
-    assert_eq!(h.packets(), [suback(4, &[1]), publish("t/room", "fresh")]);
+    assert_eq!(
+        h.packets(),
+        [suback(4, &[1]), publish1("t/room", 1, "fresh")]
+    );
 }
 
 #[test]
@@ -769,9 +772,10 @@ fn subscribing_again_to_a_key_makes_no_second_subscription() {
     h.send(&subscribe(3, &[("t/room", 2)]));
     assert_eq!(h.packets(), [suback(3, &[1])]);
     assert!(h.gateway.messages.is_empty());
-    // Still one subscription: one PUBLISH for each push.
+    // Still one subscription, now at the QoS last asked for: one PUBLISH
+    // for each push.
     h.deliver(request, push("room", "once"));
-    assert_eq!(h.packets(), [publish("t/room", "once")]);
+    assert_eq!(h.packets(), [publish1("t/room", 1, "once")]);
 }
 
 #[test]
@@ -948,8 +952,7 @@ fn packets_only_a_server_sends_close_the_connection() {
         h.send(&packet);
         h.assert_closed("packet a client may not send");
     }
-    // A PUBACK acknowledges nothing, since nothing is sent at QoS 1, and is
-    // let pass.
+    // A PUBACK for no push that waits for one is let pass.
     let mut h = Harness::connected(MqttConfig::default());
     h.send(&Packet::Puback { packet_id: 1 });
     h.send(&Packet::Pingreq);

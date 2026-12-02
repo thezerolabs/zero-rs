@@ -2,6 +2,8 @@
 
 use zr_core::Nanos;
 
+use crate::session::Sessions;
+
 const SECOND: Nanos = 1_000_000_000;
 
 /// Limits and settings for one MQTT connection.
@@ -62,6 +64,18 @@ pub struct MqttConfig {
     /// something only if a check that judges credentials is installed
     /// (DX11606).
     pub require_credential: bool,
+    /// The most QoS 1 pushes that may wait for the client's PUBACK. A push
+    /// waits until it and every push sent before it for the same
+    /// subscription have theirs. A client that lets more wait is
+    /// disconnected; one whose session is kept resumes after the last push
+    /// it acknowledged. At most 65,535, the packet identifiers there are;
+    /// zero is taken as one.
+    pub max_unacknowledged: usize,
+    /// The sessions kept for clients that connect with the clean-session
+    /// flag off, shared by every connection whose settings are a clone of
+    /// these. A session is the client's subscriptions, each with the
+    /// position its pushes resume after.
+    pub sessions: Sessions,
 }
 
 impl Default for MqttConfig {
@@ -70,7 +84,8 @@ impl Default for MqttConfig {
     /// pending output, 30 seconds for owed bytes that stand still, 1 KiB a
     /// second as the minimum rate, and for a client with no keep-alive the
     /// silence the longest keep-alive allows: 65,535 seconds and half as
-    /// much again. No credential is required to connect.
+    /// much again. No credential is required to connect. 4,096 pushes may
+    /// wait for their PUBACK, and a new table keeps up to 65,536 sessions.
     fn default() -> MqttConfig {
         MqttConfig {
             max_packet: 1024 * 1024,
@@ -83,6 +98,8 @@ impl Default for MqttConfig {
             min_rate: 1024,
             idle_timeout: 65_535 * SECOND * 3 / 2,
             require_credential: false,
+            max_unacknowledged: 4096,
+            sessions: Sessions::default(),
         }
     }
 }

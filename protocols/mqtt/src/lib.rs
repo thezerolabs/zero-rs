@@ -16,9 +16,9 @@
 //! * PUBLISH to `s/<name>/<key>` is a signal.
 //! * PUBLISH to any other topic closes the connection.
 //! * SUBSCRIBE to `t/<key>` subscribes to the routing key. Every item
-//!   pushed for the subscription reaches the client as a QoS 0 PUBLISH to
-//!   `t/<key>`. Any other filter, wildcards included, gets the failure
-//!   return code.
+//!   pushed for the subscription reaches the client as a PUBLISH to
+//!   `t/<key>`, at the QoS granted. Any other filter, wildcards included,
+//!   gets the failure return code.
 //!
 //! # How it behaves
 //!
@@ -28,8 +28,8 @@
 //!   Another protocol level is answered
 //!   with return code 1, a will with return code 5, and an empty client
 //!   identifier without the clean-session flag with return code 2; the
-//!   connection is closed after each. An accepted CONNECT is answered with
-//!   session present = 0: no session state is kept.
+//!   connection is closed after each. An accepted CONNECT says whether a
+//!   session was kept for the client: see [Sessions](#sessions).
 //! * The password, if there is one, is the credential stamped on every
 //!   message from the connection, and is judged with each. It is counted
 //!   with what the carrier holds for the client; a CONNECT whose password
@@ -46,15 +46,28 @@
 //! * A QoS 1 PUBLISH is acknowledged when its reply arrives: `Accepted` or
 //!   `Rejected` for a command, `Signalled` for a signal. MQTT 3.1.1 has no
 //!   way to report a rejection, so a rejected command is acknowledged too.
-//!   A refusal is not acknowledged, and the client sends the message again.
 //!   A refusal that would be repeated every time (unauthorized, forbidden,
 //!   too large, bad message, unsupported, not found) closes the connection,
 //!   at QoS 0 as well.
+//! * A QoS 1 PUBLISH refused for now (the server is busy or stopping, a
+//!   rate limit) is not acknowledged. MQTT 3.1.1 has no packet that says
+//!   so, and a client sends a publish again only when it connects again.
+//!   So nothing more is read; the publishes already in flight are answered,
+//!   for up to [`MqttConfig::write_timeout`]; and then the connection ends
+//!   cleanly. A client that keeps its session sends again what was not
+//!   acknowledged when it reconnects. A QoS 0 PUBLISH refused for now is
+//!   lost, as QoS 0 allows.
 //! * When [`MqttConfig::max_inflight`] QoS 1 publishes are waiting for
 //!   replies, the connection is not read until one completes.
 //! * A SUBACK is sent once every filter of its SUBSCRIBE has an outcome. A
-//!   request for QoS 1 or 2 is granted QoS 1, though pushes are sent at
-//!   QoS 0.
+//!   request for QoS 1 or 2 is granted QoS 1, and QoS 0 is granted QoS 0.
+//!   Subscribing again to a filter already subscribed to changes the QoS of
+//!   its pushes from then on.
+//! * A push at QoS 1 carries a packet identifier of its own and waits for
+//!   the client's PUBACK. A client that leaves more than
+//!   [`MqttConfig::max_unacknowledged`] of them unacknowledged is
+//!   disconnected. A PUBACK for an identifier that waits for nothing is
+//!   ignored.
 //! * UNSUBSCRIBE is answered at once. From then on nothing more is sent for
 //!   its filters.
 //! * A SUBSCRIBE or an UNSUBSCRIBE that names more topic filters than
@@ -62,8 +75,12 @@
 //!   parsed past the first filter too many, so nothing is built for the
 //!   rest of it. MQTT 3.1.1 has no answer that refuses a whole packet.
 //! * If the gateway drops a subscription because the client fell behind, or
-//!   ends one for any other reason of its own, the connection is closed: the
-//!   client reconnects and subscribes again.
+//!   ends one for any other reason of its own, the connection is closed. A
+//!   client whose session is kept reconnects and is sent what came after
+//!   the last push it acknowledged; any other subscribes again.
+//! * A CONNECT with the client identifier and password of a connection that
+//!   is open takes over: the older connection is closed (MQTT 3.1.1
+//!   section 3.1.4).
 //! * The client is disconnected when nothing arrives for one and a half
 //!   times its keep-alive interval, or for [`MqttConfig::idle_timeout`] if
 //!   it asked for no keep-alive, and when more than
@@ -86,22 +103,53 @@
 //!   on the stream. Everything else closes the connection with a non-zero
 //!   code and a short reason.
 //! * QoS 2 is not supported. A QoS 2 PUBLISH closes the connection.
-//! * Will messages, retained messages and session state are not supported.
-//!   The retain flag of a PUBLISH is ignored.
+//! * Will messages and retained messages are not supported. The retain flag
+//!   of a PUBLISH is ignored: MQTT 3.1.1 has no way to refuse it.
 //! * A QoS 1 PUBLISH whose packet identifier is still waiting for its reply
 //!   is taken for a repeat and dropped; the one PUBACK answers both.
 //! * Any bytes arriving count for the keep-alive, not only whole packets.
 //!   The keep-alive does not run while reading is held back. A packet that
 //!   has begun has a time of its own beside it, which starts again with
 //!   each packet.
-//! * A PUBACK from the client is ignored. CONNACK, SUBACK, UNSUBACK and
-//!   PINGRESP from the client close the connection.
+//! * CONNACK, SUBACK, UNSUBACK and PINGRESP from the client close the
+//!   connection.
 //! * On a transport with many streams the carrier uses the first stream the
 //!   client opens and turns the others away.
 //! * A server that shuts down has nothing to tell an MQTT 3.1.1 client
 //!   with: only the client may send DISCONNECT. The carrier leaves
 //!   `shutdown` as the gateway defines it, which has the owner close the
 //!   connection once nothing is on its way.
+//!
+//! # Sessions
+//!
+//! A client that connects with the clean-session flag off has its session
+//! kept, in the [`Sessions`] table of the configuration, under its client
+//! identifier and password: a client that presents another password is
+//! another client. A session is the client's subscriptions, each with the
+//! QoS granted and, at QoS 1, the position in the log of the last push the
+//! client acknowledged, or that it was made at. The messages themselves are
+//! in the log, not in the session.
+//!
+//! * When the client comes back with the flag off, CONNACK says session
+//!   present = 1, and its subscriptions are made again without a SUBSCRIBE.
+//!   Those at QoS 1 push what was published after the last push
+//!   acknowledged; those at QoS 0 push what is published from then on.
+//!   Pushes sent again carry new packet identifiers and DUP = 0.
+//! * With the flag on, a kept session is ended, and CONNACK says session
+//!   present = 0. The session lasts as long as the connection.
+//! * If the log no longer holds what a session missed, the connection is
+//!   closed and the session ended: the client is told no session is
+//!   present when it next connects, and starts afresh. A session whose
+//!   subscriptions cannot be made again for now is answered with return
+//!   code 3, and is kept for the next try.
+//! * Sessions are held in memory: a server that restarts has none, and
+//!   says so. They are counted against the server's memory budget; a
+//!   subscription with no room in it gets the failure return code. A full
+//!   table makes room by ending the session no connection has held for
+//!   longest, and a client that asks for one more session when every kept
+//!   session is held is answered with return code 3.
+//! * A signal is pushed only to the connections there are when it is
+//!   signalled: a session does not catch up on signals.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -110,7 +158,9 @@ mod binding;
 mod carrier;
 pub mod codec;
 mod config;
+mod session;
 
 pub use binding::idem_key;
 pub use carrier::{CONNECT_NAME, MqttCarrier};
 pub use config::MqttConfig;
+pub use session::Sessions;

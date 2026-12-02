@@ -9,10 +9,10 @@ use support::{
     Harness, PASSING, Rng, Tail, accepted, connect, publish, publish_parts, publish1, refusal,
     refused, suback, subscribe, subscribed, text, unsubscribe,
 };
-use zero_rs_mqtt::MqttConfig;
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
+use zero_rs_mqtt::{MqttConfig, Sessions};
 use zr_core::{Lsn, Position, RefusalCode};
-use zr_gateway::{Carrier, Connection, Kind, Message, Reply, StreamId};
+use zr_gateway::{Budget, Carrier, Connection, Kind, Message, Reply, StreamId};
 
 /// A position in the log of partition 3.
 fn at(lsn: u64) -> Position {
@@ -440,7 +440,7 @@ fn a_session_that_cannot_catch_up_is_ended() {
     );
     h.assert_closed("session cannot catch up");
     // So the client is told there is no session, and subscribes afresh.
-    let (mut h, answer) = join(&config, keeping("h"));
+    let (h, answer) = join(&config, keeping("h"));
     assert_eq!(answer, connack(false));
     assert!(h.gateway.messages.is_empty());
 }
@@ -541,6 +541,184 @@ fn a_newer_connection_with_the_same_client_identifier_takes_over() {
     new.send(&Packet::Pingreq);
     assert_eq!(new.packets(), [Packet::Pingresp]);
     assert!(!new.carrier.is_done());
+}
+
+// Limits.
+
+#[test]
+fn a_client_that_leaves_too_many_pushes_unacknowledged_is_disconnected() {
+    let config = MqttConfig {
+        max_unacknowledged: 3,
+        ..MqttConfig::default()
+    };
+    let (mut h, request) = subscribed_at(&config, "k", "room", 10);
+    for lsn in 11..=13 {
+        h.deliver(request, pushed("room", lsn, "x"));
+    }
+    assert_eq!(h.packets().len(), 3);
+    // A push counts until every push before it has its PUBACK as well: the
+    // second acknowledged frees nothing, the first frees both.
+    h.send(&Packet::Puback { packet_id: 2 });
+    h.deliver(request, pushed("room", 14, "y"));
+    h.assert_closed("too many pushes unacknowledged");
+    assert_eq!(h.packets(), []);
+    let (mut h, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(h.gateway.take()[0].after, Some(at(10)));
+
+    let (mut h, request) = subscribed_at(&config, "j", "room", 10);
+    for lsn in 11..=13 {
+        h.deliver(request, pushed("room", lsn, "x"));
+    }
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 2 });
+    h.send(&Packet::Puback { packet_id: 1 });
+    h.deliver(request, pushed("room", 14, "y"));
+    h.deliver(request, pushed("room", 15, "z"));
+    assert_eq!(
+        h.packets(),
+        [publish1("t/room", 4, "y"), publish1("t/room", 5, "z")]
+    );
+    h.deliver(request, pushed("room", 16, "w"));
+    h.assert_closed("too many pushes unacknowledged");
+
+    // Pushes at QoS 0 wait for nothing, and zero is taken as one.
+    let config = MqttConfig {
+        max_unacknowledged: 0,
+        ..MqttConfig::default()
+    };
+    let (mut h, _) = join(&config, keeping("k"));
+    h.send(&subscribe(1, &[("t/room", 0), ("t/hall", 1)]));
+    let messages = h.gateway.take();
+    for message in &messages {
+        h.deliver(message.request, Reply::Subscribed { position: at(10) });
+    }
+    assert_eq!(h.packets(), [suback(1, &[0, 1])]);
+    for lsn in 11..=20 {
+        h.deliver(messages[0].request, pushed("room", lsn, "x"));
+    }
+    assert_eq!(h.packets().len(), 10);
+    h.deliver(messages[1].request, pushed("hall", 21, "y"));
+    assert_eq!(h.packets(), [publish1("t/hall", 1, "y")]);
+    h.send(&Packet::Puback { packet_id: 1 });
+    h.deliver(messages[1].request, pushed("hall", 22, "z"));
+    assert_eq!(h.packets(), [publish1("t/hall", 2, "z")]);
+    h.deliver(messages[1].request, pushed("hall", 23, "w"));
+    h.assert_closed("too many pushes unacknowledged");
+}
+
+#[test]
+fn packet_identifiers_of_pushes_pass_over_zero_and_those_in_use() {
+    let config = MqttConfig::default();
+    let (mut h, room) = subscribed_at(&config, "k", "room", 0);
+    h.send(&subscribe(2, &[("t/hall", 1)]));
+    let hall = h.gateway.take()[0].request;
+    h.deliver(hall, Reply::Subscribed { position: at(0) });
+    assert_eq!(h.packets(), [suback(2, &[1])]);
+    // A push for one subscription that is never acknowledged.
+    h.deliver(room, pushed("room", 1, "first"));
+    assert_eq!(h.packets(), [publish1("t/room", 1, "first")]);
+    // Every push for the other is acknowledged at once.
+    for packet_id in 2..=u16::MAX {
+        h.deliver(hall, pushed("hall", u64::from(packet_id), "x"));
+        assert_eq!(h.packets(), [publish1("t/hall", packet_id, "x")]);
+        h.send(&Packet::Puback { packet_id });
+    }
+    h.deliver(hall, pushed("hall", 70_000, "after"));
+    assert_eq!(h.packets(), [publish1("t/hall", 2, "after")]);
+    // The PUBACK of the first, so long after, still counts.
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("k"));
+    let resumed = h.gateway.take();
+    let after: Vec<_> = resumed
+        .iter()
+        .map(|message| (message.key.clone(), message.after))
+        .collect();
+    assert_eq!(
+        after,
+        [
+            (text("hall"), Some(at(65_535))),
+            (text("room"), Some(at(1)))
+        ]
+    );
+}
+
+#[test]
+fn a_full_table_makes_room_by_ending_the_session_idle_longest() {
+    let config = MqttConfig {
+        sessions: Sessions::new(2),
+        ..MqttConfig::default()
+    };
+    let (mut a, _) = join(&config, keeping("a"));
+    let (mut b, _) = join(&config, keeping("b"));
+    assert_eq!(config.sessions.kept(), 2);
+    // Both are held, so there is no room for a third.
+    let (mut c, answer) = join(&config, keeping("c"));
+    let unavailable = Packet::Connack(Connack {
+        session_present: false,
+        code: ReturnCode::ServerUnavailable,
+    });
+    assert_eq!(answer, unavailable);
+    assert_eq!(c.tail(), Tail::Ended);
+    // A session that lasts as long as its connection needs no room.
+    let (mut d, answer) = join(&config, clean("d"));
+    assert_eq!(answer, connack(false));
+    d.send(&Packet::Disconnect);
+    // `a` is let go of first, so it is the one that makes room.
+    cut_off(&mut a);
+    cut_off(&mut b);
+    let (mut c, answer) = join(&config, keeping("c"));
+    assert_eq!(answer, connack(false));
+    assert_eq!(config.sessions.kept(), 2);
+    cut_off(&mut c);
+    let (_b, answer) = join(&config, keeping("b"));
+    assert_eq!(answer, connack(true));
+    let (_a, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(false));
+    assert_eq!(config.sessions.kept(), 2);
+
+    // A table that keeps none tells every client that none is present.
+    let config = MqttConfig {
+        sessions: Sessions::new(0),
+        ..MqttConfig::default()
+    };
+    let (mut h, request) = subscribed_at(&config, "k", "room", 10);
+    h.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(h.packets(), [publish1("t/room", 1, "x")]);
+    cut_off(&mut h);
+    let (mut h, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(false));
+    assert!(h.gateway.take().is_empty());
+    assert_eq!(config.sessions.kept(), 0);
+}
+
+#[test]
+fn a_subscription_the_session_has_no_room_for_fails() {
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("k"));
+    h.gateway.budget = Budget::new(100);
+    h.send(&subscribe(1, &[("t/room", 1)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(h.packets(), [suback(1, &[0x80])]);
+    // The subscription made is ended, and nothing is pushed for it.
+    assert_eq!(h.gateway.take(), [Message::unsubscribe(request, "room")]);
+    h.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(h.read(), []);
+    h.deliver(request, Reply::Unsubscribed);
+    assert!(!h.carrier.is_done());
+    // With room, it can be asked for again, and is kept.
+    h.gateway.budget = Budget::new(1 << 20);
+    h.send(&subscribe(2, &[("t/room", 1)]));
+    let again = h.gateway.take()[0].request;
+    h.deliver(again, Reply::Subscribed { position: at(12) });
+    assert_eq!(h.packets(), [suback(2, &[1])]);
+    assert!(h.gateway.budget.used() > 0);
+    cut_off(&mut h);
+    let (mut h, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(h.gateway.take()[0].after, Some(at(12)));
 }
 
 // No gaps.

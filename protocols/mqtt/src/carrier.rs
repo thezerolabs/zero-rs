@@ -1,9 +1,9 @@
 //! The connection state machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-use zr_core::{Nanos, RefusalCode};
+use zr_core::{Nanos, Position, RefusalCode};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Message, Outbound, Pace, Read, Reply,
     RequestId, StreamId, StreamKind,
@@ -15,8 +15,16 @@ use crate::codec::{
     Suback, Subscribe, Unsubscribe,
 };
 use crate::config::MqttConfig;
+use crate::session::{Claim, Claimed, Kept};
 
 const SECOND: Nanos = 1_000_000_000;
+
+/// What each QoS 1 push held for its PUBACK is counted as holding.
+const PUSH_BYTES: usize = 64;
+
+/// Why a connection is given up when a newer one has claimed its client's
+/// session.
+const TAKEN_OVER: &[u8] = b"taken over by a newer connection";
 
 /// How much is read from the connection at a time.
 const READ_CHUNK: usize = 8 * 1024;
@@ -67,6 +75,10 @@ enum Phase {
     Connecting,
     /// CONNECT was accepted.
     Connected,
+    /// A QoS 1 publish was refused for a reason that may pass. Nothing more
+    /// is read; once the publishes before it are answered, or the time for
+    /// that has run out, the connection ends.
+    Draining,
     /// Everything to send is queued. The connection ends once it is written.
     Closing,
     /// Finished.
@@ -204,12 +216,48 @@ struct Subscription {
     /// subscribed with. The routing key is what follows `t/`.
     topic: Bytes,
     state: SubState,
+    /// The QoS its pushes go out at.
+    granted: u8,
+    /// Made again for a session the client came back to, rather than
+    /// asked for on this connection.
+    resumed: bool,
+    /// Where the client has got to: the position the subscription was made
+    /// at, then that of the last push sent at QoS 0 or acknowledged at
+    /// QoS 1. A session resumes after it.
+    after: Option<Position>,
+    /// The QoS 1 pushes sent and not yet followed by an unbroken run of
+    /// PUBACKs from the oldest, oldest first: the packet identifier, the
+    /// position, and whether its PUBACK has come.
+    unacked: VecDeque<(u16, Position, bool)>,
 }
 
 impl Subscription {
+    /// A subscription the gateway has been asked for and has not answered.
+    fn pending(topic: Bytes, waiters: Vec<Waiter>, granted: u8) -> Subscription {
+        Subscription {
+            topic,
+            state: SubState::Pending {
+                waiters,
+                cancelled: false,
+            },
+            granted,
+            resumed: false,
+            after: None,
+            unacked: VecDeque::new(),
+        }
+    }
+
     /// The routing key subscribed to.
     fn key(&self) -> Bytes {
         self.topic.slice(TOPIC_PREFIX..)
+    }
+
+    /// What a session keeps of it.
+    fn kept(&self) -> Kept {
+        Kept {
+            granted: self.granted,
+            after: if self.granted == 0 { None } else { self.after },
+        }
     }
 }
 
@@ -275,6 +323,20 @@ pub struct MqttCarrier {
     /// What the carrier holds for the client between calls, charged to the
     /// server's memory budget (D213, D242).
     charge: Charge,
+    /// The connection's hold on its client's session, for a client that
+    /// gave an identifier.
+    claim: Option<Claim>,
+    /// When a connection that is draining ends whatever is still in flight.
+    drain_by: Nanos,
+    /// The QoS 1 pushes waiting for their PUBACK, by packet identifier,
+    /// with the subscription each belongs to.
+    pushes: BTreeMap<u16, RequestId>,
+    /// The QoS 1 pushes held: those waiting for their PUBACK, and those
+    /// acknowledged behind one sent before them for the same subscription
+    /// that is still waiting.
+    held_pushes: usize,
+    /// The packet identifier the last QoS 1 push was given.
+    last_push_id: u16,
 }
 
 impl MqttCarrier {
@@ -284,6 +346,7 @@ impl MqttCarrier {
         // With a limit of zero the connection could never be read.
         config.max_inflight = config.max_inflight.max(1);
         config.max_pending_subscribes = config.max_pending_subscribes.max(1);
+        config.max_unacknowledged = config.max_unacknowledged.clamp(1, usize::from(u16::MAX));
         MqttCarrier {
             // No packet names more filters than the connection may hold
             // subscriptions: one that does is not parsed to its end
@@ -309,6 +372,11 @@ impl MqttCarrier {
             subacks: BTreeMap::new(),
             next_suback: 0,
             charge: Charge::new(),
+            claim: None,
+            drain_by: 0,
+            pushes: BTreeMap::new(),
+            held_pushes: 0,
+            last_push_id: 0,
         }
     }
 
@@ -367,6 +435,9 @@ impl MqttCarrier {
                     let _ = conn.finish(StreamId::SINGLE);
                     self.finished();
                 }
+                return;
+            }
+            if self.phase == Phase::Draining {
                 return;
             }
             if !self.advance(conn, gateway, now, &mut buf) && self.reading() {
@@ -511,16 +582,14 @@ impl MqttCarrier {
             }
             (Phase::Connecting, _) => self.abandon(conn, NOT_CONNECT),
             (_, Packet::Connect(_)) => self.abandon(conn, b"second CONNECT"),
-            (_, Packet::Publish(publish)) => self.on_publish(publish, conn, gateway),
+            (_, Packet::Publish(publish)) => self.on_publish(publish, conn, gateway, now),
             (_, Packet::Subscribe(subscribe)) => self.on_subscribe(subscribe, conn, gateway, now),
             (_, Packet::Unsubscribe(unsubscribe)) => {
                 self.on_unsubscribe(unsubscribe, conn, gateway, now)
             }
             (_, Packet::Pingreq) => self.send(&Packet::Pingresp, conn, now),
             (_, Packet::Disconnect) => self.phase = Phase::Closing,
-            // The server sends nothing at QoS 1, so there is nothing for a
-            // PUBACK to acknowledge. It is harmless and is ignored.
-            (_, Packet::Puback { .. }) => {}
+            (_, Packet::Puback { packet_id }) => self.on_puback(packet_id),
             (
                 _,
                 Packet::Connack(_) | Packet::Suback(_) | Packet::Unsuback { .. } | Packet::Pingresp,
@@ -570,12 +639,71 @@ impl MqttCarrier {
         self.credential = Bytes::copy_from_slice(&password);
         self.keep_alive = Nanos::from(connect.keep_alive) * SECOND * 3 / 2;
         self.last_heard = now;
+        // A client that gave an identifier claims its session, and a
+        // connection that holds it goes. One that asks for its session to
+        // be kept when there is no room is told the server is unavailable,
+        // as it is when the subscriptions of its session cannot be made
+        // again for now.
+        let mut session_present = false;
+        if !connect.client_id.is_empty() {
+            let sessions = &self.config.sessions;
+            let keep = !connect.clean_session;
+            let Some(claimed) = sessions.claim(&self.credential, &connect.client_id, keep) else {
+                return self.refuse(ReturnCode::ServerUnavailable, conn, now);
+            };
+            let Claimed {
+                claim,
+                present,
+                resume,
+            } = claimed;
+            self.claim = Some(claim);
+            if !self.resume(resume, conn, gateway) {
+                return self.refuse(ReturnCode::ServerUnavailable, conn, now);
+            }
+            session_present = present;
+        }
         self.phase = Phase::Connected;
         let connack = Connack {
-            session_present: false,
+            session_present,
             code: ReturnCode::Accepted,
         };
         self.send(&Packet::Connack(connack), conn, now);
+    }
+
+    /// Makes the subscriptions of a kept session again, each to push what
+    /// was published after the position the client got to. Returns false
+    /// if the gateway refused one, having let go of those it made.
+    fn resume(
+        &mut self,
+        resume: Vec<(Bytes, Kept)>,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+    ) -> bool {
+        for (key, kept) in resume {
+            let request = self.next_request(KIND_SUBSCRIPTION);
+            let mut message = Message::subscribe(request, key.clone());
+            if let Some(after) = kept.after {
+                message = message.with_after(after);
+            }
+            if gateway
+                .submit(self.stamp(message, conn.in_early_data()))
+                .is_err()
+            {
+                for &request in self.subscriptions.keys() {
+                    gateway.drop_subscription(request);
+                }
+                self.subscriptions.clear();
+                self.by_key.clear();
+                return false;
+            }
+            let topic = Bytes::from([&b"t/"[..], &key[..]].concat());
+            let mut subscription = Subscription::pending(topic, Vec::new(), kept.granted);
+            subscription.resumed = true;
+            subscription.after = kept.after;
+            self.by_key.insert(key, request);
+            self.subscriptions.insert(request, subscription);
+        }
+        true
     }
 
     /// Answers CONNECT with a refusal and ends the connection.
@@ -598,6 +726,7 @@ impl MqttCarrier {
         publish: Publish,
         conn: &mut dyn Connection,
         gateway: &mut dyn Dispatch,
+        now: Nanos,
     ) {
         let Some(target) = binding::publish_target(&publish.topic) else {
             return self.abandon(conn, b"unknown topic");
@@ -630,9 +759,36 @@ impl MqttCarrier {
                 }
             }
             Err(refusal) if never_succeeds(refusal.code) => self.abandon(conn, b"message refused"),
-            // The message is dropped. At QoS 1 it gets no PUBACK, so the
-            // client sends it again.
+            // At QoS 1 it gets no PUBACK, and the connection ends so that
+            // the client sends it again.
+            Err(_) if publish.packet_id.is_some() => self.refused_for_now(now),
+            // At QoS 0 it is lost, as QoS 0 allows.
             Err(_) => {}
+        }
+    }
+
+    /// A QoS 1 publish was refused for a reason that may pass. MQTT 3.1.1
+    /// has no packet that says so, and a client sends a publish again only
+    /// when it connects again: so nothing more is read, the publishes
+    /// already in flight are answered, and then the connection ends
+    /// cleanly. What was read and not yet handled is dropped; the client
+    /// sends that again too.
+    fn refused_for_now(&mut self, now: Nanos) {
+        match self.phase {
+            Phase::Connected => self.drain_by = now.saturating_add(self.config.write_timeout),
+            Phase::Draining => {}
+            _ => return,
+        }
+        self.phase = Phase::Draining;
+        self.carry = Vec::new();
+        self.arriving = None;
+        self.drained();
+    }
+
+    /// Ends a connection that is draining once nothing is in flight.
+    fn drained(&mut self) {
+        if self.phase == Phase::Draining && self.inflight.is_empty() {
+            self.phase = Phase::Closing;
         }
     }
 
@@ -662,8 +818,11 @@ impl MqttCarrier {
             if let Some(&request) = self.by_key.get(key) {
                 match self.subscriptions.get_mut(&request).map(|s| &mut s.state) {
                     // Subscribing again to what is already subscribed
-                    // changes nothing.
-                    Some(SubState::Active) => codes[slot] = waiter.granted,
+                    // changes only its QoS (MQTT 3.1.1 section 3.8.4).
+                    Some(SubState::Active) => {
+                        codes[slot] = waiter.granted;
+                        self.regrant(request, waiter.granted);
+                    }
                     Some(SubState::Pending { waiters, .. }) => {
                         waiters.push(waiter);
                         waiting += 1;
@@ -688,12 +847,9 @@ impl MqttCarrier {
                 continue;
             }
             self.by_key.insert(key, request);
-            let state = SubState::Pending {
-                waiters: vec![waiter],
-                cancelled: false,
-            };
-            self.subscriptions
-                .insert(request, Subscription { topic, state });
+            let granted = waiter.granted;
+            let subscription = Subscription::pending(topic, vec![waiter], granted);
+            self.subscriptions.insert(request, subscription);
             waiting += 1;
         }
         let packet_id = subscribe.packet_id;
@@ -727,15 +883,20 @@ impl MqttCarrier {
             let Some(subscription) = self.subscriptions.get_mut(&request) else {
                 continue;
             };
+            let key = subscription.key();
+            let unacked = std::mem::take(&mut subscription.unacked);
             match &mut subscription.state {
                 // The gateway is told once it has made the subscription.
                 SubState::Pending { cancelled, .. } => *cancelled = true,
                 SubState::Active => {
                     subscription.state = SubState::Ending;
-                    let key = subscription.key();
-                    self.end_subscription(request, key, conn, gateway);
+                    self.end_subscription(request, key.clone(), conn, gateway);
                 }
                 SubState::Ending => {}
+            }
+            self.forget_pushes(unacked);
+            if let Some(claim) = &self.claim {
+                claim.unsubscribed(&key);
             }
         }
         self.send(
@@ -800,9 +961,11 @@ impl MqttCarrier {
             Reply::Refused(refusal) if never_succeeds(refusal.code) => {
                 self.abandon(conn, b"message refused");
             }
-            // Not acknowledged, so the client sends it again.
-            _ => {}
+            // Not acknowledged, and the connection ends, so that the client
+            // sends it again.
+            _ => self.refused_for_now(now),
         }
+        self.drained();
     }
 
     /// Handles a reply or a push for a subscription.
@@ -814,46 +977,95 @@ impl MqttCarrier {
         gateway: &mut dyn Dispatch,
         now: Nanos,
     ) {
+        // A connection that is draining reads no PUBACKs, and sends nothing
+        // more for its subscriptions.
+        if self.phase == Phase::Draining {
+            return;
+        }
         let Some(subscription) = self.subscriptions.get_mut(&request) else {
             return;
         };
         match reply {
-            Reply::Subscribed { .. } => {
+            Reply::Subscribed { position } => {
                 let SubState::Pending { waiters, cancelled } = &mut subscription.state else {
                     return;
                 };
                 let (waiters, cancelled) = (std::mem::take(waiters), *cancelled);
-                if cancelled {
-                    subscription.state = SubState::Ending;
-                    let key = subscription.key();
-                    self.end_subscription(request, key, conn, gateway);
-                } else {
-                    subscription.state = SubState::Active;
+                // The QoS last asked for is the one granted.
+                if let Some(last) = waiters.last() {
+                    subscription.granted = last.granted;
                 }
-                self.resolve(waiters, true, conn, now);
+                // One made again for a session resumes where the client got
+                // to; any other starts where it was made.
+                if subscription.after.is_none() {
+                    subscription.after = Some(position);
+                }
+                let key = subscription.key();
+                let kept = subscription.kept();
+                let resumed = subscription.resumed;
+                // A session with no room for one more subscription fails it.
+                let made = cancelled
+                    || match &self.claim {
+                        Some(claim) if resumed => {
+                            claim.update(&key, kept);
+                            true
+                        }
+                        Some(claim) => claim.subscribed(&key, kept, gateway.budget()),
+                        None => true,
+                    };
+                if let Some(subscription) = self.subscriptions.get_mut(&request) {
+                    subscription.state = if cancelled || !made {
+                        SubState::Ending
+                    } else {
+                        SubState::Active
+                    };
+                }
+                if !made {
+                    self.forget_key(&key, request);
+                }
+                if cancelled || !made {
+                    self.end_subscription(request, key, conn, gateway);
+                }
+                self.resolve(waiters, made, conn, now);
             }
-            Reply::Push { body, .. } => {
+            Reply::Push { position, body, .. } => {
                 if matches!(subscription.state, SubState::Active) {
-                    let topic = subscription.topic.clone();
-                    self.push(&topic, &body, conn, now);
+                    self.push(request, position, &body, conn, now);
                 }
             }
             // Anything else ends the subscription.
             reply => {
-                let Some(subscription) = self.subscriptions.remove(&request) else {
+                let Some(mut subscription) = self.subscriptions.remove(&request) else {
                     return;
                 };
+                self.forget_pushes(std::mem::take(&mut subscription.unacked));
                 let key = subscription.key();
+                let lagged = matches!(reply, Reply::Lagged { .. });
+                let resumed = subscription.resumed;
                 match subscription.state {
+                    // The log no longer holds what the session missed. The
+                    // session is ended, so that when the client comes back
+                    // it is told none is present, and starts afresh.
+                    SubState::Pending { .. } if resumed && lagged => {
+                        if let Some(claim) = &self.claim {
+                            claim.lose();
+                        }
+                        self.abandon(conn, b"session cannot catch up");
+                    }
+                    // Not made again for now: the session is kept for the
+                    // client's next try.
+                    SubState::Pending { .. } if resumed => {
+                        self.abandon(conn, b"subscription ended");
+                    }
                     SubState::Pending { waiters, .. } => {
                         self.forget_key(&key, request);
                         self.resolve(waiters, false, conn, now);
                     }
                     // The client thinks it is subscribed and no longer is.
-                    // MQTT 3.1.1 cannot tell it, so the connection ends and
-                    // the client starts over.
+                    // MQTT 3.1.1 cannot tell it, so the connection ends. A
+                    // client whose session is kept resumes after the last
+                    // push it acknowledged; any other starts over.
                     SubState::Active => {
-                        let lagged = matches!(reply, Reply::Lagged { .. });
                         let why: &[u8] = if lagged {
                             b"subscription lagged"
                         } else {
@@ -863,6 +1075,68 @@ impl MqttCarrier {
                     }
                     SubState::Ending => {}
                 }
+            }
+        }
+    }
+
+    /// Changes the QoS a subscription's pushes go out at, as a SUBSCRIBE
+    /// for a filter already subscribed to asks.
+    fn regrant(&mut self, request: RequestId, granted: u8) {
+        let Some(subscription) = self.subscriptions.get_mut(&request) else {
+            return;
+        };
+        if subscription.granted == granted {
+            return;
+        }
+        subscription.granted = granted;
+        if let Some(claim) = &self.claim {
+            claim.update(&subscription.key(), subscription.kept());
+        }
+    }
+
+    /// Takes a PUBACK for a push. The client has got as far as the end of
+    /// the unbroken run of acknowledged pushes from the oldest, and its
+    /// session moves on to there. A PUBACK for nothing that waits is let
+    /// pass.
+    fn on_puback(&mut self, packet_id: u16) {
+        let Some(request) = self.pushes.remove(&packet_id) else {
+            return;
+        };
+        let Some(subscription) = self.subscriptions.get_mut(&request) else {
+            return;
+        };
+        // An identifier may be given again once its PUBACK has come, so an
+        // entry that has its PUBACK may have it too.
+        if let Some(entry) = subscription
+            .unacked
+            .iter_mut()
+            .find(|(id, _, acked)| *id == packet_id && !*acked)
+        {
+            entry.2 = true;
+        }
+        let mut moved = false;
+        while let Some(&(_, position, true)) = subscription.unacked.front() {
+            subscription.unacked.pop_front();
+            subscription.after = Some(position);
+            self.held_pushes = self.held_pushes.saturating_sub(1);
+            moved = true;
+        }
+        if moved
+            && subscription.granted > 0
+            && let Some(claim) = &self.claim
+        {
+            claim.update(&subscription.key(), subscription.kept());
+        }
+    }
+
+    /// Lets go of the pushes of a subscription that has ended: their PUBACKs
+    /// no longer matter.
+    fn forget_pushes(&mut self, unacked: VecDeque<(u16, Position, bool)>) {
+        self.held_pushes = self.held_pushes.saturating_sub(unacked.len());
+        for (packet_id, _, acked) in unacked {
+            // The identifier of one acknowledged may be another's by now.
+            if !acked {
+                self.pushes.remove(&packet_id);
             }
         }
     }
@@ -898,17 +1172,59 @@ impl MqttCarrier {
         }
     }
 
-    /// Sends a push to the client as a QoS 0 PUBLISH.
-    fn push(&mut self, topic: &[u8], body: &[u8], conn: &mut dyn Connection, now: Nanos) {
+    /// Sends a push to the client, at the QoS granted for its
+    /// subscription. A client that leaves more QoS 1 pushes unacknowledged
+    /// than it may is disconnected: a push counts until it and every push
+    /// sent before it for its subscription have their PUBACK.
+    fn push(
+        &mut self,
+        request: RequestId,
+        position: Position,
+        body: &[u8],
+        conn: &mut dyn Connection,
+        now: Nanos,
+    ) {
+        let qos1 = self
+            .subscriptions
+            .get(&request)
+            .is_some_and(|subscription| subscription.granted > 0);
+        if qos1 && self.held_pushes >= self.config.max_unacknowledged {
+            return self.abandon(conn, b"too many pushes unacknowledged");
+        }
+        let packet_id = qos1.then(|| self.next_push_id());
+        let Some(subscription) = self.subscriptions.get_mut(&request) else {
+            return;
+        };
+        match packet_id {
+            Some(id) => {
+                subscription.unacked.push_back((id, position, false));
+                self.pushes.insert(id, request);
+                self.held_pushes += 1;
+            }
+            None => subscription.after = Some(position),
+        }
+        let topic = subscription.topic.clone();
         let mut head = std::mem::take(&mut self.scratch);
         head.clear();
-        match codec::encode_publish_head(topic, None, false, false, body.len(), &mut head) {
+        match codec::encode_publish_head(&topic, packet_id, false, false, body.len(), &mut head) {
             Ok(()) => self.write(conn, &[&head[..], body], now),
             // Too long for any MQTT packet. Closing shows the client that it
             // missed something; dropping the push would hide it.
             Err(_) => self.abandon(conn, b"push cannot be sent"),
         }
         self.scratch = head;
+    }
+
+    /// A packet identifier for a QoS 1 push: the one after the last, passing
+    /// over zero and any still waiting for a PUBACK. There is always one,
+    /// since fewer than 65,535 are held.
+    fn next_push_id(&mut self) -> u16 {
+        loop {
+            self.last_push_id = self.last_push_id.wrapping_add(1);
+            if self.last_push_id != 0 && !self.pushes.contains_key(&self.last_push_id) {
+                return self.last_push_id;
+            }
+        }
     }
 
     /// Sends a packet to the client.
@@ -978,6 +1294,10 @@ impl MqttCarrier {
             self.abandon(conn, b"no CONNECT in time");
         } else if self.arriving_deadline().is_some_and(|at| at <= now) {
             self.abandon(conn, TOO_SLOW);
+        } else if self.phase == Phase::Draining && self.drain_by <= now {
+            // What is still in flight is not waited for any longer. Its
+            // client sends it again, as it does the publish refused.
+            self.phase = Phase::Closing;
         } else if self.keep_alive_deadline().is_some_and(|at| at <= now) {
             let why: &[u8] = if self.keep_alive > 0 {
                 b"keep-alive timeout"
@@ -1004,9 +1324,11 @@ impl MqttCarrier {
 
     /// The bytes the carrier holds for the client: the part of a packet
     /// that has arrived, input kept while reading is held back, output
-    /// the connection has not taken, and the password it connected with.
+    /// the connection has not taken, the password it connected with, and
+    /// the QoS 1 pushes held.
     fn holds(&self) -> usize {
-        self.decoder.held() + self.carry.len() + self.out.pending() + self.credential.len()
+        let pushes = self.held_pushes * PUSH_BYTES;
+        self.decoder.held() + self.carry.len() + self.out.pending() + self.credential.len() + pushes
     }
 
     /// Charges what the carrier holds to the server's memory budget, at the
@@ -1040,13 +1362,27 @@ impl MqttCarrier {
         self.subscriptions.clear();
         self.by_key.clear();
         self.subacks.clear();
+        self.pushes.clear();
+        self.held_pushes = 0;
         self.charge.shrink(0);
+        // A kept session waits for its client to come back; any other ends.
+        self.claim = None;
+    }
+
+    /// Gives the connection up if a newer one has claimed its client's
+    /// session. Returns whether it did.
+    fn taken_over(&mut self, conn: &mut dyn Connection) -> bool {
+        if self.claim.as_ref().is_some_and(Claim::taken) {
+            self.abandon(conn, TAKEN_OVER);
+            return true;
+        }
+        false
     }
 }
 
 impl Carrier for MqttCarrier {
     fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
-        if self.phase == Phase::Done {
+        if self.phase == Phase::Done || self.taken_over(conn) {
             return;
         }
         if !self.started {
@@ -1101,8 +1437,9 @@ impl Carrier for MqttCarrier {
         out: Outbound,
         now: Nanos,
     ) {
-        // Once the connection is ending, nothing more is sent on it.
-        if !self.reading() {
+        // Once the connection is ending, nothing more is sent on it, but
+        // the answers to publishes in flight while it drains.
+        if !self.reading() && self.phase != Phase::Draining || self.taken_over(conn) {
             return;
         }
         let was_paused = self.paused();
@@ -1132,6 +1469,7 @@ impl Carrier for MqttCarrier {
         }
         let silent = match self.phase {
             Phase::Connecting => Some(self.connect_by),
+            Phase::Draining => Some(self.drain_by),
             _ => self.keep_alive_deadline(),
         };
         let stall = self.stall.map(|pace| pace.deadline());
