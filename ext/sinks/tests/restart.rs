@@ -25,6 +25,15 @@ fn first(dir: &Path) -> PathBuf {
     dir.join("facts-000001.jsonl")
 }
 
+/// The configuration of a sink that accepts gaps in the positions of a
+/// partition, as some of these tests deliver them.
+fn accepting_gaps(dir: &Path) -> JsonlConfig {
+    JsonlConfig {
+        accept_gaps: true,
+        ..JsonlConfig::new(dir)
+    }
+}
+
 /// A directory whose first file holds these records, delivered by a sink
 /// that has since stopped.
 fn holding(test: &str, records: &[Rec]) -> PathBuf {
@@ -155,7 +164,10 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
             ..Rec::new(2, 2, b"d", &[])
         },
     ];
-    let source = holding("truncation-source", &records);
+    let source = dir("truncation-source");
+    let mut sink = JsonlSink::open(accepting_gaps(&source)).unwrap();
+    deliver(&mut sink, &records).unwrap();
+    drop(sink);
     let bytes = fs::read(first(&source)).unwrap();
     assert_eq!(
         bytes,
@@ -171,7 +183,7 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
     fs::create_dir_all(&dir).unwrap();
     for cut in 0..bytes.len() {
         fs::write(first(&dir), &bytes[..cut]).unwrap();
-        let opened = JsonlSink::open(JsonlConfig::new(&dir));
+        let opened = JsonlSink::open(accepting_gaps(&dir));
         if cut < ends[0] {
             // Without a whole header nothing can be read, and nothing is
             // changed.
@@ -431,7 +443,7 @@ fn several_partitions_share_one_sink() {
 #[test]
 fn a_batch_may_hold_records_of_several_partitions() {
     let dir = dir("mixed-batch");
-    let mut sink = open(&dir);
+    let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
     let batch = [
         Rec::plain(2, 1),
         Rec::plain(0, 1),
@@ -480,7 +492,7 @@ fn records_delivered_again_are_left_out() {
     // The same holds after a restart, when the sink knows its position
     // only from the file.
     drop(sink);
-    let mut sink = open(&dir);
+    let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
     deliver(&mut sink, &run(0, 7..=10)).unwrap();
     assert_eq!(sink.repeats(), 2);
     // A record that comes after a later one of its partition is behind the

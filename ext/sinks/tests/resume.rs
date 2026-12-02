@@ -28,6 +28,15 @@ fn open(dir: &Path, limit: u64) -> JsonlSink {
     JsonlSink::open(config).unwrap()
 }
 
+/// Opens a sink as [`open`] does that also accepts gaps in the positions of
+/// a partition.
+fn open_accepting_gaps(dir: &Path, limit: u64) -> JsonlSink {
+    let mut config = JsonlConfig::new(dir);
+    config.max_file_bytes = limit;
+    config.accept_gaps = true;
+    JsonlSink::open(config).unwrap()
+}
+
 fn file(dir: &Path, number: u64) -> PathBuf {
     JsonlConfig::new(dir).file_path(number)
 }
@@ -445,7 +454,7 @@ fn whatever_it_is_given_a_sink_can_start_again_from_what_it_wrote() {
             rec(3, u64::MAX, 9),
         ],
     ];
-    let mut sink = open(&dir, limit);
+    let mut sink = open_accepting_gaps(&dir, limit);
     let mut expected: Vec<Rec> = Vec::new();
     let mut positions: BTreeMap<PartitionId, u64> = BTreeMap::new();
     let mut repeats = 0;
@@ -463,7 +472,7 @@ fn whatever_it_is_given_a_sink_can_start_again_from_what_it_wrote() {
         assert_eq!(sink.repeats(), repeats);
         // What it wrote, it reads back at the next start, and agrees.
         drop(sink);
-        sink = open(&dir, limit);
+        sink = open_accepting_gaps(&dir, limit);
         for (partition, lsn) in &positions {
             assert_eq!(sink.position(*partition).unwrap(), Lsn(*lsn));
         }

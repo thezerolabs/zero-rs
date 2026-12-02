@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::{Rec, TIME, deliver};
 use zero_rs_sinks::{JsonlConfig, JsonlSink};
@@ -16,12 +16,26 @@ fn dir(test: &str) -> PathBuf {
     common::fresh_dir("format", test)
 }
 
+/// The configuration of a sink that accepts gaps in the positions of a
+/// partition, as some of these tests deliver them.
+fn accepting_gaps(dir: &Path) -> JsonlConfig {
+    JsonlConfig {
+        accept_gaps: true,
+        ..JsonlConfig::new(dir)
+    }
+}
+
 /// Delivers the records to a new sink as one batch, and returns the text of
 /// its file after the header, with the checksum of each line checked and
 /// taken out.
 fn written(test: &str, records: &[Rec]) -> String {
-    let dir = dir(test);
-    let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+    written_by(JsonlConfig::new(dir(test)), records)
+}
+
+/// What [`written`] returns, from a new sink with this configuration.
+fn written_by(config: JsonlConfig, records: &[Rec]) -> String {
+    let dir = config.dir.clone();
+    let mut sink = JsonlSink::open(config).unwrap();
     deliver(&mut sink, records).unwrap();
     let text = fs::read_to_string(dir.join("facts-000001.jsonl")).unwrap();
     text.strip_prefix(HEADER)
@@ -88,7 +102,7 @@ fn a_record_is_one_line_with_its_five_fields_in_order() {
         },
     ];
     assert_eq!(
-        written("one-line", &records),
+        written_by(accepting_gaps(&dir("one-line")), &records),
         concat!(
             "{\"partition\":3,\"position\":1,\"time\":1764460800000000000,",
             "\"key\":\"account-1\",\"facts\":[\"opened\",\"deposited 5\"]}\n",
@@ -277,7 +291,7 @@ fn any_bytes(rng: &mut Rng) -> Vec<u8> {
 #[test]
 fn every_line_reads_back_as_what_was_delivered() {
     let dir = dir("round-trip");
-    let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+    let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
     let mut rng = Rng::new(0xF0_12_A7);
     let mut next = [1u64; 4];
     let mut delivered: Vec<Rec> = Vec::new();

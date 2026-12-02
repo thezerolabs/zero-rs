@@ -1,5 +1,6 @@
 //! A gap in the positions of a partition: the file sink refuses a record
-//! above the next position its partition expects.
+//! above the next position its partition expects, unless it is told to
+//! accept gaps.
 
 mod common;
 
@@ -85,4 +86,36 @@ fn a_batch_with_a_gap_is_refused_at_the_gap_and_nothing_of_it_is_written() {
     drop(sink);
     let all = [run(0, 1..=5), run(1, 1..=1)].concat();
     assert_eq!(common::read_sink(&dir, "facts"), all);
+}
+
+#[test]
+fn a_sink_told_to_accept_gaps_takes_a_batch_with_a_gap() {
+    let dir = dir("accepted");
+    let mut config = JsonlConfig::new(&dir);
+    assert!(!config.accept_gaps);
+    config.accept_gaps = true;
+    let mut sink = JsonlSink::open(config.clone()).unwrap();
+    deliver(&mut sink, &at(0, &[1, 2, 4])).unwrap();
+    assert_eq!(sink.position(0).unwrap(), Lsn(4));
+    // A partition first given above position 1, and records it has, given
+    // again before a gap: those are still left out.
+    deliver(&mut sink, &[at(1, &[7]), at(0, &[3, 4, 9])].concat()).unwrap();
+    assert_eq!(sink.position(0).unwrap(), Lsn(9));
+    assert_eq!(sink.position(1).unwrap(), Lsn(7));
+    assert_eq!(sink.repeats(), 2);
+    assert_eq!(sink.config(), &config);
+    drop(sink);
+    let taken = [at(0, &[1, 2, 4]), at(1, &[7]), at(0, &[9])].concat();
+    assert_eq!(common::read_sink(&dir, "facts"), taken);
+
+    // The files say nothing of the setting: opened without it, the sink
+    // goes on from the same positions and refuses the next gap.
+    let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+    assert_eq!(sink.position(0).unwrap(), Lsn(9));
+    let error = deliver(&mut sink, &at(0, &[11])).unwrap_err();
+    assert!(error.0.contains("expected position 10"), "{error}");
+    deliver(&mut sink, &at(0, &[10, 11])).unwrap();
+    drop(sink);
+    let taken = [taken, at(0, &[10, 11])].concat();
+    assert_eq!(common::read_sink(&dir, "facts"), taken);
 }

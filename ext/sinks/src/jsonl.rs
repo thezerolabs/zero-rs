@@ -102,6 +102,16 @@
 //! point, every delivered record is in the files exactly once and in
 //! order.
 //!
+//! A record above the next position its partition expects, which is one
+//! after the partition's position and 1 for a partition the sink holds
+//! nothing of, is refused, and nothing of its batch is written: the
+//! positions between were lost on the way. The engine hands a sink every
+//! record of a partition, one position after another from 1, so it never
+//! gives a gap. A sink that is given records some other way, from a later
+//! position or with some left out on purpose, is told so by
+//! [`JsonlConfig::accept_gaps`], and then takes any record above its
+//! partition's position.
+//!
 //! # Rotation
 //!
 //! When a batch arrives and the current file holds at least one record and
@@ -143,26 +153,34 @@
 //!
 //! # Limits
 //!
-//! * One sink at a time may use a directory and name. [`JsonlSink::open`]
-//!   makes sure of it with its lock, which holds against sinks in this
-//!   process and in others on the same machine, on a filesystem that locks
-//!   files as a local one does. Some network filesystems do not, and there
-//!   a second sink may get in. [`JsonlSink::open_in`] takes no lock; its
-//!   caller keeps a second sink out.
+//! What the sink checks:
+//!
+//! * One sink at a time uses a directory and name: [`JsonlSink::open`]
+//!   holds the lock file `<name>.lock` for the sink's life, and another
+//!   sink of the same name in the same directory, in this process or
+//!   another, is refused while it does.
+//! * Every line it writes carries a checksum, and every whole line of the
+//!   newest file is checked when the sink opens. A line whose bytes changed
+//!   after it was written makes `open` fail with an error that names the
+//!   file and the line, and the file is left as it is.
+//! * The positions of a partition follow one another: a record above the
+//!   next position its partition expects is refused with its batch, unless
+//!   [`JsonlConfig::accept_gaps`] says gaps are taken.
 //! * Positions are kept for at most [`JsonlConfig::max_partitions`]
 //!   partitions; a record of one more partition is refused.
-//! * Memory does not grow with the size of a file, a batch or a line: files
-//!   are read and written through fixed buffers.
-//! * The directory is synced after a file is created or renamed, unless
-//!   the filesystem says it cannot sync a directory. Unix only, as the
-//!   storage interface of `zero-rs-io` is.
-//! * If the process stops in the moment between a failed sync and the cut
-//!   that follows it, and the machine keeps running, the next start can
-//!   count lines as delivered that the failing disk never took.
+//!
+//! What it does not check:
+//!
+//! * The lock holds only on a filesystem that locks files as a local one
+//!   does. Some network filesystems do not, and there a second sink may get
+//!   in. [`JsonlSink::open_in`] takes no lock: its caller keeps a second
+//!   sink out.
 //! * A checksum finds a changed line but does not mend it: the sink does
-//!   not open again until the file is put right by hand. Only the newest
-//!   file is read at a start; a changed line in an older one is found only
-//!   by a reader that checks it.
+//!   not open again until the file is put right by hand. The same holds for
+//!   a tail of stray bytes that a power failure left, if it holds a line
+//!   feed.
+//! * Only the newest file is read at a start. A changed line in an older
+//!   one is found only by a reader that checks it.
 //! * A zero byte is taken for a hole a power failure left. A byte of a
 //!   synced line of the newest file that turns to zero is therefore cut off
 //!   with the rest of the file after it, not reported, and the records cut
@@ -171,6 +189,19 @@
 //!   such a newest file, a digit changed in the last position of a
 //!   partition, or in the header for a partition with no record in the
 //!   file, moves where the sink resumes, and nothing notices.
+//! * With [`JsonlConfig::accept_gaps`] set, a record lost on the way is not
+//!   noticed.
+//! * If the process stops in the moment between a failed sync and the cut
+//!   that follows it, and the machine keeps running, the next start can
+//!   count lines as delivered that the failing disk never took.
+//!
+//! And:
+//!
+//! * Memory does not grow with the size of a file, a batch or a line: files
+//!   are read and written through fixed buffers.
+//! * The directory is synced after a file is created or renamed, unless
+//!   the filesystem says it cannot sync a directory. Unix only, as the
+//!   storage interface of `zero-rs-io` is.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -298,6 +329,19 @@ pub struct JsonlConfig {
     /// The most partitions the sink keeps positions for, from 1 to
     /// [`MAX_PARTITIONS`]. Default: [`DEFAULT_MAX_PARTITIONS`].
     pub max_partitions: usize,
+    /// Whether the sink takes a record above the next position its
+    /// partition expects. When `false`, such a record is refused, and with
+    /// it the whole of its batch. The next position is one after the last
+    /// one delivered of the partition, and 1 for a partition the sink holds
+    /// nothing of. Default: `false`.
+    ///
+    /// The engine delivers every record of a partition, one position after
+    /// another from 1, so with the engine a gap means records were lost.
+    /// Set this for a sink that is given records some other way: one that
+    /// starts later than position 1, or is given only some of them. With
+    /// it set, the sink takes any record above its partition's position, as
+    /// the sink of 0.2.0 did, and cannot notice a lost one.
+    pub accept_gaps: bool,
 }
 
 impl JsonlConfig {
@@ -309,6 +353,7 @@ impl JsonlConfig {
             name: DEFAULT_NAME.to_string(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_partitions: DEFAULT_MAX_PARTITIONS,
+            accept_gaps: false,
         }
     }
 
@@ -522,7 +567,9 @@ impl JsonlSink {
     }
 
     /// Works out which records of a batch are new and where the batch
-    /// brings each partition. Returns the number of new records.
+    /// brings each partition. Returns the number of new records. Refuses
+    /// the batch if a record leaves out positions of its partition, unless
+    /// gaps are taken.
     fn plan(&mut self, batch: &[Committed<'_>]) -> Result<usize, SinkError> {
         self.fresh.clear();
         self.reached.clear();
@@ -537,6 +584,16 @@ impl JsonlSink {
             if record.lsn <= last {
                 self.fresh.push(false);
                 continue;
+            }
+            // Above `last`, so `last` is below the largest position.
+            let next = last.next();
+            if record.lsn != next && !self.config.accept_gaps {
+                return Err(SinkError(format!(
+                    "sink {} was given position {} of partition {} where it expected \
+                     position {next}: the positions between are missing, and nothing of \
+                     the batch was written",
+                    self.config.name, record.lsn, record.partition
+                )));
             }
             if self.reached.insert(record.partition, record.lsn).is_none() && known.is_none() {
                 new_partitions += 1;
