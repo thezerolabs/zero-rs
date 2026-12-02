@@ -725,16 +725,30 @@ fn a_value_given_by_one_sender_is_never_replaced_by_the_leaving_of_another() {
 
 /// Two senders of one use, both of which go without a value, and a caller
 /// that waits for the end of the use. Returns what the caller got, and what
-/// the slot still held once the senders were gone.
+/// the slot still held once the senders were gone. Each sender counts itself
+/// before it goes, and the caller checks the count when it wakes: it is not
+/// woken before the last of them has gone.
 fn two_senders_that_both_leave(slot: Slot) -> (usize, Option<usize>) {
     let slot = Arc::new(slot);
+    let gone = Arc::new(AtomicUsize::new(0));
     let first = Tx::new(&slot);
     let second = first.clone();
     let leaving: Vec<_> = [first, second]
         .into_iter()
-        .map(|sender| thread::spawn(move || drop(sender)))
+        .map(|sender| {
+            let gone = gone.clone();
+            thread::spawn(move || {
+                gone.fetch_add(1, Ordering::Relaxed);
+                drop(sender);
+            })
+        })
         .collect();
     let got = slot.wait();
+    assert_eq!(
+        gone.load(Ordering::Relaxed),
+        2,
+        "the caller is woken only once both senders have gone"
+    );
     for leaver in leaving {
         leaver.join().unwrap();
     }
@@ -742,9 +756,9 @@ fn two_senders_that_both_leave(slot: Slot) -> (usize, Option<usize>) {
 }
 
 #[test]
-fn a_caller_whose_senders_all_leave_without_a_value_is_woken_and_told_so_once() {
+fn a_caller_whose_senders_all_leave_without_a_value_is_told_so_only_after_the_last_of_them() {
     check(|| {
-        // The mark was given once: the use is over and nothing is left.
+        // The use is over and nothing is left once the caller has the mark.
         assert_eq!(two_senders_that_both_leave(Slot::new()), (ABANDONED, None));
     });
 }
