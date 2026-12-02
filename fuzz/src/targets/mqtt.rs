@@ -384,7 +384,7 @@ fn packets() -> Vec<Packet> {
 /// The inputs the corpus starts from: the session's packets for the
 /// decoder, whole and in pieces, and the session sent to the carrier and
 /// answered, with the server's settings and small ones, and written from
-/// the input packet by packet.
+/// the input packet by packet; and a session kept after its connection.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut session = Vec::new();
     for packet in packets() {
@@ -477,5 +477,35 @@ pub fn seeds() -> Vec<Vec<u8>> {
     script.byte(16).byte(1);
     script.byte(16).byte(0);
     seeds.push(script.build());
+    seeds.push(kept_session_seed());
     seeds
+}
+
+/// A client whose session is kept, which subscribes and goes away: the
+/// session outlives the connection, charged to the budget, until the
+/// carrier goes.
+fn kept_session_seed() -> Vec<u8> {
+    let mut script = Script::new();
+    script.byte(1).byte(0).byte(0);
+    script
+        .byte(10)
+        .byte(0)
+        .byte(0xc0)
+        .u16(30)
+        .piece(b"client-3");
+    script.piece(b"device-7").piece(b"s3cret");
+    script.byte(13).u16(1).byte(1).byte(0).byte(1);
+    write_answer(&mut script, Some(Kind::Subscribe), b"");
+    script.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{kept_session_seed, run};
+
+    /// The seed of a session kept after its connection runs clean.
+    #[test]
+    fn a_session_kept_after_its_connection_is_charged_until_the_carrier_goes() {
+        run(&kept_session_seed());
+    }
 }

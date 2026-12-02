@@ -30,7 +30,10 @@ use serde_json::Value;
 use zr_core::{Lsn, Position};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
-use zr_jmap::{API_PATH, JmapBinding, JmapConfig, SESSION_PATH, WELL_KNOWN_PATH};
+use zr_jmap::{
+    API_PATH, DOWNLOAD_PATH, EVENT_SOURCE_PATH, JmapBinding, JmapConfig, SESSION_PATH, UPLOAD_PATH,
+    WELL_KNOWN_PATH,
+};
 
 use crate::input::{Input, Script};
 use crate::values;
@@ -973,8 +976,10 @@ fn answer_sample(script: &mut Script) {
 /// with its answers, on one line and spread out, with the server's limits
 /// and small ones; requests that copy much, follow long paths and nest
 /// deep; requests for the session and for paths and methods that are not
-/// the API's; and requests written from the input, as JSON-like tokens and
-/// with damage done.
+/// the API's; requests written from the input, as JSON-like tokens and
+/// with damage done; the request of the tests as early data and with no
+/// content type; the session for a caller, refused, and shared; and the
+/// event source, an upload and a download.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
     let compact = squeezed(SAMPLE);
@@ -1111,5 +1116,127 @@ pub fn seeds() -> Vec<Vec<u8>> {
     // The answer to Foo/get: an object with ids.
     script.byte(0).byte(4 | 1 << 3);
     seeds.push(script.build());
+    // The request of the binding's tests as early data and with no content
+    // type; the session for a caller, refused, and shared; the event
+    // source; an upload; and a download.
+    seeds.extend([sample_seed(true), sample_seed(false)]);
+    seeds.extend((0..3).map(session_seed));
+    seeds.extend([event_source_seed(), upload_seed(), download_seed()]);
     seeds
+}
+
+/// The request of the binding's tests, with a token: arriving as early data
+/// (`early`), which makes no call, or else with no content type, which is
+/// not read.
+fn sample_seed(early: bool) -> Vec<u8> {
+    let how = if early { 0xc0 } else { 0x60 };
+    let mut script = Script::new();
+    script
+        .byte(0)
+        .byte(how)
+        .piece(b"t0ken")
+        .byte(0)
+        .piece(&squeezed(SAMPLE));
+    script.build()
+}
+
+/// GET of the session with a token, answered with the caller's accounts
+/// (`answer` 0), refused as unauthorized (1), or refused as unsupported by
+/// an application that does not describe its callers (2).
+fn session_seed(answer: u8) -> Vec<u8> {
+    let accounts = br#"{"accounts":{"A1":{"name":"ada"}},"primaryAccounts":{},"username":"ada"}"#;
+    let mut script = Script::new();
+    script.byte(0).byte(0x4d).piece(b"t0ken").byte(0).piece(b"");
+    match answer {
+        0 => script.byte(0).byte(6).piece(accounts),
+        1 => script.byte(6).byte(2).piece(b"who are you?").u32(0),
+        _ => script.byte(6).byte(9).piece(b"").u32(0),
+    };
+    script.build()
+}
+
+/// GET of the event source, which the server does not have.
+fn event_source_seed() -> Vec<u8> {
+    let mut script = Script::new();
+    script.byte(0).byte(15).byte(0).byte(15);
+    script
+        .piece(EVENT_SOURCE_PATH.as_bytes())
+        .byte(0)
+        .piece(b"");
+    script.build()
+}
+
+/// An upload, stored and answered with the blob's details.
+fn upload_seed() -> Vec<u8> {
+    let mut script = Script::new();
+    script.byte(0).byte(0x4f).byte(1).byte(15);
+    script.piece(format!("{UPLOAD_PATH}A1/").as_bytes());
+    script.piece(b"t0ken").byte(0).piece(b"the blob's bytes");
+    script.byte(0).raw(&[0x11; 32]).u64(16);
+    script.build()
+}
+
+/// A download of the blob its URL names, loaded.
+fn download_seed() -> Vec<u8> {
+    let blob = format!(
+        "{DOWNLOAD_PATH}A1/{}-5/notes.txt?accept=text/plain",
+        "11".repeat(32)
+    );
+    let mut script = Script::new();
+    script
+        .byte(0)
+        .byte(0x4f)
+        .byte(0)
+        .byte(15)
+        .piece(blob.as_bytes());
+    script.piece(b"t0ken").byte(0).piece(b"");
+    script.byte(0).raw(&[0x11; 32]).u64(5).piece(b"notes");
+    script.build()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Each seed made for one case runs clean.
+
+    use super::{download_seed, event_source_seed, run, sample_seed, session_seed, upload_seed};
+
+    #[test]
+    fn a_request_sent_as_early_data_is_answered_425() {
+        run(&sample_seed(true));
+    }
+
+    #[test]
+    fn a_request_that_does_not_say_it_is_json_is_not_read() {
+        run(&sample_seed(false));
+    }
+
+    #[test]
+    fn the_session_of_a_caller_is_asked_for() {
+        run(&session_seed(0));
+    }
+
+    #[test]
+    fn the_session_refused_is_answered_as_the_refusal_says() {
+        run(&session_seed(1));
+    }
+
+    #[test]
+    fn the_shared_session_is_served_where_the_application_does_not_describe_its_callers() {
+        run(&session_seed(2));
+    }
+
+    #[test]
+    fn the_event_source_is_answered_501() {
+        run(&event_source_seed());
+    }
+
+    #[test]
+    fn an_upload_stores_its_body_as_a_blob() {
+        run(&upload_seed());
+    }
+
+    #[test]
+    fn a_download_loads_the_blob_its_url_names() {
+        run(&download_seed());
+    }
 }
