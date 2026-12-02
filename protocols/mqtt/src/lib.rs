@@ -123,9 +123,14 @@
 //! # Sessions
 //!
 //! A client that connects with the clean-session flag off has its session
-//! kept, in the [`Sessions`] table of the configuration, under its client
-//! identifier and password: a client that presents another password is
-//! another client. A session is the client's subscriptions, each with the
+//! kept, in the [`Sessions`] table of the configuration, under its caller
+//! and client identifier. The caller is what the gateway's checks judge:
+//! the password the client presented. The same identifier under another
+//! password is another session, which neither takes over nor ends the
+//! first. Every client without a password is the same caller, as it is to
+//! the checks; so is every client of a server that judges callers only by
+//! their connection. The table holds a keyed digest of the password, never
+//! the password. A session is the client's subscriptions, each with the
 //! QoS granted and, at QoS 1, the position in the log up to which the
 //! client has had everything: the position the subscription was made at,
 //! then that of the last record whose pushes were all acknowledged, each
@@ -153,12 +158,23 @@
 //!   with return code 3, or its connection closed, and is kept for the next
 //!   try. One with a subscription that the gateway refuses for good, as it
 //!   would at every try, is answered the same way and ended.
+//! * Nothing is kept, and no session is ended or taken over, for a client
+//!   whose password the gateway has not judged and accepted: a CONNECT
+//!   that would do any of these is judged first, as every CONNECT is where
+//!   a credential is required. One the gateway refuses is answered as a
+//!   refused CONNECT is, and changes nothing.
 //! * Sessions are held in memory: a server that restarts has none, and
-//!   says so. They are counted against the server's memory budget; a
-//!   subscription with no room in it gets the failure return code. A full
-//!   table makes room by ending the session no connection has held for
-//!   longest, and a client that asks for one more session when every kept
-//!   session is held is answered with return code 3.
+//!   says so. What a kept session holds is charged to the server's memory
+//!   budget from the moment it is kept, and counted against the bounds of
+//!   [`SessionLimits`]: sessions and bytes in all, sessions and bytes for
+//!   one caller. A client that asks for a session to be kept when the
+//!   budget, the table or its caller's share has no room is answered with
+//!   return code 3, and a subscription with no room gets the failure
+//!   return code. No session is ended to make room: one client cannot
+//!   end another's. A client identifier longer than the bound for a kept
+//!   session is answered with return code 2.
+//! * A kept session that no connection has held for the bound's time (a
+//!   day by default) is ended, at the next CONNECT that names any session.
 //! * A signal is pushed only to the connections there are when it is
 //!   signalled: a session does not catch up on signals.
 
@@ -174,4 +190,4 @@ mod session;
 pub use binding::idem_key;
 pub use carrier::{CONNECT_NAME, MqttCarrier};
 pub use config::MqttConfig;
-pub use session::Sessions;
+pub use session::{SessionLimits, Sessions};

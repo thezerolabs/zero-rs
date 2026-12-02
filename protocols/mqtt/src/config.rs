@@ -85,7 +85,8 @@ impl Default for MqttConfig {
     /// second as the minimum rate, and for a client with no keep-alive the
     /// silence the longest keep-alive allows: 65,535 seconds and half as
     /// much again. No credential is required to connect. 4,096 pushes may
-    /// wait for their PUBACK, and a new table keeps up to 65,536 sessions.
+    /// wait for their PUBACK, and a new table has the bounds
+    /// [`SessionLimits::default`](crate::SessionLimits) gives.
     fn default() -> MqttConfig {
         MqttConfig {
             max_packet: 1024 * 1024,

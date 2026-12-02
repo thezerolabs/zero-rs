@@ -12,7 +12,7 @@ use support::{
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
 use zero_rs_mqtt::{CONNECT_NAME, MqttConfig, Sessions};
 use zr_core::{Lsn, Nanos, Position, RefusalCode};
-use zr_gateway::{Budget, Carrier, Connection, Kind, Message, Reply, StreamId};
+use zr_gateway::{Budget, Carrier, Charge, Connection, Kind, Message, Reply, StreamId};
 
 /// A position in the log of partition 3.
 fn at(lsn: u64) -> Position {
@@ -886,36 +886,40 @@ fn packet_identifiers_of_pushes_pass_over_zero_and_those_in_use() {
 }
 
 #[test]
-fn a_full_table_makes_room_by_ending_the_session_idle_longest() {
+fn a_full_table_ends_no_session_to_make_room() {
     let config = MqttConfig {
         sessions: Sessions::new(2),
         ..MqttConfig::default()
     };
+    let unavailable = turned_away(ReturnCode::ServerUnavailable);
     let (mut a, _) = join(&config, keeping("a"));
     let (mut b, _) = join(&config, keeping("b"));
     assert_eq!(config.sessions.kept(), 2);
     // Both are held, so there is no room for a third.
     let (mut c, answer) = join(&config, keeping("c"));
-    let unavailable = Packet::Connack(Connack {
-        session_present: false,
-        code: ReturnCode::ServerUnavailable,
-    });
     assert_eq!(answer, unavailable);
     assert_eq!(c.tail(), Tail::Ended);
     // A session that lasts as long as its connection needs no room.
     let (mut d, answer) = join(&config, clean("d"));
     assert_eq!(answer, connack(false));
     d.send(&Packet::Disconnect);
-    // `a` is let go of first, so it is the one that makes room.
+    // Nor is there once no connection holds them: neither is ended to make
+    // room.
     cut_off(&mut a);
     cut_off(&mut b);
-    let (mut c, answer) = join(&config, keeping("c"));
-    assert_eq!(answer, connack(false));
+    let (_c, answer) = join(&config, keeping("c"));
+    assert_eq!(answer, unavailable);
     assert_eq!(config.sessions.kept(), 2);
-    cut_off(&mut c);
+    let (_a, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(true));
     let (_b, answer) = join(&config, keeping("b"));
     assert_eq!(answer, connack(true));
-    let (_a, answer) = join(&config, keeping("a"));
+    // A client that ends its own session makes room.
+    let (mut b, answer) = join(&config, clean("b"));
+    assert_eq!(answer, connack(false));
+    b.send(&Packet::Disconnect);
+    assert_eq!(config.sessions.kept(), 1);
+    let (_c, answer) = join(&config, keeping("c"));
     assert_eq!(answer, connack(false));
     assert_eq!(config.sessions.kept(), 2);
 
@@ -937,8 +941,11 @@ fn a_full_table_makes_room_by_ending_the_session_idle_longest() {
 #[test]
 fn a_subscription_the_session_has_no_room_for_fails() {
     let config = MqttConfig::default();
-    let (mut h, _) = join(&config, keeping("k"));
-    h.gateway.budget = Budget::new(100);
+    let budget = Budget::new(1 << 20);
+    let (mut h, _) = join_at(&config, keeping("k"), 0, &budget);
+    // All but a little of the budget is taken.
+    let mut rest = Charge::new();
+    assert!(rest.hold(&budget, budget.room() - 32));
     h.send(&subscribe(1, &[("t/room", 1)]));
     let request = h.gateway.take()[0].request;
     h.deliver(request, Reply::Subscribed { position: at(10) });
@@ -950,12 +957,13 @@ fn a_subscription_the_session_has_no_room_for_fails() {
     h.deliver(request, Reply::Unsubscribed);
     assert!(!h.carrier.is_done());
     // With room, it can be asked for again, and is kept.
-    h.gateway.budget = Budget::new(1 << 20);
+    let before = budget.used() - rest.bytes();
+    drop(rest);
     h.send(&subscribe(2, &[("t/room", 1)]));
     let again = h.gateway.take()[0].request;
     h.deliver(again, Reply::Subscribed { position: at(12) });
     assert_eq!(h.packets(), [suback(2, &[1])]);
-    assert!(h.gateway.budget.used() > 0);
+    assert!(budget.used() > before);
     cut_off(&mut h);
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
@@ -991,6 +999,30 @@ fn a_kept_session_is_counted_against_the_memory_budget_from_the_moment_it_is_kep
     assert_eq!(config.sessions.kept(), 0);
     let (_h, answer) = join_at(&config, clean("k"), 0, &budget);
     assert_eq!(answer, connack(false));
+}
+
+#[test]
+fn the_table_tells_what_its_kept_sessions_are_charged() {
+    let config = MqttConfig::default();
+    let budget = Budget::new(1 << 20);
+    assert_eq!(config.sessions.kept_bytes(), 0);
+    let (mut h, _) = join_at(&config, keeping("k"), 0, &budget);
+    let kept = config.sessions.kept_bytes();
+    assert!(kept > 0);
+    h.send(&subscribe(1, &[("t/room", 1)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(h.packets(), [suback(1, &[1])]);
+    cut_off(&mut h);
+    drop(h);
+    let held = config.sessions.kept_bytes();
+    assert!(held > kept);
+    assert_eq!(budget.used(), held);
+    let (mut h, _) = join_at(&config, clean("k"), 0, &budget);
+    cut_off(&mut h);
+    drop(h);
+    assert_eq!(config.sessions.kept_bytes(), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
