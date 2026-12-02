@@ -148,10 +148,19 @@ fn start(log: &MemLog, change: impl FnOnce(&mut RuntimeConfig)) -> Runtime<Ledge
         .unwrap()
 }
 
-/// Sends commands through `handle` until one is refused, and returns the
-/// calls that were taken and the refusal. The log must be held up.
+/// With the log held up, sends commands through `handle` until one is
+/// refused, and returns the calls that were taken and the refusal. The
+/// first four fill the engine, each seen taken before the next is sent, so
+/// that the partition then takes nothing more and the rest stay in its
+/// queue.
 fn flood(handle: &Handle<Ledger>) -> (Vec<Call<Outcome<Ledger>>>, Refusal) {
     let mut calls = Vec::new();
+    for waiting in 1..=4 {
+        calls.push(handle.command("alice", Command::Deposit(1)));
+        wait_for("the engine to take the command", || {
+            handle.stats_snapshot(0).unwrap().engine.waiting == waiting
+        });
+    }
     loop {
         assert!(
             calls.len() <= 64 + 4,
@@ -220,12 +229,12 @@ fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its
         refusal.detail,
         "the embedding program has its whole share of the partition's queue in use"
     );
-    assert!(
-        calls.len() >= share,
-        "refused after {} of a share of {share}",
-        calls.len()
+    assert_eq!(
+        calls.len(),
+        4 + share,
+        "four in the engine, the share queued"
     );
-    assert!(stats.queued <= share, "{} queued", stats.queued);
+    assert_eq!(stats.queued, share);
     match subscription {
         Some(Outcome::Refused(subscribe)) => assert_eq!(subscribe, refusal),
         other => panic!("the subscription past the share was answered {other:?}"),
@@ -255,10 +264,8 @@ fn a_share_of_the_whole_queue_holds_the_embedding_program_to_none_of_its_own() {
     assert_eq!(refusal.detail, "", "refused for the full queue");
     assert_eq!(stats.queued, 64);
     assert_eq!((stats.queue_refused, handle.share_refused(0)), (1, 0));
-    // The queue was full, and the engine had taken at most four.
-    let queued = calls.len();
-    assert!((64..=64 + 4).contains(&queued), "{queued} taken");
-    assert_eq!(accepted_of(calls, RefusalCode::Overloaded), queued);
+    assert_eq!(calls.len(), 4 + 64, "four in the engine, the queue full");
+    assert_eq!(accepted_of(calls, RefusalCode::Overloaded), 4 + 64);
     drop(port);
     runtime.shutdown();
 }
