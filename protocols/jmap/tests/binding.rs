@@ -892,8 +892,8 @@ fn a_request_that_says_it_is_not_json() {
     ] {
         assert_eq!(with(Some(content_type)).status, 200, "{content_type}");
     }
-    // A request that does not say what it is is read as JSON.
-    assert_eq!(with(None).status, 200);
+    // A request that does not say what it is is not read.
+    assert_eq!(jmap_problem(&with(None)), "notJSON");
 }
 
 #[test]

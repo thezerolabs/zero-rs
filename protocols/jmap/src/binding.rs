@@ -729,11 +729,12 @@ fn disposition(name: &str) -> String {
     out
 }
 
-/// Whether the request says that its body is JSON, or does not say what it
-/// is. Parameters of the media type, such as a charset, are not looked at.
+/// Whether the request says that its body is JSON. One that does not say
+/// what it is does not. Parameters of the media type, such as a charset,
+/// are not looked at.
 fn says_json(headers: &Headers) -> bool {
     let Some(value) = headers.get("content-type") else {
-        return true;
+        return false;
     };
     let media_type = value.split(|&byte| byte == b';').next().unwrap_or_default();
     media_type
@@ -993,7 +994,7 @@ mod tests {
     #[test]
     fn content_types() {
         let json = |value: &'static str| says_json(&headers("content-type", value));
-        assert!(says_json(&Headers::new()));
+        assert!(!says_json(&Headers::new()));
         assert!(json("application/json"));
         assert!(json("Application/JSON"));
         assert!(json("application/json; charset=utf-8"));
