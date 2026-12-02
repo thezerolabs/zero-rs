@@ -1,8 +1,8 @@
 protocol: smtp
-date: 2026-12-02T19:20:09Z
-commit: f000adf
+date: 2026-12-02T20:42:48Z
+commit: b6bbecb
 tool: python3 3.12.3 (smtplib)
-result: passed 20, failed 0
+result: passed 26, failed 0
 pass: a greeting, EHLO, and STARTTLS offered on the plain listener
 pass: EHLO announces SIZE, 8BITMIME, PIPELINING and enhanced status codes, and no AUTH before TLS
 pass: STARTTLS upgrades the session and AUTH is then offered
@@ -23,3 +23,9 @@ pass: a bare LF . LF does not end the data
 pass: a command in the same packet as STARTTLS is not run (CVE-2011-0411)
 pass: AUTH before TLS is 502
 pass: SMTPS: EHLO, AUTH PLAIN and a message
+pass: the mail mode: a mail is accepted with 250 and a position in the log, and counted
+pass: the mail mode: a mail to a mailbox that is closed is 550 5.7.1
+pass: the mail mode: the content is stored as sent, with dot-stuffing undone
+pass: the mail mode: data with a bare LF . LF is turned down, nothing after it is run, and it is not counted
+pass: the mail mode: AUTH with a credential that is not known is 535, the known one 235, and a mail follows
+pass: a ledger with no check lets any AUTH credential through
