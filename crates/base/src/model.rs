@@ -150,10 +150,16 @@ fn a_close_hands_over_every_value_that_was_taken_and_no_other() {
 // ---- what a sender reads to tell how many values wait
 
 /// A producer pushes one value and the consumer, the model's own thread,
-/// pops once, while a third thread reads the two positions with `read`. A
+/// pops it, while a third thread reads the two positions with `read`. A
 /// receiver's position read past the producers' one would wrap the count
 /// of `len` around to a full queue, although no more than one value was
 /// ever in it.
+///
+/// The consumer pops only once the producer is joined, so that the pop
+/// finds the value and moves the receiver's position in every schedule: a
+/// pop that may come first finds nothing, and loom, which keeps the last
+/// access of each atomic only, then never runs the push before it, because
+/// the push's own loads hide the pop's.
 fn the_positions_read_beside_a_push_and_a_pop(read: fn(&mpsc::Sender<usize>) -> (u64, u64)) {
     check(move || {
         let (tx, mut rx) = mpsc::channel(2);
@@ -165,8 +171,8 @@ fn the_positions_read_beside_a_push_and_a_pop(read: fn(&mpsc::Sender<usize>) -> 
             let tx = tx.clone();
             thread::spawn(move || assert!(tx.push(1).is_ok(), "the queue has room"))
         };
-        let popped = usize::from(rx.pop().is_some());
         producer.join().unwrap();
+        assert_eq!(rx.pop(), Some(1));
         let (head, tail) = reader.join().unwrap();
         assert!(
             head <= tail,
@@ -174,9 +180,9 @@ fn the_positions_read_beside_a_push_and_a_pop(read: fn(&mpsc::Sender<usize>) -> 
         );
         // Nothing waited at the first read, and one value was pushed.
         assert!(tail - head <= 1, "{} counted for one value", tail - head);
-        // This thread has joined every thread that pushed: the count is
-        // exact.
-        assert_eq!(tx.len(), 1 - popped);
+        // This thread has joined every thread that pushed and made every
+        // pop itself: the count is exact.
+        assert_eq!(tx.len(), 0);
     });
 }
 
