@@ -17,6 +17,36 @@ type Scoped = (IdemKey, u64, u64);
 /// scope.
 const EVERY_CALLER: u64 = 0;
 
+/// Where the table files one command: its idempotency key and the hashes of
+/// its routing key and of its caller's scope, or [`EVERY_CALLER`] for a
+/// caller whose scope was not taken. [`IdemTable::place`] hashes them once
+/// for a command, and the lookup and the insert of that command are both
+/// given them, so neither is hashed twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    key: IdemKey,
+    routing: u64,
+    scope: u64,
+}
+
+impl Place {
+    /// The command's idempotency key.
+    pub(crate) fn key(self) -> IdemKey {
+        self.key
+    }
+
+    /// Where the command is filed for the callers of the scope it was taken
+    /// with.
+    fn scoped(self) -> Scoped {
+        (self.key, self.routing, self.scope)
+    }
+
+    /// Where the command is filed for any caller.
+    fn legacy(self) -> Scoped {
+        (self.key, self.routing, EVERY_CALLER)
+    }
+}
+
 /// What is remembered about one command.
 pub(crate) struct Entry {
     /// Whom it answers and the routing key it was sent with, in one
@@ -238,14 +268,19 @@ impl IdemTable {
     }
 
     /// Where the command sent with idempotency key `key` and routing key
-    /// `routing` by callers of `scope` is filed, or with `None` the one that
-    /// answers any caller.
-    fn place(&self, key: IdemKey, routing: &[u8], scope: Option<&[u8]>) -> Scoped {
+    /// `routing` by callers of `scope` is filed, or with `None` where it is
+    /// filed for any caller. This is the one place the table hashes a
+    /// routing key or a scope.
+    pub(crate) fn place(&self, key: IdemKey, routing: &[u8], scope: Option<&[u8]>) -> Place {
         #[cfg(not(test))]
         let hash = hash64;
         #[cfg(test)]
         let hash = self.hash;
-        (key, hash(routing), scope.map_or(EVERY_CALLER, hash))
+        Place {
+            key,
+            routing: hash(routing),
+            scope: scope.map_or(EVERY_CALLER, hash),
+        }
     }
 
     /// The memory the table has taken for places held by more than one
@@ -267,30 +302,52 @@ impl IdemTable {
     }
 
     /// What answers a caller of scope `caller` that sends idempotency key
-    /// `key` with routing key `routing`: the command it sent with them, or
-    /// else one remembered from a record written before scopes, which
-    /// answers any caller. `None` if neither is remembered.
+    /// `key` with routing key `routing`: as [`IdemTable::get_at`] answers it.
+    #[cfg(test)]
     pub(crate) fn get(&self, key: IdemKey, routing: &[u8], caller: &[u8]) -> Option<&Entry> {
-        if self.legacy < self.len()
-            && let Some(entry) = self.get_at(key, routing, Some(caller))
+        self.get_at(
+            self.place(key, routing, Some(caller)),
+            routing,
+            Some(caller),
+        )
+    }
+
+    /// What answers a caller of scope `caller` that sends the command filed
+    /// at `place` with routing key `routing`: the command it sent with them,
+    /// or else one remembered from a record written before scopes, which
+    /// answers any caller. `None` if neither is remembered. `place` is the
+    /// one [`IdemTable::place`] gives for them. A caller whose scope was not
+    /// taken, `None`, can be answered only while the table holds no entry
+    /// for one scope, and then only by an entry for any caller.
+    pub(crate) fn get_at(
+        &self,
+        place: Place,
+        routing: &[u8],
+        caller: Option<&[u8]>,
+    ) -> Option<&Entry> {
+        debug_assert_eq!(place, self.place(place.key, routing, caller));
+        debug_assert!(caller.is_some() || self.legacy == self.len());
+        if let Some(caller) = caller
+            && self.legacy < self.len()
+            && let Some(entry) = self.exact(place.scoped(), routing, Some(caller))
         {
             return Some(entry);
         }
         if self.legacy > 0 {
-            return self.get_at(key, routing, None);
+            return self.exact(place.legacy(), routing, None);
         }
         None
     }
 
-    /// The command sent with idempotency key `key` and routing key `routing`
-    /// by callers of `scope`, or with `None` the one that answers any caller,
+    /// The command filed at `k` that was sent with routing key `routing` by
+    /// callers of `scope`, or with `None` the one that answers any caller,
     /// if it is remembered.
-    fn get_at(&self, key: IdemKey, routing: &[u8], scope: Option<&[u8]>) -> Option<&Entry> {
-        let held = self.map.get(&self.place(key, routing, scope))?;
+    fn exact(&self, k: Scoped, routing: &[u8], scope: Option<&[u8]>) -> Option<&Entry> {
+        let held = self.map.get(&k)?;
         if same(held, routing, scope) {
             return Some(held);
         }
-        let seq = self.waiting_for(key, routing, scope)?;
+        let seq = self.waiting_for(k.0, routing, scope)?;
         self.waiting.get(&seq).map(|w| &w.entry)
     }
 
@@ -335,8 +392,7 @@ impl IdemTable {
 
     /// Remembers the command sent with idempotency key `key` and routing key
     /// `routing` by callers of `scope`, or with `None` for any caller,
-    /// recorded at `lsn`, and its reply. It takes the place of the entry of
-    /// the same command only: of the same key, routing key and scope.
+    /// recorded at `lsn`, and its reply: as [`IdemTable::insert_at`] does.
     pub(crate) fn insert(
         &mut self,
         key: IdemKey,
@@ -345,15 +401,38 @@ impl IdemTable {
         lsn: Lsn,
         reply: &[u8],
     ) {
+        self.insert_at(self.place(key, routing, scope), routing, scope, lsn, reply);
+    }
+
+    /// Remembers the command filed at `place`, sent with routing key
+    /// `routing` by callers of `scope`, or with `None` for any caller,
+    /// recorded at `lsn`, and its reply. It takes the place of the entry of
+    /// the same command only: of the same key, routing key and scope.
+    /// `place` is the one [`IdemTable::place`] gives for the key, the routing
+    /// key and `scope`, or for a `scope` of `None` with any caller's scope.
+    pub(crate) fn insert_at(
+        &mut self,
+        place: Place,
+        routing: &[u8],
+        scope: Option<&[u8]>,
+        lsn: Lsn,
+        reply: &[u8],
+    ) {
         if self.max_entries == 0 {
             return;
         }
-        let k = self.place(key, routing, scope);
+        let key = place.key;
+        let k = if scope.is_some() {
+            place.scoped()
+        } else {
+            place.legacy()
+        };
+        debug_assert_eq!(k, self.place(key, routing, scope).scoped());
         if routing.len() + scope.map_or(0, <[u8]>::len) + reply.len() > self.max_bytes {
             // A command that can never fit is not remembered, and nothing
             // else is forgotten to make room for it. An older reply for the
             // same command would be stale, so it goes.
-            if let Some(seq) = self.get_at(key, routing, scope).map(|e| e.seq) {
+            if let Some(seq) = self.exact(k, routing, scope).map(|e| e.seq) {
                 self.take(seq, k);
             }
             return;
@@ -790,7 +869,7 @@ mod tests {
         );
         let mut places = std::collections::HashSet::new();
         for (k, e) in t.entries() {
-            let place = t.place(k, e.routing(), e.scope());
+            let place = t.place(k, e.routing(), e.scope()).scoped();
             if places.insert(place) {
                 assert_eq!(
                     t.map.get(&place).map(|held| held.seq),
@@ -808,7 +887,11 @@ mod tests {
         assert_eq!((copy.len(), copy.bytes), (t.len(), t.bytes));
         for (k, e) in t.entries() {
             let found = t
-                .get_at(k, e.routing(), e.scope())
+                .exact(
+                    t.place(k, e.routing(), e.scope()).scoped(),
+                    e.routing(),
+                    e.scope(),
+                )
                 .expect("a listed entry is found");
             assert_eq!((found.lsn, &found.reply), (e.lsn, &e.reply));
         }
@@ -1467,6 +1550,40 @@ mod tests {
         }
         assert_eq!(compared() - start, 1000);
         consistent(&t);
+    }
+
+    #[test]
+    fn with_no_entry_for_one_scope_a_caller_whose_scope_is_not_taken_is_answered_alike() {
+        // The engine with scopes off takes no caller's scope while the table
+        // holds no entry for one; each lookup then answers as it would with
+        // the caller's scope, whatever the caller.
+        for mut t in both() {
+            for i in 0..30u64 {
+                let idem = IdemKey(u128::from(i % 3));
+                t.insert(idem, &key(i % 7), None, Lsn(i), &[i as u8; 30]);
+            }
+            assert_eq!(t.scoped(), 0);
+            let callers: [&[u8]; 4] = [ALICE, BOB, NOBODY, b""];
+            let mut found = 0;
+            for idem in 0..4u128 {
+                for routing in 0..8u64 {
+                    let (k, r) = (IdemKey(idem), key(routing));
+                    let bare = t.get_at(t.place(k, &r, None), &r, None).map(|e| e.lsn);
+                    found += usize::from(bare.is_some());
+                    for caller in callers {
+                        assert_eq!(t.get(k, &r, caller).map(|e| e.lsn), bare);
+                    }
+                }
+            }
+            assert_eq!(found, t.len());
+            // The first entry for one scope is counted, and is no longer once
+            // it is forgotten.
+            t.insert(IdemKey(1), &key(1), Some(ALICE), Lsn(30), b"r");
+            assert_eq!(t.scoped(), 1);
+            t.insert(IdemKey(1), &key(1), Some(ALICE), Lsn(31), &[0; 1000]);
+            assert_eq!(t.scoped(), 0);
+            consistent(&t);
+        }
     }
 
     /// Records command `i` of a fixed run as [`record`] does, by callers of

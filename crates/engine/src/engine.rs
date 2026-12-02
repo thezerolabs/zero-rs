@@ -16,6 +16,7 @@ use zr_core::{
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::gather::Gather;
+use crate::idem::Place;
 use crate::part::Core;
 use crate::subs::Subs;
 
@@ -90,19 +91,31 @@ pub struct EngineConfig {
     /// [`Caller`]. A caller of another scope who sends the same key with the
     /// same routing key is then decided on its own, and never given this
     /// caller's reply. On, the default, a record with an idempotency key
-    /// holds the scope, in version 2 of the record format, which releases
-    /// before it cannot read. Off, every record is written as before scopes,
-    /// and what is remembered from it answers any caller, as before. Either
-    /// way a repeat is answered only by what its own scope sent, or by a
-    /// command remembered from a record without a scope. Members that read
-    /// another's log, such as backups, take version 2 before the member that
-    /// writes it does, or this stays off until they all have.
+    /// holds the scope, in version 2 of the record format. Off, the engine
+    /// writes its records as before scopes, and what it remembers of them
+    /// answers any caller, as before; records of version 2 already in the
+    /// log are still remembered for their scopes when they are replayed,
+    /// since replay follows the record, not this setting. Either way a
+    /// repeat is answered only by what its own scope sent, or by a command
+    /// remembered from a record without a scope.
+    ///
+    /// Releases before version 2 cannot read it: such a member that reads
+    /// the record, to replay its log or to keep its copy of the partition,
+    /// stops there with an error that names the version, and cannot open
+    /// the partition or take it over. So while any member of a group runs
+    /// an earlier release, keep this off on every member that runs this
+    /// one, and turn it on once all of them do. Upgrading the backups
+    /// before the primary is not enough: a backup that is upgraded first
+    /// may become the primary while another still runs the earlier
+    /// release.
     pub idem_scope: bool,
     /// The longest scope a command with an idempotency key may have while
     /// `idem_scope` is on, in bytes: the tenant's length in the form of the
     /// record format's lengths, the tenant and the principal. A longer one
     /// is refused as a bad message before the command is decided. The scope
-    /// counts against `idem_bytes`.
+    /// counts against `idem_bytes`. The default, 512, takes the longest
+    /// tenant and principal a token of `zr-auth` carries, 255 bytes each,
+    /// after the tenant's length in two bytes.
     pub idem_scope_bytes: usize,
 }
 
@@ -124,7 +137,7 @@ impl Default for EngineConfig {
             timer_burst: 256,
             retry_after_ms: 1,
             idem_scope: true,
-            idem_scope_bytes: 256,
+            idem_scope_bytes: 512,
         }
     }
 }
@@ -532,7 +545,11 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     facts: Vec<A::Fact>,
     record: Vec<u8>,
     reply: Vec<u8>,
-    /// The scope of the command being decided, if it has an idempotency key.
+    /// The scope of the command being decided, if it has an idempotency key
+    /// and the scope is used: to write it into the record, while
+    /// `idem_scope` is on, or to find the caller's own entry, while the
+    /// table holds any entry for one scope. Empty when it is not taken; a
+    /// scope taken is never empty.
     scope: Vec<u8>,
     body: Vec<u8>,
     lagging: Vec<T>,
@@ -929,11 +946,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if idem.is_some() {
             // The scope its idempotency key is remembered for: the tenant
             // after its length, then the principal, so that no two callers
-            // have one scope.
+            // have one scope. With scopes off it is taken only while the
+            // table holds an entry for one scope, which only a record written
+            // with them on makes.
             self.scope.clear();
-            put_var(&mut self.scope, caller.tenant.len() as u64);
-            self.scope.extend_from_slice(caller.tenant);
-            self.scope.extend_from_slice(caller.principal);
+            if self.cfg.idem_scope || self.core.idem.scoped() > 0 {
+                put_var(&mut self.scope, caller.tenant.len() as u64);
+                self.scope.extend_from_slice(caller.tenant);
+                self.scope.extend_from_slice(caller.principal);
+            }
         }
         if idem.is_some() && self.cfg.idem_scope && self.scope.len() > self.cfg.idem_scope_bytes {
             self.stats.commands += 1;
@@ -964,8 +985,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        if let Some(key) = idem
-            && let Some(entry) = self.core.idem.get(key, caller.key, &self.scope)
+        let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
+        let place = idem.map(|key| self.core.idem.place(key, caller.key, scope));
+        if let Some(place) = place
+            && let Some(entry) = self.core.idem.get_at(place, caller.key, scope)
         {
             let lsn = entry.lsn;
             let outcome = match self.core.app.decode_reply(&entry.reply) {
@@ -1036,7 +1059,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if idem.is_some() {
             self.core.app.encode_reply(&reply, &mut self.reply);
         }
-        let lsn = match self.write_record(caller.key, idem, None) {
+        let lsn = match self.write_record(caller.key, place, None) {
             Ok(lsn) => lsn,
             Err((_, refusal)) => {
                 // The application accepted the command on a state that may
@@ -1635,7 +1658,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     fn write_record(
         &mut self,
         key: &[u8],
-        idem: Option<IdemKey>,
+        idem: Option<Place>,
         timer: Option<u64>,
     ) -> Result<Lsn, (Cause, Refusal)> {
         if self.assigned.0 >= u64::MAX - 1 {
@@ -1650,7 +1673,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             ));
         }
         self.record.clear();
-        let scoped = idem.map(|k| (k, &self.scope[..]));
+        let scoped = idem.map(|place| (place.key(), &self.scope[..]));
         let mut writer = match scoped {
             Some(_) if self.cfg.idem_scope => RecordWriter::begin_scoped(
                 &mut self.record,
@@ -1660,7 +1683,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 key,
                 &self.reply,
             ),
-            _ => RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply),
+            _ => RecordWriter::begin(
+                &mut self.record,
+                self.now,
+                idem.map(Place::key),
+                timer,
+                key,
+                &self.reply,
+            ),
         };
         // A fact's encoder is to append. One that took away bytes the record
         // held before the fact took the four just before it, which are kept
@@ -1711,7 +1741,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             lsn,
             self.now,
             key,
-            idem.map(|k| (k, self.cfg.idem_scope.then_some(&self.scope[..]))),
+            idem.map(|place| (place, self.cfg.idem_scope.then_some(&self.scope[..]))),
             timer,
             &self.reply,
             &self.facts,

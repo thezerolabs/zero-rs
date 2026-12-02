@@ -9,7 +9,7 @@ use zr_core::record::{RecordView, get_var, put_var};
 use zr_core::{App, ApplyCtx, CodecError, IdemKey, Lsn, PartitionId, Timer, TimerOps, Timestamp};
 
 use crate::error::EngineError;
-use crate::idem::IdemTable;
+use crate::idem::{IdemTable, Place};
 use crate::timers::Timers;
 
 /// The snapshot's first bytes, which end with its version. Version 2 holds
@@ -149,16 +149,16 @@ impl<A: App> Core<A> {
     }
 
     /// The one place a record changes the partition. A command with an
-    /// idempotency key is remembered for the scope it comes with, or, with
-    /// none, for any caller, as one read from a record written before scopes
-    /// is.
+    /// idempotency key is remembered where the table files it, for the scope
+    /// it comes with, or, with none, for any caller, as one read from a
+    /// record written before scopes is.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit(
         &mut self,
         lsn: Lsn,
         at: Timestamp,
         key: &[u8],
-        idem: Option<(IdemKey, Option<&[u8]>)>,
+        idem: Option<(Place, Option<&[u8]>)>,
         timer: Option<u64>,
         reply: &[u8],
         facts: &[A::Fact],
@@ -182,8 +182,8 @@ impl<A: App> Core<A> {
             };
             self.app.apply(&mut self.state, fact, &mut ctx);
         }
-        if let Some((k, scope)) = idem {
-            self.idem.insert(k, key, scope, lsn, reply);
+        if let Some((place, scope)) = idem {
+            self.idem.insert_at(place, key, scope, lsn, reply);
         }
         self.applied = lsn;
         if at > self.at {
@@ -231,8 +231,11 @@ impl<A: App> Core<A> {
             }
         }
         // A record of version 1 holds no scope, and what it remembers
-        // answers any caller.
-        let idem = view.idem.map(|k| (k, view.scope));
+        // answers any caller. One of version 2 is remembered for its scope,
+        // whatever the engine's setting: replay follows the record.
+        let idem = view
+            .idem
+            .map(|k| (self.idem.place(k, view.key, view.scope), view.scope));
         self.commit(
             lsn, view.at, view.key, idem, view.timer, view.reply, &facts, true,
         );
