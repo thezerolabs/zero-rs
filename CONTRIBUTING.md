@@ -62,16 +62,15 @@ decision you can read.
    disk system call, read a clock, spawn a thread or draw entropy from the system. Time, bytes,
    datagrams and seeded randomness are passed in by the driver (`zero-rs-runtime`,
    `zero-rs-server`, or `zero-rs-sim`), so that the simulator runs the code that production
-   runs. Engine fixed rule 8; gateway fixed rules 1 and 3 (the "Fixed rules" of
-   `docs/DECISIONS.md`).
+   runs. Engine fixed rule 8 (the "Fixed rules" of `docs/DECISIONS.md`).
 2. **`unsafe` is in two crates.** Only `zero-rs-base` and `zero-rs-io` may contain `unsafe`. Every
    other crate has `#![forbid(unsafe_code)]` at its root. Every `unsafe` block has a
    `// SAFETY:` comment that says why it is sound, and new or changed `unsafe` has to pass Miri:
    `scripts/miri.sh`, which uses the pinned nightly and `MIRIFLAGS` with strict provenance. Where
    Miri cannot run the code (io_uring, for one), the native tests on Linux stand in, and the head
    of `scripts/miri.sh` says which. D10, D204; D412 and D484 for Miri.
-3. **Dependencies point down.** A crate depends only on crates of a lower layer, and the compiler
-   enforces it. As the manifests stand, the layers are, from the bottom: `core`, `base` and
+3. **Dependencies point down.** A crate depends only on crates of a lower layer, and cargo
+   refuses a cycle. As the manifests stand, the layers are, from the bottom: `core`, `base` and
    `hcodec`; then `gateway`, `io` and `seal`; then `wal`, `blob`, `http`, `wire`, `transport`,
    `mqtt`, `smtp`, `auth`, `tenancy`, `sinks` and `testkit`; then `cluster`, `client`, `h1`, `h2`,
    `h3`, `web` and `jmap`; then `engine` and `store`; then `runtime` and `sim`; then `server`; and

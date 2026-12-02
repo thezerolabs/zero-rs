@@ -23,12 +23,12 @@
 # Needs the stable toolchain with rustfmt and clippy. The msrv step also needs an installed
 # toolchain whose version is the rust-version of Cargo.toml; it never installs one, and fails,
 # naming the toolchains it found, when there is none. (ZR_MSRV replaces the version it reads, for
-# trying that failure.) The script says nothing
-# about the machine it runs on: what a runner has to declare, such as ZR_EXPECT_URING=1 where
-# io_uring must be there, is set where the runner is defined, under scripts/ci/.
+# trying that failure.) The script says nothing about the machine it runs on: what a runner has to
+# declare, such as ZR_EXPECT_URING=1 where io_uring must be there, is set where the runner is
+# defined, under scripts/ci/.
 #
 # Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
-#   deny    cargo deny check, once there is a deny.toml
+#   deny    cargo deny check with deny.toml, once cargo-deny is installed
 #   api     the public API compared with the last release's
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -92,7 +92,7 @@ step_msrv() {
     break
   done
   if [ -z "$use" ]; then
-    echo "msrv: no installed toolchain is $want, the rust-version of Cargo.toml; the installed ones are:${found:- none}" >&2
+    echo "msrv: no installed toolchain is $want, the rust-version; the installed ones are:${found:- none}" >&2
     return 1
   fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"

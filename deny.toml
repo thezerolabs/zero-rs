@@ -13,7 +13,8 @@
 # been run on it, so a key that the installed release does not know is to be corrected.
 #
 # `cargo deny check advisories` downloads the advisory database (RustSec) when it runs, so it
-# needs the network; the other checks do not. The gate does not run any of this yet.
+# needs the network; the licence check reads the sources of the dependencies, which a build has
+# fetched. The gate does not run any of this yet.
 
 [advisories]
 version = 2
