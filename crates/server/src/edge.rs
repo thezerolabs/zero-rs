@@ -399,6 +399,16 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         counts: EdgeCounts::default(),
         published: EdgeCounts::default(),
     };
+    #[cfg(test)]
+    edge.shared
+        .faults
+        .buffers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .extend([
+            ("buf", edge.buf.as_ptr() as usize, edge.buf.len()),
+            ("rx", edge.rx.as_ptr() as usize, edge.rx.len()),
+        ]);
     edge.run()
 }
 
@@ -1818,6 +1828,88 @@ mod tests {
             assert!(
                 !cores.contains(&edge),
                 "{name} (thread {id}) may run on processor {edge}, the edge's: {cores:?}"
+            );
+        }
+    }
+
+    /// How many of the whole pages of the `len` bytes from `start` are in
+    /// memory, and how many there are, from the system's map of the
+    /// process's pages (whose bit 63 says a page is present; a process may
+    /// read that of its own pages without any right).
+    #[cfg(target_os = "linux")]
+    fn pages_in_memory(start: usize, len: usize) -> (usize, usize) {
+        use std::io::{Read, Seek, SeekFrom};
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let page = smaps
+            .lines()
+            .find_map(|line| line.strip_prefix("KernelPageSize:"))
+            .and_then(|size| size.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse::<usize>().ok())
+            .expect("the size of a page")
+            * 1024;
+        let (first, end) = (start.next_multiple_of(page) / page, (start + len) / page);
+        if end <= first {
+            return (0, 0);
+        }
+        let mut map = std::fs::File::open("/proc/self/pagemap").unwrap();
+        map.seek(SeekFrom::Start(first as u64 * 8)).unwrap();
+        let mut entries = vec![0u8; (end - first) * 8];
+        map.read_exact(&mut entries).unwrap();
+        let present = entries
+            .chunks_exact(8)
+            .filter(|entry| u64::from_le_bytes((*entry).try_into().unwrap()) & (1 << 63) != 0)
+            .count();
+        (present, end - first)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_prefault_an_edges_read_buffers_are_in_memory_before_its_first_connection() {
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .configure(|cfg| cfg.prefault = true)
+            .start()
+            .unwrap();
+        assert!(
+            runtime.health().refused.is_empty(),
+            "{:?}",
+            runtime.health()
+        );
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = crate::Server::builder(&runtime)
+            .listen(Protocol::Http, local)
+            .listen(Protocol::Http3, local)
+            .tls(crate::TlsSettings::self_signed(&["localhost"]).unwrap())
+            .start()
+            .unwrap();
+        // The edge writes where its buffers are before its loop, and the
+        // loop counts its turns.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while server.faults().turns.load(Ordering::Relaxed) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the edge made no turn"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let buffers = server.faults().buffers.lock().unwrap().clone();
+        let seen: Vec<_> = buffers
+            .iter()
+            .map(|(name, start, len)| (*name, pages_in_memory(*start, *len)))
+            .collect();
+        server.shutdown();
+        runtime.shutdown();
+        // Nothing has come in, so nothing has been written to them.
+        assert!(
+            seen.iter()
+                .any(|(name, (_, pages))| *name == "rx" && *pages > 0),
+            "{seen:?}"
+        );
+        for (name, (present, pages)) in &seen {
+            assert_eq!(
+                present, pages,
+                "pages of the edge's {name} in memory, of all of them: {seen:?}"
             );
         }
     }

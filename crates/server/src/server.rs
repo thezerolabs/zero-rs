@@ -75,6 +75,9 @@ pub(crate) struct Faults {
     pub(crate) turns: std::sync::atomic::AtomicU64,
     /// When set, the next poll of an edge fails, and that edge clears it.
     pub(crate) poll_fails: AtomicBool,
+    /// Where each edge's working space for reads is, by name, first
+    /// address and length in bytes, written by the edge before its loop.
+    pub(crate) buffers: Mutex<Vec<(&'static str, usize, usize)>>,
 }
 
 impl Shared {
