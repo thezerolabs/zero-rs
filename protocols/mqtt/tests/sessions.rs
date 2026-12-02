@@ -1,7 +1,7 @@
 //! What a client that keeps its session can rely on: a publish refused for
 //! now is sent again and taken once, pushes go out at the QoS granted, and a
-//! subscription resumes after the last push the client acknowledged, however
-//! often its connection is cut.
+//! subscription resumes with nothing missed, after the last record whose
+//! pushes the client acknowledged, however often its connection is cut.
 
 mod support;
 
@@ -866,7 +866,9 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
     // What was published for the key, in the order of its positions.
     let mut log: Vec<(u64, String)> = Vec::new();
     let mut head = 100u64;
-    // What the client was sent, in order, as the index of each in `log`.
+    // What the client handled, in order, as the index of each in `log`: the
+    // pushes it acknowledged. One it was sent and did not acknowledge may
+    // never have reached it.
     let mut seen: Vec<usize> = Vec::new();
     for round in 0..1000 {
         // Some records are published while the client is away.
@@ -902,10 +904,10 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
                 h.deliver(request, pushed("feed", lsn, &body));
             }
         }
-        // The client reads what it was sent, acknowledges the start of it
-        // in order, and is cut off.
+        // The client handles the start of what it was sent, acknowledges
+        // that in order, and is cut off: all of it the last time.
         let mut ids = Vec::new();
-        let mut last = None;
+        let mut sent = Vec::new();
         for packet in h.packets() {
             let Packet::Publish(publish) = packet else {
                 panic!("round {round}: {packet:?}");
@@ -913,15 +915,22 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
             let body = String::from_utf8(publish.payload.to_vec()).unwrap();
             let index = log.iter().position(|(_, b)| *b == body).unwrap();
             // In order within a connection.
-            assert!(last.is_none_or(|last| index > last), "round {round}");
-            last = Some(index);
-            seen.push(index);
+            assert!(
+                sent.last().is_none_or(|&last| index > last),
+                "round {round}"
+            );
+            sent.push(index);
             ids.push(publish.packet_id.expect("QoS 1"));
         }
-        let acknowledged = rng.below(ids.len() + 1);
+        let acknowledged = if round == 999 {
+            ids.len()
+        } else {
+            rng.below(ids.len() + 1)
+        };
         for &packet_id in &ids[..acknowledged] {
             h.send(&Packet::Puback { packet_id });
         }
+        seen.extend_from_slice(&sent[..acknowledged]);
         match rng.below(3) {
             0 => cut_off(&mut h),
             1 => {
@@ -932,8 +941,8 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
         }
         assert!(h.carrier.is_done(), "round {round}");
     }
-    // Nothing was skipped: each item the client was sent is either one it
-    // had been sent before or the next one after all of those.
+    // Nothing was skipped: each item the client handled is either one it
+    // had handled before or the next one after all of those.
     let mut next = 0;
     for &index in &seen {
         assert!(index <= next, "item {index} came before item {next}");
