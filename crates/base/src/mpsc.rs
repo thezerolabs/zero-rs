@@ -212,6 +212,17 @@ impl<T> Sender<T> {
         (head, tail)
     }
 
+    /// The two positions as `len` read them before it read the receiver's
+    /// first: the producers' and then the receiver's, neither ordered
+    /// against the other. Kept for a model that shows a pop between the two
+    /// reads putting the receiver's position past the producers'.
+    #[cfg(all(test, loom))]
+    pub(crate) fn positions_read_producers_first(&self) -> (u64, u64) {
+        let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
+        let head = self.queue.head.load(Ordering::Relaxed);
+        (head, tail)
+    }
+
     /// Whether the receiver has closed the queue. A closed queue takes no
     /// more values.
     pub fn is_closed(&self) -> bool {

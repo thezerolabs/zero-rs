@@ -49,13 +49,36 @@ fn counted(n: usize) -> Arc<usize> {
 
 // ---- the queue of many producers
 
+/// One below 2^32: the positions of a queue started there cross 2^32 with
+/// its second value, where positions of 32 bits would wrap.
+const BELOW_2_TO_THE_32: u64 = (1 << 32) - 1;
+
+/// A queue of many producers whose positions start at `start`. At 0 it is
+/// the queue that `mpsc::channel` makes, through that function.
+fn queue_from<T>(capacity: usize, start: u64) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
+    if start == 0 {
+        mpsc::channel(capacity)
+    } else {
+        mpsc::channel_starting_at(capacity, start)
+    }
+}
+
 #[test]
 fn what_the_queue_takes_from_two_producers_arrives_once_and_in_the_order_of_each() {
-    check(|| {
+    two_producers(0);
+}
+
+#[test]
+fn what_the_queue_takes_from_two_producers_across_2_to_the_32_arrives_once_and_in_order() {
+    two_producers(BELOW_2_TO_THE_32);
+}
+
+fn two_producers(start: u64) {
+    check(move || {
         // Two slots for four values, so that a producer can find the queue
         // full and a slot can be used a second time. Nobody tries again in a
         // loop: a model has to end whatever order its threads run in.
-        let (tx, mut rx) = mpsc::channel(2);
+        let (tx, mut rx) = queue_from(2, start);
         let producers: Vec<_> = (0..2)
             .map(|producer| {
                 let tx = tx.clone();
@@ -118,8 +141,17 @@ fn a_queue_dropped_with_values_in_it_drops_them() {
 
 #[test]
 fn a_close_hands_over_every_value_that_was_taken_and_no_other() {
-    check(|| {
-        let (tx, mut rx) = mpsc::channel(2);
+    a_close_beside_a_producer(0);
+}
+
+#[test]
+fn a_close_across_2_to_the_32_hands_over_every_value_that_was_taken_and_no_other() {
+    a_close_beside_a_producer(BELOW_2_TO_THE_32);
+}
+
+fn a_close_beside_a_producer(start: u64) {
+    check(move || {
+        let (tx, mut rx) = queue_from(2, start);
         let accepted = Arc::new(AtomicUsize::new(0));
         let producer = {
             let accepted = accepted.clone();
@@ -189,6 +221,16 @@ fn the_positions_read_beside_a_push_and_a_pop(read: fn(&mpsc::Sender<usize>) -> 
 #[test]
 fn len_never_reads_the_receiver_ahead_of_the_producers_and_is_exact_once_they_are_joined() {
     the_positions_read_beside_a_push_and_a_pop(mpsc::Sender::positions);
+}
+
+/// The same with the reads `len` made before it read the receiver's
+/// position first: a push and a pop between the producers' position and
+/// the receiver's put the receiver's past it. This is what shows that the
+/// model above can fail.
+#[test]
+#[should_panic(expected = "is past the producers' position read")]
+fn with_the_producers_position_read_first_the_receivers_can_be_read_past_it() {
+    the_positions_read_beside_a_push_and_a_pop(mpsc::Sender::positions_read_producers_first);
 }
 
 // ---- the queue of many producers, with a consumer that sleeps
