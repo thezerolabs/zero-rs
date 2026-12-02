@@ -21,6 +21,9 @@ zr-gateway.workspace = true
 zr-transport.workspace = true
 zr-h3.workspace = true
 
+[dev-dependencies]
+rcgen.workspace = true
+
 [[bin]]
 name = "zr-bench"
 path = "src/bin/zr-bench.rs"

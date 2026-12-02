@@ -11,6 +11,11 @@
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
+//! zr-bench node --id N --peers ADDR,ADDR,ADDR [--listen ADDR] [--partitions 4]
+//!          [--edges 1] [--new-group on|off] [--wait-for-peers on|off]
+//!          [--stop-after SECONDS]
+//!          [--tls-names NAME,NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
+//!          [--dir PATH] [the options after --dir above] [--config FILE]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -92,6 +97,35 @@
 //! logs in `PATH/node<n>`, have the message on disk. It ends with the one
 //! line that every driver of the shape prints (DX10010).
 //!
+//! `node` is run only when it is asked for, and reads options of its own.
+//! It is one node of a group whose replicas are separate processes, on one
+//! machine or on several: what `cluster` starts three of in this process.
+//! An operator starts each node, with its number in the group as `--id`
+//! and the same `--peers` for all: the addresses at which the nodes listen
+//! for each other, in the order of their numbers, whose count is the size
+//! of the group. The links between them are plain TCP, or, with the four
+//! options of TLS, TLS that proves both ends: the name of every replica,
+//! the group's certificate authority, and the node's own certificate and
+//! key, as PEM files. With `--listen` the node takes the native protocol
+//! there, for callers on another machine. It keeps its partitions in
+//! memory, or under `--dir`, where a directory a node left is taken up
+//! where that node ended. `--new-group off` is for a node started with an
+//! empty directory beside others that hold a group, which must learn the
+//! group's state from them (DX24004). `--config` names a file that gives
+//! the options the command line leaves out, one to a line, its name and
+//! then its value.
+//!
+//! A node listens for its peers at once, and starts its replicas only when
+//! every other node listens too, so that the group forms as the group of
+//! `cluster` does, all its nodes together, however far apart they were
+//! started (DX24005). `--wait-for-peers off` starts them at once, for a
+//! group that is to run without one of its nodes.
+//!
+//! A node opens no port that takes an order about the benchmark (DX24002).
+//! It runs until it is killed, or for `--stop-after` seconds from when it
+//! was started, and only then says what its storage and its links did
+//! (DX24003).
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -103,9 +137,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zero_rs_bench::compare::{self, Level, Shape};
+use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, Options, REPLICAS, closed_loop, group_loop,
     h3, network, open_loop,
@@ -150,6 +185,10 @@ fn main() {
     let args = Args::parse();
     if args.words.first().is_some_and(|what| what == "compare") {
         run_compare(&args);
+        return;
+    }
+    if args.words.first().is_some_and(|what| what == "node") {
+        run_node(args);
         return;
     }
     let options = Options::from_args(&args);
@@ -453,6 +492,77 @@ fn cluster(args: &Args, options: &Options) {
     );
     drop(subscribers);
     group.shutdown();
+}
+
+/// Runs one node of a group whose replicas are separate processes, until
+/// it is killed or its set time is over.
+fn run_node(args: Args) {
+    let args = match args.get("config") {
+        Some(path) => {
+            let file =
+                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("--config {path}: {e}"));
+            args.under(&file)
+        }
+        None => args,
+    };
+    let known: Vec<&str> = NODE_OPTIONS
+        .iter()
+        .chain(["dir"].iter())
+        .chain(STORAGE_OPTIONS)
+        .copied()
+        .collect();
+    args.only(&known);
+    let options = NodeOptions::from_args(&args);
+    let me = options.id;
+    let (dir, storage) = match args.get("dir") {
+        Some(path) => {
+            let written = std_options(&args);
+            let dir = StdDir::open(path, written).expect("the directory did not open");
+            (Some(dir), describe(path, &written))
+        }
+        None => {
+            for option in STORAGE_OPTIONS {
+                assert!(
+                    args.get(option).is_none(),
+                    "--{option}: says how the log under --dir is written, and there is no --dir"
+                );
+            }
+            (None, "memory".to_string())
+        }
+    };
+    let started = Instant::now();
+    let links = NodeLinks::bind(&options).unwrap_or_else(|e| panic!("{e}"));
+    println!(
+        "zero-rs {}: node {me} of a group of {} in separate processes, {} partitions, storage {storage}, {} links at {}",
+        env!("CARGO_PKG_VERSION"),
+        options.peers.len(),
+        options.partitions,
+        options.links(),
+        links.at()
+    );
+    if options.wait_for_peers {
+        let until = options.stop_after.map(|time| started + time);
+        wait_for_peers(&options, until).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let node = Node::start(&options, links, dir.clone()).unwrap_or_else(|e| panic!("{e}"));
+    if let Some(at) = node.clients_at() {
+        println!("node {me}: takes the native protocol at {at}");
+    }
+    match options.stop_after {
+        Some(time) => std::thread::sleep(time.saturating_sub(started.elapsed())),
+        None => loop {
+            std::thread::park();
+        },
+    }
+    if let Some(dir) = &dir {
+        print_storage(&format!("storage of node {me}"), dir);
+    }
+    let s = node.link_stats();
+    println!(
+        "links of node {me}: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
+        s.sent, s.received, s.dropped, s.connects, s.refused
+    );
+    node.shutdown();
 }
 
 /// Runs the zero-rs driver of the load shape that `bench/compare/README.md`

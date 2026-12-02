@@ -16,6 +16,9 @@
 //!   nodes on this machine, whose replicas talk over TCP on the loopback
 //!   interface ([`LocalGroup`], [`group_loop`]).
 //!
+//! A group whose replicas are separate processes, on one machine or on
+//! several, is made of [`node`]s that an operator starts.
+//!
 //! Beside these, [`compare`] is the zero-rs driver of one load shape that
 //! is written out for any system, so that their figures can be set side by
 //! side.
@@ -40,6 +43,7 @@ mod cluster;
 pub mod compare;
 mod h3;
 mod load;
+pub mod node;
 mod options;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -829,6 +833,32 @@ impl Args {
         Args { pairs, words }
     }
 
+    /// The same arguments over those of a config file, whose text is
+    /// `file`: an option the command line gives is taken from the command
+    /// line, and any other from the file.
+    ///
+    /// The file has one option to a line, its name and then its value, as
+    /// `partitions 4` or `--partitions 4`. An empty line and a line that
+    /// starts with `#` say nothing.
+    pub fn under(self, file: &str) -> Args {
+        let mut pairs = Vec::new();
+        for line in file.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (name, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            let name = name.strip_prefix("--").unwrap_or(name);
+            pairs.push((name.to_string(), value.trim().to_string()));
+        }
+        // The last of an option's values is the one read.
+        pairs.extend(self.pairs);
+        Args {
+            pairs,
+            words: self.words,
+        }
+    }
+
     /// The value of `--name`, if given.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.pairs
@@ -917,6 +947,23 @@ mod tests {
         assert!(args.switch("uring", true));
         assert!(!args.switch("shared-flush", false));
         assert_eq!(args.num("depth", 64), 8);
+    }
+
+    #[test]
+    fn a_config_file_gives_the_options_that_the_command_line_leaves_out() {
+        let file =
+            "# the group\npeers a:1,b:1,c:1\n\n--partitions 2\n  dir  /var/lib/bench  \nid 0\n";
+        let args = args(&["node", "--id", "2", "--sync", "os"]).under(file);
+        assert_eq!(args.words, ["node"]);
+        assert_eq!(args.get("peers"), Some("a:1,b:1,c:1"));
+        assert_eq!(args.num("partitions", 4), 2);
+        assert_eq!(args.get("dir"), Some("/var/lib/bench"));
+        assert_eq!(args.get("sync"), Some("os"));
+        // The command line's own comes first.
+        assert_eq!(args.num("id", 9), 2);
+        assert_eq!(args.get("listen"), None);
+        // An option the file has is known or refused as any other.
+        args.only(&["peers", "partitions", "dir", "id", "sync"]);
     }
 
     #[test]
