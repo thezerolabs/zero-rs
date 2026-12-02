@@ -307,10 +307,13 @@ struct Probe {
     /// below the commit point, and that chain hash.
     to: u64,
     to_hash: u64,
-    /// Where the peer asked says its log starts, inside the run, and its
-    /// chain hash there: the headers are taken from there on, and that
-    /// chain hash is used only with them (DX15137).
-    start: Option<(u64, u64)>,
+    /// Where the peer asked says its log starts, inside this run or a
+    /// higher one, and its chain hash there; then the first end at or after
+    /// it whose chain hash is known, in the run that holds it, and that
+    /// chain hash. The headers are taken from the start on, up to that end
+    /// in place of `to`, and the start's chain hash is used only with them
+    /// (DX15137).
+    start: Option<(u64, u64, u64, u64)>,
     /// The headers taken so far, in order, linking from `start`, or from
     /// `from` without it.
     headers: Vec<BatchHeader>,
@@ -322,11 +325,18 @@ impl Probe {
     /// Where the headers taken so far end, and the chain hash there: the
     /// position the next answer must start from.
     fn shown(&self) -> (u64, u64) {
+        let start = self
+            .start
+            .map_or((self.from, self.from_hash), |(at, hash, ..)| (at, hash));
         self.headers
             .last()
-            .map_or(self.start.unwrap_or((self.from, self.from_hash)), |h| {
-                (h.last().0, h.hash())
-            })
+            .map_or(start, |h| (h.last().0, h.hash()))
+    }
+
+    /// Where the headers must end, and the chain hash they must end with.
+    fn end(&self) -> (u64, u64) {
+        self.start
+            .map_or((self.to, self.to_hash), |(.., to, hash)| (to, hash))
     }
 }
 
@@ -3291,10 +3301,11 @@ impl Replica {
 
     /// A peer's answer to a probe that says its log starts after the
     /// position asked from, because it released past it. Where its log
-    /// starts inside the run, a batch ends there; that is taken only if the
+    /// starts inside the run, or inside a higher run whose snapshot there
+    /// this log would refuse, a batch ends there; that is taken only if the
     /// peer's headers from there link its chain hash there to the one known
-    /// at the probe's end, so they are asked for, and the probe goes on
-    /// from there with this peer (DX15137).
+    /// at the first end after it in that run, so they are asked for, and
+    /// the probe goes on from there with this peer (DX15137).
     fn on_probe_start(
         &mut self,
         now: Nanos,
@@ -3303,16 +3314,38 @@ impl Replica {
         base_hash: u64,
         out: &mut Vec<Output>,
     ) {
+        let Some(p) = self.probe.as_ref() else {
+            return;
+        };
+        if from != p.peer || base <= p.from {
+            return;
+        }
+        let Some((to, to_hash)) = self.run_end_past(base) else {
+            return;
+        };
         let Some(p) = self.probe.as_mut() else {
             return;
         };
-        if from != p.peer || base <= p.from || base >= p.to {
-            return;
-        }
-        p.start = Some((base, base_hash));
+        p.start = Some((base, base_hash, to, to_hash));
         p.headers.clear();
         p.asked = now;
         self.send(from, Body::HeadersRequest { after: base }, out);
+    }
+
+    /// Where `at` lies inside a faulty run without headers at or below the
+    /// commit point, and no batch of it ends at `at` with a known chain
+    /// hash: the first end at or after `at` in that run whose chain hash is
+    /// known, and that chain hash. `None` otherwise.
+    fn run_end_past(&self, at: u64) -> Option<(u64, u64)> {
+        let i = self.log.index_holding(at)?;
+        let e = self.log.get(i);
+        if e.header.is_some() || e.intact || (e.last == at && e.hash.is_some()) {
+            return None;
+        }
+        self.log.entries()[i..]
+            .iter()
+            .take_while(|e| e.header.is_none() && !e.intact && e.last <= self.commit)
+            .find_map(|e| e.hash.map(|h| (e.last, h)))
     }
 
     /// A peer's answer to a probe. Headers that follow on from what was
@@ -3336,6 +3369,7 @@ impl Replica {
         if from != p.peer || after != shown || after_hash != shown_hash {
             return;
         }
+        let (to, to_hash) = p.end();
         let taken = p.headers.len();
         for h in headers {
             if h.first.0 != shown + 1 || h.parent != shown_hash {
@@ -3344,17 +3378,17 @@ impl Replica {
             shown = h.last().0;
             shown_hash = h.hash();
             p.headers.push(h);
-            if shown >= p.to {
+            if shown >= to {
                 break;
             }
         }
-        if shown >= p.to {
-            if shown == p.to && shown_hash == p.to_hash {
+        if shown >= to {
+            if shown == to && shown_hash == to_hash {
                 let proved = std::mem::take(&mut p.headers);
                 let start = p.start;
                 self.probe = None;
                 self.counters.probed += 1;
-                if let Some((at, hash)) = start {
+                if let Some((at, hash, ..)) = start {
                     self.cut_at(at, hash);
                 }
                 self.take_run_headers(proved);
