@@ -125,6 +125,10 @@ pub struct LinkConfig {
     /// as they come. A connection that is not set up within two seconds is
     /// closed and gives its slot back: over plain TCP, where there is no
     /// setup, one that has not brought its first whole message by then.
+    /// It must be more than
+    /// [`max_unproven_per_address`](Self::max_unproven_per_address), so that
+    /// one address cannot hold every slot: [`TcpLinks::new`] refuses links
+    /// whose settings let it, with an error that names both.
     pub max_inbound: usize,
     /// The longest pause before a peer that could not be reached is tried
     /// again.
@@ -142,10 +146,11 @@ pub struct LinkConfig {
     /// connection arrives unproven, so these slots let no new connection
     /// in: they only bound how many unproven connections are read at once,
     /// and connections from several addresses can still fill the rest.
-    /// Fewer are kept where `max_inbound` would otherwise leave the unproven
-    /// connections less room than one address may hold, so that a node with
-    /// few slots still takes its peers; the guard against one address then
-    /// no longer holds.
+    /// The kept slots give way first: fewer are kept where `max_inbound`
+    /// would otherwise leave the unproven connections less room than twice
+    /// what one address may hold, and none where it has fewer slots than
+    /// that, so that one address never holds all the room there is for
+    /// unproven connections.
     pub reserved_for_proven: usize,
 }
 
@@ -163,16 +168,44 @@ impl Default for LinkConfig {
 }
 
 impl LinkConfig {
+    /// How many connections not yet proven one address may hold:
+    /// `max_unproven_per_address`, with 0 taken as 1.
+    fn per_address(&self) -> usize {
+        self.max_unproven_per_address.max(1)
+    }
+
+    /// How many slots are kept from the connections not yet proven:
+    /// `reserved_for_proven`, as many of them as leave those connections
+    /// room for two addresses' worth, and none where `max_inbound` is less.
+    fn kept(&self) -> usize {
+        let two_addresses = self.per_address().saturating_mul(2);
+        self.reserved_for_proven
+            .min(self.max_inbound.saturating_sub(two_addresses))
+    }
+
     /// How many connections that have not proved which replica they are
-    /// may be read at once: `max_inbound` less the slots kept for those
-    /// that have, as many of them as leave room for what one address may
-    /// hold.
+    /// may be read at once: `max_inbound` less the kept slots. Once
+    /// [`check`](Self::check) has passed, it is always more than one
+    /// address may hold.
     fn unproven_room(&self) -> usize {
-        let per_address = self.max_unproven_per_address.max(1);
-        let kept = self
-            .reserved_for_proven
-            .min(self.max_inbound.saturating_sub(per_address));
-        self.max_inbound - kept
+        self.max_inbound - self.kept()
+    }
+
+    /// Refuses settings under which one address could hold all the room
+    /// there is for connections not yet proven: `max_inbound` no more than
+    /// `max_unproven_per_address`. The error names both.
+    fn check(&self) -> io::Result<()> {
+        if self.max_inbound <= self.per_address() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "max_inbound ({}) must be more than max_unproven_per_address ({}, where 0 \
+                     counts as 1), or one address could hold every slot of the links",
+                    self.max_inbound, self.max_unproven_per_address
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -280,8 +313,7 @@ impl Held {
     /// Takes a connection from `from`, not yet proven, if there is room for
     /// it.
     fn take(&mut self, from: IpAddr, cfg: &LinkConfig) -> Result<(), Crowded> {
-        let per_address = cfg.max_unproven_per_address.max(1);
-        if self.by_address.get(&from).copied().unwrap_or(0) >= per_address {
+        if self.by_address.get(&from).copied().unwrap_or(0) >= cfg.per_address() {
             return Err(Crowded::Address);
         }
         if self.all >= cfg.max_inbound || self.unproven >= cfg.unproven_room() {
@@ -433,6 +465,7 @@ impl TcpLinks {
                 "more peers than there are replica numbers",
             ));
         }
+        cfg.check()?;
         let local = listener.local_addr()?;
         let mut queues = Vec::with_capacity(peers.len());
         let mut receivers = Vec::with_capacity(peers.len());
@@ -1006,8 +1039,9 @@ mod tests {
             (usual.max_unproven_per_address, usual.unproven_room()),
             (8, 48)
         );
-        // With fewer slots than one address may hold and the kept ones
-        // together, fewer are kept: with two slots, none.
+        // With fewer slots than two addresses may hold and the kept ones
+        // together, fewer are kept: with two slots, none (and links with
+        // so few are not made, as the next test shows).
         let few = LinkConfig {
             max_inbound: 2,
             ..LinkConfig::default()
@@ -1017,7 +1051,7 @@ mod tests {
             max_inbound: 20,
             ..LinkConfig::default()
         };
-        assert_eq!(some.unproven_room(), 8);
+        assert_eq!(some.unproven_room(), 16);
         // No limit per address is one connection.
         let one = LinkConfig {
             max_unproven_per_address: 0,
