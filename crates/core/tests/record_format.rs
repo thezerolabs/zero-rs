@@ -197,3 +197,21 @@ fn a_fact_count_or_length_in_any_form_but_the_four_bytes_the_writer_writes_is_re
         assert!(RecordView::parse(&bytes).is_err(), "{what} parses");
     }
 }
+
+/// The most bytes the engine lets a record take with its frame: what four
+/// bytes of seven bits each can count.
+const LARGEST: usize = (1 << 28) - 1;
+
+#[test]
+fn a_fact_too_long_for_its_length_is_written_without_a_panic_and_never_read() {
+    // This test holds a record of 256 MiB.
+    let mut out = Vec::new();
+    let mut writer = RecordWriter::begin(&mut out, Timestamp(1), None, None, b"k", b"");
+    writer.fact(|b| b.resize(b.len() + (1 << 28), 0xab));
+    assert_eq!(writer.finish(), 1);
+    assert!(out.len() > LARGEST, "the record is longer than any record");
+    assert!(
+        RecordView::parse(&out).is_err(),
+        "a record whose fact length could not be written parses"
+    );
+}
