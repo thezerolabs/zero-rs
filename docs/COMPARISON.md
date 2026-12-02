@@ -210,8 +210,10 @@ run's `T`, after its warm-up.
 
 ## What each acknowledgement promises
 
-In each system's own terms, as its driver's README gives it with the page of
-the system's documentation it follows.
+In each system's own terms, as its driver's README gives it. The READMEs
+were written from memory of each system's documentation and do not yet
+cite its pages; the page and version behind each setting are to be cited
+before any figure is published.
 
 | System | Level | The acknowledgement |
 |---|---|---|
