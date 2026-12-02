@@ -35,14 +35,17 @@
 //! group is then read on, unproven, for as long as it lasts. One address
 //! holds at most [`LinkConfig::max_unproven_per_address`] unproven
 //! connections in the room there is for them, so connections that say
-//! nothing, from one address, cannot keep the group's replicas out. That
-//! room is [`LinkConfig::max_inbound`] less the
+//! nothing, from one address, cannot keep out the replicas at other
+//! addresses. That room is [`LinkConfig::max_inbound`] less the
 //! [`LinkConfig::reserved_for_proven`] slots kept for the addresses the
 //! group's replicas listen at: when the room is full, or a replica's address
 //! holds as many there as it may, a connection from that address takes a
 //! kept slot, up to as many at once as there are replicas at that address.
 //! So connections from several other addresses cannot keep out a replica
-//! that dials from the address it listens at. That is a mitigation, not a
+//! that dials from the address it listens at, while a kept slot is left for
+//! it: fewer are kept where `max_inbound` is small (see
+//! [`LinkConfig::reserved_for_proven`]), and the proven connections of the
+//! group hold slots of `max_inbound` too. That is a mitigation, not a
 //! proof: an address proves nothing of who sends from it, whoever can send
 //! from a replica's address shares its kept slots, and a replica that dials
 //! from another address than the one it listens at, as from a host with
