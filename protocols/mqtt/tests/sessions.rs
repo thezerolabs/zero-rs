@@ -6,12 +6,12 @@
 mod support;
 
 use support::{
-    Harness, LASTING, PASSING, Rng, Tail, accepted, connect, publish, publish_parts, publish1,
-    refusal, refused, suback, subscribe, subscribed, text, unsubscribe,
+    Harness, LASTING, PASSING, Rng, SECOND, Tail, accepted, connect, publish, publish_parts,
+    publish1, refusal, refused, suback, subscribe, subscribed, text, unsubscribe,
 };
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
-use zero_rs_mqtt::{MqttConfig, Sessions};
-use zr_core::{Lsn, Position, RefusalCode};
+use zero_rs_mqtt::{CONNECT_NAME, MqttConfig, Sessions};
+use zr_core::{Lsn, Nanos, Position, RefusalCode};
 use zr_gateway::{Budget, Carrier, Connection, Kind, Message, Reply, StreamId};
 
 /// A position in the log of partition 3.
@@ -39,6 +39,22 @@ fn clean(id: &str) -> Connect {
     }
 }
 
+/// `connect`, sent with `password`.
+fn with_password(connect: Connect, password: &str) -> Connect {
+    Connect {
+        password: Some(text(password)),
+        ..connect
+    }
+}
+
+/// The CONNACK that turns a client away with `code`.
+fn turned_away(code: ReturnCode) -> Packet {
+    Packet::Connack(Connack {
+        session_present: false,
+        code,
+    })
+}
+
 /// The CONNACK that accepts a connection, saying whether a session was
 /// present.
 fn connack(session_present: bool) -> Packet {
@@ -53,6 +69,23 @@ fn connack(session_present: bool) -> Packet {
 /// was answered with.
 fn join(config: &MqttConfig, connect: Connect) -> (Harness, Packet) {
     let mut h = Harness::new(config.clone());
+    h.send(&Packet::Connect(connect));
+    let mut packets = h.packets();
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    (h, packets.remove(0))
+}
+
+/// As [`join`], on a connection whose clock reads `now`, of a server whose
+/// memory budget is `budget`.
+fn join_at(
+    config: &MqttConfig,
+    connect: Connect,
+    now: Nanos,
+    budget: &Budget,
+) -> (Harness, Packet) {
+    let mut h = Harness::new(config.clone());
+    h.now = now;
+    h.gateway.budget = budget.clone();
     h.send(&Packet::Connect(connect));
     let mut packets = h.packets();
     assert_eq!(packets.len(), 1, "{packets:?}");
@@ -925,6 +958,214 @@ fn a_subscription_the_session_has_no_room_for_fails() {
     let (mut h, answer) = join(&config, keeping("k"));
     assert_eq!(answer, connack(true));
     assert_eq!(h.gateway.take()[0].after, Some(at(12)));
+}
+
+// What a kept session holds, and whose it is.
+
+#[test]
+fn a_kept_session_is_counted_against_the_memory_budget_from_the_moment_it_is_kept() {
+    let config = MqttConfig::default();
+    let budget = Budget::new(1 << 20);
+    let (mut h, answer) = join_at(&config, keeping("k"), 0, &budget);
+    assert_eq!(answer, connack(false));
+    cut_off(&mut h);
+    drop(h);
+    // Its connection is gone, and it has no subscription: what it holds is
+    // counted all the same.
+    assert!(budget.used() > 0);
+    // A clean session for the same client ends it, and gives that back.
+    let (mut h, answer) = join_at(&config, clean("k"), 0, &budget);
+    assert_eq!(answer, connack(false));
+    cut_off(&mut h);
+    drop(h);
+    assert_eq!(budget.used(), 0);
+
+    // With no room for it, the client is told the server is unavailable,
+    // and nothing is kept; a connection that keeps nothing still fits.
+    let budget = Budget::new(100);
+    let (h, answer) = join_at(&config, keeping("k"), 0, &budget);
+    assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable));
+    assert!(h.carrier.is_done());
+    assert_eq!(config.sessions.kept(), 0);
+    let (_h, answer) = join_at(&config, clean("k"), 0, &budget);
+    assert_eq!(answer, connack(false));
+}
+
+#[test]
+fn a_kept_session_has_a_client_identifier_of_at_most_128_bytes() {
+    let config = MqttConfig::default();
+    // MQTT 3.1.1 obliges a server to take 1 to 23 bytes.
+    let (_h, answer) = join(&config, keeping(&"i".repeat(23)));
+    assert_eq!(answer, connack(false));
+    let (_h, answer) = join(&config, keeping(&"j".repeat(128)));
+    assert_eq!(answer, connack(false));
+    assert_eq!(config.sessions.kept(), 2);
+    let (h, answer) = join(&config, keeping(&"k".repeat(129)));
+    assert_eq!(answer, turned_away(ReturnCode::IdentifierRejected));
+    assert!(h.carrier.is_done());
+    assert_eq!(config.sessions.kept(), 2);
+    // One that lasts as long as its connection is not kept, and may be
+    // longer.
+    let (_h, answer) = join(&config, clean(&"m".repeat(1_000)));
+    assert_eq!(answer, connack(false));
+}
+
+#[test]
+fn a_flood_of_kept_sessions_from_one_client_ends_no_session_of_another() {
+    let config = MqttConfig {
+        sessions: Sessions::new(4),
+        ..MqttConfig::default()
+    };
+    // A subscriber keeps its session, and goes away with a push it has not
+    // acknowledged.
+    let victim = with_password(keeping("v"), "victim's");
+    let (mut v, _) = join(&config, victim.clone());
+    v.send(&subscribe(1, &[("t/room", 1)]));
+    let request = v.gateway.take()[0].request;
+    v.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(v.packets(), [suback(1, &[1])]);
+    v.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(v.packets(), [publish1("t/room", 1, "x")]);
+    cut_off(&mut v);
+    // Another connects and goes, with a new identifier each time, more
+    // often than the table has room for. Once it is full, it is told the
+    // server is unavailable.
+    for n in 0..12 {
+        let flood = with_password(keeping(&format!("f{n}")), "flood's");
+        let (_f, answer) = join(&config, flood);
+        let expected = if n < 3 {
+            connack(false)
+        } else {
+            turned_away(ReturnCode::ServerUnavailable)
+        };
+        assert_eq!(answer, expected, "{n}");
+    }
+    // The subscriber's session is still there, and the push it did not
+    // acknowledge is pushed again.
+    let (mut v, answer) = join(&config, victim);
+    assert_eq!(answer, connack(true));
+    assert_eq!(v.gateway.take()[0].after, Some(at(10)));
+}
+
+#[test]
+fn without_credentials_a_flood_of_kept_sessions_ends_no_session() {
+    // With no password, every client is the same caller, whose share of
+    // the table is 1,024 sessions.
+    let config = MqttConfig::default();
+    let (mut v, request) = subscribed_at(&config, "v", "room", 10);
+    v.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(v.packets(), [publish1("t/room", 1, "x")]);
+    cut_off(&mut v);
+    for n in 1..1_024 {
+        let (_f, answer) = join(&config, keeping(&format!("f{n}")));
+        assert_eq!(answer, connack(false), "{n}");
+    }
+    for n in 1_024..1_040 {
+        let (_f, answer) = join(&config, keeping(&format!("f{n}")));
+        assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable), "{n}");
+    }
+    assert_eq!(config.sessions.kept(), 1_024);
+    let (mut v, answer) = join(&config, keeping("v"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(v.gateway.take()[0].after, Some(at(10)));
+}
+
+#[test]
+fn a_client_the_gateway_refuses_keeps_no_session_and_ends_none() {
+    let config = MqttConfig::default();
+    let refused_connack = turned_away(ReturnCode::BadUserNameOrPassword);
+    let mut h = Harness::new(config.clone());
+    h.gateway
+        .judging
+        .push_back(refusal(RefusalCode::Unauthorized));
+    h.send(&Packet::Connect(keeping("k")));
+    assert_eq!(h.packets(), [refused_connack.clone()]);
+    assert_eq!(config.sessions.kept(), 0);
+
+    // One the gateway accepts was judged, with its password, before its
+    // session was kept.
+    let (mut held, request) = subscribed_at(&config, "k", "room", 10);
+    assert_eq!(config.sessions.kept(), 1);
+    // A refused client that names the session neither takes over the
+    // connection that holds it nor ends it.
+    for connect in [keeping("k"), clean("k")] {
+        let mut h = Harness::new(config.clone());
+        h.gateway
+            .judging
+            .push_back(refusal(RefusalCode::Unauthorized));
+        h.send(&Packet::Connect(connect));
+        assert_eq!(h.packets(), [refused_connack.clone()]);
+    }
+    held.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(held.packets(), [publish1("t/room", 1, "x")]);
+    held.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut held);
+    // Nor ends it once no connection holds it.
+    let mut h = Harness::new(config.clone());
+    h.gateway
+        .judging
+        .push_back(refusal(RefusalCode::Unauthorized));
+    h.send(&Packet::Connect(clean("k")));
+    assert_eq!(h.packets(), [refused_connack]);
+    let (mut h, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+    assert_eq!(h.gateway.judged.len(), 1);
+    assert_eq!(h.gateway.judged[0].name, CONNECT_NAME.as_bytes());
+}
+
+#[test]
+fn two_callers_with_one_client_identifier_have_sessions_of_their_own() {
+    let config = MqttConfig::default();
+    let as_x = |connect| with_password(connect, "x's");
+    let as_y = |connect| with_password(connect, "y's");
+    let (mut x, _) = join(&config, as_x(keeping("k")));
+    x.send(&subscribe(1, &[("t/room", 1)]));
+    let request = x.gateway.take()[0].request;
+    x.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(x.packets(), [suback(1, &[1])]);
+    // Another caller with the same identifier finds no session, and takes
+    // nothing over.
+    let (mut y, answer) = join(&config, as_y(keeping("k")));
+    assert_eq!(answer, connack(false));
+    assert!(y.gateway.take().is_empty());
+    y.send(&Packet::Disconnect);
+    let (mut y, answer) = join(&config, as_y(clean("k")));
+    assert_eq!(answer, connack(false));
+    y.send(&Packet::Disconnect);
+    x.deliver(request, pushed("room", 11, "x"));
+    assert_eq!(x.packets(), [publish1("t/room", 1, "x")]);
+    x.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut x);
+    // Each finds its own when it comes back.
+    let (mut y, answer) = join(&config, as_y(keeping("k")));
+    assert_eq!(answer, connack(false));
+    assert!(y.gateway.take().is_empty());
+    let (mut x, answer) = join(&config, as_x(keeping("k")));
+    assert_eq!(answer, connack(true));
+    assert_eq!(x.gateway.take()[0].after, Some(at(11)));
+}
+
+#[test]
+fn a_session_no_connection_holds_for_a_day_is_ended() {
+    const DAY: Nanos = 24 * 60 * 60 * SECOND;
+    let config = MqttConfig::default();
+    let budget = Budget::new(1 << 20);
+    let (mut h, _) = join_at(&config, keeping("k"), 0, &budget);
+    cut_off(&mut h);
+    drop(h);
+    let (mut h, answer) = join_at(&config, keeping("k"), DAY - 1, &budget);
+    assert_eq!(answer, connack(true));
+    cut_off(&mut h);
+    drop(h);
+    // A day after it was let go of, it is ended when the next client
+    // connects, and what it held is given back.
+    let (h, _) = join_at(&config, clean("other"), 2 * DAY - 1, &budget);
+    assert_eq!(config.sessions.kept(), 0);
+    drop(h);
+    assert_eq!(budget.used(), 0);
+    let (_h, answer) = join_at(&config, keeping("k"), 2 * DAY - 1, &budget);
+    assert_eq!(answer, connack(false));
 }
 
 // No gaps.

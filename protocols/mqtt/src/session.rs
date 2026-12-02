@@ -385,3 +385,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_password_is_held_in_the_table() {
+        let password = b"correct horse battery staple";
+        let sessions = Sessions::default();
+        let claimed = sessions.claim(password, b"meter-7", true);
+        let claimed = claimed.expect("room for a session");
+        drop(claimed);
+        let table = lock(&sessions.shared.table);
+        assert_eq!(table.entries.len(), 1);
+        for name in table.entries.keys() {
+            assert!(!name.windows(password.len()).any(|w| w == password));
+        }
+    }
+}

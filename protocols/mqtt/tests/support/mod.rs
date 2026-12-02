@@ -3,16 +3,19 @@
 
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
+
 use bytes::Bytes;
 use zero_rs_mqtt::codec::{
     self, Connect, Decoder, Packet, Publish, Suback, Subscribe, SubscribeRequest, Unsubscribe,
 };
 use zero_rs_mqtt::{MqttCarrier, MqttConfig};
-use zr_core::{Lsn, Nanos, Position, Refusal, RefusalCode};
+use zr_core::{BlobRef, Lsn, Nanos, Position, Refusal, RefusalCode, Timestamp};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    Carrier, CloseReason, ConnEvent, Connection, Kind, Message, Outbound, Read, Reply, RequestId,
-    StreamId,
+    Budget, Carrier, CloseReason, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read,
+    Reply, RequestId, StreamId,
 };
 
 /// One second, in nanoseconds.
@@ -32,12 +35,72 @@ pub enum Tail {
     Closed,
 }
 
+/// A gateway that records, as [`Recorder`] does, and judges on its own: a
+/// refusal queued in `judging` is for the next message handed over to be
+/// judged, and one queued in the recorder's `refuse` for the next message
+/// routed.
+#[derive(Default)]
+pub struct Gateway {
+    pub recorder: Recorder,
+    /// Refusals for the messages handed over to be judged, one per call.
+    /// Any other is let through, and recorded in the recorder's `judged`.
+    pub judging: VecDeque<Refusal>,
+}
+
+impl Deref for Gateway {
+    type Target = Recorder;
+
+    fn deref(&self) -> &Recorder {
+        &self.recorder
+    }
+}
+
+impl DerefMut for Gateway {
+    fn deref_mut(&mut self) -> &mut Recorder {
+        &mut self.recorder
+    }
+}
+
+impl Dispatch for Gateway {
+    fn submit(&mut self, message: Message) -> Result<(), Refusal> {
+        self.recorder.submit(message)
+    }
+
+    fn judge(&mut self, message: Message) -> Result<(), Refusal> {
+        if let Some(refusal) = self.judging.pop_front() {
+            return Err(refusal);
+        }
+        self.recorder.judged.push(message);
+        Ok(())
+    }
+
+    fn store_blob(&mut self, ask: Message, data: Bytes) -> Result<(), Refusal> {
+        self.recorder.store_blob(ask, data)
+    }
+
+    fn load_blob(&mut self, ask: Message, blob: BlobRef) -> Result<(), Refusal> {
+        self.recorder.load_blob(ask, blob)
+    }
+
+    fn drop_subscription(&mut self, request: RequestId) {
+        self.recorder.drop_subscription(request);
+    }
+
+    fn wall(&self) -> Timestamp {
+        self.recorder.wall()
+    }
+
+    fn budget(&self) -> &Budget {
+        self.recorder.budget()
+    }
+}
+
 /// A carrier, the two ends of its connection and a gateway that records.
 pub struct Harness {
     pub carrier: MqttCarrier,
     pub client: MemConn,
     pub server: MemConn,
-    pub gateway: Recorder,
+    pub gateway: Gateway,
     pub now: Nanos,
     tail: Tail,
     closed: Option<(u64, String)>,
@@ -52,7 +115,7 @@ impl Harness {
             carrier: MqttCarrier::new(config),
             client,
             server,
-            gateway: Recorder::new(),
+            gateway: Gateway::default(),
             now: 0,
             tail: Tail::Open,
             closed: None,

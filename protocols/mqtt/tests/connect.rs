@@ -242,7 +242,7 @@ fn each_refusal_of_a_connect_has_its_return_code() {
         (Unknown, ServerUnavailable),
     ] {
         let mut h = Harness::new(requiring());
-        h.gateway.refuse.push_back(refusal(refused));
+        h.gateway.judging.push_back(refusal(refused));
         h.send(&connect_with(b"s3cret"));
         assert_refused(&mut h, code);
     }
@@ -267,7 +267,7 @@ fn where_no_credential_is_required_a_connect_is_not_judged() {
 fn a_password_the_gateway_finds_too_long_is_refused_at_connect() {
     let mut h = Harness::new(requiring());
     h.gateway.budget = Budget::new(1 << 20);
-    h.gateway.refuse.push_back(refusal(RefusalCode::TooLarge));
+    h.gateway.judging.push_back(refusal(RefusalCode::TooLarge));
     h.send(&connect_with_password(60_000));
     assert_refused(&mut h, ReturnCode::BadUserNameOrPassword);
 }
