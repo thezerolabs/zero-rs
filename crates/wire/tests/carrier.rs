@@ -3962,3 +3962,164 @@ fn with_no_minimum_rate_a_frame_has_no_time_of_its_own() {
     rig.drive();
     assert_eq!(rig.closed(), abandoned("idle timeout"));
 }
+
+/// A frame of type `kind` with `body`, written by hand.
+fn raw_frame(kind: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = header(body.len() as u32 + 1, kind);
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// The code of the refusal that answers `request` among `events`.
+fn refusal_code(events: &[ClientEvent], request: RequestId) -> Option<RefusalCode> {
+    events.iter().find_map(|event| match event {
+        ClientEvent::Outbound(Outbound {
+            request: r,
+            reply: Reply::Refused(refusal),
+        }) if *r == request => Some(refusal.code),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_frame_of_the_class_a_receiver_may_skip_keeps_the_connection() {
+    for kind in [0x80, 0x9c, 0xff] {
+        let mut rig = Rig::open(WireConfig::default());
+        let mut bytes = message_frame(&command(1));
+        bytes.extend_from_slice(&raw_frame(kind, b"what a later version says"));
+        bytes.extend_from_slice(&raw_frame(kind, b""));
+        bytes.extend_from_slice(&message_frame(&command(2)));
+        rig.send(&bytes);
+        assert_eq!(rig.gateway.messages, vec![command(1), command(2)], "{kind}");
+        assert!(rig.read().is_empty(), "{kind}");
+        assert!(rig.carrier.is_open(), "{kind}");
+    }
+}
+
+#[test]
+fn a_message_of_a_kind_the_server_does_not_know_is_refused_alone() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut bytes = Vec::new();
+    // Kind 9, no flags, request 7, then whatever that kind would carry.
+    bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[9, 0, 7, 1, 2, 3]));
+    // A command with a flag that must be understood and is not.
+    bytes.extend_from_slice(&raw_frame(frame::MESSAGE, &[1, 0x04, 8, 0, 0, 0, 0]));
+    bytes.extend_from_slice(&message_frame(&command(9)));
+    rig.send(&bytes);
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 7), Some(RefusalCode::BadMessage));
+    assert_eq!(refusal_code(&events, 8), Some(RefusalCode::BadMessage));
+    assert_eq!(rig.gateway.messages, vec![command(9)]);
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn a_flag_a_receiver_may_skip_is_ignored_with_what_it_brings() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut body = Vec::new();
+    zr_gateway::codec::encode_message(&command(1), &mut body);
+    body[1] |= 0x10;
+    body.extend_from_slice(b"a field of a later version");
+    rig.send(&raw_frame(frame::MESSAGE, &body));
+    assert_eq!(rig.gateway.messages, vec![command(1)]);
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn a_message_of_an_unknown_kind_in_a_batch_is_refused_and_the_rest_taken() {
+    let mut rig = Rig::open(WireConfig::default());
+    let mut first = Vec::new();
+    zr_gateway::codec::encode_message(&command(1), &mut first);
+    let unknown = [9u8, 0, 2, 5, 5];
+    let mut third = Vec::new();
+    zr_gateway::codec::encode_message(&command(3), &mut third);
+    let mut body = vec![3, 0, 0, 0];
+    for entry in [&first[..], &unknown[..], &third[..]] {
+        body.push(entry.len() as u8);
+        body.extend_from_slice(entry);
+    }
+    rig.send(&raw_frame(frame::MESSAGE_BATCH, &body));
+    assert_eq!(rig.gateway.messages, vec![command(1), command(3)]);
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 2), Some(RefusalCode::BadMessage));
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn a_message_one_byte_over_the_frame_limit_is_refused_and_the_others_are_answered() {
+    let config = WireConfig {
+        max_frame: 2000,
+        max_blob_frame: 5000,
+        ..WireConfig::default()
+    };
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&query(1)));
+    let mut message = Message::command(2, "n", "k", Vec::new());
+    let overhead = message_frame(&message).len() - 4;
+    message.payload = Bytes::from(vec![2u8; 2000 - overhead]);
+    let too_large = message_frame(&message);
+    assert_eq!(too_large.len() - 4, 2001);
+    let mut bytes = too_large;
+    frame::put_store_blob(&mut bytes, 3, b"", &[1u8; 5000 - 10], usize::MAX).unwrap();
+    bytes.extend_from_slice(&message_frame(&command(4)));
+    // In pieces, as a large frame arrives.
+    for piece in bytes.chunks(700) {
+        rig.send(piece);
+    }
+    rig.deliver(1, answer(3));
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 2), Some(RefusalCode::TooLarge));
+    assert_eq!(refusal_code(&events, 3), Some(RefusalCode::TooLarge));
+    assert!(events.contains(&reply_event(1, answer(3))));
+    assert_eq!(rig.gateway.messages, vec![query(1), command(4)]);
+    assert!(rig.gateway.stored.is_empty());
+    assert!(rig.carrier.is_open());
+}
+
+#[test]
+fn the_largest_requests_the_default_gateway_limits_allow_fit_the_default_frames() {
+    let gateway = Limits::default();
+    let mut message = Message::command(
+        u64::MAX,
+        "n".repeat(gateway.max_name),
+        vec![b'k'; gateway.max_key],
+        vec![b'p'; gateway.max_payload],
+    )
+    .with_idem(IdemKey(u128::MAX))
+    .with_credential(vec![b'c'; gateway.max_credential]);
+    message.after = Some(position(u64::MAX));
+    let config = WireConfig::default();
+    assert!(
+        message_frame(&message).len() - 4 <= config.max_frame,
+        "a message of {} bytes and a frame limit of {}",
+        message_frame(&message).len() - 4,
+        config.max_frame
+    );
+    let mut blob = Vec::new();
+    let credential = vec![b'c'; gateway.max_credential.min(frame::MAX_BLOB_CREDENTIAL)];
+    frame::put_store_blob(
+        &mut blob,
+        u64::MAX,
+        &credential,
+        &vec![0u8; gateway.max_blob],
+        usize::MAX,
+    )
+    .unwrap();
+    assert!(blob.len() - 4 <= config.max_blob_frame);
+}
+
+#[test]
+fn a_hello_from_the_client_is_answered_with_the_servers_hello() {
+    let mut rig = Rig::open(WireConfig::default());
+    // The hello: its mark, version 2, the two capabilities and the largest
+    // frame the client takes.
+    let mut hello = b"ZRHI".to_vec();
+    hello.push(2);
+    hello.extend_from_slice(&3u32.to_le_bytes());
+    hello.extend_from_slice(&(1u32 << 20).to_le_bytes());
+    rig.send(&ping_frame(&hello));
+    let (bytes, _) = rig.client.read_available(S).unwrap();
+    assert!(bytes.len() > HEADER_LEN + 5, "{bytes:?}");
+    assert_eq!(bytes[4], 8, "the server's hello comes first: {bytes:?}");
+    assert_eq!(bytes[5], 2, "and names version 2");
+}
