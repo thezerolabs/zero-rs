@@ -1164,16 +1164,23 @@ fn a_cluster_takes_no_frame_that_changes_the_view_from_outside_its_members() {
     });
 }
 
-/// A group whose stores report a run of batches without headers as one
-/// batch. One replica, the primary in a third of the seeds, loses the
-/// headers of two or three neighbouring batches, both the header and the
-/// copy its store keeps, and is started again: at the start of its log, in
-/// the middle, before its last batch, or with its last batch. Every batch
-/// of the run is committed and the replica's superblock says so, so none
-/// may be cut off: the replica has to learn from the log it follows where
-/// each batch ends, and have each written again in its place.
-fn run_of_lost_headers(seed: u64, replicas: u16) {
+/// A group on `store` whose stores report a run of batches without headers
+/// as one batch. One replica, the primary in a third of the seeds, loses
+/// the headers of two or three neighbouring batches, both the header and
+/// the copy its store keeps, and is started again: at the start of its
+/// log, in the middle, before its last batch, or with its last batch.
+/// Every batch of the run is committed and the replica's superblock says
+/// so, so none may be cut off: the replica has to learn from the log it
+/// follows where each batch ends, and have each written again in its
+/// place.
+///
+/// The store of batches is made to report the run as one. The store of
+/// segments reports what its own rule finds: a batch whose header another
+/// mark still holds a copy of is reported by itself, and every batch it
+/// reports joined to the one before it is split off once.
+fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) {
     let mut cfg = calm_config(seed, replicas);
+    cfg.store = store;
     cfg.runs_as_one = true;
     cfg.tune = |c| c.commit_every = 1;
     let mut world = started(cfg);
@@ -1224,10 +1231,13 @@ fn run_of_lost_headers(seed: u64, replicas: u16) {
     } else {
         len
     };
+    let splits = match store {
+        LogStore::Batches => reported as u64 - 1,
+        LogStore::Segments(_) => world.report().runs_joined,
+    };
     assert_eq!(
-        counts.splits,
-        reported as u64 - 1,
-        "seed {seed}: replica {i} split the run of {len} at {at}"
+        counts.splits, splits,
+        "seed {seed}: replica {i} split the run of {len} at {at} on {store:?}"
     );
     assert_eq!(
         world.report().truncated,
@@ -1240,10 +1250,12 @@ fn run_of_lost_headers(seed: u64, replicas: u16) {
 #[test]
 fn a_cluster_replica_that_lost_the_headers_of_neighbouring_batches_has_each_written_again() {
     each(soak_seeds(73_000_000, SEEDS_OF_THREE), |seed| {
-        run_of_lost_headers(seed, 3)
+        run_of_lost_headers(seed, 3, LogStore::Batches);
+        run_of_lost_headers(seed, 3, LogStore::segments(seed));
     });
     each(soak_seeds(75_000_000, SEEDS_OF_FIVE), |seed| {
-        run_of_lost_headers(seed, 5)
+        run_of_lost_headers(seed, 5, LogStore::Batches);
+        run_of_lost_headers(seed, 5, LogStore::segments(seed));
     });
 }
 
