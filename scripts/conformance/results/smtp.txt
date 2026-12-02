@@ -1,12 +1,25 @@
 protocol: smtp
-date: 2026-12-02T17:54:49Z
-commit: 0dd594e
+date: 2026-12-02T18:37:23Z
+commit: 4b64793
 tool: python3 3.12.3 (smtplib)
-result: passed 7, failed 0
+result: passed 20, failed 0
 pass: a greeting, EHLO, and STARTTLS offered on the plain listener
+pass: EHLO announces SIZE, 8BITMIME, PIPELINING and enhanced status codes, and no AUTH before TLS
 pass: STARTTLS upgrades the session and AUTH is then offered
-pass: a mail over plain TCP, then RSET, NOOP and QUIT
-pass: a mail after STARTTLS
+pass: STARTTLS over TLS is 503
+pass: STARTTLS with a parameter is 501
+pass: a message over plain TCP is taken to 354 and answered (the sample server refuses it), then RSET, NOOP, QUIT
+pass: a message after STARTTLS
+pass: replies carry enhanced status codes
 pass: RCPT before MAIL is 503
+pass: DATA before MAIL, and before RCPT, is 503
 pass: an unknown command is 500
-pass: SMTPS: EHLO, AUTH PLAIN and a mail
+pass: an unknown MAIL parameter is 555
+pass: a declared SIZE over the limit is 552, within it 250
+pass: BODY=8BITMIME is accepted
+pass: a command line over 512 bytes is 500
+pass: pipelined MAIL, RCPT and DATA are answered in order
+pass: a bare LF . LF does not end the data
+pass: a command in the same packet as STARTTLS is not run (CVE-2011-0411)
+pass: AUTH before TLS is 502
+pass: SMTPS: EHLO, AUTH PLAIN and a message
