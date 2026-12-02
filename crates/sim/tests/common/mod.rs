@@ -33,10 +33,30 @@ fn number(name: &str) -> Option<u64> {
 /// The seeds of a scenario: `count` of them, starting at `base`.
 ///
 /// `ZR_SIM_SEED` runs that one seed only, to repeat a failure.
+/// `ZR_SIM_SKIP` skips the first seeds of every scenario, so that a run too
+/// long for one go can be split into ranges: with it at `f`, the seeds are
+/// `base + f` to `base + f + count - 1`, the last `count` of the seeds a
+/// count of `f + count` would run.
 pub fn seeds(base: u64, count: u64) -> Vec<u64> {
     match number("ZR_SIM_SEED") {
         Some(seed) => vec![seed],
-        None => (base..base + count).collect(),
+        None => {
+            let from = base + skipped();
+            (from..from + count).collect()
+        }
+    }
+}
+
+/// How many seeds `ZR_SIM_SKIP` says to skip; none if it is not set. A value
+/// that is not a number is refused rather than read as none, so that a run
+/// never takes seeds it did not ask for.
+fn skipped() -> u64 {
+    let Some(value) = std::env::var_os("ZR_SIM_SKIP") else {
+        return 0;
+    };
+    match value.to_str().and_then(|text| text.parse().ok()) {
+        Some(skip) => skip,
+        None => panic!("ZR_SIM_SKIP is {value:?}, which is not a number of seeds to skip"),
     }
 }
 
