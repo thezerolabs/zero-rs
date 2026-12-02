@@ -107,6 +107,9 @@ fn origins_that_differ_only_in_part_are_other_origins() {
         // A name under it, or one it is a part of.
         "https://www.example.com",
         "https://example.com.elsewhere.example",
+        // A page served without TLS, which anyone on the way could have
+        // written, sending to the server over TLS.
+        "http://example.com",
         // A page with no origin it will name: a sandbox, a file, a redirect
         // across sites.
         "null",
@@ -139,9 +142,6 @@ fn the_servers_own_origin_is_let_in() {
         "https://example.com",
         "https://EXAMPLE.com",
         "https://example.com:443",
-        // The scheme is not compared: a proxy that ends TLS in front of the
-        // server passes on what an https page sends as plain HTTP.
-        "http://example.com",
     ] {
         let mut f = Fixture::plain();
         assert_eq!(
@@ -177,6 +177,18 @@ fn the_servers_own_origin_is_let_in() {
     request.authority = Bytes::from_static(b"example.com:443");
     assert!(f.request(1, request).is_empty());
     assert_eq!(f.gateway.messages.len(), 1);
+
+    // A page served over TLS may reach the server without it: a proxy that
+    // ends TLS in front of the server passes requests on as plain HTTP. The
+    // default port is that of each side's own scheme.
+    for authority in ["example.com", "example.com:80"] {
+        let mut f = Fixture::plain();
+        let mut request = from(post("/c/x?key=a", b"1"), "https://example.com");
+        request.authority = Bytes::from_static(authority.as_bytes());
+        request.scheme = Bytes::from_static(b"http");
+        assert!(f.request(1, request).is_empty(), "{authority}");
+        assert_eq!(f.gateway.messages.len(), 1, "{authority}");
+    }
 }
 
 #[test]

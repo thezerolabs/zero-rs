@@ -5,6 +5,7 @@ mod support;
 
 use support::*;
 use zero_rs_h3::frame;
+use zr_gateway::Connection;
 
 /// The interim response, as the client reads it.
 fn interim() -> (u64, Vec<(String, String)>) {
@@ -80,14 +81,29 @@ fn the_interim_response_is_sent_once_however_the_body_arrives() {
 
 #[test]
 fn a_request_that_is_whole_already_gets_no_interim_response() {
+    // The head and the end of the stream arrive together, so the carrier
+    // never waits for anything.
     let mut h = Harness::new();
-    let reply = h.roundtrip(&request("GET", "/hello", &[("expect", "100-continue")]));
+    let reply = all_at_once(
+        &mut h,
+        &request("GET", "/hello", &[("expect", "100-continue")]),
+    );
     assert_eq!((reply.status, reply.text().as_str()), (200, "hello"));
 
     let mut wire = waiting("/echo", "4");
     wire.extend(data(b"body"));
-    let reply = h.roundtrip(&wire);
+    let reply = all_at_once(&mut h, &wire);
     assert_eq!((reply.status, reply.text().as_str()), (200, "body"));
+}
+
+/// Sends a whole request in one go, the end of the stream with it, drives
+/// the carrier once and reads the response.
+fn all_at_once(h: &mut Harness, bytes: &[u8]) -> Message {
+    let stream = h.open();
+    h.client.write_all(stream, bytes);
+    h.client.finish(stream).expect("a client finish");
+    h.drive();
+    h.reply(stream)
 }
 
 #[test]

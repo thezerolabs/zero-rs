@@ -135,6 +135,8 @@ fn resets_spread_over_more_than_the_window_are_allowed() {
 fn requests_the_client_gets_wrong_count_against_the_limit_on_resets() {
     let mut h = Harness::new();
     let mut n = 0;
+    // Sends a request that is wrong, and returns its stream and the code it
+    // is reset with while the connection lasts.
     let mut wrong = |h: &mut Harness| {
         n += 1;
         match n % 3 {
@@ -145,26 +147,30 @@ fn requests_the_client_gets_wrong_count_against_the_limit_on_resets() {
                     (":authority", "example.com"),
                     (":path", "/hello"),
                 ]));
-                assert_eq!(h.resets(stream), [H3_MESSAGE_ERROR]);
+                (stream, H3_MESSAGE_ERROR)
             }
             // Ended before its header section.
             1 => {
                 let stream = h.open();
                 h.finish(stream);
-                assert_eq!(h.resets(stream), [H3_REQUEST_INCOMPLETE]);
+                (stream, H3_REQUEST_INCOMPLETE)
             }
             // More content than its length says.
             _ => {
                 let mut wire = request("POST", "/echo", &[("content-length", "2")]);
                 wire.extend(data(b"abc"));
-                let stream = h.begin(&wire);
-                assert_eq!(h.resets(stream), [H3_MESSAGE_ERROR]);
+                (h.begin(&wire), H3_MESSAGE_ERROR)
             }
         }
     };
-    times(&mut h, LIMIT, &mut wrong);
-    wrong(&mut h);
+    times(&mut h, LIMIT, |h| {
+        let (stream, code) = wrong(h);
+        assert_eq!(h.resets(stream), [code]);
+    });
+    // The one too many closes the connection in place of its reset.
+    let (last, _) = wrong(&mut h);
     expect_too_many(&mut h);
+    assert!(h.resets(last).is_empty());
 }
 
 #[test]
