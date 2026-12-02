@@ -48,6 +48,11 @@ pub enum ClusterRule {
     /// primary count its own copy of one, at or past a batch of its log
     /// that it knows is damaged or whose chain hash it does not know.
     OwnWrite,
+    /// Once a replica's store has answered a cut, no start of the replica
+    /// finds a batch the cut removed, until a write of a batch there has
+    /// begun again: after every crash, and under every fault but those
+    /// that make a disk lie (a write lost or misdirected after its sync).
+    Cut,
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one
     /// engine on one disk, with the group's commit point for durability

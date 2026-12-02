@@ -18,7 +18,7 @@ pub(crate) use zr_store::batches::Held;
 use zr_store::batches::{self, BatchReader, BatchStore};
 pub use zr_store::batches::{BATCH_AT, BootStats, StoreStats, batch_file, batch_of};
 use zr_store::segments::{
-    self, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
+    self, Part, PartKind, SegmentCounters, SegmentStore, Shape, parts, segment_file, segment_of,
 };
 use zr_wal::LogSecret;
 use zr_wal::batch::decode_batch_header;
@@ -120,6 +120,31 @@ pub struct ReplicaStore {
     queue: VecDeque<DiskOp>,
     /// When the operation under way takes its next step.
     due: Option<Nanos>,
+    /// The cut under way: the last position it keeps.
+    cutting: Option<u64>,
+    /// What it began or answered that the check of cuts follows, since
+    /// this was last taken.
+    steps: Vec<Step>,
+}
+
+/// What a store began, or answered, that the check of cuts follows
+/// ([`ClusterRule::Cut`](super::ClusterRule::Cut)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A write of the batch from `first` to `last` began: an append or a
+    /// repair. A batch whose header does not decode is taken to end at
+    /// the end of every log.
+    Writes {
+        /// Its first position.
+        first: u64,
+        /// Its last position.
+        last: u64,
+    },
+    /// The removal of every batch after `after` was answered.
+    Cut {
+        /// The last position kept.
+        after: u64,
+    },
 }
 
 impl ReplicaStore {
@@ -180,6 +205,8 @@ impl ReplicaStore {
             latency,
             queue: VecDeque::new(),
             due: None,
+            cutting: None,
+            steps: Vec::new(),
         };
         Ok((store, boot, stats))
     }
@@ -245,6 +272,12 @@ impl ReplicaStore {
         }
     }
 
+    /// What it began or answered that the check of cuts follows, since
+    /// this was last called.
+    pub(crate) fn take_steps(&mut self) -> Vec<Step> {
+        std::mem::take(&mut self.steps)
+    }
+
     /// Takes the next step of the operation under way, which is due at or
     /// before `now`. Returns its report if it is done; the next operation
     /// then starts at once.
@@ -263,6 +296,11 @@ impl ReplicaStore {
             Inner::Segments { pending, .. } => *pending = None,
         }
         self.due = None;
+        if let Some(after) = self.cutting.take()
+            && done == DiskDone::Done
+        {
+            self.steps.push(Step::Cut { after });
+        }
         if done == DiskDone::Failed {
             self.queue.clear();
         } else {
@@ -282,6 +320,17 @@ impl ReplicaStore {
         let Some(op) = self.queue.pop_front() else {
             return;
         };
+        match &op {
+            DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
+                let last = decode_batch_header(frame).map_or(u64::MAX, |h| h.last().0);
+                self.steps.push(Step::Writes {
+                    first: *first,
+                    last,
+                });
+            }
+            DiskOp::Truncate { after } => self.cutting = Some(*after),
+            _ => {}
+        }
         match &mut self.inner {
             Inner::Batches { store, pending, .. } => *pending = Some(store.begin(op)),
             Inner::Segments { store, pending } => *pending = Some(store.begin(op)),
@@ -385,18 +434,29 @@ fn segment_files(disk: &SimDisk) -> Vec<u64> {
     seqs
 }
 
+/// The files of segments of `shape` on `disk`, in order, each with its
+/// sequence number and its parts as [`parts`] reads them now.
+pub(crate) fn parts_on(disk: &SimDisk, shape: Shape) -> Vec<(u64, Vec<Part>)> {
+    segment_files(disk)
+        .into_iter()
+        .map(|seq| {
+            let bytes = disk
+                .read_file(CLUSTER_LOG_DIR, &segment_file(seq))
+                .unwrap_or_default();
+            (seq, parts(shape, seq, &bytes))
+        })
+        .collect()
+}
+
 /// The frames on `disk` in the files of segments of `shape`, in order of
 /// file and of place in it, each found by its own header or by a copy of
 /// it, as a read would see the files now.
 pub(crate) fn frames_on(disk: &SimDisk, shape: Shape) -> Vec<FrameAt> {
     let mut frames: Vec<FrameAt> = Vec::new();
-    for seq in segment_files(disk) {
-        let bytes = disk
-            .read_file(CLUSTER_LOG_DIR, &segment_file(seq))
-            .unwrap_or_default();
+    for (seq, parts) in parts_on(disk, shape) {
         let from = frames.len();
         let mut copies: Vec<(u64, u64)> = Vec::new();
-        for part in parts(shape, seq, &bytes) {
+        for part in parts {
             let end = part.at + part.len;
             match part.kind {
                 PartKind::FrameHeader { first } => frames.push(FrameAt {
