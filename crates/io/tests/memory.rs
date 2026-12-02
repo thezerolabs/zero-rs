@@ -5,6 +5,7 @@
 #![cfg(all(target_os = "linux", not(miri)))]
 
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zero_rs_io::mem::{self, Region};
 
@@ -49,9 +50,91 @@ fn pages_of(buffer: &Vec<u64>) -> Region {
     }
 }
 
+/// Memory of a test's own, mapped for it alone: `len` bytes of private,
+/// writable, anonymous memory that nothing has touched, between two pages
+/// that may not be touched at all. The tests of this binary run at once in
+/// one process, and the system lists writable memory next to writable
+/// memory as one region: the region listed for an allocation can hold
+/// another test's, which that test unmaps when it likes, and an address one
+/// test gave back can be the next test's. The two pages on either side keep
+/// the region listed for this memory to this memory alone, and where one
+/// page of it is unmapped, nothing larger than a page can be mapped.
+struct Mapping {
+    /// The first address of the page before the memory.
+    base: usize,
+    /// The bytes of the memory.
+    len: usize,
+}
+
+impl Mapping {
+    /// Maps `len` bytes, a whole number of pages.
+    fn new(len: usize) -> Mapping {
+        assert!(len > 0 && len.is_multiple_of(page()), "{len}");
+        // SAFETY: maps new memory where the system finds room, and changes
+        // no memory already mapped.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len + 2 * page(),
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED, "{}", io::Error::last_os_error());
+        let mapping = Mapping {
+            base: base as usize,
+            len,
+        };
+        let memory = mapping.memory();
+        // SAFETY: the pages are the mapping's own, just mapped and holding
+        // nothing.
+        let result = unsafe {
+            libc::mprotect(
+                memory.start as *mut libc::c_void,
+                memory.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        mapping
+    }
+
+    /// The writable memory, between the two pages that may not be touched.
+    fn memory(&self) -> Region {
+        Region {
+            start: self.base + page(),
+            end: self.base + page() + self.len,
+        }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the whole mapping is this one's own, and nothing refers to
+        // its memory once it is dropped. Pages a test unmapped already are
+        // passed over.
+        unsafe { libc::munmap(self.base as *mut libc::c_void, self.len + 2 * page()) };
+    }
+}
+
+/// Held by the test that locks all memory while it may be locked, and by a
+/// test from mapping memory to counting its pages in memory: where the
+/// process may lock all its memory, locking it brings in every page of the
+/// process, the other tests' among them, and every page mapped while it is
+/// locked.
+static UNLOCKED: Mutex<()> = Mutex::new(());
+
+/// Waits until no memory of the process is locked, and keeps it so until
+/// the guard is dropped.
+fn hold_unlocked() -> MutexGuard<'static, ()> {
+    UNLOCKED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn a_large_allocation_is_in_the_listed_memory_and_is_touched_in_full_on_request() {
-    // Large enough to be mapped on its own, and never written.
+    // Large enough to be mapped on its own.
     let buffer: Vec<u64> = Vec::with_capacity(6 << 20);
     let region = region_of(buffer.as_ptr() as usize);
     let own = pages_of(&buffer);
@@ -59,37 +142,55 @@ fn a_large_allocation_is_in_the_listed_memory_and_is_touched_in_full_on_request(
         region.start <= own.start && own.end <= region.end,
         "{region:?} {own:?}"
     );
+    drop(buffer);
+    // What is counted and touched is memory of the test's own, as large and
+    // never touched: an allocator may hand out memory it touched before,
+    // and the region listed for the buffer may hold another test's memory,
+    // which can be touched or unmapped meanwhile.
+    let unlocked = hold_unlocked();
+    let mapping = Mapping::new(48 << 20);
+    let own = mapping.memory();
+    let region = region_of(own.start);
+    assert_eq!(region, own);
     let pages = own.len() / page();
-    assert!(
-        resident(own) < pages / 2,
-        "{} of {pages} pages in memory before",
-        resident(own)
-    );
+    let before = resident(own);
+    assert_eq!(before, 0, "{before} of {pages} pages in memory before");
+    drop(unlocked);
     let touched = mem::populate(&[region]).unwrap();
     assert_eq!(touched, region.len());
     assert_eq!(resident(own), pages);
-    // What it held is as it was: the vector is still empty and usable.
-    let mut buffer = buffer;
-    buffer.push(7);
-    assert_eq!(buffer, [7]);
+    // What it held is as it was: every byte is still zero.
+    // SAFETY: the memory is the mapping's own, readable, and stays mapped
+    // while the slice is read.
+    let words = unsafe {
+        std::slice::from_raw_parts(own.start as *const u64, own.len() / size_of::<u64>())
+    };
+    assert!(words.iter().all(|word| *word == 0));
 }
 
 #[test]
 fn memory_that_is_gone_is_passed_over() {
-    let gone = {
-        let buffer: Vec<u64> = Vec::with_capacity(6 << 20);
-        pages_of(&buffer)
-    };
-    // Likely unmapped now; if the address was taken again meanwhile, it is
-    // touched, which changes nothing either.
-    assert!(mem::populate(&[gone]).is_ok());
+    // A page of the test's own, listed, then unmapped. The pages on either
+    // side stay mapped to the end, so no other test's memory can be where
+    // it was.
+    let mapping = Mapping::new(page());
+    let gone = mapping.memory();
+    assert_eq!(region_of(gone.start), gone);
+    // SAFETY: the page is the mapping's own, and nothing refers to it.
+    let result = unsafe { libc::munmap(gone.start as *mut libc::c_void, gone.len()) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    let touched = mem::populate(&[gone]);
+    assert!(matches!(touched, Ok(0)), "{touched:?}");
     assert_eq!(mem::populate(&[]).unwrap(), 0);
 }
 
 #[test]
 fn large_regions_are_offered_huge_pages_where_the_system_has_them() {
-    let buffer: Vec<u64> = Vec::with_capacity(6 << 20);
-    let region = region_of(buffer.as_ptr() as usize);
+    // Memory of the test's own, so that the region listed for it is it
+    // alone, which no other test can unmap or change meanwhile.
+    let mapping = Mapping::new(48 << 20);
+    let region = region_of(mapping.memory().start);
+    assert_eq!(region, mapping.memory());
     let mode = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
         .ok()
         .and_then(|enabled| mem::huge_page_mode(&enabled).map(str::to_string));
@@ -117,7 +218,7 @@ fn large_regions_are_offered_huge_pages_where_the_system_has_them() {
         end: region.start + page(),
     };
     assert_eq!(mem::offer_huge_pages(&[small]).unwrap_or(0), 0);
-    drop(buffer);
+    drop(mapping);
 }
 
 #[test]
@@ -138,6 +239,7 @@ fn memory_is_locked_only_where_the_process_may_lock_all_of_it() {
             .and_then(|kib| kib.split_whitespace().next()?.parse::<u64>().ok())
             .unwrap()
     };
+    let _locking = hold_unlocked();
     match mem::lock_all() {
         Ok(()) => {
             assert!(may, "locked under a limit of {limit} bytes");
