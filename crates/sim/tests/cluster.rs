@@ -2016,8 +2016,10 @@ fn a_write_that_hangs_on_a_backups_disk_holds_its_acknowledgement_while_the_grou
 /// and its process starts again on the machine's cache, which still shows
 /// every name. It writes on, its machine crashes, and it starts again: from
 /// a log whose batches follow each other, and the group settles with every
-/// rule kept. Returns whether a name the cache showed when the replica
-/// stopped was one a crash would not have kept.
+/// rule kept. Returns whether the names the cache showed when the replica
+/// stopped differed from those a crash would have kept: on segments a file
+/// that could not be prepared is removed at once, and that removal is what
+/// a crash would undo.
 fn directory_in_doubt(cfg: ClusterConfig) -> bool {
     let seed = cfg.seed;
     let mut world = started(cfg);
@@ -2058,7 +2060,7 @@ fn directory_in_doubt(cfg: ClusterConfig) -> bool {
         .collect();
     let kept: std::collections::BTreeSet<String> =
         disk.durable_names(CLUSTER_LOG_DIR).into_iter().collect();
-    let doubted = shown.difference(&kept).next().is_some();
+    let doubted = shown != kept;
     settle(&mut world);
     disk.set_faults(Faults {
         crash_keep_cache: (0, 1),
