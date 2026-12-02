@@ -359,8 +359,8 @@ pub struct ClusterReport {
     pub repaired: u64,
     /// Faulty batches without a header split where a batch ends inside.
     pub splits: u64,
-    /// Runs without headers whose batches' ends a replica that followed no
-    /// log learned from a peer.
+    /// Runs without headers whose batches' ends a replica learned from a
+    /// peer's headers where no sync showed them.
     pub probed: u64,
     /// Batches reported at a start as part of a run, not by themselves.
     pub runs_joined: u64,

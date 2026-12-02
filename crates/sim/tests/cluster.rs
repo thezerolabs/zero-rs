@@ -112,7 +112,7 @@ const COUNTS: [&str; 40] = [
     "appends dropped at a start",
     "batches repaired",
     "batches split",
-    "runs learned by a replica that followed no log",
+    "runs learned from a peer where no sync showed them",
     "batches reported as part of a run",
     "runs reported across the commit point",
     "batches truncated",
