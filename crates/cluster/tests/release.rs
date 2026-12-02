@@ -966,6 +966,34 @@ fn with_the_store_of_today_a_snapshot_named_where_a_batch_without_a_header_ends_
 }
 
 #[test]
+fn a_backup_whose_primary_released_into_its_run_without_headers_learns_where_its_batches_end_from_another_peer()
+ {
+    // The batches at 4, 5 and 6 lost their headers, and the store reports
+    // them as one batch over 4 to 6. The primary released up to 5, inside
+    // it; the other backup released nothing.
+    let (mut g, b, committed) = lost_headers(72, &[4, 5, 6], true);
+    let p = g.primary().unwrap();
+    release_on(&mut g, &[p], 5);
+    g.start(b);
+    let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
+    assert_eq!((run.first, run.last, run.intact), (Lsn(4), Lsn(6), false));
+
+    // It follows the primary from above the run, since the primary's log
+    // can no longer show where the run's batches end; the other backup's
+    // can.
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "the group settles: {} faulty",
+        g.replica(b).faulty()
+    );
+    assert_eq!(g.replica(b).counters().splits, 2);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(4) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
 fn a_run_without_headers_its_peers_released_past_is_replaced_by_their_snapshot() {
     let (mut g, b, committed) = lost_headers(66, &[4, 5], true);
     peers_release(&mut g, b, 6);
