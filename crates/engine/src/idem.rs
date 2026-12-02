@@ -402,7 +402,8 @@ mod tests {
         t.insert(IdemKey(1), &two, Lsn(2), b"second");
         assert_eq!(&*t.get(IdemKey(1), &two).unwrap().reply, b"second");
         assert_eq!(&*t.get(IdemKey(1), &one).unwrap().reply, b"first");
-        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
+        // The second counts the copy of its routing key it is found by.
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6 + 8));
     }
 
     /// What `t` lists, oldest first: each entry's idempotency key, routing
@@ -414,24 +415,42 @@ mod tests {
     }
 
     /// The table a snapshot of `t` restores: its entries inserted again, in
-    /// order, into a table of the same limits.
+    /// order, into a table of the same limits that files routing keys the
+    /// same way.
     fn restored(t: &IdemTable) -> IdemTable {
-        let mut copy = IdemTable::new(t.max_entries, t.max_bytes);
+        let mut copy = IdemTable::with_hash(t.max_entries, t.max_bytes, t.hash);
         for (k, e) in t.entries() {
             copy.insert(k, &e.key, e.lsn, &e.reply);
         }
         copy
     }
 
-    /// Checks that `t` counts what it lists, and that a snapshot of it
-    /// restores the same table.
+    /// Checks that `t` counts what it lists, that the oldest entry at each
+    /// place holds it, and that a snapshot of it restores the same table.
     fn consistent(t: &IdemTable) {
         assert_eq!(
             t.len(),
             t.entries().count(),
             "the table counts other than it lists"
         );
-        let bytes: usize = t.entries().map(|(_, e)| e.size()).sum();
+        // Each entry counts its routing key and its reply, and one that waits
+        // behind the entry holding its place counts its routing key once
+        // more, for the copy it is found by.
+        let mut places = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for (k, e) in t.entries() {
+            let place = t.place(k, &e.key);
+            bytes += e.size();
+            if places.insert(place) {
+                assert_eq!(
+                    t.map.get(&place).map(|held| held.seq),
+                    Some(e.seq),
+                    "a place is held by an entry newer than the oldest there"
+                );
+            } else {
+                bytes += e.key.len();
+            }
+        }
         assert_eq!(t.bytes, bytes, "the table counts other bytes than it lists");
         let copy = restored(t);
         assert_eq!(
@@ -458,7 +477,7 @@ mod tests {
             .get(IdemKey(1), &two)
             .expect("the second is remembered too");
         assert_eq!((second.lsn, &*second.reply), (Lsn(2), &b"second"[..]));
-        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6 + 8));
         consistent(&t);
     }
 
@@ -471,6 +490,234 @@ mod tests {
         let per_entry = size_of::<(Scoped, Entry)>() + size_of::<(u64, Scoped)>();
         if cfg!(target_pointer_width = "64") {
             assert_eq!(per_entry, 128);
+        }
+        // And nothing besides: of commands at places of their own, none takes
+        // room meant for places held by more than one routing key, nor
+        // compares more routing keys than one per lookup that finds one.
+        let mut t = IdemTable::new(1 << 12, 1 << 20);
+        let compared = || COMPARED.with(Cell::get);
+        let start = compared();
+        for i in 0..1000u64 {
+            t.insert(IdemKey(u128::from(i % 10)), &key(i), Lsn(i), b"r");
+        }
+        assert_eq!((t.len(), compared() - start), (1000, 0));
+        for i in 0..1000u64 {
+            assert!(t.get(IdemKey(u128::from(i % 10)), &key(i)).is_some());
+            assert!(t.get(IdemKey(u128::from(i % 10)), &key(i + 1000)).is_none());
+        }
+        assert_eq!(compared() - start, 1000);
+        for i in 0..1000u64 {
+            t.insert(IdemKey(u128::from(i % 10)), &key(i), Lsn(i), b"again");
+        }
+        assert_eq!(compared() - start, 2000);
+        for i in 1000..6000u64 {
+            t.insert(IdemKey(u128::from(i % 10)), &key(i), Lsn(i), b"r");
+        }
+        assert_eq!(t.len(), 1 << 12);
+        assert_eq!(
+            t.room_for_shared_places(),
+            0,
+            "commands at places of their own took room for shared places"
+        );
+    }
+
+    /// Files every routing key at one place for its idempotency key, as
+    /// routing keys built to have one hash are.
+    fn one_place(_: &[u8]) -> u64 {
+        7
+    }
+
+    /// The routing key numbered `i`.
+    fn key(i: u64) -> [u8; 8] {
+        i.to_le_bytes()
+    }
+
+    #[test]
+    fn many_routing_keys_at_one_place_are_all_remembered_each_with_its_own_reply() {
+        let mut t = IdemTable::with_hash(1000, 1 << 20, one_place);
+        for i in 0..1000u64 {
+            t.insert(IdemKey(1), &key(i), Lsn(i), &key(i + 1));
+        }
+        assert_eq!(t.len(), 1000);
+        for i in 0..1000u64 {
+            let e = t.get(IdemKey(1), &key(i)).expect("every one is remembered");
+            assert_eq!((e.lsn, &*e.reply), (Lsn(i), &key(i + 1)[..]));
+        }
+        assert!(t.get(IdemKey(1), &key(1000)).is_none());
+        assert!(t.get(IdemKey(2), &key(0)).is_none());
+        consistent(&t);
+    }
+
+    #[test]
+    fn when_the_entry_holding_a_place_goes_the_oldest_waiting_there_takes_it() {
+        let mut t = IdemTable::with_hash(5, 1 << 20, one_place);
+        for i in 0..5u64 {
+            t.insert(IdemKey(1), &key(i), Lsn(i), b"r");
+        }
+        consistent(&t);
+        for i in 0..5u64 {
+            // A command elsewhere makes the table forget its oldest entry,
+            // which holds the place.
+            t.insert(IdemKey(2 + u128::from(i)), b"", Lsn(10 + i), b"r");
+            assert!(t.get(IdemKey(1), &key(i)).is_none());
+            for j in i + 1..5 {
+                assert!(t.get(IdemKey(1), &key(j)).is_some(), "{j} after {i}");
+            }
+            consistent(&t);
+        }
+        assert_eq!(t.len(), 5);
+    }
+
+    #[test]
+    fn an_entry_waiting_between_others_goes_alone() {
+        let lsns = |t: &IdemTable| t.entries().map(|(_, e)| e.lsn.0).collect::<Vec<_>>();
+        let mut t = IdemTable::with_hash(10, 1000, one_place);
+        for i in 0..5u64 {
+            t.insert(IdemKey(1), &key(i), Lsn(i), b"r");
+        }
+        // Recorded again, the one in the middle is the newest.
+        t.insert(IdemKey(1), &key(2), Lsn(5), b"again");
+        assert_eq!(lsns(&t), vec![0, 1, 3, 4, 5]);
+        assert_eq!(&*t.get(IdemKey(1), &key(2)).unwrap().reply, b"again");
+        consistent(&t);
+        // A new reply that cannot fit takes away the one in the middle, and
+        // nothing else.
+        t.insert(IdemKey(1), &key(3), Lsn(6), &[0; 1000]);
+        assert!(t.get(IdemKey(1), &key(3)).is_none());
+        assert_eq!(lsns(&t), vec![0, 1, 4, 5]);
+        consistent(&t);
+        // The one holding the place, recorded again, is the newest, and the
+        // oldest of those waiting holds the place.
+        t.insert(IdemKey(1), &key(0), Lsn(7), b"later");
+        assert_eq!(lsns(&t), vec![1, 4, 5, 7]);
+        consistent(&t);
+        // They are forgotten in that order: with the table full, each command
+        // elsewhere makes it forget the oldest.
+        for j in 0..6 {
+            t.insert(IdemKey(100 + j), b"", Lsn(100), b"r");
+        }
+        let mut left = vec![1, 4, 5, 7];
+        while !left.is_empty() {
+            assert_eq!(lsns(&t)[..left.len()], left[..]);
+            t.insert(IdemKey(200 + left.len() as u128), b"", Lsn(200), b"r");
+            left.remove(0);
+            assert_eq!(t.len(), 10);
+            consistent(&t);
+        }
+        assert!((0..5).all(|i| t.get(IdemKey(1), &key(i)).is_none()));
+    }
+
+    #[test]
+    fn a_waiting_entry_counts_the_copy_of_its_routing_key_it_is_found_by() {
+        let mut t = IdemTable::with_hash(10, 1000, one_place);
+        t.insert(IdemKey(1), b"abc", Lsn(1), b"r");
+        assert_eq!(t.bytes, 3 + 1);
+        t.insert(IdemKey(1), b"de", Lsn(2), b"s");
+        assert_eq!(t.bytes, 3 + 1 + 2 + 1 + 2);
+        consistent(&t);
+        // When the one holding the place goes, the one that held a copy no
+        // longer waits and no longer counts it.
+        t.insert(IdemKey(1), b"abc", Lsn(3), &[0; 1000]);
+        assert!(t.get(IdemKey(1), b"abc").is_none());
+        assert_eq!((t.len(), t.bytes), (1, 2 + 1));
+        consistent(&t);
+
+        // A command that would fit holding a place but not waiting is not
+        // remembered while it would wait, and nothing is forgotten for it.
+        let mut t = IdemTable::with_hash(10, 20, one_place);
+        t.insert(IdemKey(1), b"abcd", Lsn(1), b"rr");
+        t.insert(IdemKey(1), b"efgh", Lsn(2), &[0; 13]);
+        assert!(t.get(IdemKey(1), b"efgh").is_none());
+        assert_eq!((t.len(), t.bytes), (1, 4 + 2));
+        consistent(&t);
+        t.insert(IdemKey(2), b"efgh", Lsn(3), &[0; 13]);
+        assert!(t.get(IdemKey(2), b"efgh").is_some());
+        consistent(&t);
+    }
+
+    /// Records command `i` of a fixed run: three idempotency keys, eleven
+    /// routing keys each, all at one place per idempotency key, so commands
+    /// are recorded again, wait behind others, cannot fit, and are forgotten
+    /// by count and by bytes.
+    fn record(t: &mut IdemTable, i: u64) {
+        let len = (i * 7 % 40) as usize + if i % 17 == 0 { 400 } else { 0 };
+        t.insert(
+            IdemKey(u128::from(i % 3)),
+            &key(i % 11),
+            Lsn(i),
+            &vec![i as u8; len],
+        );
+    }
+
+    #[test]
+    fn a_table_restored_with_entries_waiting_goes_on_as_the_one_it_was_taken_from() {
+        let n = 300;
+        for cut in (0..n).step_by(20) {
+            let mut original = IdemTable::with_hash(12, 400, one_place);
+            for i in 0..cut {
+                record(&mut original, i);
+            }
+            consistent(&original);
+            let mut copy = restored(&original);
+            let mut replayed = IdemTable::with_hash(12, 400, one_place);
+            for i in 0..n {
+                if i >= cut {
+                    record(&mut original, i);
+                    record(&mut copy, i);
+                }
+                record(&mut replayed, i);
+                if i >= cut {
+                    assert_eq!(listed(&copy), listed(&original), "after {i}, from {cut}");
+                    assert_eq!(listed(&replayed), listed(&original), "after {i}");
+                    assert_eq!(
+                        (copy.len(), copy.bytes, replayed.bytes),
+                        (original.len(), original.bytes, original.bytes)
+                    );
+                }
+            }
+            consistent(&original);
+        }
+    }
+
+    #[test]
+    fn with_many_routing_keys_at_one_place_no_operation_compares_more_keys() {
+        // The routing keys compared, on average, by an insert, a lookup that
+        // finds, a lookup that does not, a command recorded again, and an
+        // insert elsewhere that makes the table forget, with `n` at one place.
+        fn per_operation(n: u64) -> [u64; 5] {
+            let compared = || COMPARED.with(Cell::get);
+            let mut t = IdemTable::with_hash(n as usize, usize::MAX, one_place);
+            let mut counts = [compared(); 6];
+            for i in 0..n {
+                t.insert(IdemKey(1), &key(i), Lsn(i), b"r");
+            }
+            counts[1] = compared();
+            for i in 0..n {
+                assert!(t.get(IdemKey(1), &key(i)).is_some());
+            }
+            counts[2] = compared();
+            for i in n..2 * n {
+                assert!(t.get(IdemKey(1), &key(i)).is_none());
+            }
+            counts[3] = compared();
+            for i in 0..n {
+                t.insert(IdemKey(1), &key(i), Lsn(n + i), b"again");
+            }
+            counts[4] = compared();
+            for i in 0..n {
+                t.insert(IdemKey(2 + u128::from(i)), b"", Lsn(2 * n + i), b"r");
+            }
+            counts[5] = compared();
+            assert!((0..n).all(|i| t.get(IdemKey(1), &key(i)).is_none()));
+            std::array::from_fn(|op| (counts[op + 1] - counts[op]) / n)
+        }
+        let few = per_operation(4);
+        let many = per_operation(2048);
+        for (op, (few, many)) in few.into_iter().zip(many).enumerate() {
+            assert!(
+                many <= 4,
+                "operation {op} compares {many} routing keys with 2048 at one place, {few} with 4"
+            );
         }
     }
 
@@ -498,7 +745,7 @@ mod tests {
         t.insert(IdemKey(1), &one, Lsn(1), b"a");
         t.insert(IdemKey(1), &two, Lsn(2), b"b");
         t.insert(IdemKey(1), &one, Lsn(3), b"aa");
-        assert_eq!((t.len(), t.bytes), (2, 8 + 2 + 8 + 1));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 2 + 8 + 1 + 8));
         assert_eq!(t.get(IdemKey(1), &one).unwrap().lsn, Lsn(3));
         let lsns: Vec<Lsn> = t.entries().map(|(_, e)| e.lsn).collect();
         assert_eq!(lsns, vec![Lsn(2), Lsn(3)]);
