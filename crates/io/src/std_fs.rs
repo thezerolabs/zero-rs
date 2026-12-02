@@ -312,11 +312,60 @@ struct PrepareJob {
     done: mpsc::Sender<io::Result<()>>,
 }
 
+/// The directories to sync once `path` has been made with every directory
+/// above it that is missing: for each directory that is not there, the one
+/// it is made in, from `path`'s upwards. It ends at the first directory that
+/// is there. A relative path that is missing from its first name on ends at
+/// the current directory.
+fn parents_of_missing(path: &Path) -> Vec<PathBuf> {
+    let mut parents = Vec::new();
+    let mut at = path;
+    while !at.as_os_str().is_empty()
+        && matches!(fs::metadata(at), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    {
+        let Some(parent) = at.parent() else {
+            break;
+        };
+        parents.push(if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        });
+        at = parent;
+    }
+    parents
+}
+
 impl StdDir {
     /// Opens `path` as a directory, creating it and its parents if needed.
+    ///
+    /// Each directory it makes is on the disk before this returns: the
+    /// directory it was made in is synced, up to the first directory of the
+    /// path that was there. A new directory is a name in the one it was
+    /// made in, so until that one is synced a crash of the machine can take
+    /// it, and every file in it with it, however well those were synced.
+    /// If a sync fails, so does the opening.
+    ///
+    /// A path that is there costs no sync, and gets none: one made by an
+    /// opening whose process died before those syncs, or whose sync
+    /// failed, is not synced by the next.
     pub fn open(path: impl AsRef<Path>, opts: StdOptions) -> io::Result<Arc<StdDir>> {
-        let path = path.as_ref().to_path_buf();
+        StdDir::open_syncing(path.as_ref(), opts, |dir| sync_dir(dir, opts.sync))
+    }
+
+    /// [`StdDir::open`], with `sync` for the syncs of the directories that
+    /// new ones are made in.
+    fn open_syncing(
+        path: &Path,
+        opts: StdOptions,
+        mut sync: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<Arc<StdDir>> {
+        let path = path.to_path_buf();
+        let above = parents_of_missing(&path);
         fs::create_dir_all(&path)?;
+        for parent in &above {
+            sync(parent)?;
+        }
         let uring = opts.uring && uring_available();
         let flush = match shares_full_flushes(&opts) {
             true => Some(DeviceFlush::of(&path)?),
@@ -1625,6 +1674,66 @@ mod tests {
         sync_dir(&root, SyncMode::Os).unwrap();
         let missing = sync_dir(&root.join("missing"), SyncMode::Full);
         assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_directories_to_sync_end_at_the_first_one_that_is_there() {
+        let root = temp_dir("parents");
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(parents_of_missing(&root), Vec::<PathBuf>::new());
+        assert_eq!(
+            parents_of_missing(&root.join("a").join("b")),
+            vec![root.join("a"), root.clone()]
+        );
+        // A relative path missing from its first name on ends at the
+        // directory the process is in.
+        let first = PathBuf::from(temp_dir("relative").file_name().unwrap());
+        assert_eq!(
+            parents_of_missing(&first.join("b")),
+            vec![first.clone(), PathBuf::from(".")]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn opening_a_new_path_syncs_each_directory_a_new_one_was_made_in_and_no_other() {
+        let root = temp_dir("open-new");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("a").join("b").join("c");
+        let mut synced = Vec::new();
+        StdDir::open_syncing(&path, opts(), |dir| {
+            synced.push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(path.is_dir());
+        assert_eq!(
+            synced,
+            vec![root.join("a").join("b"), root.join("a"), root.clone()]
+        );
+
+        // A path that is there costs no sync.
+        synced.clear();
+        StdDir::open_syncing(&path, opts(), |dir| {
+            synced.push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(synced, Vec::<PathBuf>::new());
+
+        // A sync that fails fails the opening.
+        let failing =
+            StdDir::open_syncing(&root.join("d").join("e"), opts(), |_| os_error(libc::EIO));
+        assert_eq!(
+            failing.err().and_then(|e| e.raw_os_error()),
+            Some(libc::EIO)
+        );
+
+        // The syncs of an opening go to the directories themselves.
+        let made = root.join("f").join("g");
+        drop(StdDir::open(&made, opts()).unwrap());
+        assert!(made.is_dir());
         fs::remove_dir_all(&root).unwrap();
     }
 }
