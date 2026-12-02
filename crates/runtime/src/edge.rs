@@ -38,8 +38,44 @@
 //! edge that flushes at the end of each turn of its loop wakes each
 //! partition once a turn at most, and never waits with a request that has
 //! not been looked at (D265).
+//!
+//! # A share of each partition's queue
+//!
+//! Every port and the embedding program's own calls put their requests in
+//! the same queue in front of a partition. So that one port cannot fill it
+//! and turn every other away, a port takes a request for a partition only
+//! while it has fewer than its share of that partition's queue waiting for
+//! their answers ([`RuntimeConfig::edge_share`]); past it, the request is
+//! refused as overloaded, and the other ports still enter. The count is the
+//! port's own, beside the count of all its requests that bounds its answers,
+//! and touches nothing another thread writes. It counts a request from the
+//! moment it is queued until its answer comes back, which is at least as
+//! long as the request holds a place in the queue, so the shares of all the
+//! ports never add up to more places than they are given.
+//!
+//! An answer names the connection and the request id, not the partition, so
+//! the port keeps where it sent each request until its answer comes, unless
+//! there is one partition and no tenant is counted. A
+//! connection may send a request under an id that waits for an answer
+//! already. If those requests went to different partitions, the port cannot
+//! tell which of them an answer is for, and keeps all of their places until
+//! the last of them is answered: the count may be too high for a while, and
+//! never too low.
+//!
+//! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
+//! requests of each tenant that wait, blob jobs included, so that one tenant
+//! cannot use the port's whole share.
+//!
+//! An unsubscribe is counted and never refused at the share or at a
+//! tenant's limit, since it can only reduce work, and a drop is neither
+//! counted nor refused, since nothing answers it.
+//!
+//! [`RuntimeConfig::edge_share`]: crate::RuntimeConfig::edge_share
+//! [`RuntimeConfig::tenant_in_flight`]: crate::RuntimeConfig::tenant_in_flight
 
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex};
 
@@ -245,6 +281,8 @@ pub struct EdgePort<A: App> {
     touched: Vec<PartitionId>,
     /// Whether each partition is in `touched`.
     in_touched: Box<[bool]>,
+    /// The requests waiting for their answer, by partition and by tenant.
+    places: Places,
 }
 
 impl<A: App> EdgePort<A> {
@@ -270,6 +308,13 @@ impl<A: App> EdgePort<A> {
             notify,
             item_limit: (capacity - limit).saturating_sub(slack).max(1),
         });
+        let places = Places::new(
+            parts,
+            shared.cfg.request_queue,
+            shared.cfg.max_edges,
+            shared.cfg.edge_share.map(NonZeroUsize::get),
+            shared.cfg.tenant_in_flight.map(NonZeroUsize::get),
+        );
         (
             EdgePort {
                 id,
@@ -281,6 +326,7 @@ impl<A: App> EdgePort<A> {
                 undropped: VecDeque::new(),
                 touched: Vec::with_capacity(parts),
                 in_touched: vec![false; parts].into_boxed_slice(),
+                places,
             },
             me,
         )
@@ -317,6 +363,53 @@ impl<A: App> EdgePort<A> {
         self.limit
     }
 
+    /// The most requests this port may have waiting for their answers from
+    /// one partition: its share of each partition's queue, as
+    /// [`RuntimeConfig::edge_share`](crate::RuntimeConfig::edge_share) sets
+    /// it for the number of ports made so far.
+    pub fn share(&self) -> usize {
+        self.places.share_for(self.ports())
+    }
+
+    /// How many of this port's requests wait for their answers from
+    /// `partition`.
+    pub fn waiting_in(&self, partition: PartitionId) -> usize {
+        self.places
+            .in_part
+            .get(partition as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// How many requests this port has refused because they would have
+    /// taken it past its share of a partition's queue.
+    pub fn share_refused(&self) -> u64 {
+        self.places.share_refused
+    }
+
+    /// How many requests this port has refused because their tenant had as
+    /// many requests waiting as
+    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight)
+    /// lets one port hold for one tenant.
+    pub fn tenant_refused(&self) -> u64 {
+        self.places.tenant_refused
+    }
+
+    /// How many ports the runtime has made.
+    fn ports(&self) -> u32 {
+        self.shared.next_edge.load(Ordering::Relaxed)
+    }
+
+    /// The tenant to count a request under: `tenant` while tenants are
+    /// counted, and otherwise none.
+    fn counted(&self, tenant: &SmallBytes) -> SmallBytes {
+        if self.places.tenant_limit.is_some() {
+            tenant.clone()
+        } else {
+            SmallBytes::new()
+        }
+    }
+
     /// Whether a partition has stopped.
     pub fn is_stopped(&self, partition: PartitionId) -> bool {
         self.shared.parts[partition as usize]
@@ -339,11 +432,35 @@ impl<A: App> EdgePort<A> {
         }
     }
 
-    fn send(&mut self, partition: PartitionId, request: Request<A>) -> Result<(), Refusal> {
+    /// Queues `request`, sent under `id`, the connection and its request id,
+    /// for `partition`, and counts it under `tenant` (see
+    /// [`EdgePort::counted`]). When `refusable`, it is refused if it would
+    /// take the port past its share of the partition's queue or the tenant
+    /// past its limit.
+    fn send(
+        &mut self,
+        id: (u64, u64),
+        partition: PartitionId,
+        tenant: SmallBytes,
+        request: Request<A>,
+        refusable: bool,
+    ) -> Result<(), Refusal> {
+        if refusable {
+            let ports = self.ports();
+            let retry = self.shared.cfg.engine.retry_after_ms;
+            self.places.admit(Some(partition), &tenant, ports, retry)?;
+        }
         match self.shared.enqueue(partition, request) {
             Ok(()) => {
                 self.touch(partition);
                 self.outstanding += 1;
+                self.places.sent(
+                    id,
+                    Place {
+                        partition: Some(partition),
+                        tenant,
+                    },
+                );
                 Ok(())
             }
             Err((_, refusal)) => Err(refusal),
@@ -401,6 +518,7 @@ impl<A: App> EdgePort<A> {
             tenant,
         } = from;
         let partition = self.shared.partition_of(&key);
+        let counted = self.counted(&tenant);
         let message = Request::Command {
             to,
             key,
@@ -409,7 +527,7 @@ impl<A: App> EdgePort<A> {
             idem,
             command,
         };
-        self.send(partition, message)
+        self.send((conn, request), partition, counted, message, true)
     }
 
     /// Offers a query. With `after`, it is refused unless the partition has
@@ -430,6 +548,7 @@ impl<A: App> EdgePort<A> {
             tenant,
         } = from;
         let partition = self.shared.partition_of(&key);
+        let counted = self.counted(&tenant);
         let message = Request::Query {
             to,
             key,
@@ -438,10 +557,11 @@ impl<A: App> EdgePort<A> {
             after,
             query,
         };
-        self.send(partition, message)
+        self.send((conn, request), partition, counted, message, true)
     }
 
-    /// Passes `payload` on to the subscribers of `key`.
+    /// Passes `payload` on to the subscribers of `key`, as
+    /// [`EdgePort::signal_for`] does for no tenant.
     pub fn signal(
         &mut self,
         conn: u64,
@@ -449,11 +569,29 @@ impl<A: App> EdgePort<A> {
         key: impl Into<SmallBytes>,
         payload: Bytes,
     ) -> Result<(), Refusal> {
+        self.signal_for(conn, request, SmallBytes::new(), key, payload)
+    }
+
+    /// Passes `payload` on to the subscribers of `key`, for `tenant`, the
+    /// tenant the gateway's checks gave the request. The tenant is only
+    /// counted (see
+    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight));
+    /// the partition is not told it.
+    pub fn signal_for(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        key: impl Into<SmallBytes>,
+        payload: Bytes,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        self.send(partition, Request::Signal { to, key, payload })
+        let counted = self.counted(&tenant.into());
+        let message = Request::Signal { to, key, payload };
+        self.send((conn, request), partition, counted, message, true)
     }
 
     /// Subscribes the request to `key`. Items and notices for it come back
@@ -464,18 +602,7 @@ impl<A: App> EdgePort<A> {
         request: u64,
         key: impl Into<SmallBytes>,
     ) -> Result<(), Refusal> {
-        self.room()?;
-        let to = self.token(conn, request);
-        let key = key.into();
-        let partition = self.shared.partition_of(&key);
-        self.send(
-            partition,
-            Request::Subscribe {
-                to,
-                key,
-                after: None,
-            },
-        )
+        self.subscribe_for(conn, request, SmallBytes::new(), key, None)
     }
 
     /// Subscribes the request to `key` from after `after`, a position of
@@ -490,22 +617,37 @@ impl<A: App> EdgePort<A> {
         key: impl Into<SmallBytes>,
         after: Lsn,
     ) -> Result<(), Refusal> {
+        self.subscribe_for(conn, request, SmallBytes::new(), key, Some(after))
+    }
+
+    /// Subscribes the request to `key`, as [`EdgePort::subscribe`] does, or
+    /// from after `after` as [`EdgePort::subscribe_after`] does, for
+    /// `tenant`, the tenant the gateway's checks gave the request. The
+    /// tenant is only counted (see
+    /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight));
+    /// the partition is not told it.
+    pub fn subscribe_for(
+        &mut self,
+        conn: u64,
+        request: u64,
+        tenant: impl Into<SmallBytes>,
+        key: impl Into<SmallBytes>,
+        after: Option<Lsn>,
+    ) -> Result<(), Refusal> {
         self.room()?;
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        self.send(
-            partition,
-            Request::Subscribe {
-                to,
-                key,
-                after: Some(after),
-            },
-        )
+        let counted = self.counted(&tenant.into());
+        let message = Request::Subscribe { to, key, after };
+        self.send((conn, request), partition, counted, message, true)
     }
 
     /// Ends the subscription that was made with this connection, request and
     /// key. Answered with `Unsubscribed`.
+    ///
+    /// It is never refused at the port's share of the partition's queue: it
+    /// can only reduce work.
     pub fn unsubscribe(
         &mut self,
         conn: u64,
@@ -516,7 +658,14 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        self.send(partition, Request::Unsubscribe { to, key })
+        let message = Request::Unsubscribe { to, key };
+        self.send(
+            (conn, request),
+            partition,
+            SmallBytes::new(),
+            message,
+            false,
+        )
     }
 
     /// Ends a subscription without an answer, for a connection that is gone.
@@ -589,6 +738,7 @@ impl<A: App> EdgePort<A> {
         data: Bytes,
     ) -> Result<(), Refusal> {
         self.room()?;
+        let counted = self.admit_blob(&tenant)?;
         let to = StoreTo::Edge {
             edge: self.id,
             conn,
@@ -597,7 +747,7 @@ impl<A: App> EdgePort<A> {
         self.shared
             .blob(BlobJob::Store { to, tenant, data })
             .map_err(|(_, refusal)| refusal)?;
-        self.outstanding += 1;
+        self.blob_sent((conn, request), counted);
         Ok(())
     }
 
@@ -618,6 +768,7 @@ impl<A: App> EdgePort<A> {
         blob: BlobRef,
     ) -> Result<(), Refusal> {
         self.room()?;
+        let counted = self.admit_blob(&tenant)?;
         let to = LoadTo::Edge {
             edge: self.id,
             conn,
@@ -626,8 +777,33 @@ impl<A: App> EdgePort<A> {
         self.shared
             .blob(BlobJob::Load { to, tenant, blob })
             .map_err(|(_, refusal)| refusal)?;
-        self.outstanding += 1;
+        self.blob_sent((conn, request), counted);
         Ok(())
+    }
+
+    /// Refuses a blob job for `tenant` if the tenant has its most waiting,
+    /// and otherwise gives the tenant to count the job under.
+    fn admit_blob(&mut self, tenant: &Bytes) -> Result<SmallBytes, Refusal> {
+        if self.places.tenant_limit.is_none() || tenant.is_empty() {
+            return Ok(SmallBytes::new());
+        }
+        let counted = SmallBytes::from(tenant.clone());
+        let retry = self.shared.cfg.engine.retry_after_ms;
+        let ports = self.ports();
+        self.places.admit(None, &counted, ports, retry)?;
+        Ok(counted)
+    }
+
+    /// Counts a blob job that was queued under `id`.
+    fn blob_sent(&mut self, id: (u64, u64), tenant: SmallBytes) {
+        self.outstanding += 1;
+        self.places.sent(
+            id,
+            Place {
+                partition: None,
+                tenant,
+            },
+        );
     }
 
     /// The next event, if one is waiting. When none is, the drops that
@@ -666,6 +842,8 @@ impl<A: App> EdgePort<A> {
         };
         if event.is_answer() {
             self.outstanding = self.outstanding.saturating_sub(1);
+            let blob = !matches!(event, EdgeEvent::Outcome { .. });
+            self.places.answered(event.target(), blob);
         }
         Some(event)
     }
@@ -707,17 +885,277 @@ pub(crate) fn no_blobs() -> Refusal {
     Refusal::new(RefusalCode::Unsupported, "no blob store is configured")
 }
 
+/// The share of each partition's queue that one port is given when none is
+/// set: an even part of the queue after an eighth of it is kept back, with
+/// the embedding program's own calls counted as one more port, and at least
+/// one.
+fn default_share(queue: usize, ports: usize) -> usize {
+    let reserve = queue / 8;
+    ((queue - reserve) / (ports + 1)).max(1)
+}
+
+/// Where a request that waits for its answer is counted.
+#[derive(Clone, PartialEq, Eq)]
+struct Place {
+    /// The partition it was sent to, or `None` for a blob job.
+    partition: Option<PartitionId>,
+    /// Its tenant while tenants are counted, and otherwise empty.
+    tenant: SmallBytes,
+}
+
+/// The requests that wait for their answers under one connection and
+/// request id.
+enum Waiting {
+    /// One, as is usual.
+    One(Place),
+    /// More than one: the connection sent another request under the id
+    /// before the first was answered. While they were all counted alike, an
+    /// answer gives back one place; once one differs, the places are given
+    /// back when the last of them is answered.
+    Many {
+        /// Where each was counted.
+        places: Vec<Place>,
+        /// How many of them have been answered, once they differ.
+        answered: usize,
+    },
+}
+
+/// What a port counts of its requests that wait for their answers (see the
+/// module's documentation).
+struct Places {
+    /// The size of a partition's queue.
+    queue: usize,
+    /// The most ports the runtime can make.
+    max_ports: usize,
+    /// The share set in the configuration, if one is.
+    fixed: Option<usize>,
+    /// The share as last worked out, and the number of ports it was worked
+    /// out for.
+    share: usize,
+    share_ports: u32,
+    /// For each partition, how many requests wait for its answers.
+    in_part: Box<[usize]>,
+    /// The most requests of one tenant that may wait, if tenants are
+    /// counted.
+    tenant_limit: Option<usize>,
+    /// For each tenant with requests waiting, how many.
+    tenants: HashMap<SmallBytes, usize>,
+    /// Whether every answer from a partition is from the one partition
+    /// there is, with nothing counted by tenant, so that `waiting` is not
+    /// needed.
+    direct: bool,
+    /// Where each request sent to a partition was counted. Request ids are
+    /// the client's choice, so the map hashes them with a random key.
+    waiting: HashMap<(u64, u64), Waiting>,
+    /// Where each blob job was counted, kept apart since its answer comes
+    /// as a different event. Only jobs counted under a tenant are kept.
+    blobs: HashMap<(u64, u64), Waiting>,
+    share_refused: u64,
+    tenant_refused: u64,
+}
+
+impl Places {
+    fn new(
+        partitions: usize,
+        queue: usize,
+        max_ports: usize,
+        fixed: Option<usize>,
+        tenant_limit: Option<usize>,
+    ) -> Places {
+        Places {
+            queue,
+            max_ports,
+            fixed,
+            share: default_share(queue, 1),
+            share_ports: 1,
+            in_part: vec![0; partitions].into_boxed_slice(),
+            tenant_limit,
+            tenants: HashMap::new(),
+            direct: partitions == 1 && tenant_limit.is_none(),
+            waiting: HashMap::new(),
+            blobs: HashMap::new(),
+            share_refused: 0,
+            tenant_refused: 0,
+        }
+    }
+
+    /// The share of each partition's queue when the runtime has made
+    /// `ports` ports.
+    fn share_for(&self, ports: u32) -> usize {
+        match self.fixed {
+            Some(share) => share,
+            None => default_share(self.queue, (ports as usize).min(self.max_ports)),
+        }
+    }
+
+    /// Whether a request for `partition`, or a blob job when that is
+    /// `None`, counted under `tenant`, may be sent; refused as overloaded if
+    /// not, with `retry_after_ms` as its hint.
+    fn admit(
+        &mut self,
+        partition: Option<PartitionId>,
+        tenant: &SmallBytes,
+        ports: u32,
+        retry_after_ms: u32,
+    ) -> Result<(), Refusal> {
+        if let Some(limit) = self.tenant_limit
+            && !tenant.is_empty()
+            && self
+                .tenants
+                .get(tenant.as_slice())
+                .is_some_and(|waiting| *waiting >= limit)
+        {
+            self.tenant_refused += 1;
+            let mut refusal = Refusal::overloaded(retry_after_ms);
+            refusal.detail = format!(
+                "the tenant has {limit} requests waiting on this edge, the most one edge takes for one tenant"
+            );
+            return Err(refusal);
+        }
+        if let Some(partition) = partition {
+            if self.fixed.is_none() && ports != self.share_ports {
+                self.share_ports = ports;
+                self.share = self.share_for(ports);
+            }
+            let share = self.fixed.unwrap_or(self.share);
+            if self.in_part[partition as usize] >= share {
+                self.share_refused += 1;
+                let mut refusal = Refusal::overloaded(retry_after_ms);
+                refusal.detail =
+                    "this edge has its whole share of the partition's queue in use".into();
+                return Err(refusal);
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts a request that was sent under `id`.
+    fn sent(&mut self, id: (u64, u64), place: Place) {
+        if place.partition.is_none() && place.tenant.is_empty() {
+            // A blob job counts only for its tenant.
+            return;
+        }
+        if let Some(partition) = place.partition {
+            self.in_part[partition as usize] += 1;
+        }
+        if self.direct {
+            return;
+        }
+        if !place.tenant.is_empty() {
+            match self.tenants.get_mut(place.tenant.as_slice()) {
+                Some(waiting) => *waiting += 1,
+                None => {
+                    self.tenants.insert(place.tenant.clone(), 1);
+                }
+            }
+        }
+        let map = match place.partition {
+            Some(_) => &mut self.waiting,
+            None => &mut self.blobs,
+        };
+        match map.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Waiting::One(place));
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                Waiting::One(first) => {
+                    let first = first.clone();
+                    entry.insert(Waiting::Many {
+                        places: vec![first, place],
+                        answered: 0,
+                    });
+                }
+                Waiting::Many { places, .. } => places.push(place),
+            },
+        }
+    }
+
+    /// Gives back the place of a request answered under `id`: of a blob job
+    /// if `blob`, and of a request sent to a partition if not.
+    fn answered(&mut self, id: (u64, u64), blob: bool) {
+        if self.direct {
+            if !blob {
+                self.in_part[0] = self.in_part[0].saturating_sub(1);
+            }
+            return;
+        }
+        let Places {
+            waiting,
+            blobs,
+            in_part,
+            tenants,
+            ..
+        } = self;
+        let map = if blob { blobs } else { waiting };
+        let Entry::Occupied(mut entry) = map.entry(id) else {
+            return;
+        };
+        match entry.get_mut() {
+            Waiting::One(_) => {
+                if let Waiting::One(place) = entry.remove() {
+                    give_back(in_part, tenants, &place);
+                }
+            }
+            Waiting::Many { places, answered } => {
+                if places.iter().all(|place| *place == places[0]) {
+                    // They were all counted alike, so it does not matter
+                    // which of them this answers.
+                    if let Some(place) = places.pop() {
+                        give_back(in_part, tenants, &place);
+                    }
+                    if places.len() == 1
+                        && let Some(last) = places.pop()
+                    {
+                        entry.insert(Waiting::One(last));
+                    }
+                } else {
+                    *answered += 1;
+                    if *answered >= places.len()
+                        && let Waiting::Many { places, .. } = entry.remove()
+                    {
+                        for place in &places {
+                            give_back(in_part, tenants, place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Takes one request counted at `place` off the counts.
+fn give_back(in_part: &mut [usize], tenants: &mut HashMap<SmallBytes, usize>, place: &Place) {
+    if let Some(partition) = place.partition {
+        let waiting = &mut in_part[partition as usize];
+        *waiting = waiting.saturating_sub(1);
+    }
+    if !place.tenant.is_empty()
+        && let Some(waiting) = tenants.get_mut(place.tenant.as_slice())
+    {
+        *waiting = waiting.saturating_sub(1);
+        if *waiting == 0 {
+            tenants.remove(place.tenant.as_slice());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, RefusalCode};
+    use std::num::NonZeroUsize;
+
+    use bytes::Bytes;
+    use zr_base::SmallBytes;
+    use zr_core::{
+        App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Refusal, RefusalCode,
+    };
     use zr_io::{Faults, SimClock, SimDisk};
 
-    use super::{EdgeEvent, EdgePort, Origin};
-    use crate::{DirStorage, Runtime};
+    use super::{EdgeEvent, EdgePort, Origin, Place, Places, default_share};
+    use crate::{DirStorage, Runtime, RuntimeConfig};
 
     /// Far longer than anything here takes when it works.
     const LONG: Duration = Duration::from_secs(20);
@@ -814,17 +1252,57 @@ mod tests {
     /// time, that takes one request a turn, so that what is sent while its
     /// thread is held up stays in its queue.
     fn held(gate: &Arc<Gate>) -> Runtime<Held> {
+        held_with(gate, 1, |_| {})
+    }
+
+    /// The same with `partitions` partitions and the configuration changed
+    /// by `tune`.
+    fn held_with(
+        gate: &Arc<Gate>,
+        partitions: u32,
+        tune: impl FnOnce(&mut RuntimeConfig),
+    ) -> Runtime<Held> {
         let disk = SimDisk::new(1, SimClock::new(0));
         disk.set_faults(Faults {
             latency: (0, 0),
             ..Faults::default()
         });
         Runtime::builder(Held { gate: gate.clone() })
-            .partitions(1)
-            .configure(|cfg| cfg.intake_burst = 1)
+            .partitions(partitions)
+            .configure(|cfg| {
+                cfg.intake_burst = 1;
+                tune(cfg);
+            })
             .storage(DirStorage::new(disk.dir("data")))
             .start()
             .unwrap()
+    }
+
+    /// A key that `port` sends to `partition`.
+    fn key_in(port: &EdgePort<Held>, partition: PartitionId) -> String {
+        (0..)
+            .map(|n| format!("k{n}"))
+            .find(|key| port.partition_of(key.as_bytes()) == partition)
+            .unwrap()
+    }
+
+    /// An origin of `tenant` for the key `key`.
+    fn of(tenant: &str, key: &str) -> Origin {
+        Origin {
+            key: key.into(),
+            principal: SmallBytes::new(),
+            tenant: tenant.into(),
+        }
+    }
+
+    /// Sends one command and holds up its partition's thread in it, until
+    /// `gate` opens.
+    fn hold_up(port: &mut EdgePort<Held>, gate: &Gate, key: &str) {
+        port.command(0, 0, Origin::key(key), None, WAIT).unwrap();
+        port.flush();
+        wait_for("the partition to take the first command", || {
+            gate.waiting.load(Ordering::SeqCst) == 1
+        });
     }
 
     fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
@@ -926,5 +1404,263 @@ mod tests {
         gate.open();
         assert_eq!(drain(&mut first), taken + 1);
         assert_eq!(drain(&mut second), 1_000);
+    }
+
+    #[test]
+    fn the_default_share_is_an_even_part_of_the_queue_after_an_eighth_is_kept_back() {
+        // An eighth is kept back, and the embedding program's own calls
+        // count as one more port.
+        assert_eq!(default_share(16_384, 1), 7_168);
+        assert_eq!(default_share(16_384, 2), 4_778);
+        assert_eq!(default_share(16_384, 3), 3_584);
+        assert_eq!(default_share(16_384, 64), 220);
+        assert_eq!(default_share(8, 1), 3);
+        assert_eq!(default_share(2, 64), 1, "never nothing");
+
+        // A port's share follows the number of ports made so far, up to the
+        // most there can be.
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.max_edges = 3);
+        let first = runtime.edge(|| {}).unwrap();
+        assert_eq!(first.share(), 7_168);
+        let second = runtime.edge(|| {}).unwrap();
+        assert_eq!((first.share(), second.share()), (4_778, 4_778));
+        let third = runtime.edge(|| {}).unwrap();
+        assert!(runtime.edge(|| {}).is_err(), "three ports at most");
+        assert_eq!(
+            (first.share(), third.share()),
+            (3_584, 3_584),
+            "a port that could not be made is not counted"
+        );
+
+        // A share that is set is every port's, however many there are.
+        let set = held_with(&gate, 1, |cfg| cfg.edge_share = NonZeroUsize::new(5));
+        let port = set.edge(|| {}).unwrap();
+        let _other = set.edge(|| {}).unwrap();
+        assert_eq!(port.share(), 5);
+    }
+
+    #[test]
+    fn a_place_comes_back_with_its_answer_and_another_partition_does_not_count() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 2, |cfg| cfg.edge_share = NonZeroUsize::new(3));
+        let mut port = runtime.edge(|| {}).unwrap();
+        let (held_key, free_key) = (key_in(&port, 0), key_in(&port, 1));
+        let (held_key, free_key) = (held_key.as_str(), free_key.as_str());
+        hold_up(&mut port, &gate, held_key);
+        port.command(1, 1, Origin::key(held_key), None, 1).unwrap();
+        port.command(1, 2, Origin::key(held_key), None, 1).unwrap();
+        assert_eq!(port.waiting_in(0), 3);
+        let refusal = port
+            .command(1, 3, Origin::key(held_key), None, 1)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Overloaded);
+        assert_eq!(
+            refusal.retry_after_ms,
+            runtime.config().engine.retry_after_ms
+        );
+        assert_eq!(
+            refusal.detail,
+            "this edge has its whole share of the partition's queue in use"
+        );
+        assert_eq!(port.share_refused(), 1);
+        // An unsubscribe is taken past the share, since it can only reduce
+        // work, and counted until it is answered.
+        port.unsubscribe(1, 4, held_key).unwrap();
+        assert_eq!(port.waiting_in(0), 4);
+
+        // The other partition takes what the port sends it, and each place
+        // comes back with its answer.
+        for request in 10..13 {
+            port.command(2, request, Origin::key(free_key), None, 1)
+                .unwrap();
+        }
+        assert_eq!(port.waiting_in(1), 3);
+        wait_for("the other partition's answers", || {
+            while port.poll().is_some() {}
+            port.waiting_in(1) == 0
+        });
+        port.command(2, 13, Origin::key(free_key), None, 1).unwrap();
+        assert_eq!(port.share_refused(), 1);
+
+        // Once the held partition answers, its places come back too.
+        gate.open();
+        drain(&mut port);
+        assert_eq!((port.waiting_in(0), port.waiting_in(1)), (0, 0));
+        port.command(1, 20, Origin::key(held_key), None, 1).unwrap();
+        assert_eq!(drain(&mut port), 1);
+    }
+
+    #[test]
+    fn one_tenant_at_its_count_does_not_keep_another_tenant_out() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| {
+            cfg.tenant_in_flight = NonZeroUsize::new(2);
+        });
+        let mut port = runtime.edge(|| {}).unwrap();
+        // A request that names no tenant is not counted.
+        hold_up(&mut port, &gate, "k");
+        port.command(1, 1, of("a", "k"), None, 1).unwrap();
+        port.query(1, 2, of("a", "k"), None, ()).unwrap();
+        let refusal = port.command(1, 3, of("a", "k"), None, 1).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Overloaded);
+        assert_eq!(
+            refusal.retry_after_ms,
+            runtime.config().engine.retry_after_ms
+        );
+        assert_eq!(
+            refusal.detail,
+            "the tenant has 2 requests waiting on this edge, the most one edge takes for one tenant"
+        );
+        // Every kind of request that can name a tenant is counted.
+        let code = |result: Result<(), Refusal>| result.unwrap_err().code;
+        assert_eq!(
+            code(port.signal_for(1, 4, "a", "k", Bytes::new())),
+            RefusalCode::Overloaded
+        );
+        assert_eq!(
+            code(port.subscribe_for(1, 5, "a", "k", None)),
+            RefusalCode::Overloaded
+        );
+        assert_eq!(
+            code(port.store_blob_for(1, 6, Bytes::from_static(b"a"), Bytes::new())),
+            RefusalCode::Overloaded
+        );
+        assert_eq!(port.tenant_refused(), 4);
+
+        // Another tenant, and requests that name none, still enter.
+        port.command(2, 1, of("b", "k"), None, 1).unwrap();
+        port.signal_for(2, 2, "b", "k", Bytes::new()).unwrap();
+        port.command(3, 1, Origin::key("k"), None, 1).unwrap();
+        port.command(3, 2, Origin::key("k"), None, 1).unwrap();
+        assert_eq!((port.tenant_refused(), port.share_refused()), (4, 0));
+
+        // Once its requests are answered, the first tenant may send again.
+        gate.open();
+        drain(&mut port);
+        port.command(1, 10, of("a", "k"), None, 1).unwrap();
+        port.command(1, 11, of("a", "k"), None, 1).unwrap();
+        assert_eq!(drain(&mut port), 2);
+    }
+
+    fn place(partition: Option<PartitionId>, tenant: &str) -> Place {
+        Place {
+            partition,
+            tenant: tenant.into(),
+        }
+    }
+
+    #[test]
+    fn a_request_id_used_again_keeps_its_places_until_the_last_answer_when_they_differ() {
+        let mut places = Places::new(2, 16, 1, Some(4), Some(4));
+        // Two requests under one id, counted alike: each answer gives one
+        // place back.
+        places.sent((1, 7), place(Some(0), ""));
+        places.sent((1, 7), place(Some(0), ""));
+        assert_eq!(&*places.in_part, &[2, 0]);
+        places.answered((1, 7), false);
+        assert_eq!(&*places.in_part, &[1, 0]);
+        places.answered((1, 7), false);
+        assert_eq!(&*places.in_part, &[0, 0]);
+        assert!(places.waiting.is_empty());
+
+        // Under one id to two partitions, an answer cannot tell which of
+        // them it is for, so their places stay until both are answered: the
+        // counts are too high for a while, and never too low.
+        places.sent((1, 8), place(Some(0), "t"));
+        places.sent((1, 8), place(Some(1), "t"));
+        places.answered((1, 8), false);
+        assert_eq!(&*places.in_part, &[1, 1]);
+        assert_eq!(places.tenants.get(b"t".as_slice()), Some(&2));
+        places.answered((1, 8), false);
+        assert_eq!(&*places.in_part, &[0, 0]);
+        assert!(places.tenants.is_empty());
+        assert!(places.waiting.is_empty());
+
+        // An answer under an id with nothing waiting changes nothing.
+        places.answered((9, 9), false);
+        assert_eq!(&*places.in_part, &[0, 0]);
+    }
+
+    #[test]
+    fn a_blob_job_counts_only_for_its_tenant_and_only_its_own_answer_gives_it_back() {
+        let mut places = Places::new(1, 16, 1, Some(4), Some(2));
+        let tenant = SmallBytes::from("t");
+        places.sent((1, 1), place(None, "t"));
+        places.sent((1, 2), place(Some(0), "t"));
+        assert_eq!(&*places.in_part, &[1]);
+        assert!(places.admit(None, &tenant, 1, 1).is_err());
+        assert!(places.admit(Some(0), &tenant, 1, 1).is_err());
+        assert!(places.admit(Some(0), &SmallBytes::from("u"), 1, 1).is_ok());
+        // An answer from a partition under the blob job's id is not the
+        // blob job's.
+        places.answered((1, 1), false);
+        assert_eq!(places.tenants.get(b"t".as_slice()), Some(&2));
+        places.answered((1, 1), true);
+        assert_eq!(places.tenants.get(b"t".as_slice()), Some(&1));
+        assert!(places.admit(None, &tenant, 1, 1).is_ok());
+        assert_eq!(places.tenant_refused, 2);
+        // A blob job counted under no tenant is not kept at all.
+        places.sent((1, 3), place(None, ""));
+        assert!(places.blobs.is_empty());
+    }
+
+    #[test]
+    fn with_one_partition_and_no_tenants_counted_nothing_is_kept_by_request() {
+        let mut places = Places::new(1, 16, 1, Some(2), None);
+        places.sent((1, 7), place(Some(0), ""));
+        places.sent((1, 7), place(Some(0), ""));
+        places.sent((1, 8), place(None, ""));
+        assert!(places.waiting.is_empty() && places.blobs.is_empty());
+        assert!(places.admit(Some(0), &SmallBytes::new(), 1, 1).is_err());
+        // A blob job's answer is not a partition's.
+        places.answered((1, 8), true);
+        assert_eq!(&*places.in_part, &[2]);
+        places.answered((1, 7), false);
+        assert!(places.admit(Some(0), &SmallBytes::new(), 1, 1).is_ok());
+        places.answered((1, 7), false);
+        assert_eq!(&*places.in_part, &[0]);
+    }
+
+    #[test]
+    fn what_counting_places_costs_a_request() {
+        let rounds: u64 = 200_000;
+        let window: u64 = 4_096;
+        for (partitions, limit, label) in [
+            (8, None, "8 partitions, no tenants"),
+            (8, Some(1 << 20), "8 partitions, one tenant counted"),
+            (1, None, "1 partition, no tenants"),
+        ] {
+            let mut places = Places::new(partitions, 16_384, 1, Some(usize::MAX), limit);
+            let tenant = match limit {
+                Some(_) => SmallBytes::from("tenant-a"),
+                None => SmallBytes::new(),
+            };
+            let started = Instant::now();
+            for request in 0..rounds {
+                let partition = (request % partitions as u64) as PartitionId;
+                places.admit(Some(partition), &tenant, 1, 1).unwrap();
+                places.sent(
+                    (1, request),
+                    Place {
+                        partition: Some(partition),
+                        tenant: tenant.clone(),
+                    },
+                );
+                if request >= window {
+                    places.answered((1, request - window), false);
+                }
+            }
+            let took = started.elapsed();
+            for request in rounds - window..rounds {
+                places.answered((1, request), false);
+            }
+            assert!(places.in_part.iter().all(|waiting| *waiting == 0));
+            assert!(places.waiting.is_empty() && places.tenants.is_empty());
+            println!(
+                "MEASURE edge places, {label}: {} ns a request to admit, count and give back, with {window} waiting",
+                took.as_nanos() / u128::from(rounds)
+            );
+        }
     }
 }

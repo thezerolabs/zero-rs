@@ -222,6 +222,25 @@ pub struct RuntimeConfig {
     /// How long shutdown waits for a write that is in flight before it gives
     /// up on it.
     pub shutdown_grace: Duration,
+    /// The most requests one edge port may have waiting for their answers
+    /// from one partition: the port's share of that partition's queue. A
+    /// request past it is refused as overloaded, while the other ports still
+    /// enter. A request that has left the queue counts until it is answered,
+    /// so this also bounds the port's requests that wait to be made durable.
+    ///
+    /// `None`, the default, gives each port an even part of the queue after
+    /// an eighth of it is kept back, with the embedding program's own calls
+    /// counted as one more port: `(request_queue - request_queue / 8) /
+    /// (ports + 1)`, at least one, where `ports` is how many edge ports have
+    /// been made so far. With the default queue that is 7,168 for one port,
+    /// 4,778 for two and 220 for 64.
+    pub edge_share: Option<std::num::NonZeroUsize>,
+    /// The most requests of one tenant that one edge port may have waiting
+    /// for their answers, blob jobs included, so that one tenant cannot use
+    /// the port's whole share. A request past it is refused as overloaded.
+    /// Requests that name no tenant are not counted. `None`, the default,
+    /// sets no limit.
+    pub tenant_in_flight: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for RuntimeConfig {
@@ -256,6 +275,8 @@ impl Default for RuntimeConfig {
             blob_ttl: Duration::from_secs(300),
             sweep_every: Duration::from_secs(60),
             shutdown_grace: Duration::from_secs(5),
+            edge_share: None,
+            tenant_in_flight: None,
         }
     }
 }
