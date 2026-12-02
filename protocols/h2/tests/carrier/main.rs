@@ -11,6 +11,7 @@ mod compression;
 mod defences;
 mod flow;
 mod framing;
+mod pace;
 mod robustness;
 mod settings;
 mod shutdown;
