@@ -750,21 +750,33 @@ impl<A: App> Edge<A> {
                 return;
             }
         };
-        let Some(mut conn) = self.open(i, protocol, socket, peer, id, now) else {
+        #[cfg(test)]
+        let fault = socket
+            .local_addr()
+            .ok()
+            .and_then(|at| tests::fault(at.port()));
+        let opened = self.open(i, protocol, socket, peer, id, now);
+        #[cfg(test)]
+        let opened = opened.filter(|_| fault != Some(tests::Step::Open));
+        let Some(mut conn) = opened else {
             self.sources.leave(source);
             return;
         };
         conn.source = source;
-        if self
-            .poll
-            .registry()
-            .register(
-                &mut conn.socket,
-                conn_token(id),
-                Interest::READABLE | Interest::WRITABLE,
-            )
-            .is_err()
-        {
+        let registered = self.poll.registry().register(
+            &mut conn.socket,
+            conn_token(id),
+            Interest::READABLE | Interest::WRITABLE,
+        );
+        #[cfg(test)]
+        let registered = match registered {
+            Ok(()) if fault == Some(tests::Step::Register) => {
+                let _ = self.poll.registry().deregister(&mut conn.socket);
+                Err(io::Error::other("a failure a test asked for"))
+            }
+            other => other,
+        };
+        if registered.is_err() {
             self.sources.leave(source);
             return;
         }
@@ -1764,6 +1776,85 @@ mod tests {
             })
             .start()?;
         Ok((server, runtime))
+    }
+
+    /// A step of taking in a connection that a test makes fail, for the
+    /// connections that come in on one port.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Step {
+        /// Making the connection of the socket gives nothing.
+        Open,
+        /// Registering the socket with the edge's poll fails.
+        Register,
+    }
+
+    /// The steps the tests make fail, by the port the connections come in
+    /// on, so that tests beside them are not touched.
+    static FAULTS: std::sync::Mutex<Vec<(u16, Step)>> = std::sync::Mutex::new(Vec::new());
+
+    /// The step a test makes fail for the connections that come in on
+    /// `port`, if any.
+    pub(super) fn fault(port: u16) -> Option<Step> {
+        let faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+        faults
+            .iter()
+            .find(|(at, _)| *at == port)
+            .map(|&(_, step)| step)
+    }
+
+    /// A socket the edge accepted and then closed because it could not open
+    /// it or register it is counted with the accepts that failed, and the
+    /// edge goes on taking connections.
+    #[test]
+    fn a_socket_the_edge_could_not_make_a_connection_of_is_counted() {
+        use std::io::Read;
+        use std::time::Instant;
+        for step in [Step::Open, Step::Register] {
+            let (server, runtime) = serve(Profile::Frugal, None).unwrap();
+            let addr = server.addr(Protocol::Http).unwrap();
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((addr.port(), step));
+            let sum = |field: fn(&crate::EdgeStats) -> u64| -> u64 {
+                server.edge_stats().iter().map(field).sum()
+            };
+            let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{step:?}: waited 10 s for {what}"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            // The edge closes the socket with nothing sent, and counts it once.
+            let mut byte = [0; 1];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0, "{step:?}");
+            wait_for("the socket to be counted", &|| {
+                sum(|e| e.accept_errors) >= 1
+            });
+            assert_eq!(sum(|e| e.accept_errors), 1, "{step:?}");
+            assert_eq!(sum(|e| e.closed_at_limit), 0, "{step:?}");
+            assert_eq!(sum(|e| e.connections), 0, "{step:?}");
+            // Without the failure, the next connection is taken in.
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(at, _)| *at != addr.port());
+            let _held = std::net::TcpStream::connect(addr).unwrap();
+            wait_for("the next connection to be taken in", &|| {
+                sum(|e| e.connections) == 1
+            });
+            assert_eq!(sum(|e| e.accept_errors), 1, "{step:?}");
+            server.shutdown();
+            runtime.shutdown();
+        }
     }
 
     /// How many turns the loop of an idle edge makes in `idle`.
