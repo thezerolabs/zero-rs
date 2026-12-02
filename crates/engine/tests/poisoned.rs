@@ -452,3 +452,27 @@ fn a_query_that_panics_on_records_not_yet_durable_is_refused_once_they_are() {
     assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
     assert!(!e.is_poisoned());
 }
+
+#[test]
+fn a_query_that_panics_on_records_a_failed_append_loses_is_told_only_that_the_partition_stopped() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    log.fail_next_appends(1);
+    log.hold(true);
+    e.command(1, &a, None, 5);
+    e.tick();
+    e.query(2, &a, None, &UNANSWERED);
+    let mut out = drain(&mut e);
+    log.hold(false);
+    e.tick();
+    assert!(e.is_stopped());
+    out.extend(drain(&mut e));
+
+    // What the panic said came from a state that is lost.
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!((out[0].0, out[1].0), (1, 2), "{out:?}");
+    let stopped = out[0].1.refusal().expect("the command is refused").clone();
+    assert_eq!(stopped.code, RefusalCode::Stopped, "{out:?}");
+    assert_eq!(out[1].1, Outcome::Refused(stopped), "{out:?}");
+}

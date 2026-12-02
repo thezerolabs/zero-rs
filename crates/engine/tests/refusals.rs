@@ -253,6 +253,49 @@ fn a_refusal_that_rests_on_records_not_yet_durable_waits_for_them() {
 }
 
 #[test]
+fn a_refusal_that_rests_on_records_a_failed_append_loses_is_told_only_that_the_partition_stopped() {
+    let log = MemLog::with_max_batch(1_000);
+    let mut e: E = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    let a = Caller::key(b"a");
+    e.command(1, &a, None, Command::Deposit(5));
+    assert_eq!(settle(&mut e).len(), 1);
+
+    // The same requests as above, on a deposit whose append then fails.
+    log.fail_next_appends(1);
+    log.hold(true);
+    e.command(2, &a, None, Command::Deposit(5));
+    e.tick();
+    e.command(3, &a, None, Command::Pad(2_000));
+    e.command(4, &a, None, Command::Pad(300));
+    e.command(5, &a, None, Command::Pad(800));
+    e.query(6, &a, Some(Lsn(4)), &Query::Balance);
+    e.subscribe_after(7, b"a", Lsn(4));
+    let mut out = drain(&mut e);
+    log.hold(false);
+    e.tick();
+    assert!(e.is_stopped());
+    out.extend(drain(&mut e));
+
+    // What they rested on is lost, so each is told what the deposit is
+    // told, and nothing of what the application or the partition had come
+    // to.
+    let tokens: Vec<u64> = out.iter().map(|(token, _)| *token).collect();
+    assert_eq!(tokens, [2, 3, 4, 5, 6, 7], "{out:?}");
+    let stopped = out[0].1.refusal().expect("the deposit is refused").clone();
+    assert_eq!(stopped.code, RefusalCode::Stopped, "{out:?}");
+    for (token, outcome) in &out[1..] {
+        assert_eq!(*outcome, Outcome::Refused(stopped.clone()), "{token}");
+    }
+}
+
+#[test]
 fn a_refusal_that_rests_on_durable_records_alone_waits_for_nothing() {
     let log = MemLog::with_max_batch(1_000);
     let mut e: E = Engine::open(
