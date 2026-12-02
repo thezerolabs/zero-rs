@@ -36,7 +36,9 @@ estimate with a figure when it is done.
    connection and for a TLS handshake through a network card, in place of
    loopback. Then the sizing figures that are estimates today are replaced
    by measured ones.
-5. **RDMA peer links and kernel bypass.** Decide from the step-by-step
-   figures of item 3 whether the kernel's network path is the larger cost of
-   a replicated write. Only then build them, off by default, and test them
-   on hardware that supports RDMA.
+5. **RDMA peer links on RDMA network cards.** The links between the
+   replicas of a group are to use RDMA where a node finds it, and TCP
+   everywhere else. Building that needs no hardware. What needs it is their
+   run over cards that support RDMA (InfiniBand, or RoCE on a lossless
+   network), and a replicated write over them reported beside the TCP
+   figures of item 3 on the same machines.
