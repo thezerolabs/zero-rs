@@ -196,6 +196,44 @@ fn a_principal_is_refused_the_tenant_of_another_tenants_server_name_by_default()
 }
 
 #[test]
+fn a_credential_let_through_without_a_principal_is_not_given_the_tenant_of_a_server_name() {
+    let mut check = TenantCheck::new()
+        .server_name("globex.example.com", "globex")
+        .unwrap()
+        .default_tenant("public")
+        .unwrap();
+    // An authenticator that passes a credential without naming who sent
+    // it: nothing says the sender is anonymous.
+    let mut m = message("", "");
+    m.credential = "a token".into();
+    let before = m.clone();
+    assert_eq!(
+        run(&mut check, &mut m, "globex.example.com"),
+        Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "tenant required"))
+    );
+    assert_eq!(m, before, "a refused message must not be changed");
+    // A server name not in the table gives nothing, so it is as before.
+    let mut m = message("", "");
+    m.credential = "a token".into();
+    assert_eq!(run(&mut check, &mut m, "other.example.com"), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"public");
+    // Without a credential the message is anonymous, and takes the name's
+    // tenant.
+    let mut m = message("", "");
+    assert_eq!(run(&mut check, &mut m, "globex.example.com"), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"globex");
+    // Under the rule of earlier versions, the server name gives it anyway.
+    let mut anyone = check.server_names(ServerNameRule::Anyone);
+    let mut m = message("", "");
+    m.credential = "a token".into();
+    assert_eq!(
+        run(&mut anyone, &mut m, "globex.example.com"),
+        Verdict::Pass
+    );
+    assert_eq!(&m.tenant[..], b"globex");
+}
+
+#[test]
 fn a_message_without_a_principal_never_matches_the_principal_table() {
     let mut check = TenantCheck::new().principal("alice", "acme").unwrap();
     let refused = refusal(run(&mut check, &mut message("", ""), ""));
