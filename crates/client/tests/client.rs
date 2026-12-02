@@ -1730,18 +1730,30 @@ fn a_write_timeout_reports_a_server_that_takes_nothing() {
     client.set_autoflush(false);
     let payload = Bytes::from(vec![1u8; 256 * 1024]);
     let mut sent = 0;
+    // A connection that took nothing for 40 ms is not always full: the
+    // kernel can still move what the server's side has room for, under one
+    // segment, on a timer of its own, and then take more from the client.
+    // On a busy machine that can fall within the next flush, which then
+    // sends everything queued. So the client fills the connection until a
+    // flush, too, times out; a few MiB fill it.
     let error = loop {
-        assert!(sent < 400, "100 MiB went into a connection nobody reads");
-        match client.send(Message::signal(0, "note", "k", payload.clone())) {
-            Ok(_) => sent += 1,
+        let error = loop {
+            assert!(sent < 400, "100 MiB went into a connection nobody reads");
+            match client.send(Message::signal(0, "note", "k", payload.clone())) {
+                Ok(_) => sent += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert_eq!(error.to_string(), "timed out sending to the server");
+        assert!(wire(&error).is_none());
+        assert!(client.unsent() > 0);
+        match client.flush() {
             Err(error) => break error,
+            // The kernel took all that was queued.
+            Ok(()) => assert_eq!(client.unsent(), 0),
         }
     };
-    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
-    assert_eq!(error.to_string(), "timed out sending to the server");
-    assert!(wire(&error).is_none());
-    assert!(client.unsent() > 0);
-    let error = client.flush().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
 
     // A call that waits is held to its own limit too, though it is the
