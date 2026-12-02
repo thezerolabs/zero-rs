@@ -19,6 +19,7 @@ zr-client.workspace = true
 zr-testkit.workspace = true
 zr-gateway.workspace = true
 zr-transport.workspace = true
+zr-http.workspace = true
 zr-h3.workspace = true
 bytes.workspace = true
 
