@@ -2195,17 +2195,16 @@ mod tests {
         records
     }
 
+    /// Records with their positions, as a read gives them.
+    type Positioned = Vec<(u64, Vec<u8>)>;
+
     /// Reads up to `max` records from `from`: the records, and where the
     /// next read starts.
-    #[allow(
-        clippy::type_complexity,
-        reason = "the records with their positions, and the next position"
-    )]
     fn read(
         reader: &mut SegmentReader,
         from: u64,
         max: usize,
-    ) -> Result<(Vec<(u64, Vec<u8>)>, u64), LogError> {
+    ) -> Result<(Positioned, u64), LogError> {
         let mut got = Vec::new();
         let next = reader.read(Lsn(from), max, &mut |lsn: Lsn, record: &[u8]| {
             got.push((lsn.0, record.to_vec()));
