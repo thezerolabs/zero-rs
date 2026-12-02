@@ -599,6 +599,59 @@ fn a_websocket_whose_client_vanishes_ends_its_subscriptions() {
 }
 
 #[test]
+fn a_websocket_whose_client_answers_no_ping_is_closed_and_its_subscriptions_ended() {
+    let mut s = Server::new();
+    s.send(upgrade_request());
+    assert_eq!(s.text(), switching_protocols());
+    s.send(message_frame(&Message::subscribe(1, "a")));
+    s.send(message_frame(&Message::subscribe(2, "b")));
+    assert_eq!(s.gateway.take().len(), 2);
+    let start = s.now;
+
+    // The client's end has gone without a word: the connection stays open,
+    // and nothing the server sends is answered. Each keep-alive brings a
+    // ping until the server gives up on the WebSocket.
+    let (bytes, tail) = loop {
+        s.advance(15 * SECOND);
+        let (bytes, tail) = s.recv();
+        if tail != Tail::Open || bytes != [0x89, 0x00] {
+            break (bytes, tail);
+        }
+        assert!(
+            s.now - start <= 20 * 15 * SECOND,
+            "still open {} seconds after the first ping, which was never answered",
+            (s.now - start - 15 * SECOND) / SECOND
+        );
+    };
+    // The first ping went out one keep-alive after the last thing the client
+    // sent; two keep-alives later the WebSocket is closed.
+    assert_eq!(s.now - start, 45 * SECOND);
+    assert_eq!(tail, Tail::Finished);
+    match server_events(&bytes).as_slice() {
+        [WsEvent::Close { code, .. }] => assert_eq!(*code, Some(ws::close::GOING_AWAY)),
+        other => panic!("expected a Close frame, got {other:?}"),
+    }
+    let ended: Vec<(Kind, RequestId, Bytes)> = s
+        .gateway
+        .take()
+        .into_iter()
+        .map(|m| (m.kind, m.request, m.key))
+        .collect();
+    assert_eq!(
+        ended,
+        vec![
+            (Kind::Unsubscribe, 1, Bytes::from_static(b"a")),
+            (Kind::Unsubscribe, 2, Bytes::from_static(b"b")),
+        ]
+    );
+    assert_eq!(
+        (s.handler().open_exchanges(), s.handler().open_requests()),
+        (0, 0)
+    );
+    assert!(s.carrier.is_done());
+}
+
+#[test]
 fn a_websocket_message_that_is_not_a_gateway_message_closes_it() {
     let mut s = Server::new();
     s.send(upgrade_request());
