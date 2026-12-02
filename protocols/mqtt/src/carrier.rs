@@ -49,7 +49,8 @@ const TOO_SLOW: &[u8] = b"packet is arriving too slowly";
 const NOT_CONNECT: &[u8] = b"first packet is not CONNECT";
 
 /// The name of the message a CONNECT is judged as, on a listener that
-/// requires a credential: a query with no key and no payload, whose
+/// requires a credential and wherever the CONNECT would keep, end or take
+/// over a session: a query with no key and no payload, whose
 /// credential is the client's password. The gateway's checks see it under
 /// this name; it is judged and never sent on (DX11606).
 pub const CONNECT_NAME: &str = "zr.mqtt.connect";

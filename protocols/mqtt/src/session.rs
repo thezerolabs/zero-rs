@@ -51,9 +51,12 @@ pub struct SessionLimits {
     /// The most bytes the kept sessions may be counted as holding,
     /// together.
     pub max_bytes: usize,
-    /// The most sessions one caller may have kept at once. A caller is
-    /// what the gateway's checks judged: the password the client presented
-    /// with CONNECT. Every client without a password is the same caller.
+    /// The most sessions one caller may have kept at once. A caller is the
+    /// password the client presented with CONNECT, not an identity the
+    /// gateway's checks establish: each password is a caller of its own,
+    /// and every client without a password is the same caller. Where the
+    /// checks accept any password, only `max_kept` and `max_bytes` bound a
+    /// flood of kept sessions.
     pub max_kept_per_caller: usize,
     /// The most bytes one caller's kept sessions may be counted as holding.
     pub max_bytes_per_caller: usize,
@@ -63,7 +66,8 @@ pub struct SessionLimits {
     /// have any.
     pub max_client_id: usize,
     /// How long a kept session that no connection holds lasts before it is
-    /// ended. Zero sets no bound.
+    /// ended, at the next CONNECT that names a session; it is charged until
+    /// then. Zero sets no bound.
     pub max_idle: Nanos,
 }
 

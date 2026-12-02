@@ -124,20 +124,25 @@
 //!
 //! A client that connects with the clean-session flag off has its session
 //! kept, in the [`Sessions`] table of the configuration, under its caller
-//! and client identifier. The caller is what the gateway's checks judge:
-//! the password the client presented. The same identifier under another
-//! password is another session, which neither takes over nor ends the
-//! first. Every client without a password is the same caller, as it is to
-//! the checks; so is every client of a server that judges callers only by
-//! their connection. The table holds a keyed digest of the password, never
-//! the password. A session is the client's subscriptions, each with the
-//! QoS granted and, at QoS 1, the position in the log up to which the
-//! client has had everything: the position the subscription was made at,
-//! then that of the last record whose pushes were all acknowledged, each
-//! with every push before it. The items a record publishes share its
-//! position, and a record counts only once a push from a later one has been
-//! sent, since until then more of its items may be to come. The messages
-//! themselves are in the log, not in the session.
+//! and client identifier. The caller is the password the client presented,
+//! not an identity the gateway's checks establish: two passwords are two
+//! callers, even where the checks take both for one principal, and every
+//! client without a password is the same caller. The same identifier under
+//! another password is another session, which neither takes over nor ends
+//! the first, so a client whose password is a token that rotates finds no
+//! session after the rotation. On a server whose checks accept any
+//! password, each password is a caller with a share of its own, so only the
+//! table's totals bound a flood of kept sessions: a full table refuses new
+//! kept sessions until old ones have been idle for
+//! [`SessionLimits::max_idle`]. The table holds a keyed digest of the
+//! password, never the password. A session is the client's subscriptions,
+//! each with the QoS granted and, at QoS 1, the position in the log up to
+//! which the client has had everything: the position the subscription was
+//! made at, then that of the last record whose pushes were all
+//! acknowledged, each with every push before it. The items a record
+//! publishes share its position, and a record counts only once a push from
+//! a later one has been sent, since until then more of its items may be to
+//! come. The messages themselves are in the log, not in the session.
 //!
 //! * When the client comes back with the flag off, CONNACK says session
 //!   present = 1, and its subscriptions are made again without a SUBSCRIBE.

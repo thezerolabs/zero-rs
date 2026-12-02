@@ -118,8 +118,8 @@
 //!   layer that honours body limits answers a longer body with 413 before
 //!   the binding sees it. The `limit` problem is what a longer body gets
 //!   that is handed over all the same.
-//! * A content type other than `application/json` is `notJSON`. A request
-//!   without a content type is read as JSON.
+//! * An API request without a content type, or with one other than
+//!   `application/json`, is `notJSON`. An upload may have any.
 //! * A number too large for a double, a byte order mark and a member name
 //!   that appears twice in one object each make a request `notJSON`.
 //! * `createdIds` comes back as it was sent. The binding does not follow
