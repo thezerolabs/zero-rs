@@ -84,12 +84,19 @@ fn number(text: &[u8]) -> Result<u64, CodecError> {
         .ok_or_else(|| CodecError::new("expected a number"))
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> Result<u64, CodecError> {
-    bytes
-        .get(at..at + 8)
-        .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
+/// `len` bytes from `at`, or an error if they are not all there. The sum of
+/// the two may pass what a `usize` holds: that is damage, not a panic.
+fn bytes_at(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], CodecError> {
+    at.checked_add(len)
+        .and_then(|end| bytes.get(at..end))
         .ok_or_else(|| CodecError::new("ends early"))
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64, CodecError> {
+    bytes_at(bytes, at, 8)?
+        .try_into()
+        .map(u64::from_le_bytes)
+        .map_err(|_| CodecError::new("ends early"))
 }
 
 fn put_blob(blob: &BlobRef, out: &mut Vec<u8>) {
@@ -98,13 +105,12 @@ fn put_blob(blob: &BlobRef, out: &mut Vec<u8>) {
 }
 
 fn blob_at(bytes: &[u8], at: usize) -> Result<BlobRef, CodecError> {
-    let hash = bytes
-        .get(at..at + 32)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| CodecError::new("ends early"))?;
+    let hash = bytes_at(bytes, at, 32)?
+        .try_into()
+        .map_err(|_| CodecError::new("ends early"))?;
     Ok(BlobRef {
         hash,
-        len: u64_at(bytes, at + 32)?,
+        len: u64_at(bytes, at.saturating_add(32))?,
     })
 }
 
@@ -227,12 +233,10 @@ impl App for Inbox {
         let mut state = State::default();
         let mut at = 8;
         for _ in 0..u64_at(bytes, 0)? {
-            let len = u64_at(bytes, at)? as usize;
+            // A length past the end, however large, is damage.
+            let len = usize::try_from(u64_at(bytes, at)?).unwrap_or(usize::MAX);
             at += 8;
-            let mailbox = bytes
-                .get(at..at + len)
-                .ok_or_else(|| CodecError::new("ends early"))?
-                .to_vec();
+            let mailbox = bytes_at(bytes, at, len)?.to_vec();
             at += len;
             let count = u64_at(bytes, at)?;
             at += 8;

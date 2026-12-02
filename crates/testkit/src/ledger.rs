@@ -149,9 +149,12 @@ impl State {
         self.accounts.get(account).copied().unwrap_or(0)
     }
 
-    /// The sum of every account.
+    /// The sum of every account. A sum that passes `u64::MAX` is `u64::MAX`:
+    /// it does not wrap, and it does not panic.
     pub fn total(&self) -> u64 {
-        self.accounts.values().sum()
+        self.accounts
+            .values()
+            .fold(0, |sum, balance| sum.saturating_add(*balance))
     }
 }
 
