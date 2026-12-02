@@ -634,7 +634,8 @@ pub struct Replica {
     releasing: bool,
     /// The base named for the last snapshot sent to a peer, and when: the
     /// log is not released past it for an election timeout, so that the
-    /// peer finds the batches after it here once it has the snapshot.
+    /// peer finds the batches after it here once it has the snapshot, as
+    /// long as the log has room for a pipeline of batches besides.
     sending: Option<(u64, Nanos)>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
@@ -1084,23 +1085,29 @@ impl Replica {
     /// durable snapshot of the replica's standby, and whatever else reads
     /// the log, no longer need it. Only committed batches that the log can
     /// be read up to go, at most `release_step` of them at a time, never
-    /// past a snapshot being sent to a peer, and never past a read waiting
-    /// for its barrier, whose answer names the position it sees. The
-    /// superblock that says where the log now starts is written before
-    /// their files are removed (D366). A replica that is not anchored
-    /// releases too, under a superblock marked as recovering: its log can
-    /// fill before it has brought it into line with its primary's, which
-    /// it could then never do (D369, D386).
+    /// past a snapshot being sent to a peer while the log has room for a
+    /// pipeline of batches besides, and never past a read waiting for its
+    /// barrier, whose answer names the position it sees. The superblock
+    /// that says where the log now starts is written before their files
+    /// are removed (D366). A replica that is not anchored releases too,
+    /// under a superblock marked as recovering: its log can fill before it
+    /// has brought it into line with its primary's, which it could then
+    /// never do (D369, D386).
     pub fn release(&mut self, now: Nanos, upto: Lsn, out: &mut Vec<Output>) {
         if self.status == Status::Stopped || self.releasing || !self.room() {
             return;
         }
         let mut limit = upto.0.min(self.commit).min(self.readable);
         if let Some((base, at)) = self.sending {
-            if now < at + self.cfg.election_timeout {
-                limit = limit.min(base);
-            } else {
+            if now >= at + self.cfg.election_timeout {
                 self.sending = None;
+            } else if self.log.len() + self.cfg.pipeline < self.cfg.max_batches {
+                // The batches after the snapshot are kept for the peer
+                // only out of room the log does not need: past that, the
+                // log would refuse what its primary takes, and a peer that
+                // then finds them released takes a newer snapshot, as it
+                // does once the hold has run out (D372).
+                limit = limit.min(base);
             }
         }
         if let Some(r) = self.reads.front() {
