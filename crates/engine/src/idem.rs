@@ -64,6 +64,18 @@ pub(crate) struct IdemTable {
     bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    /// What files a routing key: `hash64`, or a hash the tests of this
+    /// module choose, so that they can put many routing keys at one place.
+    #[cfg(test)]
+    hash: fn(&[u8]) -> u64,
+}
+
+/// Whether two routing keys are the same. The tests of this module count how
+/// often the table compares two.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(test)]
+    tests::COMPARED.with(|c| c.set(c.get() + 1));
+    a == b
 }
 
 impl IdemTable {
@@ -77,18 +89,46 @@ impl IdemTable {
             bytes: 0,
             max_entries,
             max_bytes,
+            #[cfg(test)]
+            hash: hash64,
         }
+    }
+
+    /// A table that files a routing key by `hash` instead of `hash64`.
+    #[cfg(test)]
+    fn with_hash(max_entries: usize, max_bytes: usize, hash: fn(&[u8]) -> u64) -> IdemTable {
+        IdemTable {
+            hash,
+            ..IdemTable::new(max_entries, max_bytes)
+        }
+    }
+
+    /// Where the command sent with idempotency key `key` and routing key
+    /// `routing` is filed.
+    fn place(&self, key: IdemKey, routing: &[u8]) -> Scoped {
+        #[cfg(not(test))]
+        let hash = hash64;
+        #[cfg(test)]
+        let hash = self.hash;
+        (key, hash(routing))
+    }
+
+    /// The memory the table has taken for places held by more than one
+    /// routing key, counted in entries it has room for.
+    #[cfg(test)]
+    fn room_for_shared_places(&self) -> usize {
+        self.shared.capacity() + self.shared.values().map(Vec::capacity).sum::<usize>()
     }
 
     /// The command sent with idempotency key `key` and routing key
     /// `routing`, if it is remembered.
     pub(crate) fn get(&self, key: IdemKey, routing: &[u8]) -> Option<&Entry> {
-        let k = (key, hash64(routing));
+        let k = self.place(key, routing);
         let held = self.map.get(&k)?;
-        if *held.key == *routing {
+        if same(&held.key, routing) {
             return Some(held);
         }
-        self.shared.get(&k)?.iter().find(|e| *e.key == *routing)
+        self.shared.get(&k)?.iter().find(|e| same(&e.key, routing))
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -101,7 +141,7 @@ impl IdemTable {
         if self.max_entries == 0 {
             return;
         }
-        let k = (key, hash64(routing));
+        let k = self.place(key, routing);
         if routing.len() + reply.len() > self.max_bytes {
             // A command that can never fit is not remembered, and nothing
             // else is forgotten to make room for it. An older reply for the
@@ -124,11 +164,11 @@ impl IdemTable {
         self.bytes += entry.size();
         let old = match self.map.get_mut(&k) {
             None => self.map.insert(k, entry),
-            Some(held) if *held.key == *routing => Some(std::mem::replace(held, entry)),
+            Some(held) if same(&held.key, routing) => Some(std::mem::replace(held, entry)),
             Some(_) => {
                 // Another routing key with the same hash holds the place.
                 let others = self.shared.entry(k).or_default();
-                let old = match others.iter().position(|e| *e.key == *routing) {
+                let old = match others.iter().position(|e| same(&e.key, routing)) {
                     Some(at) => Some(others.remove(at)),
                     None => {
                         self.sharing += 1;
@@ -211,7 +251,15 @@ impl IdemTable {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    thread_local! {
+        /// How many times the table has compared two routing keys on this
+        /// thread.
+        pub(super) static COMPARED: Cell<u64> = const { Cell::new(0) };
+    }
 
     /// Two routing keys that differ and have the same hash.
     fn colliding() -> ([u8; 8], [u8; 8]) {
