@@ -335,6 +335,10 @@ above 13 will likewise go only to a client that has said it reads it.
 
 Where the outcome is not known, a command with an idempotency key can be
 sent again, to the primary where one is named, to learn it (section 7.4).
+Sending again does not settle the case of a reply longer than the client
+takes (section 8.2): the command is not carried out again, but its reply
+is again replaced by `Internal`, so the outcome stays not known, never
+wrong.
 
 ## 7. Requests
 
