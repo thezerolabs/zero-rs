@@ -722,7 +722,10 @@ impl<A: App> Edge<A> {
     }
 
     /// Makes a connection of a socket a listener gave, or closes the socket
-    /// if the edge has no room for it.
+    /// with nothing sent. Every socket closed is counted once: at the limit
+    /// when the edge has no room for it, as refused when its address holds
+    /// too many connections, and with the accepts that failed when it could
+    /// not be opened, registered with the poll or put in the table.
     fn take_in(
         &mut self,
         i: usize,
@@ -760,6 +763,7 @@ impl<A: App> Edge<A> {
         let opened = opened.filter(|_| fault != Some(tests::Step::Open));
         let Some(mut conn) = opened else {
             self.sources.leave(source);
+            self.counts.accept_errors += 1;
             return;
         };
         conn.source = source;
@@ -778,6 +782,7 @@ impl<A: App> Edge<A> {
         };
         if registered.is_err() {
             self.sources.leave(source);
+            self.counts.accept_errors += 1;
             return;
         }
         conn.queued = true;
@@ -786,6 +791,7 @@ impl<A: App> Edge<A> {
         debug_assert_eq!(taken, Some(id));
         if taken.is_none() {
             self.sources.leave(source);
+            self.counts.accept_errors += 1;
             return;
         }
         if let Some(label) = label {
