@@ -45,10 +45,21 @@
 //! IPv6 address, finds none. Over plain TCP a first message that names a
 //! replica is believed (D351), so it is no guard against a sender that
 //! names one.
+//!
+//! A connection that proves a replica takes the place of that replica's
+//! older connection, if one is still read, and closes it: each peer sends
+//! over one connection at a time, so a replica that dials anew, after its
+//! connection broke without a word reaching this node, does not leave the
+//! dead one holding a slot. A replica that vanishes and never dials again
+//! leaves its last connection holding one slot, and nothing bounds for how
+//! long: a node writes nothing on the connections it takes, and they have
+//! no keep-alive. Over plain TCP a sender whose first message names a
+//! replica takes that replica's place too, and so can cut it off, as it can
+//! already speak as it (D351).
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -396,6 +407,22 @@ struct Held {
     /// Those in the kept slots, by the address they come from, as
     /// `open_by_address`: at most [`LinkConfig::kept`] entries.
     kept_by_address: HashMap<IpAddr, usize>,
+    /// The proven connection of each replica, by the replica it proved: at
+    /// most one, since a newer connection that proves the same replica
+    /// takes the older one's place, and closes it.
+    proven: HashMap<u16, Proven>,
+    /// The number the next slot gets.
+    next: u64,
+}
+
+/// The proven connection of a replica.
+#[derive(Debug)]
+struct Proven {
+    /// The number of its slot.
+    slot: u64,
+    /// A handle on its socket, by which a newer connection that proves the
+    /// same replica closes it.
+    socket: Option<TcpStream>,
 }
 
 /// Why a connection from a peer was not taken.
@@ -468,6 +495,22 @@ impl Held {
         }
         self.all -= 1;
     }
+
+    /// Makes `proven` the connection of `replica`, and returns the socket of
+    /// the one it takes the place of, to be closed.
+    fn replace(&mut self, replica: u16, proven: Proven) -> Option<TcpStream> {
+        self.proven.insert(replica, proven)?.socket
+    }
+
+    /// The connection of slot `slot`, which proved `replica`, has closed: it
+    /// is forgotten, unless a newer one has taken its place. Returns its
+    /// socket, if it was still there.
+    fn forget(&mut self, replica: u16, slot: u64) -> Option<TcpStream> {
+        if self.proven.get(&replica)?.slot != slot {
+            return None;
+        }
+        self.proven.remove(&replica)?.socket
+    }
 }
 
 /// The slot one connection from a peer holds, from when the node takes it
@@ -477,13 +520,24 @@ struct Slot {
     from: IpAddr,
     /// Where it held its place until it proved which replica it is.
     pool: Pool,
-    proven: bool,
+    /// Its number, by which the table of proven connections knows it.
+    number: u64,
+    /// A handle on its connection's socket, which the table of proven
+    /// connections takes once it proves a replica.
+    socket: Option<TcpStream>,
+    /// The replica it proved, once it has.
+    proven: Option<u16>,
 }
 
 impl Slot {
     /// Takes a slot for a connection from `from`, if there is room.
     fn take(state: &Arc<State>, from: IpAddr, admission: &Admission) -> Result<Slot, Crowded> {
-        let pool = lock(&state.held).take(from, admission)?;
+        let (pool, number) = {
+            let mut held = lock(&state.held);
+            let pool = held.take(from, admission)?;
+            held.next += 1;
+            (pool, held.next)
+        };
         if pool == Pool::Kept {
             state.taken_into_reserve.fetch_add(1, Ordering::Relaxed);
         }
@@ -491,22 +545,46 @@ impl Slot {
             state: state.clone(),
             from,
             pool,
-            proven: false,
+            number,
+            socket: None,
+            proven: None,
         })
     }
 
-    /// The connection has proved which replica it is.
-    fn prove(&mut self) {
-        if !self.proven {
-            self.proven = true;
-            lock(&self.state.held).prove(self.from, self.pool);
+    /// The connection has proved it is `replica`. It takes the place of the
+    /// replica's older connection, if one is still read, and closes it: each
+    /// peer sends over one connection at a time, so the older one is dead,
+    /// or about to be, and would otherwise hold its slot until it ends.
+    fn prove(&mut self, replica: u16) {
+        if self.proven.is_some() {
+            return;
+        }
+        self.proven = Some(replica);
+        let older = {
+            let mut held = lock(&self.state.held);
+            held.prove(self.from, self.pool);
+            let proven = Proven {
+                slot: self.number,
+                socket: self.socket.take(),
+            };
+            held.replace(replica, proven)
+        };
+        // Its reader finds the end of the stream, and gives its slot back.
+        if let Some(older) = older {
+            let _ = older.shutdown(Shutdown::Both);
         }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.state.held).close(self.from, self.pool, self.proven);
+        let socket = {
+            let mut held = lock(&self.state.held);
+            held.close(self.from, self.pool, self.proven.is_some());
+            self.proven
+                .and_then(|replica| held.forget(replica, self.number))
+        };
+        drop(socket);
     }
 }
 
@@ -790,8 +868,16 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 /// setup, and the connection must bring its first whole message as soon,
 /// so that a connection that says nothing gives its slot back as it does
 /// over a security (D397). A setup that proves a replica of the group, or
-/// over plain TCP a first message that names one, proves the connection.
+/// over plain TCP a first message that names one, proves the connection,
+/// which then takes the place of any older connection of that replica.
 fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
+    match tcp.try_clone() {
+        Ok(socket) => slot.socket = Some(socket),
+        Err(_) => {
+            state.refused.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let Some(security) = &node.security else {
         let first_by = Some(deadline);
@@ -802,7 +888,7 @@ fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, m
         // A peer that proves to be this node, or no replica of the group,
         // is not one of its peers.
         Ok((mut stream, peer)) if node.is_peer(peer) => {
-            slot.prove();
+            slot.prove(peer);
             read(
                 state,
                 &mut *stream,
@@ -900,8 +986,10 @@ fn read<S: Read + ?Sized>(
         if !fill(state, stream, &mut body, by) {
             return;
         }
-        if by.take().is_some() && sender(&body).is_some_and(|from| node.is_peer(from)) {
-            slot.prove();
+        if by.take().is_some()
+            && let Some(from) = sender(&body).filter(|&from| node.is_peer(from))
+        {
+            slot.prove(from);
         }
         if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
             state.refused.fetch_add(1, Ordering::Relaxed);
