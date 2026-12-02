@@ -8,11 +8,13 @@
 //!
 //! A partition that is a replica of a group also counts the work of its
 //! disk thread, and what its threads hand each other ([`GroupStats`]).
-//! Each of those counters is written by one thread only, which adds to it
-//! with a load and a store, and is read from where it is counted: nothing
-//! is locked and nothing is copied to publish it (DX22002). The two that
-//! several threads may write at once are written only by a thread that has
-//! just found another asleep and is about to wake it.
+//! Each of those counters but three is written by one thread only, which
+//! adds to it with a load and a store, and is read from where it is
+//! counted: nothing is locked and nothing is copied to publish it
+//! (DX22002). The three that several threads may write at once are added
+//! to as one step, off the paths that run for each command: two by a
+//! thread that has just found another asleep and is about to wake it, one
+//! by a reader of the log that lists its directory (DX22021).
 
 use std::fmt;
 use std::sync::Arc;

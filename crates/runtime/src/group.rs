@@ -38,8 +38,10 @@
 //! What a replica's disk work costs is counted where its store calls its
 //! directories and files, and where the disk thread runs an operation:
 //! the store is handed directories that count and time each creation,
-//! write and sync on their way through (DX22001). A store that keeps its
-//! batches another way fills the same counters.
+//! write, sync and listing on their way through (DX22001). A store that
+//! keeps its batches another way fills the same counters. The readers of
+//! the log are handed its directory so that their listings of it are
+//! counted too (DX22021).
 //!
 //! What the replica's threads hand each other is counted here too, where
 //! the partition hands something on or takes something: the messages it
