@@ -72,7 +72,11 @@
 //!
 //! To start a group of three, start a runtime on each of three machines,
 //! each with its own number, from 0, and the same list of the addresses
-//! at which the nodes listen for each other:
+//! at which the nodes listen for each other. A group across hosts talks
+//! over `zero-rs-server`'s `TlsLinks`, which come after this example. The
+//! example gives the nodes this crate's plain [`TcpLinks`], the choice for
+//! a network the group trusts, as every other step is the same with
+//! either:
 //!
 //! ```no_run
 //! # use zr_testkit::ledger::Ledger;
@@ -106,9 +110,7 @@
 //! out, is started with a list of one address and `GroupConfig::new(7, 0,
 //! 1)`.
 //!
-//! [`TcpLinks`] as made here are plain TCP, neither encrypted nor
-//! authenticated, for a network the group trusts (D351). On a network it
-//! does not trust, run the group over `zero-rs-server`'s `TlsLinks`: the same
+//! A group across hosts runs over `zero-rs-server`'s `TlsLinks`: the same
 //! links, each connection over TLS that proves both ends (D392). Every
 //! node then holds a certificate and key from the group's own certificate
 //! authority, and trusts that authority alone. The certificate names the
@@ -121,6 +123,13 @@
 //! let tls = PeerTls::from_pem_files(me, &names, "ca.pem", "node.pem", "node-key.pem")?;
 //! let links = TlsLinks::bind(peers, tls, LinkConfig::default())?;
 //! ```
+//!
+//! [`TcpLinks`] as made in the example are plain TCP, neither encrypted
+//! nor authenticated: whoever can reach a node's peer address can speak as
+//! any replica, and whoever is on the path can read and change what the
+//! replicas say (D351). They are the choice for a network the group
+//! trusts, such as one host or a private network that nothing else
+//! reaches.
 //!
 //! `zero-rs-server` documents them. Another transport can be given as
 //! [`PeerLinks`], or as a [`LinkSecurity`] that sets up the connections of

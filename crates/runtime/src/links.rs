@@ -9,10 +9,12 @@
 //! [`PeerLinks`] is what the runtime asks of the links, so that a test or a
 //! simulator can carry the messages its own way. [`TcpLinks`] carries them
 //! over TCP, with a thread for each peer it sends to and one for each
-//! connection it reads from. As [`TcpLinks::new`] makes them they are plain
-//! TCP. Given a [`LinkSecurity`], they first set up each connection with it:
-//! `zero-rs-server`'s TLS links do so to encrypt every connection and prove
-//! which replica is at each end (D392).
+//! connection it reads from. Given a [`LinkSecurity`], they first set up
+//! each connection with it: `zero-rs-server`'s TLS links, the links for a
+//! group across hosts, do so to encrypt every connection and prove which
+//! replica is at each end (D392). Without one, as [`TcpLinks::new`] makes
+//! them, they are plain TCP, the choice for a network the group trusts
+//! (D351).
 //!
 //! Nothing a link holds grows without limit. Each peer has a queue of a set
 //! number of messages, and a message that finds it full is dropped, as a
@@ -25,12 +27,16 @@
 //! one that has. Over a [`LinkSecurity`] a connection proves it by its
 //! setup; over plain TCP, where nothing is proved, by a first whole message
 //! that names a replica of the group, other than this node, as its sender.
-//! Until then it has two seconds to bring that setup or that message, one
-//! address holds at most [`LinkConfig::max_unproven_per_address`] such
-//! connections, and together they never take the last
-//! [`LinkConfig::reserved_for_proven`] slots of [`LinkConfig::max_inbound`].
-//! So connections that say nothing, from one address, cannot keep the
-//! group's replicas out.
+//! Until then it has two seconds to bring that setup or that message, and
+//! one address holds at most [`LinkConfig::max_unproven_per_address`] such
+//! connections, so connections that say nothing, from one address, cannot
+//! keep the group's replicas out. Together the unproven connections never
+//! take the last [`LinkConfig::reserved_for_proven`] slots of
+//! [`LinkConfig::max_inbound`]; since every connection arrives unproven,
+//! those slots let no new connection in, and connections from several
+//! addresses can still fill the rest. Over plain TCP a first message that
+//! names a replica is believed (D351), so it is no guard against a sender
+//! that names one.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -130,11 +136,14 @@ pub struct LinkConfig {
     /// its sender; it then no longer counts here. 0 is taken as 1.
     pub max_unproven_per_address: usize,
     /// How many of the [`max_inbound`](Self::max_inbound) slots connections
-    /// that have not proved which replica they are never take: they are
-    /// kept for connections that have. Fewer are kept where `max_inbound`
-    /// would otherwise leave the unproven connections less room than one
-    /// address may hold, so that a node with few slots still takes its
-    /// peers; the guard against one address then no longer holds.
+    /// that have not proved which replica they are never take. Every
+    /// connection arrives unproven, so these slots let no new connection
+    /// in: they only bound how many unproven connections are read at once,
+    /// and connections from several addresses can still fill the rest.
+    /// Fewer are kept where `max_inbound` would otherwise leave the unproven
+    /// connections less room than one address may hold, so that a node with
+    /// few slots still takes its peers; the guard against one address then
+    /// no longer holds.
     pub reserved_for_proven: usize,
 }
 
@@ -351,12 +360,16 @@ impl Node {
 /// Links over TCP: a listener for the peers, and a connection to each of
 /// them made by a thread of its own.
 ///
+/// A group across hosts runs them secured: [`TcpLinks::secured`] sets up
+/// each connection with a [`LinkSecurity`], as `zero-rs-server`'s TLS links
+/// do to encrypt it and prove which replica is at each end (D392). As
+/// [`TcpLinks::bind`] and [`TcpLinks::new`] make them, nothing is encrypted
+/// or authenticated: whoever can reach the peer address can speak as any
+/// replica, so plain links are the choice for a network the group trusts
+/// (D351).
+///
 /// A message goes on the wire as its length, four bytes little-endian, then
-/// the message. As [`TcpLinks::bind`] and [`TcpLinks::new`] make them,
-/// nothing is encrypted or authenticated: the links are for a network the
-/// group trusts (D351). [`TcpLinks::secured`] runs them over a
-/// [`LinkSecurity`] instead, as `zero-rs-server`'s TLS links do for a
-/// network the group does not trust (D392).
+/// the message.
 pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
@@ -372,7 +385,9 @@ pub struct TcpLinks {
 
 impl TcpLinks {
     /// Links for replica `me` of a group whose replicas listen at `peers`,
-    /// in the order of their numbers. Listens at `peers[me]` at once.
+    /// in the order of their numbers. Listens at `peers[me]` at once. They
+    /// are plain, for a network the group trusts, until
+    /// [`TcpLinks::secured`] is given a security.
     pub fn bind(me: u16, peers: Vec<SocketAddr>, cfg: LinkConfig) -> io::Result<TcpLinks> {
         let at = peers
             .get(usize::from(me))
@@ -383,7 +398,8 @@ impl TcpLinks {
 
     /// Links for replica `me`, which listens on `listener`, of a group whose
     /// replicas listen at `peers`. For a group whose listeners are bound
-    /// before their addresses are known, as on port 0.
+    /// before their addresses are known, as on port 0. They are plain, as
+    /// [`TcpLinks::bind`] makes them.
     pub fn new(
         me: u16,
         listener: TcpListener,

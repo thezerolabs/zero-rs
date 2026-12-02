@@ -39,11 +39,13 @@
 //! [`Server::edge_stats`] gives the edges' figures to the program itself.
 //!
 //! The runtimes of a replication group talk to each other over links of
-//! their own, which each runtime is given when it starts. [`TlsLinks`] run
-//! them over TLS on which every connection proves both ends, for a group on
-//! a network it does not trust; [`PeerTls`] is what each node needs for
-//! that: its certificate from the group's own authority, which names its
-//! replica.
+//! their own, which each runtime is given when it starts. A group across
+//! hosts runs them as [`TlsLinks`], over TLS on which every connection
+//! proves both ends; [`PeerTls`] is what each node needs for that: its
+//! certificate from the group's own authority, which names its replica.
+//! The runtime's `TcpLinks` carry the same messages over plain TCP, neither
+//! encrypted nor authenticated, and are the choice for a network the group
+//! trusts, such as one host or a private network that nothing else reaches.
 //!
 //! ```no_run
 //! use zr_runtime::Runtime;

@@ -174,8 +174,9 @@ impl fmt::Debug for PeerTls {
 }
 
 /// The links between the replicas of a group over TLS: the runtime's
-/// [`TcpLinks`], with every connection set up by [`PeerTls`], for a group on
-/// a network it does not trust (D392).
+/// [`TcpLinks`], with every connection set up by [`PeerTls`] (D392). They
+/// are the links for a group across hosts; the plain [`TcpLinks`] are the
+/// choice for a network the group trusts.
 ///
 /// Each connection proves both ends. The node that dials asks for the
 /// replica it means to reach by name, and takes the connection only from a
@@ -196,7 +197,11 @@ impl fmt::Debug for PeerTls {
 /// setup fails, or that brings a record that does not decrypt, is closed
 /// alone and counted: in [`LinkStats::failed`] on the node that dialled,
 /// which tries again after a pause that doubles, and in
-/// [`LinkStats::refused`] on the node that took it.
+/// [`LinkStats::refused`] on the node that took it. Until its handshake has
+/// named a replica of the group other than this node, a connection counts
+/// against the limit of its address,
+/// [`LinkConfig::max_unproven_per_address`], and against the room that
+/// [`LinkConfig::reserved_for_proven`] leaves such connections.
 ///
 /// A group of three, with one node per machine:
 ///
