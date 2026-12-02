@@ -1707,4 +1707,114 @@ mod tests {
             Ok(_) => panic!("a latency edge started where nothing can be pinned"),
         }
     }
+
+    /// The threads of this process the runtime starts without a processor
+    /// of their own, by name, each with its id and the processors it may
+    /// run on.
+    #[cfg(target_os = "linux")]
+    fn unpinned_runtime_threads() -> Vec<(String, u32, Vec<usize>)> {
+        let mut found = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap() {
+            let task = task.unwrap().path();
+            // A thread that ended since the directory was read has no files.
+            let (Ok(comm), Ok(status)) = (
+                std::fs::read_to_string(task.join("comm")),
+                std::fs::read_to_string(task.join("status")),
+            ) else {
+                continue;
+            };
+            let name = comm.trim().to_string();
+            let unpinned = ["zr-sync", "zr-prepare"].contains(&name.as_str())
+                || name.starts_with("zr-follow-")
+                || name.starts_with("zr-blobs-");
+            if !unpinned {
+                continue;
+            }
+            let list = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+                .expect("a thread's status names the processors it may run on");
+            let mut cores = Vec::new();
+            for part in list.trim().split(',').filter(|part| !part.is_empty()) {
+                match part.split_once('-') {
+                    Some((from, to)) => {
+                        cores.extend(from.parse::<usize>().unwrap()..=to.parse::<usize>().unwrap())
+                    }
+                    None => cores.push(part.parse().unwrap()),
+                }
+            }
+            let id = task.file_name().unwrap().to_str().unwrap().parse().unwrap();
+            found.push((name, id, cores));
+        }
+        found.sort();
+        found
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_the_edges_pinned_the_runtimes_unpinned_threads_keep_off_their_processors() {
+        let allowed: Vec<usize> = zr_io::thread::allowed_cores().unwrap().iter().collect();
+        if allowed.len() < 3 {
+            println!("skipped: this needs three processors, and there is {allowed:?}");
+            return;
+        }
+        let (edge, partition) = (allowed[allowed.len() - 2], allowed[allowed.len() - 1]);
+        // A log written and synced by helper threads, as where there is no
+        // io_uring, in segments small enough to roll every few commands.
+        let root = std::env::temp_dir().join(format!("zr-edge-keep-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let options = zr_io::StdOptions {
+            uring: false,
+            ..zr_io::StdOptions::default()
+        };
+        let storage = zr_runtime::DirStorage::open_with(&root, options)
+            .unwrap()
+            .segment_size(16 << 10);
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .storage(storage)
+            .configure(|cfg| {
+                cfg.partitions = 1;
+                cfg.pin_from = Some(partition);
+            })
+            .start()
+            .unwrap();
+        let server = crate::Server::builder(&runtime)
+            .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+            .configure(|c| {
+                c.profile = Some(Profile::Frugal);
+                c.pin_from = Some(edge);
+            })
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        for _ in 0..8 {
+            let memo = zr_testkit::ledger::Command::Memo(vec![7; 4000]);
+            match handle.command("account".to_string(), memo).wait() {
+                zr_runtime::Outcome::Accepted { .. } => {}
+                other => panic!("a memo was not accepted: {other:?}"),
+            }
+        }
+        let threads = unpinned_runtime_threads();
+        server.shutdown();
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        // This runtime's are those kept off its partition's processor: the
+        // runtimes of the tests that run beside this one keep off none.
+        let ours: Vec<_> = threads
+            .into_iter()
+            .filter(|(_, _, cores)| !cores.contains(&partition))
+            .collect();
+        for named in ["zr-sync", "zr-follow-0"] {
+            assert!(
+                ours.iter().any(|(name, ..)| name == named),
+                "no thread {named} keeps off processor {partition}: {ours:?}"
+            );
+        }
+        for (name, id, cores) in &ours {
+            assert!(
+                !cores.contains(&edge),
+                "{name} (thread {id}) may run on processor {edge}, the edge's: {cores:?}"
+            );
+        }
+    }
 }
