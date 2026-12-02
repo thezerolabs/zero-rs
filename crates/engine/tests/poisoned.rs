@@ -427,3 +427,28 @@ fn a_query_that_panics_is_refused_alone_and_the_engine_goes_on() {
         "{out:?}"
     );
 }
+
+#[test]
+fn a_query_that_panics_on_records_not_yet_durable_is_refused_once_they_are() {
+    let log = MemLog::new();
+    let mut e = open(&log, ());
+    let a = Caller::key(b"a");
+    log.hold(true);
+    e.command(1, &a, None, 5);
+    e.tick();
+
+    // The panic came from reading a state with a record that is not
+    // durable, so what it said waits for that record, as an answer would.
+    e.query(2, &a, None, &UNANSWERED);
+    let early = drain(&mut e);
+    assert!(early.is_empty(), "{early:?}");
+    log.hold(false);
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[0].0, 1);
+    assert!(matches!(out[0].1, Outcome::Accepted { .. }), "{out:?}");
+    assert_eq!(out[1].0, 2);
+    let refusal = out[1].1.refusal().expect("the query is refused");
+    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
+    assert!(!e.is_poisoned());
+}
