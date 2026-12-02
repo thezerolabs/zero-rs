@@ -2408,10 +2408,12 @@ impl Client {
     /// first, behind what is kept already. If it makes the loss good, the
     /// call that goes on after it sees each of them, in the order they
     /// came, as it would have had they been read while it waited. If not,
-    /// that call returns the error, and the calls after it hand them out,
-    /// in the order they came, behind what was waiting already and before
-    /// anything read after them. A client that does not keeps them for
-    /// [`recv`](Client::recv), as far as there is room.
+    /// a call that sends, or that waits for one reply in particular,
+    /// returns the error at once; [`recv`](Client::recv) and
+    /// [`Pipeline::recv`] hand them out first, in the order they came,
+    /// behind what was waiting already, and only then the error. A client
+    /// that does not connect again keeps them for [`recv`](Client::recv),
+    /// as far as there is room.
     fn writes_over(&mut self, cause: Failure) -> io::Error {
         self.write_end = Some(cause.clone());
         if self.read_ahead().is_err() {
