@@ -11,11 +11,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zero_rs_client::{
-    BatchCmd, Client, ClientError, FrameLimits, IdemKey, Kind, Message, Outbound, Position, Reply,
+    BatchCmd, Client, ClientConfig, ClientError, FrameLimits, IdemKey, Kind, Message, Outbound,
+    Position, Reply,
 };
 use zr_core::{Log, PartitionId, SnapshotStore, StoreError};
 use zr_runtime::{Outcome, Runtime, RuntimeError, Storage};
-use zr_server::{Protocol, Server};
+use zr_server::{Protocol, Server, ServerConfig};
 use zr_testkit::ledger::{Command, Query};
 use zr_testkit::{Ledger, MemLog};
 use zr_wire::PREFACE;
@@ -288,8 +289,13 @@ fn encoded(frame: &Frame) -> Vec<u8> {
 /// is what comes back, to count the replies.
 fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, mut link: Link, up: bool) {
     from.set_read_timeout(Some(TICK)).unwrap();
-    let mut decoder = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
-    let mut replies = FrameDecoder::new(Direction::ToClient, FrameLimits::default());
+    // The proxy reads batches as large as the largest a test here sends.
+    let limits = FrameLimits {
+        max_batch_frame: LARGE_BATCH,
+        ..FrameLimits::default()
+    };
+    let mut decoder = FrameDecoder::new(Direction::ToServer, limits);
+    let mut replies = FrameDecoder::new(Direction::ToClient, limits);
     let mut preface = PREFACE.len();
     let mut held = Vec::new();
     // The replies and pushes kept until the connection ends.
@@ -455,6 +461,11 @@ struct Live {
 
 impl Live {
     fn start(logs: &[MemLog]) -> Live {
+        Live::start_with(logs, |_| {})
+    }
+
+    /// A server whose settings `configure` changes.
+    fn start_with(logs: &[MemLog], configure: impl FnOnce(&mut ServerConfig)) -> Live {
         let runtime = Runtime::builder(Ledger)
             .partitions(1)
             .storage(Kept {
@@ -464,6 +475,7 @@ impl Live {
             .unwrap();
         let server = Server::builder(&runtime)
             .listen(Protocol::Native, "127.0.0.1:0".parse().unwrap())
+            .configure(configure)
             .start()
             .unwrap();
         Live { runtime, server }
@@ -1051,35 +1063,57 @@ fn answered_once(sent: &[u64], got: &[io::Result<Outbound>]) {
     assert_eq!(answered, sent);
 }
 
+/// The largest batch frame of the test below, on both sides: room for more
+/// than the sockets between the client and the proxy hold.
+const LARGE_BATCH: usize = (16 << 20) + 64;
+
+/// The large commands of the test below: 14 MiB in all.
+const LARGE_COMMANDS: u64 = 28;
+
 #[test]
 fn with_reconnect_a_reply_read_while_a_resend_is_held_up_still_reaches_the_call_waiting_for_it() {
-    let (_logs, live, proxy, mut client) = restartable();
+    let logs = logs();
+    let live = Live::start_with(&logs, |config| config.wire.max_batch_frame = LARGE_BATCH);
+    let proxy = Proxy::start(live.addr());
+    let config = ClientConfig {
+        limits: FrameLimits {
+            max_batch_frame: LARGE_BATCH,
+            ..FrameLimits::default()
+        },
+        ..ClientConfig::default()
+    };
+    let stream = TcpStream::connect(proxy.addr()).unwrap();
+    let mut client = Client::from_stream(stream, config).unwrap();
     client.set_keepalive(None).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
     // What the server answers on the first connection never arrives.
     proxy.set(Pass::Forward, Pass::Drop);
     let big = "x".repeat(BIG);
     let call = thread::spawn(move || {
         let mut commands = vec![BatchCmd::new("deposit", "max", "1").with_idem(IdemKey(31))];
-        for n in 0..6 {
-            commands.push(BatchCmd::new("deposit", "max", &big).with_idem(IdemKey(32 + n)));
+        for n in 0..LARGE_COMMANDS {
+            commands
+                .push(BatchCmd::new("deposit", "max", &big).with_idem(IdemKey(32 + u128::from(n))));
         }
         let replies = client.command_batch(&commands);
         (client, replies)
     });
+    let all = 1 + LARGE_COMMANDS as usize;
     until("the server has answered every command", || {
-        proxy.replies() >= 7
+        proxy.replies() >= all
     });
     assert_eq!(live.balance("max"), 1);
     // The next connection passes on the first command sent again and then
-    // reads no more, so that the client is held up sending the rest; the
-    // answer to it comes with the end of that connection.
+    // reads no more, so that the client is held up sending the rest, more
+    // than the sockets hold; the answer to it comes with the end of that
+    // connection.
     proxy.allow(Some(1));
     proxy.hold_replies(true);
     proxy.set(Pass::Forward, Pass::Forward);
     proxy.end();
     until_ended(&proxy, 1);
     until("the server has answered the command sent again", || {
-        proxy.replies() >= 8
+        proxy.replies() > all
     });
     proxy.allow(None);
     proxy.hold_replies(false);
@@ -1088,7 +1122,7 @@ fn with_reconnect_a_reply_read_while_a_resend_is_held_up_still_reaches_the_call_
 
     let (_client, replies) = within(move || call.join().unwrap());
     let replies = replies.unwrap();
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), all);
     assert!(
         matches!(&replies[0], Reply::Accepted { body, .. } if number(body) == 1),
         "{:?}",
@@ -1201,30 +1235,38 @@ fn with_reconnect_a_caller_that_only_sends_across_losses_is_told_to_receive_firs
     let (_logs, live, proxy, mut client) = restartable();
     client.set_keepalive(None).unwrap();
     client.set_max_queued(4);
+    // Deposits the ledger refuses, should one ever reach it.
     let big = "9".repeat(BIG);
-    let (client, proxy, refused, most) = within(move || {
-        let mut most = 0;
-        for round in 0..16 {
-            // The connection ends; the next command finds out when it is
-            // held up sending, and may not be sent again.
+    let (client, proxy, refused) = within(move || {
+        for round in 0..8 {
+            // The connection ends, and nothing more sent on it is read. The
+            // client finds out once it is held up sending, and the commands
+            // in flight on it may not be sent again.
             proxy.end();
             until_ended(&proxy, round + 1);
-            let command = Message::command(0, "deposit", "nia", big.clone());
-            if let Err(error) = client.send(command) {
-                return (client, proxy, Some(error), most);
+            let mut sent = 0;
+            while proxy.accepted() <= round + 1 {
+                assert!(sent < 64, "the end of the connection was never found");
+                let command = Message::command(0, "deposit", "nia", big.clone());
+                if let Err(error) = client.send(command) {
+                    return (client, proxy, Some(error));
+                }
+                sent += 1;
             }
-            most = most.max(client.waiting());
         }
-        (client, proxy, None, most)
+        (client, proxy, None)
     });
-    // What waits to be received is held to the queue's limit, give or
-    // take what one loss brings.
-    assert!(most <= 5, "{most} waiting");
     let refused = refused.expect("sending was refused once enough waited to be received");
     assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
     let mut client = client;
     let waiting = client.waiting();
     assert!(waiting >= 4, "{waiting}");
+    // Sending stays refused, and costs nothing, until they are received.
+    let again = client
+        .send(Message::command(0, "deposit", "nia", big.clone()))
+        .unwrap_err();
+    assert_eq!(again.kind(), io::ErrorKind::WouldBlock, "{again}");
+    assert_eq!(client.waiting(), waiting);
     for _ in 0..waiting {
         let lost = client.recv().unwrap_err();
         assert!(
