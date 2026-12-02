@@ -16,9 +16,9 @@ The Rust crates `zero-rs-wire` (the protocol with no I/O) and
   `u32`, `u64`, `u128`.
 * `var` is an unsigned LEB128 integer of at most 64 bits: seven bits to a
   byte, the lowest first, the top bit set on every byte but the last, at
-  most ten bytes. A sender writes the shortest form. A receiver also takes
-  longer forms of the same number, and ignores the bits of a tenth byte
-  that do not fit 64 bits.
+  most ten bytes. A sender writes the shortest form, and a receiver takes
+  no other: it refuses a longer form of the same number, and a tenth byte
+  with a bit that does not fit 64 bits. So each number has one encoding.
 * `bytes` is a `var` length, then that many bytes.
 * `position` is a `u32` partition number, then a `u64` log sequence number:
   12 bytes. It names a place in a partition's log.
