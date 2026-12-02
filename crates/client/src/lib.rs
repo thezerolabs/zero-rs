@@ -1197,8 +1197,13 @@ impl Client {
         match received {
             Ok(outbound) => Ok(outbound),
             // If sending failed during the wait, what the server had sent
-            // before that was kept. It comes before the news of the
-            // failure, which the next call brings.
+            // before that was kept, in the order it came. A client that
+            // does not connect again keeps it here: it comes first, and a
+            // later call brings the news of the failure. A client that
+            // connects again keeps it behind what it hands out first: if
+            // the failure is one it does not make good, this call brings
+            // the news, and the calls after it hand out what was kept, in
+            // the order it came, before anything read after it.
             Err(error) => self.inbox.pop().ok_or(error),
         }
     }
@@ -2368,10 +2373,13 @@ impl Client {
     /// to report.
     ///
     /// A client that connects again keeps them with what it hands out
-    /// first, behind what is kept already: the call that goes on after the
-    /// loss then sees each of them, in the order they came, as it would
-    /// have had they been read while it waited. A client that does not
-    /// keeps them for [`recv`](Client::recv), as far as there is room.
+    /// first, behind what is kept already. If it makes the loss good, the
+    /// call that goes on after it sees each of them, in the order they
+    /// came, as it would have had they been read while it waited. If not,
+    /// that call returns the error, and the calls after it hand them out,
+    /// in the order they came, behind what was waiting already and before
+    /// anything read after them. A client that does not keeps them for
+    /// [`recv`](Client::recv), as far as there is room.
     fn writes_over(&mut self, cause: Failure) -> io::Error {
         self.write_end = Some(cause.clone());
         if self.read_ahead().is_err() {
