@@ -147,6 +147,44 @@ fn a_close_hands_over_every_value_that_was_taken_and_no_other() {
     });
 }
 
+// ---- what a sender reads to tell how many values wait
+
+/// A producer pushes one value and the consumer, the model's own thread,
+/// pops once, while a third thread reads the two positions with `read`. A
+/// receiver's position read past the producers' one would wrap the count
+/// of `len` around to a full queue, although no more than one value was
+/// ever in it.
+fn the_positions_read_beside_a_push_and_a_pop(read: fn(&mpsc::Sender<usize>) -> (u64, u64)) {
+    check(move || {
+        let (tx, mut rx) = mpsc::channel(2);
+        let reader = {
+            let tx = tx.clone();
+            thread::spawn(move || read(&tx))
+        };
+        let producer = {
+            let tx = tx.clone();
+            thread::spawn(move || assert!(tx.push(1).is_ok(), "the queue has room"))
+        };
+        let popped = usize::from(rx.pop().is_some());
+        producer.join().unwrap();
+        let (head, tail) = reader.join().unwrap();
+        assert!(
+            head <= tail,
+            "the receiver's position read, {head}, is past the producers' position read, {tail}"
+        );
+        // Nothing waited at the first read, and one value was pushed.
+        assert!(tail - head <= 1, "{} counted for one value", tail - head);
+        // This thread has joined every thread that pushed: the count is
+        // exact.
+        assert_eq!(tx.len(), 1 - popped);
+    });
+}
+
+#[test]
+fn len_never_reads_the_receiver_ahead_of_the_producers_and_is_exact_once_they_are_joined() {
+    the_positions_read_beside_a_push_and_a_pop(mpsc::Sender::positions);
+}
+
 // ---- the queue of many producers, with a consumer that sleeps
 //
 // The partition thread sleeps when it has nothing to do, and a sender wakes

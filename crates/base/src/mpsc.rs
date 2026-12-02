@@ -192,10 +192,19 @@ impl<T> Sender<T> {
     /// whether a push will succeed or a pop will find a value: `push` and
     /// `pop` say that themselves.
     pub fn len(&self) -> usize {
-        let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
-        let head = self.queue.head.load(Ordering::Relaxed);
+        let (head, tail) = self.positions();
         // Never above the capacity, which is a `usize`.
         tail.wrapping_sub(head).min(self.queue.mask as u64 + 1) as usize
+    }
+
+    /// The receiver's position and the producers', `(head, tail)`, read as
+    /// [`Sender::len`] reads them: the producers' first. A model reads them
+    /// through this too.
+    #[inline(always)]
+    pub(crate) fn positions(&self) -> (u64, u64) {
+        let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
+        let head = self.queue.head.load(Ordering::Relaxed);
+        (head, tail)
     }
 
     /// Whether the receiver has closed the queue. A closed queue takes no
