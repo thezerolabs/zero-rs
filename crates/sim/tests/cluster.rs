@@ -819,16 +819,23 @@ fn cut_off_and_healed(seed: u64, replicas: u16) {
             );
         }
     };
+    // Time passes a millisecond at a time, so that every replica's timers
+    // are checked as often as its heartbeats need.
+    let pass = |world: &mut ClusterWorld, dt: Nanos| {
+        for _ in 0..dt / MS {
+            world.advance(MS);
+        }
+    };
     sever(&mut world, true);
     for _ in 0..3 + seed % 5 {
         still_leads(&world, "while they were cut off");
         writes(&mut world, "while they were cut off");
-        world.advance(200 * MS);
+        pass(&mut world, 200 * MS);
     }
     still_leads(&world, "while they were cut off");
     sever(&mut world, false);
     for _ in 0..4 {
-        world.advance(200 * MS);
+        pass(&mut world, 200 * MS);
         still_leads(&world, "once they were healed");
         writes(&mut world, "once they were healed");
     }
