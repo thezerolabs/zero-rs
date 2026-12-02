@@ -296,10 +296,15 @@ stop_left() {
 # What a run that is under way has started, so that the runner stops it if it is itself stopped.
 current_sidfile=""
 current_dir=""
+current_file=""
 finish() {
   if [ -n "$current_dir" ]; then
     sid="$(cat "$current_sidfile" 2> /dev/null)"
-    stop_left "$sid" "$current_dir" > /dev/null 2>&1
+    {
+      echo
+      echo "compare: the runner was stopped during this run; it stops what the run started"
+      stop_left "$sid" "$current_dir"
+    } >> "${current_file:-/dev/null}" 2>&1
   fi
 }
 trap finish EXIT
@@ -470,6 +475,7 @@ run_one() {
   rm -f "$sidfile"
   current_sidfile="$sidfile"
   current_dir="$dir"
+  current_file="$file"
   # The run is the leader of a session of its own, so that whatever it starts can be found after
   # it, and stopped, however its driver ended.
   setsid --wait sh -c 'echo $$ > "$0"; exec timeout -k 10 "$@"' "$sidfile" "$limit" "$@" >> "$file" 2>&1 < /dev/null &
