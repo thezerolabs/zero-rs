@@ -91,3 +91,47 @@ fn the_embedding_program_is_told_of_a_position_of_another_partition_what_a_clien
     server.shutdown();
     runtime.shutdown();
 }
+
+#[test]
+fn servers_started_one_after_another_on_a_runtime_take_its_ports_for_good() {
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .configure(|cfg| cfg.max_edges = 3)
+        .start()
+        .unwrap();
+    // A server takes a port of the runtime for its edge, and the port is
+    // not given out again once the server stops: an answer on its way to
+    // it would reach whoever had it next.
+    for _ in 0..2 {
+        let server = Server::builder(&runtime)
+            .listen(Protocol::Native, local())
+            .start()
+            .unwrap();
+        let mut client = Client::connect(server.addr(Protocol::Native).unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let deposit = client.command("deposit", "savings", "1").unwrap();
+        assert!(matches!(deposit, Reply::Accepted { .. }), "{deposit:?}");
+        server.shutdown();
+    }
+    // The share of each partition's queue is worked out for every port
+    // made, those that are gone too, and the embedding program as one more.
+    let port = runtime.edge(|| {}).unwrap();
+    let queue = runtime.config().request_queue;
+    assert_eq!(port.share(), (queue - queue / 8) / 4);
+    assert_eq!(runtime.handle().share(), Some(port.share()));
+    // Past the most ports, a server is refused at its start.
+    match Server::builder(&runtime)
+        .listen(Protocol::Native, local())
+        .start()
+    {
+        Err(error) => assert_eq!(
+            error.to_string(),
+            "bad configuration: all 3 edge ports have been given out"
+        ),
+        Ok(_) => panic!("a server started with no port left"),
+    }
+    drop(port);
+    runtime.shutdown();
+}
