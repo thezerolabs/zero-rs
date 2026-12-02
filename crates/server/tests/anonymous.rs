@@ -1,0 +1,241 @@
+//! A client that sends no credential on a connection whose server name the
+//! tenant check maps to a tenant, end to end over each front end that
+//! carries a server name: the name's tenant is not given to it unless the
+//! listener says anonymous use is meant. HTTP/2, HTTP/3 and JMAP are tried
+//! in their own files.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use zero_rs_server::{Protocol, Server, TlsSettings};
+use zr_client::{Message, RefusalCode, Reply};
+use zr_gateway::{Check, CheckCtx, Checks, Slot, Verdict};
+use zr_runtime::Runtime;
+use zr_tenancy::TenantCheck;
+use zr_testkit::Ledger;
+use zr_transport::pki_types::ServerName;
+use zr_transport::rustls::{ClientConnection, StreamOwned};
+
+fn local() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.set_nodelay(true).unwrap();
+    stream
+}
+
+fn tls(stream: TcpStream, alpn: &[&[u8]]) -> StreamOwned<ClientConnection, TcpStream> {
+    let config = zr_transport::insecure_client_config(alpn);
+    let name = ServerName::try_from("localhost").unwrap();
+    StreamOwned::new(ClientConnection::new(config, name).unwrap(), stream)
+}
+
+/// An authentication check that lets every message through and names
+/// nobody, without saying that it means to let anonymous messages in.
+struct Unnamed;
+
+impl Check for Unnamed {
+    fn name(&self) -> &'static str {
+        "unnamed"
+    }
+
+    fn check(&mut self, _: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+}
+
+/// The checks of a server whose name `localhost` is the tenant `acme`'s.
+fn checks() -> Checks {
+    let tenant = TenantCheck::new().server_name("localhost", "acme").unwrap();
+    Checks::new()
+        .with(Slot::Authenticate, Box::new(Unnamed))
+        .with(Slot::Tenant, Box::new(tenant))
+}
+
+fn ledger() -> Runtime<Ledger> {
+    Runtime::builder(Ledger)
+        .memory()
+        .blobs(zr_blob::MemBlobStore::new())
+        .start()
+        .unwrap()
+}
+
+fn server(runtime: &Runtime<Ledger>, protocol: Protocol) -> Server {
+    Server::builder(runtime)
+        .listen(protocol, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(|_| checks())
+        .start()
+        .unwrap()
+}
+
+/// Reads an HTTP/1.1 response with a `content-length` body.
+fn http_response(reader: &mut impl BufRead) -> (u16, String) {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line.split(' ').nth(1).unwrap().parse().unwrap();
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[test]
+fn https_does_not_give_an_anonymous_request_the_tenant_of_its_server_name() {
+    let runtime = ledger();
+    let server = server(&runtime, Protocol::Https);
+    let addr = server.addr(Protocol::Https).unwrap();
+    let mut stream = tls(connect(addr), &[b"http/1.1"]);
+    stream
+        .write_all(
+            b"POST /c/deposit?key=erin HTTP/1.1\r\nhost: localhost\r\ncontent-length: 1\r\n\r\n3",
+        )
+        .unwrap();
+    let (status, body) = http_response(&mut BufReader::new(stream));
+    assert_eq!(status, 401, "{body}");
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Sends `messages` over the native protocol on TLS, alone or as one
+/// batch, and reads as many replies.
+fn native(addr: SocketAddr, mut messages: Vec<Message>, batch: bool) -> Vec<Reply> {
+    let mut stream = tls(connect(addr), &[zr_wire::ALPN]);
+    let mut codec = zr_wire::ClientCodec::new(zr_wire::ClientConfig::default());
+    let count = messages.len();
+    if batch {
+        codec.request_batch(&mut messages).unwrap();
+    } else {
+        for message in messages {
+            codec.request(message).unwrap();
+        }
+    }
+    stream.write_all(codec.output()).unwrap();
+    let n = codec.output().len();
+    codec.advance(n);
+    let mut replies = Vec::new();
+    let mut buf = [0u8; 4096];
+    while replies.len() < count {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "closed after {} replies", replies.len());
+        // The codec keeps what does not complete a frame yet.
+        let mut input = &buf[..n];
+        while let Some(event) = codec.receive(&mut input).unwrap() {
+            match event {
+                zr_wire::ClientEvent::Outbound(out) => replies.push(out.reply),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    replies
+}
+
+fn refused_for_no_credential(reply: &Reply) -> bool {
+    matches!(reply, Reply::Refused(refusal)
+        if refusal.code == RefusalCode::Unauthorized && refusal.detail == "credential required")
+}
+
+#[test]
+fn the_native_protocol_does_not_give_an_anonymous_message_the_tenant_of_its_server_name() {
+    let runtime = ledger();
+    let server = server(&runtime, Protocol::Https);
+    let addr = server.addr(Protocol::Https).unwrap();
+    for batch in [false, true] {
+        let messages = vec![
+            Message::command(0, "deposit", "erin", "4"),
+            Message::command(0, "deposit", "finn", "5"),
+        ];
+        let replies = native(addr, messages, batch);
+        assert_eq!(replies.len(), 2);
+        for reply in &replies {
+            assert!(refused_for_no_credential(reply), "batch {batch}: {reply:?}");
+        }
+    }
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Reads SMTP reply lines until one without a continuation.
+fn smtp_reply(reader: &mut impl BufRead) -> (u16, String) {
+    let mut all = String::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.len() >= 4, "short reply {line:?}");
+        all.push_str(&line);
+        if line.as_bytes()[3] == b' ' {
+            return (line[..3].parse().unwrap(), all);
+        }
+    }
+}
+
+/// Names a sender and a recipient without AUTH, and returns the reply to
+/// the recipient, the first line the checks see.
+fn anonymous_recipient(smtp: &mut BufReader<impl Read + Write>) -> (u16, String) {
+    for (line, code) in [
+        ("EHLO client.test\r\n", 250),
+        ("MAIL FROM:<a@client.test>\r\n", 250),
+    ] {
+        smtp.get_mut().write_all(line.as_bytes()).unwrap();
+        let (got, text) = smtp_reply(smtp);
+        assert_eq!(got, code, "{line:?} got {text:?}");
+    }
+    smtp.get_mut()
+        .write_all(b"RCPT TO:<b@server.test>\r\n")
+        .unwrap();
+    smtp_reply(smtp)
+}
+
+#[test]
+fn smtps_does_not_give_anonymous_mail_the_tenant_of_its_server_name() {
+    let runtime = ledger();
+    let server = server(&runtime, Protocol::Smtps);
+    let mut smtps = BufReader::new(tls(
+        connect(server.addr(Protocol::Smtps).unwrap()),
+        &[b"smtp"],
+    ));
+    assert_eq!(smtp_reply(&mut smtps).0, 220);
+    let (code, text) = anonymous_recipient(&mut smtps);
+    assert_eq!(code, 530, "{text}");
+    server.shutdown();
+    runtime.shutdown();
+}
+
+#[test]
+fn smtp_after_starttls_does_not_give_anonymous_mail_the_tenant_of_its_server_name() {
+    let runtime = ledger();
+    let server = server(&runtime, Protocol::Smtp);
+    let stream = connect(server.addr(Protocol::Smtp).unwrap());
+    let mut plain = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    assert_eq!(smtp_reply(&mut plain).0, 220);
+    writer.write_all(b"EHLO client.test\r\n").unwrap();
+    let (code, text) = smtp_reply(&mut plain);
+    assert!(code == 250 && text.contains("STARTTLS"), "{text}");
+    writer.write_all(b"STARTTLS\r\n").unwrap();
+    assert_eq!(smtp_reply(&mut plain).0, 220);
+    assert!(plain.buffer().is_empty());
+    let mut smtp = BufReader::new(tls(plain.into_inner(), &[]));
+    let (code, text) = anonymous_recipient(&mut smtp);
+    assert_eq!(code, 530, "{text}");
+    server.shutdown();
+    runtime.shutdown();
+}

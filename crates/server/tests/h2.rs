@@ -500,3 +500,50 @@ fn the_streams_of_one_http2_connection_add_up_against_its_share() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// An authentication check that lets every message through and names
+/// nobody, without saying that it means to let anonymous messages in.
+struct Unnamed;
+
+impl zr_gateway::Check for Unnamed {
+    fn name(&self) -> &'static str {
+        "unnamed"
+    }
+
+    fn check(
+        &mut self,
+        _: &mut zr_gateway::Message,
+        _: &zr_gateway::CheckCtx<'_>,
+    ) -> zr_gateway::Verdict {
+        zr_gateway::Verdict::Pass
+    }
+}
+
+#[test]
+fn http2_does_not_give_an_anonymous_request_the_tenant_of_its_server_name() {
+    use zr_gateway::{Checks, Slot};
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Https, local())
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .checks(|_| {
+            let tenant = zr_tenancy::TenantCheck::new()
+                .server_name("localhost", "acme")
+                .unwrap();
+            Checks::new()
+                .with(Slot::Authenticate, Box::new(Unnamed))
+                .with(Slot::Tenant, Box::new(tenant))
+        })
+        .start()
+        .unwrap();
+    let config = zr_transport::insecure_client_config(&[b"h2"]);
+    let conn = ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap();
+    let tls = StreamOwned::new(conn, connect(server.addr(Protocol::Https).unwrap()));
+    let mut h2 = H2::new(tls);
+    let response = h2.request("POST", "/c/deposit?key=kate", "3");
+    assert_eq!(h2.io.conn.alpn_protocol(), Some(&b"h2"[..]));
+    assert_eq!(response.status, 401, "{response:?}");
+    drop(h2);
+    server.shutdown();
+    runtime.shutdown();
+}

@@ -301,3 +301,91 @@ fn a_failed_call_is_answered_with_an_error_and_the_rest_go_on() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// An authentication check that lets every message through and names
+/// nobody, without saying that it means to let anonymous messages in.
+struct Unnamed;
+
+impl zr_gateway::Check for Unnamed {
+    fn name(&self) -> &'static str {
+        "unnamed"
+    }
+
+    fn check(
+        &mut self,
+        _: &mut zr_gateway::Message,
+        _: &zr_gateway::CheckCtx<'_>,
+    ) -> zr_gateway::Verdict {
+        zr_gateway::Verdict::Pass
+    }
+}
+
+#[test]
+fn jmap_over_https_does_not_give_an_anonymous_call_the_tenant_of_its_server_name() {
+    use zr_gateway::{Checks, Slot};
+    use zr_transport::pki_types::ServerName;
+    use zr_transport::rustls::{ClientConnection, StreamOwned};
+    let runtime = Runtime::builder(Accounts)
+        .memory()
+        .partitions(2)
+        .start()
+        .unwrap();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Https, "127.0.0.1:0".parse().unwrap())
+        .tls(zero_rs_server::TlsSettings::self_signed(&["localhost"]).unwrap())
+        .binding(Arc::new(JmapBinding::new(JmapConfig::default())))
+        .checks(|_| {
+            let tenant = zr_tenancy::TenantCheck::new()
+                .server_name("localhost", "acme")
+                .unwrap();
+            Checks::new()
+                .with(Slot::Authenticate, Box::new(Unnamed))
+                .with(Slot::Tenant, Box::new(tenant))
+        })
+        .start()
+        .unwrap();
+    let addr = server.addr(Protocol::Https).unwrap();
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let config = zr_transport::insecure_client_config(&[b"http/1.1"]);
+    let conn = ClientConnection::new(config, ServerName::try_from("localhost").unwrap()).unwrap();
+    let mut tls = StreamOwned::new(conn, stream);
+    let calls = json!([["Balance/deposit", { "accountId": "alice", "amount": 5 }, "c0"]]);
+    let body = json!({ "using": [CORE_CAPABILITY], "methodCalls": calls }).to_string();
+    let request = format!(
+        "POST {API_PATH} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut reader = BufReader::new(tls);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        response["methodResponses"],
+        json!([["error", { "type": "forbidden", "description": "credential required" }, "c0"]]),
+        "{response}"
+    );
+    drop(reader);
+    server.shutdown();
+    runtime.shutdown();
+}

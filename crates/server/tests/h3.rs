@@ -978,3 +978,41 @@ fn the_streams_of_one_http3_connection_add_up_against_its_share() {
     server.shutdown();
     runtime.shutdown();
 }
+
+/// An authentication check that lets every message through and names
+/// nobody, without saying that it means to let anonymous messages in.
+struct Unnamed;
+
+impl Check for Unnamed {
+    fn name(&self) -> &'static str {
+        "unnamed"
+    }
+
+    fn check(&mut self, _: &mut zr_gateway::Message, _: &CheckCtx<'_>) -> Verdict {
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn http3_does_not_give_an_anonymous_request_the_tenant_of_its_server_name() {
+    let runtime = runtime(1);
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).unwrap())
+        .listen(Protocol::Http3, local())
+        .checks(|_| {
+            let tenant = zr_tenancy::TenantCheck::new()
+                .server_name("localhost", "acme")
+                .unwrap();
+            Checks::new()
+                .with(Slot::Authenticate, Box::new(Unnamed))
+                .with(Slot::Tenant, Box::new(tenant))
+        })
+        .start()
+        .unwrap();
+    let mut h3 = H3::connect(server.addr(Protocol::Http3).unwrap());
+    let response = h3.request("POST", "/c/deposit?key=ivy", "5");
+    assert_eq!(response.status, 401, "{response:?}");
+    h3.close();
+    server.shutdown();
+    runtime.shutdown();
+}
