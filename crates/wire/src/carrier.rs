@@ -28,8 +28,11 @@ const STREAM: StreamId = StreamId::SINGLE;
 /// How many bytes are read from the connection at a time.
 const READ_CHUNK: usize = 16 * 1024;
 
-/// How much room the output buffer keeps once it has been emptied.
-const KEEP_OUTPUT: usize = 64 * 1024;
+/// The most room the output buffer keeps once it has been emptied. One that
+/// has grown past it is given back whole: a connection that waits holds
+/// next to nothing, whatever it once sent, and one whose replies fit in it
+/// allocates nothing from one to the next (DX14101).
+const KEEP_OUTPUT: usize = 1024;
 
 /// The most an `OUTBOUND_BATCH` the carrier gathers may be, as the value of
 /// its length field, unless the batch frame limit is lower.
@@ -352,8 +355,14 @@ impl WireCarrier {
             self.write_blocked = moved < offered;
         }
         if self.sent == self.out.len() {
-            self.out.clear();
-            self.out.shrink_to(KEEP_OUTPUT);
+            if self.out.capacity() > KEEP_OUTPUT {
+                // The whole block goes back, for the next buffer that
+                // grows to take as it is. Shrunk in place it would leave
+                // its first bytes in use at the head of the hole.
+                self.out = Vec::new();
+            } else {
+                self.out.clear();
+            }
             self.sent = 0;
             self.stall = None;
         } else {

@@ -3,11 +3,19 @@
 use std::collections::VecDeque;
 
 /// An emptied queue gives its memory back if it had grown past this.
-const KEEP_CAPACITY: usize = 64 * 1024;
+///
+/// It is small so that a link that holds nothing holds next to no memory,
+/// whatever it once carried, and it is not zero so that a link whose
+/// messages fit in it allocates nothing from one to the next (DX14101).
+const KEEP_CAPACITY: usize = 1024;
 
 /// A first-in, first-out queue of bytes.
 ///
 /// The queue itself has no limit. Its owner checks the length before it adds.
+///
+/// Once emptied, a queue that had grown past [`KEEP_CAPACITY`] gives all of
+/// its memory back at once: the whole block, which the next queue to grow
+/// can take as it is, and not all but a first piece of it.
 #[derive(Debug, Default)]
 pub(crate) struct ByteQueue {
     bytes: VecDeque<u8>,

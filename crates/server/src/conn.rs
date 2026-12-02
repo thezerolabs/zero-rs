@@ -24,6 +24,12 @@ pub(crate) const READ_CHUNK: usize = 64 * 1024;
 const READ_BUDGET: usize = 256 * 1024;
 /// How much is taken from a link for the socket at a time.
 const WRITE_CHUNK: usize = 64 * 1024;
+/// The most room a connection keeps for bytes on their way to the socket
+/// once the socket has taken them all. A buffer that has grown past it is
+/// given back whole: a connection that waits holds next to nothing,
+/// whatever it once sent, and one whose answers fit in it allocates nothing
+/// from one to the next (DX14101).
+const KEEP_OUT: usize = 1024;
 
 /// Which carrier a connection runs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -315,6 +321,11 @@ impl Conn {
                 }
             }
         }
+        // Here and not at each chunk: what the link has for the socket is
+        // taken a chunk at a time, and all of it goes through one buffer.
+        if self.out.is_empty() && self.out.capacity() > KEEP_OUT {
+            self.out = Vec::new();
+        }
         if !self.write_shut && self.flushed() && self.link.wants_write_shutdown() {
             self.write_shut = true;
             let _ = self.socket.shutdown(Shutdown::Write);
@@ -422,7 +433,6 @@ impl Conn {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
     use std::net::{TcpListener, TcpStream as StdStream};
     use std::thread;
     use std::time::Duration;
