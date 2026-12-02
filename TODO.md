@@ -42,3 +42,11 @@ estimate with a figure when it is done.
    run over cards that support RDMA (InfiniBand, or RoCE on a lossless
    network), and a replicated write over them reported beside the TCP
    figures of item 3 on the same machines.
+6. **The latency profile and the reply without a system call, on processors
+   set aside.** On a machine with processors set aside for the partitions
+   and the edges, as "The host" in `docs/TUNING.md` describes: the rows
+   `open` at 100,000 commands a second in memory, and `closed` with one
+   caller in memory and with durable writes, against a build without either
+   change, in at least 8 interleaved rounds, at p50, p99, p99.9 and p99.99.
+   Each change is kept only if it improves p99 and p99.9 beyond the range
+   between rounds, and is taken out if it does not.

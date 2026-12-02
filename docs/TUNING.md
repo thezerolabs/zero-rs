@@ -1,7 +1,7 @@
 # Tuning
 
 How zero-rs trades processors and memory for latency, what the host is
-assumed to provide, and what it costs. The decisions named here as `DX121nn`
+assumed to provide, and what it costs. The decisions named here as `DX12nnn`
 are in [DECISIONS.md](DECISIONS.md).
 
 Everything below says what the code does. Where a part was not run on a host
@@ -40,19 +40,27 @@ let runtime = Runtime::builder(app)
 chooses (the table below). A setting changed after that keeps the change.
 `RuntimeConfig::default()` is the frugal profile.
 
+Pin the partitions (`pin_from`) together with the latency profile, or
+measure first: in the frugal profile, pinned partitions gave one caller with
+durable writes twice the median of unpinned ones on the build server. With
+durable writes the latency profile is not yet shown to help either (see
+"What was run").
+
 A server follows the profile of the runtime it serves unless
 `ServerConfig::profile` says otherwise. The bench takes
 `zr-bench <mode> --profile latency --pin-from N`, and for a run with a
 server (`network`, `h3`, `all`) `--edge-pin-from E` as well, which pins the
 server's edges from processor `E` and puts their processors in the
-runtime's `keep_off`. `--prefault on|off` overrides the profile's choice of
-`prefault`. In `zr-bench cluster`, `--pin-from N` pins node `n`'s partitions
-from processor `N + n * partitions`.
+runtime's `keep_off`; a run that starts no server (`closed`, `open`) pins
+no edge and keeps nothing off for one. `--prefault on|off` overrides the
+profile's choice of `prefault`. In `zr-bench cluster`, `--pin-from N` pins
+node `n`'s partitions from processor `N + n * partitions`.
 
 ### What the latency profile refuses
 
-It takes a processor for each partition and each edge, so it refuses to
-start, before anything is opened, where it cannot have them:
+It takes a processor for each partition and each edge, and leaves at least
+one for the runtime's threads that are not pinned, so it refuses to start,
+before anything is opened, where it cannot have them:
 
 | Where | Refused with |
 | :--- | :--- |
@@ -61,6 +69,8 @@ start, before anything is opened, where it cannot have them:
 | A replica of a group | `RuntimeError::Config`: a replica's partitions still sleep as in the frugal profile (DX12113) |
 | A latency edge with `ServerConfig::pin_from` not set, on a system that cannot pin, on a processor a partition is pinned to, or on one the runtime's `keep_off` does not name | `ServerError::Config` |
 | A partition pinned to a processor `RuntimeConfig::keep_off` names | `RuntimeError::Pin` |
+| The partitions' processors and those `keep_off` names take every processor the runtime may run on, leaving none for its threads that are not pinned | `RuntimeError::Config`, which says how many processors are needed and how many it may run on |
+| A latency edge over a frugal runtime whose `Health::refused` names `keep_off` (its threads that are not pinned share the processors `keep_off` names, the edges' among them) | `ServerError::Config`, with the same two counts |
 
 In either profile, a partition's processor outside the set the starting
 thread may run on, or numbered 1 024 or more, refuses the start with
@@ -76,11 +86,11 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::pin_from` | not set | must be set | Pins partition `i` to processor `pin_from + i`. | A processor the process may not run on; any system but Linux. | Yes |
 | `ServerConfig::pin_from` | not set | must be set | Pins edge `i` to processor `pin_from + i`. | As above. | Yes |
 | `RuntimeConfig::keep_off` | empty | must hold the edges' processors | Processors the runtime's threads that are not pinned keep off, as they keep off the partitions'. `ServerConfig::edge_cores` gives the edges'. | | Yes, for a latency edge (a `ServerError::Config`) |
-| `RuntimeConfig::call_spin` | 0 | 50 µs | How long a caller waiting for an answer looks for it before it sleeps. Every call a `Handle` gives out carries it, and `Call::wait` spends it on the caller's processor; an answer that comes meanwhile wakes nobody (DX12114, revisited). | | |
+| `RuntimeConfig::call_spin` | 0 | 50 µs | How long a caller waiting for an answer looks for it before it sleeps. Every call a `Handle` gives out carries it, and `Call::wait` spends it on the caller's processor; an answer that comes meanwhile wakes nobody (DX12114, revisited). Only `Call::wait` spends it: `Call::wait_timeout`, `.await`, and a subscription's `recv` and `recv_timeout` do not. | | |
 | `RuntimeConfig::huge_pages` | off | on | Offers huge pages to each region of the process's private writable memory that spans 2 MiB or more, at the end of the start, before it is touched. | Transparent huge pages missing or `never`; any system but Linux. | No |
-| `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
+| `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the whole regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
 | `RuntimeConfig::lock_memory` | off | on | Locks all of the process's memory, now and as it grows. | A finite limit on locked memory without `CAP_IPC_LOCK`; any system but Linux. | No |
-| `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). | No `pin_from`; a replica of a group; any system but Linux. | No |
+| `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). Without it, the hooks are made once the partition's log and snapshots are open (DX12210). | No `pin_from`; a replica of a group; any system but Linux. | No |
 
 Each refused setting is named, with why, in `Health::refused`, and the
 runtime starts and serves; a refusal does not make `Health::is_ok` false.
@@ -88,13 +98,17 @@ runtime starts and serves; a refusal does not make `Health::is_ok` false.
 pinning stops a latency start: spinning without a processor of its own does
 harm, which none of the memory refusals does (DX12121).
 
-A server's edge, which starts after the runtime, offers huge pages to and
-touches on its own thread, where `huge_pages` and `prefault` are on, the
-regions of memory that hold its working space for reads (through which the
-bytes of every connection it holds pass, and HTTP/3's datagrams) and its
-thread's stack (DX12203). Memory that comes after that (a log's next
-segment, a connection's own buffers, a map that grows) is not touched; where
-`lock_memory` is taken, the system faults it in as it is mapped (DX12119).
+A server's edge, which starts after the runtime, looks on its own thread,
+where `huge_pages` or `prefault` is on, for the regions of memory that hold
+its working space for reads (through which the bytes of every connection it
+holds pass, and HTTP/3's datagrams) and its thread's stack, then offers huge
+pages to them where `huge_pages` is on and touches them where `prefault` is
+(DX12203). Each region is taken whole, not only the buffer in it: for the
+working space, the allocator's region or the heap that holds it, with
+whatever else is there; for the stack, all of it. Memory that comes after
+that (a log's next segment, a connection's own buffers, a map that grows)
+is not touched; where `lock_memory` is taken, the system faults it in as it
+is mapped (DX12119).
 
 ### Threads that are not pinned
 
@@ -112,8 +126,15 @@ processors at its start: `RuntimeConfig::keep_off`, which
 too, and so do the partitions' threads where the partitions are not pinned.
 A latency edge on a processor `keep_off` does not name refuses the server's
 start; a frugal one does not. Where nothing is left once the partitions'
-processors and those of `keep_off` are taken out, the threads share those
-of `keep_off`, and `Health::refused` names `keep_off` (DX12202).
+processors and those of `keep_off` are taken out, the latency profile
+refuses to start (`RuntimeError::Config`, with how many processors it needs
+and how many it may run on); the frugal profile starts, its threads share
+the processors of `keep_off`, `Health::refused` names `keep_off`, and a
+latency edge over it refuses the server's start, since those threads would
+take turns with the edge (DX12202, DX12209). A processor in `keep_off` that
+the process may not run on anyway is passed over; with no partition pinned
+and only such processors named, the threads start as without `keep_off`
+(DX12211).
 
 ```rust
 let server = ServerConfig { edges: 2, pin_from: Some(6), ..ServerConfig::default() };
@@ -169,14 +190,19 @@ section).
 - **A processor for each partition and each latency edge, all the time.**
   Each is at full use whether there is load or not. A runtime with `N`
   partitions served by `E` edges in the latency profile takes `N + E`
-  processors, and the threads that are not pinned share what is left.
+  processors, and the threads that are not pinned share what is left, which
+  must be one processor at least.
 - **Memory.** `prefault` makes every page of the process's private writable
   memory resident at the start, including the unused parts of the threads'
   stacks and anything else the process has reserved; two runtimes in one
   process each touch all of it. `huge_pages` backs the regions it is given
   with 2 MiB pages, so what they hold in memory is counted in 2 MiB steps.
-  `lock_memory` keeps all of it resident for the life of the process. How
-  much this adds was not measured.
+  `lock_memory` keeps all of it resident for the life of the process.
+  Measured on the Linux build server (4 partitions in memory,
+  `zr-bench closed`): about 85 MB resident once started in the frugal
+  profile, about 102 MB in the latency profile with `prefault`, and about
+  85 MB in the latency profile with `prefault` off, which then grew to about
+  104 MB in half of the runs.
 - **Start time.** `prefault` and `local_memory` add the touching of the
   process's memory, and a move of the starting thread for each partition, to
   the start. Not measured.
@@ -185,15 +211,34 @@ section).
 
 ## What was run
 
-Run on a Linux build server, a shared virtual machine (kernel 6.8, 12
-processors, one memory node, transparent huge pages `madvise`, a limit on
-locked memory of 6 166 320 KiB, not root): the profile's tests (in the
-latency profile, partitions on memory, on io_uring and on helper threads
-never slept; in the frugal profile every partition had parked after a second
-without load), and the memory settings (`prefault`, `huge_pages` and
-`local_memory` taken; `lock_memory` refused, as it should be under a finite
-limit). A timing comparison of the profiles was run there, on processors not
-set aside.
+Run on a Linux build server, a shared virtual machine with no processor set
+aside (kernel 6.8, 12 processors, one memory node, transparent huge pages
+`madvise`, a limit on locked memory of 6 166 320 KiB, not root): the
+profile's tests (in the latency profile, partitions on memory, on io_uring
+and on helper threads never slept; in the frugal profile every partition had
+parked after a second without load), and the memory settings (`prefault`,
+`huge_pages` and `local_memory` taken; `lock_memory` refused, as it should
+be under a finite limit).
+
+A timing comparison was run there too, in 8 interleaved rounds, against a
+build that has neither the profiles nor the reply without a system call. On a
+shared machine with no processor set aside, these figures are not a claim
+of a gain:
+
+- With default settings, nothing told the build with these changes from the
+  one without: in every row, the ranges over the rounds overlapped.
+- In the latency profile, one caller in memory had a lower p99.9 (13.6 to
+  29.7 µs, against 31.2 to 79.9 µs without the changes), and no clear
+  difference at p99.
+- In the latency profile, one caller with durable writes had a higher p99:
+  1 999 to 3 211 µs, against 393 to 1 638 µs with default settings. Not yet
+  explained.
+- In the frugal profile with the partitions pinned, one caller with durable
+  writes had twice the median: 401 to 770 µs, against 176 to 377 µs
+  unpinned. Not yet explained.
+
+Whether either change is kept is decided by a run on a machine with
+processors set aside (`TODO.md`, "Measure on real hardware").
 
 Not run: a host with processors set aside, interrupts moved or a governor
 set; transparent huge pages `always` or `never`; the lock taken (no limit,
