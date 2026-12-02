@@ -70,11 +70,20 @@
 //!
 //! # Choices worth knowing
 //!
-//! * By default the Session object is the same for everyone and is served
-//!   without a credential: only what [`JmapConfig`] holds is in it. With
-//!   [`JmapConfig::session_per_caller`] it is served only with a bearer
-//!   token, and the application, which sees the caller's principal, says
-//!   which accounts it shows. Its `state` is the server's either way.
+//! * By default each request for the Session object is judged: it is handed
+//!   to the gateway as the query [`SESSION_QUERY`], with its bearer token if
+//!   it has one, so that the checks judge the caller, and the application,
+//!   which sees the caller's principal, says which accounts it shows. Every
+//!   such query goes to one partition. The application must answer the
+//!   query, or return `CodecError::unsupported()` for a query name it does
+//!   not know: every caller the checks let through is then served the
+//!   Session made from [`JmapConfig`], which holds only the settings. One
+//!   that answers a name it does not know with another error has the
+//!   Session refused with 400 until it does so, or until
+//!   [`JmapConfig::session_per_caller`] is turned off, which serves that
+//!   Session to anyone without asking. A check that refuses a caller as
+//!   unsupported lets that caller see it too. Its `state` is the server's
+//!   either way.
 //! * A request that arrives as TLS early data is answered 425 as a whole,
 //!   before any of it is read: which of its calls could be repeated safely
 //!   is not known until it is.

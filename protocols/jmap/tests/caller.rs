@@ -247,3 +247,37 @@ fn only_get_and_head_ask_the_application() {
         assert_eq!(response.headers.get_str("allow"), Some("GET, HEAD"));
     }
 }
+
+#[test]
+fn an_application_that_answers_the_session_query_with_another_error_has_the_session_refused() {
+    // The server turns a plain codec error, for a name the application does
+    // not know, into a refusal as a bad message, as it turns
+    // `CodecError::unsupported()` into one as unsupported.
+    let binding = binding();
+    for request in [
+        request("GET", SESSION_PATH),
+        with_token("GET", WELL_KNOWN_PATH, "t0ken"),
+    ] {
+        let outcome = exchange(&binding, request, |_| {
+            refused(RefusalCode::BadMessage, "unknown query")
+        });
+        assert_eq!(outcome.messages.len(), 1);
+        assert_eq!(outcome.messages[0].name_str(), SESSION_QUERY);
+        assert_eq!(outcome.response.status, 400);
+        assert_eq!(problem(&outcome.response)["detail"], "unknown query");
+    }
+    // With the setting off, the same application is not asked, and the
+    // request gets the Session that is the same for everyone.
+    let off = JmapBinding::new(JmapConfig {
+        session_per_caller: false,
+        ..config()
+    });
+    let outcome = exchange(&off, request("GET", SESSION_PATH), |_| {
+        refused(RefusalCode::BadMessage, "unknown query")
+    });
+    assert!(outcome.messages.is_empty());
+    assert_eq!(outcome.response.status, 200);
+    let shared = shared_session(&binding, request("GET", SESSION_PATH));
+    assert_eq!(shared.status, 200);
+    assert_eq!(outcome.json(), json(&shared));
+}

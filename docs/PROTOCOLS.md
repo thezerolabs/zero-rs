@@ -168,7 +168,7 @@ application's.
 
 | What | How | Checked by |
 |---|---|---|
-| The Session resource | `GET /.well-known/jmap` and `/jmap/session`. Each request for it is judged by the gateway's checks, with its bearer token if it has one, and the application is then asked for the caller's accounts (the query `jmap.session`). Where the application does not describe its callers (it answers the query as unsupported), every caller the checks let through gets the Session made from the settings. A server whose checks judge no credential lets every request through, and the application's answer decides. With `session_per_caller` off, the Session made from the settings is served to anyone without asking: for a server with no authentication | `protocols/jmap/tests/binding.rs`, `caller.rs` |
+| The Session resource | `GET /.well-known/jmap` and `/jmap/session`. Each request for it is judged by the gateway's checks, with its bearer token if it has one, and the application is then asked for the caller's accounts (the query `jmap.session`). Where the application does not describe its callers (it answers the query as unsupported), every caller the checks let through gets the Session made from the settings. The application must answer the query, or return `CodecError::unsupported()` for a name it does not know: one that answers an unknown name with another error has the Session refused with 400 until it does so or the setting is turned off. A check that refuses a caller as unsupported lets that caller see that shared Session too, which holds only the settings. Every Session fetch goes to one partition. A server whose checks judge no credential lets every request through, and the application's answer decides. With `session_per_caller` off, the Session made from the settings is served to anyone without asking: for a server with no authentication | `protocols/jmap/tests/binding.rs`, `caller.rs` |
 | The API endpoint | `POST /jmap/api`. A request is checked as a whole before any call is made; calls are made in order, with result references | `binding.rs`, `robustness.rs` |
 | Core/echo | Answered by the binding | `binding.rs` |
 | Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store. An upload may have any content type, which becomes the blob's type | `blobs.rs` |
@@ -183,6 +183,7 @@ application's.
 | A body over `maxSizeRequest` or `maxSizeUpload` | 413 from the HTTP layer, before the binding sees it |
 | A request in TLS early data | 425 as a whole; no call is made |
 | The Session for a caller the checks refuse as unauthorized, such as one with no token where the checks need one | 401 with `www-authenticate: Bearer`; other refusals get their own status (403, 429, 503, …) |
+| The Session where the application answers `jmap.session` with an error other than unsupported, such as a plain codec error for a name it does not know | 400; with `session_per_caller` off the application is not asked |
 | A call the gateway refuses | an `error` response in its place: `serverUnavailable`, `forbidden`, `requestTooLarge`, `unknownMethod`, `invalidArguments` or `serverFail`; the calls after it go on |
 | The event source | 501 |
 

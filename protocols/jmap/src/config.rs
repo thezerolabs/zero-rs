@@ -110,7 +110,13 @@ pub struct JmapConfig {
     /// is not used, and the `state` stays the server's. An application
     /// that refuses the query as unsupported has the caller served the
     /// Session object that is the same for everyone. So does a server
-    /// with no check that judges credentials, which has nothing to refuse.
+    /// with no check that judges credentials, which has nothing to refuse,
+    /// and so does a check that refuses the caller as unsupported. The
+    /// application must answer the query, or return
+    /// `CodecError::unsupported()` for a query name it does not know: one
+    /// that answers a name it does not know with another error has the
+    /// Session refused with 400 until it does so, or until this is turned
+    /// off. Every such query goes to one partition.
     ///
     /// Off, the Session object is the same for everyone and is served
     /// without asking the gateway, to any request: only for a server with
