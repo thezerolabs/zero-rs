@@ -6,9 +6,9 @@
 //! HTTP/2 resets its stream with PROTOCOL_ERROR and HTTP/3 with
 //! H3_MESSAGE_ERROR. HTTP/1.1 writes a request another way, but the parts it
 //! has in common with the other two are checked by the same functions here,
-//! [`valid_authority`] and [`content_length`], so that the three versions
-//! refuse the same inputs. The table in [`conformance`](crate::conformance)
-//! holds them to that.
+//! [`valid_authority`] and [`content_length`]. A table of inputs that
+//! the three refuse or take alike, in the module `conformance` that the
+//! feature of that name builds, holds them to the same answers.
 //!
 //! The versions differ in one place. A field value with a space or a tab at
 //! either end is malformed in HTTP/2 (RFC 9113 section 8.2.1). HTTP/3 does
@@ -409,7 +409,6 @@ pub fn check_trailers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conformance::{CASES, Case, Part};
 
     fn fields(list: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
         list.iter()
@@ -554,58 +553,67 @@ mod tests {
         assert_eq!(check_trailers(fields(&[("x", " y ")]), Version::H3), Ok(()));
     }
 
-    /// The request that a case of the table describes, as fields of HTTP/2
-    /// or HTTP/3: once with the authority in `:authority` and, for a case
-    /// about the authority, once more with it in `host` only.
-    fn requests_of(case: &Case) -> Vec<Vec<(&'static str, &'static str)>> {
-        let base = |authority: &'static str| {
-            vec![
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", authority),
-                (":path", "/echo"),
-            ]
-        };
-        match case.part {
-            Part::Authority(authority) => {
-                let mut by_host = base(authority);
-                by_host.remove(2);
-                by_host.push(("host", authority));
-                vec![base(authority), by_host]
-            }
-            Part::Field(name, value) => {
-                let mut list = base("example.com");
-                list.push((name, value));
-                vec![list]
-            }
-            Part::ContentLength(values, _) => {
-                let mut list = base("example.com");
-                list.extend(values.iter().map(|value| ("content-length", *value)));
-                vec![list]
-            }
-        }
-    }
+    /// The table of inputs that every version refuses or takes alike, held
+    /// against the checks of HTTP/2 and HTTP/3. It is built with the
+    /// feature that makes it public.
+    #[cfg(feature = "conformance")]
+    mod alike {
+        use super::*;
+        use crate::conformance::{CASES, Case, Part};
 
-    #[test]
-    fn the_table_holds_for_http_2_and_http_3() {
-        let mut wrong = Vec::new();
-        for version in [Version::H2, Version::H3] {
-            for case in CASES {
-                for list in requests_of(case) {
-                    let outcome = request_head(fields(&list), version);
-                    let right = match (&outcome, case.part) {
-                        (Err(_), _) => case.refused,
-                        (Ok(head), Part::ContentLength(_, length)) => {
-                            !case.refused && head.content_length == Some(length as u64)
-                        }
-                        (Ok(_), _) => !case.refused,
-                    };
-                    if !right {
-                        wrong.push(format!("{version:?} {list:?}: {outcome:?}"));
-                    }
+        /// The request that a case of the table describes, as fields of HTTP/2
+        /// or HTTP/3: once with the authority in `:authority` and, for a case
+        /// about the authority, once more with it in `host` only.
+        fn requests_of(case: &Case) -> Vec<Vec<(&'static str, &'static str)>> {
+            let base = |authority: &'static str| {
+                vec![
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", authority),
+                    (":path", "/echo"),
+                ]
+            };
+            match case.part {
+                Part::Authority(authority) => {
+                    let mut by_host = base(authority);
+                    by_host.remove(2);
+                    by_host.push(("host", authority));
+                    vec![base(authority), by_host]
+                }
+                Part::Field(name, value) => {
+                    let mut list = base("example.com");
+                    list.push((name, value));
+                    vec![list]
+                }
+                Part::ContentLength(values, _) => {
+                    let mut list = base("example.com");
+                    list.extend(values.iter().map(|value| ("content-length", *value)));
+                    vec![list]
                 }
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        #[test]
+        fn the_table_holds_for_http_2_and_http_3() {
+            let mut wrong = Vec::new();
+            for version in [Version::H2, Version::H3] {
+                for case in CASES {
+                    for list in requests_of(case) {
+                        let outcome = request_head(fields(&list), version);
+                        let right = match (&outcome, case.part) {
+                            (Err(_), _) => case.refused,
+                            (Ok(head), Part::ContentLength(_, length)) => {
+                                !case.refused && head.content_length == Some(length as u64)
+                            }
+                            (Ok(_), _) => !case.refused,
+                        };
+                        if !right {
+                            wrong.push(format!("{version:?} {list:?}: {outcome:?}"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
     }
 }

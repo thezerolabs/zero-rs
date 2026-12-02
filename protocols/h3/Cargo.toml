@@ -15,4 +15,5 @@ zr-core.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]
+zr-hcodec = { workspace = true, features = ["conformance"] }
 zr-base.workspace = true

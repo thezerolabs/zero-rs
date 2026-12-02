@@ -6,12 +6,18 @@
 //!
 //! The checks a request has to pass are in [`request`]: HTTP/2 and HTTP/3
 //! take theirs from [`request::request_head`], and HTTP/1.1 the ones it
-//! shares with them. [`conformance`] is a table of inputs that the three
-//! refuse or take alike, which the tests of each carrier run. The format of
-//! the `date` field is in [`date`].
+//! shares with them. The format of the `date` field is in [`date`].
+//!
+//! # Features
+//!
+//! * `conformance`, off by default, builds the module `conformance`: a table
+//!   of inputs that the three versions refuse or take alike, which the tests
+//!   of each carrier run. It is test data, not part of what the carriers
+//!   use, and only their tests turn it on.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "conformance")]
 pub mod conformance;
 mod count;
 pub mod date;

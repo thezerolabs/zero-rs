@@ -14,3 +14,6 @@ zr-gateway.workspace = true
 zr-core.workspace = true
 bytes.workspace = true
 httparse.workspace = true
+
+[dev-dependencies]
+zr-hcodec = { workspace = true, features = ["conformance"] }

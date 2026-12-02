@@ -10,3 +10,8 @@ repository.workspace = true
 [dependencies]
 zr-http.workspace = true
 bytes.workspace = true
+
+[features]
+# The table of inputs that every HTTP version refuses or takes alike, for the
+# tests of the carriers.
+conformance = []
