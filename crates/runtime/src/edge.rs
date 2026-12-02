@@ -1483,7 +1483,7 @@ mod tests {
     /// their answers.
     fn subscribe_all(port: &mut EdgePort<Held>, conns: RangeInclusive<u64>, key: &str) {
         let conns: Vec<u64> = conns.collect();
-        for some in conns.chunks(8) {
+        for some in conns.chunks(port.share().min(8)) {
             for conn in some {
                 port.subscribe(*conn, 1, key).unwrap();
             }
