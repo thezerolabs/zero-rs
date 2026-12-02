@@ -707,12 +707,19 @@ impl SegmentStore {
     /// partition given, written once so that both copies are whole
     /// (D310). `log` is the directory of its segments and `meta` that of
     /// its superblock. No segment is made: the first append makes one.
+    ///
+    /// A directory that holds a segment is refused, with nothing changed:
+    /// a new replica's log is empty, and a start would take those files
+    /// for it. They are removed by whoever knows they are not wanted.
     pub fn format(
         log: &dyn Dir,
         meta: Arc<dyn Dir>,
         cluster_id: u64,
         partition: u32,
     ) -> io::Result<()> {
+        if log.list()?.iter().any(|name| segment_of(name).is_some()) {
+            return Err(unsound("a new replica's directory holds segments"));
+        }
         let mut superblock = Superblock::open(meta).map_err(log_io)?;
         let state = SuperblockState {
             cluster_id,
