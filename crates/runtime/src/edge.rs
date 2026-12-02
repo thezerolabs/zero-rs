@@ -91,7 +91,10 @@
 //! port's connections hold, one drop for each. If the partition's queue
 //! closes, a drop that waits is let go, since the partition and its
 //! subscriptions are going away, and an unsubscribe that waits is answered
-//! by the port with the queue's refusal.
+//! by the port with the queue's refusal. A port that is dropped lets go of
+//! what waits at it, since nobody would read the answers: the partition ends
+//! each subscription of a port that is gone the next time it has an item
+//! for it.
 //!
 //! One sender is held to no share: the embedding program. What it sends
 //! through its handle, the subscriptions it makes and the drops of those it
