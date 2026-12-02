@@ -328,8 +328,11 @@ fn until_the_hello_is_answered_requests_are_held_to_the_limits_of_version_1() {
     assert!(events(&mut codec, &hello_frame(&ServerHello::new())).is_empty());
     assert!(!codec.awaiting_hello());
     codec.request(command(fits + 1)).unwrap();
+    // The output holds more than a MiB now, and takes nothing more until it
+    // has been sent.
+    assert_eq!(sent(&mut codec).len(), 1);
     codec.store_blob(&vec![0u8; blob + 1]).unwrap();
-    assert_eq!(sent(&mut codec).len(), 2);
+    assert_eq!(sent(&mut codec).len(), 1);
     assert!(codec.error().is_none());
 }
 

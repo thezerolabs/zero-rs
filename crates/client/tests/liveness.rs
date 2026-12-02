@@ -1263,7 +1263,7 @@ fn with_reconnect_a_caller_that_only_sends_across_losses_is_told_to_receive_firs
     assert!(waiting >= 4, "{waiting}");
     // Sending stays refused, and costs nothing, until they are received.
     let again = client
-        .send(Message::command(0, "deposit", "nia", big.clone()))
+        .send(Message::command(0, "deposit", "nia", "9".repeat(BIG)))
         .unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::WouldBlock, "{again}");
     assert_eq!(client.waiting(), waiting);
