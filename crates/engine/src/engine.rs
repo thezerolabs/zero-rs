@@ -1861,17 +1861,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
             let lsn = match self.write_record(&timer.key, None, Some(timer.id)) {
                 Ok(lsn) => lsn,
-                Err(refusal) if refusal.code == RefusalCode::TooLarge => {
-                    // What the timer led to can never be written. The timer
-                    // is recorded as fired with nothing else, and without
-                    // its key if the key is what does not fit.
+                Err(refusal)
+                    if matches!(refusal.code, RefusalCode::TooLarge | RefusalCode::Internal) =>
+                {
+                    // What the timer led to can never be written, on this
+                    // tick or a later one: its record is too large, or the
+                    // application encoded a fact of it by taking away bytes
+                    // the record held before it. The timer is recorded as
+                    // fired with nothing else, and without its key if the
+                    // key is what does not fit, and counted as dropped once
+                    // that record is written. The one other `Internal`, no
+                    // position left, refuses the bare record too, and the
+                    // loop stops as it does when the batch has no room.
                     self.facts.clear();
-                    self.stats.timers_dropped += 1;
                     let bare = self
                         .write_record(&timer.key, None, Some(timer.id))
                         .or_else(|_| self.write_record(b"", None, Some(timer.id)));
                     match bare {
-                        Ok(lsn) => lsn,
+                        Ok(lsn) => {
+                            self.stats.timers_dropped += 1;
+                            lsn
+                        }
                         Err(_) => break,
                     }
                 }
