@@ -118,8 +118,11 @@ fn until_heard(la: &TcpLinks, cb: &Collect) {
 
 #[test]
 fn plain_connections_that_say_nothing_hold_the_inbound_slots_only_until_their_setup_times_out() {
+    // Three slots, of which one address may hold two with connections that
+    // have not proved which replica they are.
     let cfg = LinkConfig {
-        max_inbound: 2,
+        max_inbound: 3,
+        max_unproven_per_address: 2,
         ..LinkConfig::default()
     };
     let (la, _ca, lb, cb) = pair(cfg);
@@ -128,7 +131,8 @@ fn plain_connections_that_say_nothing_hold_the_inbound_slots_only_until_their_se
     // and start its clock before `connect` has returned here, and on a busy
     // machine this thread may wait long after that to run again.
     let began = Instant::now();
-    // Two connections that never send a byte take both slots...
+    // Two connections that never send a byte take all the slots their
+    // address may hold...
     let mut silent: Vec<TcpStream> = (0..2)
         .map(|_| TcpStream::connect(lb.local_addr()).unwrap())
         .collect();
@@ -190,8 +194,11 @@ fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
 
 #[test]
 fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_the_group() {
+    // The connections here come from the replicas' own address, so no slot
+    // is kept for them: what is tested is the limit of their address alone.
     let cfg = LinkConfig {
         max_unproven_per_address: 1,
+        reserved_for_proven: 0,
         ..LinkConfig::default()
     };
     let (_la, _ca, lb, cb) = pair(cfg);

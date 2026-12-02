@@ -607,13 +607,14 @@ fn a_bad_record_closes_that_connection_only_and_is_counted() {
     let (lb, cb) = group.node(1, ours.peer(1), LinkConfig::default());
     assert!(la.send(1, message(0, 1)));
     wait_for(|| cb.count() == 1);
-    // A second connection from replica 0 proves who it is and is heard...
+    // A second connection, from replica 2, which no node runs here, proves
+    // who it is and is heard...
     let (said, mut conn) = intrude(
         lb.local_addr(),
-        client(&ours, Some(ours.issue(&[NAMES[0]]))),
+        client(&ours, Some(ours.issue(&[NAMES[2]]))),
         NAMES[1],
-        0,
-        &frame(&[message(0, 2)]),
+        2,
+        &frame(&[message(2, 2)]),
     );
     assert_eq!(said, Some(1));
     wait_for(|| cb.count() == 2);
@@ -722,8 +723,11 @@ fn until_heard(la: &TlsLinks, cb: &Collect) {
 #[test]
 fn connections_that_say_nothing_hold_the_inbound_slots_only_until_their_setup_times_out() {
     let ours = Authority::new("ours");
+    // Three slots, of which one address may hold two with connections that
+    // have not proved which replica they are.
     let cfg = LinkConfig {
-        max_inbound: 2,
+        max_inbound: 3,
+        max_unproven_per_address: 2,
         ..LinkConfig::default()
     };
     let mut group = Group::new();
@@ -734,7 +738,8 @@ fn connections_that_say_nothing_hold_the_inbound_slots_only_until_their_setup_ti
     // and start its clock before `connect` has returned here, and on a busy
     // machine this thread may wait long after that to run again.
     let began = Instant::now();
-    // Two connections that never begin a handshake take both slots...
+    // Two connections that never begin a handshake take all the slots
+    // their address may hold...
     let mut silent: Vec<TcpStream> = (0..2)
         .map(|_| TcpStream::connect(lb.local_addr()).unwrap())
         .collect();
@@ -1136,8 +1141,11 @@ fn a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_con
 #[test]
 fn a_peer_that_has_proved_its_replica_no_longer_counts_against_its_address() {
     let ours = Authority::new("ours");
+    // The connections here come from the replicas' own address, so no slot
+    // is kept for them: what is tested is the limit of their address alone.
     let cfg = LinkConfig {
         max_unproven_per_address: 1,
+        reserved_for_proven: 0,
         ..LinkConfig::default()
     };
     let mut group = Group::new();
