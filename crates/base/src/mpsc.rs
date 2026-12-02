@@ -183,14 +183,15 @@ impl<T> Sender<T> {
 
     /// Roughly how many values are waiting, for statistics only.
     ///
-    /// It reads the producers' position and then the receiver's, each with no
-    /// ordering against the other, so while other threads push or pop it can
-    /// report any number from 0 to the capacity: the receiver's position may
-    /// be newer than the producers' one that was read, and then a queue that
-    /// is empty, or nearly so, is reported as full. It is exact only when no
-    /// other thread pushes or pops during the call. Do not use it to decide
-    /// whether a push will succeed or a pop will find a value: `push` and
-    /// `pop` say that themselves.
+    /// It reads the receiver's position and then the producers', and
+    /// nothing orders the second read after the pop that wrote the first, so
+    /// while other threads push or pop it can report any number from 0 to
+    /// the capacity: the producers' position read may be older than the
+    /// receiver's, and then a queue that is empty, or nearly so, is
+    /// reported as full. It is exact only when no other thread pushes or
+    /// pops during the call. Do not use it to decide whether a push will
+    /// succeed or a pop will find a value: `push` and `pop` say that
+    /// themselves.
     pub fn len(&self) -> usize {
         let (head, tail) = self.positions();
         // Never above the capacity, which is a `usize`.
@@ -198,12 +199,12 @@ impl<T> Sender<T> {
     }
 
     /// The receiver's position and the producers', `(head, tail)`, read as
-    /// [`Sender::len`] reads them: the producers' first. A model reads them
+    /// [`Sender::len`] reads them: the receiver's first. A model reads them
     /// through this too.
     #[inline(always)]
     pub(crate) fn positions(&self) -> (u64, u64) {
+        let head = self.queue.head.load(Ordering::Acquire);
         let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
-        let head = self.queue.head.load(Ordering::Relaxed);
         (head, tail)
     }
 
