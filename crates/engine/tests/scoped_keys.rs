@@ -104,6 +104,65 @@ fn snapshot_v2(
     out
 }
 
+/// The snapshot of the partition [`DEPOSIT_V1`] makes, written out byte for
+/// byte as every release so far has written it: of version 2, at position
+/// 1, remembering the deposit for any caller.
+const SNAPSHOT_V2: &[u8] = &[
+    b'Z', b'R', b'S', b'N', b'A', b'P', 0x00, 0x02, // version 2
+    0x00, 0x00, 0x00, 0x00, // partition 0
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // taken at position 1
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the time
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the ledger, of 44 bytes:
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // one account,
+    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its name of four bytes,
+    b'a', b'c', b'c', b't', // `acct`,
+    0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its balance,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no reminder, no pad
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // and no note
+    0x01, // one command remembered:
+    0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, // its idempotency key,
+    0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, // low byte first,
+    0x04, b'a', b'c', b'c', b't', // its routing key,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its position,
+    0x01, b'5', // its reply
+    0x00, // no timer
+    0x02, 0x9a, 0x49, 0xab, // the checksum
+];
+
+/// The snapshot of the partition after Alice's deposit of 5 and a deposit of
+/// 1 by a caller with no tenant and no principal, both with [`IDEM`] and
+/// scopes on, written out byte for byte: of version 3, at position 2.
+const SNAPSHOT_V3: &[u8] = &[
+    b'Z', b'R', b'S', b'N', b'A', b'P', 0x00, 0x03, // version 3
+    0x00, 0x00, 0x00, 0x00, // partition 0
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // taken at position 2
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the time
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the ledger, of 44 bytes:
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // one account,
+    0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its name of four bytes,
+    b'a', b'c', b'c', b't', // `acct`,
+    0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its balance,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no reminder, no pad
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // and no note
+    0x02, // two commands remembered, the first:
+    0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, // its idempotency key,
+    0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, // low byte first,
+    0x01, // for one scope,
+    0x08, 0x02, b't', b'1', b'a', b'l', b'i', b'c', b'e', // Alice's of `t1`,
+    0x04, b'a', b'c', b'c', b't', // its routing key,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its position,
+    0x01, b'5', // its reply; the second:
+    0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, 0x99, 0x88, // its idempotency key,
+    0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, // low byte first,
+    0x01, // for one scope,
+    0x01, 0x00, // that of no tenant and no principal,
+    0x04, b'a', b'c', b'c', b't', // its routing key,
+    0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // its position,
+    0x01, b'6', // its reply
+    0x00, // no timer
+    0x38, 0x1f, 0xe2, 0xda, // the checksum
+];
+
 fn snapshot(e: &E) -> Vec<u8> {
     let mut bytes = Vec::new();
     assert!(e.core().snapshot(&mut bytes));
@@ -275,6 +334,7 @@ fn a_keyed_command_written_without_scopes_is_recorded_and_snapshotted_byte_for_b
     assert_eq!(settle(&mut e), vec![(1, accepted(1, 5))]);
     assert_eq!(log.payloads(), vec![DEPOSIT_V1.to_vec()]);
     let before = snapshot_v2(1, NOW, &[(b"acct", 5)], &[(IDEM.0, b"acct", 1, b"5")]);
+    assert_eq!(before, SNAPSHOT_V2);
     assert_eq!(snapshot(&e), before);
     // And what it remembers answers any caller, as before.
     every_caller_is_answered_from_the_first_record(&mut e, &log);
@@ -361,6 +421,7 @@ fn a_keyed_command_is_recorded_with_its_callers_scope_and_snapshotted_with_it() 
             (IDEM.0, Some(b"\x00"), b"acct", 2, b"6"),
         ],
     );
+    assert_eq!(taken, SNAPSHOT_V3);
     assert_eq!(snapshot(&e), taken);
     // A snapshot of version 3 restores, and is given again byte for byte.
     drop(e);
@@ -406,34 +467,38 @@ fn a_snapshot_of_the_third_version_that_remembers_a_command_of_an_unknown_kind_i
     }
 }
 
+/// The record of a deposit of `amount` into `key` at [`NOW`] with the
+/// idempotency key `idem`, answered `reply`: of version 2 for `scope`, and of
+/// version 1 for `None`.
+fn keyed(idem: u128, scope: Option<&[u8]>, key: &[u8], reply: &[u8], amount: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    let idem = Some(IdemKey(idem));
+    let at = Timestamp(NOW);
+    let mut writer = match scope {
+        None => zr_core::record::RecordWriter::begin(&mut out, at, idem, None, key, reply),
+        Some(scope) => zr_core::record::RecordWriter::begin_scoped(
+            &mut out,
+            at,
+            idem.map(|k| (k, scope)),
+            None,
+            key,
+            reply,
+        ),
+    };
+    writer.fact(|out| {
+        out.push(1);
+        out.extend_from_slice(&amount.to_le_bytes());
+    });
+    writer.finish();
+    out
+}
+
 /// The records of a log that partitions wrote before and after scopes,
 /// each a deposit into `acct` but the last: by the key [`IDEM`] before
 /// scopes, then by Alice and by Bob, by another key before scopes, by a
 /// caller with neither tenant nor principal into `other`, and a deposit
 /// without a key.
 fn mixed_records() -> Vec<Vec<u8>> {
-    let keyed = |idem: u128, scope: Option<&[u8]>, key: &[u8], reply: &[u8], amount: u64| {
-        let mut out = Vec::new();
-        let idem = Some(IdemKey(idem));
-        let at = Timestamp(NOW);
-        let mut writer = match scope {
-            None => zr_core::record::RecordWriter::begin(&mut out, at, idem, None, key, reply),
-            Some(scope) => zr_core::record::RecordWriter::begin_scoped(
-                &mut out,
-                at,
-                idem.map(|k| (k, scope)),
-                None,
-                key,
-                reply,
-            ),
-        };
-        writer.fact(|out| {
-            out.push(1);
-            out.extend_from_slice(&amount.to_le_bytes());
-        });
-        writer.finish();
-        out
-    };
     let mut bare = Vec::new();
     let mut writer =
         zr_core::record::RecordWriter::begin(&mut bare, Timestamp(NOW), None, None, b"acct", b"");
@@ -617,4 +682,194 @@ fn the_longest_tenant_and_principal_a_token_carries_are_taken_as_a_scope_by_defa
     }
     assert_eq!(log.payloads().len(), 1);
     assert_eq!(e.state().balance(b"acct"), 5);
+}
+
+/// Carol of the tenant `t1`.
+const CAROL: (&[u8], &[u8]) = (b"carol", b"t1");
+
+/// Sends a deposit with [`IDEM`] from Alice, Bob, Carol and a caller with
+/// neither tenant nor principal, in turn, and checks that Alice is told the
+/// reply of the record at position 1 and each of the others that of the
+/// record at position 2.
+fn alice_is_told_hers_and_every_other_caller_bobs(e: &mut E) {
+    assert_eq!(deposit(e, 3, ALICE, 5), vec![(3, duplicate(1, 5))]);
+    assert_eq!(deposit(e, 4, BOB, 7), vec![(4, duplicate(2, 12))]);
+    assert_eq!(deposit(e, 5, CAROL, 1), vec![(5, duplicate(2, 12))]);
+    assert_eq!(deposit(e, 6, NOBODY, 1), vec![(6, duplicate(2, 12))]);
+    assert_eq!(e.state().balance(b"acct"), 12);
+}
+
+#[test]
+fn scopes_turned_off_and_on_again_across_restarts_keep_each_command_for_its_callers() {
+    let log = MemLog::new();
+    // On: Alice's deposit is recorded with her scope.
+    let mut e = open(&log, None);
+    assert_eq!(deposit(&mut e, 1, ALICE, 5), vec![(1, accepted(1, 5))]);
+    assert_eq!(log.payloads(), vec![DEPOSIT_V2.to_vec()]);
+    drop(e);
+
+    // Off: her record of version 2 is replayed for her scope still, so Bob,
+    // who sends the same key, is decided and not told her reply. His record
+    // is of version 1, and what it remembers answers any caller; Alice is
+    // answered by her own first.
+    let mut e = open_with(&log, None, unscoped());
+    assert_eq!(deposit(&mut e, 2, BOB, 7), vec![(2, accepted(2, 12))]);
+    assert_eq!(log.payloads()[1][0], 1, "a record of version 1");
+    alice_is_told_hers_and_every_other_caller_bobs(&mut e);
+    let taken = snapshot(&e);
+    assert_eq!(taken[..8], *b"ZRSNAP\0\x03");
+    drop(e);
+
+    // On again, replayed and then restored: each is told the same, and the
+    // command recorded while scopes were off still answers any caller.
+    let mut e = open(&log, None);
+    alice_is_told_hers_and_every_other_caller_bobs(&mut e);
+    assert_eq!(snapshot(&e), taken);
+    drop(e);
+    let mut e = open(&log, Some((Lsn(2), &taken)));
+    alice_is_told_hers_and_every_other_caller_bobs(&mut e);
+    drop(e);
+
+    // And off once more, restored from the snapshot.
+    let mut e = open_with(&log, Some((Lsn(2), &taken)), unscoped());
+    alice_is_told_hers_and_every_other_caller_bobs(&mut e);
+    assert_eq!(log.payloads().len(), 2, "nothing more was recorded");
+}
+
+/// Sends from Alice, Bob, Carol and a caller with neither tenant nor
+/// principal, in turn, a deposit of 100 into `acct` with [`IDEM`] and then
+/// one with the key 3, and returns what each was told.
+fn each_sends_two_keys_into_acct(e: &mut E) -> Vec<(u64, Out)> {
+    let mut out = Vec::new();
+    for (at, (principal, tenant)) in [ALICE, BOB, CAROL, NOBODY].into_iter().enumerate() {
+        for (second, idem) in [IDEM, IdemKey(3)].into_iter().enumerate() {
+            let token = (2 * at + second) as u64;
+            e.command(
+                token,
+                &caller(principal, tenant),
+                Some(idem),
+                Command::Deposit(100),
+            );
+            out.extend(settle(e));
+        }
+    }
+    out
+}
+
+/// Sends a deposit of 100 into `other` with the key 2 from `who`, and
+/// returns what came out once the engine settled.
+fn into_other(e: &mut E, token: u64, (principal, tenant): (&[u8], &[u8])) -> Vec<(u64, Out)> {
+    let caller = Caller {
+        key: b"other",
+        principal,
+        tenant,
+    };
+    e.command(token, &caller, Some(IdemKey(2)), Command::Deposit(100));
+    settle(e)
+}
+
+#[test]
+fn with_scopes_off_callers_are_told_alike_with_or_without_an_entry_for_one_scope_replayed() {
+    // Two logs alike but for their second record, a deposit of 3 into
+    // `other` with the key 2 by Alice: of version 1 in the first, so that
+    // its table holds no entry for one scope and an engine with scopes off
+    // takes no caller's scope; and of version 2 in the second, so that the
+    // first such entry arrives by replay and every caller's scope is taken.
+    let without = log_of(&[DEPOSIT_V1, &keyed(2, None, b"other", b"3", 3)]);
+    let with = log_of(&[
+        DEPOSIT_V1,
+        &keyed(2, Some(b"\x02t1alice"), b"other", b"3", 3),
+    ]);
+    let mut a = open_with(&without, None, unscoped());
+    let mut b = open_with(&with, None, unscoped());
+
+    // Into `acct`, both tell every caller the same, and record the same
+    // bytes, of version 1: the first key is answered by the record before
+    // scopes, and the key 3 is decided once, for Alice, and answers the rest.
+    let told = vec![
+        (0, duplicate(1, 5)),
+        (1, accepted(3, 105)),
+        (2, duplicate(1, 5)),
+        (3, duplicate(3, 105)),
+        (4, duplicate(1, 5)),
+        (5, duplicate(3, 105)),
+        (6, duplicate(1, 5)),
+        (7, duplicate(3, 105)),
+    ];
+    assert_eq!(each_sends_two_keys_into_acct(&mut a), told);
+    assert_eq!(each_sends_two_keys_into_acct(&mut b), told);
+    assert_eq!(without.payloads()[2..], with.payloads()[2..]);
+    assert_eq!(with.payloads()[2][0], 1, "a record of version 1");
+
+    // Into `other` with the key 2, the first tells every caller the reply of
+    // Alice's record; the second tells it to Alice alone, and decides Bob's
+    // deposit, whose record then answers the others.
+    for (token, who) in [(10, ALICE), (11, BOB), (12, CAROL), (13, NOBODY)] {
+        assert_eq!(
+            into_other(&mut a, token, who),
+            vec![(token, duplicate(2, 3))]
+        );
+    }
+    assert_eq!(into_other(&mut b, 10, ALICE), vec![(10, duplicate(2, 3))]);
+    assert_eq!(into_other(&mut b, 11, BOB), vec![(11, accepted(4, 103))]);
+    assert_eq!(into_other(&mut b, 12, CAROL), vec![(12, duplicate(4, 103))]);
+    assert_eq!(
+        into_other(&mut b, 13, NOBODY),
+        vec![(13, duplicate(4, 103))]
+    );
+    assert_eq!(into_other(&mut b, 14, ALICE), vec![(14, duplicate(2, 3))]);
+}
+
+/// The record of a deposit of 5 into `acct` without an idempotency key at
+/// [`NOW`], as every release so far has written it: version 1, with no
+/// reply kept, laid out by hand.
+const DEPOSIT_BARE: &[u8] = &[
+    0x01, // version 1
+    0x00, // no flags
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // the time
+    0x04, b'a', b'c', b'c', b't', // the routing key
+    0x00, // no reply
+    0x81, 0x80, 0x80, 0x00, // one fact
+    0x89, 0x80, 0x80, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, // the fact: deposited 5
+];
+
+#[test]
+fn a_command_without_a_key_is_recorded_byte_for_byte_as_before_with_scopes_on() {
+    let log = MemLog::new();
+    let mut e = open(&log, None);
+    e.command(1, &caller(b"alice", b"t1"), None, Command::Deposit(5));
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, 5))]);
+    assert_eq!(log.payloads(), vec![DEPOSIT_BARE.to_vec()]);
+    // The partition remembers no command, and is snapshotted in version 2.
+    assert_eq!(snapshot(&e)[..8], *b"ZRSNAP\0\x02");
+}
+
+#[test]
+fn a_snapshot_of_the_second_version_followed_by_records_of_the_second_version_holds_both() {
+    // Bob's deposit of 7 with the same key, recorded with his scope after
+    // the snapshot of the record before scopes.
+    let bob = keyed(IDEM.0, Some(b"\x02t1bob"), b"acct", b"12", 7);
+    let log = log_of(&[DEPOSIT_V1, &bob]);
+    let mut restored = open(&log, Some((Lsn(1), SNAPSHOT_V2)));
+    let mut replayed = open(&log, None);
+    let taken = snapshot_v3(
+        2,
+        NOW,
+        &[(b"acct", 12)],
+        &[
+            (IDEM.0, None, b"acct", 1, b"5"),
+            (IDEM.0, Some(b"\x02t1bob"), b"acct", 2, b"12"),
+        ],
+    );
+    assert_eq!(snapshot(&replayed), taken);
+    assert_eq!(snapshot(&restored), taken);
+    for e in [&mut restored, &mut replayed] {
+        // Bob is told his own reply, and every other caller that of the
+        // command recorded before scopes.
+        assert_eq!(deposit(e, 1, BOB, 7), vec![(1, duplicate(2, 12))]);
+        assert_eq!(deposit(e, 2, ALICE, 5), vec![(2, duplicate(1, 5))]);
+        assert_eq!(deposit(e, 3, NOBODY, 1), vec![(3, duplicate(1, 5))]);
+    }
+    assert_eq!(log.payloads().len(), 2, "nothing more was recorded");
 }

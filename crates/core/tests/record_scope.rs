@@ -231,6 +231,13 @@ fn a_scope_length_in_another_form_than_its_shortest_is_refused_for_its_form() {
 }
 
 #[test]
+fn a_record_of_the_second_version_with_a_byte_after_its_last_fact_is_refused() {
+    let mut bytes = KEYED_V2.to_vec();
+    bytes.push(0x00);
+    assert_eq!(why(&bytes), "trailing bytes in record");
+}
+
+#[test]
 fn a_record_of_the_second_version_without_an_idempotency_key_is_refused() {
     // The bare record with the version of a scoped one: a record has one
     // form, and without a key it is of version 1.
