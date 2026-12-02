@@ -16,6 +16,10 @@
 # for its close. FAILED is a failure. UNIMPLEMENTED (the suite could not run the case, as with an
 # extension the server does not offer) counts as neither passed nor failed.
 #
+# The list was chosen by reading the suite's case numbers, not by running it: a case of these
+# groups that sends a text message first (some of 3 and 4 do) is closed by the server with 1003 and
+# will show as FAILED for that reason. Treat the list as unverified until a first run with the tool.
+#
 # Needs wstest from the Autobahn|Testsuite and python3 (to read its report). Without wstest the
 # script is skipped.
 . "$(dirname "$0")/lib.sh"

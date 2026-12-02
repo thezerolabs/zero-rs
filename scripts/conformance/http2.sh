@@ -1,5 +1,6 @@
 #!/bin/sh
-# HTTP/2: h2spec, as the run recorded in the decisions was made, so that it can be made again.
+# HTTP/2: h2spec, so that the run recorded in the decisions (h2spec 2.6.0, 145 of 146 cases over
+# TLS) can be made again. The flags below are this script's own; the record does not give them.
 #
 # Two runs of h2spec against the sample server:
 #   over TLS     the HTTPS listener (CONF_HTTPS_PORT), `h2spec -t -k`: TLS with ALPN h2, the
@@ -23,14 +24,14 @@ command -v h2spec > /dev/null 2>&1 || conf_skip h2spec
 version="$(h2spec --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 host="${CONF_HOST:-127.0.0.1}"
 
-# the_failures <output>: the case of each failure in the output of h2spec, as <section>/<number>
-# (3.5/2): the section line is the last one that begins with a number and a dot, indented by four
-# spaces, and the case is a line with a cross, its number before the colon.
+# the_failures <output>: the case of each failure in the output of h2spec, once each, as
+# <section>/<number> (3.5/2): the section is the last line that begins with a number, dots and a
+# final dot (at any depth), and the case is a line with a cross, its number before the colon.
 the_failures() {
   awk '
-    /^ {4}[0-9]+\.[0-9]+\. / { section = $1; sub(/\.$/, "", section) }
+    /^ +[0-9]+(\.[0-9]+)*\. / { section = $1; sub(/\.$/, "", section) }
     /^ +(×|✖|✗|X) [0-9]+:/ { n = $2; sub(/:$/, "", n); print section "/" n }
-  ' "$1"
+  ' "$1" | sort -u
 }
 
 # run_h2spec <label> <expected failures> <argument>...: one run of h2spec, and its cases recorded.
@@ -67,6 +68,7 @@ run_h2spec() {
       unexplained=$((unexplained - 1))
     fi
   done
+  [ "$unexplained" -ge 0 ] || unexplained=0
   if [ "$unexplained" -gt 0 ]; then
     conf_cases_n fail "$unexplained" "$label: cases that failed and were not named in the output" \
       "the cases of h2spec's report could not be read"

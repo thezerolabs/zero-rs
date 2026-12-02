@@ -55,9 +55,15 @@ run_module() {
   conf_cases_n pass "$((total - failures - errors - skipped))" "$label: the cases that passed"
   [ "$skipped" -eq 0 ] || conf_cases_n skipped "$skipped" "$label: the cases the suite skipped"
   # `FAIL: test_name (module.Class.test_name)` and `ERROR: ...` start the report of each.
+  named="$(grep -cE '^(FAIL|ERROR): ' "$out" || true)"
   grep -E '^(FAIL|ERROR): ' "$out" | while IFS= read -r l; do
     conf_cases_n fail 1 "$label: ${l#*: }" "${l%%:*} of the suite"
   done
+  # What the summary counts and the report does not name still counts as failed.
+  unnamed=$((failures + errors - named))
+  if [ "$unnamed" -gt 0 ]; then
+    conf_cases_n fail "$unnamed" "$label: cases that failed and were not named in the report"
+  fi
 }
 
 run_module client_test.py "MQTT 3.1.1"
