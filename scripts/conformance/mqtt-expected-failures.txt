@@ -1,0 +1,23 @@
+# The cases of the Paho suite's MQTT 3.1.1 tests (interoperability/client_test.py) that are expected to
+# fail against the sample server, one on each line: `<test name>|<reason>`. mqtt.sh counts such a case
+# that fails as expected; one on this list that passes, and one off it that fails, fail the run, by name.
+#
+# THIS LIST WAS WRITTEN FROM THE CODE OF THE CARRIER (protocols/mqtt/src/lib.rs) AND FROM MEMORY OF
+# THE SUITE, WITHOUT THE TOOL. The names of the tests and what each does are not checked. Correct it
+# on the first real run: remove what passes, add what fails for a reason the carrier documents.
+#
+# What the carrier does with what the suite sends (plain binding):
+#   - PUBLISH to a topic that is not c/<name>/<key> or s/<name>/<key> closes the connection; the
+#     suite publishes to topics such as TopicA and TopicA/B.
+#   - SUBSCRIBE to anything but t/<key>, wildcards included, gets the failure return code.
+#   - A will in CONNECT is refused with return code 5.
+#   - No session state is kept (session present is always 0), and pushes are sent at QoS 0.
+test_basic|publishes to TopicA, which is not a bound topic: the carrier closes the connection
+test_retained_message|publishes to topics that are not bound, and subscribes to wildcard filters, which get the failure code
+test_will_message|CONNECT with a will is refused with return code 5
+test_offline_message_queueing|subscribes to a filter that is not t/<key> and keeps no session state
+test_overlapping_subscriptions|subscribes to wildcard filters, which get the failure code
+test_keepalive|CONNECT with a will, which is refused with return code 5
+test_redelivery_on_reconnect|publishes to a topic that is not bound; no session state is kept across a reconnect
+test_dollar_topics|subscribes to wildcard filters, which get the failure code
+test_unsubscribe|subscribes to a topic that is not t/<key>, which gets the failure code
