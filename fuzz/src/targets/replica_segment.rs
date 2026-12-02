@@ -2,13 +2,14 @@
 //! [`zr_wal::segments`].
 //!
 //! Any bytes, taken for a file of the log: the scan must account for every
-//! unit after the first, once and in order, whatever the file's length;
-//! what it takes for zeros must be zeros, a mark it reads must write back
-//! to the bytes it was read from, and so must a frame it finds whole. What
-//! a start makes of the scan must come without a panic, and when the start
-//! does not give up, the batches it keeps are in order, its steps name
-//! files and units there are, and every mark it would write is a mark at
-//! the place it would be written.
+//! unit after the first, once and in order, whatever the file's length,
+//! must read nothing larger than a segment and find no frame that reaches
+//! past the segment's end; what it takes for zeros must be zeros, a mark
+//! it reads must write back to the bytes it was read from, and so must a
+//! frame it finds whole. What a start makes of the scan must come without
+//! a panic, and when the start does not give up, the batches it keeps are
+//! in order, its steps name files and units there are, and every mark it
+//! would write is a mark at the place it would be written.
 //!
 //! A segment header built from the input's fields must read back exactly
 //! when the fields are ones a header can hold, must be told apart from
@@ -88,11 +89,13 @@ fn padded(part: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-/// Scans `bytes` as file `seq` of the log, and checks what the scan says
-/// against the bytes.
-fn scan(layout: Layout, seq: u64, bodies_from: u64, bytes: &[u8]) -> Scanned {
+/// Scans `bytes` as file `seq` of a log of segments of `segment_units`
+/// units, and checks what the scan says against the bytes.
+fn scan(layout: Layout, segment_units: u32, seq: u64, bodies_from: u64, bytes: &[u8]) -> Scanned {
     let unit = layout.unit();
+    let segment = segment_units as usize * unit;
     let read = |at: u64, buf: &mut [u8]| -> Result<(), Infallible> {
+        assert!(buf.len() <= segment, "a read larger than a segment");
         let at = at as usize;
         buf.copy_from_slice(&bytes[at..at + buf.len()]);
         Ok(())
@@ -130,6 +133,7 @@ fn scan(layout: Layout, seq: u64, bodies_from: u64, bytes: &[u8]) -> Scanned {
             }
             ItemKind::Frame { header, whole } => {
                 assert_eq!(item.units, layout.frame_units(header.len()));
+                assert!(next <= segment_units, "a frame past the end of the segment");
                 let frame = padded(part, item.units as usize * unit);
                 let checked = check_replica_frame(&frame, layout);
                 assert!(checked.is_none_or(|h| h == *header));
@@ -204,7 +208,7 @@ fn any_bytes(input: &mut Input<'_>, layout: Layout) {
     let seq = u64::from(input.byte());
     let bodies_from = u64::from(input.byte());
     let segment_units = MIN_SEGMENT_UNITS + u32::from(input.byte() % 8);
-    let seen = scan(layout, seq, bodies_from, input.rest());
+    let seen = scan(layout, segment_units, seq, bodies_from, input.rest());
     class(layout, segment_units, &[seen]);
 }
 
@@ -699,7 +703,7 @@ fn built_log(input: &mut Input<'_>, layout: Layout) {
     for i in 0..files {
         let seq = first_seq + i as u64;
         let file = build_file(input, layout, segment_units, seq, &mut end);
-        let scanned = scan(layout, seq, bodies_from, &file.bytes);
+        let scanned = scan(layout, segment_units, seq, bodies_from, &file.bytes);
         agree(&scanned, &file, bodies_from);
         seen.push(scanned);
     }
@@ -857,6 +861,19 @@ pub fn seeds() -> Vec<Vec<u8>> {
     s.byte(2).byte(0).u64(1).u16(3);
     s.byte(0).byte(0).byte(1).byte(0).u64(5).byte(0).byte(0);
     s.u16(9).byte(1);
+    seeds.push(s.build());
+
+    // A file longer than a segment of six units, whose second unit holds
+    // the header of a frame of ten: more than a segment holds.
+    let mut records = Records::new();
+    records.push(&[0x5a; 38_000]);
+    let mut batch = Vec::new();
+    encode_batch(&mut batch, Lsn(1), 1, 0, &records);
+    let mut file = vec![0u8; layout.unit()];
+    let header = encode_replica_frame(&mut file, layout, &batch).expect("a batch makes a frame");
+    assert!(layout.frame_units(header.len()) > MIN_SEGMENT_UNITS);
+    let mut s = Script::new();
+    s.byte(0).byte(0).byte(1).byte(0).byte(0).raw(&file);
     seeds.push(s.build());
     seeds
 }

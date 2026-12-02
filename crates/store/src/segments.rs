@@ -3000,6 +3000,27 @@ mod tests {
     }
 
     #[test]
+    fn a_file_longer_than_a_segment_is_refused_at_a_start_before_any_of_it_is_read() {
+        let stage = Stage::new(54, 12, false);
+        let (mut store, _, _) = stage.boot();
+        append(&mut store, 2, b"long");
+        drop(store);
+        // The file of the first segment, one unit longer than a segment.
+        let mut file = stage.disk.dir(LOG).open(&segment_file(1)).unwrap();
+        file.set_len(13 * UNIT).unwrap();
+        file.sync().unwrap();
+        drop(file);
+        let before = stage.reads();
+        let refused = match SegmentStore::boot(stage.log(), stage.disk.dir(META), stage.shape()) {
+            Ok(_) => panic!("a start took a file longer than a segment"),
+            Err(e) => e,
+        };
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("longer than a segment"));
+        assert_eq!(stage.reads(), before, "the start read the file");
+    }
+
+    #[test]
     fn a_full_disk_takes_what_fits_the_segment_made_ahead_and_stops_the_store_at_the_next() {
         let disk = formatted(28);
         let (mut store, _, _) = boot_n(&disk, 12);

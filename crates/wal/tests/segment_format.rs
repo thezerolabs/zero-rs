@@ -5,9 +5,9 @@ use zr_core::{Lsn, Records};
 
 use zero_rs_wal::batch::decode_batch_header;
 use zero_rs_wal::segments::{
-    HeaderCopy, ItemKind, Layout, MAX_UNIT, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment,
-    Step, check_replica_frame, class_log, encode_replica_frame, frame_fits, replica_frame_batch,
-    scan_segment,
+    HeaderCopy, Item, ItemKind, Layout, MAX_UNIT, MIN_SEGMENT_UNITS, MIN_UNIT, Mark,
+    ReplicaSegment, Scanned, Step, check_replica_frame, class_log, encode_replica_frame,
+    frame_fits, replica_frame_batch, scan_segment,
 };
 use zero_rs_wal::{BatchHeader, LogSecret, encode_batch};
 
@@ -60,13 +60,24 @@ fn mark(through: u64, hash: u64, at: u32, end: u32) -> Mark {
     }
 }
 
-fn scan(bytes: &[u8], bodies_from: u64) -> zero_rs_wal::segments::Scanned {
+/// Scans file `seq` of a log of segments of [`SEGMENT_UNITS`] units, `len`
+/// bytes long, through `read`.
+fn scan_file<E>(
+    seq: u64,
+    len: u64,
+    bodies_from: u64,
+    read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Scanned, E> {
+    scan_segment(layout(), seq, len, bodies_from, read)
+}
+
+fn scan(bytes: &[u8], bodies_from: u64) -> Scanned {
     let read = |at: u64, buf: &mut [u8]| -> Result<(), ()> {
         let at = at as usize;
         buf.copy_from_slice(&bytes[at..at + buf.len()]);
         Ok(())
     };
-    scan_segment(layout(), 1, bytes.len() as u64, bodies_from, read).unwrap()
+    scan_file(1, bytes.len() as u64, bodies_from, read).unwrap()
 }
 
 /// A segment of two frames, written as a store writes them: the header
@@ -463,6 +474,40 @@ fn a_scan_takes_a_file_of_any_length() {
 }
 
 #[test]
+fn a_frame_that_claims_more_than_a_segment_holds_is_not_read() {
+    // A file longer than a segment, whose second unit holds the sealed
+    // header of a frame of twenty units: more than a segment of twelve
+    // holds, and all of it within the file.
+    let (big, header) = frame(1, 0, 19 * UNIT + 100);
+    assert_eq!(layout().frame_units(header.len()), 20);
+    let mut bytes = Vec::new();
+    segment_header(1, 1, 0).encode(layout(), &mut bytes);
+    bytes.extend_from_slice(&big);
+    bytes.resize(24 * UNIT, 0);
+    let mut largest = 0;
+    let read = |at: u64, buf: &mut [u8]| -> Result<(), ()> {
+        largest = largest.max(buf.len());
+        let at = at as usize;
+        buf.copy_from_slice(&bytes[at..at + buf.len()]);
+        Ok(())
+    };
+    let seen = scan_file(1, bytes.len() as u64, 0, read).unwrap();
+    // Nothing read from the file asks for more than a segment holds.
+    let segment = SEGMENT_UNITS as usize * UNIT;
+    assert!(largest <= segment, "a read of {largest} bytes");
+    // The unit is one that does not seal, and the scan goes on after it.
+    let other = Item {
+        at: 1,
+        units: 1,
+        kind: ItemKind::Other,
+    };
+    assert_eq!(seen.items[0], other);
+    assert_eq!(seen.units, 24);
+    // A start takes no file longer than a segment.
+    assert!(class_log(layout(), SEGMENT_UNITS, &[seen]).is_err());
+}
+
+#[test]
 fn a_header_that_reached_another_file_is_no_header_there() {
     let (bytes, _, _) = two_frames();
     let read = |at: u64, buf: &mut [u8]| -> Result<(), ()> {
@@ -470,7 +515,7 @@ fn a_header_that_reached_another_file_is_no_header_there() {
         buf.copy_from_slice(&bytes[at..at + buf.len()]);
         Ok(())
     };
-    let seen = scan_segment(layout(), 2, bytes.len() as u64, 0, read).unwrap();
+    let seen = scan_file(2, bytes.len() as u64, 0, read).unwrap();
     assert_eq!(seen.header, None);
     assert!(!seen.blank);
     // Its marks name segment 1, so none of them is a mark in segment 2.
@@ -484,7 +529,7 @@ fn a_header_that_reached_another_file_is_no_header_there() {
 #[test]
 fn a_read_that_fails_fails_the_scan() {
     let read = |at: u64, _: &mut [u8]| -> Result<(), u64> { Err(at) };
-    let failed = scan_segment(layout(), 1, 3 * UNIT as u64, 0, read);
+    let failed = scan_file(1, 3 * UNIT as u64, 0, read);
     assert_eq!(failed.unwrap_err(), 0);
 }
 
@@ -497,7 +542,7 @@ fn a_log_stopped_in_order_is_kept_whole_with_nothing_to_do() {
         buf.copy_from_slice(&zeros[at..at + buf.len()]);
         Ok(())
     };
-    let next = scan_segment(layout(), 2, zeros.len() as u64, 0, read).unwrap();
+    let next = scan_file(2, zeros.len() as u64, 0, read).unwrap();
     let classed = class_log(layout(), SEGMENT_UNITS, &[scan(&bytes, 0), next]).unwrap();
     assert_eq!(classed.steps, Vec::<Step>::new());
     let kept: Vec<(u64, Option<BatchHeader>, bool, usize, u32, u32)> = classed
