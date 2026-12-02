@@ -16,7 +16,7 @@ written once:
 | `Histogram.java` | The latencies: 32 buckets to each power of two, as the zero-rs driver keeps them. A percentile is never under the true figure and never more than 1/32 over it; the count, the mean and the maximum are exact. |
 | `Decide.java` | The decide step for a system that runs a handler: a 64-bit counter, and the message kept in memory (the latest 256 MiB of them). |
 | `SelfCheck.java`, `self-check.sh` | The checks of all of the above, against exact arithmetic and against made-up systems: `bench/compare/run.sh --self-check`. |
-| `lib.sh` | What each `driver.sh` shares: finding a JDK 17 or later and a system's jars, compiling, and starting JVMs with `jvm.options`. |
+| `lib.sh` | What each `driver.sh` shares: finding a JDK 17 or later and a system's jars, compiling, starting JVMs with `jvm.options`, pinning a system's own processes to the cores a variable names, and stopping those processes however the driver ends. |
 | `jvm.options` | The JVM options of every Java system, the same for each. |
 
 ## What a refusal is
@@ -57,6 +57,14 @@ COMPARE_PORTS  24 free ports on the loopback interface, separated by spaces
 COMPARE_LOGS   a folder for the logs of the system's own processes
 COMPARE_CLASSES  where the build put the classes
 ```
+
+A driver whose system runs in processes of its own (brokers, replicas, a
+media driver, cluster members) starts them for the run, and stops them
+however the run ends: TERM, then KILL after 60 s. A run in which one of
+them ended before the writer did fails. Where the machine has cores set
+aside for the test, a variable of the driver's (`COMPARE_REDPANDA_CPUS`,
+`COMPARE_TIGERBEETLE_CPUS`, `COMPARE_AERON_CPUS`) names a core for each of
+those processes, apart from the writer's (the runner's `COMPARE_CPUS`).
 
 A JDK is found from `COMPARE_JAVA_HOME`, else `JAVA_HOME`, else the `PATH`.
 The drivers are compiled with `javac --release 17` and no build tool, from

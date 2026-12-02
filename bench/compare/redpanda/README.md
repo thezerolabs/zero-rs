@@ -118,7 +118,7 @@ kept by the shared code (`../common/`); the rest by this driver.
 | The line: 23 fields in the README's order, no space in a value | `common/Run.java:106-140` |
 | Percentiles never under the true figure, never more than 1/32 over | `common/Histogram.java:97`, `:102`; checked by `common/SelfCheck.java` |
 | One stream: one topic with one partition; every message to that partition, with the same key | `Main.java:36`, `:135` (one partition); `Main.java:87` (partition 0, the key null for every message) |
-| Nothing else writes during a run | the brokers are started for the run, empty (`driver.sh:76-116`), and the topic is made by the run (`Main.java:135`) |
+| Nothing else writes during a run | the brokers are started for the run, empty (`driver.sh:46-86`), and the topic is made by the run (`Main.java:135`) |
 | Compression off, in the system and its client | `Main.java:58` (`compression.type=none`); the topic keeps the producer's (`producer`, its default) |
 | Each message handed over once; a client that blocks blocks the writer | `Main.java:87-97`: one `producer.send` for each message; `send` blocks while the client's buffer is full, holding the writer up (`Main.java:88`); a failure is counted as refused, by the callback (`:94`) or, for an exception, by the shared writer; the client's own retries at `disk` and `quorum` are its own, inside the one hand-over, and keep the order (idempotence, `:63`) |
 | At `none`, the message taken in its order | `Main.java:65-66` (`retries=0` without idempotence): a batch that fails is refused, never written after a later one |
@@ -126,7 +126,7 @@ kept by the shared code (`../common/`); the rest by this driver.
 | The clock read once the acknowledgement is in hand | `Main.java:92`: `System.nanoTime()` in the callback, which runs once the broker's answer for the record is in the client |
 | Taking acknowledgements never waits for sending, nor sending for them | two threads: the writer sends on its own, the client's I/O thread takes the answers and runs the callbacks (`Main.java:90`); `poll` does nothing (`Main.java:101`) |
 | The decide step | none: Redpanda stores the messages, and runs no handler |
-| The levels | `Main.java:48-49` (`acks` and replicas from the level), `:57`, `:135` (the topic's replicas); `driver.sh:39-41` (one broker, or three for `quorum`); `driver.sh:110` (`--unsafe-bypass-fsync=false`); write caching left off (`broker.yaml`) |
+| The levels | `Main.java:48-49` (`acks` and replicas from the level), `:57`, `:135` (the topic's replicas); `driver.sh:39-41` (one broker, or three for `quorum`); `driver.sh:80` (`--unsafe-bypass-fsync=false`); write caching left off (`broker.yaml`) |
 | The line says `transport=tcp`, and `nodes` the brokers that hold the partition | `Main.java:110` |
 
 ## Not checked here

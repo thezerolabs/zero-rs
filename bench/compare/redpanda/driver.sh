@@ -40,39 +40,9 @@ brokers_of() {
   if [ "$1" = quorum ]; then echo 3; else echo 1; fi
 }
 
-# cpu_of <i>: the core COMPARE_REDPANDA_CPUS gives broker i, counted from 0; empty when it gives none.
-cpu_of() {
-  echo "${COMPARE_REDPANDA_CPUS:-}" | tr ' ' '\n' | grep . | sed -n "$(($1 + 1))p"
-}
-
-# cpus_enough <count>: whether COMPARE_REDPANDA_CPUS, when it is set, gives a core to each broker,
-# and taskset is there to pin them.
-cpus_enough() {
-  if [ -z "${COMPARE_REDPANDA_CPUS:-}" ]; then
-    return 0
-  fi
-  if [ -z "$(cpu_of $(($1 - 1)))" ]; then
-    echo "COMPARE_REDPANDA_CPUS gives fewer cores than the $1 brokers of this level"
-    return 1
-  fi
-  if ! command -v taskset > /dev/null 2>&1; then
-    echo "taskset, to pin the brokers to the cores COMPARE_REDPANDA_CPUS names"
-    return 1
-  fi
-  return 0
-}
-
-# alive <pid>: whether the process runs; one that has ended and is not yet reaped does not.
-alive() {
-  state="$(ps -o stat= -p "$1" 2> /dev/null)"
-  case "$state" in
-    '' | Z*) return 1 ;;
-  esac
-  return 0
-}
-
 # start_brokers <count>: writes each broker's configuration from broker.yaml into the run's logs,
-# and starts the brokers in the background. Sets `pids` and `brokers` (the writer's bootstrap list).
+# and starts the brokers in the background, adding each to `daemons`. Sets `brokers`, the writer's
+# bootstrap list.
 start_brokers() {
   count="$1"
   logs="${COMPARE_LOGS:-${COMPARE_DATA:?}}"
@@ -96,7 +66,7 @@ start_brokers() {
     mkdir -p "$data"
     sed -e "s|@DATA@|$data|" -e "s|@NODE@|$i|" -e "s|@EMPTY_SEED@|$empty_seed|" -e "s|@SEEDS@|$seeds|" \
       -e "s|@RPC@|$rpc|g" -e "s|@KAFKA@|$kafka|g" -e "s|@ADMIN@|$admin|" "$here/broker.yaml" > "$config"
-    cpu="$(cpu_of "$i")"
+    cpu="$(cpu_of COMPARE_REDPANDA_CPUS "$i")"
     if [ -n "$cpu" ]; then
       # Its own core, outside the cores the runner may have given the writer.
       set -- taskset -c "$cpu" "$COMPARE_REDPANDA" --cpuset "$cpu"
@@ -109,42 +79,10 @@ start_brokers() {
     "$@" --redpanda-cfg "$config" --smp 1 --memory "${COMPARE_REDPANDA_MEMORY:-2G}" \
       --unsafe-bypass-fsync=false --default-log-level=info \
       > "$logs/broker$i.log" 2>&1 < /dev/null &
-    pids="$pids $!"
+    daemons="$daemons $!"
     brokers="$brokers${brokers:+,}127.0.0.1:$kafka"
     i=$((i + 1))
   done
-}
-
-# stop_brokers: stops the brokers this run started, TERM first and KILL after 60 s, and reaps them.
-stop_brokers() {
-  if [ -z "${pids:-}" ]; then
-    return 0
-  fi
-  for pid in $pids; do
-    kill -TERM "$pid" 2> /dev/null
-  done
-  n=0
-  while [ "$n" -lt 60 ]; do
-    left=""
-    for pid in $pids; do
-      if alive "$pid"; then left="$left $pid"; fi
-    done
-    if [ -z "$left" ]; then
-      break
-    fi
-    sleep 1
-    n=$((n + 1))
-  done
-  for pid in $pids; do
-    if alive "$pid"; then
-      echo "redpanda: broker process $pid did not stop on TERM within 60 s; it is killed"
-      kill -KILL "$pid" 2> /dev/null
-    fi
-  done
-  # The pids are words to split.
-  # shellcheck disable=SC2086
-  wait $pids 2> /dev/null
-  pids=""
 }
 
 case "${1:-}" in
@@ -157,7 +95,7 @@ case "${1:-}" in
   can)
     case "${3:-}" in
       none | disk | quorum)
-        cpus_enough "$(brokers_of "$3")" || exit 1
+        cpus_enough COMPARE_REDPANDA_CPUS "$(brokers_of "$3")" || exit 1
         ;;
       *)
         echo "no such level: ${3:-}"
@@ -173,13 +111,9 @@ case "${1:-}" in
     need
     level="${3:?}"
     count="$(brokers_of "$level")"
-    cpus_enough "$count" || exit 1
-    pids=""
+    cpus_enough COMPARE_REDPANDA_CPUS "$count" || exit 1
     brokers=""
-    trap stop_brokers EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap_daemons
     start_brokers "$count"
     # The shape's options are words to split.
     # shellcheck disable=SC2046
@@ -187,12 +121,7 @@ case "${1:-}" in
       --brokers "$brokers" --version "$(redpanda_version)" \
       --client "$(jar_version COMPARE_KAFKA_JARS kafka-clients)"
     status=$?
-    for pid in $pids; do
-      if ! alive "$pid"; then
-        echo "redpanda: broker process $pid ended before the writer did (see the brokers' logs)"
-        status=1
-      fi
-    done
+    daemons_ended "a redpanda broker" || status=1
     exit "$status"
     ;;
   *)

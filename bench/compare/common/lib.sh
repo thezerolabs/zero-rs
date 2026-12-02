@@ -137,8 +137,9 @@ java_writer() {
 }
 
 # java_daemon <log> <folder> <class path> <main class> <argument>...: starts a JVM of the system
-# (a broker, a media driver, a cluster member) in the background, as run_java does, with its output
-# in <log>, and prints its process id.
+# (a media driver, an archive, a cluster member) in the background, with the options java_writer
+# gives, its output in <log>, and adds its process id to `daemons`. Call it in the driver's own
+# shell, not in $(...), or the process is not the driver's to stop.
 java_daemon() {
   log="$1"
   classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$2"
@@ -148,7 +149,101 @@ java_daemon() {
   opts="$(options_of "$common/jvm.options") $(options_of "$here/jvm.options")"
   # shellcheck disable=SC2086
   "$JAVA" $opts -cp "$classes:$path" "$main" "$@" > "$log" 2>&1 < /dev/null &
-  echo "$!"
+  daemons="$daemons $!"
+}
+
+# The processes a driver starts for a run (brokers, replicas, media drivers, cluster members): it
+# adds each one's process id to `daemons` and calls trap_daemons, and they are stopped however the
+# driver ends. The runner stops whatever is left after that, but a driver does not leave it to it.
+daemons=""
+
+# cpu_of <variable> <i>: the i-th core, counted from 0, of those the variable names (separated by
+# spaces); empty when it names none. Where the machine has cores set aside for the test, a driver
+# that starts processes of its own takes their cores from such a variable, apart from the writer's
+# (the runner's COMPARE_CPUS), and starts process i under `taskset -c <core>`.
+cpu_of() {
+  eval "list=\${$1:-}"
+  echo "$list" | tr ' ' '\n' | grep . | sed -n "$(($2 + 1))p"
+}
+
+# cpus_enough <variable> <count>: whether the variable, when it is set, names a core for each of the
+# count processes, and taskset is there to pin them. Says what is wrong and returns 1 if not.
+cpus_enough() {
+  eval "list=\${$1:-}"
+  if [ -z "$list" ]; then
+    return 0
+  fi
+  if [ -z "$(cpu_of "$1" $(($2 - 1)))" ]; then
+    echo "$1 names fewer cores than the $2 processes of this level"
+    return 1
+  fi
+  if ! command -v taskset > /dev/null 2>&1; then
+    echo "taskset, to pin the processes to the cores $1 names"
+    return 1
+  fi
+  return 0
+}
+
+# trap_daemons: stops the run's processes when the driver exits, on a signal as on its own.
+trap_daemons() {
+  trap stop_daemons EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# alive <pid>: whether the process runs; one that has ended and is not yet reaped does not.
+alive() {
+  state="$(ps -o stat= -p "$1" 2> /dev/null)"
+  case "$state" in
+    '' | Z*) return 1 ;;
+  esac
+  return 0
+}
+
+# stop_daemons: stops the processes in `daemons`, TERM first and KILL after 60 s, and reaps them.
+stop_daemons() {
+  if [ -z "$daemons" ]; then
+    return 0
+  fi
+  for pid in $daemons; do
+    kill -TERM "$pid" 2> /dev/null
+  done
+  n=0
+  while [ "$n" -lt 60 ]; do
+    left=""
+    for pid in $daemons; do
+      if alive "$pid"; then left="$left $pid"; fi
+    done
+    if [ -z "$left" ]; then
+      break
+    fi
+    sleep 1
+    n=$((n + 1))
+  done
+  for pid in $daemons; do
+    if alive "$pid"; then
+      echo "process $pid did not stop on TERM within 60 s; it is killed"
+      kill -KILL "$pid" 2> /dev/null
+    fi
+  done
+  # The process ids are words to split.
+  # shellcheck disable=SC2086
+  wait $daemons 2> /dev/null
+  daemons=""
+}
+
+# daemons_ended <what they are>: says which of `daemons` have ended, and returns 1 if one has: a run
+# in which one of the system's processes died is not a run of the comparison.
+daemons_ended() {
+  ended=0
+  for pid in $daemons; do
+    if ! alive "$pid"; then
+      echo "$1: process $pid ended before the writer did (see the logs of the run)"
+      ended=1
+    fi
+  done
+  return "$ended"
 }
 
 # shape_args: the shape's options for a driver's main class, from the COMPARE_* variables run.sh sets.
