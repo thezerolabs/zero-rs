@@ -1,0 +1,200 @@
+//! A replica whose disk lost or misplaced writes it had reported durable:
+//! its log has a hole, or ends before the commit point its superblock
+//! records. It may have acknowledged what it lost, so it cannot vouch for
+//! that log and takes no part in a view change with it. It recovers from
+//! its peers, as one whose disk was lost does, and catches up; its
+//! superblock says it is recovering before anything in its log changes, so
+//! that a stop on the way finds it recovering still.
+
+mod support;
+
+use support::Group;
+use zero_rs_cluster::{Config, DiskOp, Role};
+use zr_core::Lsn;
+
+/// The commit point is written to the superblock at each commit.
+fn every_commit(c: &mut Config) {
+    c.commit_every = 1;
+}
+
+/// A settled group of `n` with a batch of one record committed at each of
+/// the positions 1 to 10, and a backup stopped. Returns the group, the
+/// backup, and the positions and chain hashes committed.
+fn stopped_backup(n: u16, seed: u64, tune: fn(&mut Config)) -> (Group, usize, Vec<(Lsn, u64)>) {
+    let mut g = Group::tuned(n, seed, tune);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(10);
+    assert_eq!((committed[0].0, committed[9].0), (Lsn(1), Lsn(10)));
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.run(20);
+    let b = (g.primary().unwrap() + 1) % n as usize;
+    g.crash(b);
+    assert!(!g.nodes[b].store.superblock.unwrap().recovering);
+    (g, b, committed)
+}
+
+/// The role replica `i` last took.
+fn role(g: &Group, i: usize) -> Option<Role> {
+    g.nodes[i].roles.last().map(|&(_, role)| role)
+}
+
+/// Whether the disk operations replica `i` was given and has not yet
+/// carried out start with a superblock marked as recovering, and whether
+/// a cut of its log after `after` comes after it, if `after` is given.
+fn marks_itself_recovering_first(g: &Group, i: usize, after: Option<u64>) -> bool {
+    let pending = &g.nodes[i].store.pending;
+    let first_is_mark = matches!(pending.front(), Some(DiskOp::Superblock(s)) if s.recovering);
+    let cut = after.is_none_or(|a| {
+        pending
+            .iter()
+            .skip(1)
+            .any(|op| *op == DiskOp::Truncate { after: a })
+    });
+    first_is_mark && cut
+}
+
+/// Checks that every replica that is up holds every batch committed, and
+/// saw nothing the protocol rules out.
+fn all_hold(g: &Group, committed: &[(Lsn, u64)]) {
+    for (i, r) in g.up() {
+        for &(lsn, hash) in committed {
+            assert_eq!(r.hash_at(lsn), Some(hash), "replica {i} at {lsn:?}");
+        }
+        assert_eq!(r.counters().anomalies, 0, "replica {i}");
+    }
+}
+
+#[test]
+fn a_replica_whose_log_lost_a_batch_below_its_commit_point_recovers_from_its_peers_and_catches_up()
+{
+    for n in [3, 5] {
+        let (mut g, b, committed) = stopped_backup(n, 100 + u64::from(n), every_commit);
+        assert_eq!(g.nodes[b].store.superblock.unwrap().commit_lsn, Lsn(10));
+        g.nodes[b].store.batches.remove(&5);
+        g.try_start(b).expect("it starts");
+        assert_eq!(role(&g, b), Some(Role::Recovering));
+        assert!(marks_itself_recovering_first(&g, b, Some(4)));
+        assert!(
+            g.run_until(20_000, |g| g.settled()),
+            "the group of {n} settles"
+        );
+        assert!(!g.nodes[b].store.superblock.unwrap().recovering);
+        let more = g.commit_batches(2);
+        assert!(g.run_until(1_000, |g| g.settled()));
+        all_hold(&g, &committed);
+        all_hold(&g, &more);
+    }
+}
+
+#[test]
+fn a_replica_whose_log_lost_a_batch_above_its_commit_point_recovers_from_its_peers_and_catches_up()
+{
+    // The commit point is written to the superblock every 16 commits: here
+    // it stands below the hole.
+    let (mut g, b, committed) = stopped_backup(3, 104, |_| {});
+    assert!(g.nodes[b].store.superblock.unwrap().commit_lsn < Lsn(5));
+    g.nodes[b].store.batches.remove(&5);
+    g.try_start(b).expect("it starts");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_whose_log_ends_before_its_commit_point_recovers_from_its_peers_and_catches_up() {
+    for n in [3, 5] {
+        let (mut g, b, committed) = stopped_backup(n, 106 + u64::from(n), every_commit);
+        for first in 7..=10 {
+            g.nodes[b].store.batches.remove(&first);
+        }
+        g.try_start(b).expect("it starts");
+        assert_eq!(role(&g, b), Some(Role::Recovering));
+        assert!(marks_itself_recovering_first(&g, b, None));
+        assert!(
+            g.run_until(20_000, |g| g.settled()),
+            "the group of {n} settles"
+        );
+        all_hold(&g, &committed);
+    }
+}
+
+#[test]
+fn a_replica_that_lost_batches_it_acknowledged_forms_no_view_with_a_peer_that_never_had_them() {
+    let mut g = Group::tuned(3, 111, every_commit);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let p = g.primary().unwrap();
+    let (b, q) = ((p + 1) % 3, (p + 2) % 3);
+    let mut committed = g.commit_batches(2);
+
+    // `q` is cut off from the primary and falls behind: the primary commits
+    // with `b` alone, which acknowledges every batch.
+    g.cut(p, q, true);
+    committed.extend(g.commit_batches(6));
+    assert!(g.run_until(1_000, |g| g.replica(b).commit() == Lsn(8)));
+    g.run(20);
+    assert_eq!(g.replica(q).head(), Lsn(2));
+    assert_eq!(g.nodes[b].store.superblock.unwrap().commit_lsn, Lsn(8));
+
+    // Both stop, and `b`'s disk lost the batch at 5. Only the primary's
+    // disk holds every batch committed now.
+    g.crash(b);
+    g.crash(p);
+    g.cut(p, q, false);
+    g.nodes[b].store.batches.remove(&5);
+    g.try_start(b).expect("it starts");
+
+    // With `q`, which never had the batches after 2, `b` forms no view: a
+    // view chosen from their logs would lose what was committed.
+    for _ in 0..5_000 {
+        g.step();
+        assert!(
+            g.up().all(|(_, r)| r.role() != Role::Primary),
+            "a view formed without the batches only the stopped primary holds"
+        );
+    }
+
+    // The primary comes back, and the group settles with every batch.
+    g.start(p);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
+
+#[test]
+fn a_replica_that_stops_while_it_recovers_from_a_lost_write_starts_again_as_recovering() {
+    let (mut g, b, committed) = stopped_backup(3, 121, every_commit);
+    g.nodes[b].store.batches.remove(&5);
+
+    // It cannot reach its peers, so it cannot recover yet. Of what it gives
+    // its disk, only the first operation is carried out before it stops:
+    // the superblock that says it is recovering. The cut of its log after
+    // the hole is lost.
+    g.isolate(b, true);
+    g.try_start(b).expect("it starts");
+    assert!(marks_itself_recovering_first(&g, b, Some(4)));
+    let first = g.nodes[b].store.pending.pop_front().unwrap();
+    g.nodes[b].store.pending.clear();
+    g.nodes[b].store.pending.push_back(first);
+    g.step();
+    g.crash(b);
+    assert!(g.nodes[b].store.superblock.unwrap().recovering);
+    assert!(
+        g.nodes[b].store.batches.contains_key(&6),
+        "the hole is still there"
+    );
+
+    // It starts again, recovering, and this time cuts its log; and once
+    // more, from the log it cut.
+    g.try_start(b).expect("it starts again");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+    g.run(200);
+    assert!(!g.nodes[b].store.batches.contains_key(&6));
+    g.crash(b);
+    g.try_start(b).expect("it starts once more");
+    assert_eq!(role(&g, b), Some(Role::Recovering));
+
+    // Once it reaches its peers, it catches up.
+    g.isolate(b, false);
+    assert!(g.run_until(20_000, |g| g.settled()));
+    all_hold(&g, &committed);
+}
