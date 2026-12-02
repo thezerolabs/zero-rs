@@ -104,7 +104,15 @@ fn a_written_segment_whose_file_is_gone_below_a_prepared_one_is_reported() {
     dir.sync().unwrap();
     match open(&disk) {
         Err(LogError::Corrupt { detail, .. }) => {
-            assert_eq!(detail, format!("segment {active} is missing"));
+            assert_eq!(
+                detail,
+                format!(
+                    "segment {active} is missing below segment {}, which is prepared and holds \
+                     no record: either a written segment was lost, or a build before this one \
+                     was stopped while it removed prepared segments",
+                    active + 1
+                )
+            );
         }
         Ok(wal) => panic!(
             "the log opened and ends at {:?}, where 22 records were acknowledged",
