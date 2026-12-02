@@ -674,7 +674,8 @@ impl Wal {
     ///
     /// After a close in order none of that is needed, and none of it is
     /// done: the end of the log and the segment prepared after it are taken
-    /// as the close left them (D201). Such an open writes nothing and syncs
+    /// as the close left them (D201). Unless the log is empty and its first
+    /// segment has no header yet, such an open writes nothing, and syncs
     /// only the record of the close, which it empties before it removes it
     /// (DX20308). A log that ends below the position the close recorded is
     /// an error, whatever its segments show (DX20305).
