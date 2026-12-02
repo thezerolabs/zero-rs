@@ -421,6 +421,7 @@ mod tests {
             queued: base as usize + 20,
             queue_capacity: base as usize + 21,
             queue_refused: base + 22,
+            group: None,
         }
     }
 

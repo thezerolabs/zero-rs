@@ -34,9 +34,16 @@
 //! peers and the disk alone, each of which wakes the partition. A tick only
 //! lets time pass, for heartbeats, timeouts and what is sent again
 //! (D388).
+//!
+//! What a replica's disk work costs is counted where its store calls its
+//! directories and files, and where the disk thread runs an operation:
+//! the store is handed directories that count and time each creation,
+//! write and sync on their way through (DX22001). A store that keeps its
+//! batches another way fills the same counters.
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -55,7 +62,7 @@ use zr_engine::{
     Caller, CatchUpFollower, Core, EngineConfig, EngineError, EngineStats, Follower, Member,
     Outcome, Replica as Standby, SharedView, SinkFollower, ViewFollower,
 };
-use zr_io::{Clock, Dir};
+use zr_io::{Clock, Dir, File, IoBuf, Pending};
 use zr_store::FileSnapshotStore;
 use zr_store::batches::{BatchReader, BatchStore};
 
@@ -69,6 +76,7 @@ use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
 use crate::shared::{AWAKE, PARKED, PartShared, Shared, shutting_down};
+use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats};
 use crate::storage::Storage;
 use crate::stream::Offer;
 
@@ -186,6 +194,9 @@ pub(crate) struct GroupInbox<A: App> {
     failure: Mutex<Option<String>>,
     cap: usize,
     cap_bytes: usize,
+    /// What the replica counts of its work, read by whoever asks for the
+    /// partition's counters.
+    counts: AtomicGroupStats,
 }
 
 /// Messages from peers, and how many bytes they took on the wire.
@@ -204,7 +215,9 @@ impl PeerQueue {
 }
 
 impl<A: App> GroupInbox<A> {
-    fn new(cap: usize, cap_bytes: usize) -> GroupInbox<A> {
+    /// An inbox of at most `cap` messages and `cap_bytes` bytes of them,
+    /// for a replica whose store counts its disk work into `disk`.
+    fn new(cap: usize, cap_bytes: usize, disk: Arc<AtomicDiskStats>) -> GroupInbox<A> {
         GroupInbox {
             peer: Mutex::new(PeerQueue::default()),
             disk: Mutex::new(VecDeque::new()),
@@ -218,7 +231,13 @@ impl<A: App> GroupInbox<A> {
             failure: Mutex::new(None),
             cap: cap.max(1),
             cap_bytes,
+            counts: AtomicGroupStats::new(disk),
         }
+    }
+
+    /// What the replica has counted of its work so far.
+    pub(crate) fn stats(&self) -> GroupStats {
+        self.counts.load()
     }
 
     /// Takes a message from a peer, `len` bytes on the wire. Returns false
@@ -433,6 +452,206 @@ impl DiskQueue {
     }
 }
 
+/// How long it has been since `began`, in nanoseconds.
+fn nanos_since(began: Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// A directory of a replica's store that counts and times the creations and
+/// the syncs the store asks of it, and hands out files that do the same
+/// (DX22001). Everything else goes to the directory behind it unchanged.
+///
+/// Only the thread that runs the store may call it, since the counters are
+/// that thread's: the one that opens the store, and then the partition's
+/// disk thread. Whoever else reads the same directory, as the readers of
+/// the log do, is given the directory behind it.
+struct CountedDir {
+    inner: Arc<dyn Dir>,
+    tally: Arc<AtomicDiskStats>,
+}
+
+impl CountedDir {
+    fn over(inner: Arc<dyn Dir>, tally: &Arc<AtomicDiskStats>) -> Arc<dyn Dir> {
+        Arc::new(CountedDir {
+            inner,
+            tally: tally.clone(),
+        })
+    }
+
+    fn file(&self, inner: Box<dyn File>) -> Box<dyn File> {
+        Box::new(CountedFile {
+            inner,
+            tally: self.tally.clone(),
+            unsynced: false,
+            began: None,
+        })
+    }
+}
+
+impl Dir for CountedDir {
+    fn list(&self) -> io::Result<Vec<String>> {
+        self.inner.list()
+    }
+
+    fn exists(&self, name: &str) -> io::Result<bool> {
+        self.inner.exists(name)
+    }
+
+    fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+        Ok(self.file(self.inner.open(name)?))
+    }
+
+    fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+        let began = Instant::now();
+        let made = self.inner.create(name);
+        self.tally.call(DiskCall::Create, nanos_since(began));
+        Ok(self.file(made?))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        self.inner.remove(name)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+
+    fn link_into(&self, name: &str, subdir: &str, to: &str) -> io::Result<()> {
+        self.inner.link_into(name, subdir, to)
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        let began = Instant::now();
+        let synced = self.inner.sync();
+        self.tally.call(DiskCall::DirSync, nanos_since(began));
+        synced
+    }
+
+    fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+        Ok(CountedDir::over(self.inner.subdir(name)?, &self.tally))
+    }
+
+    fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn Pending> {
+        Box::new(CountedPending {
+            inner: self.inner.begin_prepare(name, len),
+            tally: self.tally.clone(),
+            began: Some(Instant::now()),
+        })
+    }
+
+    fn shares_full_flushes(&self) -> bool {
+        self.inner.shares_full_flushes()
+    }
+}
+
+/// A file of a [`CountedDir`].
+struct CountedFile {
+    inner: Box<dyn File>,
+    tally: Arc<AtomicDiskStats>,
+    /// Whether the file was changed since it was last synced: the sync that
+    /// follows makes a write durable.
+    unsynced: bool,
+    /// When the write-and-sync in flight was begun.
+    began: Option<Instant>,
+}
+
+impl File for CountedFile {
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let began = Instant::now();
+        let written = self.inner.write_at(offset, data);
+        self.tally.call(DiskCall::Write, nanos_since(began));
+        self.unsynced = true;
+        written
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        let began = Instant::now();
+        let synced = self.inner.sync();
+        self.tally.call(DiskCall::FileSync, nanos_since(began));
+        if synced.is_ok() && std::mem::take(&mut self.unsynced) {
+            self.tally.durable();
+        }
+        synced
+    }
+
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.unsynced = true;
+        self.inner.set_len(len)
+    }
+
+    fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        let began = Instant::now();
+        let begun = self.inner.begin_write_sync(offset, buf);
+        if begun.is_ok() {
+            self.began = Some(began);
+        }
+        begun
+    }
+
+    fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+        let (buf, done) = self.inner.poll_write_sync()?;
+        if let Some(began) = self.began.take() {
+            self.tally.call(DiskCall::WriteSync, nanos_since(began));
+            if done.is_ok() {
+                self.tally.durable();
+            }
+        }
+        Some((buf, done))
+    }
+
+    fn wait_write_sync(&mut self, timeout: Duration) {
+        self.inner.wait_write_sync(timeout);
+    }
+
+    fn wait_ends_on_bell(&self) -> bool {
+        self.inner.wait_ends_on_bell()
+    }
+
+    fn direct_align(&self) -> usize {
+        self.inner.direct_align()
+    }
+}
+
+/// A file that a [`CountedDir`] creates ahead of its use.
+struct CountedPending {
+    inner: Box<dyn Pending>,
+    tally: Arc<AtomicDiskStats>,
+    began: Option<Instant>,
+}
+
+impl Pending for CountedPending {
+    fn poll(&mut self) -> Option<io::Result<()>> {
+        let done = self.inner.poll()?;
+        if let Some(began) = self.began.take() {
+            self.tally.call(DiskCall::Prepare, nanos_since(began));
+        }
+        Some(done)
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        self.inner.wait(timeout);
+    }
+}
+
+/// Runs one operation on a replica's store, and counts it and how long it
+/// took. The clock is read here and at the store's calls of its files, once
+/// before and once after each: never for a command.
+fn run_op(store: &mut BatchStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
+    tally.begin(matches!(op, DiskOp::Append { .. }));
+    let began = Instant::now();
+    let done = store.run(op);
+    tally.end(nanos_since(began));
+    done
+}
+
 /// The body of a partition's disk thread: runs the operations in the
 /// order given, and hands each report to the partition in that order. A
 /// write or a sync that fails is not retried: the store stops, and every
@@ -447,7 +666,7 @@ fn disk_run<A: App>(
     let part = &shared.parts[partition as usize];
     while let Some(next) = queue.next(&shared.workers_stop) {
         let done = match next {
-            Some(op) => store.run(op),
+            Some(op) => run_op(&mut store, &inbox.counts.disk, op),
             None => DiskDone::Failed,
         };
         lock(&inbox.disk).push_back(done);
@@ -1315,6 +1534,8 @@ struct Opened<A: App, H: Hooks<A>> {
     hooks: H,
     open: OpenReader,
     store: BatchStore,
+    /// Where the store counts its disk work.
+    tally: Arc<AtomicDiskStats>,
     followers: PartFollowers<A>,
     /// The position of the snapshot the standby started from.
     newest: Lsn,
@@ -1376,13 +1597,23 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             BatchStore::format(&*dirs.log, dirs.meta.clone(), group.cluster_id, partition)
                 .map_err(io)?;
         }
-        let (mut store, boot, _) =
-            BatchStore::boot(dirs.log.clone(), dirs.meta.clone()).map_err(io)?;
+        // The store is handed directories that count its disk work, from
+        // here on. The readers of the log, and the standby with its
+        // snapshots, keep the directories themselves: they run on other
+        // threads, and what they do is not the replica's disk work.
+        let tally = Arc::new(AtomicDiskStats::default());
+        let (mut store, boot, _) = BatchStore::boot(
+            CountedDir::over(dirs.log.clone(), &tally),
+            CountedDir::over(dirs.meta.clone(), &tally),
+        )
+        .map_err(io)?;
         // Without a standby that takes snapshots, the replica keeps its
         // whole log, and has no snapshot to send or to start from.
         let snapshots = dirs.snapshots.filter(|_| cfg.snapshot_every > 0);
         if let Some(dir) = &snapshots {
-            store.keep_snapshots(dir.clone()).map_err(io)?;
+            store
+                .keep_snapshots(CountedDir::over(dir.clone(), &tally))
+                .map_err(io)?;
         }
         let rc = group.replica_config(partition, seed(group.me, partition));
         let tick_every = (rc.heartbeat.min(rc.request_timeout) / 4).max(MIN_TICK);
@@ -1458,6 +1689,7 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
             hooks: hooks(partition),
             open,
             store,
+            tally,
             followers: part,
             newest,
         });
@@ -1469,7 +1701,11 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
     for o in &opened {
         let (tx, rx) = mpsc::channel(cfg.request_queue);
         let part = PartShared::new(tx);
-        let inbox = Arc::new(GroupInbox::new(group.inbox, group.inbox_bytes));
+        let inbox = Arc::new(GroupInbox::new(
+            group.inbox,
+            group.inbox_bytes,
+            o.tally.clone(),
+        ));
         // The standby started from a snapshot on the disk: the replica can
         // send it, once it has committed that far.
         inbox.saved(o.newest);
@@ -1623,4 +1859,115 @@ pub(crate) fn answer_copy<A: App>(
     inbox.answer(Copied { at, core });
     part.wake();
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use zr_core::Records;
+    use zr_io::{SimClock, SimDisk};
+    use zr_wal::{SuperblockState, encode_batch};
+
+    use super::*;
+    use crate::stats::{DiskCalls, DiskStats};
+
+    /// A batch of one record that starts at `first`, after the batch whose
+    /// chain hash is `parent`, as the log stores it; and its chain hash.
+    fn frame(first: u64, parent: u64) -> (Bytes, u64) {
+        let mut records = Records::new();
+        records.push(b"a record");
+        let mut out = Vec::new();
+        let hash = encode_batch(&mut out, Lsn(first), 1, parent, &records);
+        (Bytes::from(out), hash)
+    }
+
+    /// The steps of an append that took a place, as (call, which of its
+    /// kind, how often it was timed).
+    fn steps(stats: &DiskStats) -> Vec<(DiskCall, u32, u64)> {
+        let placed = stats.steps.iter();
+        placed
+            .filter_map(|step| Some((step.call?, step.nth, step.times.count())))
+            .collect()
+    }
+
+    #[test]
+    fn one_appended_batch_counts_a_creation_two_writes_two_file_syncs_and_a_directory_sync() {
+        let disk = SimDisk::new(22, SimClock::new(0));
+        BatchStore::format(&*disk.dir("log"), disk.dir("meta"), 9, 0).unwrap();
+        let tally = Arc::new(AtomicDiskStats::default());
+        let (mut store, _, _) = BatchStore::boot(
+            CountedDir::over(disk.dir("log"), &tally),
+            CountedDir::over(disk.dir("meta"), &tally),
+        )
+        .unwrap();
+        // Whatever the store did as it opened is no append, and no
+        // operation of the disk thread.
+        let opened = tally.load();
+        assert_eq!((opened.appends, opened.others), (0, 0));
+        assert_eq!(opened.append_calls, DiskCalls::default());
+
+        let (first, parent) = frame(1, 0);
+        let op = DiskOp::Append {
+            first: 1,
+            frame: first,
+        };
+        assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
+        let one = tally.load();
+        assert_eq!(one.appends, 1);
+        // The file of the batch is created; its body is written and synced;
+        // the record that says the body is durable is written and synced;
+        // and the directory is synced, for the file's name.
+        let calls = DiskCalls {
+            creates: 1,
+            writes: 2,
+            file_syncs: 2,
+            dir_syncs: 1,
+            write_syncs: 0,
+            prepares: 0,
+            durable_writes: 2,
+        };
+        assert_eq!(one.append_calls, calls);
+        assert_eq!(one.append_calls.waits(), 3);
+        assert_eq!(one.append.count(), 1);
+        let order: [(DiskCall, u32, u64); 6] = [
+            (DiskCall::Create, 1, 1),
+            (DiskCall::Write, 1, 1),
+            (DiskCall::FileSync, 1, 1),
+            (DiskCall::Write, 2, 1),
+            (DiskCall::FileSync, 2, 1),
+            (DiskCall::DirSync, 1, 1),
+        ];
+        assert_eq!(steps(&one), order);
+        assert_eq!(one.unplaced, 0);
+        assert_eq!((one.others, one.other_calls), (0, opened.other_calls));
+
+        // A second batch makes the same calls, each timed with its step.
+        let op = DiskOp::Append {
+            first: 2,
+            frame: frame(2, parent).0,
+        };
+        assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
+        let two = tally.load();
+        assert_eq!(two.appends, 2);
+        assert_eq!(two.append_calls.durable_writes, 4);
+        assert_eq!(two.append_calls.waits(), 6);
+        assert_eq!(steps(&two), order.map(|(call, nth, _)| (call, nth, 2)));
+        assert_eq!(two.unplaced, 0);
+
+        // A write of the superblock is one durable write of an operation
+        // that is not an append.
+        let state = SuperblockState {
+            cluster_id: 9,
+            ..SuperblockState::default()
+        };
+        let op = DiskOp::Superblock(state);
+        assert_eq!(run_op(&mut store, &tally, op), DiskDone::Done);
+        let three = tally.load();
+        assert_eq!((three.appends, three.append_calls), (2, two.append_calls));
+        assert_eq!((three.others, three.other.count()), (1, 1));
+        assert_eq!(
+            three.other_calls.durable_writes,
+            opened.other_calls.durable_writes + 1
+        );
+        assert_eq!(three.other_calls.waits(), opened.other_calls.waits() + 1);
+    }
 }

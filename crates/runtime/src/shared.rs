@@ -75,6 +75,7 @@ impl<A: App> PartShared<A> {
             queued: self.tx.len(),
             queue_capacity: self.tx.capacity(),
             queue_refused: self.queue_refused.load(Ordering::Relaxed),
+            group: self.group.get().map(|inbox| Box::new(inbox.stats())),
         }
     }
 

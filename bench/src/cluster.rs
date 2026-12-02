@@ -1,23 +1,32 @@
 //! A replication group of three nodes on one machine, and the closed loop
 //! that measures it.
+//!
+//! Each loop also reads what the replicas counted of their own work before
+//! it starts and after it ends, outside the time it measures, and the
+//! group keeps the difference: the lines of [`LocalGroup::breakdown`],
+//! which [`LocalGroup::shutdown`] prints at the end of a run (DX22009).
+//! The counters are read while the replicas' threads go on, so an append
+//! under way when a loop starts or ends is counted partly with each side.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use zr_base::Histogram;
 use zr_core::RefusalCode;
 use zr_io::StdDir;
 use zr_runtime::{
-    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, Runtime, TcpLinks,
+    DirStorage, GroupConfig, Handle, LinkConfig, LinkStats, Outcome, PartitionStats, Runtime,
+    TcpLinks,
 };
 use zr_testkit::Ledger;
 use zr_testkit::ledger::Query;
 
-use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way, on_their_way_at_most};
+use crate::{Counted, KeyBuf, Load, Report, keep_on_their_way, micros, on_their_way_at_most};
 
 /// How many nodes the group has.
 pub const REPLICAS: usize = 3;
@@ -39,6 +48,34 @@ pub struct LocalGroup {
     /// For each partition, the node its commands go to: the one that last
     /// answered for it, or that a refusal named.
     routes: Arc<[AtomicUsize]>,
+    /// Where the system counts the commits of the journals under the
+    /// nodes' directories, if it shows them.
+    journals: Vec<PathBuf>,
+    /// What the replicas counted during each [`group_loop`] run against
+    /// the group so far, in the order of the loops.
+    loops: Mutex<Vec<Looped>>,
+}
+
+/// What the replicas of a group counted while one loop ran.
+struct Looped {
+    /// Which loop it was: its threads, its depth and how long it ran.
+    name: String,
+    /// The counters of every replica of every partition, added up: what
+    /// they were after the loop less what they were before it. The sum is
+    /// in `group`, and nothing else is filled.
+    counted: PartitionStats,
+    /// How many transactions the journals committed meanwhile.
+    journal: Option<u64>,
+}
+
+/// What a loop found before it started, for [`LocalGroup::looped`].
+struct Before {
+    counted: PartitionStats,
+    journal: Option<u64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl LocalGroup {
@@ -65,6 +102,8 @@ impl LocalGroup {
             handles: Vec::new(),
             links: Vec::new(),
             routes: (0..partitions).map(|_| AtomicUsize::new(0)).collect(),
+            journals: journals(dirs),
+            loops: Mutex::new(Vec::new()),
         };
         for (me, listener) in listeners.into_iter().enumerate() {
             let me = me as u16;
@@ -179,8 +218,71 @@ impl LocalGroup {
         sum
     }
 
-    /// Stops the three nodes.
+    /// What every replica of every partition has counted of its own work
+    /// so far, added up over the three nodes. The sum is in `group`.
+    fn replicas_counted(&self) -> PartitionStats {
+        let mut sum = PartitionStats::default();
+        for handle in &self.handles {
+            for partition in 0..handle.partitions() {
+                let counted = handle.stats_snapshot(partition).and_then(|s| s.group);
+                if let Some(counted) = counted {
+                    sum.group.get_or_insert_default().add(&counted);
+                }
+            }
+        }
+        sum
+    }
+
+    /// What a loop finds before it starts.
+    fn before_loop(&self) -> Before {
+        Before {
+            counted: self.replicas_counted(),
+            journal: journal_commits(&self.journals),
+        }
+    }
+
+    /// Keeps what the replicas counted while the loop `name` ran: since
+    /// `before`, up to now. A replica that is still writing what the loop
+    /// sent counts the rest with the next loop.
+    fn looped(&self, name: String, before: &Before) {
+        let after = self.replicas_counted();
+        let group = match (after.group, &before.counted.group) {
+            (Some(after), Some(before)) => Some(Box::new(after.since(before))),
+            (after, _) => after,
+        };
+        let journal = match (journal_commits(&self.journals), before.journal) {
+            (Some(after), Some(before)) => Some(after.saturating_sub(before)),
+            _ => None,
+        };
+        lock(&self.loops).push(Looped {
+            name,
+            counted: PartitionStats {
+                group,
+                ..PartitionStats::default()
+            },
+            journal,
+        });
+    }
+
+    /// What the replicas' own work cost during each [`group_loop`] run
+    /// against the group so far, as lines to print: for each loop, what an
+    /// appended batch took of its replica's disk, and how long each step of
+    /// an append took. Nothing for a group that no loop ran against.
+    pub fn breakdown(&self) -> Vec<String> {
+        let loops = lock(&self.loops);
+        let lines = loops.iter().enumerate().flat_map(|(at, looped)| {
+            let name = format!("loop {} ({})", at + 1, looped.name);
+            counted_lines(&name, &looped.counted, looped.journal)
+        });
+        lines.collect()
+    }
+
+    /// Prints the lines of [`LocalGroup::breakdown`], and stops the three
+    /// nodes.
     pub fn shutdown(self) {
+        for line in self.breakdown() {
+            println!("{line}");
+        }
         let LocalGroup {
             runtimes, handles, ..
         } = self;
@@ -189,6 +291,183 @@ impl LocalGroup {
             runtime.shutdown();
         }
     }
+}
+
+/// The lines that say what the replicas counted during one loop. The sum
+/// over the replicas is in `counted.group`; without one there is nothing to
+/// say.
+fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> Vec<String> {
+    let Some(group) = counted.group.as_deref() else {
+        return Vec::new();
+    };
+    let disk = &group.disk;
+    let calls = &disk.append_calls;
+    let appends = disk.appends.max(1) as f64;
+    let each = |n: u64| n as f64 / appends;
+    let timed = |what: &str, mean: f64, p50: u64, p99: u64, count: u64| {
+        format!(
+            "  {what} µs: mean {:.1}  p50 {:.1}  p99 {:.1}  samples {count}",
+            mean / 1000.0,
+            micros(p50),
+            micros(p99),
+        )
+    };
+    // What today's store never does is said only once a store does it.
+    let mut beside = format!(
+        "{:.2} writes, {:.2} waits for the device",
+        each(calls.writes),
+        each(calls.waits())
+    );
+    if calls.write_syncs > 0 {
+        beside += &format!(
+            ", {:.2} writes that sync themselves",
+            each(calls.write_syncs)
+        );
+    }
+    if calls.prepares > 0 {
+        beside += &format!(", {:.2} creations ahead", each(calls.prepares));
+    }
+    let mut lines = vec![format!(
+        "replicas' disk work in {name}: {} batches appended on the {REPLICAS} nodes; for each, \
+         {:.2} durable writes, {:.2} file syncs, {:.2} directory syncs, {:.2} creations ({beside})",
+        disk.appends,
+        each(calls.durable_writes),
+        each(calls.file_syncs),
+        each(calls.dir_syncs),
+        each(calls.creates),
+    )];
+    let whole = &disk.append;
+    lines.push(timed(
+        "an append, start to end",
+        whole.mean(),
+        whole.quantile(0.5),
+        whole.quantile(0.99),
+        whole.count(),
+    ));
+    let mut in_steps = 0;
+    for step in &disk.steps {
+        let (Some(call), times) = (step.call, &step.times) else {
+            continue;
+        };
+        if times.count() == 0 {
+            continue;
+        }
+        in_steps += times.nanos();
+        lines.push(timed(
+            &format!("  {} {}", nth(step.nth), call.name()),
+            times.mean(),
+            times.quantile(0.5),
+            times.quantile(0.99),
+            times.count(),
+        ));
+    }
+    lines.push(format!(
+        "    outside those calls µs: mean {:.1}",
+        whole.nanos().saturating_sub(in_steps) as f64 / appends / 1000.0
+    ));
+    if disk.unplaced > 0 {
+        lines.push(format!(
+            "    {} more calls of appends, timed with no step of their own",
+            disk.unplaced
+        ));
+    }
+    let others = &disk.other_calls;
+    lines.push(format!(
+        "  other disk operations (the superblock, reads, releases, snapshots): {}, with {} \
+         durable writes, {} file syncs, {} directory syncs, {} creations; µs: mean {:.1}  p50 \
+         {:.1}  p99 {:.1}",
+        disk.others,
+        others.durable_writes,
+        others.file_syncs,
+        others.dir_syncs,
+        others.creates,
+        disk.other.mean() / 1000.0,
+        micros(disk.other.quantile(0.5)),
+        micros(disk.other.quantile(0.99)),
+    ));
+    if let Some(commits) = journal {
+        lines.push(format!(
+            "  the journals under the nodes' directories committed {commits} transactions, \
+             {:.2} for each batch appended",
+            each(commits)
+        ));
+    }
+    lines
+}
+
+/// `n` as a place in an order: 1st, 2nd, 3rd, 4th.
+fn nth(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// The files in which the system counts the transactions that the journals
+/// under `dirs` committed: one for each device whose journal it shows.
+/// None where it shows none: outside Linux, and on a file system that keeps
+/// no journal of that kind.
+#[cfg(target_os = "linux")]
+fn journals(dirs: &[Arc<StdDir>]) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(meta) = std::fs::metadata(dir.path()) else {
+            continue;
+        };
+        // The number of the device, as the system splits it in two.
+        let dev = meta.dev();
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let Ok(device) = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")) else {
+            continue;
+        };
+        let Some(device) = device.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(shown) = std::fs::read_dir("/proc/fs/jbd2") else {
+            continue;
+        };
+        // A journal is shown under its device's name, a dash and a number.
+        for journal in shown.flatten() {
+            let of_device = journal
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix(device))
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|inode| inode.bytes().all(|b| b.is_ascii_digit()));
+            let info = journal.path().join("info");
+            if of_device && !found.contains(&info) {
+                found.push(info);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn journals(_: &[Arc<StdDir>]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// How many transactions the journals have committed so far, added up, or
+/// `None` if the system shows none of them.
+fn journal_commits(journals: &[PathBuf]) -> Option<u64> {
+    if journals.is_empty() {
+        return None;
+    }
+    let mut sum = 0u64;
+    for info in journals {
+        // The file starts with the number of transactions.
+        let text = std::fs::read_to_string(info).ok()?;
+        sum += text.split_whitespace().next()?.parse::<u64>().ok()?;
+    }
+    Some(sum)
 }
 
 /// The node to send to after a `NotLeader` refusal from `node`: the one it
@@ -236,6 +515,7 @@ pub fn group_loop(
     duration: Duration,
 ) -> Report {
     let load = *load;
+    let before = group.before_loop();
     let started = Instant::now();
     let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
@@ -283,5 +563,10 @@ pub fn group_loop(
         }
     }
     report.elapsed = started.elapsed();
+    let name = format!(
+        "{threads} threads x {depth} on their way, {:.2} s",
+        report.elapsed.as_secs_f64()
+    );
+    group.looped(name, &before);
     report
 }
