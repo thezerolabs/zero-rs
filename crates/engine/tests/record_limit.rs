@@ -7,13 +7,15 @@
 //!
 //! One whose fact the application encoded by taking away bytes the record
 //! held before the fact is refused `Internal`, whether the encoder leaves the
-//! record shorter than it found it or writes more in their place.
+//! record shorter than it found it or writes more in their place. A timer
+//! that leads to such a record is recorded as fired with nothing else.
 
 use std::sync::Arc;
 
+use zr_core::record::RecordView;
 use zr_core::{
     App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, QueryCtx,
-    RefusalCode,
+    RefusalCode, Timer, Timestamp,
 };
 use zr_testkit::MemLog;
 use zr_testkit::ledger::{Balance, Command, Ledger};
@@ -29,6 +31,10 @@ const CLEARED: u64 = 1_000_002;
 /// A command that [`Cutter`] records as two facts, a good one and then one
 /// encoded as [`CUT`]'s is.
 const SECOND_CUT: u64 = 1_000_003;
+/// A command whose fact [`Cutter`] applies by setting two timers under the
+/// routing key `t`: the first, due at 100, leads to [`CUT`], and the second,
+/// due at 200, to a deposit of 4.
+const ARM: u64 = 1_000_004;
 
 /// An application that adds up what it is sent, and encodes some facts as an
 /// encoder must not: by taking away bytes that were in `out` before it.
@@ -63,12 +69,27 @@ impl App for Cutter {
         Ok(state + facts.iter().sum::<u64>())
     }
 
-    fn apply(&self, state: &mut u64, fact: &u64, _ctx: &mut ApplyCtx<'_>) {
-        *state += fact;
+    fn apply(&self, state: &mut u64, fact: &u64, ctx: &mut ApplyCtx<'_>) {
+        if *fact != ARM {
+            *state += fact;
+            return;
+        }
+        for (id, due) in [(1, 100), (2, 200)] {
+            ctx.timers.set(Timer {
+                id,
+                due: Timestamp(due),
+                key: b"t".to_vec(),
+                payload: vec![id as u8],
+            });
+        }
     }
 
     fn query(&self, state: &u64, _query: &(), _ctx: &QueryCtx<'_>) -> u64 {
         *state
+    }
+
+    fn on_timer(&self, _state: &u64, timer: &Timer) -> Option<u64> {
+        Some(if timer.payload == [1] { CUT } else { 4 })
     }
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
@@ -214,6 +235,46 @@ fn a_command_refused_in_the_middle_of_a_batch_leaves_the_commands_around_it_comm
     let again = open(&log);
     assert_eq!(again.assigned(), Lsn(2));
     assert_eq!(*again.state(), 7);
+}
+
+/// What a timer leads to is refused for good when a fact of it was encoded
+/// by taking away bytes, so the timer is recorded as fired with nothing
+/// else, as one whose record could never fit is, and the timers due after it
+/// fire on the same tick.
+#[test]
+fn a_timer_whose_fact_cuts_its_record_fires_bare_and_the_next_fires_on_the_same_tick() {
+    let log = MemLog::new();
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, ARM);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, ARM))]);
+    assert_eq!(e.next_timer(), Some(Timestamp(100)));
+
+    e.set_time(Timestamp(300));
+    e.tick();
+    let stats = e.stats();
+    assert_eq!(stats.timers_fired, 2, "both timers fired on one tick");
+    assert_eq!(stats.timers_dropped, 1, "the first was dropped");
+    assert_eq!(e.assigned(), Lsn(3));
+    assert_eq!(e.next_timer(), None);
+    assert_eq!(*e.state(), 4, "only the second timer's fact was applied");
+    assert_eq!(settle(&mut e), vec![]);
+
+    let payloads = log.payloads();
+    assert_eq!(payloads.len(), 3);
+    let bare = RecordView::parse(&payloads[1]).expect("the bare record reads back");
+    assert_eq!(bare.timer, Some(1));
+    assert_eq!(bare.key, b"t");
+    assert_eq!(bare.fact_count(), 0);
+    let next = RecordView::parse(&payloads[2]).expect("the next record reads back");
+    assert_eq!(next.timer, Some(2));
+    assert_eq!(next.facts().collect::<Vec<_>>(), [&4u64.to_le_bytes()[..]]);
+
+    let again = open(&log);
+    assert_eq!(again.assigned(), Lsn(3));
+    assert_eq!(*again.state(), 4);
+    assert_eq!(again.next_timer(), None, "neither timer fires again");
+    assert_eq!(again.core().applied(), Lsn(3));
 }
 
 #[test]
