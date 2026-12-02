@@ -1886,6 +1886,86 @@ mod tests {
         }
     }
 
+    /// Another test of this binary may run a runtime that keeps its threads
+    /// off the last processor only, as the latency half of
+    /// `an_idle_edge_sleeps_in_the_frugal_profile_and_polls_without_waiting_in_the_latency_one`
+    /// does. Its threads are not the test's to count.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_test_of_where_unpinned_threads_are_kept_counts_no_other_runtimes_threads() {
+        let last = zr_io::thread::allowed_cores()
+            .and_then(|cores| cores.iter().last())
+            .unwrap();
+        let beside = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .configure(|cfg| cfg.keep_off = CoreSet::one(last))
+            .start()
+            .unwrap();
+        with_the_edges_pinned_the_runtimes_unpinned_threads_keep_off_their_processors();
+        beside.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_latency_edge_is_refused_where_the_runtimes_other_threads_share_its_processor() {
+        let allowed = zr_io::thread::allowed_cores().unwrap();
+        let cores: Vec<usize> = allowed.iter().collect();
+        if cores.len() < 2 {
+            println!("skipped: this needs two processors, and there is {allowed}");
+            return;
+        }
+        let (first, edge) = (cores[0], cores[cores.len() - 1]);
+        // A frugal runtime of one partition on the first processor, told to
+        // keep off every other: its other threads have nowhere else to go,
+        // so it puts them on those, and says so.
+        let mut keep_off = allowed;
+        keep_off.remove(first);
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .configure(|cfg| {
+                cfg.partitions = 1;
+                cfg.pin_from = Some(first);
+                cfg.keep_off = keep_off;
+            })
+            .start()
+            .unwrap();
+        let health = runtime.health();
+        assert!(
+            health
+                .refused
+                .iter()
+                .any(|(setting, _)| *setting == "keep_off"),
+            "{health:?}"
+        );
+        let started = crate::Server::builder(&runtime)
+            .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+            .configure(|c| {
+                c.profile = Some(Profile::Latency);
+                c.pin_from = Some(edge);
+            })
+            .start();
+        let refused = match started {
+            Err(crate::ServerError::Config(why)) => why,
+            Err(other) => panic!("{other}"),
+            Ok(server) => {
+                server.shutdown();
+                runtime.shutdown();
+                panic!(
+                    "a latency edge started on processor {edge}, which the runtime's other \
+                     threads share"
+                );
+            }
+        };
+        runtime.shutdown();
+        for said in [
+            format!("{} processors are needed", cores.len() + 1),
+            format!("may run on {}", cores.len()),
+        ] {
+            assert!(refused.contains(&said), "{said}: {refused}");
+        }
+    }
+
     /// How many of the whole pages of the `len` bytes from `start` are in
     /// memory, and how many there are, from the system's map of the
     /// process's pages (whose bit 63 says a page is present; a process may

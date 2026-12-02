@@ -1318,13 +1318,17 @@ impl View {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
+    use zr_core::{
+        App, ApplyCtx, CodecError, DecideCtx, Log, PartitionId, QueryCtx, SnapshotStore, StoreError,
+    };
 
     use super::Runtime;
     use crate::slot::WAKES;
-    use crate::{Call, Outcome};
+    use crate::{Call, Outcome, RuntimeError, Storage};
 
     /// How long a slow question takes to be answered: far longer than a
     /// caller that does not spin takes to go to sleep.
@@ -1437,5 +1441,140 @@ mod tests {
         // With time enough, it takes the answer as it comes, and nobody is
         // woken.
         assert_eq!(woken_for_a_slow_answer(SPIN), 0);
+    }
+
+    /// As [`woken_for_a_slow_answer`], with the caller `late` to wait, as on
+    /// a machine too busy to run it at once.
+    fn woken_for_a_late_wait(spin: Duration, late: Duration) -> u64 {
+        let runtime = Runtime::builder(Asked)
+            .memory()
+            .configure(|cfg| cfg.call_spin = spin)
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        let before = polled(handle.query("k", Ask::Wakes));
+        let call = handle.query("k", Ask::Slow);
+        std::thread::sleep(late);
+        let slow = answer(call.wait());
+        let after = polled(handle.query("k", Ask::Wakes));
+        runtime.shutdown();
+        assert_eq!(slow, 0);
+        after - before
+    }
+
+    #[test]
+    fn a_caller_that_does_not_spin_is_woken_once_however_late_it_waits() {
+        // Later than the answer would take: a slower machine makes the test
+        // slower, not wrong.
+        assert_eq!(woken_for_a_late_wait(Duration::ZERO, SLOW * 2), 1);
+    }
+
+    /// A storage whose partitions' logs do not open.
+    struct NoLog;
+
+    impl Storage for NoLog {
+        fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn log(&mut self, partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+            Err(RuntimeError::Storage(StoreError::Invalid(format!(
+                "partition {partition} has no log here"
+            ))))
+        }
+
+        fn snapshots(
+            &mut self,
+            _partition: PartitionId,
+        ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn with_the_default_settings_no_hooks_are_made_for_a_partition_whose_log_does_not_open() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let counted = made.clone();
+        let started = Runtime::builder(Asked)
+            .storage(NoLog)
+            .hooks(move |_partition| {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })
+            .start();
+        match started {
+            Err(RuntimeError::Storage(StoreError::Invalid(why))) => {
+                assert!(why.contains("no log"), "{why}")
+            }
+            Err(other) => panic!("{other}"),
+            Ok(runtime) => {
+                runtime.shutdown();
+                panic!("a runtime started without a log")
+            }
+        }
+        assert_eq!(
+            made.load(Ordering::Relaxed),
+            0,
+            "hooks made for a partition whose log did not open"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_latency_profile_refuses_to_start_where_its_threads_leave_no_processor_for_the_others() {
+        let allowed = zr_io::thread::allowed_cores().unwrap();
+        if allowed.len() < 2 {
+            println!("skipped: this needs two processors, and there is {allowed}");
+            return;
+        }
+        let first = allowed.iter().next().unwrap();
+        // One partition on the first processor, and every other one named
+        // in keep_off, as for edges.
+        let mut keep_off = allowed;
+        keep_off.remove(first);
+        let configure = |cfg: &mut crate::RuntimeConfig| {
+            cfg.partitions = 1;
+            cfg.pin_from = Some(first);
+            cfg.keep_off = keep_off;
+        };
+        let started = Runtime::builder(Asked)
+            .memory()
+            .profile(crate::Profile::Latency)
+            .configure(configure)
+            .start();
+        match started {
+            Err(RuntimeError::Config(why)) => {
+                for said in [
+                    format!("{} processors are needed", allowed.len() + 1),
+                    format!("may run on {}", allowed.len()),
+                ] {
+                    assert!(why.contains(&said), "{said}: {why}");
+                }
+            }
+            Err(other) => panic!("{other}"),
+            Ok(runtime) => {
+                let health = runtime.health();
+                runtime.shutdown();
+                panic!(
+                    "the latency profile started with its other threads on the processors of \
+                     its spinning threads: {health:?}"
+                );
+            }
+        }
+        // The frugal profile starts, its other threads on the processors of
+        // keep_off, and says so.
+        let runtime = Runtime::builder(Asked)
+            .memory()
+            .configure(configure)
+            .start()
+            .unwrap();
+        let health = runtime.health();
+        runtime.shutdown();
+        assert!(
+            health
+                .refused
+                .iter()
+                .any(|(setting, _)| *setting == "keep_off"),
+            "{health:?}"
+        );
     }
 }
