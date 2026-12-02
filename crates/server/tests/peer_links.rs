@@ -127,6 +127,10 @@ impl Inbound for Collect {
 struct Group {
     peers: Vec<SocketAddr>,
     listeners: Vec<Option<TcpListener>>,
+    /// Sockets the group keeps bound as long as it lasts, so that the
+    /// system cannot give their ports to another test while a node here may
+    /// still dial them (see [`Group::close`]).
+    _held: Vec<socket2::Socket>,
 }
 
 impl Group {
@@ -138,6 +142,7 @@ impl Group {
         Group {
             peers,
             listeners: listeners.into_iter().map(Some).collect(),
+            _held: Vec::new(),
         }
     }
 
@@ -156,9 +161,20 @@ impl Group {
         (links, collect)
     }
 
-    /// Closes the listener at `at`, so that nobody listens there.
+    /// Makes replica `at` one that cannot be reached: nobody listens at its
+    /// address. The address is that of a socket bound and not listening,
+    /// which the group keeps. A listener closed instead would give its port
+    /// back, and the system may give it to a node of another test running
+    /// at the same time, which a node here would then reach in its stead.
+    /// For a group none of whose nodes has been made.
     fn close(&mut self, at: usize) {
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        socket.bind(&SockAddr::from(loopback)).unwrap();
+        self.peers[at] = socket.local_addr().unwrap().as_socket().unwrap();
         self.listeners[at] = None;
+        self._held.push(socket);
     }
 }
 
