@@ -148,6 +148,49 @@ pub trait Dispatch {
     /// charges it the keys of the subscriptions a connection holds, with a
     /// charge of its own that does not go through this method.
     fn budget(&self) -> &Budget;
+
+    /// Judges a message as [`Dispatch::judge`] does, and says who the
+    /// checks found its sender to be.
+    ///
+    /// For a carrier that keeps something for a client between
+    /// connections, as MQTT keeps a session, and must know whose it is. A
+    /// refusal is the one `judge` would give. `Ok(Some(_))` holds the
+    /// principal and the tenant the checks left on the message, either of
+    /// them empty if no check set it: only a check says who sent a message,
+    /// so what the carrier set is cleared before they run. A tenant may be
+    /// set where the principal is not, for a message with no credential
+    /// that a check let through as anonymous. `Ok(None)` says the gateway
+    /// does not tell who the sender is, which is not the same as checks
+    /// that established no one.
+    ///
+    /// It costs what `judge` costs: the same limits and checks, run once.
+    /// The default calls [`Dispatch::judge`] and returns `Ok(None)`. A
+    /// `Dispatch` that hands its calls to another passes this one on too,
+    /// or its carriers are never told.
+    fn judge_caller(&mut self, message: Message) -> Result<Option<Judged>, Refusal> {
+        self.judge(message).map(|()| None)
+    }
+}
+
+/// Who the gateway's checks found the sender of a judged message to be:
+/// what [`Dispatch::judge_caller`] returns for a message they let through.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Judged {
+    /// The principal a check set, empty if none did.
+    pub principal: Bytes,
+    /// The tenant a check set, empty if none did.
+    pub tenant: Bytes,
+}
+
+impl Judged {
+    /// The sender `principal` of the tenant `tenant`.
+    pub fn new(principal: impl Into<Bytes>, tenant: impl Into<Bytes>) -> Judged {
+        Judged {
+            principal: principal.into(),
+            tenant: tenant.into(),
+        }
+    }
 }
 
 /// A credential that the messages of one batch share, and what the gateway

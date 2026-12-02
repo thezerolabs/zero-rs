@@ -756,8 +756,13 @@ impl<B: Backend> Gateway<B> {
     }
 
     /// Runs the size limits and the checks for a message that is judged
-    /// and not sent on: no bookkeeping, nothing queued (DX11604).
-    fn judged(&mut self, state: &ConnState, mut message: Message) -> Result<(), Refusal> {
+    /// and not sent on: no bookkeeping, nothing queued (DX11604). Returns
+    /// the principal and the tenant the checks left on it.
+    fn judged(
+        &mut self,
+        state: &ConnState,
+        mut message: Message,
+    ) -> Result<crate::carrier::Judged, Refusal> {
         if state.closed {
             return Err(Refusal::new(
                 RefusalCode::BadMessage,
@@ -787,7 +792,11 @@ impl<B: Backend> Gateway<B> {
             self.stats.checks += 1;
             return Err(refusal);
         }
-        self.refuse_checked_size(&message)
+        self.refuse_checked_size(&message)?;
+        Ok(crate::carrier::Judged {
+            principal: message.principal,
+            tenant: message.tenant,
+        })
     }
 }
 
@@ -886,6 +895,13 @@ impl<B: Backend> Dispatch for ConnGate<'_, B> {
     }
 
     fn judge(&mut self, message: Message) -> Result<(), Refusal> {
-        self.gateway.judged(self.state, message)
+        self.gateway.judged(self.state, message).map(|_| ())
+    }
+
+    fn judge_caller(
+        &mut self,
+        message: Message,
+    ) -> Result<Option<crate::carrier::Judged>, Refusal> {
+        self.gateway.judged(self.state, message).map(Some)
     }
 }

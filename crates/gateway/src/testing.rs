@@ -473,6 +473,9 @@ pub struct Recorder {
     pub now: Timestamp,
     /// The budget `budget` reports: unlimited unless a test sets one.
     pub budget: Budget,
+    /// Who `judge_caller` says the sender of a message it lets through is:
+    /// no one is said unless a test sets one.
+    pub caller: Option<crate::carrier::Judged>,
 }
 
 impl Recorder {
@@ -532,6 +535,14 @@ impl Dispatch for Recorder {
 
     fn budget(&self) -> &Budget {
         &self.budget
+    }
+
+    fn judge_caller(
+        &mut self,
+        message: Message,
+    ) -> Result<Option<crate::carrier::Judged>, Refusal> {
+        self.judge(message)?;
+        Ok(self.caller.clone())
     }
 }
 

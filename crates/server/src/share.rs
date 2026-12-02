@@ -71,6 +71,7 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
 mod tests {
     use zr_core::RefusalCode;
     use zr_gateway::Charge;
+    use zr_gateway::carrier::Judged;
 
     use super::*;
 
@@ -122,6 +123,30 @@ mod tests {
         fn budget(&self) -> &Budget {
             &self.budget
         }
+
+        fn judge_caller(&mut self, _message: Message) -> Result<Option<Judged>, Refusal> {
+            self.calls.push("judge_caller");
+            Ok(Some(Judged::new("spy", "the spy's tenant")))
+        }
+    }
+
+    #[test]
+    fn the_carrier_learns_from_the_gateway_who_the_caller_is() {
+        let server = Budget::new(1000);
+        let spy = Spy {
+            calls: Vec::new(),
+            budget: server.clone(),
+        };
+        let share = server.share(100);
+        let mut gate = Sharing::new(spy, &share);
+        let message = Message::query(1, "name", "", Bytes::new());
+        // The gateway's own answer, not the default's, which would have
+        // called `judge` and said nothing of the caller.
+        assert_eq!(
+            gate.judge_caller(message),
+            Ok(Some(Judged::new("spy", "the spy's tenant")))
+        );
+        assert_eq!(gate.gate.calls, ["judge_caller"]);
     }
 
     #[test]
