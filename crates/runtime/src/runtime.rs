@@ -974,12 +974,19 @@ impl<A: App> Handle<A> {
         self.shared.partition_of(key)
     }
 
+    /// A call as the runtime gives it out: [`Call::wait`] looks for its
+    /// result for [`RuntimeConfig::call_spin`] before the thread sleeps.
+    fn spun<T>(&self, call: Call<T>) -> Call<T> {
+        call.spin(self.shared.cfg.call_spin)
+    }
+
     fn request(
         &self,
         partition: PartitionId,
         make: impl FnOnce(Token<A>) -> Request<A>,
     ) -> Call<Outcome<A>> {
         let (tx, call) = slot::pair();
+        let call = self.spun(call);
         if let Err((request, refusal)) = self.shared.send(partition, make(Token::Slot(tx)))
             && let Request::Command {
                 to: Token::Slot(tx),
@@ -1055,10 +1062,10 @@ impl<A: App> Handle<A> {
     ) -> Call<Outcome<A>> {
         let key = key.into();
         if after.partition != self.shared.partition_of(&key) {
-            return slot::done(Outcome::Refused(Refusal::new(
+            return self.spun(slot::done(Outcome::Refused(Refusal::new(
                 RefusalCode::BadMessage,
                 "the position is from another partition than the key's",
-            )));
+            ))));
         }
         self.query_from(Origin::key(key), Some(after.lsn), query)
     }
@@ -1148,6 +1155,7 @@ impl<A: App> Handle<A> {
         data: impl Into<Bytes>,
     ) -> Call<Result<BlobRef, Refusal>> {
         let (tx, call) = slot::pair();
+        let call = self.spun(call);
         let data = data.into();
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Store {
             to: StoreTo::Slot(tx),
@@ -1178,6 +1186,7 @@ impl<A: App> Handle<A> {
         blob: BlobRef,
     ) -> Call<Result<Bytes, Refusal>> {
         let (tx, call) = slot::pair();
+        let call = self.spun(call);
         if let Err((job, refusal)) = self.shared.blob(BlobJob::Load {
             to: LoadTo::Slot(tx),
             tenant: tenant.into(),
@@ -1241,7 +1250,7 @@ impl<A: App> Handle<A> {
             }
             Some(part) => Ok(part.stats.load()),
         };
-        slot::done(answer)
+        self.spun(slot::done(answer))
     }
 
     /// A view by the name of its projection.

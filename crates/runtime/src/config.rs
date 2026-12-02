@@ -87,10 +87,13 @@ pub struct RuntimeConfig {
     /// the profile chooses.
     pub profile: Profile,
     /// How long a caller that waits for an answer looks for it before it
-    /// sleeps, for a wait that is given a time to spin. Zero by default and
-    /// in the frugal profile: the caller sleeps at once.
-    /// [`LATENCY_CALL_SPIN`] in the latency profile. The runtime does not
-    /// read it; it is here for whoever waits.
+    /// sleeps. Every call a [`Handle`](crate::Handle) gives out carries it
+    /// ([`Call::spin`](crate::Call::spin)), so [`Call::wait`](crate::Call::wait)
+    /// spends that long looking, on top of its few looks, and a result that
+    /// comes meanwhile wakes nobody. Zero by default and in the frugal
+    /// profile: the caller sleeps after its few looks.
+    /// [`LATENCY_CALL_SPIN`] in the latency profile, where the caller's own
+    /// processor is spent while it looks.
     pub call_spin: Duration,
     /// Lock all of the process's memory in, now and as it grows, at the end
     /// of the start ([`zr_io::mem::lock_all`]), so that none of it is paged
