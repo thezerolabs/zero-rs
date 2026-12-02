@@ -69,13 +69,15 @@
 //! share), so that one tenant on a port cannot keep the port's other tenants
 //! out of the partition: past it the tenant's request is refused as
 //! overloaded, and the port's other requests still enter up to its share.
-//! The tenant is the one the gateway's checks gave the request. Each mark
-//! notes the tenant of its request, and the port counts the marks of each
-//! tenant in each partition and takes them off that count as it lets the
-//! marks go, so a tenant's count, like the port's, may be too high for a
-//! while and is never too low, and the port reads what the partition has
-//! taken only once one of them has reached its bound. Nothing is kept by
-//! request for it, and a request that names no tenant costs nothing more.
+//! The tenant is the one the gateway's checks gave the request. The port
+//! keeps a second mark, with its tenant, for each request it counts under a
+//! tenant, counts those marks of each tenant in each partition, and takes
+//! them off that count as it lets the marks go, so a tenant's count, like
+//! the port's, may be too high for a while and is never too low, and the
+//! port reads what the partition has taken only once one of them has
+//! reached its bound. Nothing is kept by request for it, and a request that
+//! names no tenant keeps only its own mark, as it did before tenants were
+//! counted.
 //!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
@@ -1104,13 +1106,12 @@ enum Waiting {
     },
 }
 
-/// One of a port's requests that may still be in a partition's queue.
-struct Mark {
-    /// How many requests the queue had been given just after this one went
-    /// in. The request is out of the queue once the partition has taken as
-    /// many.
+/// One of a port's requests counted under a tenant that may still be in a
+/// partition's queue.
+struct TenantMark {
+    /// The request's mark, as the port keeps it for the share.
     at: usize,
-    /// The tenant it is counted under in the queue, or empty if none.
+    /// The tenant it is counted under.
     tenant: SmallBytes,
 }
 
@@ -1127,13 +1128,19 @@ struct Places {
     share: usize,
     share_ports: u32,
     /// For each partition, a mark for each of this port's requests that may
-    /// still be in its queue, oldest first.
-    in_queue: Box<[VecDeque<Mark>]>,
+    /// still be in its queue, oldest first: how many requests the queue had
+    /// been given just after this one went in. The request is out of the
+    /// queue once the partition has taken as many.
+    in_queue: Box<[VecDeque<usize>]>,
     /// A tenant's part of the share set in the configuration, if one is.
     tenant_share: Option<usize>,
-    /// For each partition, how many of the marks in `in_queue` each tenant
-    /// has. A tenant is taken off when it has none, so there are never more
-    /// tenants than marks.
+    /// For each partition, the mark and the tenant of each request in
+    /// `in_queue` that is counted under a tenant, oldest first. Kept apart,
+    /// so that a request that names no tenant keeps only its mark.
+    tenant_marks: Box<[VecDeque<TenantMark>]>,
+    /// For each partition, how many of the marks in `tenant_marks` each
+    /// tenant has. A tenant is taken off when it has none, so there are
+    /// never more tenants than marks.
     in_queue_by_tenant: Box<[HashMap<SmallBytes, usize>]>,
     /// The most requests of one tenant that may wait for their answers, if
     /// tenants are counted.
@@ -1170,6 +1177,7 @@ impl Places {
             share_ports: 1,
             in_queue: (0..partitions).map(|_| VecDeque::new()).collect(),
             tenant_share: None,
+            tenant_marks: (0..partitions).map(|_| VecDeque::new()).collect(),
             in_queue_by_tenant: (0..partitions).map(|_| HashMap::new()).collect(),
             tenant_limit,
             tenants: HashMap::new(),
@@ -1313,14 +1321,16 @@ impl Places {
     /// them off their tenants' counts.
     fn let_go(&mut self, partition: PartitionId, taken: usize) {
         let marks = &mut self.in_queue[partition as usize];
+        while marks.front().is_some_and(|&mark| out_of_queue(mark, taken)) {
+            marks.pop_front();
+        }
+        let tagged = &mut self.tenant_marks[partition as usize];
         let tenants = &mut self.in_queue_by_tenant[partition as usize];
-        while marks
+        while tagged
             .front()
             .is_some_and(|mark| out_of_queue(mark.at, taken))
         {
-            if let Some(Mark { tenant, .. }) = marks.pop_front()
-                && !tenant.is_empty()
-            {
+            if let Some(TenantMark { tenant, .. }) = tagged.pop_front() {
                 give_back(tenants, &tenant);
             }
         }
@@ -1355,26 +1365,25 @@ impl Places {
     /// had then been given `mark` requests, and counts it under the tenant
     /// while a tenant's part is less than the share.
     fn queued_for(&mut self, partition: PartitionId, mark: usize, tenant: SmallBytes) {
-        let tenant = if tenant.is_empty() || self.part(self.last_share()).is_none() {
-            SmallBytes::new()
-        } else {
-            let counts = &mut self.in_queue_by_tenant[partition as usize];
-            match counts.get_mut(tenant.as_slice()) {
-                Some(count) => *count += 1,
-                None => {
-                    counts.insert(tenant.clone(), 1);
-                }
+        self.in_queue[partition as usize].push_back(mark);
+        if tenant.is_empty() || self.part(self.last_share()).is_none() {
+            return;
+        }
+        let counts = &mut self.in_queue_by_tenant[partition as usize];
+        match counts.get_mut(tenant.as_slice()) {
+            Some(count) => *count += 1,
+            None => {
+                counts.insert(tenant.clone(), 1);
             }
-            tenant
-        };
-        self.in_queue[partition as usize].push_back(Mark { at: mark, tenant });
+        }
+        self.tenant_marks[partition as usize].push_back(TenantMark { at: mark, tenant });
     }
 
     /// How many of the port's requests may still be in `partition`'s queue
     /// once the partition has taken `taken` requests from it.
     fn in_queue(&self, partition: PartitionId, taken: usize) -> usize {
         let marks = &self.in_queue[partition as usize];
-        marks.len() - marks.partition_point(|mark| out_of_queue(mark.at, taken))
+        marks.len() - marks.partition_point(|&mark| out_of_queue(mark, taken))
     }
 
     /// Counts, under its tenant, a request sent under `id` that waits for
