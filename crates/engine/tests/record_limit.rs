@@ -254,7 +254,9 @@ fn a_record_whose_second_fact_cuts_it_short_gets_internal_and_its_first_fact_is_
 
 /// Each command of a batch is encoded and checked on its own, and added to
 /// the batch only once it is whole, so a command refused in the middle of a
-/// batch leaves the others as they would be without it.
+/// batch leaves the others as they would be without it. Its refusal waits
+/// for the record of the command before it, as an answer would, so the three
+/// outcomes come in the order of their commands.
 #[test]
 fn a_command_refused_in_the_middle_of_a_batch_leaves_the_commands_around_it_committed() {
     let log = MemLog::new();
