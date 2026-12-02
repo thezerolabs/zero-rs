@@ -50,7 +50,7 @@ pub mod failures;
 pub mod keys;
 pub mod token;
 
-pub use acl::{Acl, AclError, Kinds, Names, Who};
+pub use acl::{Acl, AclError, Kinds, Names, Rule, Who};
 pub use check::TokenAuth;
 pub use failures::{DEFAULT_FAILURE_LIMIT, DEFAULT_MAX_SOURCES, FailureLimit, MAX_SOURCES};
 pub use keys::{KeyError, Keys};

@@ -124,6 +124,10 @@ pub enum AclError {
     /// The rule names an empty principal. Use [`Who::Anyone`] to cover
     /// messages without one.
     EmptyPrincipal,
+    /// The rule names no kind but [`Kinds::UNSUBSCRIBE`].
+    Unsubscribe,
+    /// The rule names an empty tenant, or one that holds the byte `0x1F`.
+    Tenant,
 }
 
 impl fmt::Display for AclError {
@@ -135,19 +139,58 @@ impl fmt::Display for AclError {
                 "a principal, name or prefix is longer than {MAX_PATTERN_LEN} bytes"
             ),
             AclError::EmptyPrincipal => f.write_str("a rule cannot name an empty principal"),
+            AclError::Unsubscribe => f.write_str("a rule cannot be on UNSUBSCRIBE alone"),
+            AclError::Tenant => f.write_str("a rule cannot name an empty tenant or one with 0x1F"),
         }
     }
 }
 
 impl std::error::Error for AclError {}
 
+/// One rule of an [`Acl`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Rule {
+pub struct Rule {
     who: Who,
     kinds: Kinds,
     names: Names,
     /// The local port the rule holds on, or `None` for every port.
     port: Option<u16>,
+    /// The tenant the rule holds for, or `None` for every tenant.
+    tenant: Option<Vec<u8>>,
+    /// The start of the keys the rule holds for, or `None` for every key.
+    keys: Option<Vec<u8>>,
+}
+
+impl Rule {
+    /// A rule: `who` may send messages of `kinds` named by `names`.
+    pub fn new(who: Who, kinds: Kinds, names: Names) -> Rule {
+        Rule {
+            who,
+            kinds,
+            names,
+            port: None,
+            tenant: None,
+            keys: None,
+        }
+    }
+
+    /// The rule holds on the local port `port` only.
+    pub fn on_port(mut self, port: u16) -> Rule {
+        self.port = Some(port);
+        self
+    }
+
+    /// The rule holds for messages of `tenant` only.
+    pub fn tenant(mut self, tenant: impl Into<Vec<u8>>) -> Rule {
+        self.tenant = Some(tenant.into());
+        self
+    }
+
+    /// The rule holds for keys that start with `prefix` only.
+    pub fn key_prefix(mut self, prefix: impl Into<Vec<u8>>) -> Rule {
+        self.keys = Some(prefix.into());
+        self
+    }
 }
 
 /// A static table of who may send which messages. Belongs in
@@ -231,6 +274,18 @@ impl Acl {
         self.add(who, kinds, names, Some(port))
     }
 
+    /// Adds `rule`.
+    pub fn allow_rule(self, rule: Rule) -> Result<Acl, AclError> {
+        let Rule {
+            who,
+            kinds,
+            names,
+            port,
+            ..
+        } = rule;
+        self.add(who, kinds, names, port)
+    }
+
     fn add(
         mut self,
         who: Who,
@@ -259,6 +314,8 @@ impl Acl {
             kinds,
             names,
             port,
+            tenant: None,
+            keys: None,
         });
         Ok(self)
     }
