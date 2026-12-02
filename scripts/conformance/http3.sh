@@ -10,90 +10,143 @@
 #                import under python3, and CONFORMANCE_AIOQUIC_CLIENT names the file
 #   quiche       quiche-client, from the quiche project's apps
 #
-# Each client that is there runs the same three requests over QUIC and HTTP/3 (RFC 9000, 9114):
-# a GET of /healthz, which answers `ok`; a POST of a command to a key of this run; and a GET of the
-# query that shows the command was applied. A client that is there and does not get the answer
-# fails a case; a client that is not there is not run. With none the script is skipped. With
-# one, it runs that one and says in its result that the specification asks for two.
+# Each client that is there runs the same three requests over QUIC and HTTP/3 (RFC 9000, 9114), each with
+# a key of its own, since deposits add up:
+#   GET /healthz               status 200, a JSON body that begins {"status":"ok"
+#   POST /c/deposit?key=<k>    status 200, the body of the reply is the balance after the deposit: 5
+#   GET /q/balance?key=<k>     status 200, the body is the balance: 5
+# The bodies are compared exactly and the status is checked where the client shows it. A client that is
+# there and does not get the answer fails a case. With no client the script is skipped. With one it runs
+# that one and says so in its line: `(one client of two)`, the specification asking for two.
+#
+# The command lines of aioquic and quiche are written from memory and are on the list for the first run
+# (comments beside each). All three clients are given 127.0.0.1, the address the server listens on:
+# `localhost` may resolve to ::1 first. The certificate is self-signed and is not checked.
 . "$(dirname "$0")/lib.sh"
 conf_begin http3
 host="${CONF_HOST:-127.0.0.1}"
 port="$CONF_HTTPS_PORT"
-key="conformance-$$"
 ran=""
 versions=""
+w="$conf_work/h3"
+mkdir -p "$w"
 
-# check <client> <body of /healthz> <answered, or nothing> <body of the query>: records the three
-# requests of one client.
+# check <client> <label> <status, or nothing if the client does not show it> <body> <wanted body>
+# <exact: yes, or begins>: records one request of one client.
 check() {
   client="$1"
-  case "$2" in
-    *ok*) conf_case pass "$client: GET /healthz answers ok" ;;
-    *) conf_case fail "$client: GET /healthz answers ok" "got: $(echo "$2" | head -c 200)" ;;
-  esac
-  if [ -n "$3" ]; then
-    conf_case pass "$client: POST /c/deposit is answered"
-  else
-    conf_case fail "$client: POST /c/deposit is answered" "no answer"
+  what="$2"
+  status="$3"
+  body="$4"
+  wanted="$5"
+  mode="$6"
+  if [ -n "$status" ] && [ "$status" != 200 ]; then
+    conf_case fail "$client: $what" "status $status, wanted 200; body: $(echo "$body" | head -c 200)"
+    return
   fi
-  case "$4" in
-    *5*) conf_case pass "$client: GET /q/balance shows the command applied" ;;
-    *) conf_case fail "$client: GET /q/balance shows the command applied" "got: $(echo "$4" | head -c 200)" ;;
-  esac
+  if [ "$mode" = begins ]; then
+    case "$body" in
+      "$wanted"*) conf_case pass "$client: $what" ;;
+      *) conf_case fail "$client: $what" "body: $(echo "$body" | head -c 200)" ;;
+    esac
+  elif [ "$body" = "$wanted" ]; then
+    conf_case pass "$client: $what"
+  else
+    conf_case fail "$client: $what" "body: $(echo "$body" | head -c 200), wanted $wanted"
+  fi
 }
 
 # --- curl
-if command -v curl > /dev/null 2>&1 && curl --version 2> /dev/null | grep -q 'HTTP3'; then
-  v="$(curl --version | head -n 1 | awk '{ print $2 }')"
+if command -v curl > /dev/null 2>&1 && conf_probe curl --version | grep -q 'HTTP3'; then
+  v="$(conf_probe curl --version | head -n 1 | awk '{ print $2 }')"
   ran="$ran curl"
   versions="$versions curl $v"
-  c() { conf_run curl -sk --http3-only --connect-timeout 10 \
-    --resolve "localhost:$port:$host" "$@"; }
-  base="https://localhost:$port"
-  a="$(c -w ' http%{http_version}' "$base/healthz" 2> /dev/null)"
-  b="$(c -X POST -d 5 -o /dev/null -w 'status %{http_code}' "$base/c/deposit?key=$key" 2> /dev/null)"
-  d="$(c "$base/q/balance?key=$key" 2> /dev/null)"
-  case "$a" in
-    *" http3") ;;
-    *) conf_case fail "curl: the response came over HTTP/3" "got: $a" ;;
-  esac
-  case "$b" in
-    "status 200") b=answered ;;
-    *) b="" ;;
-  esac
-  check curl "$a" "$b" "$d"
+  key="conformance-curl-$$"
+  base="https://$host:$port"
+  # curl prints the status and the HTTP version after the body, in a file of their own.
+  c() { conf_run curl -sk --http3-only --connect-timeout 10 -o "$w/curl.body" -w '%{http_code} %{http_version}' "$@" > "$w/curl.meta" 2> /dev/null; }
+  for step in healthz command query; do
+    case "$step" in
+      healthz) c "$base/healthz" ;;
+      command) c -X POST -d 5 "$base/c/deposit?key=$key" ;;
+      query) c "$base/q/balance?key=$key" ;;
+    esac
+    status="$(awk '{ print $1 }' "$w/curl.meta")"
+    version="$(awk '{ print $2 }' "$w/curl.meta")"
+    body="$(cat "$w/curl.body" 2> /dev/null)"
+    [ "$version" = 3 ] || conf_case fail "curl: $step came over HTTP/3" "http version '$version', status '$status'"
+    case "$step" in
+      healthz) check curl "GET /healthz" "$status" "$body" '{"status":"ok"' begins ;;
+      command) check curl "POST /c/deposit answers the balance" "$status" "$body" 5 exact ;;
+      query) check curl "GET /q/balance shows the command applied" "$status" "$body" 5 exact ;;
+    esac
+  done
 fi
 
 # --- aioquic
+# From memory of its example: options -k/--insecure and -i/--include; the body of a response goes to
+# standard output unless --output-dir is given, after the headers when --include is; a request with
+# --data is a POST. The way the headers are printed (the status on a line with `status` in it, a blank
+# line before the body) is a guess: if it is wrong the cases fail with "could not read".
 if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}" ] &&
   [ -f "$CONFORMANCE_AIOQUIC_CLIENT" ] && python3 -I -c 'import aioquic' > /dev/null 2>&1; then
   v="$(python3 -I -c 'import importlib.metadata as m; print(m.version("aioquic"))' 2> /dev/null)"
   ran="$ran aioquic"
   versions="$versions aioquic ${v:-unknown}"
-  base="https://localhost:$port"
-  q() { conf_run python3 "$CONFORMANCE_AIOQUIC_CLIENT" --insecure "$@"; }
-  a="$(q "$base/healthz" 2> /dev/null)"
-  if q --data 5 "$base/c/deposit?key=$key" > /dev/null 2>&1; then b=answered; else b=""; fi
-  d="$(q "$base/q/balance?key=$key" 2> /dev/null)"
-  check aioquic "$a" "$b" "$d"
+  key="conformance-aioquic-$$"
+  base="https://$host:$port"
+  q() { conf_run python3 "$CONFORMANCE_AIOQUIC_CLIENT" --insecure --include "$@" > "$w/aioquic.out" 2> "$w/aioquic.err"; }
+  for step in healthz command query; do
+    case "$step" in
+      healthz) q "$base/healthz" ;;
+      command) q --data 5 "$base/c/deposit?key=$key" ;;
+      query) q "$base/q/balance?key=$key" ;;
+    esac
+    status="$(grep -m 1 -iE 'status|^HTTP/3' "$w/aioquic.out" | grep -oE '[0-9]{3}' | head -n 1)"
+    body="$(tr -d '\r' < "$w/aioquic.out" | awk 'seen { print } /^$/ { seen = 1 }')"
+    if [ -z "$status" ]; then
+      conf_case fail "aioquic: $step" "could not read the tool's output: no status in what it printed"
+      continue
+    fi
+    case "$step" in
+      healthz) check aioquic "GET /healthz" "$status" "$body" '{"status":"ok"' begins ;;
+      command) check aioquic "POST /c/deposit answers the balance" "$status" "$body" 5 exact ;;
+      query) check aioquic "GET /q/balance shows the command applied" "$status" "$body" 5 exact ;;
+    esac
+  done
 fi
 
 # --- quiche
+# From memory: quiche-client takes the URL, `--no-verify` for a certificate that is not checked, and
+# prints the body of the response on standard output; `--method` and `--body <file>` make a POST (the
+# body is a file, not the data). It may have no `--version`, so the version may stay unknown. It does
+# not show the status, so the status is not checked for it.
 if command -v quiche-client > /dev/null 2>&1; then
-  v="$(quiche-client --version 2> /dev/null | head -n 1 | awk '{ print $NF }')"
+  v="$(conf_probe quiche-client --version | head -n 1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
   ran="$ran quiche"
   versions="$versions quiche-client ${v:-unknown}"
-  base="https://localhost:$port"
-  q() { conf_run quiche-client --no-verify --connect-to "$host:$port" "$@"; }
-  a="$(q "$base/healthz" 2> /dev/null)"
-  if q --method POST --body 5 "$base/c/deposit?key=$key" > /dev/null 2>&1; then b=answered; else b=""; fi
-  d="$(q "$base/q/balance?key=$key" 2> /dev/null)"
-  check quiche "$a" "$b" "$d"
+  key="conformance-quiche-$$"
+  base="https://$host:$port"
+  printf '5' > "$w/quiche.five"
+  q() { conf_run quiche-client --no-verify "$@" > "$w/quiche.out" 2> "$w/quiche.err"; }
+  for step in healthz command query; do
+    case "$step" in
+      healthz) q "$base/healthz" ;;
+      command) q --method POST --body "$w/quiche.five" "$base/c/deposit?key=$key" ;;
+      query) q "$base/q/balance?key=$key" ;;
+    esac
+    body="$(cat "$w/quiche.out")"
+    case "$step" in
+      healthz) check quiche "GET /healthz" "" "$body" '{"status":"ok"' begins ;;
+      command) check quiche "POST /c/deposit answers the balance" "" "$body" 5 exact ;;
+      query) check quiche "GET /q/balance shows the command applied" "" "$body" 5 exact ;;
+    esac
+  done
 fi
 
 [ -n "$ran" ] || conf_skip "an HTTP/3 client (curl built with HTTP/3, aioquic's http3_client.py, or quiche-client)"
 set -- $ran
 if [ "$#" -lt 2 ]; then
-  conf_end "$(echo $versions)" "only one independent client was available; at least two are wanted"
+  conf_end "$(echo $versions) (one client of two)" "only one independent client was available; at least two are wanted"
 fi
 conf_end "$(echo $versions)"
