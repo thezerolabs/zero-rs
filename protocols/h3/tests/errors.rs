@@ -948,3 +948,64 @@ fn a_connection_error_closes_every_exchange_the_handler_holds() {
     assert_eq!(h.script().closed, [waiting.0, streaming.0]);
     assert!(!h.script().closed.contains(&bad.0));
 }
+
+#[test]
+fn an_authority_holds_only_what_a_uri_allows_there() {
+    // RFC 3986 section 3.2: a host is letters, digits, a few marks, percent
+    // escapes and an IP literal in brackets; then a port. HTTP/1.1 refuses
+    // every other byte in `host`, and the comma as well, and so does this
+    // carrier.
+    for bad in [
+        "exa\"mple.com",
+        "example.com{1}",
+        "a|b.example",
+        "a\\b.example",
+        "a^b.example",
+        "<example.com>",
+        "a`b.example",
+        "ex\u{e4}mple.com",
+        // A comma is what joins two fields into one.
+        "a.example,b.example",
+    ] {
+        for fields in [
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", bad),
+                (":path", "/hello"),
+            ],
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/hello"),
+                ("host", bad),
+            ],
+        ] {
+            let mut h = Harness::new();
+            let stream = h.begin(&headers(&fields));
+            assert_eq!(h.resets(stream), [H3_MESSAGE_ERROR], "{bad:?}");
+            assert!(h.script().requests.is_empty(), "{bad:?}");
+            h.expect_open();
+            assert_eq!(h.roundtrip(&get("/hello")).text(), "hello", "{bad:?}");
+        }
+    }
+    for good in [
+        "example.com",
+        "EXAMPLE.com:8443",
+        "[2001:db8::1]:443",
+        "192.0.2.1",
+        "xn--exmple-cua.com",
+        "a-b_c~d.example",
+        "sub!$&'()*+;=.example",
+        "%65xample.com",
+    ] {
+        let mut h = Harness::new();
+        let reply = h.roundtrip(&headers(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", good),
+            (":path", "/hello"),
+        ]));
+        assert_eq!(reply.text(), "hello", "{good:?}");
+    }
+}

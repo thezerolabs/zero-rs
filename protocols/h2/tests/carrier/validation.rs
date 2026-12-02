@@ -703,3 +703,62 @@ fn a_client_that_waits_for_100_continue_gets_it() {
     assert_eq!(got.heads.len(), 1);
     assert_eq!(got.status(), 413);
 }
+
+#[test]
+fn an_authority_holds_only_what_a_uri_allows_there() {
+    // RFC 3986 section 3.2: a host is letters, digits, a few marks, percent
+    // escapes and an IP literal in brackets; then a port. HTTP/1.1 refuses
+    // every other byte in `host`, and the comma as well, and so does this
+    // carrier.
+    for bad in [
+        "exa\"mple.com",
+        "example.com{1}",
+        "a|b.example",
+        "a\\b.example",
+        "a^b.example",
+        "<example.com>",
+        "a`b.example",
+        "ex\u{e4}mple.com",
+        // A comma is what joins two fields into one.
+        "a.example,b.example",
+    ] {
+        malformed(
+            bad,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", bad),
+                (":path", "/"),
+            ],
+        );
+        malformed(
+            bad,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/"),
+                ("host", bad),
+            ],
+        );
+    }
+    for good in [
+        "example.com",
+        "EXAMPLE.com:8443",
+        "[2001:db8::1]:443",
+        "192.0.2.1",
+        "xn--exmple-cua.com",
+        "a-b_c~d.example",
+        "sub!$&'()*+;=.example",
+        "%65xample.com",
+    ] {
+        well_formed(
+            good,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", good),
+                (":path", "/"),
+            ],
+        );
+    }
+}
