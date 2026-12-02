@@ -1420,16 +1420,20 @@ fn read_unit<E>(
     Ok(())
 }
 
-/// Reads what lies on the boundaries of file `seq` of a replica's log,
-/// `len` bytes long, through `read`, which fills a buffer from an offset
-/// of the file.
+/// Reads what lies on the boundaries of file `seq` of a replica's log of
+/// segments of `segment_units` units, `len` bytes long, through `read`,
+/// which fills a buffer from an offset of the file.
 ///
 /// Every boundary is looked at, to the end of the file: a unit that is
 /// zero does not end the search (DX15020). The body of a frame is read and
 /// checked if the frame's first position is `bodies_from` or later, and is
-/// taken as whole otherwise (DX15050).
+/// taken as whole otherwise (DX15050). A frame is one only if it ends
+/// within the file and within the segment: a header that claims more is a
+/// unit that does not seal, so nothing read from the file sizes a read
+/// larger than a segment (DX15238).
 pub fn scan_segment<E>(
     layout: Layout,
+    segment_units: u32,
     seq: u64,
     len: u64,
     bodies_from: u64,
@@ -1477,7 +1481,9 @@ pub fn scan_segment<E>(
             continue;
         }
         let taken = match peek_replica_frame(&buf, layout) {
-            Some((header, taken)) if taken <= units - at => {
+            Some((header, taken))
+                if taken <= units - at && taken <= segment_units.saturating_sub(at) =>
+            {
                 let whole = if header.first.0 < bodies_from {
                     true
                 } else if taken == 1 {

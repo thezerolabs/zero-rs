@@ -966,7 +966,7 @@ impl Run {
                 buf.copy_from_slice(&bytes[at..at + buf.len()]);
                 Ok(())
             };
-            let real = scan_segment(layout(), file.seq, bytes.len() as u64, 0, read);
+            let real = scan_segment(layout(), self.n, file.seq, bytes.len() as u64, 0, read);
             if real.as_ref() != Ok(model) {
                 self.fail(
                     w,

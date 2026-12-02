@@ -68,7 +68,7 @@ fn scan_file<E>(
     bodies_from: u64,
     read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
 ) -> Result<Scanned, E> {
-    scan_segment(layout(), seq, len, bodies_from, read)
+    scan_segment(layout(), SEGMENT_UNITS, seq, len, bodies_from, read)
 }
 
 fn scan(bytes: &[u8], bodies_from: u64) -> Scanned {

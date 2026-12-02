@@ -100,7 +100,14 @@ fn scan(layout: Layout, segment_units: u32, seq: u64, bodies_from: u64, bytes: &
         buf.copy_from_slice(&bytes[at..at + buf.len()]);
         Ok(())
     };
-    let seen = match scan_segment(layout, seq, bytes.len() as u64, bodies_from, read) {
+    let seen = match scan_segment(
+        layout,
+        segment_units,
+        seq,
+        bytes.len() as u64,
+        bodies_from,
+        read,
+    ) {
         Ok(seen) => seen,
         Err(never) => match never {},
     };

@@ -784,6 +784,10 @@ impl SegmentStore {
             let mut file = log.open(&segment_file(seq))?;
             file.sync()?;
             let len = file.len()?;
+            // Nothing is read of a file longer than a segment (DX15238).
+            if len > shape.segment_bytes() {
+                return Err(unsound("a file is longer than a segment"));
+            }
             let read = |at: u64, buf: &mut [u8]| -> io::Result<()> {
                 if read_full(&*file, at, buf)? {
                     Ok(())
@@ -794,7 +798,7 @@ impl SegmentStore {
                     ))
                 }
             };
-            let scan = scan_segment(layout, seq, len, bodies_from, read)?;
+            let scan = scan_segment(layout, n, seq, len, bodies_from, read)?;
             match scan.header {
                 Some(h) if h.size != shape.segment_bytes() || h.cluster_id != shape.cluster_id => {
                     return Err(unsound(
