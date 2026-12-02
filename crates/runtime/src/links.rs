@@ -101,7 +101,9 @@ pub struct LinkConfig {
     /// one has its connection closed.
     pub max_message: usize,
     /// How many connections from peers are read at once. More are closed
-    /// as they come.
+    /// as they come. A connection that is not set up within two seconds is
+    /// closed and gives its slot back: over plain TCP, where there is no
+    /// setup, one that has not brought its first whole message by then.
     pub max_inbound: usize,
     /// The longest pause before a peer that could not be reached is tried
     /// again.
@@ -136,9 +138,10 @@ pub struct LinkStats {
     /// again after a pause.
     pub failed: u64,
     /// Connections from peers closed: too many at once, a setup that
-    /// failed, bytes the stream could not take, a message too long, or a
-    /// message that names another sender than the replica the peer proved
-    /// it is.
+    /// failed or took too long, over plain TCP a first whole message that
+    /// did not come in the time a setup may take, bytes the stream could
+    /// not take, a message too long, or a message that names another sender
+    /// than the replica the peer proved it is.
     pub refused: u64,
 }
 
@@ -152,7 +155,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const FIRST_BACKOFF: Duration = Duration::from_millis(10);
 /// How many bytes a link gathers into one write.
 const GATHER: usize = 256 * 1024;
-/// How long a [`LinkSecurity`] may take to set up a connection.
+/// How long a [`LinkSecurity`] may take to set up a connection, and a
+/// connection over plain TCP to bring its first whole message.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where a message names its sender: the replica number in the header that
@@ -408,17 +412,22 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 
 /// The body of a thread that takes one connection from a peer: it sets the
 /// connection up as the node's security says, then reads its messages.
+///
+/// The setup must end within [`SETUP_TIMEOUT`]. Over plain TCP there is no
+/// setup, and the connection must bring its first whole message as soon,
+/// so that a connection that says nothing gives its slot back as it does
+/// over a security (D397).
 fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node) {
-    let Some(security) = &node.security else {
-        return read(state, &mut tcp, None, inbound, node.cfg);
-    };
     let deadline = Instant::now() + SETUP_TIMEOUT;
+    let Some(security) = &node.security else {
+        return read(state, &mut tcp, None, Some(deadline), inbound, node.cfg);
+    };
     let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
     match security.accept(tcp, &give_up) {
         // A peer that proves to be this node, or no replica of the group,
         // is not one of its peers.
         Ok((mut stream, peer)) if peer != node.me && usize::from(peer) < node.replicas => {
-            read(state, &mut *stream, Some(peer), inbound, node.cfg);
+            read(state, &mut *stream, Some(peer), None, inbound, node.cfg);
         }
         _ if state.stop.load(Ordering::Relaxed) => {}
         _ => {
@@ -437,12 +446,23 @@ fn waits(e: &io::Error) -> bool {
 }
 
 /// Fills `buf` from `stream`, waiting out read timeouts until the links
-/// stop. Returns false at the end of the stream, on an error or at a stop.
-/// Bytes the stream could not take count the connection as refused.
-fn fill<S: Read + ?Sized>(state: &State, stream: &mut S, buf: &mut [u8]) -> bool {
+/// stop, or until `by` if it is given. Returns false at the end of the
+/// stream, on an error, at a stop or at `by`. Bytes the stream could not
+/// take, and bytes that have not all come by `by`, count the connection as
+/// refused; a stop counts nothing.
+fn fill<S: Read + ?Sized>(
+    state: &State,
+    stream: &mut S,
+    buf: &mut [u8],
+    by: Option<Instant>,
+) -> bool {
     let mut got = 0;
     while got < buf.len() {
         if state.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        if by.is_some_and(|by| Instant::now() >= by) {
+            state.refused.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         match stream.read(&mut buf[got..]) {
@@ -469,25 +489,29 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Reads the messages of one connection. With `peer`, the replica the
 /// connection proved it is, each message must name it as its sender: the
 /// connection is proven, but the runtime believes the sender a message
-/// names (D394).
+/// names (D394). With `first_by`, the first message must have come whole
+/// by then, or the connection is closed and counted as refused.
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     peer: Option<u16>,
+    first_by: Option<Instant>,
     inbound: &dyn Inbound,
     cfg: LinkConfig,
 ) {
+    let mut by = first_by;
     let mut head = [0u8; 4];
-    while fill(state, stream, &mut head) {
+    while fill(state, stream, &mut head, by) {
         let len = u32::from_le_bytes(head) as usize;
         if len == 0 || len > cfg.max_message {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let mut body = vec![0u8; len];
-        if !fill(state, stream, &mut body) {
+        if !fill(state, stream, &mut body, by) {
             return;
         }
+        by = None;
         if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
