@@ -96,14 +96,21 @@
 //! each subscription of a port that is gone the next time it has an item
 //! for it.
 //!
-//! One sender is held to no share: the embedding program. What it sends
-//! through its handle, the subscriptions it makes and the drops of those it
-//! lets go go into the queue at once and are refused only when it is full; a
-//! drop of its own that finds the queue full is let go, and the partition
-//! ends that subscription the next time it has an item for it. The default
+//! The embedding program is one more source, held to the same share once a
+//! port has been made. What it sends through its handle, the subscriptions
+//! it makes and the drops of those it lets go each take a place, marked as
+//! a port's are; any thread may send for it, so its marks for a partition
+//! are kept under a lock. Past its share a request is refused as
+//! overloaded, and the ports still enter. It has no thread to keep a drop
+//! waiting on, so a drop of its own past its share, or that finds the queue
+//! full, is let go, and the partition ends that subscription the next time
+//! it has an item for it. Before the first port is made nothing but the
+//! queue bounds it, and what it queued then carries no mark, so until the
+//! partition has taken those its count is too low by as many. The default
 //! share counts the embedding program as one more port and keeps an eighth
-//! of the queue back (see [`RuntimeConfig::edge_share`]); a share set by
-//! hand may leave it less.
+//! of the queue back (see [`RuntimeConfig::edge_share`]), so the shares of
+//! all the sources come to less than the queue; shares set by hand may come
+//! to more.
 //!
 //! [`RuntimeConfig::edge_share`]: crate::RuntimeConfig::edge_share
 //! [`RuntimeConfig::tenant_in_flight`]: crate::RuntimeConfig::tenant_in_flight
@@ -1007,6 +1014,18 @@ pub(crate) fn no_blobs() -> Refusal {
     Refusal::new(RefusalCode::Unsupported, "no blob store is configured")
 }
 
+/// The share of each partition's queue that each source of requests, a port
+/// or the embedding program, is given once the runtime has made `ports`
+/// ports: `fixed`, the share set in the configuration, if one is, and
+/// otherwise the default for at most `max_ports` ports. A share above the
+/// queue, of `queue` places, counts as the queue.
+pub(crate) fn share_for(queue: usize, max_ports: usize, fixed: Option<usize>, ports: u32) -> usize {
+    match fixed {
+        Some(share) => share.min(queue),
+        None => default_share(queue, (ports as usize).min(max_ports)),
+    }
+}
+
 /// The share of each partition's queue that one port is given when none is
 /// set: an even part of the queue after an eighth of it is kept back, with
 /// the embedding program's own calls counted as one more port, and at least
@@ -1019,7 +1038,7 @@ fn default_share(queue: usize, ports: usize) -> usize {
 /// Whether a request whose mark is `mark` is out of its partition's queue
 /// once the partition has taken `taken` requests from it. Both counts wrap,
 /// so they are compared by their difference.
-fn out_of_queue(mark: usize, taken: usize) -> bool {
+pub(crate) fn out_of_queue(mark: usize, taken: usize) -> bool {
     taken.wrapping_sub(mark) as isize >= 0
 }
 
@@ -1112,10 +1131,7 @@ impl Places {
     /// The share of each partition's queue when the runtime has made
     /// `ports` ports.
     fn share_for(&self, ports: u32) -> usize {
-        match self.fixed {
-            Some(share) => share,
-            None => default_share(self.queue, (ports as usize).min(self.max_ports)),
-        }
+        share_for(self.queue, self.max_ports, self.fixed, ports)
     }
 
     /// The same, worked out again only when the number of ports has changed.

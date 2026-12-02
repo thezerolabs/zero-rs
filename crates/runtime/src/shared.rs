@@ -1,5 +1,7 @@
 //! What every thread of a runtime can see.
 
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::Thread;
@@ -12,7 +14,7 @@ use zr_io::{Clock, Doorbell};
 use crate::blob::{BlobJob, BlobShared};
 use crate::catchup::CatchUpLink;
 use crate::config::RuntimeConfig;
-use crate::edge::{EdgeShared, no_blobs};
+use crate::edge::{EdgeShared, no_blobs, out_of_queue, share_for};
 use crate::group::GroupInbox;
 use crate::request::Request;
 use crate::scrub::ScrubCounts;
@@ -44,6 +46,9 @@ pub(crate) struct PartShared<A: App> {
     /// Requests refused because the queue was full. Senders write it, so it
     /// has a line of its own too.
     pub(crate) queue_refused: CachePadded<AtomicU64>,
+    /// What the embedding program holds of the queue. Its senders write it,
+    /// so it has a line of its own too.
+    pub(crate) embedded: CachePadded<Embedded>,
     /// Subscriptions catching up from the log, on their way to the follower
     /// thread and back.
     pub(crate) catch_up: CatchUpLink<A>,
@@ -70,6 +75,7 @@ impl<A: App> PartShared<A> {
             sleeps: SleepCounts::default(),
             stats: CachePadded::default(),
             queue_refused: CachePadded::default(),
+            embedded: CachePadded::default(),
             catch_up: CatchUpLink::new(),
             group: OnceLock::new(),
             refused: Mutex::new(Vec::new()),
@@ -174,6 +180,28 @@ impl<A: App> PartShared<A> {
     }
 }
 
+/// What the embedding program holds of one partition's queue: the marks of
+/// its requests that may still be in it, as a port keeps them (see the
+/// documentation of `edge.rs`), and its requests refused at its share.
+///
+/// Any thread may send for the embedding program, so its marks are kept
+/// under a lock, held for the look at the share, the push and the read of
+/// the mark. It is taken only while the embedding program is held to a share
+/// (see [`Shared::embedded_share`]).
+#[derive(Debug, Default)]
+pub(crate) struct Embedded {
+    marks: Mutex<VecDeque<usize>>,
+    refused: AtomicU64,
+}
+
+impl Embedded {
+    /// How many of the embedding program's requests were refused because
+    /// they would have taken it past its share of the queue.
+    pub(crate) fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
+
 /// How often a partition's thread has slept, and how.
 #[derive(Debug, Default)]
 pub(crate) struct SleepCounts {
@@ -242,7 +270,14 @@ impl<A: App> Shared<A> {
         partition_of(key, self.parts.len() as u32)
     }
 
-    /// Queues a request for a partition, or hands it back with the reason.
+    /// Queues a request of the embedding program's for a partition and wakes
+    /// it, or hands the request back with the reason.
+    ///
+    /// The embedding program is one more source of requests beside the edge
+    /// ports, held to the same share of each partition's queue (see
+    /// [`Shared::embedded_share`]): past it a request is refused as
+    /// overloaded, and the ports still enter. A drop past it is handed back
+    /// as one that finds the queue full is, and its sender lets it go.
     #[allow(
         clippy::result_large_err,
         reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
@@ -252,9 +287,90 @@ impl<A: App> Shared<A> {
         partition: PartitionId,
         request: Request<A>,
     ) -> Result<(), (Request<A>, Refusal)> {
-        self.enqueue(partition, request)?;
+        match self.embedded_share() {
+            Some(share) => self.enqueue_within(partition, share, request)?,
+            None => self.enqueue(partition, request)?,
+        }
         self.parts[partition as usize].wake();
         Ok(())
+    }
+
+    /// The most of the embedding program's requests that may be in one
+    /// partition's queue at once: the share each port has
+    /// ([`RuntimeConfig::edge_share`]), once a port has been made. Before
+    /// that there is no other source to leave room for, and nothing is
+    /// counted: the queue alone bounds it. `None` too when the share is the
+    /// whole queue, which the queue bounds already.
+    ///
+    /// The requests it queued before the first port was made carry no mark,
+    /// so for as long as they are in the queue its count is too low by as
+    /// many.
+    pub(crate) fn embedded_share(&self) -> Option<usize> {
+        let ports = self.next_edge.load(Ordering::Relaxed);
+        if ports == 0 {
+            return None;
+        }
+        let queue = self.cfg.request_queue;
+        let share = share_for(
+            queue,
+            self.cfg.max_edges,
+            self.cfg.edge_share.map(NonZeroUsize::get),
+            ports,
+        );
+        (share < queue).then_some(share)
+    }
+
+    /// Queues a request of the embedding program's for a partition while
+    /// fewer than `share` of its requests are in the queue, without waking
+    /// the partition, or hands it back with the reason. Its marks are let go
+    /// as a port's are, once its count has reached the share.
+    #[allow(
+        clippy::result_large_err,
+        reason = "the request is handed back whole so its caller can be answered; boxing it would allocate"
+    )]
+    fn enqueue_within(
+        &self,
+        partition: PartitionId,
+        share: usize,
+        request: Request<A>,
+    ) -> Result<(), (Request<A>, Refusal)> {
+        let part = &self.parts[partition as usize];
+        let mut marks = part
+            .embedded
+            .marks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let room = marks.len() < share || {
+            let taken = part.tx.taken();
+            while marks.front().is_some_and(|mark| out_of_queue(*mark, taken)) {
+                marks.pop_front();
+            }
+            marks.len() < share
+        };
+        let pushed = if room {
+            part.tx.push(request)
+        } else {
+            Err(request)
+        };
+        if pushed.is_ok() {
+            marks.push_back(part.tx.pushed());
+        }
+        drop(marks);
+        let Err(request) = pushed else {
+            return Ok(());
+        };
+        // A queue that closed is told as such: the partition may take
+        // nothing from it again, and its places never come back.
+        if room || part.tx.is_closed() {
+            return Err(self.not_queued(part, request));
+        }
+        if !matches!(request, Request::Drop { .. } | Request::Unsubscribe { .. }) {
+            part.embedded.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut refusal = Refusal::overloaded(self.cfg.engine.retry_after_ms);
+        refusal.detail =
+            "the embedding program has its whole share of the partition's queue in use".into();
+        Err((request, refusal))
     }
 
     /// Queues a request for a partition without waking it, or hands it back
@@ -273,21 +389,25 @@ impl<A: App> Shared<A> {
         let part = &self.parts[partition as usize];
         match part.tx.push(request) {
             Ok(()) => Ok(()),
-            Err(request) => {
-                let refusal = if part.tx.is_closed() {
-                    part.closed(self.shutdown.load(Ordering::SeqCst))
-                } else {
-                    // A drop or an unsubscribe is not refused for this: its
-                    // sender keeps it until there is room, or lets a drop
-                    // go, so it is not counted.
-                    if !matches!(request, Request::Drop { .. } | Request::Unsubscribe { .. }) {
-                        part.queue_refused.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Refusal::overloaded(self.cfg.engine.retry_after_ms)
-                };
-                Err((request, refusal))
-            }
+            Err(request) => Err(self.not_queued(part, request)),
         }
+    }
+
+    /// A request the queue of `part` did not take, and why: it closed or it
+    /// is full.
+    fn not_queued(&self, part: &PartShared<A>, request: Request<A>) -> (Request<A>, Refusal) {
+        let refusal = if part.tx.is_closed() {
+            part.closed(self.shutdown.load(Ordering::SeqCst))
+        } else {
+            // A drop or an unsubscribe is not refused for this: its sender
+            // keeps it until there is room, or lets a drop go, so it is not
+            // counted.
+            if !matches!(request, Request::Drop { .. } | Request::Unsubscribe { .. }) {
+                part.queue_refused.fetch_add(1, Ordering::Relaxed);
+            }
+            Refusal::overloaded(self.cfg.engine.retry_after_ms)
+        };
+        (request, refusal)
     }
 
     /// Queues a job for the blob workers, or hands it back with the reason.

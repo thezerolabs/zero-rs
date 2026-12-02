@@ -1299,6 +1299,29 @@ impl<A: App> Handle<A> {
             .map_or(0, |part| part.tx.len())
     }
 
+    /// The most of the embedding program's requests that may be in one
+    /// partition's queue at once, its share of each partition's queue: the
+    /// share an edge port has
+    /// ([`RuntimeConfig::edge_share`](crate::RuntimeConfig::edge_share)),
+    /// once a port has been made. `None` while it is held to no share of its
+    /// own: before the first port is made, and when the share is the whole
+    /// queue. Past it a request, a subscription included, is refused as
+    /// overloaded, and the drop of a subscription is let go.
+    pub fn share(&self) -> Option<usize> {
+        self.shared.embedded_share()
+    }
+
+    /// How many of the embedding program's requests to a partition were
+    /// refused because they would have taken it past its share of the
+    /// partition's queue (see [`Handle::share`]). A drop that was let go is
+    /// not counted. Zero for a partition that does not exist.
+    pub fn share_refused(&self, partition: PartitionId) -> u64 {
+        self.shared
+            .parts
+            .get(partition as usize)
+            .map_or(0, |part| part.embedded.refused())
+    }
+
     /// One partition's counters, read at once from what the partition last
     /// published, without asking it (D448). It answers while the
     /// partition's queue is full, while its engine is full, and after it has
