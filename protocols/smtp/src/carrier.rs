@@ -287,7 +287,7 @@ impl SmtpCarrier {
             helo: None,
             from: None,
             to: Vec::new(),
-            unstuffer: Unstuffer::new(),
+            unstuffer: Unstuffer::new(0),
             body: Body::new(0),
             early: false,
             errors: 0,
@@ -634,7 +634,7 @@ impl SmtpCarrier {
                     self.fail(conn, reply::BAD_SEQUENCE, now);
                 } else {
                     self.body = Body::new(self.config.max_message_size);
-                    self.unstuffer = Unstuffer::new();
+                    self.unstuffer = Unstuffer::new(self.config.max_data_line);
                     self.phase = Phase::Data;
                     self.messages += 1;
                     self.say(conn, reply::START_INPUT, now);
@@ -805,6 +805,12 @@ impl SmtpCarrier {
         let content = match body.into_content() {
             Ok(content) => content,
             Err(Dropped::TooBig) => return self.turn_down(conn, reply::TOO_BIG, now),
+            Err(Dropped::BareLineEnding) => {
+                return self.turn_down(conn, reply::BARE_LINE_ENDING, now);
+            }
+            Err(Dropped::LongLine) => {
+                return self.turn_down(conn, reply::DATA_LINE_TOO_LONG, now);
+            }
             Err(Dropped::NoRoom) => return self.turn_down(conn, reply::NO_ROOM, now),
         };
         let request = self.next_request();

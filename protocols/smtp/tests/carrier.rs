@@ -98,6 +98,7 @@ fn the_default_settings() {
     assert_eq!(config.command_timeout, 300 * SECOND);
     assert_eq!(config.min_rate, 1024);
     assert_eq!(config.max_command_line, 512);
+    assert_eq!(config.max_data_line, 998);
     assert_eq!(config.max_errors, 10);
     assert_eq!(config.write_timeout, 30 * SECOND);
     assert_eq!(config.oversize_margin, 1024 * 1024);
@@ -670,17 +671,29 @@ fn the_end_of_the_data_may_be_split_across_reads() {
 
 #[test]
 fn only_crlf_ends_a_line_of_data() {
-    // RFC 5321 section 2.3.8: a CR or an LF on its own does not end a
-    // line, so `LF . LF` does not end the data.
-    assert_eq!(content_of(b"one\n.\ntwo\r\n.\r\n"), "one\n.\ntwo\r\n");
-    assert_eq!(content_of(b"one\r.\rtwo\r\n.\r\n"), "one\r.\rtwo\r\n");
-    // Nor does `LF . CR LF`: the dot does not start a line.
-    assert_eq!(content_of(b"one\n.\r\ntwo\r\n.\r\n"), "one\n.\r\ntwo\r\n");
-    // Nor `CR LF . LF`: the line goes on after the dot, which is taken off.
-    assert_eq!(content_of(b"one\r\n.\ntwo\r\n.\r\n"), "one\r\n\ntwo\r\n");
-    assert_eq!(content_of(b"one\r\n.\rtwo\r\n.\r\n"), "one\r\n\rtwo\r\n");
-    assert_eq!(content_of(b"\n.\n\r\n.\r\n"), "\n.\n\r\n");
-    assert_eq!(content_of(b"one\r\r\n.\r\n"), "one\r\r\n");
+    for data in [
+        // RFC 5321 section 2.3.8: a CR or an LF on its own does not end a
+        // line, so `LF . LF` does not end the data.
+        &b"one\n.\ntwo\r\n.\r\n"[..],
+        b"one\r.\rtwo\r\n.\r\n",
+        // Nor does `LF . CR LF`: the dot does not start a line.
+        b"one\n.\r\ntwo\r\n.\r\n",
+        // Nor `CR LF . LF`: the line goes on after the dot.
+        b"one\r\n.\ntwo\r\n.\r\n",
+        b"one\r\n.\rtwo\r\n.\r\n",
+        b"\n.\n\r\n.\r\n",
+        b"one\r\r\n.\r\n",
+    ] {
+        // The data is read to its real end, and the message is turned down
+        // there for the CR or LF on its own.
+        let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
+        let (content, end) = data.split_at(data.len() - 3);
+        h.write(content);
+        assert_eq!(h.read(), "", "{data:?}");
+        h.write(end);
+        assert_eq!(h.read(), BARE_LINE_ENDING, "{data:?}");
+        assert!(h.gateway.stored.is_empty(), "{data:?}");
+    }
 }
 
 #[test]
@@ -690,12 +703,23 @@ fn mail_data_is_content_whatever_it_looks_like() {
     wire.extend_from_slice(b".\r\n");
     assert_eq!(&content_of(&wire)[..], &data[..]);
 
-    // A line may be as long as the message.
+    // With no limit on lines, a line may be as long as the message.
+    let mut h = Harness::in_data(
+        SmtpConfig {
+            max_data_line: usize::MAX,
+            ..config()
+        },
+        "a@bar.example",
+        &["b@foo.example"],
+    );
     let mut long = vec![b'x'; 100_000];
     long.extend_from_slice(b"\r\n");
-    let mut wire = long.clone();
-    wire.extend_from_slice(b".\r\n");
-    assert_eq!(&content_of(&wire)[..], &long[..]);
+    h.write(&long);
+    h.write(b".\r\n");
+    assert_eq!(h.read(), "");
+    let (content, _) = h.settle(accepted());
+    assert_eq!(&content[..], &long[..]);
+    assert_eq!(h.read(), ACCEPTED);
 }
 
 // ---------------------------------------------------------------------
@@ -1137,8 +1161,10 @@ fn the_content_is_no_longer_charged_to_the_connection_once_the_gateway_has_it_to
     let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
     h.gateway.budget = Budget::new(1 << 20);
     let before = h.gateway.budget.used();
-    h.write(&[b'x'; 4096]);
-    h.write(b"\r\n");
+    let line = format!("{}\r\n", "x".repeat(510));
+    for _ in 0..8 {
+        h.write(line.as_bytes());
+    }
     assert!(h.gateway.budget.used() >= before + 4096);
     h.write(b".\r\n");
     // The gateway has the content and has not yet said that it is stored.
@@ -1239,8 +1265,8 @@ fn a_message_far_over_the_limit_is_read_to_its_end() {
 #[test]
 fn sixteen_mebibytes_by_default() {
     let limit = 16 * 1024 * 1024;
-    let line = format!("{}\r\n", "x".repeat(1022));
-    let exactly = line.repeat(limit / 1024);
+    let line = format!("{}\r\n", "x".repeat(510));
+    let exactly = line.repeat(limit / 512);
     assert_eq!(exactly.len(), limit);
 
     let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);

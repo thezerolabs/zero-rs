@@ -53,6 +53,11 @@ pub(crate) const BAD_SEQUENCE: &[u8] = b"503 5.5.1 Bad sequence of commands\r\n"
 pub(crate) const UNKNOWN_MECHANISM: &[u8] = b"504 5.5.4 Unrecognized authentication type\r\n";
 pub(crate) const AUTH_INVALID: &[u8] = b"535 5.7.8 Authentication credentials invalid\r\n";
 pub(crate) const TOO_BIG: &[u8] = b"552 5.3.4 Message size exceeds fixed maximum message size\r\n";
+/// A message whose content has a CR or an LF that is not part of a CRLF.
+pub(crate) const BARE_LINE_ENDING: &[u8] =
+    b"554 5.6.0 Message has a CR or LF that is not part of a CRLF\r\n";
+/// A message whose content has a line longer than the limit.
+pub(crate) const DATA_LINE_TOO_LONG: &[u8] = b"554 5.6.0 Message has a line that is too long\r\n";
 pub(crate) const UNKNOWN_PARAMETER: &[u8] =
     b"555 5.5.4 MAIL FROM/RCPT TO parameters not recognized or not implemented\r\n";
 
@@ -208,6 +213,8 @@ mod tests {
             NOT_IMPLEMENTED,
             BAD_SEQUENCE,
             TOO_BIG,
+            BARE_LINE_ENDING,
+            DATA_LINE_TOO_LONG,
             UNKNOWN_PARAMETER,
             AUTH_TAKEN,
             AUTH_GO_AHEAD,

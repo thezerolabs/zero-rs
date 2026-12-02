@@ -52,6 +52,12 @@ pub struct SmtpConfig {
     /// extensions let a MAIL command grow. A longer line is answered
     /// with 500.
     pub max_command_line: usize,
+    /// The longest line of mail data accepted, in bytes of content after
+    /// dot-stuffing is undone, not counting its CRLF: the 998 of RFC 5322
+    /// section 2.1.1 by default. A message with a longer line is read to its
+    /// end without being kept and answered with 554. `usize::MAX` takes
+    /// lines of any length.
+    pub max_data_line: usize,
     /// How many errors a session may have: commands turned down for being
     /// unknown, malformed, not offered or out of order, and messages turned
     /// down at the end of their data, whatever the reason. One more and the
@@ -85,9 +91,9 @@ pub struct SmtpConfig {
 impl Default for SmtpConfig {
     /// The name `localhost`, messages of up to 16 MiB read on for 1 MiB
     /// past that, 100 recipients, five minutes for a command, at least 1024
-    /// bytes a second, command lines of 512 bytes, 10 errors, 100 messages,
-    /// 16384 commands and five hours for a session, and 30 seconds for a
-    /// stalled reply.
+    /// bytes a second, command lines of 512 bytes, lines of mail data of 998
+    /// bytes, 10 errors, 100 messages, 16384 commands and five hours for a
+    /// session, and 30 seconds for a stalled reply.
     fn default() -> SmtpConfig {
         SmtpConfig {
             hostname: String::from("localhost"),
@@ -97,6 +103,7 @@ impl Default for SmtpConfig {
             command_timeout: 300 * SECOND,
             min_rate: 1024,
             max_command_line: 512,
+            max_data_line: 998,
             max_errors: 10,
             max_messages: 100,
             max_commands: 16_384,

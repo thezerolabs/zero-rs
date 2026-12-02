@@ -121,17 +121,20 @@ fn a_client_that_sends_its_message_at_the_minimum_rate_is_never_timed_out() {
     let mut h = Harness::in_data(config(), "a@bar.example", &["b@foo.example"]);
     let rate = config().min_rate as usize;
     let grace = config().command_timeout;
-    // An hour at exactly the rate: the client is always a whole command's
-    // time from being timed out.
+    // An hour at exactly the rate, in lines of 512 bytes: the client is
+    // always a whole command's time from being timed out.
+    let line = format!("{}\r\n", "x".repeat(510));
+    let each_second = line.repeat(rate / line.len());
+    assert_eq!(each_second.len(), rate);
     for _ in 0..3600 {
         h.now += SECOND;
-        h.write(&vec![b'x'; rate]);
+        h.write(each_second.as_bytes());
         assert_eq!(h.carrier.next_timeout(), Some(h.now + grace));
     }
     // It ends its message, and the message is taken.
-    h.write(b"\r\n.\r\n");
+    h.write(b".\r\n");
     let (content, _) = h.settle(accepted());
-    assert_eq!(content.len(), 3600 * rate + 2);
+    assert_eq!(content.len(), 3600 * rate);
     assert_eq!(h.read(), ACCEPTED);
 }
 

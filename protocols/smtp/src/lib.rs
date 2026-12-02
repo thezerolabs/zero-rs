@@ -192,7 +192,14 @@
 //! * Only CR followed by LF ends a line, in commands and in mail data. A
 //!   command line with a CR or an LF on its own in it is turned down like
 //!   one with any other byte that is not printable ASCII. In mail data a CR
-//!   or an LF on its own is content: `LF . LF` does not end a message.
+//!   or an LF on its own ends nothing, so `LF . LF` does not end a message,
+//!   and it is not taken as content either: the message is read to its
+//!   end, nothing more of it is kept, and it is answered there with
+//!   `554 5.6.0`. So is a message with a line longer than
+//!   [`SmtpConfig::max_data_line`], 998 bytes by default, counted after a
+//!   dot is taken off its start and without its CRLF. The client is told
+//!   at the end of the data, where it listens for a reply, and the session
+//!   goes on.
 //! * The syntax of commands is taken literally. There is no space on either
 //!   side of the colon in `MAIL FROM:` and `RCPT TO:`, a path needs its
 //!   angle brackets, and DATA, RSET and QUIT take nothing after the verb,
@@ -208,9 +215,13 @@
 //!   the application decides about the message as a whole.
 //! * No `Received:` line is added to the content. The content is stored as
 //!   it was sent, so that the same message always has the same blob, and
-//!   the envelope travels in the command instead.
+//!   so the same idempotency key when it is sent again; the envelope
+//!   travels in the command instead. The carrier never reads the clock, so
+//!   it has no date to write in such a line. The application, which has
+//!   the envelope and the time, can add one when it delivers the message.
 //! * The size limit counts the content after dot-stuffing is undone,
-//!   including the CRLF that ends each line.
+//!   including the CRLF that ends each line. A message over it is answered
+//!   as too large, whatever else is wrong with its lines.
 //! * The command for a message is marked as early data if any of the
 //!   message, from MAIL to the end of its content, was read while the
 //!   connection was still in early data.
@@ -224,8 +235,9 @@
 //! * A recipient over the limit and a MAIL that declares too large a size
 //!   do not count as errors. A recipient the checks refuse does, and so
 //!   does a credential they refuse. A message that is not accepted at the end of
-//!   its data does, whatever the reason: too large, refused by a check or
-//!   for want of room, or rejected by the application. The client is told
+//!   its data does, whatever the reason: too large, a CR or LF on its own
+//!   or a line too long, refused by a check or for want of room, or
+//!   rejected by the application. The client is told
 //!   what became of the message, and if that was one error too many, a 421
 //!   follows the reply. The count of errors runs for the whole session: an
 //!   accepted message does not start it again.
