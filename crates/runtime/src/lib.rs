@@ -83,6 +83,8 @@
 //! use std::sync::Arc;
 //! use zero_rs_runtime::{GroupConfig, LinkConfig, Runtime, TcpLinks};
 //!
+//! // Plain links: the three machines are on a private network that the
+//! // group trusts and nothing else reaches.
 //! let peers = vec![
 //!     "10.0.0.1:7071".parse()?,
 //!     "10.0.0.2:7071".parse()?,
@@ -131,10 +133,10 @@
 //! trusts, such as one host or a private network that nothing else
 //! reaches.
 //!
-//! `zero-rs-server` documents them. Another transport can be given as
-//! [`PeerLinks`], or as a [`LinkSecurity`] that sets up the connections of
-//! [`TcpLinks`]. A replica of a group cannot use a blob store yet (D357),
-//! and a group keeps its whole log (D355).
+//! `zero-rs-server` documents its `TlsLinks`. Another transport can be
+//! given as [`PeerLinks`], or as a [`LinkSecurity`] that sets up the
+//! connections of [`TcpLinks`]. A replica of a group cannot use a blob
+//! store yet (D357), and a group keeps its whole log (D355).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

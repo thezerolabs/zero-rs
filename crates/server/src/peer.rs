@@ -198,10 +198,16 @@ impl fmt::Debug for PeerTls {
 /// alone and counted: in [`LinkStats::failed`] on the node that dialled,
 /// which tries again after a pause that doubles, and in
 /// [`LinkStats::refused`] on the node that took it. Until its handshake has
-/// named a replica of the group other than this node, a connection counts
-/// against the limit of its address,
-/// [`LinkConfig::max_unproven_per_address`], and against the room that
-/// [`LinkConfig::reserved_for_proven`] leaves such connections.
+/// named a replica of the group other than this node, a connection holds a
+/// place in the room for such connections, where its address may hold
+/// [`LinkConfig::max_unproven_per_address`] at most, or, from the address
+/// of a replica of the group, one of the slots that
+/// [`LinkConfig::reserved_for_proven`] keeps for those addresses. Its
+/// handshake must end within two seconds however the peer spaces its bytes,
+/// and ends at a stop of the links too, within a read's timeout either way,
+/// or a write's if the peer does not read what the handshake writes.
+/// A connection that proves a replica takes the place of that replica's
+/// older connection, which is closed.
 ///
 /// A group of three, with one node per machine:
 ///

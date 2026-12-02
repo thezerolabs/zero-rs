@@ -27,8 +27,13 @@
 //! one that has. Over a [`LinkSecurity`] a connection proves it by its
 //! setup; over plain TCP, where nothing is proved, by a first whole message
 //! that names a replica of the group, other than this node, as its sender.
-//! Until then it has two seconds to bring that setup or that message, and
-//! one address holds at most [`LinkConfig::max_unproven_per_address`] such
+//! A connection has two seconds to bring its whole setup, however it
+//! spaces its bytes, or over plain TCP its first whole message, which may
+//! be as long as [`LinkConfig::max_message`] (4 MiB by default, some 17
+//! Mbit/s for two seconds); otherwise it is closed and counted as refused.
+//! Over plain TCP a connection whose first message names no replica of the
+//! group is then read on, unproven, for as long as it lasts. One address
+//! holds at most [`LinkConfig::max_unproven_per_address`] unproven
 //! connections in the room there is for them, so connections that say
 //! nothing, from one address, cannot keep the group's replicas out. That
 //! room is [`LinkConfig::max_inbound`] less the
@@ -143,8 +148,9 @@ pub struct LinkConfig {
     /// How many connections from peers are read at once. More are closed
     /// as they come. A connection that is not set up within two seconds is
     /// closed and gives its slot back: over plain TCP, where there is no
-    /// setup, one that has not brought its first whole message by then.
-    /// It must be more than
+    /// setup, one that has not brought its first whole message by then,
+    /// which may be as long as [`max_message`](Self::max_message). It must
+    /// be more than
     /// [`max_unproven_per_address`](Self::max_unproven_per_address), so that
     /// one address cannot hold every slot: [`TcpLinks::new`] refuses links
     /// whose settings let it, with an error that names both.
@@ -655,7 +661,9 @@ impl TcpLinks {
     /// Links for replica `me`, which listens on `listener`, of a group whose
     /// replicas listen at `peers`. For a group whose listeners are bound
     /// before their addresses are known, as on port 0. They are plain, as
-    /// [`TcpLinks::bind`] makes them.
+    /// [`TcpLinks::bind`] makes them. Settings under which one address could
+    /// hold every slot are refused with an error of kind
+    /// [`io::ErrorKind::InvalidInput`] (see [`LinkConfig::max_inbound`]).
     pub fn new(
         me: u16,
         listener: TcpListener,
