@@ -2473,6 +2473,15 @@ impl<'a> BatchCmd<'a> {
 /// be received: past that they fail with [`io::ErrorKind::WouldBlock`], as
 /// a call does, and go on once some replies have been received.
 ///
+/// With connecting again on ([`Client::set_reconnect`]), they can fail with
+/// [`io::ErrorKind::WouldBlock`] while fewer than
+/// [`max_in_flight`](Pipeline::max_in_flight) requests are in flight as
+/// well: after a lost connection, while what it left to be handed out and
+/// what was waiting already are together at the limit of
+/// [`Client::set_max_queued`] or [`Client::set_max_queued_bytes`]. Nothing
+/// is sent, and what waits is kept: call [`recv`](Pipeline::recv) to take
+/// some of it, then send again.
+///
 /// ```no_run
 /// use zero_rs_client::{Client, Message};
 ///
