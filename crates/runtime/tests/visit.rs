@@ -51,9 +51,12 @@ fn allowed_here() -> Vec<usize> {
     parse_list(list)
 }
 
-/// Every thread of this process: its name, its id and the processors it may
-/// run on.
-fn threads() -> Vec<(String, u32, Vec<usize>)> {
+/// A thread of this process: its name, its id and the processors it may run
+/// on.
+type Thread = (String, u32, Vec<usize>);
+
+/// Every thread of this process.
+fn threads() -> Vec<Thread> {
     let mut found = Vec::new();
     for task in std::fs::read_dir("/proc/self/task").unwrap() {
         let task = task.unwrap().path();
@@ -80,7 +83,10 @@ fn threads() -> Vec<(String, u32, Vec<usize>)> {
 /// The threads the application starts with std's own spawn, each waiting
 /// until the test lets it go.
 #[derive(Clone, Default)]
-struct Started(Arc<Mutex<Vec<(Sender<()>, JoinHandle<()>)>>>);
+struct Started(Arc<Mutex<Vec<Waiting>>>);
+
+/// A thread the application started, and what lets it go.
+type Waiting = (Sender<()>, JoinHandle<()>);
 
 impl Started {
     fn spawn(&self, name: String) {
@@ -127,12 +133,7 @@ impl Sink for Nothing {
 /// returns the threads of the process that may run on one of the
 /// partitions' processors alone, other than the partitions' own (and the
 /// system's workers for a partition's own ring), with every thread.
-fn left_on_a_partitions_processor(
-    uring: bool,
-) -> Option<(
-    Vec<(String, u32, Vec<usize>)>,
-    Vec<(String, u32, Vec<usize>)>,
-)> {
+fn left_on_a_partitions_processor(uring: bool) -> Option<(Vec<Thread>, Vec<Thread>)> {
     let allowed = allowed_here();
     if allowed.len() < 3 {
         println!("skipped: this needs three processors, and there is {allowed:?}");
