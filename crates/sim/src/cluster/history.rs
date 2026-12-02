@@ -1,7 +1,7 @@
 //! What the clients of a simulated group asked and were told, and the
 //! checks made against it once the group has settled.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use zr_base::crc::crc32c_append;
@@ -41,6 +41,11 @@ pub enum ClusterRule {
     Liveness,
     /// Every replica starts from what its store found.
     Boot,
+    /// A replica acknowledges a batch to its primary only once its own
+    /// store has answered its write of that batch, and of every batch
+    /// before it: an append or a repair that was only given to the store
+    /// is not yet held.
+    OwnWrite,
     /// A rule of the engine, held across failovers in a group that serves
     /// an application: each means for the group what it means for one
     /// engine on one disk, with the group's commit point for durability
@@ -134,6 +139,14 @@ pub(crate) struct History {
     /// its idempotency key, to the other; their batches differ in their
     /// view, and so in their chain hash (D349).
     pub engine: BTreeMap<(u64, u64), u64>,
+    /// What each replica's store was given and has not answered, oldest
+    /// first: the first position of a batch to append or to write again,
+    /// and nothing for any other operation. A store answers in the order
+    /// it was given.
+    pub writing: Vec<VecDeque<Option<u64>>>,
+    /// How many acknowledgements of batches the replicas sent their
+    /// primaries, each held to [`ClusterRule::OwnWrite`].
+    pub acks: u64,
     pub violations: Vec<ClusterViolation>,
 }
 
@@ -141,7 +154,47 @@ impl History {
     pub fn new(n: usize) -> History {
         History {
             pending: vec![Vec::new(); n],
+            writing: vec![VecDeque::new(); n],
             ..History::default()
+        }
+    }
+
+    /// A replica's store was given an operation: the write of the batch
+    /// that starts at `write`, or one that writes no batch.
+    pub fn given(&mut self, node: usize, write: Option<u64>) {
+        self.writing[node].push_back(write);
+    }
+
+    /// A replica's store answered the oldest operation it held. One that
+    /// failed takes every later one with it.
+    pub fn answered(&mut self, node: usize, failed: bool) {
+        if failed {
+            self.writing[node].clear();
+        } else {
+            self.writing[node].pop_front();
+        }
+    }
+
+    /// A replica's store is gone, and with it what it had not answered.
+    pub fn store_gone(&mut self, node: usize) {
+        self.writing[node].clear();
+    }
+
+    /// A replica told its primary that it holds its log up to `head`.
+    pub fn acknowledged(&mut self, node: usize, head: u64) {
+        self.acks += 1;
+        let early = self.writing[node]
+            .iter()
+            .flatten()
+            .copied()
+            .find(|&first| first <= head);
+        if let Some(first) = early {
+            self.broke(
+                ClusterRule::OwnWrite,
+                format!(
+                    "replica {node} acknowledged its log up to position {head} before its store answered the write of the batch at {first}"
+                ),
+            );
         }
     }
 
@@ -381,5 +434,42 @@ mod tests {
         q[20] ^= 1;
         assert_eq!(parse(&q), None);
         assert_eq!(parse(&p[..9]), None);
+    }
+
+    #[test]
+    fn an_acknowledgement_that_covers_a_write_its_store_has_not_answered_breaks_the_rule() {
+        let mut h = History::new(2);
+        // Replica 1's store holds an append at 5, a superblock write, and
+        // a repair of the batch at 2.
+        h.given(1, Some(5));
+        h.given(1, None);
+        h.given(1, Some(2));
+        h.acknowledged(1, 1);
+        h.acknowledged(0, 9);
+        assert!(h.violations.is_empty(), "{:?}", h.violations);
+        h.acknowledged(1, 4);
+        assert_eq!(h.violations.len(), 1);
+        assert_eq!(h.violations[0].rule, ClusterRule::OwnWrite);
+        assert!(h.violations[0].detail.contains("the batch at 2"));
+        // The append and the superblock are answered: the repair is still
+        // with the store.
+        h.answered(1, false);
+        h.answered(1, false);
+        h.acknowledged(1, 9);
+        assert_eq!(h.violations.len(), 2);
+        h.answered(1, false);
+        h.acknowledged(1, 9);
+        assert_eq!(h.violations.len(), 2);
+        // A failed write takes what was given after it along, and so does
+        // the end of the store.
+        h.given(1, Some(10));
+        h.given(1, Some(11));
+        h.answered(1, true);
+        h.given(0, Some(3));
+        h.store_gone(0);
+        h.acknowledged(1, 20);
+        h.acknowledged(0, 20);
+        assert_eq!(h.violations.len(), 2);
+        assert_eq!(h.acks, 7);
     }
 }

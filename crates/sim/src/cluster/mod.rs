@@ -386,6 +386,10 @@ pub struct ClusterReport {
     pub disks_lost: u64,
     /// Replicas kept away while their peers went on.
     pub away: u64,
+    /// Acknowledgements of batches that replicas sent their primaries, each
+    /// checked against what its sender's store had answered
+    /// ([`ClusterRule::OwnWrite`]).
+    pub acks: u64,
     /// What the network did.
     pub net: NetStats,
     /// What the engines of a group that serves an application did, and
@@ -705,6 +709,7 @@ impl ClusterWorld {
             .values()
             .filter(|r| r.answered.is_some())
             .count() as u64;
+        r.acks = self.history.acks;
         r.served = self.served.as_ref().map(|s| s.counts()).unwrap_or_default();
         r
     }
@@ -857,6 +862,7 @@ impl ClusterWorld {
             return;
         };
         self.mix(0xd15c ^ ((i as u64) << 8));
+        self.history.answered(i, done == DiskDone::Failed);
         if done == DiskDone::Refused {
             self.report.installs_refused += 1;
             self.note(|| format!("replica {i}: a snapshot received was refused at its install"));
@@ -950,6 +956,9 @@ impl ClusterWorld {
                         *chunk = Bytes::from(bytes);
                         self.report.chunks_damaged += 1;
                     }
+                    if let Body::PrepareOk { head, .. } = &message.body {
+                        self.history.acknowledged(i, *head);
+                    }
                     self.encoded.clear();
                     message.encode(&mut self.encoded);
                     let bytes = Bytes::copy_from_slice(&self.encoded);
@@ -963,6 +972,17 @@ impl ClusterWorld {
                         self.archive.insert(header.hash(), frame.clone());
                     }
                     if let Some(s) = self.nodes[i].store.as_mut() {
+                        // A store that has stopped takes nothing more, and
+                        // answers nothing more.
+                        if !s.stopped() {
+                            let write = match &op {
+                                DiskOp::Append { first, .. } | DiskOp::Replace { first, .. } => {
+                                    Some(*first)
+                                }
+                                _ => None,
+                            };
+                            self.history.given(i, write);
+                        }
                         s.give(op, t);
                     }
                     self.held(i);
@@ -1169,6 +1189,7 @@ impl ClusterWorld {
         node.stalled_until = None;
         node.inbox.clear();
         self.history.left(i);
+        self.history.store_gone(i);
         if let Some(s) = self.served.as_mut() {
             s.down(i);
         }

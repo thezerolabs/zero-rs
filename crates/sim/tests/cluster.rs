@@ -84,7 +84,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 33] = [
+const COUNTS: [&str; 34] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -118,9 +118,10 @@ const COUNTS: [&str; 33] = [
     "disks lost",
     "replicas kept away",
     "reads answered under a lease",
+    "acknowledgements held to what the sender's store had answered",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 33] {
+fn counts(r: &ClusterReport) -> [u64; 34] {
     [
         r.writes[0],
         r.writes[1],
@@ -155,6 +156,7 @@ fn counts(r: &ClusterReport) -> [u64; 33] {
         r.disks_lost,
         r.away,
         r.leased_reads,
+        r.acks,
     ]
 }
 
