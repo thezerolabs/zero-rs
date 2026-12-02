@@ -329,13 +329,15 @@ fn main() {
         "--profile latency with a server needs its edges pinned too: --edge-pin-from N, on \
          processors that no partition is pinned to"
     );
+    // A run that starts no server has no edges to keep off.
+    let edges = if serves { options.edges } else { 0 };
     let builder = Runtime::builder(Ledger)
         .partitions(partitions)
         .configure(|cfg| cfg.bell = bell);
     let builder = if placement.is_default() {
         builder
     } else {
-        builder.configure(|cfg| placement.configure(cfg, 0, options.edges))
+        builder.configure(|cfg| placement.configure(cfg, 0, edges))
     };
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
@@ -363,7 +365,7 @@ fn main() {
             pin_from.map_or("none".to_string(), |first| first.to_string())
         );
     }
-    print_placement(&placement, options.edges);
+    print_placement(&placement, edges);
     for (setting, why) in runtime.health().refused {
         println!("refused {setting}: {why}");
     }

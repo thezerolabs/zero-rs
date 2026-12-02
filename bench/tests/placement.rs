@@ -121,6 +121,22 @@ fn a_run_over_the_network_in_the_latency_profile_without_its_edges_pinned_is_ref
 }
 
 #[test]
+fn a_run_that_starts_no_server_neither_pins_nor_keeps_off_edges() {
+    let _one = one_at_a_time();
+    let Some(edge) = last_in_a_row(2) else {
+        return;
+    };
+    let partition = edge + 1;
+    let (text, ok, errors) = bench(&words(&format!(
+        "closed --seconds 0.1 --partitions 1 --pin-from {partition} --edge-pin-from {edge}"
+    )));
+    assert!(ok, "{text}\n{errors}");
+    let line = format!("profile Frugal, partitions pinned from processor {partition}");
+    assert!(text.lines().any(|seen| seen == line), "{line}:\n{text}");
+    assert!(!text.contains("edges pinned"), "{text}");
+}
+
+#[test]
 fn each_node_of_a_group_has_its_partitions_pinned_after_the_one_before() {
     let _one = one_at_a_time();
     let Some(first) = last_in_a_row(3) else {

@@ -179,6 +179,15 @@ fn left_on_a_partitions_processor(uring: bool) -> Option<(Vec<Thread>, Vec<Threa
         .start()
         .unwrap();
     let health = runtime.health();
+    // Before Linux 5.14 the system cannot touch memory for the process.
+    let untouched = health
+        .refused
+        .iter()
+        .find(|(setting, why)| *setting == "local_memory" && why.contains("not all touched"));
+    if let Some((_, why)) = untouched {
+        println!("skipped: {why}");
+        return None;
+    }
     assert!(
         !health
             .refused

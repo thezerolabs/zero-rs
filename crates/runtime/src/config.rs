@@ -100,7 +100,10 @@ pub struct RuntimeConfig {
     /// in the frugal profile the threads share these, and
     /// [`Health::refused`](crate::Health::refused) names `keep_off`; where
     /// the system does not say which processors a thread may run on (any
-    /// but Linux), nothing is kept off them, and it is named too.
+    /// but Linux), nothing is kept off them, and it is named too. A
+    /// processor the runtime may not run on anyway is passed over: with
+    /// only such processors named and no partition pinned, the threads are
+    /// started as without `keep_off`.
     pub keep_off: CoreSet,
     /// How the partitions wait for work. [`Profile::Frugal`] by default.
     /// [`RuntimeConfig::set_profile`] sets it together with the settings
@@ -114,6 +117,13 @@ pub struct RuntimeConfig {
     /// profile: the caller sleeps after its few looks.
     /// [`LATENCY_CALL_SPIN`] in the latency profile, where the caller's own
     /// processor is spent while it looks.
+    ///
+    /// Only [`Call::wait`](crate::Call::wait) spends it.
+    /// [`Call::wait_timeout`](crate::Call::wait_timeout), a call that is
+    /// awaited, and a subscription's
+    /// [`recv`](crate::Subscription::recv) and
+    /// [`recv_timeout`](crate::Subscription::recv_timeout) do not look for
+    /// this long, whatever it says.
     pub call_spin: Duration,
     /// Lock all of the process's memory in, now and as it grows, at the end
     /// of the start ([`zr_io::mem::lock_all`]), so that none of it is paged
@@ -146,7 +156,10 @@ pub struct RuntimeConfig {
     /// The partition's hooks are made before the thread moves, and its
     /// views, sinks and the readers of its followers after it is back, so
     /// that a thread the application starts from them is not left on the
-    /// partition's processor. Its storage is opened there: a
+    /// partition's processor. (Where the thread does not move, the hooks
+    /// are made once the partition's log and snapshots are open, so that a
+    /// partition that does not open makes none.) Its storage is opened
+    /// there: a
     /// [`Storage`](crate::Storage) of the application's own that starts a
     /// thread with std's spawn while it opens a partition leaves that
     /// thread on the partition's processor alone.
@@ -391,15 +404,18 @@ impl RuntimeConfig {
 
     /// The processors of `allowed` that no partition is pinned to and
     /// [`keep_off`](RuntimeConfig::keep_off) does not name: where the
-    /// threads that are not pinned are kept. `None` when the partitions are
-    /// not pinned and nothing is to be kept off, or where the system does
-    /// not say which processors the starting thread may run on. Call it
-    /// after [`check_pins`](RuntimeConfig::check_pins).
+    /// threads that are not pinned are kept. `None` when nothing is taken
+    /// out of `allowed` (the partitions are not pinned, and `keep_off` names
+    /// no processor the runtime may run on), so that no thread asks the
+    /// system for the set it has already; and where the system does not
+    /// say which processors the starting thread may run on. Call it after
+    /// [`check_pins`](RuntimeConfig::check_pins).
     pub(crate) fn unpinned_cores(&self, allowed: Option<&CoreSet>) -> Option<CoreSet> {
         if self.pin_from.is_none() && self.keep_off.is_empty() {
             return None;
         }
-        let mut rest = *allowed?;
+        let allowed = *allowed?;
+        let mut rest = allowed;
         if let Some(first) = self.pin_from {
             for partition in 0..self.partitions as usize {
                 rest.remove(first.saturating_add(partition));
@@ -408,7 +424,7 @@ impl RuntimeConfig {
         for core in self.keep_off.iter() {
             rest.remove(core);
         }
-        Some(rest)
+        (rest != allowed).then_some(rest)
     }
 
     /// Where the threads that are not pinned are kept
@@ -602,6 +618,17 @@ mod tests {
             pinned(8, Some(0)).unpinned_cores(Some(&allowed)),
             Some(CoreSet::new())
         );
+    }
+
+    #[test]
+    fn nothing_is_kept_where_keep_off_names_no_processor_the_runtime_may_run_on() {
+        let allowed: CoreSet = (0..8).collect();
+        let mut cfg = pinned(2, None);
+        cfg.keep_off = [8, 9].into_iter().collect();
+        assert_eq!(cfg.unpinned_cores(Some(&allowed)), None);
+        assert_eq!(cfg.kept_cores(Some(&allowed)), (None, None));
+        cfg.keep_off = [7, 8].into_iter().collect();
+        assert_eq!(cfg.unpinned_cores(Some(&allowed)), Some((0..7).collect()));
     }
 
     #[test]

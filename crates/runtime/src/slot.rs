@@ -416,6 +416,11 @@ impl<T> Call<T> {
     /// microseconds, on a processor it need not share, may spend the
     /// processor's time looking instead of being woken. A result that comes
     /// while the caller looks wakes nobody.
+    ///
+    /// Only [`Call::wait`] looks for this long: [`Call::wait_timeout`] and
+    /// `.await` do not, and neither do a subscription's
+    /// [`recv`](crate::Subscription::recv) and
+    /// [`recv_timeout`](crate::Subscription::recv_timeout).
     pub fn spin(mut self, time: Duration) -> Call<T> {
         self.spin = time;
         self

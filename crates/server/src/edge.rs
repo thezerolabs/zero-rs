@@ -143,11 +143,16 @@ pub(crate) struct EdgeMemory {
 }
 
 impl EdgeMemory {
-    /// Offers huge pages to, and touches, as the settings say, the regions
-    /// of the process's private memory that hold the calling thread's stack
-    /// and each of `addresses`. What a region holds is not changed, and a
-    /// refusal of the system is passed over: the runtime has named the
-    /// setting in its health at its start.
+    /// Where either setting is on, finds the regions of the process's
+    /// private memory that hold the calling thread's stack and each of
+    /// `addresses`, then offers huge pages to them where `huge_pages` is on
+    /// and touches them where `prefault` is. Each region is taken whole, not
+    /// only the part an address points into: for a buffer from the
+    /// allocator, the allocator's region or the heap that holds it, with
+    /// whatever else is in it; for the stack, all of the thread's stack.
+    /// What a region holds is not changed, and a refusal of the system is
+    /// passed over: the runtime has named the setting in its health at its
+    /// start.
     fn settle(self, addresses: &[usize]) {
         if !self.prefault && !self.huge_pages {
             return;
@@ -2038,6 +2043,16 @@ mod tests {
             .configure(|cfg| cfg.prefault = true)
             .start()
             .unwrap();
+        // Before Linux 5.14 the system cannot touch memory for the process.
+        if let Some((_, why)) = runtime
+            .health()
+            .refused
+            .iter()
+            .find(|(s, _)| *s == "prefault")
+        {
+            println!("skipped: prefault is refused here: {why}");
+            return;
+        }
         assert!(
             runtime.health().refused.is_empty(),
             "{:?}",
