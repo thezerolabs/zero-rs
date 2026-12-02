@@ -170,7 +170,15 @@
 //! starts again from nothing each time the store is opened, since a name
 //! does not say whose blob it is: the limit bounds what a tenant adds while
 //! the store is open, not what it holds. Blobs pinned from staging do not
-//! count.
+//! count. With no such limit, nothing is counted. A blob past the limit is
+//! refused with [`StoreError::Invalid`], not [`StoreError::Full`], since
+//! trying again does not succeed until the store is opened again.
+//!
+//! The store counts what at most [`MAX_COUNTED_TENANTS`] tenants add while
+//! it is open: some 60 bytes each, under 5 MiB in all. A tenant it does not
+//! count yet is refused in the same way once it counts that many, and the
+//! count of a tenant whose bytes all turned out to be there already is
+//! removed.
 //!
 //! # Opening
 //!
@@ -240,6 +248,39 @@ use crate::scope::{BlobScope, Namer};
 /// The largest blob the store's format is meant for: 1 TiB.
 /// [`BlobConfig::max_blob`] cannot be set higher.
 pub const MAX_BLOB_BYTES: u64 = 1 << 40;
+
+/// The most tenants a store counts the added bytes of while it is open,
+/// under [`BlobConfig::max_added_bytes_per_tenant`]. See Tenants in
+/// [`crate::file`].
+pub const MAX_COUNTED_TENANTS: usize = 65_536;
+
+/// Why a blob of `len` bytes may not be added for a tenant that has added
+/// `added` bytes under the limit `limit`, if it may not: `counted` says
+/// whether the store counts the tenant already, among the `tenants` it
+/// counts.
+pub(crate) fn past_added(
+    limit: u64,
+    added: u64,
+    len: u64,
+    counted: bool,
+    tenants: usize,
+) -> Option<String> {
+    if len == 0 {
+        return None;
+    }
+    if len > limit - added.min(limit) {
+        return Some(format!(
+            "the tenant has added {added} bytes since the store was opened, and may add {limit}"
+        ));
+    }
+    if !counted && tenants >= MAX_COUNTED_TENANTS {
+        return Some(format!(
+            "the store counts what {MAX_COUNTED_TENANTS} tenants add while it is open, the most \
+             it counts"
+        ));
+    }
+    None
+}
 
 const MAGIC: [u8; 4] = *b"ZRBL";
 const VERSION: u32 = 1;
@@ -315,8 +356,10 @@ pub struct BlobConfig {
     pub max_staged_bytes_per_tenant: Option<u64>,
     /// Under tenant keying, the most bytes of new blobs that one tenant may
     /// have kept for good by `finish` since the store was opened. Default
-    /// `None`: no limit. The count starts again from nothing each time the
-    /// store is opened. See Tenants in [`crate::file`].
+    /// `None`: no limit, and nothing counted. The count starts again from
+    /// nothing each time the store is opened, so a blob past the limit is
+    /// refused with [`StoreError::Invalid`]. See Tenants in
+    /// [`crate::file`].
     pub max_added_bytes_per_tenant: Option<u64>,
 }
 
@@ -379,7 +422,8 @@ pub struct TenantUse {
     /// The length of the content of those blobs, added up.
     pub staged_bytes: u64,
     /// The bytes of new blobs the tenant has kept for good by `finish`
-    /// since the store was opened.
+    /// since the store was opened. Counted only under
+    /// [`BlobConfig::max_added_bytes_per_tenant`], and 0 without it.
     pub added_bytes: u64,
 }
 
@@ -735,6 +779,10 @@ enum PublishError {
     /// The blob would take the staged blobs past their limits: it is
     /// dropped, the store carries on.
     Full(String),
+    /// The blob would take what its tenant has added past its limit, which
+    /// does not come back while the store is open: it is dropped, the store
+    /// carries on.
+    PastLimit(String),
     /// The store has stopped, after a failure on another handle.
     Stopped,
 }
@@ -940,8 +988,9 @@ struct Shared {
     settled: Condvar,
     /// The time recorded in `swept.time`. Held while it is replaced.
     swept: Mutex<u64>,
-    /// Under tenant keying, the bytes each tenant has added by `finish`
-    /// since the store was opened, by the tenant's key.
+    /// Under tenant keying and a limit on the bytes a tenant adds, the
+    /// bytes each tenant has added by `finish` since the store was opened,
+    /// by the tenant's key: for at most [`MAX_COUNTED_TENANTS`] tenants.
     added: Mutex<HashMap<[u8; 32], Added>>,
 }
 
@@ -953,6 +1002,36 @@ struct Added {
     /// Of blobs being put in place now, which may turn out to be there
     /// already.
     pending: u64,
+}
+
+/// The bytes a finish counts as pending for its tenant while it puts its
+/// blob in place. When it is dropped they stop being pending, and are
+/// counted as added if `added` says the store now holds them: so a finish
+/// that panics in between gives them back rather than shrink what the
+/// tenant may add until the store is opened again. A tenant left with
+/// nothing counted is no longer kept.
+struct Pending<'a> {
+    shared: &'a Shared,
+    tenant: [u8; 32],
+    bytes: u64,
+    added: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let mut added = self.shared.added();
+        if let Some(counted) = added.get_mut(&self.tenant) {
+            // It may run as a panic unwinds, where a second panic would
+            // abort, so the count is not trusted to be in step.
+            counted.pending = counted.pending.saturating_sub(self.bytes);
+            if self.added {
+                counted.bytes = counted.bytes.saturating_add(self.bytes);
+            }
+            if counted.bytes == 0 && counted.pending == 0 {
+                added.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -1541,12 +1620,14 @@ impl FileBlobStore {
     }
 
     /// Puts the blob in place as [`FileBlobStore::publish`] does, for the
-    /// tenant of key `tenant`, and counts the bytes it adds for the tenant.
-    /// A blob that would take what the tenant has added past
-    /// [`BlobConfig::max_added_bytes_per_tenant`] is dropped with
-    /// [`PublishError::Full`], unless it is there already. The bytes are
-    /// counted as pending before the file is completed, so that two
-    /// finishes for one tenant at once cannot both pass the limit.
+    /// tenant of key `tenant`, and counts the bytes it adds for the tenant
+    /// under [`BlobConfig::max_added_bytes_per_tenant`]. A blob that would
+    /// take what the tenant has added past that limit, or that is for a
+    /// tenant not counted yet when the store counts its most, is dropped
+    /// with [`PublishError::PastLimit`], unless it is there already. The
+    /// bytes are counted as pending before the file is completed, so that
+    /// two finishes for one tenant at once cannot both pass the limit, and
+    /// they are settled even if the finish panics.
     fn publish_for(
         &mut self,
         tenant: &[u8; 32],
@@ -1557,31 +1638,31 @@ impl FileBlobStore {
         kept: &Written,
     ) -> Result<(), PublishError> {
         let shared = self.shared.clone();
-        let max = shared.config.max_added_bytes_per_tenant.unwrap_or(u64::MAX);
+        let Some(limit) = shared.config.max_added_bytes_per_tenant else {
+            return self.publish(name, content, id, written, kept).map(|_| ());
+        };
         let mut added = shared.added();
-        let counted = added.entry(*tenant).or_default();
-        let taken = counted.bytes.saturating_add(counted.pending);
-        if name.len > max - taken.min(max) {
-            let full = format!(
-                "the tenant has added {} bytes since the store was opened, and may add {max}",
-                counted.bytes
-            );
+        let counted = added.get(tenant);
+        let taken = counted.map_or(0, |counted| counted.bytes.saturating_add(counted.pending));
+        if let Some(why) = past_added(limit, taken, name.len, counted.is_some(), added.len()) {
             drop(added);
             // A blob that is there already adds nothing.
             if shared.in_place(name)? {
                 return self.publish(name, content, id, written, kept).map(|_| ());
             }
-            return Err(PublishError::Full(full));
+            return Err(PublishError::PastLimit(why));
         }
-        counted.pending += name.len;
+        added.entry(*tenant).or_default().pending += name.len;
         drop(added);
+        let mut pending = Pending {
+            shared: &shared,
+            tenant: *tenant,
+            bytes: name.len,
+            added: false,
+        };
         let published = self.publish(name, content, id, written, kept);
-        let mut added = shared.added();
-        let counted = added.entry(*tenant).or_default();
-        counted.pending -= name.len;
-        if let Ok(true) = published {
-            counted.bytes += name.len;
-        }
+        pending.added = matches!(published, Ok(true));
+        drop(pending);
         published.map(|_| ())
     }
 
@@ -1751,6 +1832,10 @@ impl FileBlobStore {
             Err(PublishError::Full(what)) => {
                 first_name();
                 Err(StoreError::Full(what))
+            }
+            Err(PublishError::PastLimit(what)) => {
+                first_name();
+                Err(StoreError::Invalid(what))
             }
             Err(PublishError::Stopped) => Err(stopped()),
             Err(PublishError::Io(e)) => {
@@ -2072,7 +2157,8 @@ impl BlobStore for FileBlobStore {
     /// and the store carries on. Under tenant keying, a blob that would
     /// take what its tenant has added past
     /// [`BlobConfig::max_added_bytes_per_tenant`] is dropped with
-    /// [`StoreError::Full`], unless the store holds it already.
+    /// [`StoreError::Invalid`], unless the store holds it already: the
+    /// count does not come back while the store is open.
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
         if self.shared.failed() {
             return Err(stopped());

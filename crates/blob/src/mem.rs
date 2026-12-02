@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 use zr_core::{BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, Timestamp};
 
-use crate::file::{BlobConfig, MAX_BLOB_BYTES, TenantUse, no_room};
+use crate::file::{BlobConfig, MAX_BLOB_BYTES, TenantUse, no_room, past_added};
 use crate::scope::Namer;
 
 /// A blob being written.
@@ -30,8 +30,10 @@ struct Blobs {
     /// For each tenant with a staged blob, by its key: how many, and their
     /// length added up.
     tenants: HashMap<[u8; 32], (usize, u64)>,
-    /// For each tenant, by its key, the bytes of new blobs it has kept for
-    /// good by `finish`.
+    /// Under a limit on the bytes a tenant adds, for each tenant that has
+    /// added any, by its key, the bytes of new blobs it has kept for good
+    /// by `finish`: for at most
+    /// [`MAX_COUNTED_TENANTS`](crate::file::MAX_COUNTED_TENANTS) tenants.
     added: HashMap<[u8; 32], u64>,
     writes: BTreeMap<u64, Writing>,
     next_id: u64,
@@ -245,16 +247,18 @@ impl BlobStore for MemBlobStore {
         if state.stored.contains_key(&name) {
             return Ok(name);
         }
-        if let Some(key) = tenant {
-            let max = state.config.max_added_bytes_per_tenant.unwrap_or(u64::MAX);
-            let added = state.added.entry(key).or_default();
-            if name.len > max - (*added).min(max) {
-                return Err(StoreError::Full(format!(
-                    "the tenant has added {added} bytes since the store was opened, and may add \
-                     {max}"
-                )));
+        if let Some(key) = tenant
+            && let Some(limit) = state.config.max_added_bytes_per_tenant
+        {
+            let counted = state.added.get(&key).copied();
+            let tenants = state.added.len();
+            let added = counted.unwrap_or(0);
+            if let Some(why) = past_added(limit, added, name.len, counted.is_some(), tenants) {
+                return Err(StoreError::Invalid(why));
             }
-            *added += name.len;
+            if name.len > 0 {
+                state.added.insert(key, added + name.len);
+            }
         }
         state.stored.insert(name, content);
         Ok(name)
