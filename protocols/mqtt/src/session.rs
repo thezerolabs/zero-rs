@@ -33,6 +33,9 @@ const CALLER_BYTES: usize = 16;
 /// One day, in nanoseconds.
 const DAY: Nanos = 24 * 60 * 60 * 1_000_000_000;
 
+/// The most kept sessions that one sweep from a connection's drive ends.
+pub(crate) const SWEEP_MOST: usize = 32;
+
 /// Who a session belongs to: a keyed digest of the principal and tenant the
 /// gateway's checks established for its client, or, where they established
 /// no principal, of the password the client presented.
@@ -122,6 +125,18 @@ struct Shared {
     /// drawn when it is made.
     keys: RandomState,
     table: Mutex<Table>,
+    /// How often the table has been locked, for tests that count it.
+    #[cfg(test)]
+    locks: std::sync::atomic::AtomicUsize,
+}
+
+impl Shared {
+    /// Locks the table. Every lock of it is taken here.
+    fn table(&self) -> MutexGuard<'_, Table> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, Ordering::Relaxed);
+        lock(&self.table)
+    }
 }
 
 #[derive(Default)]
@@ -337,8 +352,16 @@ impl Sessions {
                 limits,
                 keys: RandomState::new(),
                 table: Mutex::new(Table::default()),
+                #[cfg(test)]
+                locks: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// How often the table has been locked since it was made.
+    #[cfg(test)]
+    pub(crate) fn locks(&self) -> usize {
+        self.shared.locks.load(Ordering::Relaxed)
     }
 
     /// The bounds of the table.
@@ -353,7 +376,7 @@ impl Sessions {
 
     /// How many sessions are kept now, held by a connection or not.
     pub fn kept(&self) -> usize {
-        lock(&self.shared.table).kept
+        self.shared.table().kept
     }
 
     /// The bytes the kept sessions are counted as holding, which are
@@ -361,7 +384,7 @@ impl Sessions {
     /// fixed amount, and for each of its subscriptions, the routing key and
     /// a fixed amount.
     pub fn kept_bytes(&self) -> usize {
-        lock(&self.shared.table).bytes
+        self.shared.table().bytes
     }
 
     /// Claims the session of the client that presents `password` and
@@ -401,7 +424,7 @@ impl Sessions {
             Judgement::Accepted(_) => (true, by_password),
         };
         let name = name_of(&caller, client_id);
-        let mut table = lock(&self.shared.table);
+        let mut table = self.shared.table();
         table.expire(limits.max_idle, now);
         let found = table
             .entries
@@ -620,7 +643,7 @@ impl Claim {
     /// Always true when the session is not kept.
     pub(crate) fn subscribed(&self, key: &Bytes, kept: Kept, budget: &Budget) -> bool {
         let limits = &self.shared.limits;
-        let mut table = lock(&self.shared.table);
+        let mut table = self.shared.table();
         let mut state = lock(&self.state);
         if state.holder != self.serial || !state.kept {
             return true;
@@ -655,7 +678,7 @@ impl Claim {
 
     /// Takes a subscription out of the session.
     pub(crate) fn unsubscribed(&self, key: &Bytes) {
-        let mut table = lock(&self.shared.table);
+        let mut table = self.shared.table();
         let mut state = lock(&self.state);
         if state.holder != self.serial || !state.kept {
             return;
@@ -671,7 +694,7 @@ impl Claim {
     /// Ends the session for good: what it missed can no longer be had. The
     /// client is told no session is present when it next connects.
     pub(crate) fn lose(&self) {
-        let mut table = lock(&self.shared.table);
+        let mut table = self.shared.table();
         let Some(entry) = table.entries.get(&self.name) else {
             return;
         };
@@ -690,7 +713,7 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut table = lock(&self.shared.table);
+        let mut table = self.shared.table();
         let Some(entry) = table.entries.get(&self.name) else {
             return;
         };
@@ -737,7 +760,7 @@ mod tests {
         let claimed = sessions.claim(password, judged, b"meter-7", true, &budget, 0);
         let claimed = claimed.expect("room for a session");
         drop(claimed);
-        let table = lock(&sessions.shared.table);
+        let table = sessions.shared.table();
         assert_eq!(table.entries.len(), 1);
         for name in table.entries.keys() {
             assert!(!name.windows(password.len()).any(|w| w == password));

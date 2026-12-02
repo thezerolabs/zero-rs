@@ -1659,3 +1659,139 @@ fn never_succeeds(code: RefusalCode) -> bool {
             | RefusalCode::NotFound
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use zr_gateway::Budget;
+    use zr_gateway::testing::{MemConn, Recorder};
+
+    use super::*;
+    use crate::session::SWEEP_MOST;
+    use crate::{SessionLimits, Sessions};
+
+    /// Settings whose table ends a kept session `max_idle` after its
+    /// connection let go of it.
+    fn idle_for(max_idle: Nanos) -> MqttConfig {
+        MqttConfig {
+            sessions: Sessions::with_limits(SessionLimits {
+                max_idle,
+                ..SessionLimits::default()
+            }),
+            ..MqttConfig::default()
+        }
+    }
+
+    /// Keeps `count` sessions in `sessions`, charged to `budget`, each let
+    /// go of at time zero.
+    fn let_go(sessions: &Sessions, count: usize, budget: &Budget) {
+        for n in 0..count {
+            let id = format!("client-{n}");
+            let judged = Judgement::Accepted(None);
+            let claimed = sessions.claim(b"pw", judged, id.as_bytes(), true, budget, 0);
+            drop(claimed.map(|claimed| claimed.claim).expect("room"));
+        }
+    }
+
+    /// A connection on which nothing arrives, and its carrier.
+    struct Quiet {
+        carrier: MqttCarrier,
+        conn: MemConn,
+        gateway: Recorder,
+        _client: MemConn,
+    }
+
+    impl Quiet {
+        fn new(config: MqttConfig) -> Quiet {
+            let (client, conn) = MemConn::pair_single();
+            Quiet {
+                carrier: MqttCarrier::new(config),
+                conn,
+                gateway: Recorder::default(),
+                _client: client,
+            }
+        }
+
+        fn drive(&mut self, now: Nanos) {
+            self.carrier.drive(&mut self.conn, &mut self.gateway, now);
+            assert!(!self.carrier.is_done());
+        }
+    }
+
+    #[test]
+    fn a_drive_takes_the_table_lock_only_when_a_sweep_is_due() {
+        let config = idle_for(1_000);
+        let sessions = config.sessions.clone();
+        let budget = Budget::new(1 << 20);
+        let_go(&sessions, 1, &budget);
+        let mut quiet = Quiet::new(config);
+        let locks = sessions.locks();
+        for now in [0, 500, 999] {
+            quiet.drive(now);
+        }
+        assert_eq!(sessions.locks(), locks, "no sweep is due");
+        quiet.drive(1_000);
+        assert_eq!(sessions.locks(), locks + 1, "one sweep is due");
+        assert_eq!(sessions.kept(), 0);
+        assert_eq!(budget.used(), 0);
+        let locks = sessions.locks();
+        for now in [1_000, 1_001, 2_000, SECOND] {
+            quiet.drive(now);
+        }
+        assert_eq!(sessions.locks(), locks, "nothing is left to sweep");
+    }
+
+    #[test]
+    fn a_sweep_ends_at_most_its_bound_and_is_due_again_while_more_are() {
+        let config = idle_for(1_000);
+        let sessions = config.sessions.clone();
+        let budget = Budget::new(1 << 20);
+        let_go(&sessions, SWEEP_MOST + 8, &budget);
+        let mut quiet = Quiet::new(config);
+        quiet.drive(1_000);
+        assert_eq!(sessions.kept(), 8);
+        assert!(budget.used() > 0);
+        quiet.drive(1_000);
+        assert_eq!(sessions.kept(), 0);
+        assert_eq!(budget.used(), 0);
+        let locks = sessions.locks();
+        quiet.drive(1_001);
+        assert_eq!(sessions.locks(), locks);
+    }
+
+    #[test]
+    fn a_table_that_sets_no_bound_on_idleness_is_never_swept() {
+        let config = idle_for(0);
+        let sessions = config.sessions.clone();
+        let budget = Budget::new(1 << 20);
+        let_go(&sessions, 1, &budget);
+        let mut quiet = Quiet::new(config);
+        let locks = sessions.locks();
+        for now in [0, 1_000, 9 * SECOND] {
+            quiet.drive(now);
+        }
+        assert_eq!(sessions.locks(), locks);
+        assert_eq!(sessions.kept(), 1);
+    }
+
+    #[test]
+    fn a_session_let_go_of_while_another_waits_is_swept_in_its_turn() {
+        let config = idle_for(1_000);
+        let sessions = config.sessions.clone();
+        let budget = Budget::new(1 << 20);
+        let_go(&sessions, 1, &budget);
+        let judged = Judgement::Accepted(None);
+        let later = sessions.claim(b"pw", judged, b"later", true, &budget, 0);
+        let mut later = later.map(|claimed| claimed.claim).expect("room");
+        later.seen(600);
+        drop(later);
+        let mut quiet = Quiet::new(config);
+        quiet.drive(1_000);
+        assert_eq!(sessions.kept(), 1);
+        let locks = sessions.locks();
+        quiet.drive(1_599);
+        assert_eq!(sessions.locks(), locks, "the next is due at 1,600");
+        quiet.drive(1_600);
+        assert_eq!(sessions.kept(), 0);
+        assert_eq!(budget.used(), 0);
+    }
+}

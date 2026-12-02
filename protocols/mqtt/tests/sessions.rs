@@ -1373,6 +1373,50 @@ fn a_session_no_connection_holds_for_a_day_is_ended() {
     assert_eq!(answer, connack(false));
 }
 
+#[test]
+fn an_idle_session_is_ended_at_the_next_drive_of_any_connection_after_it_falls_due() {
+    let config = MqttConfig {
+        sessions: Sessions::with_limits(SessionLimits {
+            max_idle: 10 * SECOND,
+            ..SessionLimits::default()
+        }),
+        ..MqttConfig::default()
+    };
+    let budget = Budget::new(1 << 20);
+    // A connection that keeps nothing, there all along.
+    let (mut other, answer) = join_at(&config, clean("other"), 0, &budget);
+    assert_eq!(answer, connack(false));
+    // A session with a subscription, let go of at one second.
+    let (mut h, answer) = join_at(&config, keeping("k"), SECOND, &budget);
+    assert_eq!(answer, connack(false));
+    h.send(&subscribe(1, &[("t/room", 1)]));
+    let request = h.gateway.take()[0].request;
+    h.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(h.packets(), [suback(1, &[1])]);
+    cut_off(&mut h);
+    drop(h);
+    let held = config.sessions.kept_bytes();
+    assert!(held > 0);
+    let used = budget.used();
+    assert!(used >= held);
+    // Not due yet: a drive of the other connection leaves it.
+    other.now = 11 * SECOND - 1;
+    other.drive();
+    assert_eq!(config.sessions.kept(), 1);
+    assert_eq!(budget.used(), used);
+    // Due: the next drive of any connection ends it, with no CONNECT, and
+    // gives back what it held.
+    other.now = 11 * SECOND;
+    other.drive();
+    assert_eq!(config.sessions.kept(), 0);
+    assert_eq!(config.sessions.kept_bytes(), 0);
+    assert_eq!(budget.used(), used - held);
+    assert!(still_open(&mut other));
+    // The client that comes back finds none.
+    let (_h, answer) = join_at(&config, keeping("k"), 11 * SECOND, &budget);
+    assert_eq!(answer, connack(false));
+}
+
 // No gaps.
 
 #[test]
