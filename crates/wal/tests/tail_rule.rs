@@ -190,11 +190,21 @@ struct Store {
 struct Truth {
     /// The frames of the log as it was written, in order.
     log: Vec<u32>,
+    /// Where each of them was written: the segment and the unit.
+    places: Vec<(u64, u32)>,
     /// How many of them the store has answered for.
     answered: usize,
     /// A cut that keeps this many batches has begun and is not durable.
     cut: Option<usize>,
     damaged: bool,
+}
+
+impl Truth {
+    /// Keeps the first `n` frames of the log.
+    fn keep(&mut self, n: usize) {
+        self.log.truncate(n);
+        self.places.truncate(n);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -305,7 +315,8 @@ fn tell(event: &Event) -> String {
 
 #[derive(Clone, Copy)]
 enum Begun {
-    Append(u32),
+    /// The frame, and where it goes: the segment and the unit.
+    Append(u32, u64, u32),
     Cut(usize),
 }
 
@@ -826,7 +837,7 @@ impl Run {
         Plan {
             ios,
             store: s,
-            begun: Begun::Append(id),
+            begun: Begun::Append(id, seq, frame_at),
             after,
         }
     }
@@ -917,7 +928,10 @@ impl Run {
     fn part(&self, w: &World, plan: &Plan, done: usize) -> World {
         let mut next = w.clone();
         match plan.begun {
-            Begun::Append(id) => next.truth.log.push(id),
+            Begun::Append(id, seq, at) => {
+                next.truth.log.push(id);
+                next.truth.places.push((seq, at));
+            }
             Begun::Cut(keep) => next.truth.cut = Some(keep),
         }
         for io in &plan.ios[..done] {
@@ -926,9 +940,9 @@ impl Run {
         if done > plan.after {
             let truth = &mut next.truth;
             match plan.begun {
-                Begun::Append(_) => truth.answered = truth.log.len(),
+                Begun::Append(..) => truth.answered = truth.log.len(),
                 Begun::Cut(keep) => {
-                    truth.log.truncate(keep);
+                    truth.keep(keep);
                     truth.answered = truth.answered.min(keep);
                     truth.cut = None;
                 }
@@ -1022,8 +1036,36 @@ impl Run {
                         Some(next) => next.first - 1,
                         None => classed.last.unwrap_or(kept.first),
                     };
+                    let from = held - 1;
                     while truth.log.get(held).is_some_and(|id| first_of(*id) <= upto) {
                         held += 1;
+                    }
+                    // It lies where the first of them was written. Its
+                    // units, if it says how many, hold those of them
+                    // written in its segment, and none of the next batch
+                    // kept; they may hold more, which nothing kept uses.
+                    let (seq, at) = truth.places[from];
+                    let units: u32 = (from..held)
+                        .filter(|k| truth.places[*k].0 == seq)
+                        .map(|k| self.book.frames[truth.log[k] as usize].units)
+                        .sum();
+                    let next_at = classed
+                        .batches
+                        .get(i + 1)
+                        .filter(|next| next.seg == kept.seg)
+                        .map(|next| next.at);
+                    let placed = w.files[kept.seg].seq == seq && kept.at == at;
+                    let holds = kept.units == 0
+                        || (kept.units >= units
+                            && next_at.is_none_or(|next| kept.at + kept.units <= next));
+                    if !placed || !holds {
+                        self.fail(
+                            w,
+                            &format!(
+                                "kept without a header where it does not lie: {kept:?}; it was \
+                                 written at unit {at} of segment {seq}, in {units} units"
+                            ),
+                        );
                     }
                 }
             }
@@ -1309,7 +1351,7 @@ impl Run {
             self.step(&mut up, io, &Fate::Whole);
         }
         up.store = store;
-        up.truth.log.truncate(held);
+        up.truth.keep(held);
         up.truth.answered = held;
         up.truth.cut = None;
         self.trace.push(Event::Start);
@@ -1455,7 +1497,7 @@ impl Run {
                     self.step(&mut torn, io, &Fate::Whole);
                 }
                 torn.store = store;
-                torn.truth.log.truncate(held);
+                torn.truth.keep(held);
                 torn.truth.answered = held;
                 torn.truth.cut = None;
                 self.trace.push(Event::Start);
