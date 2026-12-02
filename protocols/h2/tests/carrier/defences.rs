@@ -193,53 +193,57 @@ fn a_client_that_keeps_to_the_limit_in_every_stretch_of_the_window_is_never_clos
 }
 
 #[test]
-fn resets_of_responses_that_the_client_does_not_take_do_not_count() {
+fn resets_of_output_that_the_client_does_not_take_count_with_its_own() {
     // The client allows no data on its streams, and does not change its
-    // mind.
+    // mind. Its connection's share of the server's budget has room for one
+    // of these responses and not for two.
+    let server = Budget::new(1 << 20);
     let mut s = Session::open_with(
         H2Config {
-            max_resets: 2,
+            max_resets: 3,
             max_pending_output: 1_000,
+            stream_timeout: 10 * SECOND,
             ..H2Config::default()
         },
         Script::new(Answer::Hold),
         &[(setting::INITIAL_WINDOW_SIZE, 0)],
     );
-    // Responses that wait for room until their time is up.
-    for n in 0..5 {
-        s.get(1 + 2 * n, "/");
-        s.reply(vec![respond(u64::from(1 + 2 * n))]);
-        assert_eq!(s.exchange(1 + 2 * n).status(), 200);
-    }
-    s.advance(30 * SECOND);
-    for n in 0..5 {
-        s.expect_reset(1 + 2 * n, code::CANCEL);
-    }
-    // Streamed output that outgrows what may wait for the client.
-    for n in 5..10 {
-        s.get(1 + 2 * n, "/");
-        s.reply(vec![
-            HttpOut::Head {
-                stream: u64::from(1 + 2 * n),
-                response: HttpResponse::new(200),
-            },
-            HttpOut::Data {
-                stream: u64::from(1 + 2 * n),
-                data: Bytes::from(vec![b'#'; 2_000]),
-            },
-        ]);
-        assert_eq!(s.exchange(1 + 2 * n).reset, Some(code::CANCEL));
-    }
+    s.gateway.budget = server.share(3_000);
+    // A response that waits for room, and fills the share.
+    s.get(1, "/");
+    s.reply(vec![respond_with(1, 2_000)]);
+    let got = s.exchange(1);
+    assert_eq!((got.status(), got.reset), (200, None));
+    // One that finds the share full: the first of three resets.
+    s.get(3, "/");
+    s.reply(vec![respond_with(3, 2_000)]);
+    assert_eq!(s.exchange(3).reset, Some(code::CANCEL));
+    // Streamed output that outgrows what may wait for the client: the
+    // second.
+    s.get(5, "/");
+    s.reply(vec![
+        HttpOut::Head {
+            stream: 5,
+            response: HttpResponse::new(200),
+        },
+        HttpOut::Data {
+            stream: 5,
+            data: Bytes::from(vec![b'#'; 2_000]),
+        },
+    ]);
+    assert_eq!(s.exchange(5).reset, Some(code::CANCEL));
     s.expect_alive();
-    // What is left to the client is what the limit says.
-    for n in 10..12 {
-        s.get(1 + 2 * n, "/");
-        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
-    }
+    // The response that waited, when its time is up: the third. All three
+    // lie within the time over which resets are counted.
+    s.advance(10 * SECOND);
+    s.expect_reset(1, code::CANCEL);
     s.expect_alive();
-    s.get(25, "/");
-    s.send(&wire::rst_stream(25, code::CANCEL));
-    s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    // A reset of the client's own is then one more than the limit allows:
+    // the four are counted together.
+    s.get(7, "/");
+    s.send(&wire::rst_stream(7, code::CANCEL));
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
 }
 
 #[test]

@@ -105,8 +105,9 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
         // The client has left too little room for the response for too
         // long: on the stream, or on the connection for all that wait for
-        // it.
-        self.reset_stream(id, error::CANCEL, gateway);
+        // it. It asked for the response and had it dropped by not taking
+        // it, so the reset counts as one of its own does (DX11861).
+        self.reset_for_client(id, error::CANCEL, gateway);
     }
 
     /// Starts the wait for the client on a stream afresh, or ends the wait

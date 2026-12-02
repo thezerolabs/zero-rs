@@ -610,8 +610,8 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
     }
 
-    /// Resets a stream that is open, for a reason that is the handler's, the
-    /// clock's or the server's: nothing the client sent set it off. The
+    /// Resets a stream that is open, for a reason that is the handler's or
+    /// the server's: nothing the client did or left undone set it off. The
     /// reset does not count against the limit on resets.
     fn reset_stream(&mut self, id: u32, code: u32, gateway: &mut dyn Dispatch) {
         if self.streams.contains_key(&id) {
@@ -620,12 +620,16 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
     }
 
-    /// Resets a stream that is open because of a frame the client sent that
-    /// broke no rule and still leaves the carrier nothing else to do: the
-    /// end of a tunnel that the handler has not answered, or bytes for such
-    /// a tunnel that there is no room to keep. The client had the exchange
-    /// dropped, as surely as with a reset of its own, so the reset counts
-    /// against the limit on resets (DX11859).
+    /// Resets a stream that is open because of something the client did
+    /// that broke no rule and still leaves the carrier nothing else to do.
+    /// It sent a frame: the end of a tunnel that the handler has not
+    /// answered, or bytes for such a tunnel that there is no room to keep
+    /// (DX11859). Or it left output lying that it had asked for: a response
+    /// it did not take in time, streamed output past what may wait on a
+    /// stream, or output past the connection's own share of the server's
+    /// budget (DX11861, DX11862). The client had the exchange dropped, as
+    /// surely as with a reset of its own, so the reset counts against the
+    /// limit on resets.
     fn reset_for_client(&mut self, id: u32, code: u32, gateway: &mut dyn Dispatch) {
         if self.count_reset(gateway) {
             self.reset_stream(id, code, gateway);

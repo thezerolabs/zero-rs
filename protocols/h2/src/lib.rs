@@ -148,15 +148,24 @@
 //!   Each is still checked in its place: one that would take a stream
 //!   window past the largest there is ends the connection, whatever follows
 //!   it in the frame.
-//! * A reset counts against [`H2Config::max_resets`] when a frame of the
-//!   client's sets it off: the client's own reset of an open stream, a reset
-//!   that answers its mistake, and the reset of an extended `CONNECT` that
-//!   the handler has not answered, whether the client ended it or sent bytes
-//!   ahead of the answer that there was no room to keep. Resets the carrier
-//!   makes for other reasons do not count: a handler's `HttpOut::Reset`, a
-//!   response that the client did not take in time or that outgrew what may
-//!   wait for it or the room in the server's budget, and the reset after a
-//!   complete response to a request that is still arriving.
+//! * A reset counts against [`H2Config::max_resets`] when the client brings
+//!   it on. By a frame it sends: the client's own reset of an open stream, a
+//!   reset that answers its mistake, and the reset of an extended `CONNECT`
+//!   that the handler has not answered, whether the client ended it or sent
+//!   bytes ahead of the answer that there was no room to keep. And by
+//!   leaving what it asked for: a response that it did not take in time,
+//!   streamed output that outgrew what may wait for it, and output that the
+//!   connection's own share of the server's budget had no room for. Resets
+//!   the carrier makes for other reasons do not count: a handler's
+//!   `HttpOut::Reset`, output that found the server's budget full while its
+//!   connection kept to its share, and the reset after a complete response
+//!   to a request that is still arriving.
+//! * Which budget was full, the carrier reads from the one that
+//!   [`Dispatch`](zr_gateway::Dispatch) gives it: it takes that one for its
+//!   connection's share, as a server gives it. Where one budget is given to
+//!   the carriers of many connections with no share for each, output that
+//!   finds it full is counted against the client it was for, whoever filled
+//!   it.
 //! * Resets and SETTINGS frames are each counted over the
 //!   [`H2Config::reset_window`] that ends at the one being counted, so there
 //!   is no edge at which a count starts again. The count is kept in eight

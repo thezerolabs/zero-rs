@@ -44,17 +44,27 @@ pub struct H2Config {
     pub max_pending_output: usize,
     /// How many streams may be reset within [`H2Config::reset_window`]
     /// before the connection is closed with ENHANCE_YOUR_CALM. Counted are
-    /// the resets that a frame of the client's sets off: its own reset of a
-    /// stream that is open, the reset of a stream because the client broke
-    /// a rule or went over a limit, and the reset of an extended CONNECT
-    /// that the handler has not answered, when the client ends it or sends
-    /// bytes ahead of the answer that there is no room to keep. Not counted
-    /// are the resets a handler asks for, the reset of a response that the
-    /// client did not take in time or that outgrew
-    /// [`H2Config::max_pending_output`] or the room in the server's budget,
-    /// and the reset that follows a complete response to a request still
-    /// arriving (DX11859). This is the defence against the rapid reset
-    /// attack.
+    /// the resets that the client brings on. By a frame it sends: its own
+    /// reset of a stream that is open, the reset of a stream because the
+    /// client broke a rule or went over a limit, and the reset of an
+    /// extended CONNECT that the handler has not answered, when the client
+    /// ends it or sends bytes ahead of the answer that there is no room to
+    /// keep (DX11859). And by leaving what it asked for: the reset of a
+    /// response that it did not take in time, of streamed output that
+    /// outgrew [`H2Config::max_pending_output`], and of output that the
+    /// connection's own share of the server's budget had no room for
+    /// (DX11861, DX11862). Not counted are the resets a handler asks for,
+    /// the reset of output that found the server's budget full while its
+    /// connection kept to its share, and the reset that follows a complete
+    /// response to a request still arriving. This is the defence against
+    /// the rapid reset attack.
+    ///
+    /// A client that is only slow is counted with the rest. No more
+    /// responses than [`H2Config::max_concurrent_streams`] can run out of
+    /// time within one [`H2Config::stream_timeout`], so slowness alone does
+    /// not reach a limit that is well above that number, as the default
+    /// is. With a limit near it or below, a client that leaves that many
+    /// responses lying loses the connection.
     ///
     /// The same number is the most SETTINGS frames a client may send within
     /// that length of time, acknowledgements that answer nothing among

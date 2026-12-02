@@ -3,7 +3,7 @@
 //! (RFC 9113 sections 6.9 and 8.1).
 
 use bytes::Bytes;
-use zr_gateway::{Connection, Dispatch, Pace, StreamId};
+use zr_gateway::{Budget, Connection, Dispatch, Pace, StreamId};
 use zr_http::{Headers, HttpHandler, HttpOut, HttpResponse};
 
 use super::{Closed, H2Carrier, OUT_HIGH_WATER, PendingHead, Recv, Sending, Turn};
@@ -44,6 +44,18 @@ fn final_status(status: u16) -> u16 {
     } else {
         500
     }
+}
+
+/// Whether `budget` has no room of its own for `more` bytes, whatever a
+/// budget it is a share of has. A carrier is given its connection's share
+/// of the server's budget, and what is charged to a share is what its own
+/// connection holds: where this is true, the connection is over its share
+/// by what it holds itself, and where a charge was refused and this is
+/// false, the room was short in the server's budget as a whole (DX11862).
+fn full_by_itself(budget: &Budget, more: usize) -> bool {
+    budget
+        .limit()
+        .is_some_and(|limit| budget.used().saturating_add(more) > limit)
 }
 
 /// A number as the text of a field value.
@@ -491,6 +503,11 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// than the server's budget has room for, is reset, and a client that
     /// leaves too many acknowledgements unread loses the connection. Returns
     /// true if that put anything in the output.
+    ///
+    /// The resets count against the limit on resets where it is the client
+    /// that left the output waiting: always for output past what may wait
+    /// on a stream, and for want of room when the room that is short is the
+    /// connection's own (DX11861, DX11862).
     pub(super) fn enforce_output_limits(&mut self, gateway: &mut dyn Dispatch) -> bool {
         let before = self.out.len();
         while let Some(id) = self.over.pop() {
@@ -500,7 +517,7 @@ impl<H: HttpHandler> H2Carrier<H> {
                 .get(&id)
                 .is_some_and(|stream| stream.queued > limit)
             {
-                self.reset_stream(id, error::CANCEL, gateway);
+                self.reset_for_client(id, error::CANCEL, gateway);
             }
         }
         while let Some(id) = self.uncharged.pop() {
@@ -509,7 +526,15 @@ impl<H: HttpHandler> H2Carrier<H> {
             };
             let holds = stream.holds();
             if !stream.charge.hold(gateway.budget(), holds) {
-                self.reset_stream(id, error::CANCEL, gateway);
+                // The charge is as it was. What it would have grown by is
+                // more than the budget the carrier was given has left of
+                // its own, or else a budget above that one was full.
+                let more = holds.saturating_sub(stream.charge.bytes());
+                if full_by_itself(gateway.budget(), more) {
+                    self.reset_for_client(id, error::CANCEL, gateway);
+                } else {
+                    self.reset_stream(id, error::CANCEL, gateway);
+                }
             }
         }
         if self.ping_acks > self.config.max_queued_ping_acks
