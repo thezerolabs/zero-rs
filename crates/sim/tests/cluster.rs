@@ -757,3 +757,79 @@ fn the_cluster_check_catches_a_stale_read_from_a_deposed_primary() {
     let failure = world.check().expect_err("a stale read is caught");
     assert!(failure.breaks(ClusterRule::Linearizable), "{failure}");
 }
+
+/// A calm group of `replicas` in which some of the backups, as many as the
+/// seed says and never more than the group can lose, hear each other and
+/// no one else for several election timeouts while the primary and the
+/// rest go on, and then hear everyone again. The primary kept a quorum
+/// throughout: it is still the primary of its view at the end, and no
+/// replica that was cut off ever raised its view. Every other seed reads
+/// under leases.
+fn cut_off_and_healed(seed: u64, replicas: u16) {
+    let n = replicas as usize;
+    let mut world = if seed % 2 == 0 {
+        calm(seed, replicas)
+    } else {
+        calm_under_leases(seed, replicas, 0)
+    };
+    let p = world.primary().expect("a settled group has a primary");
+    let view = world.replica(p).map(|r| r.view());
+    commit_writes(&mut world, p, 3);
+    let f = (n - 1) / 2;
+    let apart: Vec<usize> = (0..1 + (seed as usize / 2) % f)
+        .map(|k| (p + 1 + k) % n)
+        .collect();
+    let raised: Vec<u64> = apart
+        .iter()
+        .map(|&a| world.counters(a).view_changes)
+        .collect();
+    let sever = |world: &mut ClusterWorld, cut: bool| {
+        for &a in &apart {
+            for r in (0..n).filter(|r| !apart.contains(r)) {
+                world.cut(a, r, cut);
+                world.cut(r, a, cut);
+            }
+        }
+    };
+    sever(&mut world, true);
+    for _ in 0..3 + seed % 5 {
+        commit_writes(&mut world, p, 2);
+        world.advance(200 * MS);
+    }
+    sever(&mut world, false);
+    for _ in 0..4 {
+        world.advance(200 * MS);
+        assert_eq!(
+            (world.primary(), world.replica(p).map(|r| r.view())),
+            (Some(p), view),
+            "seed {seed}: the primary that kept its quorum was deposed by {apart:?}\n{}",
+            world.tail(60)
+        );
+        commit_writes(&mut world, p, 2);
+    }
+    settle(&mut world);
+    assert_eq!(
+        (world.primary(), world.replica(p).map(|r| r.view())),
+        (Some(p), view),
+        "seed {seed}: the primary that kept its quorum was deposed by {apart:?}\n{}",
+        world.tail(60)
+    );
+    for (&a, &before) in apart.iter().zip(&raised) {
+        assert_eq!(
+            world.counters(a).view_changes,
+            before,
+            "seed {seed}: replica {a} raised its view"
+        );
+    }
+    rules_kept(&mut world);
+}
+
+#[test]
+fn backups_of_a_cluster_cut_off_and_healed_never_depose_a_primary_that_kept_its_quorum() {
+    each(soak_seeds(33_000_000, SEEDS_OF_THREE), |seed| {
+        cut_off_and_healed(seed, 3)
+    });
+    each(soak_seeds(35_000_000, SEEDS_OF_FIVE), |seed| {
+        cut_off_and_healed(seed, 5)
+    });
+}
