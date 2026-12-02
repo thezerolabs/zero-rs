@@ -1,6 +1,7 @@
 //! The table of commands a partition remembers having decided.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 
 use zr_core::{IdemKey, Lsn, hash64};
 
@@ -29,6 +30,27 @@ impl Entry {
     }
 }
 
+/// An entry whose place is held by an older entry with another routing key.
+struct Waiting {
+    entry: Entry,
+    /// Its idempotency key, which with its routing key is what it is found
+    /// by.
+    idem: IdemKey,
+    /// The entries waiting at the same place inserted just before and just
+    /// after it.
+    older: Option<u64>,
+    newer: Option<u64>,
+    /// The next older entry waiting at any place that is found by the same
+    /// hash.
+    same_hash: Option<u64>,
+}
+
+/// The oldest and the newest of the entries waiting at one place.
+struct Line {
+    oldest: u64,
+    newest: u64,
+}
+
 /// Idempotency keys and the replies that go with them, oldest forgotten
 /// first once the table is over its limits.
 ///
@@ -38,26 +60,40 @@ impl Entry {
 /// every lookup, so a repeat of one never gets the other's reply.
 ///
 /// An entry is filed under its idempotency key and the hash of its routing
-/// key. The first routing key at a place takes it in `map`; others with the
-/// same hash under the same idempotency key, which only a client that builds
-/// them can send, wait in `shared` under the same place. So an entry costs
-/// what it did when only the first was remembered, and a lookup looks past
-/// `map` only when the place holds another routing key.
+/// key. The oldest entry at a place holds it in `map`. Others with the same
+/// hash under the same idempotency key, which only a client that builds them
+/// can send, wait in `waiting`, each in the line of its place, oldest first,
+/// so that the oldest takes the place when the one holding it goes. They are
+/// found through `names`, by a hash of the idempotency key and the routing
+/// key made with the seeded hasher of `map`, which no client can aim; a
+/// lookup there compares the waiting entry's own routing key, so `names`
+/// holds no copy of one. Each operation is then O(1) expected, however many
+/// wait at one place. An entry at a place of its own costs what it did when
+/// only the first routing key at a place was remembered, and a lookup looks
+/// past `map` only while some entry waits.
 ///
 /// The table is rebuilt from the log on replay, in the same order, so a
-/// restart remembers what the running partition remembered.
+/// restart remembers what the running partition remembered. Since the oldest
+/// entry at a place always holds it, the entries listed oldest first and
+/// inserted again make the same table.
 ///
 /// The queue of the oldest knows each entry by the insert that made it, not
 /// by its position in the log: a snapshot may hold one command twice at the
 /// same position, and then only the later insert is the entry (D479).
 pub(crate) struct IdemTable {
+    /// The oldest entry at each place. Made in `new` and never replaced, so
+    /// the seed of its hasher, which `names` is hashed by, holds for the
+    /// table's life.
     map: HashMap<Scoped, Entry>,
-    /// The entries whose place in `map` is held by another routing key with
-    /// the same hash, oldest insert first. A place is here only while it is
-    /// held in `map`.
-    shared: HashMap<Scoped, Vec<Entry>>,
-    /// How many entries `shared` holds.
-    sharing: usize,
+    /// The entries waiting behind the one holding their place, by the insert
+    /// that made them.
+    waiting: HashMap<u64, Waiting>,
+    /// The line of entries waiting at each place where any wait.
+    lines: HashMap<Scoped, Line>,
+    /// The newest waiting entry found by each hash of an idempotency key and
+    /// a routing key. The others with the same hash follow it by
+    /// `same_hash`.
+    names: HashMap<u64, u64>,
     order: VecDeque<(u64, Scoped)>,
     /// The number of inserts so far, which numbers the next.
     inserts: u64,
@@ -88,8 +124,9 @@ impl IdemTable {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> IdemTable {
         IdemTable {
             map: HashMap::new(),
-            shared: HashMap::new(),
-            sharing: 0,
+            waiting: HashMap::new(),
+            lines: HashMap::new(),
+            names: HashMap::new(),
             order: VecDeque::new(),
             inserts: 0,
             bytes: 0,
@@ -139,22 +176,49 @@ impl IdemTable {
     /// routing key, counted in entries it has room for.
     #[cfg(test)]
     fn room_for_shared_places(&self) -> usize {
-        self.shared.capacity() + self.shared.values().map(Vec::capacity).sum::<usize>()
+        self.waiting.capacity() + self.lines.capacity() + self.names.capacity()
+    }
+
+    /// The hash that the entry waiting for the command sent with idempotency
+    /// key `key` and routing key `routing` is found by in `names`.
+    fn name(&self, key: IdemKey, routing: &[u8]) -> u64 {
+        #[cfg(not(test))]
+        let names_hash = std::convert::identity::<u64>;
+        #[cfg(test)]
+        let names_hash = self.names_hash;
+        names_hash(self.map.hasher().hash_one((key, routing)))
     }
 
     /// The command sent with idempotency key `key` and routing key
     /// `routing`, if it is remembered.
     pub(crate) fn get(&self, key: IdemKey, routing: &[u8]) -> Option<&Entry> {
-        let k = self.place(key, routing);
-        let held = self.map.get(&k)?;
+        let held = self.map.get(&self.place(key, routing))?;
         if same(&held.key, routing) {
             return Some(held);
         }
-        self.shared.get(&k)?.iter().find(|e| same(&e.key, routing))
+        let seq = self.waiting_for(key, routing)?;
+        self.waiting.get(&seq).map(|w| &w.entry)
+    }
+
+    /// The insert that made the entry waiting for the command sent with
+    /// idempotency key `key` and routing key `routing`, if one waits.
+    fn waiting_for(&self, key: IdemKey, routing: &[u8]) -> Option<u64> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let mut next = self.names.get(&self.name(key, routing)).copied();
+        while let Some(seq) = next {
+            let w = self.waiting.get(&seq)?;
+            if w.idem == key && same(&w.entry.key, routing) {
+                return Some(seq);
+            }
+            next = w.same_hash;
+        }
+        None
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.map.len() + self.sharing
+        self.map.len() + self.waiting.len()
     }
 
     /// Remembers the command sent with idempotency key `key` and routing key
@@ -168,10 +232,8 @@ impl IdemTable {
             // A command that can never fit is not remembered, and nothing
             // else is forgotten to make room for it. An older reply for the
             // same command would be stale, so it goes.
-            if let Some(seq) = self.get(key, routing).map(|e| e.seq)
-                && let Some(old) = self.take(seq, k)
-            {
-                self.bytes -= old.size();
+            if let Some(seq) = self.get(key, routing).map(|e| e.seq) {
+                self.take(seq, k);
             }
             return;
         }
@@ -184,26 +246,33 @@ impl IdemTable {
             seq,
         };
         self.bytes += entry.size();
-        let old = match self.map.get_mut(&k) {
-            None => self.map.insert(k, entry),
-            Some(held) if same(&held.key, routing) => Some(std::mem::replace(held, entry)),
-            Some(_) => {
-                // Another routing key with the same hash holds the place.
-                let others = self.shared.entry(k).or_default();
-                let old = match others.iter().position(|e| same(&e.key, routing)) {
-                    Some(at) => Some(others.remove(at)),
-                    None => {
-                        self.sharing += 1;
-                        None
-                    }
-                };
-                // The newest insert goes last, so the oldest is first.
-                others.push(entry);
-                old
+        match self.map.get_mut(&k) {
+            None => {
+                self.map.insert(k, entry);
             }
-        };
-        if let Some(old) = old {
-            self.bytes -= old.size();
+            Some(held) => {
+                let mine = same(&held.key, routing);
+                let held_seq = held.seq;
+                if mine && (self.lines.is_empty() || !self.lines.contains_key(&k)) {
+                    // The command holds its place alone.
+                    let old = std::mem::replace(held, entry);
+                    self.bytes -= old.size();
+                } else {
+                    // Another routing key with the same hash holds the place,
+                    // or this one does with others waiting behind it. The
+                    // command's older entry goes, and the new one, the newest
+                    // at the place, waits behind the oldest.
+                    let old = if mine {
+                        Some(held_seq)
+                    } else {
+                        self.waiting_for(key, routing)
+                    };
+                    if let Some(old) = old {
+                        self.take(old, k);
+                    }
+                    self.push_waiting(k, key, entry);
+                }
+            }
         }
         self.order.push_back((seq, k));
         while self.len() > self.max_entries || self.bytes > self.max_bytes {
@@ -212,62 +281,166 @@ impl IdemTable {
             };
             // An entry in the queue may be for a key that has since been
             // recorded again; only the current one counts.
-            if let Some(e) = self.take(seq, k) {
-                self.bytes -= e.size();
-            }
+            self.take(seq, k);
         }
         if self.order.len() > 2 * self.max_entries + 64 {
-            let (map, shared) = (&self.map, &self.shared);
+            let (map, waiting) = (&self.map, &self.waiting);
             self.order
-                .retain(|&(seq, k)| Self::find(map, shared, seq, k).is_some());
+                .retain(|&(seq, k)| Self::find(map, waiting, seq, k).is_some());
         }
+    }
+
+    /// Puts `entry`, of idempotency key `key`, last in the line of those
+    /// waiting at place `k`, which an older entry holds.
+    fn push_waiting(&mut self, k: Scoped, key: IdemKey, entry: Entry) {
+        let seq = entry.seq;
+        let older = match self.lines.get_mut(&k) {
+            Some(line) => {
+                let older = line.newest;
+                line.newest = seq;
+                if let Some(w) = self.waiting.get_mut(&older) {
+                    w.newer = Some(seq);
+                }
+                Some(older)
+            }
+            None => {
+                self.lines.insert(
+                    k,
+                    Line {
+                        oldest: seq,
+                        newest: seq,
+                    },
+                );
+                None
+            }
+        };
+        let name = self.name(key, &entry.key);
+        let same_hash = self.names.insert(name, seq);
+        self.waiting.insert(
+            seq,
+            Waiting {
+                entry,
+                idem: key,
+                older,
+                newer: None,
+                same_hash,
+            },
+        );
     }
 
     /// The entries, oldest first, with their idempotency keys.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (IdemKey, &Entry)> {
         self.order
             .iter()
-            .filter_map(|&(seq, k)| Self::find(&self.map, &self.shared, seq, k).map(|e| (k.0, e)))
+            .filter_map(|&(seq, k)| Self::find(&self.map, &self.waiting, seq, k).map(|e| (k.0, e)))
     }
 
     /// The entry that insert `seq` made at place `k`, if it is still held.
     fn find<'a>(
         map: &'a HashMap<Scoped, Entry>,
-        shared: &'a HashMap<Scoped, Vec<Entry>>,
+        waiting: &'a HashMap<u64, Waiting>,
         seq: u64,
         k: Scoped,
     ) -> Option<&'a Entry> {
         match map.get(&k) {
             Some(held) if held.seq == seq => Some(held),
-            Some(_) => shared.get(&k)?.iter().find(|e| e.seq == seq),
-            None => None,
+            Some(_) if !waiting.is_empty() => waiting.get(&seq).map(|w| &w.entry),
+            _ => None,
         }
     }
 
-    /// Removes and returns the entry that insert `seq` made at place `k`, if
-    /// it is still held. When it held the place in `map`, the oldest of the
-    /// others waiting there takes the place.
-    fn take(&mut self, seq: u64, k: Scoped) -> Option<Entry> {
-        let held = self.map.get_mut(&k)?;
+    /// Forgets the entry that insert `seq` made at place `k`, if it is still
+    /// held. When it held the place, the oldest of those waiting there takes
+    /// it.
+    fn take(&mut self, seq: u64, k: Scoped) {
+        let Some(held) = self.map.get(&k) else {
+            return;
+        };
         if held.seq == seq {
-            let Some(others) = self.shared.get_mut(&k) else {
-                return self.map.remove(&k);
+            let gone = match self.oldest_waiting(k) {
+                Some(next) => self.map.insert(k, next),
+                None => self.map.remove(&k),
             };
-            let next = others.remove(0);
-            if others.is_empty() {
-                self.shared.remove(&k);
+            if let Some(gone) = gone {
+                self.bytes -= gone.size();
             }
-            self.sharing -= 1;
-            return Some(std::mem::replace(held, next));
+        } else if let Some(gone) = self.unlink(seq, k) {
+            self.bytes -= gone.entry.size();
         }
-        let others = self.shared.get_mut(&k)?;
-        let at = others.iter().position(|e| e.seq == seq)?;
-        let gone = others.remove(at);
-        if others.is_empty() {
-            self.shared.remove(&k);
+    }
+
+    /// Takes the oldest entry waiting at place `k` out of its line, if one
+    /// waits there.
+    fn oldest_waiting(&mut self, k: Scoped) -> Option<Entry> {
+        if self.lines.is_empty() {
+            return None;
         }
-        self.sharing -= 1;
-        Some(gone)
+        let oldest = self.lines.get(&k)?.oldest;
+        self.unlink(oldest, k).map(|w| w.entry)
+    }
+
+    /// Takes the entry that insert `seq` made out of the line at place `k`
+    /// and out of `names`, if it waits. Each step touches only its
+    /// neighbours, so it costs the same wherever in the line it is.
+    fn unlink(&mut self, seq: u64, k: Scoped) -> Option<Waiting> {
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let w = self.waiting.remove(&seq)?;
+        if let Some(o) = w.older
+            && let Some(older) = self.waiting.get_mut(&o)
+        {
+            older.newer = w.newer;
+        }
+        if let Some(n) = w.newer
+            && let Some(newer) = self.waiting.get_mut(&n)
+        {
+            newer.older = w.older;
+        }
+        match (w.older, w.newer) {
+            (None, None) => {
+                self.lines.remove(&k);
+            }
+            (None, Some(n)) => {
+                if let Some(line) = self.lines.get_mut(&k) {
+                    line.oldest = n;
+                }
+            }
+            (Some(o), None) => {
+                if let Some(line) = self.lines.get_mut(&k) {
+                    line.newest = o;
+                }
+            }
+            (Some(_), Some(_)) => {}
+        }
+        // Out of the chain of those found by the same hash: it is first
+        // there unless names whose hashes meet followed it.
+        let name = self.name(w.idem, &w.entry.key);
+        match self.names.get(&name).copied() {
+            Some(first) if first == seq => match w.same_hash {
+                Some(next) => {
+                    self.names.insert(name, next);
+                }
+                None => {
+                    self.names.remove(&name);
+                }
+            },
+            Some(first) => {
+                let mut at = first;
+                while let Some(before) = self.waiting.get_mut(&at) {
+                    match before.same_hash {
+                        Some(next) if next == seq => {
+                            before.same_hash = w.same_hash;
+                            break;
+                        }
+                        Some(next) => at = next,
+                        None => break,
+                    }
+                }
+            }
+            None => {}
+        }
+        Some(w)
     }
 }
 
@@ -505,6 +678,15 @@ mod tests {
         let per_entry = size_of::<(Scoped, Entry)>() + size_of::<(u64, Scoped)>();
         if cfg!(target_pointer_width = "64") {
             assert_eq!(per_entry, 128);
+        }
+        // An entry waiting behind another holds, besides its routing key and
+        // reply, its element of `waiting`, of `names` and of the queue of the
+        // oldest, and no copy of its routing key; a place where any wait
+        // holds its line besides.
+        let per_waiting =
+            size_of::<(u64, Waiting)>() + size_of::<(u64, u64)>() + size_of::<(u64, Scoped)>();
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!((per_waiting, size_of::<(Scoped, Line)>()), (192, 48));
         }
         // And nothing besides: of commands at places of their own, none takes
         // room meant for places held by more than one routing key, nor
