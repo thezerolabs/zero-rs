@@ -1576,10 +1576,28 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.record.clear();
         let mut writer =
             RecordWriter::begin(&mut self.record, self.now, idem, timer, key, &self.reply);
+        // A fact's encoder is to append. One that took away bytes the record
+        // held before the fact took the four just before it, which are kept
+        // for its length, and left them out or others in their place. The
+        // check is integer compares only, and the record is refused before
+        // anything of it is applied or added to the batch.
+        let mut whole = true;
         for fact in &self.facts {
-            writer.fact(|out| self.core.app.encode_fact(fact, out));
+            writer.fact(|out| {
+                let at = out.len();
+                let before = out.last_chunk::<4>().copied();
+                self.core.app.encode_fact(fact, out);
+                let after = out.get(..at).and_then(|head| head.last_chunk::<4>());
+                whole &= after.copied() == before;
+            });
         }
         writer.finish();
+        if !whole {
+            return Err(Refusal::new(
+                RefusalCode::Internal,
+                "the application encoded a fact by taking away bytes the record held before it",
+            ));
+        }
 
         let framed = self.record.len() + 4;
         if framed > self.hard {

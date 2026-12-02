@@ -139,8 +139,12 @@ impl<'a> RecordWriter<'a> {
     /// before the fact does not panic the writer either: what it cut is lost,
     /// the record is made up with zeros to where the fact began, and the
     /// fact gets a length that no reader takes. The writer cannot tell its
-    /// caller; a caller that hands `out` to code it does not trust compares
-    /// the length of `out` before and after the fact.
+    /// caller. A caller that hands `out` to code it does not trust notes, in
+    /// `fill`, the length of `out` and its last four bytes, which are kept for
+    /// the fact's length, and after the fact checks that `out` is no shorter
+    /// and those four bytes are as they were; the engine does. That finds
+    /// every cut below where the fact began, unless the same four bytes are
+    /// written back. A change made in place to bytes before them is not found.
     pub fn fact(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
         // Reserve a fixed four-byte length, then patch it.
         let len_at = self.out.len();
