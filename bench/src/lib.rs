@@ -23,6 +23,10 @@
 //! node that is the primary. What the links between two nodes take of a
 //! latency, with no runtime behind them, is measured by [`link`].
 //!
+//! What one held connection costs a server in resident memory is measured
+//! by [`connections`]: a server in a process of its own, and a holder that
+//! opens connections to it and reads what the system says of that process.
+//!
 //! Beside these, [`compare`] is the zero-rs driver of one load shape that
 //! is written out for any system, so that their figures can be set side by
 //! side.
@@ -45,6 +49,7 @@
 
 mod cluster;
 pub mod compare;
+pub mod connections;
 pub mod drive;
 mod h3;
 pub mod link;

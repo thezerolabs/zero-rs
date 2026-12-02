@@ -24,6 +24,11 @@
 //! zr-bench link --id N --peers ADDR,ADDR [--seconds S [--to N]]
 //!          [--stop-after SECONDS]
 //!          [--tls-names NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
+//! zr-bench connections --listen ADDR,ADDR [--edges 1] [--max-connections N]
+//!          [--idle-timeout SECONDS] [--stop-after 600]
+//! zr-bench connections --to ADDR,ADDR --count N [--threads 4]
+//!          [--exchange BYTES] [--server-pid PID] [--settle 5] [--hold 0]
+//!          [--start-mb 12288] [--floor-mb 8192] [--stop-after 600]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -174,6 +179,21 @@
 //! for `--stop-after` seconds. The message is the smallest a link carries
 //! over TLS: fifteen bytes (DX24011).
 //!
+//! `connections` is run only when it is asked for, and reads options of its
+//! own. It is one of two processes. With `--listen` it is a server that
+//! takes the native protocol over plain TCP at every address of the list,
+//! whose application answers each request with the payload it was sent.
+//! With `--to` it is the holder: it opens `--count` connections to those
+//! addresses in turn, has one small request answered on each, and holds
+//! them; with `--exchange` every connection then carries one request of
+//! that many bytes and its answer of as many. Given the server's process
+//! number as `--server-pid`, the holder prints at each step what the
+//! system says of that process, and the server's resident memory for each
+//! connection held. Both end by themselves after `--stop-after` seconds,
+//! and the holder gives up when the memory the machine has available falls
+//! under `--floor-mb`. What the machine needs for many connections is in
+//! the documentation of `zero_rs_bench::connections` (DX14001).
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -188,6 +208,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use zero_rs_bench::compare::{self, Level, Shape};
+use zero_rs_bench::connections;
 use zero_rs_bench::drive::{
     CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop,
 };
@@ -249,6 +270,10 @@ fn main() {
     }
     if args.words.first().is_some_and(|what| what == "link") {
         run_link(&args);
+        return;
+    }
+    if args.words.first().is_some_and(|what| what == "connections") {
+        connections::run(&args);
         return;
     }
     let options = Options::from_args(&args);
