@@ -38,8 +38,9 @@ What it needs:
   `rustup toolchain list` and asks each toolchain for its `rustc --version`. `1.100` matches any
   installed 1.100.x; a version with three parts matches only itself. It installs nothing, and when
   none matches it fails with a line that names the version and the toolchains it found. When the
-  stable toolchain is that version, this step runs the tests of `test` again, with the build
-  reused. If you have no such toolchain, leave the step out with `GATE_STEPS`, as above.
+  toolchain that cargo uses without an override is that version and the `test` step has passed
+  earlier in the same run, it says so and does not run the tests again; named alone, or after a
+  `test` that failed or was left out, it runs them. If you have no such toolchain, leave the step out with `GATE_STEPS`, as above.
 - On Linux, where io_uring must be there, set `ZR_EXPECT_URING=1`, so that a run in which the log
   fell back to plain writes fails instead of passing on the slower path.
 

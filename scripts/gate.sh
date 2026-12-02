@@ -9,7 +9,9 @@
 #   doc     the documentation builds with no warning
 #   fuzz    scripts/fuzz.sh check: the fuzz workspace's lints and tests, and every seed run once
 #   msrv    the tests of the whole workspace, with every feature, under the toolchain that is the
-#           rust-version of Cargo.toml (see step_msrv below)
+#           rust-version of Cargo.toml (see step_msrv below). When the test step ran before it in
+#           the same run, passed, and ran under that very release, msrv says so and does not run
+#           the tests again.
 #
 #   scripts/gate.sh [<step>...]
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
@@ -67,6 +69,11 @@ step_fuzz() {
 # asked for its rustc --version, and a pre-release or nightly never matches. Only a toolchain found
 # this way is ever named, and RUSTUP_AUTO_INSTALL=0 keeps rustup from fetching anything. ZR_MSRV
 # replaces the version read from Cargo.toml, to try the case where no toolchain matches.
+# The tests are not run a second time when the toolchain found is the release that cargo runs
+# without an override (the active one) and the test step has already passed in this same run (the
+# loop below sets test_passed): that run was under the same compiler. In every other case, such as
+# msrv named alone, test failed or not among the steps, or an active toolchain that is another
+# release, the tests run under the toolchain found.
 step_msrv() {
   want="${ZR_MSRV:-$(sed -n '/^\[workspace\.package\]/,/^\[/s/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)}"
   if [ -z "$want" ]; then
@@ -95,6 +102,11 @@ step_msrv() {
     echo "msrv: no installed toolchain is $want, the rust-version; the installed ones are:${found:- none}" >&2
     return 1
   fi
+  active="$(rustc --version 2> /dev/null | awk '{ print $2 }')"
+  if [ "$test_passed" = yes ] && [ "$active" = "$have" ]; then
+    echo "msrv: the test step ran under rustc $have, which is the rust-version: not run again"
+    return 0
+  fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
   RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
 }
@@ -111,6 +123,7 @@ run() {
   start="$(date +%s)"
   (cd "$root" && "step_$1") > "$log" 2>&1
   code=$?
+  [ "$1" = test ] && [ "$code" -eq 0 ] && test_passed=yes
   took=$(($(date +%s) - start))
   if [ "$code" -eq 0 ]; then
     echo "gate: $1: ok, ${took}s$(counts "$log")"
@@ -138,6 +151,7 @@ for step in "$@"; do
 done
 mkdir -p "$logs"
 failed=""
+test_passed=no
 for step in "$@"; do
   run "$step"
 done
