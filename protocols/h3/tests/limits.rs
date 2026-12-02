@@ -29,13 +29,16 @@ fn control_frames(h: &mut Harness) -> Vec<(u64, Vec<u8>)> {
 
 // The idle timer.
 
+// The first two tests show the timer that any byte starts again, which is
+// what a carrier with no minimum rate keeps. With the rate, see pace.rs.
+
 #[test]
 fn a_request_head_that_stops_arriving_is_answered_408() {
     let config = H3Config {
         request_idle_timeout: 10 * SECOND,
         ..H3Config::default()
     };
-    let mut h = Harness::with(config);
+    let mut h = Harness::with_min_rate(config, 0);
     assert_eq!(h.carrier.next_timeout(), None);
     let wire = get("/hello");
     let stream = h.begin(&wire[..5]);
@@ -74,7 +77,7 @@ fn a_request_body_that_stops_arriving_is_answered_408() {
         request_idle_timeout: 5 * SECOND,
         ..H3Config::default()
     };
-    let mut h = Harness::with(config);
+    let mut h = Harness::with_min_rate(config, 0);
     let mut wire = request("POST", "/echo", &[("content-length", "10")]);
     wire.extend(data(b"12345"));
     let stream = h.begin(&wire);

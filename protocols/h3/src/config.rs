@@ -27,9 +27,10 @@ pub struct H3Config {
     /// arrived in full. While that many do, a new stream is refused with
     /// `H3_REQUEST_REJECTED`.
     pub max_partial_requests: usize,
-    /// How long a request that is still arriving may go without a byte.
-    /// When that long has passed the request is answered 408. A time too far
-    /// ahead to count, such as `Nanos::MAX`, means no limit.
+    /// How long a request that is still arriving, or output that waits for
+    /// the client, may go with nothing moving at the minimum rate. When that
+    /// long has passed a request is answered 408 and output is given up. A
+    /// time too far ahead to count, such as `Nanos::MAX`, means no limit.
     pub request_idle_timeout: Nanos,
 }
 

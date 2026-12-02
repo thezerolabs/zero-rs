@@ -55,8 +55,11 @@
 //!   if the connection says its bytes may still be early data. The limit for
 //!   each body comes from the handler; a larger body is answered 413. A
 //!   field section larger than the limit is answered 431. A request that
-//!   goes without a byte for [`H3Config::request_idle_timeout`] is answered
-//!   408. The handler sees none of these three.
+//!   does not arrive at the minimum rate is answered 408: it is given
+//!   [`H3Config::request_idle_timeout`] to start with, and the content of
+//!   its field sections and DATA frames buys more of that time at the rate
+//!   set with [`H3Carrier::with_min_rate`], 1,024 bytes a second unless
+//!   set otherwise. The handler sees none of these three.
 //! * A `CONNECT` request is handed over as soon as its header section is
 //!   in, with `protocol` set if it names one (RFC 9220). If the handler
 //!   answers `HttpOut::Tunnel`, DATA frames carry the bytes of the tunnel
@@ -71,6 +74,12 @@
 //!   stream is writable again. For a streamed body or a tunnel no more than
 //!   [`H3Config::max_pending_output`] bytes may wait: a client that reads
 //!   more slowly than that has its stream reset, and the handler is told
+//!   through `stream_closed`.
+//! * Output that waits, whole responses and the carrier's own answers
+//!   included, is held to the same minimum rate as a request: it is given
+//!   [`H3Config::request_idle_timeout`], and what the connection writes on
+//!   request streams buys more at the rate. Output that runs out of time has
+//!   its stream reset with `H3_REQUEST_CANCELLED`, and the handler is told
 //!   through `stream_closed`.
 //! * What a stream holds when the carrier stops reading or writing it, the
 //!   content of a request that is still arriving, what was read for a
@@ -118,7 +127,7 @@
 //!   closes the connection in the same call, so a transport that drops
 //!   unsent data on `close` would cut that response short.
 //! * An idle timeout of its own. The carrier keeps a timer only for
-//!   requests that are still arriving.
+//!   requests that are still arriving and for output that waits.
 //! * If it accepts early data: session tickets that do not outlive a
 //!   lowering of [`H3Config::max_field_section_size`]. A client sends early
 //!   requests under the settings it remembers, and RFC 9114 section 7.2.4.2
@@ -166,7 +175,7 @@
 //!   written, and the stream is finished.
 //! * A whole response is not counted against
 //!   [`H3Config::max_pending_output`]: the handler chose its size. It waits
-//!   for as long as the client takes to read it.
+//!   for as long as the client takes it at the minimum rate.
 //! * The client's `SETTINGS_MAX_FIELD_SECTION_SIZE` is recorded, and can be
 //!   read with [`H3Carrier::peer_settings`], but responses are not measured
 //!   against it.

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use bytes::{Buf, Bytes};
 use zr_core::Nanos;
 use zr_gateway::{
-    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Read, StreamError, StreamId,
+    Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, Read, StreamError, StreamId,
     StreamKind,
 };
 use zr_http::{Headers, HttpHandler, HttpOut};
@@ -35,6 +35,10 @@ const COALESCE: usize = 4 * 1024;
 /// How many of the client's one-way streams may be open at once without
 /// having said what they are. A client needs three one-way streams in all.
 const MAX_UNTYPED_STREAMS: usize = 16;
+
+/// The slowest a client may be, in bytes a second, unless
+/// [`H3Carrier::with_min_rate`] says otherwise.
+const DEFAULT_MIN_RATE: u32 = 1024;
 
 /// Where a request stream is in what the client sends on it.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -121,8 +125,17 @@ struct Exchange {
     /// What was read from the stream behind a `CONNECT` request before the
     /// handler answered it. At most one read.
     held: Vec<u8>,
-    /// When the request is given up on, while it is still arriving.
-    deadline: Option<Nanos>,
+    /// The wait for the client: while the request is still arriving, for
+    /// the rest of it; after that, while output waits for the client to
+    /// take it, for room. It runs out unless bytes move at the minimum rate.
+    pace: Option<Pace>,
+    /// What the connection had written on request streams when the wait for
+    /// output was last moved on.
+    mark: u64,
+    /// The bytes of field sections and of content read from the stream
+    /// since the wait for the request was last moved on. Frame headers and
+    /// frames that are ignored are not among them.
+    moved: usize,
     /// The handler was given the request and neither side has told the
     /// other since that the exchange is over.
     live: bool,
@@ -143,7 +156,7 @@ struct Exchange {
 
 impl Exchange {
     /// A stream on which nothing has arrived yet.
-    fn new(deadline: Option<Nanos>) -> Exchange {
+    fn new(pace: Option<Pace>) -> Exchange {
         Exchange {
             recv: Recv::Head,
             reader: FrameHeaderReader::new(),
@@ -153,7 +166,9 @@ impl Exchange {
             body: Vec::new(),
             body_limit: 0,
             held: Vec::new(),
-            deadline,
+            pace,
+            mark: 0,
+            moved: 0,
             live: false,
             connect: false,
             head_method: false,
@@ -188,7 +203,6 @@ impl Exchange {
         self.head = None;
         self.body = Vec::new();
         self.held = Vec::new();
-        self.deadline = None;
     }
 
     /// Adds output: `head`, followed by `body`.
@@ -280,6 +294,7 @@ impl Exchange {
                     }
                     let take = left.min(bytes.len());
                     self.block.extend_from_slice(&bytes[..take]);
+                    self.moved += take;
                     *input = &bytes[take..];
                     if take < left {
                         self.frame = Frame::Fields { left: left - take };
@@ -294,6 +309,7 @@ impl Exchange {
                     }
                     let take = left.min(bytes.len() as u64) as usize;
                     *input = &bytes[take..];
+                    self.moved += take;
                     self.frame = if take as u64 == left {
                         Frame::Header
                     } else {
@@ -339,6 +355,11 @@ enum Uni {
 pub struct H3Carrier<H: HttpHandler> {
     handler: H,
     config: H3Config,
+    /// The slowest a client may be at sending a request or taking output,
+    /// in bytes a second. Zero asks for no rate.
+    min_rate: u32,
+    /// The bytes written on request streams since the connection began.
+    written: u64,
     /// The time of the latest call.
     now: Nanos,
     /// `drive` has been called at least once.
@@ -366,8 +387,8 @@ pub struct H3Carrier<H: HttpHandler> {
     requests: BTreeMap<u64, Exchange>,
     /// How many of them hold a request that is still arriving.
     partial: usize,
-    /// When each request still arriving is given up on, earliest first, with
-    /// its stream.
+    /// When the wait of each exchange that has one runs out, earliest
+    /// first, with its stream.
     deadlines: BTreeSet<(Nanos, u64)>,
     /// The lowest id of a request stream the client has not opened yet.
     next_request: u64,
@@ -391,24 +412,27 @@ fn set_recv(x: &mut Exchange, partial: &mut usize, recv: Recv) {
     }
 }
 
-/// Changes when the request on stream `id` is given up on, and keeps
-/// `deadlines` in step.
-fn set_deadline(
-    x: &mut Exchange,
-    id: u64,
-    deadlines: &mut BTreeSet<(Nanos, u64)>,
-    deadline: Option<Nanos>,
-) {
-    if x.deadline == deadline {
+/// Replaces the wait of the exchange on stream `id`, and keeps `deadlines`
+/// in step.
+fn set_pace(x: &mut Exchange, id: u64, deadlines: &mut BTreeSet<(Nanos, u64)>, pace: Option<Pace>) {
+    let was = x.pace.map(|pace| pace.deadline());
+    let will = pace.map(|pace| pace.deadline());
+    x.pace = pace;
+    if was == will {
         return;
     }
-    if let Some(at) = x.deadline {
+    if let Some(at) = was {
         deadlines.remove(&(at, id));
     }
-    if let Some(at) = deadline {
+    if let Some(at) = will {
         deadlines.insert((at, id));
     }
-    x.deadline = deadline;
+}
+
+/// A wait that starts `now` and runs out `grace` later unless bytes move,
+/// or none if that time is too far to count.
+fn start_pace(now: Nanos, grace: Nanos) -> Option<Pace> {
+    now.checked_add(grace).map(|_| Pace::start(now, grace))
 }
 
 impl<H: HttpHandler> H3Carrier<H> {
@@ -429,6 +453,8 @@ impl<H: HttpHandler> H3Carrier<H> {
         H3Carrier {
             handler,
             config,
+            min_rate: DEFAULT_MIN_RATE,
+            written: 0,
             now: 0,
             started: false,
             wake: true,
@@ -451,6 +477,35 @@ impl<H: HttpHandler> H3Carrier<H> {
             outs: Vec::new(),
             date: None,
         }
+    }
+
+    /// Sets the slowest a client may be, in bytes a second: at sending a
+    /// request, and at taking the output of an exchange. 1,024 unless this
+    /// is called.
+    ///
+    /// A request that is still arriving, and output that waits for the
+    /// client to take it, are each given
+    /// [`request_idle_timeout`](H3Config::request_idle_timeout) to start
+    /// with, and what moves buys more of that time only at this rate,
+    /// never more than the timeout at once. So a client that moves a byte
+    /// now and then runs out of time about as soon as one that moves none.
+    /// A request that runs out of time is answered 408; output that does is
+    /// given up, and the stream reset with `H3_REQUEST_CANCELLED`.
+    ///
+    /// What counts for a request is the content of its field sections and
+    /// of its DATA frames, not the frames that carry them. What counts for
+    /// output is every byte the connection writes on request streams: an
+    /// exchange whose output waits is credited with all of it, whichever
+    /// stream it was for, each time it writes anything of its own and each
+    /// time the connection says it has room. So the rate is owed once by
+    /// the client, not once by each stream, and output whose stream the
+    /// client never gives room is given up when its time runs out.
+    ///
+    /// Zero asks for no rate: any byte read from a request then gives it the
+    /// whole timeout again, and any byte written does the same for output.
+    pub fn with_min_rate(mut self, min_rate: u32) -> H3Carrier<H> {
+        self.min_rate = min_rate;
+        self
     }
 
     /// The handler.
@@ -607,7 +662,7 @@ impl<H: HttpHandler> H3Carrier<H> {
                 if self.control == Some(stream) {
                     self.flush_control(conn)?;
                 } else {
-                    self.flush(conn, gateway, stream.0);
+                    self.write_out(conn, gateway, stream.0, true);
                 }
             }
             ConnEvent::Reset { stream, .. } => match stream.0 & 3 {
@@ -679,11 +734,11 @@ impl<H: HttpHandler> H3Carrier<H> {
             conn.stop(StreamId(id), H3_REQUEST_REJECTED);
             return;
         }
-        let deadline = self.now.checked_add(self.config.request_idle_timeout);
-        if let Some(at) = deadline {
-            self.deadlines.insert((at, id));
+        let pace = start_pace(self.now, self.config.request_idle_timeout);
+        if let Some(pace) = pace {
+            self.deadlines.insert((pace.deadline(), id));
         }
-        self.requests.insert(id, Exchange::new(deadline));
+        self.requests.insert(id, Exchange::new(pace));
         self.partial += 1;
     }
 
@@ -716,12 +771,9 @@ impl<H: HttpHandler> H3Carrier<H> {
                 // again would never end.
                 Ok(Read::Blocked) | Ok(Read::Data(0)) => break,
                 Ok(Read::Data(n)) => {
-                    if x.is_partial() {
-                        let deadline = self.now.checked_add(self.config.request_idle_timeout);
-                        set_deadline(x, id, &mut self.deadlines, deadline);
-                    }
                     let n = n.min(buf.len());
                     self.request_bytes(conn, gateway, id, &buf[..n])?;
+                    self.input_moved(id, n);
                 }
                 Ok(Read::End) => return self.request_end(conn, gateway, id),
                 Err(StreamError::Reset(_)) => {
@@ -738,6 +790,30 @@ impl<H: HttpHandler> H3Carrier<H> {
         }
         self.charge_input(conn, gateway, id);
         Ok(())
+    }
+
+    /// Moves the wait for a request that is still arriving on by what was
+    /// just read for it, `read` bytes in all: by the content of its field
+    /// sections and DATA frames at the minimum rate, or, with no rate, by
+    /// any byte. Bytes that come after the wait has run out buy nothing.
+    fn input_moved(&mut self, id: u64, read: usize) {
+        let Some(x) = self.requests.get_mut(&id) else {
+            return;
+        };
+        let moved = std::mem::take(&mut x.moved);
+        if !x.is_partial() {
+            return;
+        }
+        let Some(mut pace) = x.pace else {
+            return;
+        };
+        if pace.expired(self.now) {
+            return;
+        }
+        let bytes = if self.min_rate == 0 { read } else { moved };
+        let grace = self.config.request_idle_timeout;
+        pace.moved(self.now, bytes, self.min_rate, grace);
+        set_pace(x, id, &mut self.deadlines, Some(pace));
     }
 
     /// Charges the server's budget for what a request stream holds until
@@ -847,7 +923,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             set_recv(x, &mut self.partial, Recv::Held);
             x.connect = true;
             x.live = true;
-            set_deadline(x, id, &mut self.deadlines, None);
+            set_pace(x, id, &mut self.deadlines, None);
             let mut request = head.request;
             request.early = conn.in_early_data();
             self.handler.request(id, request, gateway, &mut self.outs);
@@ -913,7 +989,11 @@ impl<H: HttpHandler> H3Carrier<H> {
                 "stream ended inside a frame",
             ));
         }
-        set_deadline(x, id, &mut self.deadlines, None);
+        if x.is_partial() {
+            // The wait for the request is over. Output of a tunnel keeps
+            // its own.
+            set_pace(x, id, &mut self.deadlines, None);
+        }
         let was = x.recv;
         set_recv(x, &mut self.partial, Recv::Closed);
         match was {
@@ -1270,30 +1350,48 @@ impl<H: HttpHandler> H3Carrier<H> {
     /// take is charged to the server's budget, and if it does not fit, the
     /// exchange is given up.
     fn flush(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, id: u64) {
+        self.write_out(conn, gateway, id, false);
+    }
+
+    /// [`H3Carrier::flush`], with `told` set when the connection said the
+    /// stream has room.
+    ///
+    /// Output the stream does not take in full waits for the client, and
+    /// the wait is moved on by what the connection wrote on request streams
+    /// since it was last moved, whenever this stream writes anything or is
+    /// told it has room. The wait is dropped when nothing is left to write.
+    /// While the request is still arriving, the wait is the request's, and
+    /// output leaves it alone.
+    fn write_out(
+        &mut self,
+        conn: &mut dyn Connection,
+        gateway: &mut dyn Dispatch,
+        id: u64,
+        told: bool,
+    ) {
         let Some(x) = self.requests.get_mut(&id) else {
             return;
         };
         let stream = StreamId(id);
         let mut failed = None;
+        let mut wrote = 0;
+        let mut full = false;
         while let Some(front) = x.out.front_mut() {
             match conn.write(stream, front) {
                 Ok(n) => {
                     let n = n.min(front.len());
                     x.pending -= n;
+                    wrote += n;
                     if n < front.len() {
                         // The stream is full. A `Writable` event follows.
                         front.advance(n);
-                        let holds = x.holds();
-                        if x.charge.hold(gateway.budget(), holds) {
-                            return;
-                        }
-                        failed = Some(H3_REQUEST_CANCELLED);
+                        full = true;
                         break;
                     }
                     x.out.pop_front();
                 }
                 // The connection is closing; an event says so.
-                Err(StreamError::Closed) => return,
+                Err(StreamError::Closed) => break,
                 Err(StreamError::Stopped(code)) => {
                     failed = Some(code);
                     break;
@@ -1304,8 +1402,37 @@ impl<H: HttpHandler> H3Carrier<H> {
                 }
             }
         }
+        self.written = self.written.saturating_add(wrote as u64);
         if let Some(code) = failed {
             self.abandon(conn, gateway, id, code);
+            return;
+        }
+        if !x.is_partial() {
+            let pace = if x.out.is_empty() {
+                None
+            } else if let Some(mut pace) = x.pace {
+                if (wrote > 0 || told) && !pace.expired(self.now) {
+                    let moved = self.written - x.mark;
+                    let grace = self.config.request_idle_timeout;
+                    pace.moved(self.now, moved as usize, self.min_rate, grace);
+                    x.mark = self.written;
+                }
+                Some(pace)
+            } else {
+                x.mark = self.written;
+                start_pace(self.now, self.config.request_idle_timeout)
+            };
+            set_pace(x, id, &mut self.deadlines, pace);
+        }
+        if full {
+            let holds = x.holds();
+            if !x.charge.hold(gateway.budget(), holds) {
+                self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+            }
+            return;
+        }
+        if !x.out.is_empty() {
+            // The connection is closing.
             return;
         }
         x.charge.shrink(x.holds());
@@ -1340,7 +1467,7 @@ impl<H: HttpHandler> H3Carrier<H> {
             conn.stop(StreamId(id), H3_NO_ERROR);
             set_recv(x, &mut self.partial, Recv::Closed);
         }
-        set_deadline(x, id, &mut self.deadlines, None);
+        set_pace(x, id, &mut self.deadlines, None);
         x.forget_request();
         let mut head = Vec::with_capacity(64);
         encode_response(status, &Headers::new(), Length::Set(0), &date, &mut head);
@@ -1356,8 +1483,8 @@ impl<H: HttpHandler> H3Carrier<H> {
         if x.is_partial() {
             self.partial -= 1;
         }
-        if let Some(at) = x.deadline {
-            self.deadlines.remove(&(at, id));
+        if let Some(pace) = x.pace {
+            self.deadlines.remove(&(pace.deadline(), id));
         }
         Some(x)
     }
@@ -1383,15 +1510,24 @@ impl<H: HttpHandler> H3Carrier<H> {
         }
     }
 
-    /// Does what has come due: gives up requests that stopped arriving, and
-    /// lets the handler do its timed work.
+    /// Does what has come due: answers 408 to requests that stopped
+    /// arriving, gives up output the client stopped taking, and lets the
+    /// handler do its timed work.
     fn expire(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
         while let Some(&(at, id)) = self.deadlines.first() {
             if at > now {
                 break;
             }
             self.deadlines.pop_first();
-            self.refuse(conn, gateway, id, 408);
+            let Some(x) = self.requests.get_mut(&id) else {
+                continue;
+            };
+            x.pace = None;
+            if x.is_partial() {
+                self.refuse(conn, gateway, id, 408);
+            } else {
+                self.abandon(conn, gateway, id, H3_REQUEST_CANCELLED);
+            }
         }
         if self.handler.next_timeout().is_some_and(|at| at <= now) {
             self.handler.tick(now, gateway, &mut self.outs);
@@ -1435,14 +1571,12 @@ impl<H: HttpHandler> H3Carrier<H> {
         debug_assert!(self.deadlines.iter().all(|&(at, id)| {
             self.requests
                 .get(&id)
-                .is_some_and(|x| x.deadline == Some(at))
+                .and_then(|x| x.pace)
+                .is_some_and(|pace| pace.deadline() == at)
         }));
         debug_assert_eq!(
             self.deadlines.len(),
-            self.requests
-                .values()
-                .filter(|x| x.deadline.is_some())
-                .count()
+            self.requests.values().filter(|x| x.pace.is_some()).count()
         );
     }
 

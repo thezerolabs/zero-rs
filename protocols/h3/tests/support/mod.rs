@@ -632,7 +632,20 @@ impl Harness {
 
     /// Like [`Harness::new`], with the given limits.
     pub fn with(config: H3Config) -> Harness {
-        let mut h = Harness::bare(config);
+        Harness::ready(Harness::bare(config))
+    }
+
+    /// Like [`Harness::with`], with a carrier that holds the client to
+    /// `min_rate` bytes a second.
+    pub fn with_min_rate(config: H3Config, min_rate: u32) -> Harness {
+        let mut h = Harness::bare(config.clone());
+        h.carrier = H3Carrier::new(Script::default(), config).with_min_rate(min_rate);
+        Harness::ready(h)
+    }
+
+    /// Opens the control streams of both sides on a harness that has not
+    /// been driven yet, and exchanges settings.
+    fn ready(mut h: Harness) -> Harness {
         h.drive();
         let control = h.open_uni(frame::stream_type::CONTROL);
         h.write(control, &settings(&[(0x06, 16_384), (0x01, 0), (0x07, 0)]));

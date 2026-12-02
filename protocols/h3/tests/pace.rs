@@ -301,6 +301,38 @@ fn a_stream_that_waits_behind_another_for_room_on_the_connection_is_kept_while_t
     h.expect_open();
 }
 
+#[test]
+fn with_no_rate_output_given_a_byte_of_room_now_and_then_is_kept() {
+    let mut h = Harness::with_min_rate(Default::default(), 0);
+    h.client.set_window(100);
+    let stream = h.send(&get("/big?n=10000"));
+
+    let a_byte = |h: &mut Harness| {
+        assert_eq!(h.take(stream, 1), 1);
+        h.drive();
+    };
+    assert_eq!(now_and_then(&mut h, a_byte, |h| reset(h, stream)), None);
+
+    h.client.set_window(64 * 1024);
+    assert_eq!(h.reply(stream).body, pattern(10_000));
+    h.expect_open();
+}
+
+#[test]
+fn with_no_rate_output_the_client_takes_nothing_of_is_reset_when_the_time_for_a_stalled_stream_is_up()
+ {
+    let mut h = Harness::with_min_rate(Default::default(), 0);
+    h.client.set_window(100);
+    let stream = h.send(&get("/big?n=10000"));
+
+    let took = now_and_then(&mut h, |_| {}, |h| reset(h, stream))
+        .expect("the stream is still open after ten times the time for a stalled stream");
+    assert_eq!(took, GRACE);
+    assert_eq!(h.resets(stream), [H3_REQUEST_CANCELLED]);
+    assert_eq!(h.carrier.open_requests(), 0);
+    h.expect_open();
+}
+
 // Input.
 
 #[test]
