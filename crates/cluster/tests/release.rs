@@ -755,3 +755,145 @@ fn a_new_primary_whose_peers_released_what_it_lacks_takes_a_snapshot_to_lead() {
         assert_eq!(g.replica(away).hash_at(lsn), Some(hash));
     }
 }
+
+/// Small transfers, and the commit point written to the superblock at each
+/// commit.
+fn small_every(c: &mut Config) {
+    small(c);
+    c.commit_every = 1;
+}
+
+/// A settled group of three with a batch of one record committed at each
+/// of the positions 1 to 8, and a backup stopped with the headers of the
+/// batches that start at `lost` unreadable on its disk. Its store reports
+/// neighbouring batches that lost their headers as one when `runs` is set,
+/// and each by itself, as the store of today does, when not. Returns the
+/// group, the backup, and the positions and chain hashes committed.
+fn lost_headers(seed: u64, lost: &[u64], runs: bool) -> (Group, usize, Vec<(Lsn, u64)>) {
+    let mut g = Group::tuned(3, seed, small_every);
+    assert!(g.run_until(5_000, |g| g.settled()));
+    let committed = g.commit_batches(8);
+    assert_eq!((committed[0].0, committed[7].0), (Lsn(1), Lsn(8)));
+    assert!(g.run_until(1_000, |g| g.settled()));
+    g.run(20);
+    let b = (g.primary().unwrap() + 1) % 3;
+    g.crash(b);
+    assert_eq!(g.nodes[b].store.superblock.unwrap().commit_lsn, Lsn(8));
+    for &first in lost {
+        g.nodes[b].store.damage_header(first);
+    }
+    g.nodes[b].store.runs_as_one = runs;
+    (g, b, committed)
+}
+
+/// Has the replicas other than `b` release their logs up to `lsn` and
+/// start again, so that only their snapshots hold what they released, and
+/// waits for them to settle. Returns them.
+fn peers_release(g: &mut Group, b: usize, lsn: u64) -> Vec<usize> {
+    let peers: Vec<usize> = (0..3).filter(|&i| i != b).collect();
+    release_on(g, &peers, lsn);
+    for &i in &peers {
+        g.crash(i);
+        g.start(i);
+        g.call(i, |r, _, _| r.snapshot_saved(Lsn(lsn)));
+    }
+    assert!(g.run_until(20_000, |g| g.settled_among(&peers)));
+    peers
+}
+
+#[test]
+fn a_run_without_headers_its_peers_released_up_to_a_position_inside_takes_no_snapshot_it_would_refuse()
+ {
+    // The batches at 4 and 5 lost their headers, and the store reports them
+    // as one batch over 4 and 5; the peers released up to 4.
+    let (mut g, b, committed) = lost_headers(65, &[4, 5], true);
+    let peers = peers_release(&mut g, b, 4);
+    g.start(b);
+    let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
+    assert_eq!((run.first, run.last, run.intact), (Lsn(4), Lsn(5), false));
+    assert_eq!(g.replica(b).hash_at(Lsn(4)), None);
+
+    // A snapshot at 4 would leave committed batches after it that this log
+    // cannot show to follow it, and would be refused: it is not asked for.
+    // The replica follows its primary all the same, and the run stays
+    // faulty.
+    g.recording = true;
+    g.run(5_000);
+    g.recording = false;
+    assert_eq!(
+        g.replica(b).counters().anomalies,
+        0,
+        "it took a snapshot it could not install"
+    );
+    assert!(g.nodes[b].installed.is_empty());
+    assert!(!g.replica(b).receiving());
+    assert!(snapshot_sources(&g).is_empty(), "a snapshot was sent to it");
+    let more = g.commit_batches(2);
+    g.run(100);
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    assert_eq!(g.replica(b).faulty(), 1);
+
+    // Once the peers released all of the run, their snapshot takes its
+    // place.
+    release_on(&mut g, &peers, 5);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(4).chain(&more) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_run_without_headers_its_peers_released_past_is_replaced_by_their_snapshot() {
+    let (mut g, b, committed) = lost_headers(66, &[4, 5], true);
+    peers_release(&mut g, b, 6);
+    g.start(b);
+    assert_eq!(g.replica(b).faulty(), 1);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_single_batch_without_a_header_its_peers_released_is_replaced_by_their_snapshot() {
+    // The store of today reports each batch by itself. A peer's log starts
+    // where one of its batches ends, and committed batches end at the same
+    // positions everywhere: never inside this one.
+    let (mut g, b, committed) = lost_headers(67, &[4], false);
+    peers_release(&mut g, b, 4);
+    g.start(b);
+    assert_eq!(g.replica(b).faulty(), 1);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(3) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn two_neighbouring_batches_without_headers_whose_first_its_peers_released_learn_its_chain_hash_from_them()
+ {
+    // The store of today reports both by themselves. The chain hash of the
+    // first is not known: the header that would tell it is the second's.
+    let (mut g, b, committed) = lost_headers(68, &[4, 5], false);
+    peers_release(&mut g, b, 4);
+    g.start(b);
+    assert_eq!(g.replica(b).hash_at(Lsn(4)), None);
+    assert_eq!(g.replica(b).faulty(), 2);
+
+    // The peers' logs start after the first, and say what its chain hash
+    // is: their snapshot takes its place, and the second is repaired.
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
+    for &(lsn, hash) in committed.iter().skip(3) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
