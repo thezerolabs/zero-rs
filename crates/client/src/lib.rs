@@ -119,7 +119,8 @@
 //! A request that is not safe to send twice is reported on its own, with
 //! [`ClientError::OutcomeUnknown`] carrying its id, and the client goes on.
 //! Only when the connection cannot be made again in the time given is it
-//! over.
+//! over, and what it left then comes before the error, as on a client that
+//! does not connect again (see [Errors](#errors)).
 //!
 //! # Limits
 //!
@@ -149,8 +150,9 @@
 //! send, carries a [`ClientError`], which [`io::Error::get_ref`] gives access
 //! to. One from TLS carries the `rustls::Error` the same way when it comes
 //! from connecting. Once a connection is over, every call returns the error
-//! that ended it, except that [`Client::recv`] first hands out what had
-//! already arrived.
+//! that ended it, except that [`Client::recv`] and [`Pipeline::recv`] first
+//! hand out what had already arrived, every reply and push in the order it
+//! came, and only then the error, whether or not the client connects again.
 //!
 //! A client that connects again does so instead of the connection being
 //! over when it is lost: when the server closes it, ends it inside a frame,
@@ -957,6 +959,20 @@ impl Client {
     /// [`ClientError::OutcomeUnknown`] with no request id, whose text says
     /// what the last attempt met, and the connection is over.
     ///
+    /// What came on a connection that is lost is handed out in one order,
+    /// whether the connection is made again or is over: every reply and
+    /// push read from it, in the order it came, then the client's word for
+    /// each request on it that may not be sent again, before anything read
+    /// later. Once the connection is over, its error comes after all of
+    /// that, from [`recv`](Client::recv) and [`Pipeline::recv`], and again
+    /// on every call after it, as on a client that does not connect again.
+    /// So it is too when the loss is one the client does not try to make
+    /// good, such as a `GOAWAY` that refuses the client. A call that meets
+    /// the end while it sends, or while it waits for its own reply, fails
+    /// with the error at once, and what was kept, its own reply among it if
+    /// that came, is still handed out by `recv` before the error comes
+    /// again.
+    ///
     /// The messages kept to be sent again count against a limit of 16 MiB.
     /// Past it, a query or a keyed command is kept as one that may not be
     /// sent again, and once even that has no room, sending fails with
@@ -1194,18 +1210,27 @@ impl Client {
             ClientEvent::Outbound(outbound) => ControlFlow::Break(outbound),
             other => ControlFlow::Continue(other),
         });
-        match received {
-            Ok(outbound) => Ok(outbound),
-            // If sending failed during the wait, what the server had sent
-            // before that was kept, in the order it came. A client that
-            // does not connect again keeps it here: it comes first, and a
-            // later call brings the news of the failure. A client that
-            // connects again keeps it behind what it hands out first: if
-            // the failure is one it does not make good, this call brings
-            // the news, and the calls after it hand out what was kept, in
-            // the order it came, before anything read after it.
-            Err(error) => self.inbox.pop().ok_or(error),
+        let error = match received {
+            Ok(outbound) => return Ok(outbound),
+            Err(error) => error,
+        };
+        // If sending failed during the wait, what the server had sent before
+        // that was kept, in the order it came: by a client that does not
+        // connect again here, and by one that does with what it hands out
+        // first. Either way it comes first, and a later call brings the news
+        // of the failure, once what was kept has all been taken. A client
+        // that makes the failure good never gets here with it: its wait
+        // hands out what was kept and goes on.
+        if let Some(outbound) = self.inbox.pop() {
+            return Ok(outbound);
         }
+        while let Some(event) = self.replay.pop() {
+            if let ClientEvent::Outbound(outbound) = event {
+                return Ok(outbound);
+            }
+            // The answer to a ping nobody is waiting for.
+        }
+        Err(error)
     }
 
     /// Sends one message and waits for the final reply to it.
@@ -1593,6 +1618,13 @@ impl Client {
     /// Takes events from the server until `pick` breaks with what the caller
     /// is waiting for. Replies and pushes that `pick` passes on are queued
     /// for `recv`.
+    ///
+    /// What a lost connection left is looked at first, then what has been
+    /// read. A connection that is over returns its error only once nothing
+    /// it left is waiting, so that every reply kept comes before the error,
+    /// in the order it came, whether or not the client connects again. A
+    /// failure met during the wait is returned at once, with what it left
+    /// still waiting: [`take_next`](Client::take_next) hands that out first.
     fn wait<T>(
         &mut self,
         mut pick: impl FnMut(ClientEvent) -> ControlFlow<T, ClientEvent>,
