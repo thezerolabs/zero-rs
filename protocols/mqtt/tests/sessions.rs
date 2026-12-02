@@ -10,8 +10,9 @@ use support::{
     publish1, refusal, refused, suback, subscribe, subscribed, text, unsubscribe,
 };
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
-use zero_rs_mqtt::{CONNECT_NAME, MqttConfig, Sessions};
+use zero_rs_mqtt::{CONNECT_NAME, MqttConfig, SessionLimits, Sessions};
 use zr_core::{Lsn, Nanos, Position, RefusalCode};
+use zr_gateway::carrier::Judged;
 use zr_gateway::{Budget, Carrier, Charge, Connection, Kind, Message, Reply, StreamId};
 
 /// A position in the log of partition 3.
@@ -1190,6 +1191,164 @@ fn two_callers_with_one_client_identifier_have_sessions_of_their_own() {
     let (mut x, answer) = join(&config, as_x(keeping("k")));
     assert_eq!(answer, connack(true));
     assert_eq!(x.gateway.take()[0].after, Some(at(11)));
+}
+
+/// As [`join`], for a client the gateway's checks take for `caller`.
+fn join_as(config: &MqttConfig, connect: Connect, caller: Option<Judged>) -> (Harness, Packet) {
+    let mut h = Harness::new(config.clone());
+    h.gateway.caller = caller;
+    h.send(&Packet::Connect(connect));
+    let mut packets = h.packets();
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    (h, packets.remove(0))
+}
+
+/// The principal `ann` of the tenant `acme`.
+fn ann() -> Option<Judged> {
+    Some(Judged::new("ann", "acme"))
+}
+
+/// A table that keeps at most `sessions` sessions for one caller.
+fn per_caller(sessions: usize) -> MqttConfig {
+    MqttConfig {
+        sessions: Sessions::with_limits(SessionLimits {
+            max_kept_per_caller: sessions,
+            ..SessionLimits::default()
+        }),
+        ..MqttConfig::default()
+    }
+}
+
+/// Whether the connection of `h` is still open: it answers a ping.
+fn still_open(h: &mut Harness) -> bool {
+    h.send(&Packet::Pingreq);
+    h.packets() == [Packet::Pingresp] && !h.carrier.is_done()
+}
+
+#[test]
+fn two_passwords_of_one_principal_reach_one_session_and_share_one_callers_share() {
+    let config = per_caller(2);
+    let (mut first, answer) = join_as(&config, with_password(keeping("k"), "first"), ann());
+    assert_eq!(answer, connack(false));
+    first.send(&subscribe(1, &[("t/room", 1)]));
+    let request = first.gateway.take()[0].request;
+    first.deliver(request, Reply::Subscribed { position: at(10) });
+    assert_eq!(first.packets(), [suback(1, &[1])]);
+    cut_off(&mut first);
+    // The same principal under another password finds the session.
+    let (mut second, answer) = join_as(&config, with_password(keeping("k"), "second"), ann());
+    assert_eq!(answer, connack(true));
+    assert_eq!(second.gateway.take()[0].after, Some(at(10)));
+    // Its sessions count against one share, whatever the password.
+    let (_third, answer) = join_as(&config, with_password(keeping("l"), "third"), ann());
+    assert_eq!(answer, connack(false));
+    let (_fourth, answer) = join_as(&config, with_password(keeping("m"), "fourth"), ann());
+    assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable));
+    assert_eq!(config.sessions.kept(), 2);
+}
+
+#[test]
+fn a_clean_connect_under_another_password_of_the_principal_takes_over_and_ends_its_session() {
+    let config = MqttConfig::default();
+    let (mut held, answer) = join_as(&config, with_password(keeping("k"), "first"), ann());
+    assert_eq!(answer, connack(false));
+    assert_eq!(config.sessions.kept(), 1);
+    // The client identifier is held by a session the checks judged, so the
+    // clean CONNECT is judged too, and found to be the same caller.
+    let (mut clean, answer) = join_as(&config, with_password(clean("k"), "second"), ann());
+    assert_eq!(answer, connack(false));
+    assert_eq!(clean.gateway.judged.len(), 1);
+    assert_eq!(config.sessions.kept(), 0);
+    held.send(&Packet::Pingreq);
+    held.assert_closed("taken over by a newer connection");
+    assert!(still_open(&mut clean));
+    // Nothing was kept for the client to come back to.
+    let (_back, answer) = join_as(&config, with_password(keeping("k"), "first"), ann());
+    assert_eq!(answer, connack(false));
+}
+
+#[test]
+fn clients_the_checks_know_by_their_certificates_are_callers_of_their_own() {
+    let config = per_caller(1);
+    let cert = |principal: &'static str| Some(Judged::new(principal, ""));
+    // No password: the checks know each client by its connection.
+    let (mut a, answer) = join_as(&config, keeping("k"), cert("cn=a"));
+    assert_eq!(answer, connack(false));
+    // Another with the same identifier finds no session, and takes nothing
+    // over.
+    let (mut b, answer) = join_as(&config, keeping("k"), cert("cn=b"));
+    assert_eq!(answer, connack(false));
+    assert!(still_open(&mut a));
+    assert!(still_open(&mut b));
+    assert_eq!(config.sessions.kept(), 2);
+    // Each has a share of its own, which the first has filled.
+    let (_c, answer) = join_as(&config, keeping("l"), cert("cn=a"));
+    assert_eq!(answer, turned_away(ReturnCode::ServerUnavailable));
+    // And each finds its own session when it comes back.
+    cut_off(&mut a);
+    let (_a, answer) = join_as(&config, keeping("k"), cert("cn=a"));
+    assert_eq!(answer, connack(true));
+    assert!(still_open(&mut b));
+}
+
+#[test]
+fn two_passwords_with_no_principal_are_two_callers() {
+    // The checks let both through and say who neither is, or the gateway
+    // does not say: the password is the caller.
+    for caller in [None, Some(Judged::default()), Some(Judged::new("", "acme"))] {
+        let config = per_caller(1);
+        let (mut x, answer) = join_as(&config, with_password(keeping("k"), "x's"), caller.clone());
+        assert_eq!(answer, connack(false), "{caller:?}");
+        let (_y, answer) = join_as(&config, with_password(keeping("k"), "y's"), caller.clone());
+        assert_eq!(answer, connack(false), "{caller:?}");
+        assert!(still_open(&mut x), "{caller:?}");
+        assert_eq!(config.sessions.kept(), 2);
+        let (_x, answer) = join_as(&config, with_password(keeping("l"), "x's"), caller.clone());
+        assert_eq!(
+            answer,
+            turned_away(ReturnCode::ServerUnavailable),
+            "{caller:?}"
+        );
+    }
+}
+
+#[test]
+fn a_principal_of_another_tenant_is_another_caller() {
+    for (one, other) in [
+        (Judged::new("ann", "acme"), Judged::new("ann", "globex")),
+        // The tenant and the principal are told apart where they meet.
+        (Judged::new("c", "ab"), Judged::new("bc", "a")),
+    ] {
+        let config = MqttConfig::default();
+        let password = |connect| with_password(connect, "the same");
+        let (mut a, answer) = join_as(&config, password(keeping("k")), Some(one.clone()));
+        assert_eq!(answer, connack(false), "{one:?}");
+        let (_b, answer) = join_as(&config, password(keeping("k")), Some(other.clone()));
+        assert_eq!(answer, connack(false), "{other:?}");
+        assert!(still_open(&mut a), "{one:?}");
+        assert_eq!(config.sessions.kept(), 2);
+    }
+}
+
+#[test]
+fn a_connection_nobody_judged_is_taken_over_by_its_password_judged_as_a_principal() {
+    let config = MqttConfig::default();
+    // A clean session for an identifier no session has: not judged.
+    let (mut first, answer) = join_as(&config, with_password(clean("k"), "pw"), ann());
+    assert_eq!(answer, connack(false));
+    assert!(first.gateway.judged.is_empty());
+    // The same password, judged, is the same client.
+    let (mut second, answer) = join_as(&config, with_password(keeping("k"), "pw"), ann());
+    assert_eq!(answer, connack(false));
+    assert_eq!(second.gateway.judged.len(), 1);
+    first.send(&Packet::Pingreq);
+    first.assert_closed("taken over by a newer connection");
+    assert!(still_open(&mut second));
+    // And another password of no one the checks know is not.
+    let (mut other, answer) = join_as(&config, with_password(clean("k"), "another"), None);
+    assert_eq!(answer, connack(false));
+    assert!(still_open(&mut second));
+    assert!(still_open(&mut other));
 }
 
 #[test]

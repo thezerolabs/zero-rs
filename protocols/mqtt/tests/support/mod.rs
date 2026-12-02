@@ -12,6 +12,7 @@ use zero_rs_mqtt::codec::{
 };
 use zero_rs_mqtt::{MqttCarrier, MqttConfig};
 use zr_core::{BlobRef, Lsn, Nanos, Position, Refusal, RefusalCode, Timestamp};
+use zr_gateway::carrier::Judged;
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
     Budget, Carrier, CloseReason, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Read,
@@ -38,7 +39,8 @@ pub enum Tail {
 /// A gateway that records, as [`Recorder`] does, and judges on its own: a
 /// refusal queued in `judging` is for the next message handed over to be
 /// judged, and one queued in the recorder's `refuse` for the next message
-/// routed.
+/// routed. Asked who the sender of a message it let through is, it answers
+/// with the recorder's `caller`.
 #[derive(Default)]
 pub struct Gateway {
     pub recorder: Recorder,
@@ -92,6 +94,13 @@ impl Dispatch for Gateway {
 
     fn budget(&self) -> &Budget {
         self.recorder.budget()
+    }
+
+    /// Judges as `judge` does, and says the sender is the recorder's
+    /// `caller`.
+    fn judge_caller(&mut self, message: Message) -> Result<Option<Judged>, Refusal> {
+        self.judge(message)?;
+        Ok(self.recorder.caller.clone())
     }
 }
 
