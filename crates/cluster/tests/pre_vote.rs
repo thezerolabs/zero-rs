@@ -5,8 +5,8 @@
 
 mod support;
 
-use support::Group;
-use zero_rs_cluster::Role;
+use support::{CLUSTER, Group};
+use zero_rs_cluster::{Body, Message, Role};
 
 /// Steps enough for several waits for a primary to run out: a wait is at
 /// most two election timeouts, and a step is a millisecond.
@@ -145,4 +145,42 @@ fn backups_that_lost_their_primary_choose_a_new_one_once_they_can_ask_each_other
     );
     assert!(g.replica(b).view() > view);
     g.commit_batches(1);
+}
+
+#[test]
+fn a_backup_that_hears_its_primary_says_no_to_a_peer_and_yes_to_that_primary_when_it_asks() {
+    let (mut g, p, view) = settled_group(3, 55);
+    let (b, c) = ((p + 1) % 3, (p + 2) % 3);
+    g.run(20);
+    g.recording = true;
+    let mut asked = |from: usize, view: u64, nonce: u64| {
+        g.call(b, |r, now, out| {
+            let question = Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: from as u16,
+                view,
+                body: Body::PreVote { nonce },
+            };
+            r.receive(now, question, out)
+        });
+    };
+    // The other backup asks: this one heard from the primary a moment ago.
+    asked(c, view, 7);
+    // The primary asks, as one that left its view and cannot bring the
+    // next about would: no one is left to wait for.
+    asked(p, view + 1, 8);
+    let answers: Vec<(usize, u64, bool)> = g
+        .sent
+        .iter()
+        .filter_map(|(from, to, m, _)| match m.body {
+            Body::PreVoteAnswer { nonce, yes } if *from as usize == b => {
+                Some((*to as usize, nonce, yes))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, vec![(c, 7, false), (p, 8, true)]);
+    assert_eq!(g.replica(b).view(), view, "an answer changed its view");
+    assert_eq!(g.replica(b).role(), Role::Backup);
 }

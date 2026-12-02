@@ -6,7 +6,7 @@
 mod support;
 
 use support::{CLUSTER, Group};
-use zero_rs_cluster::{Body, Boot, Config, Found, Replica, Role};
+use zero_rs_cluster::{Body, Boot, Config, Found, Message, Replica, Role};
 use zr_core::{Lsn, RefusalCode};
 use zr_wal::SuperblockState;
 
@@ -199,15 +199,30 @@ fn a_primary_alone_with_a_damaged_batch_steps_down_so_that_the_group_goes_on() {
     g.isolate(p, true);
     let only = g.submit(p, &[b"only here"]).unwrap();
     g.run(5);
-    // Every replica goes down. The primary comes back alone and goes
-    // through view changes no one answers until the view is its own again;
-    // then the others come back, and its log, the longest, is chosen.
+    // Every replica goes down. The primary comes back alone, and alone it
+    // raises no view after the one it left. It is asked for the view that
+    // is its own again, as a peer that raises its view without asking
+    // would ask it; then the others come back, and its log, the longest,
+    // is chosen.
     for i in 0..3 {
         g.crash(i);
     }
     g.isolate(p, false);
     g.start(p);
     let again = view + 3;
+    g.run(3_000);
+    assert_eq!(g.replica(p).view(), view + 1, "it raised its view alone");
+    let peer = ((p + 1) % 3) as u16;
+    g.call(p, |r, now, out| {
+        let asks = Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: peer,
+            view: again,
+            body: Body::StartViewChange,
+        };
+        r.receive(now, asks, out)
+    });
     assert!(g.run_until(20_000, |g| g.replica(p).view() == again));
     for i in (0..3).filter(|&i| i != p) {
         g.start(i);

@@ -141,6 +141,9 @@ pub struct Counters {
     pub leased_reads: u64,
     /// View changes it started or joined.
     pub view_changes: u64,
+    /// Rounds in which it asked its peers, its wait for the primary run
+    /// out, whether they had stopped hearing from it too.
+    pub pre_votes: u64,
     /// Views it started as their primary.
     pub views_started: u64,
     /// Recoveries with a nonce.
@@ -283,6 +286,21 @@ struct Dvc {
     commit: u64,
     head: u64,
     head_hash: u64,
+}
+
+/// A replica asking its peers whether they have stopped hearing from the
+/// primary too, before it raises its view.
+#[derive(Copy, Clone, Debug)]
+struct Asking {
+    /// The number the answers of this round must repeat.
+    nonce: u64,
+    /// The peers that said yes in this round, one bit each.
+    yes: u32,
+    /// When the round began. A round lasts an election timeout, so that a
+    /// yes is never counted long after it was given.
+    since: Nanos,
+    /// When the question was last sent.
+    sent: Nanos,
 }
 
 /// A new primary making the chosen log its own.
@@ -503,8 +521,13 @@ pub struct Replica {
     seen_round: u64,
     sent_ack: u64,
     echo: bool,
+    /// When it last heard from the primary of its view, or, in a view
+    /// change, when it last had reason to wait for the new view: when it
+    /// took the view up, or heard from its primary at work on it.
     last_heard: Nanos,
     patience: Nanos,
+    /// The pre-vote under way, while a wait has run out.
+    asking: Option<Asking>,
     sync: Option<Sync>,
     early: BTreeMap<u64, (BatchHeader, Bytes)>,
     // In a view change.
@@ -606,6 +629,7 @@ impl Replica {
             echo: false,
             last_heard: now,
             patience: config.election_timeout,
+            asking: None,
             sync: None,
             early: BTreeMap::new(),
             deadline: now,
@@ -741,9 +765,12 @@ impl Replica {
                 }
             }
             Status::ViewChange => {
-                if now >= self.deadline && !self.promised(now) {
-                    self.start_view_change(now, self.view + 1, out);
-                } else {
+                if self.overdue(now) && !self.promised(now) {
+                    self.ask(now, out);
+                }
+                // While it asks, the view it is in can still form: it goes
+                // on saying what it said.
+                if self.status == Status::ViewChange {
                     if self.svc_sent.is_some_and(|t| now >= t + self.cfg.heartbeat) {
                         self.send_all(Body::StartViewChange, out);
                         self.svc_sent = Some(now);
@@ -770,7 +797,7 @@ impl Replica {
                     }
                 } else if now >= self.last_heard + self.patience && !self.promised(now) {
                     if self.anchored {
-                        self.start_view_change(now, self.view + 1, out);
+                        self.ask(now, out);
                     } else {
                         self.begin_recovery(now, out);
                     }
@@ -838,6 +865,10 @@ impl Replica {
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
             _ if self.status == Status::Recovering => {}
+            Body::PreVote { nonce } => self.on_pre_vote(now, from, view, nonce, out),
+            Body::PreVoteAnswer { nonce, yes } => {
+                self.on_pre_vote_answer(now, from, nonce, yes, out)
+            }
             Body::HeadersRequest { after } => self.on_headers_request(now, from, view, after, out),
             Body::Headers { .. } => self.on_headers(now, from, view, body, out),
             Body::StartViewChange => self.on_svc(now, from, view, out),
@@ -1504,6 +1535,7 @@ impl Replica {
         self.seen_round = 0;
         self.sent_ack = 0;
         self.echo = false;
+        self.asking = None;
         self.sync = None;
         self.early.clear();
         self.install = None;
@@ -1734,6 +1766,7 @@ impl Replica {
             }
         }
         self.last_heard = now;
+        self.asking = None;
         true
     }
 
@@ -1928,6 +1961,7 @@ impl Replica {
         self.clear_view_state(out);
         self.counters.view_changes += 1;
         self.deadline = now + self.spread();
+        self.last_heard = now;
         self.write_superblock(out);
         out.push(Output::Role {
             view,
@@ -1939,7 +1973,119 @@ impl Replica {
     /// it is at work on the view: the wait for it starts again.
     fn heard_from_new_primary(&mut self, now: Nanos, from: u16, view: u64) {
         if self.status == Status::ViewChange && view == self.view && from == self.primary_of(view) {
-            self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+            self.wait_on(now);
+        }
+    }
+
+    /// In a view change, puts off the end of the wait for the new view by
+    /// an election timeout from now: its primary is at work on it. A
+    /// pre-vote under way is dropped, and a peer that asks is told no until
+    /// the wait has run again.
+    fn wait_on(&mut self, now: Nanos) {
+        self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+        self.last_heard = now;
+        self.asking = None;
+    }
+
+    // ----- Pre-vote -----
+
+    /// Whether the wait of this replica has run out: a backup's for its
+    /// primary, or, in a view change, the wait for the new view.
+    fn overdue(&self, now: Nanos) -> bool {
+        match self.status {
+            Status::ViewChange => now >= self.deadline,
+            Status::Normal => {
+                !self.is_primary() && self.anchored && now >= self.last_heard + self.patience
+            }
+            Status::Recovering | Status::Stopped => false,
+        }
+    }
+
+    /// Asks the peers whether they have stopped hearing from the primary
+    /// too, and asks again every heartbeat while the wait stays run out.
+    /// Nothing is raised and nothing is written here: the view is raised
+    /// when f peers have said yes, which with this replica is a quorum of
+    /// the group. A question or an answer that is lost only delays that,
+    /// for the question goes out again; and each round of an election
+    /// timeout starts with no answer counted, so that a yes is never used
+    /// long after it was given.
+    fn ask(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        if self.f == 0 {
+            // No peer's word is needed.
+            self.start_view_change(now, self.view + 1, out);
+            return;
+        }
+        let nonce = match self.asking {
+            Some(a) if now < a.since + self.cfg.election_timeout => {
+                if now < a.sent + self.cfg.heartbeat {
+                    return;
+                }
+                self.asking = Some(Asking { sent: now, ..a });
+                a.nonce
+            }
+            _ => {
+                let nonce = self.rng.next_u64();
+                self.asking = Some(Asking {
+                    nonce,
+                    yes: 0,
+                    since: now,
+                    sent: now,
+                });
+                self.counters.pre_votes += 1;
+                nonce
+            }
+        };
+        self.send_all(Body::PreVote { nonce }, out);
+    }
+
+    /// A peer's wait has run out, and it asks before it raises its view.
+    /// The answer is yes when this replica could take part in a view
+    /// change and has itself not heard from the primary, or of the new
+    /// view it is changing to, for an election timeout. A backup that
+    /// hears its primary says no, and so does the primary: so a replica
+    /// that is cut off, alone or with fewer than a quorum, cannot move the
+    /// group out of a view whose primary still reaches a quorum. When the
+    /// one that asks is the primary of this replica's view, it is the one
+    /// this replica waits on that gives the view up, and having heard from
+    /// it is no reason to say no: a new primary that cannot finish taking
+    /// its view up is let go this way. Answering changes nothing here.
+    fn on_pre_vote(&mut self, now: Nanos, from: u16, view: u64, nonce: u64, out: &mut Vec<Output>) {
+        let own = view >= self.view && from == self.primary_of(self.view);
+        let quiet = own || now >= self.last_heard.saturating_add(self.cfg.election_timeout);
+        let free = match self.status {
+            Status::Normal => !self.is_primary(),
+            Status::ViewChange => true,
+            Status::Recovering | Status::Stopped => false,
+        };
+        let yes = free && quiet && self.anchored && !self.promised(now);
+        self.send(from, Body::PreVoteAnswer { nonce, yes }, out);
+    }
+
+    /// An answer to this replica's pre-vote, counted only in the round it
+    /// answers. With f peers saying yes, the wait still run out and no
+    /// promise in the way, the view is raised.
+    fn on_pre_vote_answer(
+        &mut self,
+        now: Nanos,
+        from: u16,
+        nonce: u64,
+        yes: bool,
+        out: &mut Vec<Output>,
+    ) {
+        let Some(a) = self.asking.as_mut() else {
+            return;
+        };
+        if a.nonce != nonce {
+            return;
+        }
+        if yes {
+            a.yes |= 1 << from;
+        } else {
+            a.yes &= !(1 << from);
+        }
+        let agreed = a.yes.count_ones() as usize >= self.f;
+        if agreed && self.overdue(now) && !self.promised(now) {
+            self.start_view_change(now, self.view + 1, out);
         }
     }
 
@@ -2076,7 +2222,7 @@ impl Replica {
             s.goal = best.1.head;
             self.sync = Some(s);
         }
-        self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+        self.wait_on(now);
     }
 
     fn finish_install(&mut self, now: Nanos, out: &mut Vec<Output>) {
@@ -2297,7 +2443,7 @@ impl Replica {
             s.want.pop_front();
             s.matched = h.last().0;
             if s.exact {
-                self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+                self.wait_on(now);
             }
         }
     }
@@ -3056,7 +3202,7 @@ impl Replica {
         if self.install.is_some() {
             // A new primary taking the chosen log through a snapshot is at
             // work on the view.
-            self.deadline = self.deadline.max(now + self.cfg.election_timeout);
+            self.wait_on(now);
         }
     }
 

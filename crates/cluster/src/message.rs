@@ -178,6 +178,22 @@ pub enum Body {
         /// Where in its file to start.
         offset: u64,
     },
+    /// From a replica whose wait for its primary, or for the view it is
+    /// changing to, has run out: has the receiver stopped hearing from it
+    /// too? The sender has not raised its view, and does so only when
+    /// enough of its peers say yes.
+    PreVote {
+        /// A number the answers must repeat.
+        nonce: u64,
+    },
+    /// The answer to a pre-vote.
+    PreVoteAnswer {
+        /// The nonce of the pre-vote.
+        nonce: u64,
+        /// Whether the sender has not heard from the primary for an
+        /// election timeout either, and would take part in a view change.
+        yes: bool,
+    },
 }
 
 /// Why bytes are not a message.
@@ -206,6 +222,8 @@ const RECOVERY: u8 = 11;
 const RECOVERY_RESPONSE: u8 = 12;
 const INSTALL_SNAP: u8 = 13;
 const SNAP_REQUEST: u8 = 14;
+const PRE_VOTE: u8 = 15;
+const PRE_VOTE_ANSWER: u8 = 16;
 
 /// The size of one header in a Headers message.
 const HEADER_BYTES: usize = 36;
@@ -241,6 +259,8 @@ impl Message {
             Body::RecoveryResponse { .. } => RECOVERY_RESPONSE,
             Body::InstallSnap { .. } => INSTALL_SNAP,
             Body::SnapRequest { .. } => SNAP_REQUEST,
+            Body::PreVote { .. } => PRE_VOTE,
+            Body::PreVoteAnswer { .. } => PRE_VOTE_ANSWER,
         };
         out.push(tag);
         put_u64(out, self.cluster_id);
@@ -370,6 +390,11 @@ impl Message {
             Body::SnapRequest { snap_lsn, offset } => {
                 put_u64(out, *snap_lsn);
                 put_u64(out, *offset);
+            }
+            Body::PreVote { nonce } => put_u64(out, *nonce),
+            Body::PreVoteAnswer { nonce, yes } => {
+                put_u64(out, *nonce);
+                out.push(u8::from(*yes));
             }
         }
     }
@@ -516,6 +541,16 @@ impl Message {
                 snap_lsn: r.u64()?,
                 offset: r.u64()?,
             },
+            PRE_VOTE => Body::PreVote { nonce: r.u64()? },
+            PRE_VOTE_ANSWER => {
+                let nonce = r.u64()?;
+                let yes = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DecodeError("a flag is neither 0 nor 1")),
+                };
+                Body::PreVoteAnswer { nonce, yes }
+            }
             _ => return Err(DecodeError("unknown message")),
         };
         if r.left() != 0 {
@@ -686,6 +721,15 @@ mod tests {
             Body::SnapRequest {
                 snap_lsn: 40,
                 offset: 64,
+            },
+            Body::PreVote { nonce: 13 },
+            Body::PreVoteAnswer {
+                nonce: 13,
+                yes: true,
+            },
+            Body::PreVoteAnswer {
+                nonce: 13,
+                yes: false,
             },
         ]
     }

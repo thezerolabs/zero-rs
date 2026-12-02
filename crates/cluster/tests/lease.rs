@@ -245,12 +245,19 @@ fn a_backup_cut_off_from_its_primary_cannot_take_the_group_from_it_while_the_oth
         let (b, c) = ((p + 1) % 3, (p + 2) % 3);
         let view = g.replica(p).view();
         g.cut(p, c, true);
-        // The backup cut off asks again and again for a view change. The
-        // other, which hears from the primary and promises in every answer,
-        // joins none of them under leases: the primary keeps its group,
-        // and commits with it.
+        // The backup cut off asks its peer, its wait run out, and is told
+        // no, for the peer hears from the primary: it raises no view.
         g.run(3_000);
-        assert!(g.replica(c).view() > view, "it asked for a view change");
+        assert!(g.replica(c).counters().pre_votes > 0, "it asked its peer");
+        assert_eq!(g.replica(c).view(), view, "it raised its view alone");
+        assert_eq!(g.replica(b).view(), view);
+        // A replica that raises its view without asking, as one that does
+        // not know the question would, asks again and again for a view
+        // change. The other, which hears from the primary and promises in
+        // every answer, joins none of them under leases: the primary keeps
+        // its group, and commits with it.
+        let joined = asked_until_it_joins(&mut g, b, c, view + 1, 3_000);
+        assert_eq!(joined.is_none(), keeps);
         assert_eq!(g.replica(b).view() == view, keeps);
         if keeps {
             assert_eq!(g.primary(), Some(p));
