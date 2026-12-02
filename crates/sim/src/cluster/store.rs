@@ -115,11 +115,18 @@ enum Inner {
 /// One replica's store, while the replica runs.
 pub struct ReplicaStore {
     inner: Inner,
+    /// The disk, whose clock the store's steps move to the group's time,
+    /// and whose stalls hold them up.
+    disk: SimDisk,
     rng: Rng,
     latency: (Nanos, Nanos),
     queue: VecDeque<DiskOp>,
-    /// When the operation under way takes its next step.
+    /// When the operation under way takes its next step, or gives its
+    /// answer.
     due: Option<Nanos>,
+    /// The answer of the operation under way, held while the calls of its
+    /// last step take the time they stalled for.
+    answer: Option<DiskDone>,
     /// The cut under way: the last position it keeps.
     cutting: Option<u64>,
     /// What it began or answered that the check of cuts follows, since
@@ -192,6 +199,7 @@ impl ReplicaStore {
                 let (mut store, boot, stats) = SegmentStore::boot(log, meta, shape)?;
                 store.keep_snapshots(snap)?;
                 store.track_held();
+                store.poll_writes();
                 let inner = Inner::Segments {
                     store,
                     pending: None,
@@ -201,10 +209,12 @@ impl ReplicaStore {
         };
         let store = ReplicaStore {
             inner,
+            disk: disk.clone(),
             rng: Rng::new(seed),
             latency,
             queue: VecDeque::new(),
             due: None,
+            answer: None,
             cutting: None,
             steps: Vec::new(),
         };
@@ -279,17 +289,35 @@ impl ReplicaStore {
     }
 
     /// Takes the next step of the operation under way, which is due at or
-    /// before `now`. Returns its report if it is done; the next operation
-    /// then starts at once.
+    /// before `now`. Returns its report if it is done, once the calls of
+    /// its last step have taken the time they stalled for; the next
+    /// operation then starts at once. A step whose calls stalled comes that
+    /// much later, as does a write the disk takes its time over, and a
+    /// write that hangs holds the operation for as long as the store runs.
     pub fn advance(&mut self, now: Nanos) -> Option<DiskDone> {
         self.due?;
-        let stepped = match &mut self.inner {
-            Inner::Batches { store, pending, .. } => pending.as_mut().map(|p| store.step(p)),
-            Inner::Segments { store, pending } => pending.as_mut().map(|p| store.step(p)),
-        };
-        let Some(done) = stepped.flatten() else {
-            self.due = Some(now + self.delay());
-            return None;
+        let done = match self.answer.take() {
+            Some(done) => done,
+            None => {
+                let (stepped, stalled) = self.on_disk(now, |inner| match inner {
+                    Inner::Batches { store, pending, .. } => {
+                        pending.as_mut().map(|p| store.step(p))
+                    }
+                    Inner::Segments { store, pending } => pending.as_mut().map(|p| store.step(p)),
+                });
+                match stepped.flatten() {
+                    None => {
+                        self.due = Some(now + stalled + self.delay());
+                        return None;
+                    }
+                    Some(done) if stalled > 0 => {
+                        self.answer = Some(done);
+                        self.due = Some(now + stalled);
+                        return None;
+                    }
+                    Some(done) => done,
+                }
+            }
         };
         match &mut self.inner {
             Inner::Batches { pending, .. } => *pending = None,
@@ -307,6 +335,15 @@ impl ReplicaStore {
             self.start_next(now);
         }
         Some(done)
+    }
+
+    /// Runs `call` on the store at time `now`, with the disk's clock moved
+    /// up to it first, and says how long the disk's calls stalled.
+    fn on_disk<T>(&mut self, now: Nanos, call: impl FnOnce(&mut Inner) -> T) -> (T, Nanos) {
+        self.disk.clock().advance_to(now);
+        let before = self.disk.stats().stalled_nanos;
+        let out = call(&mut self.inner);
+        (out, self.disk.stats().stalled_nanos - before)
     }
 
     fn delay(&mut self) -> Nanos {
@@ -331,11 +368,11 @@ impl ReplicaStore {
             DiskOp::Truncate { after } => self.cutting = Some(*after),
             _ => {}
         }
-        match &mut self.inner {
+        let ((), stalled) = self.on_disk(now, |inner| match inner {
             Inner::Batches { store, pending, .. } => *pending = Some(store.begin(op)),
             Inner::Segments { store, pending } => *pending = Some(store.begin(op)),
-        }
-        self.due = Some(now + self.delay());
+        });
+        self.due = Some(now + stalled + self.delay());
     }
 }
 
