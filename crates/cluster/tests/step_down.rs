@@ -74,6 +74,7 @@ fn a_primary_that_no_answer_reaches_gives_its_view_up_and_the_others_go_on() {
         let q = goes_on_without(&mut g, p, view).expect("a new primary without a heal");
         assert_ne!(q, p);
         assert_ne!(g.replica(p).role(), Role::Primary);
+        assert_eq!(g.replica(p).counters().step_downs, 1);
         for b in (0..3).filter(|&b| b != p) {
             assert!(g.blocked[b][p], "no link was restored");
         }
@@ -138,6 +139,9 @@ fn a_primary_that_keeps_hearing_a_quorum_keeps_its_view() {
             g.run(TIMEOUT);
             assert_eq!(g.primary(), Some(p));
             assert_eq!(g.replica(p).view(), view);
+        }
+        for (i, r) in g.up() {
+            assert_eq!(r.counters().step_downs, 0, "replica {i} gave a view up");
         }
     }
 }

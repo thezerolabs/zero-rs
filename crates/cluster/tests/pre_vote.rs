@@ -147,40 +147,81 @@ fn backups_that_lost_their_primary_choose_a_new_one_once_they_can_ask_each_other
     g.commit_batches(1);
 }
 
-#[test]
-fn a_backup_that_hears_its_primary_says_no_to_a_peer_and_yes_to_that_primary_when_it_asks() {
-    let (mut g, p, view) = settled_group(3, 55);
-    let (b, c) = ((p + 1) % 3, (p + 2) % 3);
-    g.run(20);
+/// Hands replica `to` a message of `view` as if `from` had sent it.
+fn hand(g: &mut Group, to: usize, from: usize, view: u64, body: Body) {
+    g.call(to, |r, now, out| {
+        let message = Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: from as u16,
+            view,
+            body,
+        };
+        r.receive(now, message, out)
+    });
+}
+
+/// Hands replica `to` a pre-vote of `from` and returns what it answers.
+fn answer(g: &mut Group, to: usize, from: usize, nonce: u64) -> Option<bool> {
+    let view = g.replica(to).view();
+    g.sent.clear();
     g.recording = true;
-    let mut asked = |from: usize, view: u64, nonce: u64| {
-        g.call(b, |r, now, out| {
-            let question = Message {
-                cluster_id: CLUSTER,
-                partition: 0,
-                from: from as u16,
-                view,
-                body: Body::PreVote { nonce },
-            };
-            r.receive(now, question, out)
-        });
-    };
-    // The other backup asks: this one heard from the primary a moment ago.
-    asked(c, view, 7);
-    // The primary asks, as one that left its view and cannot bring the
-    // next about would: no one is left to wait for.
-    asked(p, view + 1, 8);
-    let answers: Vec<(usize, u64, bool)> = g
-        .sent
-        .iter()
-        .filter_map(|(from, to, m, _)| match m.body {
-            Body::PreVoteAnswer { nonce, yes } if *from as usize == b => {
-                Some((*to as usize, nonce, yes))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(answers, vec![(c, 7, false), (p, 8, true)]);
-    assert_eq!(g.replica(b).view(), view, "an answer changed its view");
-    assert_eq!(g.replica(b).role(), Role::Backup);
+    hand(g, to, from, view, Body::PreVote { nonce });
+    g.recording = false;
+    g.sent.iter().find_map(|(s, t, m, _)| match m.body {
+        Body::PreVoteAnswer { nonce: n, yes }
+            if (*s as usize, *t as usize, n) == (to, from, nonce) =>
+        {
+            Some(yes)
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn a_peer_says_no_until_it_has_itself_waited_an_election_timeout_whatever_a_new_primary_sends_it() {
+    let (mut g, p, view) = settled_group(3, 55);
+    // The primary of the next view is `c`. An election timeout is 500
+    // steps.
+    let (c, b) = ((p + 1) % 3, (p + 2) % 3);
+    g.run(20);
+
+    // A backup that hears its primary says no.
+    assert_eq!(answer(&mut g, b, c, 1), Some(false));
+
+    // Cut off, it says no until an election timeout has passed since it
+    // last heard from its primary, and yes after that.
+    g.isolate(b, true);
+    g.run(400);
+    assert_eq!(answer(&mut g, b, c, 2), Some(false));
+    g.run(200);
+    assert_eq!(answer(&mut g, b, c, 3), Some(true));
+    assert_eq!(
+        (g.replica(b).view(), g.replica(b).role()),
+        (view, Role::Backup),
+        "an answer changed it"
+    );
+
+    // It takes the next view up, and says no again: that view may yet come
+    // about.
+    hand(&mut g, b, c, view + 1, Body::StartViewChange);
+    assert_eq!(g.replica(b).view(), view + 1);
+    assert_eq!(answer(&mut g, b, p, 4), Some(false));
+
+    // The new view's primary goes on sending, which puts this replica's own
+    // wait off: it asks no one. But the view has not come about an election
+    // timeout after it took it up, and a peer that asks then is told yes: a
+    // primary that never finishes does not hold the group.
+    let asked = g.replica(b).counters().pre_votes;
+    for _ in 0..6 {
+        g.run(100);
+        hand(&mut g, b, c, view + 1, Body::StartViewChange);
+    }
+    assert_eq!(
+        g.replica(b).counters().pre_votes,
+        asked,
+        "its own wait was put off"
+    );
+    assert_eq!(answer(&mut g, b, p, 5), Some(true));
+    assert_eq!(g.replica(b).view(), view + 1);
 }

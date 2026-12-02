@@ -144,6 +144,9 @@ pub struct Counters {
     /// Rounds in which it asked its peers, its wait for the primary run
     /// out, whether they had stopped hearing from it too.
     pub pre_votes: u64,
+    /// Views it gave up as their primary because it had stopped hearing
+    /// from a quorum.
+    pub step_downs: u64,
     /// Views it started as their primary.
     pub views_started: u64,
     /// Recoveries with a nonce.
@@ -501,6 +504,9 @@ pub struct Replica {
     /// the time the round it answered was sent, plus what it promised, at
     /// most `lease_duration`, less `max_clock_drift` (D381).
     leases: Vec<Nanos>,
+    /// When the last acknowledgement of each backup in this view arrived,
+    /// or when the view started.
+    heard: Vec<Nanos>,
     /// Heartbeat rounds of this view and when they were sent, oldest first,
     /// one every `lease_duration / SENT_GRAIN` at most.
     sent: VecDeque<(u64, Nanos)>,
@@ -522,8 +528,7 @@ pub struct Replica {
     sent_ack: u64,
     echo: bool,
     /// When it last heard from the primary of its view, or, in a view
-    /// change, when it last had reason to wait for the new view: when it
-    /// took the view up, or heard from its primary at work on it.
+    /// change, when it took the view up.
     last_heard: Nanos,
     patience: Nanos,
     /// The pre-vote under way, while a wait has run out.
@@ -618,6 +623,7 @@ impl Replica {
             round: 0,
             reads: VecDeque::new(),
             leases: vec![0; n],
+            heard: vec![now; n],
             sent: VecDeque::new(),
             next_heartbeat: now,
             blocked_since: None,
@@ -792,6 +798,9 @@ impl Replica {
                     }
                     if self.blocked(now) {
                         self.start_view_change(now, self.view + 1, out);
+                    } else if self.deserted(now) {
+                        self.counters.step_downs += 1;
+                        self.start_view_change(now, self.view + 1, out);
                     } else if now >= self.next_heartbeat {
                         self.heartbeat(now, out);
                     }
@@ -865,7 +874,7 @@ impl Replica {
                 self.on_install_snap(now, from, id, offset, crc, chunk)
             }
             _ if self.status == Status::Recovering => {}
-            Body::PreVote { nonce } => self.on_pre_vote(now, from, view, nonce, out),
+            Body::PreVote { nonce } => self.on_pre_vote(now, from, nonce, out),
             Body::PreVoteAnswer { nonce, yes } => {
                 self.on_pre_vote_answer(now, from, nonce, yes, out)
             }
@@ -895,7 +904,11 @@ impl Replica {
                 hash,
                 round,
                 lease,
-            } => self.on_prepare_ok(from, view, head, hash, round, lease),
+            } => {
+                if self.on_prepare_ok(from, view, head, hash, round, lease) {
+                    self.heard[from as usize] = now;
+                }
+            }
             Body::Commit { .. } => self.on_commit(now, from, view, body, out),
         }
         self.progress(now, out);
@@ -1711,6 +1724,9 @@ impl Replica {
         i.checked_sub(1).map(|i| self.sent[i].1)
     }
 
+    /// Takes a backup's acknowledgement. Returns whether it is one of this
+    /// primary's view: then the backup has been heard from, whatever it
+    /// holds.
     fn on_prepare_ok(
         &mut self,
         from: u16,
@@ -1719,9 +1735,9 @@ impl Replica {
         hash: u64,
         round: u64,
         lease: u64,
-    ) {
+    ) -> bool {
         if view != self.view || !self.is_primary() {
-            return;
+            return false;
         }
         let j = from as usize;
         self.rounds[j] = self.rounds[j].max(round);
@@ -1740,6 +1756,31 @@ impl Replica {
             let until = sent.saturating_add(lease.min(self.cfg.lease_duration) - drift);
             self.leases[j] = self.leases[j].max(until);
         }
+        true
+    }
+
+    /// Whether this primary has gone without the answers of a quorum for
+    /// too long: fewer than f backups have acknowledged anything in this
+    /// view within twice the election timeout, so that with itself it has
+    /// heard from fewer than a quorum. It can commit nothing then, and it
+    /// gives the view up. Without that, a backup that still hears it would
+    /// go on telling the peers that ask to wait: where what the primary
+    /// sends arrives and the answers to it are lost, or where it reaches
+    /// fewer backups than it needs, the group would stand still for as
+    /// long as the links stay as they are.
+    ///
+    /// Twice the election timeout is the longest a backup waits before it
+    /// asks for a new view, so where the backups that lost the primary can
+    /// agree among themselves they have done so before this acts. Under
+    /// leases the primary first lets the leases it counts on run out:
+    /// until then it answers reads as before.
+    fn deserted(&self, now: Nanos) -> bool {
+        let me = self.cfg.replica as usize;
+        let limit = self.cfg.election_timeout.saturating_mul(2);
+        let heard = (0..self.heard.len())
+            .filter(|&j| j != me && now < self.heard[j].saturating_add(limit))
+            .count();
+        heard < self.f && !self.leased(now)
     }
 
     /// A message from the primary of `view`: follows it into that view if
@@ -1970,20 +2011,22 @@ impl Replica {
     }
 
     /// In a view change, a message from the new view's primary shows that
-    /// it is at work on the view: the wait for it starts again.
+    /// it is at work on the view: this replica's wait for it starts again.
     fn heard_from_new_primary(&mut self, now: Nanos, from: u16, view: u64) {
         if self.status == Status::ViewChange && view == self.view && from == self.primary_of(view) {
             self.wait_on(now);
         }
     }
 
-    /// In a view change, puts off the end of the wait for the new view by
-    /// an election timeout from now: its primary is at work on it. A
-    /// pre-vote under way is dropped, and a peer that asks is told no until
-    /// the wait has run again.
+    /// In a view change, puts off the end of this replica's own wait for
+    /// the new view by an election timeout from now: its primary is at
+    /// work on it. A pre-vote under way is dropped. What it answers a peer
+    /// that asks does not change: a view that has not come about an
+    /// election timeout after this replica took it up may be left, however
+    /// busy its primary is, or a primary that can never finish would hold
+    /// the group for good.
     fn wait_on(&mut self, now: Nanos) {
         self.deadline = self.deadline.max(now + self.cfg.election_timeout);
-        self.last_heard = now;
         self.asking = None;
     }
 
@@ -2040,18 +2083,17 @@ impl Replica {
 
     /// A peer's wait has run out, and it asks before it raises its view.
     /// The answer is yes when this replica could take part in a view
-    /// change and has itself not heard from the primary, or of the new
-    /// view it is changing to, for an election timeout. A backup that
-    /// hears its primary says no, and so does the primary: so a replica
-    /// that is cut off, alone or with fewer than a quorum, cannot move the
-    /// group out of a view whose primary still reaches a quorum. When the
-    /// one that asks is the primary of this replica's view, it is the one
-    /// this replica waits on that gives the view up, and having heard from
-    /// it is no reason to say no: a new primary that cannot finish taking
-    /// its view up is let go this way. Answering changes nothing here.
-    fn on_pre_vote(&mut self, now: Nanos, from: u16, view: u64, nonce: u64, out: &mut Vec<Output>) {
-        let own = view >= self.view && from == self.primary_of(self.view);
-        let quiet = own || now >= self.last_heard.saturating_add(self.cfg.election_timeout);
+    /// change and, as a backup, has itself not heard from its primary for
+    /// an election timeout, or, in a view change, took the view up an
+    /// election timeout ago and it has not come about. A backup that hears
+    /// its primary says no, and so does the primary: so a replica that is
+    /// cut off, alone or with fewer than a quorum, cannot move the group
+    /// out of a view whose primary still reaches a quorum. In a view
+    /// change what the new primary has sent since does not count: it has
+    /// no view yet to lose, and one that cannot finish taking its view up
+    /// is let go this way. Answering changes nothing here.
+    fn on_pre_vote(&mut self, now: Nanos, from: u16, nonce: u64, out: &mut Vec<Output>) {
+        let quiet = now >= self.last_heard.saturating_add(self.cfg.election_timeout);
         let free = match self.status {
             Status::Normal => !self.is_primary(),
             Status::ViewChange => true,
@@ -2276,6 +2318,7 @@ impl Replica {
         self.acks.fill(0);
         self.rounds.fill(0);
         self.leases.fill(0);
+        self.heard.fill(now);
         self.sent.clear();
         self.counters.views_started += 1;
         out.push(Output::Role {

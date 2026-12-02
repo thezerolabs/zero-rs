@@ -337,6 +337,9 @@ pub struct ClusterReport {
     /// Rounds in which a replica asked its peers before it raised its
     /// view.
     pub pre_votes: u64,
+    /// Views given up by a primary that had stopped hearing from a
+    /// quorum.
+    pub step_downs: u64,
     /// Views started by their primary.
     pub views_started: u64,
     /// Recoveries with a nonce.
@@ -473,6 +476,7 @@ fn add(sum: &mut Counters, c: &Counters) {
     sum.leased_reads += c.leased_reads;
     sum.view_changes += c.view_changes;
     sum.pre_votes += c.pre_votes;
+    sum.step_downs += c.step_downs;
     sum.views_started += c.views_started;
     sum.recoveries += c.recoveries;
     sum.truncated += c.truncated;
@@ -669,6 +673,7 @@ impl ClusterWorld {
         r.leased_reads = c.leased_reads;
         r.view_changes = c.view_changes;
         r.pre_votes = c.pre_votes;
+        r.step_downs = c.step_downs;
         r.views_started = c.views_started;
         r.recoveries = c.recoveries;
         r.repaired = c.repaired;

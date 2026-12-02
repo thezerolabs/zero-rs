@@ -84,7 +84,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 35] = [
+const COUNTS: [&str; 36] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -120,9 +120,10 @@ const COUNTS: [&str; 35] = [
     "reads answered under a lease",
     "acknowledgements held to what the sender's store had answered",
     "rounds of asking before a view was raised",
+    "views given up by a primary that heard no quorum",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 35] {
+fn counts(r: &ClusterReport) -> [u64; 36] {
     [
         r.writes[0],
         r.writes[1],
@@ -159,6 +160,7 @@ fn counts(r: &ClusterReport) -> [u64; 35] {
         r.leased_reads,
         r.acks,
         r.pre_votes,
+        r.step_downs,
     ]
 }
 
@@ -850,6 +852,13 @@ fn cut_off_and_healed(seed: u64, replicas: u16) {
             "seed {seed}: replica {a} raised its view"
         );
     }
+    for i in 0..n {
+        assert_eq!(
+            world.counters(i).step_downs,
+            0,
+            "seed {seed}: replica {i} gave a view up as a primary that hears no quorum"
+        );
+    }
     rules_kept(&mut world);
 }
 
@@ -934,6 +943,11 @@ fn primary_without_a_quorum(seed: u64, replicas: u16) {
         world.replica(p).map(|r| r.role()),
         Some(Role::Primary),
         "seed {seed}: the old primary still leads"
+    );
+    assert_eq!(
+        world.counters(p).step_downs,
+        1,
+        "seed {seed}: the old primary gave its view up once, as one that hears no quorum"
     );
     settle(&mut world);
     rules_kept(&mut world);
