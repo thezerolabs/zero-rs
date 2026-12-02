@@ -133,11 +133,11 @@ kept by the shared code (`../common/`); the rest by this driver.
 | One stream, one writer | one exclusive publication on stream 1001 (`Main.java:99`, `:151`), or one session of the cluster's ingress (`Main.java:228`); nothing else publishes on it |
 | Compression off | Aeron compresses nothing: the bytes are offered as they are (`Main.java:118`, `:168`, `:228`) |
 | Each message handed over once; a refusal not offered again | `Main.java:115-120`, `:165-174`, `:225-231`: one `offer` for each message; `BACK_PRESSURED`, `NOT_CONNECTED` and the rest are refusals under Aeron's word (`Setup.java`, `why`); `ADMIN_ACTION` alone is offered again at once (`:119`, `:169`, `:229`), the writer held up meanwhile, as `../common/README.md` says |
-| The decide step, where a handler runs | `Receiver.java:42-43` (`none`); `Member.java:127-128` (`quorum`): the counter and the message kept, `../common/Decide.java`; at `disk` the archive stores the messages, and nothing decides |
-| One acknowledgement for each message | `none`: one answer of 8 bytes for each message, sent until taken (`Receiver.java:47-53`); `disk`: the recording's position covers each message whose end it has passed, and each is acknowledged by itself (`Main.java:179-184`); `quorum`: one answer on the egress for each message, sent until taken (`Member.java:132-138`) |
+| The decide step, where a handler runs | `Receiver.java:42-43` (`none`); `Member.java:130-131` (`quorum`): the counter and the message kept, `../common/Decide.java`; at `disk` the archive stores the messages, and nothing decides |
+| One acknowledgement for each message | `none`: one answer of 8 bytes for each message, sent until taken (`Receiver.java:47-53`); `disk`: the recording's position covers each message whose end it has passed, and each is acknowledged by itself (`Main.java:179-184`); `quorum`: one answer on the egress for each message, sent until taken (`Member.java:135-141`) |
 | The clock read once the acknowledgement is in hand | `Main.java:106`, `:202` (`System.nanoTime()` in the handler of each answer); `Main.java:179-180` (the position read, then the clock) |
 | Taking acknowledgements never waits for sending, nor sending for them; on one thread, a look at least every 64 messages | the writer's own thread does both: `poll` after each burst takes every answer there is, up to 64 polls of 256 fragments (`Main.java:127-131`, `:236-240`), and never waits |
-| The levels | `Main.java:61-63` (which mode runs which level); `driver.sh:22-41` (`can`); `archive.properties:17-18` and `Member.java:73-74`, `:87` (the flushes) |
+| The levels | `Main.java:61-63` (which mode runs which level); `driver.sh:22-41` (`can`); `archive.properties:17-18` and `Member.java:73-74`, `:90` (the flushes) |
 | The cluster's session kept open in the grace | `Main.java:243`: a keep-alive after a second without an offer |
 | The line says the transport, and `nodes` | `Main.java:79`, `:83`, `:87`, `:92` |
 
@@ -180,9 +180,10 @@ documentation, samples and API and are not checked against 1.47:
   (`id,ingress,consensus,log,catchup,archive` separated by `|`), the log
   channel with `control-mode=manual` and a control endpoint for each
   member, `ConsensusModule.Context.replicationChannel`, which recent
-  releases require, and `ConsensusModule.Context.fileSyncLevel`; separate
-  `clusterDir`s for the consensus module and the service, as Aeron's
-  samples had them;
+  releases require, and `ConsensusModule.Context.fileSyncLevel`; one
+  `clusterDir` shared by the consensus module and the service
+  (`Member.java:80-82`), as Aeron's cluster samples are remembered to have
+  it, with their mark files and the recording log side by side;
 - that the cluster commits a position only once a majority of the members'
   recordings of the log have passed it, each recording's position moving
   only after its flush, so that a commit means `quorum`;

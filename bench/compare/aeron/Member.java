@@ -77,10 +77,13 @@ public final class Member {
                 .controlRequestChannel("aeron:ipc")
                 .controlRequestStreamId(Setup.ARCHIVE_CONTROL_STREAM)
                 .controlResponseChannel("aeron:ipc");
+        // One cluster folder for the consensus module and the service, as Aeron's cluster samples have it:
+        // their mark files and the cluster's recording log lie together there, where ClusterTool reads them.
+        File clusterDir = new File(data, "cluster");
         ConsensusModule.Context consensus = new ConsensusModule.Context()
                 .clusterMemberId(member)
                 .clusterMembers(members)
-                .clusterDir(new File(data, "consensus"))
+                .clusterDir(clusterDir)
                 .ingressChannel("aeron:udp")
                 .logChannel("aeron:udp?control-mode=manual|control=" + args.need("log-control"))
                 .replicationChannel("aeron:udp?endpoint=127.0.0.1:0")
@@ -88,7 +91,7 @@ public final class Member {
                 .archiveContext(archiveClient.clone());
         ClusteredServiceContainer.Context service = new ClusteredServiceContainer.Context()
                 .aeronDirectoryName(aeronDir)
-                .clusterDir(new File(data, "service"))
+                .clusterDir(clusterDir)
                 .archiveContext(archiveClient.clone())
                 .clusteredService(new DecideService());
         if (spin) {
