@@ -207,6 +207,58 @@ fn a_table_rebuilt_from_a_log_written_before_scopes_answers_a_retry_from_any_cal
     assert_eq!(snapshot(&e), before);
 }
 
+/// Alice and Bob of the tenant `t1`, and a caller with neither.
+const ALICE: (&[u8], &[u8]) = (b"alice", b"t1");
+const BOB: (&[u8], &[u8]) = (b"bob", b"t1");
+const NOBODY: (&[u8], &[u8]) = (b"", b"");
+
+/// Sends a deposit of `amount` with [`IDEM`] from `who`, and returns what
+/// came out once the engine settled.
+fn deposit(
+    e: &mut E,
+    token: u64,
+    (principal, tenant): (&[u8], &[u8]),
+    amount: u64,
+) -> Vec<(u64, Out)> {
+    e.command(
+        token,
+        &caller(principal, tenant),
+        Some(IDEM),
+        Command::Deposit(amount),
+    );
+    settle(e)
+}
+
+/// Sends each first command of
+/// [`two_callers_who_send_one_key_on_one_routing_key_are_each_decided_with_their_own_reply`]
+/// again, and checks that each is answered with its own caller's reply.
+fn each_retry_is_answered_with_its_own_reply(e: &mut E) {
+    assert_eq!(deposit(e, 4, ALICE, 5), vec![(4, duplicate(1, 5))]);
+    assert_eq!(deposit(e, 5, BOB, 7), vec![(5, duplicate(2, 12))]);
+    assert_eq!(deposit(e, 6, NOBODY, 1), vec![(6, duplicate(3, 13))]);
+    assert_eq!(e.state().balance(b"acct"), 13);
+}
+
+#[test]
+fn two_callers_who_send_one_key_on_one_routing_key_are_each_decided_with_their_own_reply() {
+    let log = MemLog::new();
+    let mut e = open(&log, None);
+    assert_eq!(deposit(&mut e, 1, ALICE, 5), vec![(1, accepted(1, 5))]);
+    assert_eq!(deposit(&mut e, 2, BOB, 7), vec![(2, accepted(2, 12))]);
+    assert_eq!(deposit(&mut e, 3, NOBODY, 1), vec![(3, accepted(3, 13))]);
+    each_retry_is_answered_with_its_own_reply(&mut e);
+    let taken = snapshot(&e);
+
+    // Rebuilt from the log.
+    let mut e = open(&log, None);
+    each_retry_is_answered_with_its_own_reply(&mut e);
+
+    // Restored from a snapshot.
+    let mut e = open(&log, Some((Lsn(3), &taken)));
+    each_retry_is_answered_with_its_own_reply(&mut e);
+    assert_eq!(log.payloads().len(), 3, "nothing more was recorded");
+}
+
 #[test]
 fn a_keyed_command_written_without_scopes_is_recorded_and_snapshotted_byte_for_byte_as_before() {
     let log = MemLog::new();
