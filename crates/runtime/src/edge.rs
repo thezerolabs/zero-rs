@@ -1193,6 +1193,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use std::num::NonZeroUsize;
+    use std::ops::RangeInclusive;
 
     use bytes::Bytes;
     use zr_base::SmallBytes;
@@ -1200,6 +1201,7 @@ mod tests {
         App, ApplyCtx, CodecError, DecideCtx, Log, PartitionId, QueryCtx, Refusal, RefusalCode,
         SnapshotStore, StoreError,
     };
+    use zr_engine::Outcome;
     use zr_io::{Faults, SimClock, SimDisk};
     use zr_testkit::MemLog;
 
@@ -1474,6 +1476,134 @@ mod tests {
         gate.open();
         assert_eq!(drain(&mut first), taken + 1);
         assert_eq!(drain(&mut second), 1_000);
+    }
+
+    /// Subscribes connections `conns` of `port` to `key` under request 1,
+    /// a few at a time so that they keep within the port's share, and reads
+    /// their answers.
+    fn subscribe_all(port: &mut EdgePort<Held>, conns: RangeInclusive<u64>, key: &str) {
+        let conns: Vec<u64> = conns.collect();
+        for some in conns.chunks(8) {
+            for conn in some {
+                port.subscribe(*conn, 1, key).unwrap();
+            }
+            assert_eq!(drain(port), some.len());
+        }
+    }
+
+    #[test]
+    fn drops_and_unsubscribes_past_the_share_wait_at_their_port_and_keep_no_other_port_out() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.request_queue = 64);
+        let handle = runtime.handle();
+        let mut first = runtime.edge(|| {}).unwrap();
+        let mut second = runtime.edge(|| {}).unwrap();
+        let share = first.share();
+        assert_eq!((share, second.share()), (18, 18));
+        // The second port's connections hold more subscriptions than the
+        // partition's queue has places.
+        subscribe_all(&mut second, 1..=84, "k");
+        assert_eq!(handle.stats(0).wait().unwrap().subscriptions, 84);
+        hold_up(&mut first, &gate, "k");
+        // Eighty of them go at once, and the second port drops their
+        // subscriptions.
+        for conn in 1..=80 {
+            second.drop_subscription(conn, 1, "k");
+        }
+        // The first port still has its whole share of the queue.
+        let refused: Vec<Refusal> = (1..=share as u64)
+            .filter_map(|request| first.command(1, request, Origin::key("k"), None, 1).err())
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "the second port's drops kept the first out of its share: {refused:?}"
+        );
+        // An unsubscribe is not refused either. What is past the second
+        // port's share waits at the port, in order.
+        for conn in 81..=84 {
+            second.unsubscribe(conn, 1, "k").unwrap();
+        }
+        assert_eq!(second.waiting_in(0), share);
+        assert_eq!(second.undropped(), 84 - share);
+        assert_eq!(second.outstanding(), 4);
+        // Nothing else the port sends the partition passes them.
+        let refusal = second
+            .command(90, 1, Origin::key("k"), None, 1)
+            .unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Overloaded);
+        assert_eq!(
+            refusal.detail,
+            "this edge has its whole share of the partition's queue in use"
+        );
+
+        // None is lost: once the partition goes on, they all reach it.
+        gate.open();
+        assert_eq!(drain(&mut first), share + 1);
+        let mut unsubscribed = 0;
+        wait_for("the second port's drops and unsubscribes", || {
+            while let Some(event) = second.poll() {
+                if let EdgeEvent::Outcome {
+                    outcome: Outcome::Unsubscribed,
+                    ..
+                } = event
+                {
+                    unsubscribed += 1;
+                }
+            }
+            second.undropped() == 0 && second.outstanding() == 0
+        });
+        assert_eq!(unsubscribed, 4);
+        wait_for("the subscriptions to end", || {
+            handle.stats(0).wait().unwrap().subscriptions == 0
+        });
+    }
+
+    #[test]
+    fn an_unsubscribe_that_waits_at_its_port_when_the_partition_closes_is_answered_by_the_port() {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.edge_share = NonZeroUsize::new(2));
+        let mut port = runtime.edge(|| {}).unwrap();
+        subscribe_all(&mut port, 1..=4, "k");
+        hold_up(&mut port, &gate, "k");
+        // Two drops take the port's share, and two unsubscribes wait at the
+        // port.
+        port.drop_subscription(1, 1, "k");
+        port.drop_subscription(2, 1, "k");
+        port.unsubscribe(3, 1, "k").unwrap();
+        port.unsubscribe(4, 1, "k").unwrap();
+        assert_eq!((port.undropped(), port.outstanding()), (2, 3));
+
+        // The runtime shuts down before the port sends them, and the port
+        // answers each with what the partition's closed queue says.
+        gate.open();
+        runtime.shutdown();
+        let mut answers = Vec::new();
+        wait_for("an answer to each unsubscribe", || {
+            while let Some(event) = port.poll() {
+                if let EdgeEvent::Outcome { conn, outcome, .. } = event
+                    && conn != 0
+                {
+                    answers.push((conn, outcome));
+                }
+            }
+            port.outstanding() == 0
+        });
+        assert_eq!(port.undropped(), 0);
+        let codes: Vec<(u64, Option<RefusalCode>)> = answers
+            .iter()
+            .map(|(conn, outcome)| match outcome {
+                Outcome::Refused(refusal) => (*conn, Some(refusal.code)),
+                _ => (*conn, None),
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                (3, Some(RefusalCode::ShuttingDown)),
+                (4, Some(RefusalCode::ShuttingDown))
+            ],
+            "{answers:?}"
+        );
     }
 
     #[test]
