@@ -211,9 +211,9 @@ mod tests {
         assert_eq!(inbox.bytes(), 0);
         assert!(!inbox.is_full());
 
-        inbox.push(answer(2, 400));
+        inbox.push(answer(2, 500));
         assert!(!inbox.is_full());
-        inbox.push(answer(3, 400));
+        inbox.push(answer(3, 500));
         assert!(inbox.is_full());
         assert_eq!(inbox.len(), 2);
         inbox.pop();
