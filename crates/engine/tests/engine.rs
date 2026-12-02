@@ -988,12 +988,15 @@ fn a_position_the_partition_has_not_reached_is_refused() {
     let a = Caller::key(b"a");
     e.query(2, &a, Some(Lsn(1)), &Query::Balance);
     e.query(3, &a, Some(Lsn(2)), &Query::Balance);
+    // The refusal tells how far the partition has gone, the deposit
+    // counted, so it waits for the deposit to be durable as the answer does.
+    let early = drain(&mut e);
+    assert!(early.is_empty(), "{early:?}");
     let out = settle(&mut e);
-    // The refusal waits for nothing, so it comes out first (D158).
-    assert_eq!(out[0].0, 3);
-    assert!(refused(&out[0].1, RefusalCode::BadMessage));
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(out[0], (1, accepted(1, 5)));
     assert_eq!(
-        out[2],
+        out[1],
         (
             2,
             Outcome::Answer {
@@ -1002,6 +1005,9 @@ fn a_position_the_partition_has_not_reached_is_refused() {
             }
         )
     );
+    assert_eq!(out[2].0, 3);
+    assert!(refused(&out[2].1, RefusalCode::BadMessage));
+    assert_eq!(out[2].1, Outcome::Refused(Refusal::no_such_position()));
 }
 
 // ---- timers

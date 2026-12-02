@@ -263,11 +263,13 @@ fn a_command_refused_in_the_middle_of_a_batch_leaves_the_commands_around_it_comm
     e.command(1, &Caller::key(b"a"), None, 3);
     e.command(2, &Caller::key(b"b"), None, CUT);
     e.command(3, &Caller::key(b"a"), None, 4);
-    refused_internal(&mut e, 2);
-    assert_eq!(
-        settle(&mut e),
-        vec![(1, accepted(1, 3)), (3, accepted(2, 7))]
-    );
+    let out = settle(&mut e);
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(out[0], (1, accepted(1, 3)));
+    assert_eq!(out[1].0, 2);
+    let refusal = out[1].1.refusal().expect("the second command is refused");
+    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
+    assert_eq!(out[2], (3, accepted(2, 7)));
     assert_eq!(log.appends(), appends + 1, "the three were in one batch");
     assert_eq!(log.payloads().len(), 2);
 

@@ -27,9 +27,10 @@ const FORMAT_LIMIT: usize = (1 << 28) - 1;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
     /// Only once every record decided before it is durable. The default. A
-    /// refusal, which says nothing about the state, and the stored reply to
-    /// a repeat of a command that is already durable, which reveals nothing
-    /// else, come out at once.
+    /// refusal that says nothing about the state, and the stored reply to a
+    /// repeat of a command that is already durable, which reveals nothing
+    /// else, come out at once. A refusal that rests on the state waits as an
+    /// answer does (see [`Engine::next_outcome`]).
     #[default]
     Strict,
     /// As soon as it is decided. The log still syncs every batch, but a
@@ -481,9 +482,9 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     flying: Option<Lsn>,
     /// When the next append begins, if the log asks for a wait (D419).
     gather: Gather,
-    /// Outcomes that reveal nothing that is not durable: refusals, and the
-    /// replies to repeats of durable commands. They come out ahead of
-    /// `held`.
+    /// Outcomes that reveal nothing that is not durable: refusals that say
+    /// nothing about the state, and the replies to repeats of durable
+    /// commands. They come out ahead of `held`.
     ready: VecDeque<Held<A, T>>,
     held: VecDeque<Held<A, T>>,
     waiting: usize,
@@ -990,8 +991,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let lsn = match self.write_record(caller.key, idem, None) {
             Ok(lsn) => lsn,
             Err((_, refusal)) => {
+                // The application accepted the command on a state that may
+                // hold records not yet durable, and the refusal tells as
+                // much, so it waits for them as a rejection would.
                 self.facts.clear();
-                return self.refuse(token, refusal);
+                return self.refuse_held(token, refusal);
             }
         };
         self.stats.accepted += 1;
@@ -1015,7 +1019,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// `after` asks for an answer that reflects at least that position. The
     /// state always reflects every position the engine has given out, so a
-    /// position beyond that is not one of this partition's and is refused.
+    /// position beyond that is not one of this partition's and is refused,
+    /// once every record decided before it is durable, as an answer would
+    /// be.
     ///
     /// If the application panics while it answers, the engine takes the
     /// panic: this one query is refused `Internal` with what the panic
@@ -1027,8 +1033,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if after.is_some_and(|lsn| lsn > self.assigned) {
-            // As the gateway refuses a position of another partition.
-            return self.refuse(token, Refusal::no_such_position());
+            // As the gateway refuses a position of another partition. It
+            // tells how far the partition has gone, so it waits as the
+            // answer would.
+            return self.refuse_held(token, Refusal::no_such_position());
         }
         let ctx = QueryCtx {
             partition: self.cfg.partition,
@@ -1048,7 +1056,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         panic_text(&*payload)
                     ),
                 );
-                return self.refuse(token, refusal);
+                // What the panic said came from reading the state.
+                return self.refuse_held(token, refusal);
             }
         };
         self.stats.queries += 1;
@@ -1100,8 +1109,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// A position the log no longer holds the records after (D48) gets a
     /// `Subscribed` and then at once `Lagged`, at the first position the log
-    /// holds. A position the partition has not reached is refused, and so is
-    /// a token already subscribed to the key. Over `max_catching_up`
+    /// holds. A position the partition has not reached is refused, once
+    /// every record decided before it is durable, and so is (at once) a
+    /// token already subscribed to the key. Over `max_catching_up`
     /// catch-ups at once, the subscribe is refused as overloaded.
     ///
     /// A record that publishes several items gives each its position, so a
@@ -1113,8 +1123,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if after > self.assigned {
-            // As the gateway refuses a position of another partition.
-            return self.refuse(token, Refusal::no_such_position());
+            // As the gateway refuses a position of another partition, and
+            // held as the query's refusal is.
+            return self.refuse_held(token, Refusal::no_such_position());
         }
         if after == self.assigned {
             return self.subscribe(token, key);
@@ -1454,11 +1465,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// The next outcome that may be released, with the token it is for.
     ///
-    /// A refusal says nothing about the state, and the reply to a repeat of
-    /// a durable command reveals only durable facts, so these come out at
-    /// once, ahead of whatever waits for the log. Everything else comes out
-    /// in the order it was produced; under [`Durability::Strict`], none of it
-    /// before every record decided before it is durable.
+    /// A refusal that says nothing about the state (a full queue, a stopped
+    /// engine, a bound on subscriptions) and the reply to a repeat of a
+    /// durable command, which reveals only durable facts, come out at once,
+    /// ahead of whatever waits for the log. Everything else comes out in the
+    /// order it was produced; under [`Durability::Strict`], none of it before
+    /// every record decided before it is durable. That includes a refusal
+    /// that rests on the state: of a command the application accepted whose
+    /// record cannot be written, of a read after a position the partition
+    /// has not reached, and of a query the application panicked while
+    /// answering.
     pub fn next_outcome(&mut self) -> Option<(T, Outcome<A>)> {
         self.check();
         let held = match self.ready.pop_front() {
@@ -1538,10 +1554,17 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         });
     }
 
-    /// A refusal says nothing about the state, so it waits for nothing.
+    /// A refusal that says nothing about the state waits for nothing.
     fn refuse(&mut self, token: T, refusal: Refusal) {
         self.stats.refused += 1;
         self.ready_now(token, Outcome::Refused(refusal));
+    }
+
+    /// A refusal that rests on the state, which may hold records not yet
+    /// durable, waits for them as an answer would.
+    fn refuse_held(&mut self, token: T, refusal: Refusal) {
+        self.stats.refused += 1;
+        self.hold(token, Outcome::Refused(refusal));
     }
 
     /// Queues the outcome of a request that reveals nothing that is not
@@ -1967,12 +1990,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         key,
                         refusal: stopped(),
                     },
-                    refused @ Outcome::Refused(_) => refused,
                     Outcome::Subscribed { .. } => {
                         unplaced = Some((h.token.clone(), h.gate));
                         Outcome::Refused(stopped())
                     }
-                    // Every request still gets its one answer.
+                    // Every request still gets its one answer. A refusal
+                    // held for the records it rests on says what they came
+                    // to, and they may be lost: it is told only the stop.
                     _ => Outcome::Refused(stopped()),
                 };
             }
