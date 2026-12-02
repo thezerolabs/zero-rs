@@ -91,4 +91,28 @@ mod tests {
             .unwrap();
         assert!(!far);
     }
+
+    #[test]
+    fn a_thread_that_cannot_be_pinned_where_it_was_asked_is_not_started() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // Within the size of the system's set of processors on Linux, and on
+        // no machine this runs on.
+        for core in [1000, 1 << 20] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let body = ran.clone();
+            let spawned = spawn("zr-pin", Some(core), move || {
+                body.store(true, Ordering::SeqCst)
+            });
+            let started = spawned.is_ok();
+            if let Ok(thread) = spawned {
+                thread.join().unwrap();
+            }
+            assert!(
+                !started,
+                "a thread asked to run on processor {core} was started"
+            );
+            assert!(!ran.load(Ordering::SeqCst), "and it ran");
+        }
+    }
 }
