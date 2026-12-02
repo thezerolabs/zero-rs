@@ -19,6 +19,8 @@ import io.aeron.logbuffer.Header;
 import java.io.File;
 import java.nio.ByteOrder;
 import org.agrona.DirectBuffer;
+import org.agrona.SystemUtil;
+import org.agrona.concurrent.BusySpinIdleStrategy;
 import org.agrona.concurrent.ShutdownSignalBarrier;
 import org.agrona.concurrent.UnsafeBuffer;
 
@@ -30,17 +32,23 @@ import org.agrona.concurrent.UnsafeBuffer;
  *
  * <pre>
  * Member --member I --members MEMBERS --log-control HOST:PORT --archive-control HOST:PORT --aeron DIR --data DIR
+ *        --properties FILE --spin yes|no
  * </pre>
  *
  * `MEMBERS` is the cluster's members in Aeron's form: for each, `id,ingress,consensus,log,catchup,archive`
- * (each an endpoint), separated by `|`.
+ * (each an endpoint), separated by `|`. `FILE` holds Aeron settings, loaded as system properties
+ * before any context is made, so that the media driver and the archive take them as their
+ * defaults: `low-latency.properties` when the run gives the members cores of their own, with
+ * `--spin yes`, which has the consensus module and the service spin too; else nothing.
  */
 public final class Member {
     private Member() {}
 
     public static void main(String[] argv) {
         Args args = new Args(argv, new String[0], "member", "members", "log-control", "archive-control", "aeron",
-                "data");
+                "data", "properties", "spin");
+        SystemUtil.loadPropertiesFiles(new String[] {args.need("properties")});
+        boolean spin = args.need("spin").equals("yes");
         int member = (int) args.whole("member", -1);
         String members = args.need("members");
         String aeronDir = args.need("aeron");
@@ -83,6 +91,10 @@ public final class Member {
                 .clusterDir(new File(data, "service"))
                 .archiveContext(archiveClient.clone())
                 .clusteredService(new DecideService());
+        if (spin) {
+            consensus.idleStrategySupplier(BusySpinIdleStrategy::new);
+            service.idleStrategySupplier(BusySpinIdleStrategy::new);
+        }
 
         try (ClusteredMediaDriver node = ClusteredMediaDriver.launch(driver, archive, consensus);
                 ClusteredServiceContainer container = ClusteredServiceContainer.launch(service)) {

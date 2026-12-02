@@ -43,7 +43,7 @@ import org.agrona.concurrent.status.CountersReader;
  * <pre>
  * Main --mode ipc|udp|cluster --level none|disk|quorum --aeron DIR --version V
  *      [--channel CHANNEL --reply CHANNEL] [--ingress ENDPOINTS --egress CHANNEL]
- *      [--payload S] [--rate R] [--seconds T] [--warmup W] [--grace G]
+ *      [--payload S] [--rate R] [--seconds T] [--warmup W] [--grace G] [--idle spin|default]
  * </pre>
  */
 public final class Main {
@@ -53,7 +53,7 @@ public final class Main {
     private Main() {}
 
     public static void main(String[] argv) throws Exception {
-        Args args = new Args(argv, Shape.OPTIONS, "version", "mode", "aeron", "channel", "reply", "ingress", "egress");
+        Args args = new Args(argv, Shape.OPTIONS, "version", "mode", "aeron", "channel", "reply", "ingress", "egress", "idle");
         Shape shape = Shape.of(args);
         String version = args.get("version", "unknown");
         String mode = args.need("mode");
@@ -89,7 +89,7 @@ public final class Main {
             }
         }
         System.out.println(run.summary());
-        System.out.println(run.line("aeron", version, shape.level.nodes(), transport, own));
+        System.out.println(run.line("aeron", version, shape.level.nodes(), transport, own + " idle=" + args.get("idle", "default")));
     }
 
     /** `none`: offer on the stream, take one answer for each message from the receiver. */

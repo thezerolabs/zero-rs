@@ -91,12 +91,25 @@ case "${1:-}" in
     fi
     client="$base/compare-aeron-$$"
     aeron_dirs="$client"
+    # With cores of their own, Aeron's processes take its settings for the least latency, threads
+    # that spin (low-latency.properties, appended to each media driver's and archive's properties,
+    # and given to each member); without, Aeron's defaults, which park when idle.
+    if [ -n "${COMPARE_AERON_CPUS:-}" ]; then
+      spin=yes
+      extra="$here/low-latency.properties"
+      echo "COMPARE_AERON_CPUS is set: every Aeron process spins (low-latency.properties)"
+    else
+      spin=no
+      extra=/dev/null
+      echo "COMPARE_AERON_CPUS is not set: every Aeron process keeps the default idle strategies"
+    fi
     trap_daemons
     trap stop_all EXIT
     case "$system:$level" in
       aeron-ipc:disk)
         sed -e "s|@AERON@|$client|" -e "s|@ARCHIVE@|${COMPARE_DATA:?}/archive|" -e "s|@CONTROL@|$(port 1)|" \
           "$here/archive.properties" > "$logs/archive.properties"
+        cat "$extra" >> "$logs/archive.properties"
         echo "media driver and archive: $client, archive in $COMPARE_DATA/archive," \
           "cores $(cpu_of COMPARE_AERON_CPUS 0 | grep . || echo 'not pinned')"
         java_daemon "$logs/archive.log" "$(cpu_of COMPARE_AERON_CPUS 0)" aeron "$jars" \
@@ -105,6 +118,7 @@ case "${1:-}" in
         ;;
       aeron-ipc:none | aeron-udp:none)
         sed -e "s|@AERON@|$client|" "$here/media-driver.properties" > "$logs/media-driver.properties"
+        cat "$extra" >> "$logs/media-driver.properties"
         if [ "$system" = aeron-ipc ]; then
           mode=ipc
           channel=aeron:ipc
@@ -124,6 +138,8 @@ case "${1:-}" in
         ;;
       aeron-cluster:quorum)
         sed -e "s|@AERON@|$client|" "$here/media-driver.properties" > "$logs/media-driver.properties"
+        cat "$extra" >> "$logs/media-driver.properties"
+        cat "$extra" > "$logs/member.properties"
         echo "the writer's media driver: $client, cores $(cpu_of COMPARE_AERON_CPUS 0 | grep . || echo 'not pinned')"
         java_daemon "$logs/media-driver.log" "$(cpu_of COMPARE_AERON_CPUS 0)" aeron "$jars" \
           io.aeron.driver.MediaDriver "$logs/media-driver.properties"
@@ -150,7 +166,7 @@ case "${1:-}" in
           java_daemon "$logs/member$i.log" "$(cpu_of COMPARE_AERON_CPUS $((i + 1)))" aeron "$jars" \
             compare.aeron.Member --member "$i" --members "$members" \
             --log-control "127.0.0.1:$(port $((b + 6)))" --archive-control "127.0.0.1:$(port $((b + 5)))" \
-            --aeron "$dir" --data "$COMPARE_DATA/member$i"
+            --aeron "$dir" --data "$COMPARE_DATA/member$i" --properties "$logs/member.properties" --spin "$spin"
           i=$((i + 1))
         done
         echo "members: $members"
@@ -159,8 +175,10 @@ case "${1:-}" in
     esac
     # The shape's options are words to split.
     # shellcheck disable=SC2046
+    idle=default
+    [ "$spin" = no ] || idle=spin
     java_writer aeron "$jars" compare.aeron.Main "$@" --level "$level" $(shape_args) --aeron "$client" \
-      --version "$(jar_version COMPARE_AERON_JARS aeron-all)"
+      --version "$(jar_version COMPARE_AERON_JARS aeron-all)" --idle "$idle"
     status=$?
     daemons_ended "an aeron process" || status=1
     exit "$status"

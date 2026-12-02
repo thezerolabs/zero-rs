@@ -114,6 +114,22 @@ includes the client's hop to the system and back: over TCP or UDP on the
 loopback interface, or for Aeron over shared memory through a media driver
 to another process. Rows of different transport are not like for like.
 
+How each system waits for work, which shows in its tails:
+
+- every writer, zero-rs's too, never sleeps: between messages it spins;
+- zero-rs: `zr-bench compare`'s defaults: a partition whose write is under
+  way sleeps in its log until the write ends or a sender rings its bell
+  (`--bell on`);
+- Aeron: with `COMPARE_AERON_CPUS` set, every thread of its processes
+  spins (its driver's `low-latency.properties`); without, Aeron's defaults,
+  which back off and park. The line's `idle` says which;
+- the Disruptor: its handler thread spins (`BusySpinWaitStrategy`);
+- Chronicle Queue: the append runs on the writer's thread, so nothing else
+  waits;
+- Redpanda: pinned with `--cpuset` when `COMPARE_REDPANDA_CPUS` is set,
+  else run with `--overprovisioned`, which polls less;
+- TigerBeetle: its replicas' own defaults; it has no such setting.
+
 ### 100 bytes, 10,000 a second
 
 | System | Level | Transport | Nodes | p50 | p99 | p99.9 | p99.99 | max | missed | length |

@@ -65,8 +65,22 @@ separated by spaces, each a core or a list of cores as `taskset` takes it
 (`"2-4 5"`): for `none`, the media driver then the receiver; for `disk`,
 the media driver with its archive; for `quorum`, the writer's media driver
 then the three members. They are apart from the writer's, the runner's
-`COMPARE_CPUS`. A media driver runs three threads of its own by default,
-so its word can be a list.
+`COMPARE_CPUS`.
+
+With `COMPARE_AERON_CPUS` set, every Aeron process of the run also takes
+Aeron's settings for the least latency, `low-latency.properties`: dedicated
+threads that spin instead of parking (the conductor's busy spin, the
+sender's and receiver's no-op), log buffers that are whole files touched
+when mapped, and the archive's conductor and recorder spinning; each
+member also has its consensus module and its service spin. Each spinning
+thread wants a core of its own, so each word should name as many cores as
+its process has such threads: three for a media driver, five for the
+media driver with its archive (`disk`), one for the receiver, and seven
+for a member (its media driver, the archive's conductor and recorder, the
+consensus module and the service). Fewer, and the threads take turns on
+the cores they share. Without `COMPARE_AERON_CPUS`, the processes keep
+Aeron's defaults, which back off and park when idle. The line says which
+in its field `idle` (`spin` or `default`).
 
 Every JVM has the 4 GiB heap of `../common/jvm.options`, touched at the
 start: a `quorum` run takes five of them, 20 GiB, besides the media
@@ -88,12 +102,13 @@ drivers' buffers. The version on the line is read from the name of the
 The configuration is Aeron's defaults, but for what each run needs set:
 the directories, the channels and ports above, the flush of the archive
 (`file.sync.level` 1, its catalog too, and the consensus module's
-`fileSyncLevel` 1) and the archive's recording events off. Its default
-threading mode (dedicated threads) and idle strategies (back off, then
-park), term lengths, MTU and socket buffers are left as they are. The
-fields of its own on the line are `mode` (`ipc`, `udp`, `archive`,
-`cluster`) and `ack`, with `file_sync_level` for `disk` and `members` for
-`quorum`.
+`fileSyncLevel` 1) and the archive's recording events off. With cores of
+its own (`COMPARE_AERON_CPUS`) it also takes `low-latency.properties`,
+above; without, its default threading mode and idle strategies (back off,
+then park) are left as they are. Its term lengths, MTU and socket buffers
+are its defaults either way. The fields of its own on the line are `mode`
+(`ipc`, `udp`, `archive`, `cluster`), `ack` and `idle`, with
+`file_sync_level` for `disk` and `members` for `quorum`.
 
 ## The rules, line by line
 
@@ -118,11 +133,11 @@ kept by the shared code (`../common/`); the rest by this driver.
 | One stream, one writer | one exclusive publication on stream 1001 (`Main.java:99`, `:151`), or one session of the cluster's ingress (`Main.java:228`); nothing else publishes on it |
 | Compression off | Aeron compresses nothing: the bytes are offered as they are (`Main.java:118`, `:168`, `:228`) |
 | Each message handed over once; a refusal not offered again | `Main.java:115-120`, `:165-174`, `:225-231`: one `offer` for each message; `BACK_PRESSURED`, `NOT_CONNECTED` and the rest are refusals under Aeron's word (`Setup.java`, `why`); `ADMIN_ACTION` alone is offered again at once (`:119`, `:169`, `:229`), the writer held up meanwhile, as `../common/README.md` says |
-| The decide step, where a handler runs | `Receiver.java:42-43` (`none`); `Member.java:115-116` (`quorum`): the counter and the message kept, `../common/Decide.java`; at `disk` the archive stores the messages, and nothing decides |
-| One acknowledgement for each message | `none`: one answer of 8 bytes for each message, sent until taken (`Receiver.java:47-53`); `disk`: the recording's position covers each message whose end it has passed, and each is acknowledged by itself (`Main.java:179-184`); `quorum`: one answer on the egress for each message, sent until taken (`Member.java:120-126`) |
+| The decide step, where a handler runs | `Receiver.java:42-43` (`none`); `Member.java:127-128` (`quorum`): the counter and the message kept, `../common/Decide.java`; at `disk` the archive stores the messages, and nothing decides |
+| One acknowledgement for each message | `none`: one answer of 8 bytes for each message, sent until taken (`Receiver.java:47-53`); `disk`: the recording's position covers each message whose end it has passed, and each is acknowledged by itself (`Main.java:179-184`); `quorum`: one answer on the egress for each message, sent until taken (`Member.java:132-138`) |
 | The clock read once the acknowledgement is in hand | `Main.java:106`, `:202` (`System.nanoTime()` in the handler of each answer); `Main.java:179-180` (the position read, then the clock) |
 | Taking acknowledgements never waits for sending, nor sending for them; on one thread, a look at least every 64 messages | the writer's own thread does both: `poll` after each burst takes every answer there is, up to 64 polls of 256 fragments (`Main.java:127-131`, `:236-240`), and never waits |
-| The levels | `Main.java:61-63` (which mode runs which level); `driver.sh:22-41` (`can`); `archive.properties:17-18` and `Member.java:65-66`, `:79` (the flushes) |
+| The levels | `Main.java:61-63` (which mode runs which level); `driver.sh:22-41` (`can`); `archive.properties:17-18` and `Member.java:73-74`, `:87` (the flushes) |
 | The cluster's session kept open in the grace | `Main.java:243`: a keep-alive after a second without an offer |
 | The line says the transport, and `nodes` | `Main.java:79`, `:83`, `:87`, `:92` |
 
@@ -178,6 +193,18 @@ documentation, samples and API and are not checked against 1.47:
   `EgressListener` having `onMessage` as its one method without a default;
   and that the session times out after about 10 s without a message or a
   keep-alive, which is why the writer sends one each second in the grace;
+- the settings of `low-latency.properties`: the names
+  `aeron.threading.mode`, `aeron.conductor.idle.strategy`,
+  `aeron.sender.idle.strategy`, `aeron.receiver.idle.strategy`,
+  `aeron.term.buffer.sparse.file`, `aeron.pre.touch.mapped.memory`,
+  `aeron.archive.idle.strategy` and `aeron.archive.recorder.idle.strategy`,
+  and that an idle strategy is given by its class's full name (Aeron
+  ignores a name it does not know, so a wrong one leaves its default in
+  place); that the archive runs a conductor and a recorder thread of its
+  own; `SystemUtil.loadPropertiesFiles(String[])`, which `Member` calls
+  before it makes any context so that the contexts take the settings as
+  their defaults; and `idleStrategySupplier` on the contexts of the
+  consensus module and the service;
 - the module opened in `jvm.options` for JDK 17 and later, and whether
   Aeron or Agrona needs others;
 - the jar's file name, `aeron-all-1.47.<n>.jar`, from which the version is
