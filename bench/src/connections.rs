@@ -68,6 +68,26 @@
 //! them, with new settings and so a new store of sessions for every
 //! connection, which is why none resumes. With `--resume 1` they share one
 //! store, and all but the first resume a session (DX14010).
+//!
+//! # Pings, busy connections and a storm
+//!
+//! With `--pings R` every held connection then sends one ping and waits for
+//! its answer, one connection after another on each thread and that R times
+//! over, and the holder prints the server's processor time for a ping: what
+//! a keep-alive costs. The clients are kept for it.
+//!
+//! With `--busy K` the holder opens K connections before the others. They
+//! send small requests one at a time for `--busy-seconds`, each from a
+//! thread of its own, once with none held and once more beside all that
+//! are held, and the holder prints how long the answers took both times.
+//! They are connections of the same server, which closes any past the most
+//! it is to hold, so `--count` and `--busy` together stay within that
+//! (DX14011).
+//!
+//! With `--storm T` the run ends with a storm: T threads end every held
+//! connection at once and make as many again, each with one small request
+//! answered, and the holder prints how long it took until all were back
+//! (DX14012).
 
 use std::fs;
 use std::io::{self, Read};
@@ -106,6 +126,10 @@ pub const CONNECTIONS_OPTIONS: &[&str] = &[
     "cert",
     "handshakes",
     "resume",
+    "pings",
+    "busy",
+    "busy-seconds",
+    "storm",
 ];
 
 /// The most connections the holder opens to one address of the server.
@@ -262,6 +286,20 @@ pub struct HoldOptions {
     /// `--resume`: whether the handshakes of `--handshakes` share one store
     /// of sessions, so that all but the first resume.
     pub resume: bool,
+    /// `--pings`: how many times over every held connection sends one ping
+    /// and waits for its answer, one connection after another on each
+    /// thread. Zero, which it is unless given, sends none.
+    pub pings: usize,
+    /// `--busy`: how many connections more are opened before the others and
+    /// send small requests one at a time, once with none held and once with
+    /// all held, for the time an answer takes.
+    pub busy: usize,
+    /// `--busy-seconds`: how long the busy connections send, each time.
+    pub busy_time: Duration,
+    /// `--storm`: with how many threads all the connections are ended at
+    /// once and made again, at the end. Zero, which it is unless given,
+    /// makes no storm.
+    pub storm: usize,
 }
 
 /// Which of its two processes a line of `zr-bench connections` starts.
@@ -308,6 +346,10 @@ impl Role {
             "floor-mb",
             "handshakes",
             "resume",
+            "pings",
+            "busy",
+            "busy-seconds",
+            "storm",
         ];
         let stop_after = seconds(args, "stop-after", 600.0);
         let cert = args.get("cert").map(PathBuf::from);
@@ -374,6 +416,10 @@ impl Role {
                     cert,
                     handshakes,
                     resume: args.num("resume", 0u8) != 0,
+                    pings: args.num("pings", 0),
+                    busy: args.num("busy", 0),
+                    busy_time: seconds(args, "busy-seconds", 10.0),
+                    storm: args.num("storm", 0),
                 })
             }
             _ => panic!(
@@ -907,6 +953,10 @@ pub struct Outcome {
     pub gave_up: bool,
     /// The handshakes of `--handshakes` that resumed a session.
     pub resumed: usize,
+    /// The pings of `--pings` that were answered.
+    pub pinged: usize,
+    /// The connections that were made again after the storm of `--storm`.
+    pub returned: usize,
 }
 
 /// How many of `count` things the thread `thread` of `threads` takes, when
@@ -955,8 +1005,8 @@ pub fn hold(options: &HoldOptions) -> Outcome {
         }
     };
     // A client of TLS says that it is leaving when it is dropped, so over
-    // TLS every client is kept.
-    let keep = roots.is_some();
+    // TLS every client is kept, and so are those that are to send pings.
+    let keep = roots.is_some() || options.pings > 0;
     if let Some(mb) = available_mb()
         && mb < options.start_mb
     {
@@ -975,6 +1025,27 @@ pub fn hold(options: &HoldOptions) -> Outcome {
             watch.floor_mb
         );
     };
+
+    // The busy connections come first, so that the same ones are measured
+    // with none held and with all of them held.
+    let mut busy_ones = Vec::with_capacity(options.busy);
+    for n in 0..options.busy {
+        match open_one(options.to[n % options.to.len()], roots.as_ref()) {
+            Ok(one) => busy_ones.push(one),
+            Err(e) => {
+                println!("not made: a busy connection: {e}");
+                outcome.failed += 1;
+                return outcome;
+            }
+        }
+    }
+    outcome.failed += busy(
+        "with none held",
+        &mut busy_ones,
+        options.busy_time,
+        pid,
+        &watch,
+    );
     let start = sample("no connection", pid);
 
     // Open them.
@@ -1003,7 +1074,7 @@ pub fn hold(options: &HoldOptions) -> Outcome {
         }
     }
     outcome.made = held.len();
-    outcome.failed = options.count - held.len();
+    outcome.failed += options.count - held.len();
     println!(
         "connections: made {} of {} in {:.2} s, {:.0} a second, each with one request of {} \
          bytes answered",
@@ -1133,6 +1204,59 @@ pub fn hold(options: &HoldOptions) -> Outcome {
         );
     }
 
+    // The busy connections again, beside all that are held.
+    outcome.failed += busy(
+        &format!("with {} held", outcome.made),
+        &mut busy_ones,
+        options.busy_time,
+        pid,
+        &watch,
+    );
+
+    // A ping on every connection in turn.
+    if options.pings > 0 && outcome.made > 0 {
+        let before = sample("before the pings", pid);
+        let chunk = outcome.made.div_ceil(threads);
+        let pinged: Vec<(Vec<u64>, usize, Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = held
+                .chunks_mut(chunk)
+                .map(|part| {
+                    let watch = &watch;
+                    scope.spawn(move || ping_rounds(part, options.pings, watch))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a thread of the holder panicked"))
+                .collect()
+        });
+        let after = sample("after the pings", pid);
+        let (mut took, mut failed) = (Vec::new(), 0);
+        for (times, failures, why) in pinged {
+            took.extend(times);
+            failed += failures;
+            if let Some(why) = why {
+                println!("a ping failed: {why}");
+            }
+        }
+        took.sort_unstable();
+        outcome.pinged = took.len();
+        outcome.failed += failed;
+        println!(
+            "pings: {} sent and answered, one on each of {} connections in turn and that {} \
+             times over, in {:.2} s, {:.0} a second; an answer took, in microseconds: p50 {:.1}, \
+             p99 {:.1}; {failed} failed",
+            took.len(),
+            outcome.made,
+            options.pings,
+            after.at.duration_since(before.at).as_secs_f64(),
+            took.len() as f64 / after.at.duration_since(before.at).as_secs_f64().max(1e-9),
+            part_of(&took, 0.5),
+            part_of(&took, 0.99)
+        );
+        processor_each("over the pings", &before, &after, took.len(), "a ping");
+    }
+
     outcome.open = held
         .iter()
         .filter(|one| end_of(&one.socket) == End::Open)
@@ -1144,8 +1268,200 @@ pub fn hold(options: &HoldOptions) -> Outcome {
         outcome.made,
         watch.lowest_mb.load(Ordering::Relaxed)
     );
+
+    // The storm: every connection is ended at once and made again.
+    if options.storm > 0 && outcome.made > 0 {
+        let before = sample("before the storm", pid);
+        let own = own_ticks();
+        let cut = Instant::now();
+        let chunk = held.len().div_ceil(options.storm).max(1);
+        let mut parts: Vec<Vec<Held>> = Vec::new();
+        while !held.is_empty() {
+            parts.push(held.split_off(held.len().saturating_sub(chunk)));
+        }
+        std::thread::scope(|scope| {
+            for part in parts {
+                scope.spawn(move || drop(part));
+            }
+        });
+        let ended = cut.elapsed();
+        let back: Vec<(Vec<Held>, Option<String>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..options.storm)
+                .map(|thread| {
+                    let (to, roots, watch) = (&options.to, roots.as_ref(), &watch);
+                    let count = share(outcome.made, options.storm, thread);
+                    scope.spawn(move || open(to, thread, count, roots, watch))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("a thread of the holder panicked"))
+                .collect()
+        });
+        let took = cut.elapsed();
+        let after = sample("after the storm", pid);
+        for (made, why) in back {
+            held.extend(made);
+            if let Some(why) = why {
+                println!("not made again: {why}");
+            }
+        }
+        outcome.returned = held.len();
+        outcome.failed += outcome.made - outcome.returned;
+        let making = took.saturating_sub(ended).as_secs_f64().max(1e-9);
+        println!(
+            "storm: {} connections were ended at once, which took {:.2} s, and {} of them were \
+             made again by {} threads, each with one request of {} bytes answered: all were back \
+             {:.2} s after the first was ended, {:.0} a second while they were made; the holder \
+             used {} ms of processor time",
+            outcome.made,
+            ended.as_secs_f64(),
+            outcome.returned,
+            options.storm,
+            SMALL.len(),
+            took.as_secs_f64(),
+            outcome.returned as f64 / making,
+            own_ticks().saturating_sub(own) * TICK_MS
+        );
+        processor_each(
+            "over the storm",
+            &before,
+            &after,
+            outcome.returned,
+            "a connection made again",
+        );
+    }
     drop(held);
+    drop(busy_ones);
     outcome
+}
+
+/// The processor time this process has used, in ticks, where the system
+/// says.
+fn own_ticks() -> u64 {
+    fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|stat| processor_ticks(&stat))
+        .map_or(0, |(user, system)| user + system)
+}
+
+/// The time at `part` of the way through `sorted` times in nanoseconds, in
+/// microseconds: the median at a half.
+fn part_of(sorted: &[u64], part: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = (sorted.len() as f64 * part).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1] as f64 / 1000.0
+}
+
+/// Sends one ping on every connection of `held` in turn and waits for each
+/// answer, `rounds` times over. Returns the times the answers took in
+/// nanoseconds, how many pings failed, and the first failure.
+fn ping_rounds(
+    held: &mut [Held],
+    rounds: usize,
+    watch: &Watch,
+) -> (Vec<u64>, usize, Option<String>) {
+    let mut took = Vec::with_capacity(held.len() * rounds);
+    let (mut failed, mut first) = (0, None);
+    'rounds: for _ in 0..rounds {
+        for (n, one) in held.iter_mut().enumerate() {
+            if watch.stopped() || (n % LOOK_EVERY == 0 && watch.low()) {
+                break 'rounds;
+            }
+            let Some(client) = one.client.as_mut() else {
+                continue;
+            };
+            match client.ping() {
+                Ok(time) => took.push(u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)),
+                Err(e) => {
+                    failed += 1;
+                    first.get_or_insert_with(|| e.to_string());
+                    if failed >= MOST_FAILURES {
+                        watch.stop();
+                        break 'rounds;
+                    }
+                }
+            }
+        }
+    }
+    (took, failed, first)
+}
+
+/// Sends small requests on `client` one at a time until `until`, and
+/// returns how long each answer took in nanoseconds, and what ended them
+/// early if anything did.
+fn busy_one(client: &mut Client, until: Instant, watch: &Watch) -> (Vec<u64>, Option<String>) {
+    let mut took = Vec::new();
+    while Instant::now() < until && !watch.stopped() {
+        let sent = Instant::now();
+        if let Err(e) = echo(client, Bytes::from_static(SMALL)) {
+            return (took, Some(e.to_string()));
+        }
+        took.push(u64::try_from(sent.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+    (took, None)
+}
+
+/// Has every connection of `busy` send small requests one at a time for
+/// `time`, each from a thread of its own, and prints how long the answers
+/// took and the server's processor time for a request. `what` says what the
+/// server holds beside them. Returns how many of them failed.
+fn busy(what: &str, busy: &mut [Held], time: Duration, pid: Option<u32>, watch: &Watch) -> usize {
+    if busy.is_empty() {
+        return 0;
+    }
+    let before = sample(&format!("before the busy ones, {what}"), pid);
+    let until = Instant::now() + time;
+    let sent: Vec<(Vec<u64>, Option<String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = busy
+            .iter_mut()
+            .map(|one| {
+                scope.spawn(move || match one.client.as_mut() {
+                    Some(client) => busy_one(client, until, watch),
+                    None => (Vec::new(), Some(String::from("its client is gone"))),
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a thread of the holder panicked"))
+            .collect()
+    });
+    let after = sample(&format!("after the busy ones, {what}"), pid);
+    let (mut took, mut failed) = (Vec::new(), 0);
+    for (times, why) in sent {
+        took.extend(times);
+        if let Some(why) = why {
+            failed += 1;
+            println!("a busy connection failed: {why}");
+        }
+    }
+    took.sort_unstable();
+    let seconds = after.at.duration_since(before.at).as_secs_f64().max(1e-9);
+    println!(
+        "busy, {what}: {} connections sent {} requests of {} bytes, each one at a time, in \
+         {seconds:.2} s, {:.0} a second; an answer took, in microseconds: p50 {:.1}, p90 {:.1}, \
+         p99 {:.1}, p99.9 {:.1}, the longest {:.1}; {failed} failed",
+        busy.len(),
+        took.len(),
+        SMALL.len(),
+        took.len() as f64 / seconds,
+        part_of(&took, 0.5),
+        part_of(&took, 0.9),
+        part_of(&took, 0.99),
+        part_of(&took, 0.999),
+        part_of(&took, 1.0)
+    );
+    processor_each(
+        &format!("over the busy ones, {what}"),
+        &before,
+        &after,
+        took.len(),
+        "a request",
+    );
+    failed
 }
 
 /// The settings of a client of TLS made here and not by the client of
@@ -1456,6 +1772,10 @@ mod tests {
             cert: None,
             handshakes: 0,
             resume: false,
+            pings: 0,
+            busy: 0,
+            busy_time: Duration::from_secs(10),
+            storm: 0,
         };
         assert_eq!(holder, Role::Hold(plain.clone()));
         // Handshakes are counted by their own option, and need no --count.
@@ -1529,6 +1849,10 @@ mod tests {
             cert: None,
             handshakes: 0,
             resume: false,
+            pings: 0,
+            busy: 0,
+            busy_time: Duration::from_secs(10),
+            storm: 0,
         }
     }
 
@@ -1559,6 +1883,8 @@ mod tests {
                 open: 30,
                 gave_up: false,
                 resumed: 0,
+                pinged: 0,
+                returned: 0,
             }
         );
         let now = emptied(&serving);
@@ -1566,6 +1892,52 @@ mod tests {
         assert_eq!(now.requests, 60);
         serving.stop();
         let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn busy_connections_send_before_and_beside_the_held_ones_which_are_pinged_and_come_back() {
+        let file = cert_file("stormed");
+        for cert in [None, Some(file.clone())] {
+            let serving = serving(cert.clone());
+            let outcome = hold(&HoldOptions {
+                cert,
+                pings: 3,
+                busy: 2,
+                busy_time: Duration::from_millis(100),
+                storm: 5,
+                ..holder(serving.at(), 40)
+            });
+            assert_eq!(
+                outcome,
+                Outcome {
+                    made: 40,
+                    exchanged: 0,
+                    failed: 0,
+                    open: 40,
+                    gave_up: false,
+                    resumed: 0,
+                    pinged: 120,
+                    returned: 40,
+                }
+            );
+            let now = emptied(&serving);
+            assert_eq!(now.connections, 0);
+            // Each of the 42 connections and each of the 40 made again had a
+            // small request answered, and the busy ones sent more, twice.
+            assert!(now.requests > 82 + 2, "{now:?}");
+            serving.stop();
+        }
+        let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn the_time_part_of_the_way_through_is_one_that_was_measured() {
+        let times = [1_000, 2_000, 3_000, 4_000];
+        assert_eq!(part_of(&times, 0.5), 2.0);
+        assert_eq!(part_of(&times, 0.99), 4.0);
+        assert_eq!(part_of(&times, 1.0), 4.0);
+        assert_eq!(part_of(&times, 0.0), 1.0);
+        assert_eq!(part_of(&[], 0.5), 0.0);
     }
 
     #[test]
@@ -1671,6 +2043,8 @@ mod tests {
                 open: 60,
                 gave_up: false,
                 resumed: 0,
+                pinged: 0,
+                returned: 0,
             }
         );
         // The holder's connections are closed by now: the server sees them

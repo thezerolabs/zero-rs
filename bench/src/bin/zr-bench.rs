@@ -28,7 +28,8 @@
 //!          [--idle-timeout SECONDS] [--cert FILE] [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --count N [--threads 4]
 //!          [--exchange BYTES] [--server-pid PID] [--settle 5] [--hold 0]
-//!          [--cert FILE] [--start-mb 12288] [--floor-mb 8192]
+//!          [--cert FILE] [--pings ROUNDS] [--busy N] [--busy-seconds 10]
+//!          [--storm THREADS] [--start-mb 12288] [--floor-mb 8192]
 //!          [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --cert FILE --handshakes N
 //!          [--resume 1] [--threads 4] [--server-pid PID] [--stop-after 600]
@@ -202,6 +203,12 @@
 //! holds nothing and makes N handshakes of TLS, each on a connection it
 //! ends at once, and prints the server's processor time for one; with
 //! `--resume 1` all but the first resume a session (DX14009, DX14010).
+//! `--pings` has every held connection send a ping in turn, for the
+//! server's processor time for one; `--busy` opens connections that send
+//! small requests one at a time before the others are opened and again
+//! beside them, for how long an answer takes; `--storm` ends every held
+//! connection at once and makes as many again, for the time until all are
+//! back (DX14011, DX14012).
 //!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
