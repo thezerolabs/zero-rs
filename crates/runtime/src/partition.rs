@@ -113,6 +113,14 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         let shared = self.shared.clone();
         let me = &shared.parts[self.id as usize];
         let _ = me.thread.set(std::thread::current());
+        // In the latency profile, the kernel's threads that run this
+        // thread's data syncs (those of its rings) keep off the partitions'
+        // processors, where the runtime's other threads are kept off: left
+        // on this thread's own processor, they wait for a thread that never
+        // sleeps (DX12403). Before the log makes its ring.
+        if shared.cfg.profile == Profile::Latency {
+            zr_io::keep_ring_workers_on(zr_io::thread::unpinned_kept_on());
+        }
         // Before the log makes its ring on this thread, so that the ring
         // watches the bell. A thread without one never sleeps in its log.
         if shared.cfg.bell

@@ -35,4 +35,4 @@ pub use bell::Doorbell;
 pub use clock::{Clock, SimClock, SystemClock};
 pub use fs::{Dir, File, IoBuf, Pending, Ready, check_name};
 pub use sim::{Faults, SimDisk, SimStats};
-pub use std_fs::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
+pub use std_fs::{RingSetup, StdDir, StdOptions, StdStats, SyncMode, keep_ring_workers_on};

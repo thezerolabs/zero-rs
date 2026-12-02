@@ -1071,7 +1071,7 @@ fn describe(path: &str, options: &StdOptions) -> String {
 fn print_storage(what: &str, dir: &StdDir) {
     let s = dir.stats();
     println!(
-        "{what}: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out",
+        "{what}: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out; rings whose kernel threads were kept where asked {}, refused {}",
         s.direct_writes,
         s.paired_writes,
         s.thread_writes,
@@ -1084,6 +1084,8 @@ fn print_storage(what: &str, dir: &StdDir) {
         s.shared_flush_waits,
         s.shared_flush_gathers,
         s.shared_flush_gather_timeouts,
+        s.ring_workers_kept,
+        s.ring_workers_refused,
     );
 }
 

@@ -399,6 +399,7 @@ impl UringFile {
         if let Some(got) = self.got {
             self.counters.rings[got as usize].fetch_add(1, Relaxed);
         }
+        self.keep_workers();
         if let Some(fd) = self.direct().map(|d| d.file.as_raw_fd()) {
             // A registered file saves the kernel looking it up for each
             // write. Without it, each write names the descriptor.
@@ -406,6 +407,30 @@ impl UringFile {
         }
         self.fixed_buf = self.register_staging();
         Ok(())
+    }
+
+    /// Keeps the kernel's threads that work for the ring where the calling
+    /// thread asked, if it asked ([`keep_ring_workers_on`]): once, as the
+    /// ring is made. Where the kernel refuses, they stay where it put them.
+    ///
+    /// [`keep_ring_workers_on`]: crate::keep_ring_workers_on
+    fn keep_workers(&mut self) {
+        let Some(cores) = crate::std_fs::ring_workers_kept_on() else {
+            return;
+        };
+        let room = 8 * std::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: `cpu_set_t` is a plain array of bits, valid when zeroed.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for core in cores.iter().filter(|core| *core < room) {
+            // SAFETY: `core` is below the number of bits `set` holds, so
+            // the bit set is within it.
+            unsafe { libc::CPU_SET(core, &mut set) };
+        }
+        let counter = match self.ring().submitter().register_iowq_aff(&set) {
+            Ok(()) => &self.counters.ring_workers_kept,
+            Err(_) => &self.counters.ring_workers_refused,
+        };
+        counter.fetch_add(1, Relaxed);
     }
 
     /// Has the ring watch `bell`, with a poll that stays armed and posts a
@@ -1532,6 +1557,38 @@ mod tests {
         assert!(finish(&mut f).unwrap().is_ok());
         drop(f);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ring_asks_to_keep_its_kernel_threads_only_where_its_thread_named_processors() {
+        let Some(allowed) = crate::thread::allowed_cores() else {
+            return;
+        };
+        // On a thread of its own, so that what it asks stays there.
+        let counted = std::thread::spawn(move || {
+            let mut counted = Vec::new();
+            let asks = [
+                ("unasked", None),
+                ("empty", Some(crate::thread::CoreSet::new())),
+                ("named", Some(allowed)),
+            ];
+            for (tag, cores) in asks {
+                crate::keep_ring_workers_on(cores);
+                let (dir, mut f) = file(&format!("workers-{tag}"))?;
+                f.begin_write_sync(0, vec![1; 4096]).unwrap();
+                wait_done(&mut f).unwrap();
+                let stats = f.counters.snapshot();
+                counted.push((stats.ring_workers_kept, stats.ring_workers_refused));
+                drop(f);
+                fs::remove_dir_all(dir).unwrap();
+            }
+            Some(counted)
+        })
+        .join()
+        .unwrap();
+        if let Some(counted) = counted {
+            assert_eq!(counted, vec![(0, 0), (0, 0), (1, 0)]);
+        }
     }
 
     #[test]

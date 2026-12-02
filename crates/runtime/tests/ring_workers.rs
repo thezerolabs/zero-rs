@@ -7,10 +7,12 @@
 
 #![cfg(target_os = "linux")]
 
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use zero_rs_runtime::{Outcome, Profile, Runtime};
+use zero_rs_runtime::{DirStorage, Outcome, Profile, Runtime};
 use zr_io::thread::CoreSet;
+use zr_io::{StdDir, StdOptions, StdStats};
 use zr_testkit::ledger::{Command, Ledger};
 
 /// The longest any one answer is waited for.
@@ -93,30 +95,43 @@ fn workers_of_partitions() -> Vec<(String, CoreSet)> {
         .collect()
 }
 
-#[test]
-fn the_kernel_threads_that_sync_a_partitions_log_in_the_latency_profile_keep_off_its_processor() {
+/// Where the runs of these tests may pin their one partition: the last
+/// processor this process may run on, where it may run on one more, for the
+/// threads that are not pinned. `None`, said on the output, where it may
+/// not.
+fn last_processor() -> Option<usize> {
     let Some(here) = zr_io::thread::allowed_cores().filter(|here| here.len() >= 2) else {
         println!(
             "skipped: this needs two processors, one for the partition and one left over, and \
              the process may run on {:?}",
             zr_io::thread::allowed_cores()
         );
-        return;
+        return None;
     };
-    let core = here.iter().last().expect("two processors");
+    here.iter().last()
+}
+
+/// Starts a runtime of one partition in `profile`, pinned to `core`, its
+/// log in a directory written through io_uring; sends it commands; and
+/// returns the kernel threads of the partition's rings, read while it ran,
+/// and what the directory's files did. `None`, said on the output, where
+/// the log was not written through io_uring.
+fn run(profile: Profile, core: usize) -> Option<(Vec<(String, CoreSet)>, StdStats)> {
+    let _one = one_at_a_time();
     let root = std::env::temp_dir().join(format!("zr-ring-workers-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let options = zr_io::StdOptions {
+    let options = StdOptions {
         uring: true,
-        ..zr_io::StdOptions::default()
+        ..StdOptions::default()
     };
+    let dir = StdDir::open(&root, options).unwrap();
     let runtime = Runtime::builder(Ledger)
-        .profile(Profile::Latency)
+        .profile(profile)
         .configure(|cfg| {
             cfg.partitions = 1;
             cfg.pin_from = Some(core);
         })
-        .dir_with(&root, options)
+        .storage(DirStorage::new(dir.clone()))
         .start()
         .unwrap();
     send(&runtime, 32);
@@ -124,13 +139,41 @@ fn the_kernel_threads_that_sync_a_partitions_log_in_the_latency_profile_keep_off
     // a while.
     let workers = workers_of_partitions();
     runtime.shutdown();
+    let stats = dir.stats();
+    drop(dir);
     let _ = std::fs::remove_dir_all(&root);
-    if workers.is_empty() {
+    if stats.paired_writes == 0 {
         println!(
-            "skipped: no kernel thread of a partition's ring was seen; this system may not let \
-             the process make an io_uring"
+            "skipped: the log was not written through io_uring, which this system may not let \
+             the process use: {stats:?}"
         );
+        return None;
+    }
+    Some((workers, stats))
+}
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Runs one runtime at a time: one in the latency profile takes a whole
+/// processor while it runs.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn the_kernel_threads_that_sync_a_partitions_log_in_the_latency_profile_keep_off_its_processor() {
+    let Some(core) = last_processor() else {
         return;
+    };
+    let Some((workers, stats)) = run(Profile::Latency, core) else {
+        return;
+    };
+    assert!(stats.ring_workers_kept > 0, "{stats:?}");
+    assert_eq!(stats.ring_workers_refused, 0, "{stats:?}");
+    if workers.is_empty() {
+        println!("no kernel thread of the partition's ring was seen while it ran");
     }
     for (name, allowed) in &workers {
         assert!(!allowed.is_empty(), "{name} may run nowhere");
@@ -139,4 +182,19 @@ fn the_kernel_threads_that_sync_a_partitions_log_in_the_latency_profile_keep_off
             "{name} may run on {allowed}, which holds {core}, the partition's processor"
         );
     }
+}
+
+#[test]
+fn a_partitions_ring_in_the_frugal_profile_leaves_its_kernel_threads_where_the_kernel_puts_them() {
+    let Some(core) = last_processor() else {
+        return;
+    };
+    let Some((_, stats)) = run(Profile::Frugal, core) else {
+        return;
+    };
+    assert_eq!(
+        (stats.ring_workers_kept, stats.ring_workers_refused),
+        (0, 0),
+        "{stats:?}"
+    );
 }

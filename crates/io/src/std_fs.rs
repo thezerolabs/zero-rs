@@ -1,5 +1,6 @@
 //! Files of the operating system.
 
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 use crate::flush::FlushCoordinator;
 use crate::fs::{Dir, File, IoBuf, Pending, Ready, check_name};
+use crate::thread::CoreSet;
 
 /// How hard a sync pushes data towards the medium.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -114,6 +116,32 @@ impl Default for StdOptions {
     }
 }
 
+thread_local! {
+    /// Where the kernel's threads that work for this thread's rings are
+    /// kept, if anywhere ([`keep_ring_workers_on`]).
+    static RING_WORKERS: Cell<Option<CoreSet>> = const { Cell::new(None) };
+}
+
+/// Keeps the kernel's threads that work for the io_uring rings the calling
+/// thread makes from now on on `cores` (Linux). They run each data sync of
+/// a ring, and the write linked before it. Left alone, they may run where
+/// the thread may: a thread pinned to a processor it never leaves makes them
+/// wait for it. With `None`, or an empty set, they are left alone.
+///
+/// Each ring asks the kernel once, as it is made, and counts in
+/// [`StdStats::ring_workers_kept`], or in [`StdStats::ring_workers_refused`]
+/// where the kernel refuses; nothing is asked for a write. Elsewhere than on
+/// Linux, and for files not written through io_uring, it does nothing.
+pub fn keep_ring_workers_on(cores: Option<CoreSet>) {
+    RING_WORKERS.with(|kept| kept.set(cores.filter(|cores| !cores.is_empty())));
+}
+
+/// Where the calling thread asked its rings' kernel threads to be kept.
+#[cfg(target_os = "linux")]
+pub(crate) fn ring_workers_kept_on() -> Option<CoreSet> {
+    RING_WORKERS.with(Cell::get)
+}
+
 /// What the files of a directory, and of the directories made from it, have
 /// done so far ([`StdDir::stats`]).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -143,6 +171,12 @@ pub struct StdStats {
     /// Of `shared_flush_gathers`, those begun when the wait ran out, before
     /// everyone it waited for had come.
     pub shared_flush_gather_timeouts: u64,
+    /// The io_uring instances whose kernel threads were kept where their
+    /// thread asked ([`keep_ring_workers_on`]).
+    pub ring_workers_kept: u64,
+    /// The io_uring instances whose kernel refused to keep their threads
+    /// where their thread asked: those run where the thread may.
+    pub ring_workers_refused: u64,
 }
 
 /// The counts behind [`StdStats`], shared by a directory, the directories
@@ -158,6 +192,8 @@ pub(crate) struct Counters {
     pub(crate) shared_flush_waits: AtomicU64,
     pub(crate) shared_flush_gathers: AtomicU64,
     pub(crate) shared_flush_gather_timeouts: AtomicU64,
+    pub(crate) ring_workers_kept: AtomicU64,
+    pub(crate) ring_workers_refused: AtomicU64,
 }
 
 impl Counters {
@@ -172,6 +208,8 @@ impl Counters {
             shared_flush_waits: self.shared_flush_waits.load(Relaxed),
             shared_flush_gathers: self.shared_flush_gathers.load(Relaxed),
             shared_flush_gather_timeouts: self.shared_flush_gather_timeouts.load(Relaxed),
+            ring_workers_kept: self.ring_workers_kept.load(Relaxed),
+            ring_workers_refused: self.ring_workers_refused.load(Relaxed),
         }
     }
 }
