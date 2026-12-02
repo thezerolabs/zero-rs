@@ -1,9 +1,11 @@
 //! The links between the replicas of a group over TLS: what they carry, and
 //! the peers they refuse.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -998,4 +1000,159 @@ fn peer_tls_is_read_from_pem_files() {
         assert!(matches!(got, Err(ServerError::Tls(_))), "{got:?}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The address the connections of a [`Flood`] come from: on the loopback
+/// interface, as the nodes here are, but another address than theirs.
+const FLOOD_FROM: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+/// A socket bound to `from`, for a connection to `to`.
+fn bound(from: IpAddr, to: SocketAddr) -> io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let socket = Socket::new(Domain::for_address(to), Type::STREAM, Some(Protocol::TCP))?;
+    socket.bind(&SockAddr::from(SocketAddr::new(from, 0)))?;
+    Ok(socket)
+}
+
+/// A connection to `to` from `from`, which says nothing.
+fn connect_from(from: IpAddr, to: SocketAddr) -> io::Result<TcpStream> {
+    let socket = bound(from, to)?;
+    socket.connect_timeout(&to.into(), Duration::from_secs(1))?;
+    Ok(TcpStream::from(socket))
+}
+
+/// Connections from [`FLOOD_FROM`] to one node that say nothing, kept open
+/// by a thread of their own: as soon as the node closes one, the thread
+/// opens another, so that the address holds every slot the node lets it
+/// hold. It stops when dropped.
+struct Flood {
+    stop: Arc<AtomicBool>,
+    /// How many of its connections the node has closed.
+    closed: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Flood {
+    /// Starts keeping up to `most` connections open to `to`. None where
+    /// [`FLOOD_FROM`] cannot be bound, as on macOS unless it is set up.
+    fn start(to: SocketAddr, most: usize) -> Option<Flood> {
+        if let Err(e) = bound(FLOOD_FROM, to) {
+            println!("skipped: {FLOOD_FROM} cannot be bound on this system: {e}");
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicU64::new(0));
+        let (stopping, closing) = (stop.clone(), closed.clone());
+        let thread = std::thread::spawn(move || {
+            let mut held: Vec<TcpStream> = Vec::new();
+            while !stopping.load(Ordering::Relaxed) {
+                // The connections the node has closed: a read that does not
+                // only find nothing waiting finds the end or an error.
+                held.retain_mut(|conn| {
+                    let open = matches!(
+                        conn.read(&mut [0u8; 1]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                    );
+                    if !open {
+                        closing.fetch_add(1, Ordering::Relaxed);
+                    }
+                    open
+                });
+                // One new connection at a time, with a pause, so that what
+                // the node refuses at once costs it little.
+                if held.len() < most
+                    && let Ok(conn) = connect_from(FLOOD_FROM, to)
+                {
+                    conn.set_nonblocking(true).unwrap();
+                    held.push(conn);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        Some(Flood {
+            stop,
+            closed,
+            thread: Some(thread),
+        })
+    }
+
+    fn closed(&self) -> u64 {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Flood {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long replica 1 takes to hear replica 0, which sends as the protocol
+/// does, again until a message arrives. It fails if that takes `limit`.
+#[track_caller]
+fn heard_within(la: &dyn PeerLinks, cb: &Collect, limit: Duration) -> Duration {
+    let began = Instant::now();
+    let mut v = 100;
+    while cb.count() == 0 {
+        let took = began.elapsed();
+        assert!(took < limit, "not heard in {took:?}");
+        v += 1;
+        la.send(1, message(0, v));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    began.elapsed()
+}
+
+/// What the test below waits at most for replica 1 to hear replica 0: half
+/// the two seconds a connection that says nothing holds a slot.
+const HEARD_WITHIN: Duration = Duration::from_secs(1);
+
+#[test]
+fn a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_connections_that_say_nothing()
+ {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig::default();
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (lb, cb) = group.node(1, ours.peer(1), cfg);
+    let Some(flood) = Flood::start(lb.local_addr(), cfg.max_inbound + 1) else {
+        return;
+    };
+    // Once the node has closed one of its connections as it came, the
+    // address holds every slot it may.
+    wait_for(|| flood.closed() >= 1);
+    let took = heard_within(&la, &cb, HEARD_WITHIN);
+    println!("heard in {took:?}");
+    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+    drop(flood);
+}
+
+/// Plain links on the listener of replica `at` of `group`, started, and
+/// what they hand on.
+fn plain_node(group: &mut Group, at: u16, cfg: LinkConfig) -> (TcpLinks, Arc<Collect>) {
+    let listener = group.listeners[usize::from(at)].take().unwrap();
+    let links = TcpLinks::new(at, listener, group.peers.clone(), cfg).unwrap();
+    let collect = Arc::new(Collect::default());
+    links.start(collect.clone()).unwrap();
+    (links, collect)
+}
+
+#[test]
+fn over_plain_links_a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_connections_that_say_nothing()
+ {
+    let cfg = LinkConfig::default();
+    let mut group = Group::new();
+    let (la, _ca) = plain_node(&mut group, 0, cfg);
+    let (lb, cb) = plain_node(&mut group, 1, cfg);
+    let Some(flood) = Flood::start(lb.local_addr(), cfg.max_inbound + 1) else {
+        return;
+    };
+    wait_for(|| flood.closed() >= 1);
+    let took = heard_within(&la, &cb, HEARD_WITHIN);
+    println!("heard in {took:?}");
+    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+    drop(flood);
 }
