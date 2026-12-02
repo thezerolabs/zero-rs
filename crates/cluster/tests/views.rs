@@ -253,6 +253,91 @@ fn a_group_in_the_last_view_stays_in_it_whatever_runs_out() {
 }
 
 #[test]
+fn a_primary_started_again_in_the_last_view_never_leads_it_a_second_time() {
+    let (mut g, _, _) = settled_group(3, 76);
+    for to in 0..3 {
+        hand(
+            &mut g,
+            to,
+            ((to + 1) % 3) as u16,
+            LAST,
+            Body::StartViewChange,
+        );
+    }
+    assert!(g.run_until(5_000, |g| g.settled()), "the group settles");
+    let p = g.primary().unwrap();
+    assert_eq!((p as u64, g.replica(p).view()), (LAST % 3, LAST));
+    g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()), "the group settles");
+    let (a, b) = ((p + 1) % 3, (p + 2) % 3);
+    let head = g.replica(p).head();
+
+    // One backup starts again where no one hears it: it takes the last view
+    // up again, in a view change, for it was not its primary.
+    g.isolate(a, true);
+    g.crash(a);
+    g.start(a);
+    assert_eq!(
+        (g.replica(a).view(), g.replica(a).role()),
+        (LAST, Role::ViewChange)
+    );
+
+    // The primary takes Y. The other backup holds it; the primary's own
+    // write of it is still with its store when the primary stops, and is
+    // lost. Y is committed nowhere.
+    g.nodes[p].store.paused = true;
+    let y = g.submit(p, &[b"Y"]).expect("the primary takes Y");
+    assert_eq!(y.0, head.0 + 1);
+    let y_hash = g.replica(p).hash_at(y).expect("a chain hash");
+    g.run(20);
+    assert_eq!(g.replica(b).hash_at(y), Some(y_hash), "the backup holds Y");
+    assert_eq!(g.replica(p).commit(), head, "Y is not committed");
+    g.crash(p);
+    g.nodes[p].store.paused = false;
+    assert!(!g.nodes[p].store.batches.contains_key(&y.0));
+
+    // The first backup hears its peers again, and the primary starts again
+    // with its log as it was before Y.
+    g.isolate(a, false);
+    let since = g.nodes[p].roles.len();
+    g.start(p);
+    assert_eq!(g.replica(p).head(), head);
+    if g.run_until(3_000, |g| g.replica(p).role() == Role::Primary) {
+        // Leading the view again, it takes Z where Y was, and commits it
+        // with the first backup.
+        let z = g.submit(p, &[b"Z"]).expect("the primary takes Z");
+        assert_eq!(z, y);
+        g.run(500);
+    } else {
+        g.run(2_000);
+    }
+
+    // Wherever the position of Y is committed, it is committed with one
+    // batch.
+    let at_y: Vec<(usize, Option<u64>)> = (0..3)
+        .filter(|&i| g.replica(i).commit() >= y)
+        .map(|i| (i, g.replica(i).hash_at(y)))
+        .collect();
+    assert!(
+        at_y.windows(2).all(|w| w[0].1 == w[1].1),
+        "one position committed with two batches: {at_y:?}"
+    );
+    // The primary that started again never leads its view a second time;
+    // no replica leaves the last view, and Y stays uncommitted.
+    assert!(
+        g.nodes[p].roles[since..]
+            .iter()
+            .all(|&(_, role)| role != Role::Primary),
+        "it led the last view again: {:?}",
+        &g.nodes[p].roles[since..]
+    );
+    assert_eq!(g.replica(p).role(), Role::ViewChange);
+    assert!((0..3).all(|i| g.replica(i).view() == LAST));
+    assert_eq!(g.replica(b).commit(), head);
+    assert_eq!(g.replica(p).counters().anomalies, 0);
+}
+
+#[test]
 fn a_frame_that_changes_the_view_counts_only_from_a_member_of_the_group() {
     let (mut g, _, view) = settled_group(3, 75);
     let before = state(&g);
