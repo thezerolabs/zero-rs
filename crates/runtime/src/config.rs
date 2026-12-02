@@ -92,6 +92,34 @@ pub struct RuntimeConfig {
     /// [`LATENCY_CALL_SPIN`] in the latency profile. The runtime does not
     /// read it; it is here for whoever waits.
     pub call_spin: Duration,
+    /// Lock all of the process's memory in, now and as it grows, at the end
+    /// of the start ([`zr_io::mem::lock_all`]), so that none of it is paged
+    /// out or found a page only when first used. Done only where the
+    /// process may lock without limit; elsewhere refused, and named in
+    /// [`Health::refused`](crate::Health::refused). Off by default; on in
+    /// the latency profile. It holds for the whole process, other runtimes
+    /// in it included, until the process ends.
+    pub lock_memory: bool,
+    /// Touch all of the process's private writable memory at the end of
+    /// the start, and that of each edge port when it is made
+    /// ([`zr_io::mem::populate`]): the queues, the engines' tables, the
+    /// logs' buffers and the threads' stacks are then backed by pages
+    /// before the first request. Costs that memory at once, whether it is
+    /// ever used or not. Off by default; on in the latency profile.
+    pub prefault: bool,
+    /// Offer huge pages for the regions of the process's memory that span
+    /// at least one ([`zr_io::mem::offer_huge_pages`]), at the end of the
+    /// start, before they are touched: fewer misses of the processor's
+    /// address cache on large tables and queues, at the cost of memory
+    /// rounded up to 2 MiB. Off by default; on in the latency profile.
+    pub huge_pages: bool,
+    /// Open each partition on its own processor: the starting thread moves
+    /// to it ([`zr_io::thread::visit`]) while the partition's engine, log
+    /// and queue are made, touches the memory they took, and moves back.
+    /// On a machine of several memory nodes, the partition's memory is then
+    /// on its processor's node. Needs [`pin_from`](RuntimeConfig::pin_from).
+    /// Off by default; on in the latency profile.
+    pub local_memory: bool,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group
     /// must be able to hold twice this many batches in its log
@@ -153,6 +181,10 @@ impl Default for RuntimeConfig {
             pin_from: None,
             profile: Profile::Frugal,
             call_spin: Duration::ZERO,
+            lock_memory: false,
+            prefault: false,
+            huge_pages: false,
+            local_memory: false,
             snapshot_every: 100_000,
             snapshot_on_shutdown: true,
             follower_threads: 0,
@@ -177,19 +209,26 @@ impl RuntimeConfig {
 
     /// Sets the profile, and the settings it chooses: for the frugal
     /// profile those of [`RuntimeConfig::default`], for the latency profile
-    /// [`call_spin`](RuntimeConfig::call_spin) at [`LATENCY_CALL_SPIN`].
-    /// Every other setting is left as it is; the latency profile needs
-    /// [`pin_from`](RuntimeConfig::pin_from) set as well.
+    /// [`call_spin`](RuntimeConfig::call_spin) at [`LATENCY_CALL_SPIN`] and
+    /// every memory setting on ([`lock_memory`](RuntimeConfig::lock_memory),
+    /// [`prefault`](RuntimeConfig::prefault),
+    /// [`huge_pages`](RuntimeConfig::huge_pages),
+    /// [`local_memory`](RuntimeConfig::local_memory)). Every other setting
+    /// is left as it is; the latency profile needs
+    /// [`pin_from`](RuntimeConfig::pin_from) set as well. Each of the
+    /// settings it chooses can be changed afterwards.
     pub fn set_profile(&mut self, profile: Profile) {
         self.profile = profile;
-        match profile {
-            Profile::Frugal => {
-                self.call_spin = Duration::ZERO;
-            }
-            Profile::Latency => {
-                self.call_spin = LATENCY_CALL_SPIN;
-            }
-        }
+        let latency = profile == Profile::Latency;
+        self.call_spin = if latency {
+            LATENCY_CALL_SPIN
+        } else {
+            Duration::ZERO
+        };
+        self.lock_memory = latency;
+        self.prefault = latency;
+        self.huge_pages = latency;
+        self.local_memory = latency;
     }
 
     /// Checks that the profile can work here, before anything is opened.
@@ -384,6 +423,12 @@ mod tests {
         let default = RuntimeConfig::default();
         assert_eq!(default.profile, Profile::Frugal);
         assert_eq!(default.call_spin, Duration::ZERO);
+        assert!(
+            !default.lock_memory
+                && !default.prefault
+                && !default.huge_pages
+                && !default.local_memory
+        );
         assert_eq!(
             format!("{default:?}"),
             format!("{:?}", RuntimeConfig::for_profile(Profile::Frugal))
@@ -399,6 +444,7 @@ mod tests {
         let mut cfg = RuntimeConfig::for_profile(Profile::Latency);
         assert_eq!(cfg.profile, Profile::Latency);
         assert_eq!(cfg.call_spin, LATENCY_CALL_SPIN);
+        assert!(cfg.lock_memory && cfg.prefault && cfg.huge_pages && cfg.local_memory);
         match cfg.check_profile(true, false) {
             Err(RuntimeError::Config(why)) => assert!(why.contains("pin_from"), "{why}"),
             other => panic!("{other:?}"),

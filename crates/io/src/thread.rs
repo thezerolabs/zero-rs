@@ -322,6 +322,40 @@ impl Drop for KeptOn {
     }
 }
 
+/// Moves the calling thread to `core` alone, until the guard this returns
+/// is dropped; then it may run where it may now again. Memory the thread is
+/// the first to touch meanwhile is placed as for a thread pinned there: on
+/// that processor's node, where there are several. It fails as a pin by
+/// [`spawn`] does, with a [`PinError`], and leaves the thread where it was.
+pub fn visit(core: usize) -> io::Result<Visit> {
+    let back = os::affinity()?;
+    if let Err(reason) = within_inherited(core).and_then(|()| pin(core)) {
+        let _ = os::set_affinity(&back);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            PinError { core, reason },
+        ));
+    }
+    Ok(Visit {
+        back,
+        here: PhantomData,
+    })
+}
+
+/// Lets the thread that [`visit`] moved run where it could before, when
+/// dropped. It stays on that thread.
+#[must_use = "the thread goes back when this is dropped"]
+pub struct Visit {
+    back: CoreSet,
+    here: PhantomData<*const ()>,
+}
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        let _ = os::set_affinity(&self.back);
+    }
+}
+
 /// Whether `core` is one of the processors the calling thread may run on,
 /// where the system says which those are.
 fn within_inherited(core: usize) -> Result<(), String> {
@@ -540,6 +574,40 @@ mod tests {
         let pin = pin_error(&error).unwrap();
         assert_eq!(pin.core, other);
         assert!(pin.reason.contains(&mine.to_string()), "{}", pin.reason);
+    }
+
+    #[test]
+    fn a_thread_that_visits_a_processor_runs_there_alone_and_comes_back_after() {
+        let Some(allowed) = allowed_cores() else {
+            // Where nothing can be pinned, a visit says so.
+            let error = visit(0).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            return;
+        };
+        let (Some(first), Some(last)) = (allowed.iter().next(), allowed.iter().last()) else {
+            return;
+        };
+        let seen = std::thread::spawn(move || {
+            let guard = visit(last).unwrap();
+            let there = allowed_cores();
+            drop(guard);
+            let back = allowed_cores();
+            // A processor the thread may not run on cannot be visited, and
+            // the thread stays where it was.
+            set_affinity(&CoreSet::one(first)).unwrap();
+            let refused = (first != last).then(|| visit(last).err().unwrap());
+            (there, back, refused, allowed_cores())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen.0, Some(CoreSet::one(last)));
+        assert_eq!(seen.1, Some(allowed));
+        if let Some(refused) = seen.2 {
+            let pin = pin_error(&refused).unwrap();
+            assert_eq!(pin.core, last);
+            assert!(pin.reason.contains(&first.to_string()), "{}", pin.reason);
+        }
+        assert_eq!(seen.3, Some(CoreSet::one(first)));
     }
 
     #[test]

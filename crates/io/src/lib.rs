@@ -24,6 +24,7 @@ mod bell;
 mod clock;
 mod flush;
 mod fs;
+pub mod mem;
 mod sim;
 mod std_fs;
 pub mod thread;

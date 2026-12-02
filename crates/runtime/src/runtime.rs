@@ -251,7 +251,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
         let allowed = zr_io::thread::allowed_cores();
-        let mut notes = Vec::new();
+        let mut notes = Notes::new();
         if let Some(why) = cfg.check_pins(zr_io::thread::can_pin(), allowed.as_ref())? {
             cfg.pin_from = None;
             notes.push(("pin_from", why));
@@ -262,7 +262,9 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // prepare its files), keep off every partition's processor.
         let mut kept = cfg.unpinned_cores(allowed.as_ref());
         if kept.is_some_and(|cores| cores.is_empty()) {
-            kept = None;
+            // Then they share all of them, rather than each the one of the
+            // partition that starts it.
+            kept = allowed;
             notes.push((
                 "pin_from",
                 "every processor the runtime may run on has a partition pinned to it, so its \
@@ -271,11 +273,23 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             ));
         }
         let _kept = zr_io::thread::keep_unpinned_on(kept);
-        let refused = |runtime: &Runtime<A>| {
-            for (setting, why) in &notes {
-                runtime.shared.parts[0].note_refused(setting, why.clone());
+        if cfg.local_memory {
+            if group.is_some() {
+                note(
+                    &mut notes,
+                    "local_memory",
+                    "a replica of a group opens its partitions where the starting thread runs"
+                        .to_string(),
+                );
+            } else if cfg.pin_from.is_none() {
+                note(
+                    &mut notes,
+                    "local_memory",
+                    "the partitions are not pinned, so none has a processor to be opened on"
+                        .to_string(),
+                );
             }
-        };
+        }
         let Some(storage) = storage else {
             return bad("no storage was given: call dir(), memory() or storage()");
         };
@@ -305,7 +319,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
                 links: setup.links,
                 threads,
             })?;
-            refused(&runtime);
+            note_refused(&runtime, &notes);
+            note_refused(&runtime, &settle_memory(&runtime.shared.cfg));
             return Ok(runtime);
         }
         // Uploads are staged only for an application that says which blobs
@@ -338,9 +353,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
 
         let mut engines = Vec::new();
         let mut followers = Vec::new();
+        let mut senders = Vec::new();
+        let mut queues = Vec::new();
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         for partition in 0..cfg.partitions {
+            // With `local_memory`, on the partition's processor until the
+            // partition is open.
+            let placing = Placing::start(&cfg, partition, &mut notes);
             let failed = |error| RuntimeError::Partition { partition, error };
             let log = storage.log(partition)?;
             // Views and sinks have to start from where the log still
@@ -446,15 +466,13 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             }
             engines.push(engine);
             followers.push(part);
+            let (tx, rx) = mpsc::channel(cfg.request_queue);
+            senders.push(tx);
+            queues.push(rx);
+            placing.finish(&cfg, &mut notes);
         }
 
-        let mut parts = Vec::new();
-        let mut queues = Vec::new();
-        for _ in 0..cfg.partitions {
-            let (tx, rx) = mpsc::channel(cfg.request_queue);
-            parts.push(PartShared::new(tx));
-            queues.push(rx);
-        }
+        let parts: Vec<PartShared<A>> = senders.into_iter().map(PartShared::new).collect();
         // Each blob worker has a handle of its own onto the store, as many
         // as the store gives, up to `blob_workers`.
         let mut blob_stores: Vec<Box<dyn BlobStore>> = blobs.into_iter().collect();
@@ -495,7 +513,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             links: None,
             down: false,
         };
-        refused(&runtime);
+        note_refused(&runtime, &notes);
         let thread = RuntimeError::Thread;
         for (partition, (engine, rx)) in engines.into_iter().zip(queues).enumerate() {
             let core = shared.cfg.pin_from.map(|first| first + partition);
@@ -531,8 +549,134 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             .map_err(thread)?;
             runtime.workers.push(handle);
         }
+        // Last, so that every thread's stack is there to be touched.
+        note_refused(&runtime, &settle_memory(&shared.cfg));
         Ok(runtime)
     }
+}
+
+/// Settings that were refused at a start, each named, with why.
+type Notes = Vec<(&'static str, String)>;
+
+/// Notes that `setting` was refused, unless it was already.
+fn note(notes: &mut Notes, setting: &'static str, why: String) {
+    if !notes.iter().any(|(named, _)| *named == setting) {
+        notes.push((setting, why));
+    }
+}
+
+/// Names each refused setting in the runtime's health.
+fn note_refused<A: App>(runtime: &Runtime<A>, notes: &[(&'static str, String)]) {
+    for (setting, why) in notes {
+        runtime.shared.parts[0].note_refused(setting, why.clone());
+    }
+}
+
+/// What the memory settings ask of the whole process, done at the end of a
+/// start: huge pages offered for its large regions, then all of its private
+/// writable memory touched, then all of it locked in. Returns what the
+/// system refused.
+fn settle_memory(cfg: &RuntimeConfig) -> Notes {
+    let mut notes = Notes::new();
+    if cfg.huge_pages || cfg.prefault {
+        match zr_io::mem::private_regions() {
+            Ok(regions) => {
+                if cfg.huge_pages
+                    && let Err(e) = zr_io::mem::offer_huge_pages(&regions)
+                {
+                    notes.push(("huge_pages", e.to_string()));
+                }
+                if cfg.prefault
+                    && let Err(e) = zr_io::mem::populate(&regions)
+                {
+                    notes.push(("prefault", e.to_string()));
+                }
+            }
+            Err(e) => {
+                for (on, setting) in [(cfg.huge_pages, "huge_pages"), (cfg.prefault, "prefault")] {
+                    if on {
+                        notes.push((setting, e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if cfg.lock_memory
+        && let Err(e) = zr_io::mem::lock_all()
+    {
+        notes.push(("lock_memory", e.to_string()));
+    }
+    notes
+}
+
+/// A partition being opened with `local_memory`: the starting thread on the
+/// partition's processor, and the process's memory before it was opened.
+struct Placing {
+    /// Moves the thread back when dropped.
+    _visit: Option<zr_io::thread::Visit>,
+    before: Option<std::io::Result<Vec<zr_io::mem::Region>>>,
+}
+
+impl Placing {
+    /// Moves the starting thread to partition `partition`'s processor, if
+    /// the settings ask for it and it can be done.
+    fn start(cfg: &RuntimeConfig, partition: PartitionId, notes: &mut Notes) -> Placing {
+        let (true, Some(first)) = (cfg.local_memory, cfg.pin_from) else {
+            return Placing {
+                _visit: None,
+                before: None,
+            };
+        };
+        let before = zr_io::mem::private_regions();
+        match zr_io::thread::visit(first + partition as usize) {
+            Ok(visit) => Placing {
+                _visit: Some(visit),
+                before: Some(before),
+            },
+            Err(e) => {
+                note(
+                    notes,
+                    "local_memory",
+                    format!("the partitions were opened where the starting thread runs: {e}"),
+                );
+                Placing {
+                    _visit: None,
+                    before: None,
+                }
+            }
+        }
+    }
+
+    /// Touches, while still on the partition's processor, the memory the
+    /// partition took; then the starting thread moves back.
+    fn finish(self, cfg: &RuntimeConfig, notes: &mut Notes) {
+        let Some(before) = &self.before else {
+            return;
+        };
+        let touched = before.as_ref().map_err(clone_error).and_then(|before| {
+            let after = zr_io::mem::private_regions()?;
+            let new = zr_io::mem::added(before, &after);
+            if cfg.huge_pages {
+                // Refused here, it is named at the end of the start.
+                let _ = zr_io::mem::offer_huge_pages(&new);
+            }
+            zr_io::mem::populate(&new)
+        });
+        if let Err(e) = touched {
+            note(
+                notes,
+                "local_memory",
+                format!(
+                    "each partition was opened on its processor, but the memory it took was \
+                     not all touched there: {e}"
+                ),
+            );
+        }
+    }
+}
+
+fn clone_error(error: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), error.to_string())
 }
 
 /// A running engine: its partitions, their followers and its workers.
@@ -583,8 +727,26 @@ impl<A: App> Runtime<A> {
                 self.shared.edges.len()
             )));
         };
+        let cfg = &self.shared.cfg;
+        let before = (cfg.prefault || cfg.huge_pages)
+            .then(zr_io::mem::private_regions)
+            .and_then(Result::ok);
         let (port, me) = EdgePort::new(id, self.shared.clone(), Box::new(notify));
         let _ = place.set(me);
+        // The port's queue is touched before its first request, as the rest
+        // was at the start. What the system refuses here it refused then,
+        // and health names it.
+        if let Some(before) = before
+            && let Ok(after) = zr_io::mem::private_regions()
+        {
+            let new = zr_io::mem::added(&before, &after);
+            if cfg.huge_pages {
+                let _ = zr_io::mem::offer_huge_pages(&new);
+            }
+            if cfg.prefault {
+                let _ = zr_io::mem::populate(&new);
+            }
+        }
         Ok(port)
     }
 

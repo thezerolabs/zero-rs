@@ -350,6 +350,9 @@ fn main() {
             pin_from.map_or("none".to_string(), |first| first.to_string())
         );
     }
+    for (setting, why) in runtime.health().refused {
+        println!("refused {setting}: {why}");
+    }
     let subscribers = subscribe(&options, |_| &handle);
     let listeners = subscribers.as_ref();
 
