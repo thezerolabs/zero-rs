@@ -389,9 +389,21 @@ mod tests {
 
     #[test]
     fn a_line_that_gives_direct_io_has_it_taken_over_the_profiles() {
+        // Neither profile writes past the page cache unless the line asks.
         let mut cfg = RuntimeConfig::default();
         placement(&["closed", "--profile", "latency", "--pin-from", "8"]).configure(&mut cfg, 0, 0);
-        assert!(cfg.direct_io);
+        assert!(!cfg.direct_io && cfg.prefault);
+        let asked = placement(&[
+            "closed",
+            "--profile",
+            "latency",
+            "--pin-from",
+            "8",
+            "--direct-io",
+            "on",
+        ]);
+        asked.configure(&mut cfg, 0, 0);
+        assert!(cfg.direct_io && cfg.prefault);
         let off = placement(&[
             "closed",
             "--profile",

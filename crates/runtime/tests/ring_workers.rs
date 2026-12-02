@@ -98,9 +98,14 @@ fn workers_of_partitions() -> Vec<(String, CoreSet)> {
 /// Where the runs of these tests may pin their one partition: the last
 /// processor this process may run on, where it may run on one more, for the
 /// threads that are not pinned. `None`, said on the output, where it may
-/// not.
+/// not; that fails where io_uring is expected, on the gate's machine.
 fn last_processor() -> Option<usize> {
     let Some(here) = zr_io::thread::allowed_cores().filter(|here| here.len() >= 2) else {
+        assert!(
+            !expected(),
+            "the process may run on {:?}, and this needs two processors",
+            zr_io::thread::allowed_cores()
+        );
         println!(
             "skipped: this needs two processors, one for the partition and one left over, and \
              the process may run on {:?}",
@@ -137,15 +142,25 @@ fn run(profile: Profile, core: usize) -> Option<(Vec<(String, CoreSet)>, StdStat
         .storage(DirStorage::new(dir.clone()))
         .start()
         .unwrap();
-    send(&runtime, 32);
     // Read while the runtime runs: the kernel lets an idle worker go after
-    // a while.
-    let workers = workers_of_partitions();
+    // a while. Sent again, a few times, where none was seen.
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        send(&runtime, 32);
+        workers = workers_of_partitions();
+        if !workers.is_empty() {
+            break;
+        }
+    }
     runtime.shutdown();
     let stats = dir.stats();
     drop(dir);
     let _ = std::fs::remove_dir_all(&root);
     if stats.paired_writes == 0 {
+        assert!(
+            !expected(),
+            "the log was not written through io_uring, which was expected: {stats:?}"
+        );
         println!(
             "skipped: the log was not written through io_uring, which this system may not let \
              the process use: {stats:?}"
@@ -153,6 +168,13 @@ fn run(profile: Profile, core: usize) -> Option<(Vec<(String, CoreSet)>, StdStat
         return None;
     }
     Some((workers, stats))
+}
+
+/// Whether this is a machine where io_uring must be used, and these tests
+/// may skip nothing for want of it: one where `ZR_EXPECT_URING` is set, as
+/// the gate sets it.
+fn expected() -> bool {
+    std::env::var_os("ZR_EXPECT_URING").is_some()
 }
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -175,8 +197,16 @@ fn the_kernel_threads_that_sync_a_partitions_log_in_the_latency_profile_keep_off
     };
     assert!(stats.ring_workers_kept > 0, "{stats:?}");
     assert_eq!(stats.ring_workers_refused, 0, "{stats:?}");
+    // A sync on a ring is run on a kernel thread of the ring's: where the
+    // log went through io_uring and none was seen, there is nothing below
+    // to check.
     if workers.is_empty() {
-        println!("no kernel thread of the partition's ring was seen while it ran");
+        assert!(
+            !expected(),
+            "no kernel thread of the partition's ring was seen while it ran: {stats:?}"
+        );
+        println!("skipped: no kernel thread of the partition's ring was seen while it ran");
+        return;
     }
     for (name, allowed) in &workers {
         assert!(!allowed.is_empty(), "{name} may run nowhere");

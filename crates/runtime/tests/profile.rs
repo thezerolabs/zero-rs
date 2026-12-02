@@ -138,6 +138,13 @@ mod pinned {
     fn latency_run(kept: Kept) -> Option<Vec<Sleeps>> {
         let _one = one_at_a_time();
         let Some(first) = two_processors() else {
+            // Not on the gate's machine, which sets the switch, and where
+            // nothing of these tests may be skipped.
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "the process may run on {:?}, and this needs two processors in a row and one more",
+                zr_io::thread::allowed_cores()
+            );
             println!(
                 "skipped: this needs two processors in a row and one more, and the process may \
                  run on {:?}",

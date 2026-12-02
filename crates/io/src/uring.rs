@@ -1348,6 +1348,42 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_write_made_from_a_copy_and_collected_on_another_thread_leaves_the_copy_to_the_kernel()
+     {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "stray-copy", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            return;
+        };
+        // One byte off the alignment of memory, so made from a copy.
+        let mem = f.direct_mem_align();
+        let mut buf: IoBuf = Vec::with_capacity(align + 2 * mem);
+        let from = (mem - buf.as_ptr().addr() % mem) % mem + 1;
+        buf.resize(from, 0);
+        buf.extend(vec![1; align]);
+        f.begin_write_sync_from(0, buf, from, 0).unwrap();
+        assert_eq!(f.counters.snapshot().direct_staged, 1);
+        assert!(f.staging.is_some());
+        let (first, f) = std::thread::spawn(move || {
+            let first = f.poll_write_sync().map(|(_, result)| result);
+            (first, f)
+        })
+        .join()
+        .unwrap();
+        assert!(first.expect("an answer at once").is_err());
+        // The kernel may still be reading the copy: the file no longer holds
+        // it, so it is not freed when the file goes, and it is no longer
+        // taken to be registered.
+        assert!(f.staging.is_none(), "the copy would be freed with the file");
+        assert!(!f.fixed_buf);
+        drop(f);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_file_system_says_what_direct_writes_must_be_aligned_to_or_says_nothing() {
         for base in [std::env::temp_dir(), PathBuf::from("/dev/shm")] {
             if !base.is_dir() {

@@ -1198,6 +1198,46 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_opened_to_write_past_the_page_cache_still_tries_it_before_it_says_it_can() {
+        // tmpfs, which does not say how a direct write must be aligned.
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "there is no /dev/shm here"
+            );
+            println!("skipped: there is no /dev/shm here");
+            return;
+        }
+        let root = shm.join(format!("zr-io-direct-asked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let asked = StdOptions {
+            uring: true,
+            direct_io: true,
+            ..StdOptions::default()
+        };
+        let dir = StdDir::open(&root, asked).unwrap();
+        if !dir.uses_uring() {
+            assert!(
+                std::env::var_os("ZR_EXPECT_URING").is_none(),
+                "io_uring was expected, and is not available"
+            );
+            println!("skipped: io_uring is not available here");
+            fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let why = dir.direct().err().map(|why| why.to_string());
+        assert!(
+            why.as_ref().is_some_and(|why| !why.is_empty()),
+            "a directory on tmpfs said it takes direct writes"
+        );
+        assert_eq!(dir.list().unwrap(), Vec::<String>::new());
+        drop(dir);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn asynchronous_write_and_sync() {
         let root = temp_dir("async");
