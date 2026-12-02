@@ -744,6 +744,65 @@ These commands do not measure how long a group takes to answer again after
 the machine of a primary fails, nor how the latency of one durable command
 divides between the disk, the link and the engine.
 
+## Connections held
+
+What one held connection costs a server in resident memory, for the native
+protocol over plain TCP. Measured on 2 December 2026 on the Linux server of
+the table at the top, which other work shared: its one-minute load was 0.3
+to 2.7 before a run. The runs were made with release builds of the commit
+that became `b3ad0f2`; the two differ only in the counters of a group's
+replica. Both ends of every connection were on that machine, over the
+loopback interface: a server with one edge thread, and a holder that opens
+the connections and keeps them, two processes of `zr-bench connections`.
+
+A figure is the server's resident memory (`VmRSS` in `/proc/<pid>/status`)
+with N connections held, less that with none, over N. A fresh connection is
+set up and has had one request of 4 bytes answered. The kernel's memory for
+the sockets is not in the figures: for the whole machine, with both ends of
+every connection on it, `Slab` in `/proc/meminfo` grew by about 8.5 kB for
+each connection held. The figures are for the connections that were held,
+and are no claim for more.
+
+| Connections held | Fresh | After one request of 65,536 bytes and its answer of as many on each | The same 20 s later |
+|--:|--:|--:|--:|
+| 10,000 | 1,639 bytes | 133,162 bytes | 133,162 bytes |
+| 50,000 | 1,608 bytes | 133,368 bytes | 133,368 bytes |
+| 100,000 | 1,603 bytes | 133,238 bytes | 133,238 bytes |
+
+One run each. The three lie on one line in both states: the line through
+the first and the last gives the server's memory at 50,000 within 0.1%.
+
+What a connection keeps depends on the size of what it carried. With 10,000
+held, one run each:
+
+| Request and answer, each | Resident memory a connection, after it | More than a fresh connection |
+|--:|--:|--:|
+| 60,000 bytes | 241,847 bytes | 240,201 bytes |
+| 65,000 bytes | 261,874 bytes | 260,228 bytes |
+| 65,536 bytes | 133,162 bytes | 131,523 bytes |
+
+A connection keeps four times what it carried each way, up to a request and
+an answer just under 64 KiB, after which it keeps about 262 kB. After ones
+of exactly 65,536 bytes it keeps two times 64 KiB. None of it was given
+back in the 20 s a connection was watched. Larger requests were not
+measured, and the two smaller ones were not held by more than 10,000
+connections.
+
+To run it, raise the limit on open files in the shell and start the two
+processes, the server first:
+
+```text
+ulimit -n 400000
+target/release/zr-bench connections --listen 127.14.0.1:24101,...,127.14.0.1:24108 --idle-timeout 3600 --stop-after 420
+target/release/zr-bench connections --to 127.14.0.1:24101,...,127.14.0.1:24108 --count 100000 --exchange 65536 --server-pid PID --threads 4 --settle 5 --hold 20 --stop-after 400
+```
+
+The server listens at eight addresses because one address of a machine
+reaches one listening address over no more connections than it has local
+ports. The native protocol closes a connection that has sent nothing for a
+minute, and a connection that is only held sends nothing, so the server of
+the measurement is told to wait an hour.
+
 ## Output
 
 ### The Mac
