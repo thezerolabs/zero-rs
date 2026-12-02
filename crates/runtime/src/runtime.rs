@@ -1098,6 +1098,12 @@ impl<A: App> Handle<A> {
     /// returned with an earlier outcome. Refused if `after` is from another
     /// partition or the partition has not reached it, with the same refusal
     /// either way, the one a client of a server is given.
+    ///
+    /// Under [`Durability::Strict`](crate::Durability::Strict) the refusal
+    /// of a position the partition has not reached waits, as an answer
+    /// does, until what the partition decided before it is durable, so
+    /// while a write is held this call waits for it: it is no way to see
+    /// whether a partition answers.
     pub fn query_after(
         &self,
         key: impl Into<SmallBytes>,
