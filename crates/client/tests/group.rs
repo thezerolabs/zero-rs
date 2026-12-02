@@ -230,9 +230,12 @@ fn sent_again_once(message: Message) -> Reply {
     assert_eq!(client.node(), 1);
     drop(client);
     let at_backup: Vec<_> = backup.done().iter().map(what).collect();
-    assert_eq!(at_backup, [sent.clone()]);
     let at_primary: Vec<_> = primary.done().iter().map(what).collect();
-    assert_eq!(at_primary, [sent]);
+    assert_eq!(
+        at_primary, at_backup,
+        "the primary took what the backup did"
+    );
+    assert_eq!(at_backup, [sent]);
     reply
 }
 
