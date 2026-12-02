@@ -1,0 +1,182 @@
+# What the drivers' driver.sh share. A driver sets `here` (its own folder) and sources this file.
+#
+# A driver.sh takes one of five commands from run.sh (see run.sh and README.md beside this file):
+#
+#   driver.sh find <system>                     exit 0, or print what is missing and exit 1
+#   driver.sh version <system>                  print the version of the system it found
+#   driver.sh can <system> <level> <payload>    exit 0, or print why that run cannot be made, exit 1
+#   driver.sh build <system>                    compile into $COMPARE_CLASSES/<folder>
+#   driver.sh run <system> <level>              make the run that the COMPARE_* variables give
+#
+# Nothing here installs, downloads or fetches anything: a system's jars and programs are found where
+# the variables its README names say, or on the PATH.
+
+common="$here/../common"
+
+# java_find: finds a JDK 17 or later, from COMPARE_JAVA_HOME, else JAVA_HOME, else the PATH, and
+# sets JAVA and JAVAC. When there is none it sets `missing` to what is missing and returns 1.
+java_find() {
+  missing=""
+  jhome="${COMPARE_JAVA_HOME:-${JAVA_HOME:-}}"
+  if [ -n "$jhome" ]; then
+    JAVA="$jhome/bin/java"
+    JAVAC="$jhome/bin/javac"
+  else
+    JAVA="$(command -v java 2> /dev/null)"
+    JAVAC="$(command -v javac 2> /dev/null)"
+  fi
+  if [ -z "$JAVA" ] || [ ! -x "$JAVA" ]; then
+    missing="a JDK 17 or later: no java (set COMPARE_JAVA_HOME or JAVA_HOME, or put it on the PATH)"
+    return 1
+  fi
+  if [ -z "$JAVAC" ] || [ ! -x "$JAVAC" ]; then
+    missing="javac: $JAVA has no compiler beside it, and the drivers are compiled here (a JDK, not a JRE)"
+    return 1
+  fi
+  major="$(java_major)"
+  case "$major" in
+    '' | *[!0-9]*)
+      missing="a JDK 17 or later: the version of $JAVA could not be read"
+      return 1
+      ;;
+  esac
+  if [ "$major" -lt 17 ]; then
+    missing="a JDK 17 or later: $JAVA is version $major"
+    return 1
+  fi
+  return 0
+}
+
+# java_major: the major version of $JAVA (8 for 1.8.0_402, 17 for 17.0.10, 21 for 21).
+java_major() {
+  "$JAVA" -version 2>&1 | sed -n 's/^[^"]*"\([^"]*\)".*/\1/p' | head -n 1 |
+    awk -F'[.+_-]' '{ print ($1 == 1) ? $2 : $1 }'
+}
+
+# java_said: what the found JDK says it is, on one line.
+java_said() {
+  "$JAVA" -version 2>&1 | head -n 1
+}
+
+# jars <variable> <what it is>: checks the class path that the environment variable names: entries
+# separated by `:`, each a jar, a folder of classes, or `folder/*` for the jars of a folder. Sets
+# `missing` and returns 1 when the variable is empty or an entry is not there.
+jars() {
+  eval "list=\${$1:-}"
+  if [ -z "$list" ]; then
+    missing="$2 (set $1 to its jars, separated by ':')"
+    return 1
+  fi
+  old_ifs="$IFS"
+  IFS=:
+  for entry in $list; do
+    case "$entry" in
+      */\*) there="${entry%/\*}" ;;
+      *) there="$entry" ;;
+    esac
+    if [ ! -e "$there" ]; then
+      IFS="$old_ifs"
+      missing="$2: $entry, named in $1, is not there"
+      return 1
+    fi
+  done
+  IFS="$old_ifs"
+  return 0
+}
+
+# jar_version <variable> <the start of the jar's file name>: the version in the file name of the
+# first jar of the class path whose name starts so (aeron-all-1.47.0.jar gives 1.47.0), else unknown.
+jar_version() {
+  eval "list=\${$1:-}"
+  echo "$list" | tr ':' '\n' | sed -n "s|.*/$2-\([0-9][0-9A-Za-z.+_-]*\)\.jar\$|\1|p" | head -n 1 | grep . ||
+    echo unknown
+}
+
+# build_java <folder> <class path>: compiles the shared code and the driver's own sources, with
+# --release 17, into $COMPARE_CLASSES/<folder>.
+build_java() {
+  classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$1"
+  rm -rf "$classes"
+  mkdir -p "$classes"
+  echo "compiling with $(java_said) into $classes"
+  # The globs are meant: every source of the shared code and of the driver.
+  # shellcheck disable=SC2086
+  "$JAVAC" --release 17 -encoding UTF-8 -Xlint:all,-serial,-processing -d "$classes" -cp "$2" \
+    "$common"/*.java "$here"/*.java
+}
+
+# options_of <file>: the options in a jvm.options file, without its comments and blank lines.
+options_of() {
+  if [ -f "$1" ]; then
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$1"
+  fi
+}
+
+# java_writer <folder> <class path> <main class> <argument>...: runs the JVM of the writer, with the
+# options of common/jvm.options, then those of the driver's own jvm.options, and a log of its
+# collector in $COMPARE_LOGS, and returns its exit status.
+java_writer() {
+  classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$1"
+  path="$2"
+  main="$3"
+  shift 3
+  opts="$(options_of "$common/jvm.options") $(options_of "$here/jvm.options")"
+  gc=""
+  if [ -n "${COMPARE_LOGS:-}" ]; then
+    gc="-Xlog:gc*:file=$COMPARE_LOGS/gc-$main.log:uptime,level,tags"
+  fi
+  # Each option is one word; the file has no option with a space in it.
+  # shellcheck disable=SC2086
+  "$JAVA" $opts $gc -cp "$classes:$path" "$main" "$@"
+}
+
+# java_daemon <log> <folder> <class path> <main class> <argument>...: starts a JVM of the system
+# (a broker, a media driver, a cluster member) in the background, as run_java does, with its output
+# in <log>, and prints its process id.
+java_daemon() {
+  log="$1"
+  classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$2"
+  path="$3"
+  main="$4"
+  shift 4
+  opts="$(options_of "$common/jvm.options") $(options_of "$here/jvm.options")"
+  # shellcheck disable=SC2086
+  "$JAVA" $opts -cp "$classes:$path" "$main" "$@" > "$log" 2>&1 < /dev/null &
+  echo "$!"
+}
+
+# shape_args: the shape's options for a driver's main class, from the COMPARE_* variables run.sh sets.
+shape_args() {
+  echo "--payload ${COMPARE_PAYLOAD:?} --rate ${COMPARE_RATE:?} --seconds ${COMPARE_SECONDS:?}" \
+    "--warmup ${COMPARE_WARMUP:?} --grace ${COMPARE_GRACE:?}"
+}
+
+# port <i>: the i-th of the free loopback ports run.sh chose for the run, counted from 1.
+port() {
+  echo "${COMPARE_PORTS:?COMPARE_PORTS is not set}" | tr ' ' '\n' | grep . | sed -n "$1p"
+}
+
+# wait_for <seconds> <what> <command>...: runs the command once a second until it succeeds, for at
+# most that many seconds. Returns 1, having said what did not come, if it never does.
+wait_for() {
+  limit="$1"
+  what="$2"
+  shift 2
+  i=0
+  while [ "$i" -lt "$limit" ]; do
+    if "$@" > /dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  echo "$what did not come within $limit s"
+  return 1
+}
+
+# usage: the line a driver prints for a command it does not know.
+usage() {
+  echo "usage: driver.sh find|version|build <system>; driver.sh can <system> <level> <payload>;" \
+    "driver.sh run <system> <level>" >&2
+  exit 2
+}

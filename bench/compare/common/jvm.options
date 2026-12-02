@@ -1,0 +1,13 @@
+# The options of every Java system's JVMs in the comparison, the writer's and the system's alike,
+# one to a line; a driver's own jvm.options adds to them. They are the same for every Java system,
+# so that a difference between two of them is not one of the JVM's settings.
+#
+# A fixed heap, touched at the start, so that the run does not pay for growing it.
+-Xms4g
+-Xmx4g
+-XX:+AlwaysPreTouch
+# The collector the JDK chooses by default on a server machine, named so that it does not change
+# with the machine's size.
+-XX:+UseG1GC
+# A stack trace for a failed run, rather than a short one.
+-XX:-OmitStackTraceInFastThrow

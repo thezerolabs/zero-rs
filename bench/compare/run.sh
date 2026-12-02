@@ -103,6 +103,15 @@ dir_of() {
   esac
 }
 
+# system_of <run name>: the `system=` its line gives: the three of Aeron all say `aeron`, and are
+# told apart by `transport` and `level`.
+system_of() {
+  case "$1" in
+    aeron-*) echo aeron ;;
+    *) echo "$1" ;;
+  esac
+}
+
 # picks <system> <asked>: whether a --system value names this system.
 picks() {
   [ "$1" = "$2" ] || [ "$(dir_of "$1")" = "$2" ]
@@ -484,7 +493,7 @@ run_one() {
     fail "$run" "its driver printed no compare line" "$file"
   elif [ "$lines" -ne 1 ]; then
     fail "$run" "its driver printed $lines compare lines, not one" "$file"
-  elif ! wrong="$(check_line "$line" "$name" "$level" "$payload" "$rate")"; then
+  elif ! wrong="$(check_line "$line" "$(system_of "$name")" "$level" "$payload" "$rate")"; then
     echo "$line"
     fail "$run" "its compare line is not in the README's form: ${wrong:-the check could not read it}" "$file"
   elif [ "$stopped" -ne 0 ]; then
