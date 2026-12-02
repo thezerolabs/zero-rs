@@ -503,24 +503,56 @@ fn a_waker_replaced_by_another_is_never_woken_in_its_place() {
     });
 }
 
+/// What a caller is told when no sender gave a value: no real value is this.
+const ABANDONED: usize = usize::MAX;
+
+/// What a slot keeps under its mutex.
+struct Inner {
+    /// Which use of the slot this is.
+    generation: u64,
+    value: Option<usize>,
+    /// The senders of this use that have not gone.
+    senders: usize,
+}
+
 /// A reply slot as `crates/runtime` keeps one: under its mutex, the
-/// generation of its present use and the value; beside it, the cell.
+/// generation of its present use, the value and the count of its senders;
+/// beside it, the cell.
 struct Slot {
-    inner: Mutex<(u64, Option<usize>)>,
+    inner: Mutex<Inner>,
     cell: WaitCell,
+    /// Whether the last sender to go without a value signals the cell. Only
+    /// the model that must fail turns it off.
+    signals_abandon: bool,
 }
 
 impl Slot {
     fn new() -> Slot {
         Slot {
-            inner: Mutex::new((0, None)),
+            inner: Mutex::new(Inner {
+                generation: 0,
+                value: None,
+                senders: 0,
+            }),
             cell: WaitCell::new(),
+            signals_abandon: true,
         }
     }
 
-    /// Starts a use of the slot. Returns its generation.
+    /// A slot whose last sender leaves a mark but does not signal.
+    fn without_the_signal_of_a_last_sender() -> Slot {
+        Slot {
+            signals_abandon: false,
+            ..Slot::new()
+        }
+    }
+
+    /// Starts a use of the slot, with one sender. Returns its generation.
     fn begin(&self) -> u64 {
-        self.inner.lock().unwrap().0
+        let mut inner = self.inner.lock().unwrap();
+        inner.senders = 1;
+        inner.value = None;
+        inner.generation
     }
 
     /// A sender of the use `generation` gives its value. Only the first
@@ -528,10 +560,39 @@ impl Slot {
     fn fill(&self, generation: u64, value: usize) {
         let waiter = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.0 != generation || inner.1.is_some() {
+            if inner.generation != generation || inner.value.is_some() {
                 return;
             }
-            inner.1 = Some(value);
+            inner.value = Some(value);
+            self.cell.signal()
+        };
+        wake_taken(waiter);
+    }
+
+    /// Another sender of the use `generation`.
+    fn add_sender(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation == generation {
+            inner.senders += 1;
+        }
+    }
+
+    /// A sender of the use `generation` has gone. If it was the last and no
+    /// value came, the caller is told that none is coming.
+    fn sender_gone(&self, generation: u64) {
+        let waiter = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.generation != generation {
+                return;
+            }
+            inner.senders -= 1;
+            if inner.senders > 0 || inner.value.is_some() {
+                return;
+            }
+            inner.value = Some(ABANDONED);
+            if !self.signals_abandon {
+                return;
+            }
             self.cell.signal()
         };
         wake_taken(waiter);
@@ -541,9 +602,10 @@ impl Slot {
     /// it, or went away.
     fn end(&self) -> Option<usize> {
         let mut inner = self.inner.lock().unwrap();
-        inner.0 += 1;
+        inner.generation += 1;
+        inner.senders = 0;
         drop(self.cell.reset());
-        inner.1.take()
+        inner.value.take()
     }
 
     /// The caller waits for the value, then ends the use.
@@ -551,6 +613,46 @@ impl Slot {
         self.cell.wait();
         self.end()
             .expect("a slot that is signalled holds its value")
+    }
+}
+
+/// A sender of one use of a slot, as `SlotTx` is: a clone is another sender
+/// of the same use, and one that is dropped while the slot holds no value
+/// tells the slot it has gone.
+struct Tx {
+    slot: Arc<Slot>,
+    generation: u64,
+}
+
+impl Tx {
+    fn new(slot: &Arc<Slot>) -> Tx {
+        Tx {
+            slot: slot.clone(),
+            generation: slot.begin(),
+        }
+    }
+
+    fn fill(&self, value: usize) {
+        self.slot.fill(self.generation, value);
+    }
+}
+
+impl Clone for Tx {
+    fn clone(&self) -> Tx {
+        self.slot.add_sender(self.generation);
+        Tx {
+            slot: self.slot.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        // A slot that is signalled is owed nothing more, as in the runtime.
+        if !self.slot.cell.is_signalled() {
+            self.slot.sender_gone(self.generation);
+        }
     }
 }
 
@@ -601,5 +703,22 @@ fn a_slot_whose_caller_went_away_takes_nothing_from_its_late_sender() {
         }
         assert_eq!(slot.wait(), 2);
         assert!(woken.load(Ordering::Relaxed) <= 1);
+    });
+}
+
+#[test]
+fn a_value_given_by_one_sender_is_never_replaced_by_the_leaving_of_another() {
+    check(|| {
+        let slot = Arc::new(Slot::new());
+        let giver = Tx::new(&slot);
+        let leaver = giver.clone();
+        let giving = thread::spawn(move || {
+            giver.fill(5);
+            // The giver goes after its value, or before the leaver does.
+        });
+        let leaving = thread::spawn(move || drop(leaver));
+        assert_eq!(slot.wait(), 5, "the caller gets the value and not the mark");
+        giving.join().unwrap();
+        leaving.join().unwrap();
     });
 }
