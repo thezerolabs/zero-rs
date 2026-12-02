@@ -827,8 +827,10 @@ const DRIP_EVERY: Duration = Duration::from_millis(5);
 /// A connection to a node that begins a TLS record of 12 KiB, the first of
 /// a handshake, and then brings it a byte at a time, one every
 /// [`DRIP_EVERY`], from a thread of its own: it would take a minute to
-/// finish the record. It stops when dropped, or when the node closes the
-/// connection.
+/// finish the record. Each byte leaves as it is written, without waiting
+/// for the node to acknowledge the one before, which can take some 40 ms
+/// and would leave pauses near a read's timeout. It stops when dropped, or
+/// when the node closes the connection.
 struct Drip {
     conn: TcpStream,
     stop: Arc<AtomicBool>,
@@ -838,6 +840,7 @@ struct Drip {
 impl Drip {
     fn start(to: SocketAddr) -> Drip {
         let conn = TcpStream::connect(to).unwrap();
+        conn.set_nodelay(true).unwrap();
         let mut out = conn.try_clone().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
