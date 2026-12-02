@@ -736,6 +736,9 @@ impl Wal {
         // are segments that a release emptied and whose removal did not
         // reach the disk, or was not made (DX11322).
         let mut emptied: Vec<u64> = Vec::new();
+        // The first segment without a header whose file still holds its
+        // bytes: one prepared and not yet emptied for its removal.
+        let mut prepared: Option<u64> = None;
         for seq in seqs {
             let file = dir.open(&segment_name(seq))?;
             if valid.is_empty() && blank.is_empty() && file.len()? == 0 {
@@ -771,6 +774,9 @@ impl Wal {
             };
             if unwritten {
                 // Prepared and never written, or its first write was lost.
+                if prepared.is_none() && file.len()? > 0 {
+                    prepared = Some(seq);
+                }
                 blank.push(seq);
                 continue;
             }
@@ -936,6 +942,22 @@ impl Wal {
             Some(info) => Some(find_end(&*dir, *info, closed, secret)?),
             None => None,
         };
+        // A segment is prepared only once the one before it has its name in
+        // the directory for good, and the open empties a segment without a
+        // header, and syncs its file, before it removes it. So a prepared
+        // segment that still holds its bytes above a segment that has no
+        // file shows that the missing one had its name for good: it was
+        // written, or was to be, and may have held records. A file without
+        // a byte there is what a removal left, whichever of the removals a
+        // crash kept (DX20302).
+        if let (Some(last), Some(end), Some(_)) = (valid.last(), end.as_ref(), prepared)
+            && blank.first() != Some(&(last.seq + 1))
+        {
+            return Err(corrupt(
+                end.next,
+                format!("segment {} is missing", last.seq + 1),
+            ));
+        }
         // A log closed in order before anything was appended to it: its
         // first segment and the one after it are as their preparation left
         // them.
@@ -965,7 +987,11 @@ impl Wal {
         let spare_seq = valid.last().map_or(2, |info| info.seq + 1);
         let mut spare = Spare::None;
         let mut kept_first = None;
-        for seq in &blank {
+        // Highest first, and each emptied and synced before it goes: a
+        // crash may keep the removal of any of them and forget any other,
+        // and what it brings back is a file without a byte, never a
+        // prepared segment above one that is gone (DX20302).
+        for seq in blank.iter().rev() {
             // Prepared and synced before the close, and untouched since: it
             // is as it was then.
             let kept = trusted
@@ -979,7 +1005,14 @@ impl Wal {
                 spare = Spare::Ready;
                 continue;
             }
-            dir.remove(&segment_name(*seq))?;
+            // Emptied even when it reads empty: the process that emptied it
+            // may have stopped on a failed sync, as for a released one.
+            let name = segment_name(*seq);
+            let mut file = dir.open(&name)?;
+            file.set_len(0)?;
+            file.sync()?;
+            drop(file);
+            dir.remove(&name)?;
         }
 
         // The last segment, the last record and the chain hash of the last
