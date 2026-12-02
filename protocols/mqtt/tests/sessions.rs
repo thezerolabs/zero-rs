@@ -1,0 +1,638 @@
+//! What a client that keeps its session can rely on: a publish refused for
+//! now is sent again and taken once, pushes go out at the QoS granted, and a
+//! subscription resumes after the last push the client acknowledged, however
+//! often its connection is cut.
+
+mod support;
+
+use support::{
+    Harness, PASSING, Rng, Tail, accepted, connect, publish, publish_parts, publish1, refusal,
+    refused, suback, subscribe, subscribed, text, unsubscribe,
+};
+use zero_rs_mqtt::MqttConfig;
+use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
+use zr_core::{Lsn, Position, RefusalCode};
+use zr_gateway::{Connection, Kind, Message, Reply, StreamId};
+
+/// A position in the log of partition 3.
+fn at(lsn: u64) -> Position {
+    Position {
+        partition: 3,
+        lsn: Lsn(lsn),
+    }
+}
+
+/// A CONNECT that asks for the session of `id` to be kept.
+fn keeping(id: &str) -> Connect {
+    Connect {
+        clean_session: false,
+        client_id: text(id),
+        ..connect()
+    }
+}
+
+/// A CONNECT that asks for a clean session for `id`.
+fn clean(id: &str) -> Connect {
+    Connect {
+        client_id: text(id),
+        ..connect()
+    }
+}
+
+/// The CONNACK that accepts a connection, saying whether a session was
+/// present.
+fn connack(session_present: bool) -> Packet {
+    Packet::Connack(Connack {
+        session_present,
+        code: ReturnCode::Accepted,
+    })
+}
+
+/// A client that connects to the server whose MQTT settings are `config`,
+/// on a connection of its own. Returns the connection and the one packet it
+/// was answered with.
+fn join(config: &MqttConfig, connect: Connect) -> (Harness, Packet) {
+    let mut h = Harness::new(config.clone());
+    h.send(&Packet::Connect(connect));
+    let mut packets = h.packets();
+    assert_eq!(packets.len(), 1, "{packets:?}");
+    (h, packets.remove(0))
+}
+
+/// One item pushed for a subscription to `key`, from the record at `lsn`.
+fn pushed(key: &str, lsn: u64, body: &str) -> Reply {
+    Reply::Push {
+        topic: text(key),
+        position: at(lsn),
+        body: text(body),
+    }
+}
+
+/// The client goes away without a word.
+fn cut_off(h: &mut Harness) {
+    h.client.close(0, b"gone");
+    h.drive();
+    assert!(h.carrier.is_done());
+}
+
+/// A subscription to `t/<key>` at QoS 1 on a new connection that keeps the
+/// session of `id`, in place from `lsn` on. Returns the request of the
+/// subscription.
+fn subscribed_at(config: &MqttConfig, id: &str, key: &str, lsn: u64) -> (Harness, u64) {
+    let (mut h, _) = join(config, keeping(id));
+    let filter = format!("t/{key}");
+    h.send(&subscribe(1, &[(filter.as_str(), 1)]));
+    let messages = h.gateway.take();
+    assert_eq!(messages, [Message::subscribe(messages[0].request, key)]);
+    let request = messages[0].request;
+    h.deliver(request, Reply::Subscribed { position: at(lsn) });
+    assert_eq!(h.packets(), [suback(1, &[1])]);
+    (h, request)
+}
+
+// A publish refused for now.
+
+#[test]
+fn a_publish_refused_for_now_ends_the_connection_once_those_before_it_are_answered() {
+    for code in PASSING {
+        // Refused as it is handed over.
+        let (mut h, _) = join(&MqttConfig::default(), keeping("client-1"));
+        h.send(&publish1("c/pay/acct", 1, "a"));
+        h.gateway.refuse.push_back(refusal(code));
+        h.send(&publish1("c/pay/acct", 2, "b"));
+        // Nothing more is read from the client.
+        h.send(&publish1("c/pay/acct", 3, "c"));
+        h.send(&Packet::Pingreq);
+        let messages = h.gateway.take();
+        assert_eq!(messages.len(), 1, "{code:?}");
+        assert_eq!(h.read(), [], "{code:?}");
+        assert!(!h.carrier.is_done(), "{code:?}");
+        // The publish in flight is answered, and then the connection ends
+        // cleanly, with the refused one unacknowledged.
+        h.deliver(messages[0].request, accepted());
+        assert_eq!(h.packets(), [Packet::Puback { packet_id: 1 }], "{code:?}");
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        assert!(h.carrier.is_done(), "{code:?}");
+        assert_eq!(h.closed(), None, "{code:?}");
+
+        // Refused as the reply, with others in flight before and after it.
+        let (mut h, _) = join(&MqttConfig::default(), keeping("client-1"));
+        h.send(&publish1("c/pay/acct", 1, "a"));
+        h.send(&publish1("c/pay/acct", 2, "b"));
+        h.send(&publish1("s/typing/room", 3, "c"));
+        let messages = h.gateway.take();
+        assert_eq!(messages.len(), 3);
+        h.deliver(messages[1].request, refused(code));
+        assert_eq!(h.read(), [], "{code:?}");
+        assert!(!h.carrier.is_done(), "{code:?}");
+        h.send(&publish1("c/pay/acct", 4, "d"));
+        assert!(h.gateway.messages.is_empty(), "{code:?}");
+        h.deliver(messages[2].request, Reply::Signalled);
+        assert_eq!(h.packets(), [Packet::Puback { packet_id: 3 }], "{code:?}");
+        assert!(!h.carrier.is_done(), "{code:?}");
+        h.deliver(messages[0].request, accepted());
+        assert_eq!(h.packets(), [Packet::Puback { packet_id: 1 }], "{code:?}");
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        assert_eq!(h.closed(), None, "{code:?}");
+
+        // With nothing else in flight it ends at once, whatever the session.
+        let (mut h, _) = join(&MqttConfig::default(), clean("client-1"));
+        h.gateway.refuse.push_back(refusal(code));
+        h.send(&publish1("c/pay/acct", 9, "x"));
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        assert!(h.carrier.is_done(), "{code:?}");
+
+        // At QoS 0 the message is lost, as QoS 0 allows, and the connection
+        // goes on.
+        let (mut h, _) = join(&MqttConfig::default(), keeping("client-1"));
+        h.gateway.refuse.push_back(refusal(code));
+        h.send(&publish("c/pay/acct", "x"));
+        h.send(&Packet::Pingreq);
+        assert_eq!(h.packets(), [Packet::Pingresp], "{code:?}");
+        assert!(!h.carrier.is_done(), "{code:?}");
+    }
+}
+
+#[test]
+fn the_publishes_in_flight_are_waited_for_only_so_long() {
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("client-1"));
+    h.send(&publish1("c/pay/acct", 1, "a"));
+    h.gateway.refuse.push_back(refusal(RefusalCode::Overloaded));
+    h.send(&publish1("c/pay/acct", 2, "b"));
+    assert!(!h.carrier.is_done());
+    let deadline = h.carrier.next_timeout().expect("a deadline");
+    assert!(deadline <= h.now + config.write_timeout);
+    h.now = deadline;
+    h.drive();
+    assert_eq!(h.tail(), Tail::Ended);
+    assert!(h.carrier.is_done());
+}
+
+#[test]
+fn a_client_that_keeps_its_session_sends_a_refused_publish_again_and_it_is_taken_once() {
+    let config = MqttConfig::default();
+    let (mut first, answer) = join(&config, keeping("meter-7"));
+    assert_eq!(answer, connack(false));
+    first.send(&publish1("c/read/meter-7", 7, "42"));
+    let offered = first.gateway.take();
+    assert_eq!(offered.len(), 1);
+    first.deliver(offered[0].request, refused(RefusalCode::Overloaded));
+    // The connection ends, and the publish was not acknowledged.
+    assert_eq!(first.read(), []);
+    assert_eq!(first.tail(), Tail::Ended);
+
+    // The client connects again keeping its session and, as MQTT 3.1.1
+    // section 4.4 has it do, sends the publish again with its identifier.
+    let (mut second, answer) = join(&config, keeping("meter-7"));
+    assert_eq!(answer, connack(true));
+    second.send(&Packet::Publish(Publish {
+        packet_id: Some(7),
+        dup: true,
+        ..publish_parts("c/read/meter-7", "42")
+    }));
+    let again = second.gateway.take();
+    assert_eq!(
+        again,
+        [Message::command(again[0].request, "read", "meter-7", "42")]
+    );
+    second.deliver(again[0].request, accepted());
+    assert_eq!(second.packets(), [Packet::Puback { packet_id: 7 }]);
+    assert!(!second.carrier.is_done());
+}
+
+// Session present.
+
+#[test]
+fn session_present_says_whether_a_session_was_kept() {
+    let config = MqttConfig::default();
+    let (mut h, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(false));
+    h.send(&Packet::Disconnect);
+    assert!(h.carrier.is_done());
+
+    let (mut h, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(true));
+    cut_off(&mut h);
+    let (mut h, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(true));
+    h.send(&Packet::Disconnect);
+
+    // Another client has a session of its own.
+    let (mut other, answer) = join(&config, keeping("b"));
+    assert_eq!(answer, connack(false));
+    other.send(&Packet::Disconnect);
+
+    // A clean session is told there is none, and ends the one kept.
+    let (mut h, answer) = join(&config, clean("a"));
+    assert_eq!(answer, connack(false));
+    h.send(&Packet::Disconnect);
+    let (mut h, answer) = join(&config, keeping("a"));
+    assert_eq!(answer, connack(false));
+    h.send(&Packet::Disconnect);
+
+    // A clean session is not kept when it ends.
+    let (mut h, answer) = join(&config, clean("c"));
+    assert_eq!(answer, connack(false));
+    h.send(&Packet::Disconnect);
+    let (_h, answer) = join(&config, keeping("c"));
+    assert_eq!(answer, connack(false));
+
+    // Settings made apart from these keep sessions apart too.
+    let (_h, answer) = join(&MqttConfig::default(), keeping("b"));
+    assert_eq!(answer, connack(false));
+}
+
+// Pushes at the QoS granted.
+
+#[test]
+fn pushes_go_out_at_the_qos_granted() {
+    let mut h = Harness::connected(MqttConfig::default());
+    h.send(&subscribe(
+        1,
+        &[("t/room", 1), ("t/hall", 0), ("t/yard", 2)],
+    ));
+    let subs = h.gateway.take();
+    assert_eq!(subs.len(), 3);
+    for sub in &subs {
+        h.deliver(sub.request, subscribed());
+    }
+    assert_eq!(h.packets(), [suback(1, &[1, 0, 1])]);
+    h.deliver(subs[0].request, pushed("room", 50, "one"));
+    h.deliver(subs[1].request, pushed("hall", 51, "two"));
+    h.deliver(subs[2].request, pushed("yard", 52, "three"));
+    h.deliver(subs[0].request, pushed("room", 53, "four"));
+    assert_eq!(
+        h.packets(),
+        [
+            publish1("t/room", 1, "one"),
+            publish("t/hall", "two"),
+            publish1("t/yard", 2, "three"),
+            publish1("t/room", 3, "four"),
+        ]
+    );
+    for packet_id in [2, 1, 3] {
+        h.send(&Packet::Puback { packet_id });
+    }
+    // A PUBACK for nothing that waits is let pass.
+    h.send(&Packet::Puback { packet_id: 77 });
+    h.send(&Packet::Pingreq);
+    assert_eq!(h.packets(), [Packet::Pingresp]);
+
+    // Subscribing again to a filter replaces its QoS, as MQTT 3.1.1 section
+    // 3.8.4 has it.
+    h.send(&subscribe(2, &[("t/room", 0), ("t/hall", 1)]));
+    assert_eq!(h.packets(), [suback(2, &[0, 1])]);
+    assert!(h.gateway.messages.is_empty());
+    h.deliver(subs[0].request, pushed("room", 54, "five"));
+    h.deliver(subs[1].request, pushed("hall", 55, "six"));
+    assert_eq!(
+        h.packets(),
+        [publish("t/room", "five"), publish1("t/hall", 4, "six")]
+    );
+    assert!(!h.carrier.is_done());
+}
+
+// Resuming a session.
+
+#[test]
+fn a_session_resumes_after_the_last_push_acknowledged() {
+    let config = MqttConfig::default();
+    let (mut h, request) = subscribed_at(&config, "c", "room", 10);
+    for (lsn, body) in [(11, "a"), (12, "b"), (13, "c")] {
+        h.deliver(request, pushed("room", lsn, body));
+    }
+    assert_eq!(
+        h.packets(),
+        [
+            publish1("t/room", 1, "a"),
+            publish1("t/room", 2, "b"),
+            publish1("t/room", 3, "c"),
+        ]
+    );
+    // The client acknowledges the second before the first, and never the
+    // third.
+    h.send(&Packet::Puback { packet_id: 2 });
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+
+    let (mut h, answer) = join(&config, keeping("c"));
+    assert_eq!(answer, connack(true));
+    // The subscription is made again by itself, after the last push
+    // acknowledged, with no SUBACK: the client asked for nothing.
+    let resumed = h.gateway.take();
+    assert_eq!(
+        resumed,
+        [Message::subscribe(resumed[0].request, "room").with_after(at(12))]
+    );
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(20) });
+    assert_eq!(h.read(), []);
+    h.deliver(resumed[0].request, pushed("room", 13, "c"));
+    h.deliver(resumed[0].request, pushed("room", 21, "d"));
+    assert_eq!(
+        h.packets(),
+        [publish1("t/room", 1, "c"), publish1("t/room", 2, "d")]
+    );
+    // Only an unbroken run of PUBACKs from the oldest moves the session on.
+    h.send(&Packet::Puback { packet_id: 2 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("c"));
+    let resumed = h.gateway.take();
+    assert_eq!(
+        resumed,
+        [Message::subscribe(resumed[0].request, "room").with_after(at(12))]
+    );
+
+    // A client that subscribes again, as some do, waits for the
+    // subscription the session makes.
+    h.send(&subscribe(4, &[("t/room", 1)]));
+    assert!(h.gateway.messages.is_empty());
+    assert_eq!(h.read(), []);
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(21) });
+    assert_eq!(h.packets(), [suback(4, &[1])]);
+}
+
+#[test]
+fn a_session_keeps_its_subscriptions_at_qos0_without_catching_up() {
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("e"));
+    h.send(&subscribe(1, &[("t/room", 0)]));
+    let sub = h.gateway.take();
+    h.deliver(sub[0].request, Reply::Subscribed { position: at(10) });
+    h.deliver(sub[0].request, pushed("room", 11, "a"));
+    assert_eq!(h.packets(), [suback(1, &[0]), publish("t/room", "a")]);
+    cut_off(&mut h);
+    let (mut h, answer) = join(&config, keeping("e"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed, [Message::subscribe(resumed[0].request, "room")]);
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(30) });
+    h.deliver(resumed[0].request, pushed("room", 31, "b"));
+    assert_eq!(h.packets(), [publish("t/room", "b")]);
+}
+
+#[test]
+fn unsubscribing_takes_the_filter_out_of_the_session() {
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("f"));
+    h.send(&subscribe(1, &[("t/room", 1), ("t/hall", 1)]));
+    let subs = h.gateway.take();
+    for sub in &subs {
+        h.deliver(sub.request, Reply::Subscribed { position: at(10) });
+    }
+    assert_eq!(h.packets(), [suback(1, &[1, 1])]);
+    h.send(&unsubscribe(2, &["t/room"]));
+    assert_eq!(h.packets(), [Packet::Unsuback { packet_id: 2 }]);
+    h.send(&Packet::Disconnect);
+    let (mut h, answer) = join(&config, keeping("f"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(
+        resumed,
+        [Message::subscribe(resumed[0].request, "hall").with_after(at(10))]
+    );
+}
+
+#[test]
+fn a_filter_the_gateway_refuses_is_not_kept() {
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("g"));
+    h.send(&subscribe(1, &[("t/room", 1), ("t/hall", 1)]));
+    let subs = h.gateway.take();
+    h.deliver(subs[0].request, refused(RefusalCode::Forbidden));
+    h.deliver(subs[1].request, Reply::Subscribed { position: at(10) });
+    assert_eq!(h.packets(), [suback(1, &[0x80, 1])]);
+    // One the connection ends before it is in place is not kept either.
+    h.send(&subscribe(2, &[("t/yard", 1)]));
+    assert_eq!(h.gateway.take().len(), 1);
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("g"));
+    let resumed = h.gateway.take();
+    assert_eq!(
+        resumed,
+        [Message::subscribe(resumed[0].request, "hall").with_after(at(10))]
+    );
+}
+
+#[test]
+fn a_session_that_cannot_catch_up_is_ended() {
+    let config = MqttConfig::default();
+    let (mut h, request) = subscribed_at(&config, "h", "room", 10);
+    h.deliver(request, pushed("room", 11, "a"));
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+
+    // The log no longer holds what came after the last push acknowledged.
+    let (mut h, answer) = join(&config, keeping("h"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(11)));
+    h.deliver(
+        resumed[0].request,
+        Reply::Lagged {
+            topic: text("room"),
+            position: at(500),
+        },
+    );
+    h.assert_closed("session cannot catch up");
+    // So the client is told there is no session, and subscribes afresh.
+    let (mut h, answer) = join(&config, keeping("h"));
+    assert_eq!(answer, connack(false));
+    assert!(h.gateway.messages.is_empty());
+}
+
+#[test]
+fn a_session_whose_subscription_could_not_be_made_again_for_now_is_kept() {
+    let config = MqttConfig::default();
+    let (mut h, _) = subscribed_at(&config, "i", "room", 10);
+    cut_off(&mut h);
+
+    // Refused as it is handed over: the server is unavailable for now.
+    let mut h = Harness::new(config.clone());
+    h.gateway.refuse.push_back(refusal(RefusalCode::Overloaded));
+    h.send(&Packet::Connect(keeping("i")));
+    assert_eq!(
+        h.packets(),
+        [Packet::Connack(Connack {
+            session_present: false,
+            code: ReturnCode::ServerUnavailable,
+        })]
+    );
+    assert_eq!(h.tail(), Tail::Ended);
+    assert!(h.carrier.is_done());
+
+    // Refused as the reply.
+    let (mut h, answer) = join(&config, keeping("i"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    h.deliver(resumed[0].request, refused(RefusalCode::Overloaded));
+    h.assert_closed("subscription ended");
+
+    let (mut h, answer) = join(&config, keeping("i"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(10)));
+}
+
+#[test]
+fn a_subscription_that_lags_ends_the_connection_and_the_session_resumes() {
+    let config = MqttConfig::default();
+    let (mut h, request) = subscribed_at(&config, "j", "room", 10);
+    h.deliver(request, pushed("room", 11, "a"));
+    h.deliver(request, pushed("room", 12, "b"));
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 1 });
+    h.deliver(
+        request,
+        Reply::Lagged {
+            topic: text("room"),
+            position: at(40),
+        },
+    );
+    h.assert_closed("subscription lagged");
+    let (mut h, answer) = join(&config, keeping("j"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(11)));
+}
+
+// Taking over.
+
+#[test]
+fn a_newer_connection_with_the_same_client_identifier_takes_over() {
+    let config = MqttConfig::default();
+    let (mut old, request) = subscribed_at(&config, "k", "room", 10);
+    old.deliver(request, pushed("room", 11, "a"));
+    assert_eq!(old.packets(), [publish1("t/room", 1, "a")]);
+
+    let (mut new, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(true));
+    let resumed = new.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(10)));
+
+    // The old connection is closed as soon as anything happens on it, and
+    // what it was sent then changes nothing.
+    old.send(&Packet::Puback { packet_id: 1 });
+    old.assert_closed("taken over by a newer connection");
+    assert!(old.gateway.messages.is_empty());
+    cut_off(&mut new);
+    let (mut third, answer) = join(&config, keeping("k"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(third.gateway.take()[0].after, Some(at(10)));
+
+    // A reply that reaches a connection taken over closes it too.
+    let (mut fourth, _) = join(&config, keeping("k"));
+    third.deliver(request, pushed("room", 12, "b"));
+    third.assert_closed("taken over by a newer connection");
+    assert_eq!(third.read(), []);
+    fourth.send(&Packet::Disconnect);
+
+    // Clean sessions are taken over the same way.
+    let (mut old, _) = join(&config, clean("m"));
+    let (mut new, answer) = join(&config, clean("m"));
+    assert_eq!(answer, connack(false));
+    old.send(&Packet::Pingreq);
+    old.assert_closed("taken over by a newer connection");
+    // And the one taken over does not end the newer one's when it goes.
+    new.send(&Packet::Pingreq);
+    assert_eq!(new.packets(), [Packet::Pingresp]);
+    assert!(!new.carrier.is_done());
+}
+
+// No gaps.
+
+#[test]
+fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_off() {
+    let config = MqttConfig::default();
+    let mut rng = Rng(0x5e55_1011_dead_beef);
+    // What was published for the key, in the order of its positions.
+    let mut log: Vec<(u64, String)> = Vec::new();
+    let mut head = 100u64;
+    // What the client was sent, in order, as the index of each in `log`.
+    let mut seen: Vec<usize> = Vec::new();
+    for round in 0..1000 {
+        // Some items are published while the client is away.
+        for _ in 0..rng.below(3) {
+            if round > 0 {
+                publish_one(&mut log, &mut head);
+            }
+        }
+        let (mut h, answer) = join(&config, keeping("watcher"));
+        assert_eq!(answer, connack(round > 0), "round {round}");
+        let request = if round == 0 {
+            h.send(&subscribe(1, &[("t/feed", 1)]));
+            let sub = h.gateway.take();
+            assert_eq!(sub[0].after, None);
+            h.deliver(sub[0].request, Reply::Subscribed { position: at(head) });
+            assert_eq!(h.packets(), [suback(1, &[1])]);
+            sub[0].request
+        } else {
+            let sub = h.gateway.take();
+            assert_eq!(sub.len(), 1, "round {round}");
+            assert_eq!(sub[0].kind, Kind::Subscribe);
+            let after = sub[0].after.expect("a session resumes after a position");
+            h.deliver(sub[0].request, Reply::Subscribed { position: at(head) });
+            // What the log holds after that position comes first.
+            for (lsn, body) in log.iter().filter(|(lsn, _)| *lsn > after.lsn.0) {
+                h.deliver(sub[0].request, pushed("feed", *lsn, body));
+            }
+            sub[0].request
+        };
+        // More is published while it is connected.
+        for _ in 0..rng.below(4) {
+            let (lsn, body) = publish_one(&mut log, &mut head);
+            h.deliver(request, pushed("feed", lsn, &body));
+        }
+        // The client reads what it was sent, acknowledges the start of it
+        // in order, and is cut off.
+        let mut ids = Vec::new();
+        let mut last = None;
+        for packet in h.packets() {
+            let Packet::Publish(publish) = packet else {
+                panic!("round {round}: {packet:?}");
+            };
+            let body = String::from_utf8(publish.payload.to_vec()).unwrap();
+            let index = log.iter().position(|(_, b)| *b == body).unwrap();
+            // In order within a connection.
+            assert!(last.is_none_or(|last| index > last), "round {round}");
+            last = Some(index);
+            seen.push(index);
+            ids.push(publish.packet_id.expect("QoS 1"));
+        }
+        let acknowledged = rng.below(ids.len() + 1);
+        for &packet_id in &ids[..acknowledged] {
+            h.send(&Packet::Puback { packet_id });
+        }
+        match rng.below(3) {
+            0 => cut_off(&mut h),
+            1 => {
+                h.client.finish(StreamId::SINGLE).unwrap();
+                h.drive();
+            }
+            _ => h.send(&Packet::Disconnect),
+        }
+        assert!(h.carrier.is_done(), "round {round}");
+    }
+    // Nothing was skipped: each item the client was sent is either one it
+    // had been sent before or the next one after all of those.
+    let mut next = 0;
+    for &index in &seen {
+        assert!(index <= next, "item {index} came before item {next}");
+        if index == next {
+            next += 1;
+        }
+    }
+    assert_eq!(next, log.len());
+    assert!(log.len() > 1000);
+}
+
+/// Publishes one item to `log` at a position past `head`, which it moves
+/// on. The positions are not all one apart. Returns the position and the
+/// item.
+fn publish_one(log: &mut Vec<(u64, String)>, head: &mut u64) -> (u64, String) {
+    *head += 1 + (*head * 7) % 3;
+    let body = format!("item-{head}");
+    log.push((*head, body.clone()));
+    (*head, body)
+}
