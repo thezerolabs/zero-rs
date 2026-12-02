@@ -8,6 +8,7 @@
 //! (see [`QuicGroup`]), so the edge a datagram lands on passes it on to the
 //! one it belongs to, over a bounded queue, and wakes it.
 
+use std::cell::Cell;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +62,9 @@ pub(crate) struct Steer {
     doors: Vec<Door>,
     inbox: Receiver<Passed>,
     knocked: Arc<AtomicBool>,
+    /// The datagrams this edge dropped instead of passing them on. Only the
+    /// edge's own thread passes datagrams on and reads this.
+    dropped: Cell<u64>,
 }
 
 impl Steer {
@@ -88,6 +92,7 @@ impl Steer {
                 doors: doors.clone(),
                 inbox,
                 knocked,
+                dropped: Cell::new(0),
             })
             .collect()
     }
@@ -118,6 +123,11 @@ impl Steer {
         }
     }
 
+    /// How many datagrams this edge has dropped instead of passing them on.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped.get()
+    }
+
     /// Whether datagrams were passed to this edge since it last looked.
     /// Looking clears the mark, so it comes before taking them.
     pub(crate) fn knocked(&self) -> bool {
@@ -132,5 +142,61 @@ impl Steer {
     /// The next datagram passed to this edge, if there is one.
     pub(crate) fn take(&self) -> Option<Passed> {
         self.inbox.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mio::{Poll, Token};
+
+    /// The parts of two edges in passing datagrams on, and the polls their
+    /// wakers belong to.
+    fn two_edges() -> (Vec<Steer>, Vec<Poll>) {
+        let group = QuicGroup::new(2).unwrap();
+        let polls: Vec<Poll> = (0..2).map(|_| Poll::new().unwrap()).collect();
+        let wakers: Vec<Arc<Waker>> = polls
+            .iter()
+            .map(|poll| Arc::new(Waker::new(poll.registry(), Token(0)).unwrap()))
+            .collect();
+        (Steer::all(&group, &wakers), polls)
+    }
+
+    #[test]
+    fn every_datagram_an_edge_does_not_pass_on_is_counted() {
+        let (mut steers, _polls) = two_edges();
+        let arrival = Arrival {
+            listener: 0,
+            peer: "127.0.0.1:4433".parse().unwrap(),
+            local_ip: None,
+            ecn: None,
+        };
+        let datagram = [7u8; 1200];
+        // As many as may wait for the other edge are passed on.
+        for _ in 0..WAITING {
+            steers[0].pass(1, arrival, &datagram);
+        }
+        assert_eq!(steers[0].dropped(), 0);
+        // One more is dropped, since the other edge has taken none.
+        steers[0].pass(1, arrival, &datagram);
+        assert_eq!(steers[0].dropped(), 1);
+        // Once it takes one there is room for one more.
+        assert!(steers[1].take().is_some());
+        steers[0].pass(1, arrival, &datagram);
+        assert_eq!(steers[0].dropped(), 1);
+        // A datagram longer than any endpoint lets its peers send is
+        // dropped, with room or without.
+        assert!(steers[1].take().is_some());
+        steers[0].pass(1, arrival, &vec![7; LONGEST + 1]);
+        assert_eq!(steers[0].dropped(), 2);
+        // So is one for an edge the group does not have.
+        steers[0].pass(2, arrival, &datagram);
+        assert_eq!(steers[0].dropped(), 3);
+        // What was dropped is counted by the edge that dropped it.
+        assert_eq!(steers[1].dropped(), 0);
+        // And one for an edge that has stopped, whose queue is gone.
+        drop(steers.pop());
+        steers[0].pass(1, arrival, &datagram);
+        assert_eq!(steers[0].dropped(), 4);
     }
 }

@@ -615,6 +615,7 @@ impl<A: App> Edge<A> {
         counts.connections = self.held() as u64;
         counts.open[Label::Ws.at()] = self.web.open();
         counts.udp_read_errors = self.quic.iter().map(|side| side.reads.failed()).sum();
+        counts.steering_dropped = self.steer.as_ref().map_or(0, Steer::dropped);
         if counts != self.published {
             self.shared.edge_stats[self.index].store(&counts);
             self.published = counts;
@@ -1702,6 +1703,29 @@ mod tests {
         assert_eq!(token_conn(&conns, conn_token(before)), Some(now));
         assert_eq!(token_conn(&conns, WAKER), None);
         assert_eq!(token_conn(&conns, listener_token(0)), None);
+    }
+
+    /// What a connection takes in the edge's table, by its kind, and the
+    /// table's entry. A field added to a connection makes it larger, and
+    /// every connection held pays for it: the bounds are the sizes as they
+    /// were measured, so that growth is a choice made with the figure in
+    /// hand.
+    #[test]
+    fn a_connection_in_the_table_is_no_larger_than_it_was_measured() {
+        let (conn, quic, entry) = (
+            std::mem::size_of::<Conn>(),
+            std::mem::size_of::<QConn>(),
+            std::mem::size_of::<Entry>(),
+        );
+        println!("size_of: Conn {conn} bytes, QConn {quic} bytes, Entry {entry} bytes");
+        #[cfg(target_pointer_width = "64")]
+        for (name, size, bound) in [
+            ("Conn", conn, 4096),
+            ("QConn", quic, 4096),
+            ("Entry", entry, 4096),
+        ] {
+            assert!(size <= bound, "{name} is {size} bytes, over {bound}");
+        }
     }
 
     #[test]
