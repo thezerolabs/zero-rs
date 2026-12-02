@@ -1544,10 +1544,10 @@ mod tests {
         assert_eq!(la.stats().connects, 1);
 
         // A peer that proved it is replica 2, which no node runs here, and
-        // sends a message from replica 1 is cut off.
+        // sends a message from replica 0 is cut off.
         let mut raw = TcpStream::connect(lb.local_addr()).unwrap();
         let mut bytes = 2u16.to_le_bytes().to_vec();
-        put(&mut bytes, &message_from(1));
+        put(&mut bytes, &message_from(0));
         raw.write_all(&bytes).unwrap();
         wait_for(|| lb.stats().refused == 1);
         // One that proves it is this node, or no replica of the group, is
