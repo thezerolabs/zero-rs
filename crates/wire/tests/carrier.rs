@@ -2,10 +2,12 @@
 //! with a gateway that records what it is handed.
 
 use bytes::Bytes;
-use zero_rs_wire::frame::{self, Direction, Frame, FrameDecoder, HEADER_LEN};
+use zero_rs_wire::frame::{
+    self, ClientHello, Direction, Frame, FrameDecoder, FrameError, HEADER_LEN, ServerHello,
+};
 use zero_rs_wire::{
     ABANDONED, ClientCodec, ClientConfig, ClientError, ClientEvent, FrameLimits, OutboundBatch,
-    PREFACE, REFUSED_STREAM, WireCarrier, WireConfig,
+    PREFACE, REFUSED_STREAM, VERSION, WireCarrier, WireConfig,
 };
 use zr_core::{BlobRef, IdemKey, Lsn, Nanos, PartitionId, Position, Refusal, RefusalCode};
 use zr_gateway::testing::{MemConn, Recorder};
@@ -1181,9 +1183,12 @@ fn an_oversize_frame_is_refused_from_its_header_alone() {
         max_blob_frame: 5000,
         ..WireConfig::default()
     };
+    // A message or a blob to store up to four times its limit is refused on
+    // its own, once its body has been passed over: see
+    // a_message_one_byte_over_the_frame_limit_is_refused_and_the_others_are_answered.
     let cases = [
-        (header(2001, frame::MESSAGE), "over the limit of 2000"),
-        (header(5001, frame::STORE_BLOB), "over the limit of 5000"),
+        (header(8001, frame::MESSAGE), "over the limit of 2000"),
+        (header(20001, frame::STORE_BLOB), "over the limit of 5000"),
         (header(65587, frame::LOAD_BLOB), "over the limit of 65586"),
         (header(18, frame::PING), "over the limit of 17"),
         (header(u32::MAX, frame::MESSAGE), "over the limit of 2000"),
@@ -1216,8 +1221,9 @@ fn an_unknown_frame_type_or_a_zero_length_gets_a_goaway() {
     let cases = [
         (header(1, 0), "unknown frame type 0"),
         (header(1, 5), "unknown frame type 5"),
+        (header(1, 8), "unknown frame type 8"),
         (header(9, 99), "unknown frame type 99"),
-        (header(1, 255), "unknown frame type 255"),
+        (header(1, 127), "unknown frame type 127"),
         (vec![0, 0, 0, 0], "frame length is zero"),
     ];
     for (bytes, expected) in cases {
@@ -1249,7 +1255,7 @@ fn a_body_that_does_not_decode_gets_a_goaway() {
     };
     let cases = [
         (raw(frame::MESSAGE, b""), "bad MESSAGE frame"),
-        (raw(frame::MESSAGE, b"\x09\x00\x01"), "bad MESSAGE frame"),
+        (raw(frame::MESSAGE, b"\x09\x00"), "bad MESSAGE frame"),
         (raw(frame::MESSAGE, &[0xff; 40]), "bad MESSAGE frame"),
         (raw(frame::STORE_BLOB, b"1234567"), "bad STORE_BLOB frame"),
         (raw(frame::STORE_BLOB, b""), "bad STORE_BLOB frame"),
@@ -1307,7 +1313,8 @@ fn what_was_queued_before_a_goaway_is_sent_first() {
         rig.deliver(request, answer(200));
     }
     assert!(rig.carrier.pending_output() > 400);
-    rig.send(&header(1, 200)[..]);
+    // A type below the class that may be skipped, which ends the connection.
+    rig.send(&header(1, 100)[..]);
     assert!(!rig.carrier.is_done());
     // An answer after the goodbye is dropped: the goodbye stays last.
     rig.deliver(4, answer(200));
@@ -1317,7 +1324,7 @@ fn what_was_queued_before_a_goaway_is_sent_first() {
         .map(|request| reply_event(request, answer(200)))
         .collect();
     assert_eq!(before, expected);
-    assert_eq!(detail, "unknown frame type 200");
+    assert_eq!(detail, "unknown frame type 100");
 }
 
 #[test]
@@ -3013,19 +3020,14 @@ fn not_leader_goes_only_to_a_client_that_said_it_reads_it() {
     assert_eq!(older.read(), vec![reply_event(1, Reply::Refused(stopped))]);
     assert!(not_leader.to_string().contains("replica 2"));
 
-    // A client of this version says so first, and gets the code and its
-    // hint, for requests and for subscriptions that end.
+    // A client of the version before the hello says so with a ping first,
+    // and gets the code and its hint, for requests and for subscriptions
+    // that end.
     let mut newer = Rig::open(WireConfig::default());
-    let mut bytes = ping_frame(frame::HELLO);
+    let mut bytes = ping_frame(frame::NOT_LEADER_PING);
     bytes.extend_from_slice(&message_frame(&command(1)));
     newer.send(&bytes);
     newer.deliver(1, Reply::Refused(not_leader.clone()));
-    let codec_side = {
-        let mut codec = ClientCodec::new(ClientConfig::default());
-        codec.hello().unwrap();
-        codec.output()[PREFACE.len()..].to_vec()
-    };
-    assert_eq!(codec_side, ping_frame(frame::HELLO));
     assert_eq!(
         newer.read(),
         vec![
@@ -3033,6 +3035,28 @@ fn not_leader_goes_only_to_a_client_that_said_it_reads_it() {
             reply_event(1, Reply::Refused(not_leader.clone())),
         ]
     );
+
+    // A client of this version names it in its hello.
+    let mut newest = Rig::new(WireConfig::default());
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    codec.hello().unwrap();
+    codec.request(command(1)).unwrap();
+    newest.send(codec.output());
+    newest.deliver(1, Reply::Refused(not_leader.clone()));
+    // It reads batches too, so what is delivered goes out with the next
+    // drive.
+    newest.drive();
+    let (bytes, _) = newest.client.read_available(S).unwrap();
+    let mut input = &bytes[..];
+    let mut events = Vec::new();
+    while let Some(event) = codec.receive(&mut input).unwrap() {
+        events.push(event);
+    }
+    assert_eq!(
+        events,
+        vec![reply_event(1, Reply::Refused(not_leader.clone()))]
+    );
+    assert_ne!(codec.capabilities() & frame::CAP_NOT_LEADER, 0);
 
     // Any other refusal goes to both as it is.
     let overloaded = Reply::Refused(Refusal::overloaded(5));
@@ -4122,4 +4146,394 @@ fn a_hello_from_the_client_is_answered_with_the_servers_hello() {
     assert!(bytes.len() > HEADER_LEN + 5, "{bytes:?}");
     assert_eq!(bytes[4], 8, "the server's hello comes first: {bytes:?}");
     assert_eq!(bytes[5], 2, "and names version 2");
+}
+
+/// The ping that carries a client's hello of `version`, naming
+/// `capabilities`.
+fn hello_ping(version: u8, capabilities: u32) -> Vec<u8> {
+    let hello = ClientHello {
+        version,
+        capabilities,
+        max_frame: 1 << 20,
+    };
+    ping_frame(&hello.encode())
+}
+
+/// The server's hello, which has to be all it has sent.
+fn server_hello(rig: &mut Rig) -> ServerHello {
+    let (bytes, _) = rig.client.read_available(S).unwrap();
+    let mut input = &bytes[..];
+    let got = rig
+        .decoder
+        .decode(&mut input)
+        .unwrap()
+        .expect("a whole frame");
+    assert_eq!(got.kind, frame::HELLO);
+    assert!(input.is_empty(), "more than the hello: {bytes:?}");
+    ServerHello::parse(&got.body).unwrap()
+}
+
+#[test]
+fn the_server_speaks_the_lower_of_its_version_and_the_clients_and_says_its_limits() {
+    let config = WireConfig::default();
+    let limits = config.limits();
+    let n = |v: usize| Some(v as u64);
+    for (client, spoken) in [(1, 1), (2, 2), (3, VERSION), (255, VERSION)] {
+        let mut rig = Rig::open(config.clone());
+        assert_eq!(rig.carrier.version(), 1, "before the hello");
+        rig.send(&hello_ping(client, u32::MAX));
+        assert_eq!(
+            rig.carrier.version(),
+            spoken,
+            "a client of version {client}"
+        );
+        assert_eq!(
+            server_hello(&mut rig),
+            ServerHello {
+                version: VERSION,
+                capabilities: frame::CAP_BATCHES | frame::CAP_NOT_LEADER,
+                max_frame: n(limits.max_frame),
+                max_blob_frame: n(limits.max_blob_frame),
+                max_batch_frame: n(limits.max_batch_frame),
+                max_batch: n(limits.max_batch),
+                max_in_flight: n(config.max_in_flight),
+                max_subscriptions: n(config.max_subscriptions),
+            }
+        );
+    }
+    // Without a hello, the connection speaks version 1.
+    let mut rig = Rig::open(config);
+    rig.send(&message_frame(&command(1)));
+    assert_eq!(rig.carrier.version(), 1);
+}
+
+#[test]
+fn a_hello_is_the_first_frame_or_it_is_an_ordinary_ping() {
+    let body = ClientHello {
+        version: VERSION,
+        capabilities: frame::CAP_BATCHES,
+        max_frame: 1 << 20,
+    }
+    .encode();
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&command(1)));
+    rig.send(&ping_frame(&body));
+    assert_eq!(
+        rig.read(),
+        vec![ClientEvent::Pong(Bytes::copy_from_slice(&body))]
+    );
+    assert_eq!(rig.carrier.version(), 1);
+
+    // A first ping that is not a hello is answered as any ping is.
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&ping_frame(b"hi"));
+    rig.send(&ping_frame(&body));
+    assert_eq!(
+        rig.read(),
+        vec![
+            pong(b"hi"),
+            ClientEvent::Pong(Bytes::copy_from_slice(&body))
+        ]
+    );
+    assert_eq!(rig.carrier.version(), 1);
+}
+
+#[test]
+fn replies_are_gathered_for_a_client_whose_hello_names_batches_and_for_no_other() {
+    for (capabilities, gathered) in [(frame::CAP_BATCHES, true), (frame::CAP_NOT_LEADER, false)] {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&hello_ping(VERSION, capabilities));
+        server_hello(&mut rig);
+        // Before it sends a batch of its own.
+        rig.send(&message_frame(&query(1)));
+        rig.send(&message_frame(&query(2)));
+        rig.deliver(1, answer(5));
+        rig.deliver(2, answer(6));
+        rig.drive();
+        // And after.
+        rig.send(&batch_frame(b"", &[query(3), query(4)]));
+        rig.deliver(3, answer(7));
+        rig.deliver(4, answer(8));
+        rig.drive();
+        let replies: Vec<ClientEvent> = (1..=4)
+            .map(|r| reply_event(r, answer(4 + r as usize)))
+            .collect();
+        assert_eq!(rig.read(), replies);
+        let expected = match gathered {
+            true => vec![frame::OUTBOUND_BATCH; 2],
+            false => vec![frame::OUTBOUND; 4],
+        };
+        assert_eq!(rig.kinds, expected, "capabilities {capabilities}");
+    }
+}
+
+#[test]
+fn not_leader_goes_to_a_client_whose_hello_names_it_and_to_no_other() {
+    let not_leader = Refusal::not_leader(Some(2), "this replica is a backup");
+    let stopped = Refusal::new(RefusalCode::Stopped, not_leader.to_string());
+    for (capabilities, got) in [
+        (frame::CAP_NOT_LEADER, not_leader.clone()),
+        (frame::CAP_BATCHES, stopped),
+        (
+            0,
+            Refusal::new(RefusalCode::Stopped, not_leader.to_string()),
+        ),
+    ] {
+        let mut rig = Rig::open(WireConfig::default());
+        rig.send(&hello_ping(VERSION, capabilities));
+        server_hello(&mut rig);
+        rig.send(&message_frame(&command(1)));
+        rig.deliver(1, Reply::Refused(not_leader.clone()));
+        rig.drive();
+        assert_eq!(rig.read(), vec![reply_event(1, Reply::Refused(got))]);
+    }
+}
+
+#[test]
+fn a_reply_is_held_to_the_largest_frame_the_client_takes() {
+    // As its hello says.
+    let mut rig = Rig::open(WireConfig::default());
+    let hello = ClientHello {
+        version: VERSION,
+        capabilities: 0,
+        max_frame: 4096,
+    };
+    rig.send(&ping_frame(&hello.encode()));
+    server_hello(&mut rig);
+    rig.send(&message_frame(&query(1)));
+    rig.send(&message_frame(&query(2)));
+    rig.deliver(1, answer(4096));
+    rig.deliver(2, answer(3000));
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::TooLarge));
+    assert!(events.contains(&reply_event(2, answer(3000))), "{events:?}");
+    assert!(rig.largest <= 4096);
+
+    // Without a hello, it is the largest frame of version 1.
+    let mut rig = Rig::open(WireConfig::default());
+    rig.send(&message_frame(&query(1)));
+    rig.send(&message_frame(&query(2)));
+    rig.deliver(1, answer(frame::LEGACY_MAX_OUTBOUND));
+    rig.deliver(2, answer(frame::LEGACY_MAX_OUTBOUND - 100));
+    let events = rig.read_all();
+    assert_eq!(refusal_code(&events, 1), Some(RefusalCode::TooLarge));
+    assert!(
+        events.contains(&reply_event(2, answer(frame::LEGACY_MAX_OUTBOUND - 100))),
+        "the second reply"
+    );
+    assert!(rig.largest <= frame::LEGACY_MAX_OUTBOUND);
+}
+
+#[test]
+fn a_message_up_to_four_times_its_limit_is_refused_alone_and_a_larger_one_ends_the_connection() {
+    let config = WireConfig {
+        max_frame: 2000,
+        ..WireConfig::default()
+    };
+    let mut message = Message::command(5, "n", "k", Vec::new());
+    let overhead = message_frame(&message).len() - 4;
+    // A payload of 128 bytes or more takes one more byte for its length.
+    message.payload = Bytes::from(vec![1u8; 4 * 2000 - overhead - 1]);
+    let largest_refused = message_frame(&message);
+    assert_eq!(largest_refused.len() - 4, 4 * 2000);
+    let mut rig = Rig::open(config.clone());
+    let mut bytes = largest_refused;
+    bytes.extend_from_slice(&message_frame(&command(6)));
+    rig.send(&bytes);
+    let events = rig.read();
+    assert_eq!(refusal_code(&events, 5), Some(RefusalCode::TooLarge));
+    assert_eq!(rig.gateway.messages, vec![command(6)]);
+    assert!(rig.carrier.is_open());
+
+    message.payload = Bytes::from(vec![1u8; 4 * 2000 - overhead]);
+    let mut rig = Rig::open(config.clone());
+    rig.send(&message_frame(&message));
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    assert!(before.is_empty());
+    assert!(detail.contains("over the limit of 2000"), "{detail}");
+
+    // One whose request id cannot be read ends it too.
+    let mut rig = Rig::open(config);
+    rig.send(&raw_frame(
+        frame::MESSAGE,
+        &[vec![1, 0], vec![0xff; 2100]].concat(),
+    ));
+    let (before, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+    assert!(before.is_empty());
+    assert!(detail.contains("over the limit of 2000"), "{detail}");
+}
+
+/// The frame types each side knows.
+const TO_SERVER: [u8; 5] = [
+    frame::MESSAGE,
+    frame::STORE_BLOB,
+    frame::LOAD_BLOB,
+    frame::PING,
+    frame::MESSAGE_BATCH,
+];
+const TO_CLIENT: [u8; 5] = [
+    frame::OUTBOUND,
+    frame::PONG,
+    frame::GOAWAY,
+    frame::OUTBOUND_BATCH,
+    frame::HELLO,
+];
+
+type Decoded = (Vec<Frame>, Option<FrameError>);
+
+/// Decodes `bytes` in pieces of `piece` bytes, one after another, and
+/// checks that each piece is taken whole.
+fn decode_in_pieces(
+    direction: Direction,
+    limits: FrameLimits,
+    bytes: &[u8],
+    piece: usize,
+) -> Decoded {
+    let mut decoder = FrameDecoder::new(direction, limits);
+    let mut frames = Vec::new();
+    for chunk in bytes.chunks(piece) {
+        let mut rest = chunk;
+        loop {
+            match decoder.decode(&mut rest) {
+                Ok(Some(frame)) => frames.push(frame),
+                Ok(None) => break,
+                Err(error) => return (frames, Some(error)),
+            }
+        }
+        assert!(rest.is_empty(), "the decoder asks for more with bytes left");
+    }
+    (frames, None)
+}
+
+#[test]
+fn a_frame_type_a_side_does_not_know_is_skipped_from_0x80_and_ends_the_connection_below() {
+    let limits = FrameLimits::default();
+    let mut pong = Vec::new();
+    frame::put_pong(&mut pong, b"after").unwrap();
+    for (direction, known, after) in [
+        (Direction::ToServer, TO_SERVER, ping_frame(b"after")),
+        (Direction::ToClient, TO_CLIENT, pong),
+    ] {
+        for kind in 0..=u8::MAX {
+            if known.contains(&kind) {
+                continue;
+            }
+            let mut bytes = raw_frame(kind, &[kind; 300]);
+            bytes.extend_from_slice(&raw_frame(kind, b""));
+            bytes.extend_from_slice(&after);
+            let whole = decode_in_pieces(direction, limits, &bytes, bytes.len());
+            for piece in [1, 2, 7, 64] {
+                assert_eq!(
+                    decode_in_pieces(direction, limits, &bytes, piece),
+                    whole,
+                    "{direction:?} {kind} in pieces of {piece}"
+                );
+            }
+            let (frames, error) = whole;
+            assert_eq!(frame::is_skippable(kind), kind >= frame::FIRST_SKIPPABLE);
+            if frame::is_skippable(kind) {
+                assert_eq!(error, None, "{direction:?} {kind}");
+                assert_eq!(frames.len(), 3, "{direction:?} {kind}");
+                assert!(
+                    frames[..2]
+                        .iter()
+                        .all(|f| f.kind == kind && f.body.is_empty())
+                );
+                assert_eq!(frames[2].body, Bytes::from_static(b"after"));
+            } else {
+                assert!(frames.is_empty(), "{direction:?} {kind}");
+                assert_eq!(error, Some(FrameError::UnknownType(kind)));
+            }
+        }
+    }
+
+    // A frame that may be skipped is held to the limit of an ordinary one.
+    let small = FrameLimits {
+        max_frame: 2000,
+        ..FrameLimits::default()
+    };
+    for direction in [Direction::ToServer, Direction::ToClient] {
+        let fits = raw_frame(0x90, &[0; 1999]);
+        let (frames, error) = decode_in_pieces(direction, small, &fits, 100);
+        assert_eq!((frames.len(), error), (1, None));
+        let over = raw_frame(0x90, &[0; 2000]);
+        let (_, error) = decode_in_pieces(direction, small, &over, 100);
+        assert_eq!(
+            error,
+            Some(FrameError::TooLarge {
+                kind: 0x90,
+                len: 2001,
+                max: 2000,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_frame_type_the_server_or_the_client_does_not_know_is_skipped_or_ends_the_connection() {
+    for kind in 0..=u8::MAX {
+        if TO_SERVER.contains(&kind) {
+            continue;
+        }
+        let mut bytes = message_frame(&command(1));
+        bytes.extend_from_slice(&raw_frame(kind, &[kind; 300]));
+        bytes.extend_from_slice(&message_frame(&command(2)));
+        if frame::is_skippable(kind) {
+            for piece in [bytes.len(), 1] {
+                let mut rig = Rig::open(WireConfig::default());
+                for chunk in bytes.chunks(piece) {
+                    rig.send(chunk);
+                }
+                assert_eq!(rig.gateway.messages, vec![command(1), command(2)], "{kind}");
+                assert!(rig.carrier.is_open());
+            }
+        } else {
+            let mut rig = Rig::open(WireConfig::default());
+            rig.send(&bytes);
+            let (_, detail) = expect_goaway(&mut rig, RefusalCode::BadMessage);
+            assert_eq!(detail, format!("unknown frame type {kind}"));
+            assert_eq!(rig.gateway.messages, vec![command(1)]);
+        }
+    }
+
+    for kind in 0..=u8::MAX {
+        if TO_CLIENT.contains(&kind) {
+            continue;
+        }
+        let mut bytes = outbound_frame(1, &answer(3));
+        bytes.extend_from_slice(&raw_frame(kind, &[kind; 300]));
+        bytes.extend_from_slice(&outbound_frame(2, &answer(4)));
+        for piece in [bytes.len(), 1] {
+            let mut codec = ClientCodec::new(ClientConfig::default());
+            let mut events = Vec::new();
+            let mut error = None;
+            'all: for chunk in bytes.chunks(piece) {
+                let mut rest = chunk;
+                loop {
+                    match codec.receive(&mut rest) {
+                        Ok(Some(event)) => events.push(event),
+                        Ok(None) => break,
+                        Err(e) => {
+                            error = Some(e);
+                            break 'all;
+                        }
+                    }
+                }
+                assert!(rest.is_empty());
+            }
+            if frame::is_skippable(kind) {
+                assert_eq!(error, None, "{kind}");
+                assert_eq!(
+                    events,
+                    vec![reply_event(1, answer(3)), reply_event(2, answer(4))]
+                );
+            } else {
+                assert_eq!(
+                    error,
+                    Some(ClientError::Protocol(FrameError::UnknownType(kind)))
+                );
+                assert_eq!(events, vec![reply_event(1, answer(3))]);
+            }
+        }
+    }
 }

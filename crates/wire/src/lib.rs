@@ -12,7 +12,10 @@
 //! * [`ClientCodec`] is the client side: requests in, bytes out, and the
 //!   server's bytes in, [`ClientEvent`] values out.
 //!
-//! # The protocol, version 1
+//! # The protocol, version 2
+//!
+//! `docs/WIRE.md` in the repository is the full specification, written to
+//! build a client from. What follows is its outline.
 //!
 //! The protocol runs on one reliable, ordered stream of bytes in each
 //! direction: a TCP or TLS connection, or stream 0 of a QUIC connection,
@@ -37,10 +40,12 @@
 //!
 //! A frame's length counts its type byte, so it is at least 1. It is at most
 //! the limit for the frame's type. The three limits that can be set are the
-//! frame limit, 1 MiB plus 64 bytes unless set otherwise, the blob frame
-//! limit, 16 MiB plus 65,599 bytes unless set otherwise: room for 16 MiB of
+//! frame limit, 1 MiB plus 16 KiB unless set otherwise, the blob frame
+//! limit, 64 MiB plus 65,599 bytes unless set otherwise: room for 64 MiB of
 //! content with the longest credential a blob frame can carry, and the batch
-//! frame limit, 4 MiB plus 64 bytes unless set otherwise.
+//! frame limit, 4 MiB plus 64 bytes unless set otherwise. A server refuses
+//! to start if its gateway allows a message or a blob longer than these
+//! hold.
 //!
 //! Frames a client sends:
 //!
@@ -55,7 +60,9 @@
 //! 3     LOAD_BLOB       u64 request id, 32 bytes of hash,       51 and the length of
 //!                       u64 length of the blob, u16 length of   the credential, so
 //!                       the credential, the credential          at most 65586
-//! 4     PING            0 to 16 bytes of the client's choosing  17
+//! 4     PING            0 to 16 bytes of the client's choosing, 17
+//!                       or, first after the preface, the
+//!                       client's hello
 //! 6     MESSAGE_BATCH   u16 count of messages, u16 length of    the batch frame limit
 //!                       the shared credential, the shared
 //!                       credential, then for each message its
@@ -76,10 +83,37 @@
 //! 7     OUTBOUND_BATCH  u16 count of replies and pushes, then   the batch frame limit
 //!                       for each its length as a var and the
 //!                       reply or push as OUTBOUND carries it
+//! 8     HELLO           the server's hello: u8 version, u32     1025
+//!                       capabilities, then fields, each a var
+//!                       id, a var length and that many bytes
 //! ```
 //!
 //! A `var` is an unsigned LEB128 integer: seven bits to a byte, the lowest
 //! first, with the top bit set on every byte but the last.
+//!
+//! ## The hello
+//!
+//! A client of version 2 sends its hello as its first frame: a `PING` whose
+//! body is `ZRHI`, its version, its capabilities and the largest frame it
+//! takes ([`frame::ClientHello`]). A server of version 2 answers with a
+//! `HELLO` ([`frame::ServerHello`]): its version, its capabilities and its
+//! limits. Each side then speaks the lower of the two versions, and a
+//! capability is in use when both named it: [`frame::CAP_BATCHES`] and
+//! [`frame::CAP_NOT_LEADER`]. A server of version 1 answers the hello with a
+//! `PONG`, as it answers any ping; the connection then speaks version 1. A
+//! client that sends no hello speaks version 1, and a server sends it
+//! nothing that version 1 does not have.
+//!
+//! ## What a receiver does not know
+//!
+//! A frame type from 0x80 to 0xFF that a receiver does not know is skipped,
+//! up to the frame limit; one from 0x01 to 0x7F ends the connection. A peer
+//! sends a frame of the first class only on a connection of version 2 or
+//! more. A message of a kind, or with a flag bit from 0 to 3, that the
+//! server does not know is refused with `BadMessage`, alone or in a batch;
+//! flag bits 4 to 7 may be skipped with what they bring, which follows the
+//! payload. A reply of a tag the client does not know is taken as a refusal
+//! with the code `Unknown`: the outcome of its request is not known.
 //!
 //! ## Requests and replies
 //!
@@ -144,15 +178,18 @@
 //! A batch carries 1 to 4096 messages unless set otherwise, and none may be
 //! longer than the body of a `MESSAGE` frame. A batch that breaks these
 //! rules, or whose layout or messages cannot be decoded, is a protocol error,
-//! and none of its messages is taken (D257).
+//! and none of its messages is taken (D257). A message of a kind or with a
+//! flag the server does not know is the one exception: it is refused alone.
 //!
-//! Once a client has sent a `MESSAGE_BATCH`, the server may gather what it
-//! has for the client into `OUTBOUND_BATCH` frames, up to 64 KiB or 4096
-//! replies and pushes in one, in the order it would have sent them one by
-//! one. Before that it sends none: a client that never sends a batch sees
-//! the protocol as it was before batches were added. A server from before
-//! then answers a `MESSAGE_BATCH` with a `GOAWAY` that says its type is
-//! unknown (D256).
+//! The server gathers what it has for a client that named batches in its
+//! hello into `OUTBOUND_BATCH` frames, up to 64 KiB or 4096 replies and
+//! pushes in one, in the order it would have sent them one by one. To a
+//! client that sent no hello it does so once the client has sent a
+//! `MESSAGE_BATCH`, and sends none before: a client that never sends a
+//! batch sees the protocol as it was before batches were added (D256). A
+//! server of zero-rs 0.2 answers a `MESSAGE_BATCH` with a `GOAWAY` that says
+//! its type is unknown, so a client sends one only to a server that named
+//! batches in its hello.
 //!
 //! ## A refusal a client from before cannot read
 //!
@@ -160,13 +197,12 @@
 //! request that reaches a replica that is not its group's primary with the
 //! refusal code 13, `NotLeader`, which names the primary when it is known.
 //! A zero-rs 0.2 client cannot read that code: its decoder fails on a code
-//! it does not know. So a client of this version sends a `PING` whose body
-//! is `zr1 reads 13` ([`frame::HELLO`]) right after the preface, and a
-//! server sends code 13 only on a connection on which that ping arrived. On
-//! any other it sends code 2, `Stopped`, whose detail names the primary:
-//! like `NotLeader`, it leaves the outcome of a command that was waiting
-//! unknown (D360). A server from before answers the ping with a `PONG`,
-//! as it answers any.
+//! it does not know. So a server sends code 13 only to a client that named
+//! [`frame::CAP_NOT_LEADER`] in its hello, or that sent a `PING` whose body
+//! is `zr1 reads 13` ([`frame::NOT_LEADER_PING`]), as clients did before
+//! the hello. To any other it sends code 2, `Stopped`, whose detail names
+//! the primary: like `NotLeader`, it leaves the outcome of a command that
+//! was waiting unknown (D360).
 //!
 //! ## Limits and what happens at them
 //!
@@ -179,8 +215,14 @@
 //! * A subscribe beyond the number of subscriptions the server allows on
 //!   one connection (1024 unless set otherwise) is answered with `Refused`
 //!   and the code `RateLimited`.
+//! * A `MESSAGE` or `STORE_BLOB` longer than its limit, by up to four times
+//!   it, is read and thrown away, and its request is answered with
+//!   `Refused` and the code `TooLarge`. A longer one is a protocol error.
 //! * A reply too large for an `OUTBOUND` frame is replaced by `Refused` with
-//!   the code `TooLarge`.
+//!   the code `TooLarge`. The largest `OUTBOUND` frame is the server's limit
+//!   or the client's, whichever is lower: what the client said in its
+//!   hello, or, with no hello, 16 MiB plus 65,599 bytes, what a zero-rs 0.2
+//!   client takes.
 //! * While more output than the server allows is waiting for the client to
 //!   take it (4 MiB unless set otherwise), the server reads no further
 //!   requests. Replies to requests are never dropped. If a push leaves more
@@ -208,9 +250,9 @@
 //!
 //! ## Errors and closing
 //!
-//! A frame with a zero length, an unknown type or a length over its limit,
-//! a body that cannot be decoded, and a stream that ends inside a frame are
-//! protocol errors. The server answers a protocol error with a `GOAWAY` that
+//! A frame with a zero length, an unknown type that may not be skipped or a
+//! length over its limit (beyond what is refused alone), a body that cannot
+//! be decoded, and a stream that ends inside a frame are protocol errors. The server answers a protocol error with a `GOAWAY` that
 //! carries the refusal code `BadMessage` and reads nothing more. A server
 //! may also send a `GOAWAY` on its own account, for example with the code
 //! `ShuttingDown`.
@@ -246,6 +288,10 @@ pub const PREFACE: [u8; 4] = *b"ZRW1";
 
 /// The version of the protocol this crate speaks.
 ///
-/// No frame carries it. The batch frames were added to version 1 without
-/// changing it, since a client that sends none sees no change (D256).
-pub const VERSION: u8 = 1;
+/// The hellos carry it ([`frame::ClientHello`], [`frame::ServerHello`]), and
+/// each side of a connection speaks the lower of its own and the other's.
+/// Version 1 is the protocol without a hello, which a peer that sends none
+/// speaks: zero-rs 0.2, and the batch frames, which were added to it
+/// without changing it since a client that sends none sees no change
+/// (D256).
+pub const VERSION: u8 = 2;

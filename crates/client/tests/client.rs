@@ -18,7 +18,7 @@ use zero_rs_client::{
     Outbound, Position, Refusal, RefusalCode, Reply, RequestId,
 };
 use zr_wire::PREFACE;
-use zr_wire::frame::{self, ClientFrame, Direction, FrameDecoder};
+use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
 
 /// How long the scripted server waits for the client, or for the test,
 /// before it gives the test up.
@@ -44,8 +44,28 @@ struct Peer {
 }
 
 impl Peer {
-    /// Takes a connection and reads the bytes every client opens with.
+    /// Takes a connection, reads the bytes every client opens with and
+    /// answers the client's hello with a server's of this version, which
+    /// names every capability and none of its limits.
     fn new(stream: TcpStream) -> Peer {
+        let (mut peer, _) = Peer::opened(stream);
+        let mut out = Vec::new();
+        frame::put_server_hello(&mut out, &ServerHello::new()).unwrap();
+        peer.raw(&out);
+        peer
+    }
+
+    /// Takes a connection and answers the client's hello as a server of
+    /// the version before the hello does: as a ping, with a pong.
+    fn older(stream: TcpStream) -> Peer {
+        let (mut peer, hello) = Peer::opened(stream);
+        peer.pong(&hello);
+        peer
+    }
+
+    /// Takes a connection and reads the bytes every client opens with: the
+    /// preface, and the ping that carries its hello, whose body it returns.
+    fn opened(stream: TcpStream) -> (Peer, Bytes) {
         stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream.set_write_timeout(Some(PATIENCE)).unwrap();
         stream.set_nodelay(true).unwrap();
@@ -61,12 +81,13 @@ impl Peer {
             .read_exact(&mut opening)
             .expect("the client opens the connection");
         assert_eq!(opening, PREFACE);
-        // Then it says that it reads every refusal code this version sends.
-        assert_eq!(
-            peer.frame(),
-            ClientFrame::Ping(Bytes::from_static(frame::HELLO))
-        );
-        peer
+        // Then it says hello, and waits for the server's.
+        let ClientFrame::Ping(body) = peer.frame() else {
+            panic!("the client's hello comes first");
+        };
+        let hello = ClientHello::parse(&body).expect("the client's hello");
+        assert_eq!(hello.version, zr_wire::VERSION);
+        (peer, body)
     }
 
     /// The next frame from the client, or `None` once the client has ended
@@ -187,6 +208,15 @@ fn serve<F>(script: F) -> (SocketAddr, Server)
 where
     F: FnOnce(Peer) + Send + 'static,
 {
+    serve_as(Peer::new, script)
+}
+
+/// Starts a server that opens the one connection it accepts with `open`
+/// and then plays `script` on it.
+fn serve_as<F>(open: fn(TcpStream) -> Peer, script: F) -> (SocketAddr, Server)
+where
+    F: FnOnce(Peer) + Send + 'static,
+{
     let listener = {
         let _ports = ports();
         TcpListener::bind("127.0.0.1:0").expect("a local port")
@@ -194,7 +224,7 @@ where
     let addr = listener.local_addr().unwrap();
     let thread = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("a connection from the client");
-        script(Peer::new(stream));
+        script(open(stream));
     });
     (addr, Server { thread })
 }
@@ -1885,6 +1915,118 @@ fn garbage_from_the_server_ends_in_an_error_and_never_hangs() {
         assert_eq!(client.send(note()).unwrap_err().kind(), error.kind());
         server.done(client);
     }
+}
+
+#[test]
+fn a_client_speaks_the_lower_of_its_version_and_the_servers() {
+    let (client, server) = connect(|mut peer| peer.expect_end());
+    assert_eq!(client.version(), zr_wire::VERSION);
+    server.done(client);
+
+    // A server of a later version says so, and the client speaks its own.
+    let (addr, server) = serve_as(
+        |stream| {
+            let (mut peer, _) = Peer::opened(stream);
+            let hello = ServerHello {
+                version: zr_wire::VERSION + 1,
+                ..ServerHello::new()
+            };
+            let mut out = Vec::new();
+            frame::put_server_hello(&mut out, &hello).unwrap();
+            peer.raw(&out);
+            peer
+        },
+        |mut peer| peer.expect_end(),
+    );
+    let client = Client::connect(addr).unwrap();
+    assert_eq!(client.version(), zr_wire::VERSION);
+    server.done(client);
+}
+
+/// The answer to query `request` in the tests of a batch.
+fn answer(request: RequestId) -> Reply {
+    Reply::Answer {
+        position: at(request),
+        body: Bytes::from(format!("answer {request}")),
+    }
+}
+
+#[test]
+fn a_server_of_the_version_before_the_hello_is_sent_a_batch_as_separate_messages() {
+    let (addr, server) = serve_as(Peer::older, |mut peer| {
+        // One frame for each message, as that server reads them, each with
+        // the credential the batch would have carried for it.
+        assert_eq!(
+            peer.message(),
+            Message::query(1, "get", "a", "first").with_credential("token")
+        );
+        assert_eq!(
+            peer.message(),
+            Message::query(2, "get", "b", "second").with_credential("its own")
+        );
+        peer.reply(1, answer(1));
+        peer.reply(2, answer(2));
+        peer.expect_end();
+    });
+    let mut client = Client::connect(addr).unwrap();
+    assert_eq!(client.version(), 1);
+    client.set_credential("token");
+    let mut batch = [
+        Message::query(0, "get", "a", "first"),
+        Message::query(0, "get", "b", "second").with_credential("its own"),
+    ];
+    client.send_batch(&mut batch).unwrap();
+    assert_eq!(ids(&batch), [1, 2]);
+    for request in [1, 2] {
+        assert_eq!(
+            client.recv().unwrap(),
+            Outbound {
+                request,
+                reply: answer(request),
+            }
+        );
+    }
+    server.done(client);
+}
+
+#[test]
+fn a_server_that_does_not_answer_the_hello_is_given_up_on_in_time() {
+    let (addr, server) = serve_as(
+        |stream| Peer::opened(stream).0,
+        |mut peer| {
+            // It takes everything and says nothing until the client goes.
+            while peer.try_frame().is_some() {}
+        },
+    );
+    let limit = Duration::from_millis(150);
+    let started = Instant::now();
+    let error = Client::connect_timeout(&addr, limit).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(started.elapsed() >= limit);
+    server.thread.join().expect("the server's script");
+
+    // A server that says goodbye instead is not connected to either.
+    let (addr, server) = serve_as(
+        |stream| {
+            let (mut peer, _) = Peer::opened(stream);
+            peer.goaway(RefusalCode::Overloaded, "too many connections");
+            peer
+        },
+        |peer| peer.close(),
+    );
+    let error = Client::connect(addr).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+    assert!(
+        matches!(
+            wire(&error),
+            Some(ClientError::GoneAway {
+                code: RefusalCode::Overloaded,
+                ..
+            })
+        ),
+        "{error}"
+    );
+    server.thread.join().expect("the server's script");
 }
 
 #[test]

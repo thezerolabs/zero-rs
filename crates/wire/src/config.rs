@@ -17,17 +17,24 @@ pub(crate) const MIN_FRAME_LIMIT: usize = 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireConfig {
     /// The largest `MESSAGE` frame accepted, as the value of its length
-    /// field: the type byte and the encoded message. A larger frame ends the
-    /// connection with a `GOAWAY`. Never taken to be less than 1024.
+    /// field: the type byte and the encoded message. A larger frame, up to
+    /// four times as large, is discarded and its request refused with the
+    /// code `TooLarge`; a larger one still ends the connection with a
+    /// `GOAWAY`. Never taken to be less than 1024.
+    ///
+    /// A server holds it to the gateway's limits when it starts: the
+    /// largest message they allow must fit.
     pub max_frame: usize,
     /// The largest `STORE_BLOB` frame accepted, as the value of its length
     /// field: the type byte, the request id, the credential with its length
-    /// and the blob. A larger frame ends
-    /// the connection with a `GOAWAY`. Never taken to be less than 1024.
+    /// and the blob. A larger frame is dealt with as one larger than
+    /// `max_frame` is. Never taken to be less than 1024.
     ///
     /// The larger of this and `max_frame` is also the largest `OUTBOUND`
-    /// frame the carrier sends. A reply that would need a larger one is
-    /// replaced by a refusal with the code `TooLarge`.
+    /// frame the carrier sends, unless the client takes less: what it said
+    /// in its hello, or, with no hello, what a client of zero-rs 0.2 takes.
+    /// A reply that would need a larger one is replaced by a refusal with
+    /// the code `TooLarge`.
     pub max_blob_frame: usize,
     /// The largest `MESSAGE_BATCH` frame accepted, as the value of its
     /// length field. A larger frame ends the connection with a `GOAWAY`.
@@ -102,9 +109,10 @@ pub struct WireConfig {
 }
 
 impl Default for WireConfig {
-    /// Frames of 1 MiB plus 64 bytes, blob frames of 16 MiB plus 65,599
-    /// bytes (room for the longest credential), batch frames of 4 MiB plus
-    /// 64 bytes with at most 4096 messages,
+    /// Frames of 1 MiB plus 16 KiB, blob frames of 64 MiB plus 65,599
+    /// bytes (room for the longest credential), which hold what the
+    /// gateway's default limits allow, batch frames of 4 MiB plus 64 bytes
+    /// with at most 4096 messages,
     /// 1024 requests in flight, 1024 subscriptions, 4 MiB of pending output,
     /// 60 seconds idle, 5 seconds for the preface, 30 seconds for stalled
     /// output and a minimum rate of 1024 bytes a second.
@@ -144,8 +152,8 @@ mod tests {
     #[test]
     fn defaults_are_as_documented() {
         let config = WireConfig::default();
-        assert_eq!(config.max_frame, 1024 * 1024 + 64);
-        assert_eq!(config.max_blob_frame, 16 * 1024 * 1024 + 65_599);
+        assert_eq!(config.max_frame, 1024 * 1024 + 16 * 1024);
+        assert_eq!(config.max_blob_frame, 64 * 1024 * 1024 + 65_599);
         assert_eq!(config.max_batch_frame, 4 * 1024 * 1024 + 64);
         assert_eq!(config.max_batch_messages, 4096);
         assert_eq!(config.max_in_flight, 1024);

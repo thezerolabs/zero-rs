@@ -197,6 +197,10 @@ pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(20);
 /// be this.
 const MIN_KEEPALIVE: Duration = Duration::from_millis(1);
 
+/// How long a new client waits for the server to answer its hello, when
+/// nothing gives it a shorter time.
+pub const HELLO_WAIT: Duration = Duration::from_secs(10);
+
 /// The size of the read buffer when nothing is being read ahead.
 const READ_BUF: usize = 64 * 1024;
 
@@ -297,19 +301,37 @@ impl Client {
     /// protocol's opening bytes.
     pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<Client> {
         let stream = TcpStream::connect_timeout(addr, timeout)?;
-        Client::from_stream(stream, ClientConfig::default())
+        Client::plain(stream, ClientConfig::default(), timeout)
     }
 
-    /// Makes a client of a connection that is already open, and sends the
-    /// protocol's opening bytes: the preface, and the ping that tells the
-    /// server this client reads every refusal code this version sends
-    /// ([`HELLO`](zr_wire::frame::HELLO)).
+    /// Makes a client of a connection that is already open: sends the
+    /// protocol's opening bytes, the preface and the client's hello
+    /// ([`ClientHello`](zr_wire::frame::ClientHello)), and waits for the
+    /// server's answer, its own hello or, from a server of protocol version
+    /// 1, the hello's echo. The answer says which version the two speak
+    /// ([`version`](Client::version)) and which limits the server keeps,
+    /// and the client from then on sends nothing those limits refuse.
     ///
-    /// The frame limits in `config` should be the server's own. The client
-    /// takes charge of the stream's settings: it turns `TCP_NODELAY` on and
-    /// sets the stream's timeouts as it needs them.
+    /// Waiting for the answer gives up with [`io::ErrorKind::TimedOut`]
+    /// after ten seconds, or, for a client made by
+    /// [`connect_timeout`](Client::connect_timeout), after that timeout.
+    ///
+    /// The frame limits in `config` are the most the client sends or takes;
+    /// the server's own, once it has said them, can only lower what it
+    /// sends. The client takes charge of the stream's settings: it turns
+    /// `TCP_NODELAY` on and sets the stream's timeouts as it needs them.
     pub fn from_stream(stream: TcpStream, config: ClientConfig) -> io::Result<Client> {
-        Client::over(Stream::Plain(stream), config)
+        Client::plain(stream, config, HELLO_WAIT)
+    }
+
+    /// Makes a client of a plain connection that is already open, waiting
+    /// for the answer to its hello for `hello_wait` at the most.
+    pub(crate) fn plain(
+        stream: TcpStream,
+        config: ClientConfig,
+        hello_wait: Duration,
+    ) -> io::Result<Client> {
+        Client::over(Stream::Plain(stream), config, hello_wait)
     }
 
     /// Connects to a server over TLS and sends the protocol's opening bytes.
@@ -409,11 +431,19 @@ impl Client {
         deadline: Option<Instant>,
     ) -> io::Result<Client> {
         let stream = tls::TlsStream::connect(stream, name, settings, deadline)?;
-        Client::over(Stream::Tls(Box::new(stream)), config)
+        // What is left of the time the handshake had is what the hello has.
+        let hello_wait = deadline.map_or(HELLO_WAIT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
+        Client::over(Stream::Tls(Box::new(stream)), config, hello_wait)
     }
 
-    /// Makes a client of a stream and sends the protocol's opening bytes.
-    fn over(mut stream: Stream, config: ClientConfig) -> io::Result<Client> {
+    /// Makes a client of a stream, sends the protocol's opening bytes and
+    /// waits, for `hello_wait` at the most, for the server's answer to the
+    /// hello.
+    fn over(mut stream: Stream, config: ClientConfig, hello_wait: Duration) -> io::Result<Client> {
         stream.set_nonblocking(false)?;
         stream.socket().set_nodelay(true)?;
         stream.socket().set_read_timeout(None)?;
@@ -442,7 +472,54 @@ impl Client {
         // A server gives a new connection only a short time to say what it
         // speaks.
         client.flush()?;
+        client.read_timeout = Some(hello_wait);
+        let answered = client.hello_answer();
+        client.read_timeout = None;
+        answered?;
         Ok(client)
+    }
+
+    /// Reads until the server has answered the hello. What comes before the
+    /// answer, which a server does not send, is kept for `recv`.
+    fn hello_answer(&mut self) -> io::Result<()> {
+        let started = Instant::now();
+        while self.codec.awaiting_hello() {
+            // The answer may come in the same bytes as what follows it, which
+            // is for the calls that follow: an error there is kept for them
+            // to report, as it would be had it come later.
+            let event = match self.next_event() {
+                Ok(event) => event,
+                Err(_) if !self.codec.awaiting_hello() => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            match event {
+                Some(ClientEvent::GoAway { code, detail }) => {
+                    let error = self.wire_failure(ClientError::GoneAway { code, detail });
+                    if self.codec.awaiting_hello() {
+                        return Err(error);
+                    }
+                }
+                Some(ClientEvent::Outbound(outbound)) => {
+                    if self.inbox.is_full() {
+                        return Err(self.queue_full());
+                    }
+                    self.inbox.push(outbound);
+                }
+                Some(_) => {}
+                // The answer itself is no event: it may have been taken
+                // just now.
+                None if self.codec.awaiting_hello() => self.fill(started)?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The protocol version this client and its server both speak: the
+    /// lower of their two. A server of protocol version 1, which does not
+    /// answer the hello with its own, speaks 1.
+    pub fn version(&self) -> u8 {
+        self.codec.version()
     }
 
     /// Chooses whether each request is sent as soon as it is queued, which
@@ -1508,20 +1585,32 @@ fn nonzero(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
+    use std::thread;
+
+    use zr_wire::frame::{self, ServerHello};
 
     use super::*;
 
-    /// A client, and the server's end of its connection.
+    /// A client, and the server's end of its connection, which has taken
+    /// the client's opening bytes and answered its hello.
     fn pair() -> (Client, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        (
-            Client::from_stream(stream, ClientConfig::default()).unwrap(),
-            server,
-        )
+        let (mut server, _) = listener.accept().unwrap();
+        // The client waits for the answer while it connects.
+        let answer = thread::spawn(move || {
+            // The preface, then the hello in a frame of its own.
+            let mut opening = [0u8; zr_wire::PREFACE.len() + 5 + frame::CLIENT_HELLO_LEN];
+            server.read_exact(&mut opening).unwrap();
+            let mut out = Vec::new();
+            frame::put_server_hello(&mut out, &ServerHello::new()).unwrap();
+            server.write_all(&out).unwrap();
+            server
+        });
+        let client = Client::from_stream(stream, ClientConfig::default()).unwrap();
+        (client, answer.join().unwrap())
     }
 
     #[test]

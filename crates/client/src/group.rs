@@ -136,7 +136,8 @@ impl GroupClient {
     }
 
     /// Sets how long to wait for a connection to a node. Over TLS that
-    /// includes the handshake.
+    /// includes the handshake. The node's answer to the hello has as long
+    /// again, or, over TLS, what is left of it.
     pub fn set_connect_timeout(&mut self, timeout: Duration) {
         self.connect_timeout = timeout;
     }
@@ -201,7 +202,7 @@ impl GroupClient {
             return Client::over_tls(stream, name, settings, config, Some(deadline));
         }
         let stream = TcpStream::connect_timeout(&addr, self.connect_timeout)?;
-        Client::from_stream(stream, config)
+        Client::plain(stream, config, self.connect_timeout)
     }
 
     /// Sends a message and waits for its final reply, following a

@@ -1,10 +1,12 @@
 //! The client side of the protocol, fed what a server sends.
 
 use bytes::Bytes;
-use zero_rs_wire::frame;
-use zero_rs_wire::{ClientCodec, ClientConfig, ClientEvent};
+use zero_rs_wire::frame::{
+    self, ClientFrame, ClientHello, Direction, FrameDecoder, FrameError, FrameLimits, ServerHello,
+};
+use zero_rs_wire::{ClientCodec, ClientConfig, ClientError, ClientEvent, PREFACE, VERSION};
 use zr_core::RefusalCode;
-use zr_gateway::{Outbound, Reply};
+use zr_gateway::{Message, Outbound, Reply};
 
 /// A frame of type `kind` with `body`, written by hand.
 fn raw_frame(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -62,4 +64,305 @@ fn a_reply_of_a_kind_the_client_does_not_know_is_a_refusal_for_its_request() {
     assert_eq!(refusal.code, RefusalCode::Unknown);
     assert!(refusal.detail.contains("outcome"), "{}", refusal.detail);
     assert_eq!(got[1], ClientEvent::Pong(Bytes::from_static(b"p")));
+}
+
+/// Takes what `codec` has queued and returns the frames in it, after the
+/// preface.
+fn sent(codec: &mut ClientCodec) -> Vec<ClientFrame> {
+    let out = codec.output().to_vec();
+    codec.advance(out.len());
+    let mut input = out.strip_prefix(&PREFACE[..]).unwrap_or(&out[..]);
+    let mut decoder = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+    let mut frames = Vec::new();
+    while let Some(frame) = decoder.decode(&mut input).unwrap() {
+        frames.push(ClientFrame::parse(frame).unwrap());
+    }
+    assert!(input.is_empty());
+    frames
+}
+
+fn hello_frame(hello: &ServerHello) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::put_server_hello(&mut out, hello).unwrap();
+    out
+}
+
+/// A codec that has sent its hello, and the body of the ping it went in.
+fn greeting(config: ClientConfig) -> (ClientCodec, Bytes) {
+    let mut codec = ClientCodec::new(config);
+    codec.hello().unwrap();
+    let frames = sent(&mut codec);
+    let [ClientFrame::Ping(body)] = &frames[..] else {
+        panic!("{frames:?}");
+    };
+    (codec, body.clone())
+}
+
+fn two_queries() -> [Message; 2] {
+    [
+        Message::query(0, "get", "a", ""),
+        Message::query(0, "get", "b", ""),
+    ]
+}
+
+/// How many messages went in `frames`, and in how many batches.
+fn messages_and_batches(frames: &[ClientFrame]) -> (usize, usize) {
+    frames
+        .iter()
+        .fold((0, 0), |(messages, batches), frame| match frame {
+            ClientFrame::Message(_) => (messages + 1, batches),
+            ClientFrame::MessageBatch { messages: m, .. } => (messages + m.len(), batches + 1),
+            other => panic!("{other:?}"),
+        })
+}
+
+#[test]
+fn the_hello_says_the_version_the_capabilities_and_the_largest_frame_taken() {
+    let config = ClientConfig::default();
+    let (codec, body) = greeting(config.clone());
+    let hello = ClientHello::parse(&body).expect("a hello");
+    assert_eq!(hello.version, VERSION);
+    assert_eq!(
+        hello.capabilities,
+        frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+    );
+    assert_eq!(hello.max_frame as usize, config.limits.max_outbound());
+    assert!(codec.awaiting_hello());
+    assert_eq!(codec.version(), 1);
+
+    // A client whose limits do not take the batches a server gathers does
+    // not name them.
+    let small = ClientConfig {
+        limits: FrameLimits {
+            max_batch_frame: 1024,
+            ..FrameLimits::default()
+        },
+        ..ClientConfig::default()
+    };
+    let (_, body) = greeting(small);
+    let hello = ClientHello::parse(&body).unwrap();
+    assert_eq!(hello.capabilities, frame::CAP_NOT_LEADER);
+
+    // The hello goes first or not at all.
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    codec.ping(b"").unwrap();
+    assert!(matches!(codec.hello(), Err(ClientError::Request(_))));
+}
+
+#[test]
+fn a_batch_goes_whole_only_to_a_server_that_said_it_takes_batches() {
+    // No answer yet: the messages go one frame each.
+    let (mut codec, body) = greeting(ClientConfig::default());
+    codec.request_batch(&mut two_queries()).unwrap();
+    assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 0));
+
+    // A server of version 1 echoes the hello.
+    assert!(events(&mut codec, &pong_frame(&body)).is_empty());
+    assert!(!codec.awaiting_hello());
+    assert_eq!((codec.version(), codec.capabilities()), (1, 0));
+    assert_eq!(codec.server_hello(), None);
+    codec.request_batch(&mut two_queries()).unwrap();
+    assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 0));
+    // Any other pong is an event as it was.
+    assert_eq!(
+        events(&mut codec, &pong_frame(&body)),
+        vec![ClientEvent::Pong(body.clone())]
+    );
+
+    // A server of this version that names batches is sent one.
+    let (mut codec, _) = greeting(ClientConfig::default());
+    assert!(events(&mut codec, &hello_frame(&ServerHello::new())).is_empty());
+    assert_eq!(codec.version(), VERSION);
+    assert_eq!(
+        codec.capabilities(),
+        frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+    );
+    codec.request_batch(&mut two_queries()).unwrap();
+    assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 1));
+
+    // One that does not name them is not.
+    let (mut codec, _) = greeting(ClientConfig::default());
+    let hello = ServerHello {
+        capabilities: frame::CAP_NOT_LEADER,
+        ..ServerHello::new()
+    };
+    assert!(events(&mut codec, &hello_frame(&hello)).is_empty());
+    assert_eq!(codec.capabilities(), frame::CAP_NOT_LEADER);
+    codec.request_batch(&mut two_queries()).unwrap();
+    assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 0));
+
+    // And a codec that never said hello sends batches as it always did.
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    codec.request_batch(&mut two_queries()).unwrap();
+    assert_eq!(messages_and_batches(&sent(&mut codec)), (2, 1));
+}
+
+#[test]
+fn both_sides_speak_the_lower_of_their_two_versions() {
+    for (server, spoken) in [(2, 2), (3, VERSION), (200, VERSION)] {
+        let (mut codec, _) = greeting(ClientConfig::default());
+        let hello = ServerHello {
+            version: server,
+            capabilities: u32::MAX,
+            ..ServerHello::new()
+        };
+        assert!(events(&mut codec, &hello_frame(&hello)).is_empty());
+        assert_eq!(codec.version(), spoken, "a server of version {server}");
+        // Capabilities this side does not have are not in use.
+        assert_eq!(
+            codec.capabilities(),
+            frame::CAP_BATCHES | frame::CAP_NOT_LEADER
+        );
+        assert_eq!(codec.server_hello(), Some(&hello));
+    }
+}
+
+#[test]
+fn the_limits_a_server_announces_hold_what_the_client_sends() {
+    let (mut codec, _) = greeting(ClientConfig::default());
+    let hello = ServerHello {
+        max_frame: Some(1000),
+        max_blob_frame: Some(2000),
+        max_batch: Some(3),
+        // Above the client's own: its own stays.
+        max_batch_frame: Some(u64::MAX),
+        ..ServerHello::new()
+    };
+    assert!(events(&mut codec, &hello_frame(&hello)).is_empty());
+    let own = FrameLimits::default();
+    assert_eq!(
+        *codec.limits(),
+        FrameLimits {
+            max_frame: 1000,
+            max_blob_frame: 2000,
+            max_batch_frame: own.max_batch_frame,
+            max_batch: 3,
+        }
+    );
+    let large = Message::command(0, "set", "k", vec![0u8; 1000]);
+    assert!(matches!(codec.request(large), Err(ClientError::Request(_))));
+    assert!(matches!(
+        codec.store_blob(&[0u8; 2000]),
+        Err(ClientError::Request(_))
+    ));
+    let mut four = [
+        Message::query(0, "get", "a", ""),
+        Message::query(0, "get", "b", ""),
+        Message::query(0, "get", "c", ""),
+        Message::query(0, "get", "d", ""),
+    ];
+    assert!(matches!(
+        codec.request_batch(&mut four),
+        Err(ClientError::Request(_))
+    ));
+    assert!(sent(&mut codec).is_empty());
+    codec
+        .request(Message::command(0, "set", "k", vec![0u8; 100]))
+        .unwrap();
+    assert_eq!(sent(&mut codec).len(), 1);
+}
+
+#[test]
+fn a_server_of_version_1_is_sent_nothing_longer_than_its_defaults_took() {
+    let (mut codec, body) = greeting(ClientConfig::default());
+    assert!(events(&mut codec, &pong_frame(&body)).is_empty());
+    assert_eq!(codec.version(), 1);
+
+    // A MESSAGE frame of zero-rs 0.2 is at most 1 MiB and 64 bytes long.
+    let longest = (1 << 20) + 64;
+    let command = |len: usize| Message::command(1, "set", "k", vec![0u8; len]);
+    let mut probe = Vec::new();
+    zr_gateway::codec::encode_message(&command(1 << 20), &mut probe);
+    // The type byte and the message around its payload.
+    let overhead = 1 + probe.len() - (1 << 20);
+    let fits = longest - overhead;
+    assert!(matches!(
+        codec.request(command(fits + 1)),
+        Err(ClientError::Request(FrameError::TooLarge { .. }))
+    ));
+    assert!(sent(&mut codec).is_empty());
+    codec.request(command(fits)).unwrap();
+    assert_eq!(sent(&mut codec).len(), 1);
+
+    // A STORE_BLOB is at most what an OUTBOUND of zero-rs 0.2 was: its type
+    // byte, a request id, the length of its credential and the blob.
+    let blob = frame::LEGACY_MAX_OUTBOUND - 1 - 8 - 2;
+    assert!(matches!(
+        codec.store_blob(&vec![0u8; blob + 1]),
+        Err(ClientError::Request(FrameError::TooLarge { .. }))
+    ));
+    codec.store_blob(&vec![0u8; blob]).unwrap();
+    assert_eq!(sent(&mut codec).len(), 1);
+    assert!(codec.error().is_none());
+}
+
+#[test]
+fn a_hello_that_answers_none_ends_the_connection() {
+    let mut codec = ClientCodec::new(ClientConfig::default());
+    let mut input = &hello_frame(&ServerHello::new())[..];
+    assert!(matches!(
+        codec.receive(&mut input),
+        Err(ClientError::Protocol(FrameError::BadBody {
+            frame: "HELLO",
+            ..
+        }))
+    ));
+
+    // Nor does a second hello answer anything.
+    let (mut codec, _) = greeting(ClientConfig::default());
+    assert!(events(&mut codec, &hello_frame(&ServerHello::new())).is_empty());
+    let mut input = &hello_frame(&ServerHello::new())[..];
+    assert!(matches!(
+        codec.receive(&mut input),
+        Err(ClientError::Protocol(_))
+    ));
+
+    // A hello of version 1, which has none, is not one either.
+    let (mut codec, _) = greeting(ClientConfig::default());
+    let mut input = &raw_frame(frame::HELLO, &[1, 0, 0, 0, 0])[..];
+    assert!(matches!(
+        codec.receive(&mut input),
+        Err(ClientError::Protocol(_))
+    ));
+}
+
+#[test]
+fn a_field_of_a_servers_hello_this_version_does_not_know_is_skipped() {
+    // Version 2, both capabilities, a field of id 99 with three bytes, and
+    // the largest frame as 1000.
+    let mut body = vec![2, 3, 0, 0, 0, 99, 3, 7, 7, 7, 1, 2];
+    zr_core::record::put_var(&mut body, 1000);
+    body[11] = (body.len() - 12) as u8;
+    let hello = ServerHello::parse(&body).unwrap();
+    assert_eq!(
+        hello,
+        ServerHello {
+            version: 2,
+            capabilities: 3,
+            max_frame: Some(1000),
+            ..ServerHello::new()
+        }
+    );
+    // A field cut short, or a known one that is not one integer, is an
+    // error.
+    assert!(ServerHello::parse(&body[..body.len() - 1]).is_err());
+    assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 1, 1, 0x80]).is_err());
+    assert!(ServerHello::parse(&[2, 3, 0, 0, 0, 1, 2, 5, 5]).is_err());
+    assert!(ServerHello::parse(&[2, 3, 0, 0]).is_err());
+
+    // A client's hello: what comes after it is left for a later version,
+    // and a body that is not one is an ordinary ping.
+    let ours = ClientHello {
+        version: 2,
+        capabilities: 1,
+        max_frame: 4096,
+    };
+    let mut longer = ours.encode().to_vec();
+    longer.extend_from_slice(b"more");
+    assert_eq!(ClientHello::parse(&longer), Some(ours));
+    assert_eq!(ClientHello::parse(&longer[..12]), None);
+    assert_eq!(ClientHello::parse(b"zr1 reads 13"), None);
+    let mut zero = ours.encode();
+    zero[4] = 0;
+    assert_eq!(ClientHello::parse(&zero), None);
 }

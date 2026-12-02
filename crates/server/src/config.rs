@@ -349,7 +349,8 @@ impl ServerConfig {
     /// native protocol's three frame limits, the HTTP body, blob and
     /// WebSocket message limits, the header limits of the three HTTP
     /// versions, the SMTP message limit and the MQTT packet limit. With
-    /// the defaults it is the gateway's blob limit, 64 MiB.
+    /// the defaults it is the native protocol's blob frame limit, 64 MiB
+    /// plus 65,599 bytes.
     pub fn largest_frame(&self) -> usize {
         let header_list = usize::try_from(self.h2.max_header_list_size).unwrap_or(usize::MAX);
         [
@@ -380,6 +381,60 @@ impl ServerConfig {
     pub fn share(&self) -> usize {
         self.connection_share
             .unwrap_or_else(|| self.largest_frame().saturating_mul(2))
+    }
+
+    /// Checks that the native protocol's frames hold every request the
+    /// gateway allows, when a listener speaks it (`Native`, or `Https`,
+    /// which carries it too): a message with the longest name, key,
+    /// credential and payload must fit `wire.max_frame`, and the largest
+    /// blob with its credential must fit `wire.max_blob_frame`. Otherwise
+    /// a client would be sent off for a request the gateway takes, so a
+    /// server with such settings does not start, and the error names the
+    /// two settings that disagree.
+    pub fn check_limits(&self) -> Result<(), ServerError> {
+        let native = self
+            .listeners
+            .iter()
+            .any(|l| matches!(l.protocol, Protocol::Native | Protocol::Https));
+        if !native {
+            return Ok(());
+        }
+        let limits = &self.limits;
+        let frame = self.wire.limits();
+        // A frame's length counts its type byte.
+        let message = zr_gateway::codec::max_message_len(
+            limits.max_name,
+            limits.max_key,
+            limits.max_credential,
+            limits.max_payload,
+        )
+        .saturating_add(1);
+        if message > frame.max_frame {
+            return Err(ServerError::Config(format!(
+                "the gateway allows a message of up to {message} bytes as a frame \
+                 (limits.max_payload {}, max_name {}, max_key {}, max_credential {}), \
+                 more than wire.max_frame {}",
+                limits.max_payload,
+                limits.max_name,
+                limits.max_key,
+                limits.max_credential,
+                frame.max_frame
+            )));
+        }
+        // The type byte, a request id, the length of the credential, the
+        // longest credential a blob frame carries, and the blob.
+        let credential = limits
+            .max_credential
+            .min(zr_wire::frame::MAX_BLOB_CREDENTIAL);
+        let blob = (1 + 8 + 2 + credential).saturating_add(limits.max_blob);
+        if blob > frame.max_blob_frame {
+            return Err(ServerError::Config(format!(
+                "the gateway allows a blob of up to {blob} bytes as a frame \
+                 (limits.max_blob {}, max_credential {}), more than wire.max_blob_frame {}",
+                limits.max_blob, limits.max_credential, frame.max_blob_frame
+            )));
+        }
+        Ok(())
     }
 
     /// The processors the edges are pinned to, from
@@ -542,8 +597,8 @@ mod tests {
     fn the_default_share_is_twice_the_largest_frame_the_configuration_allows() {
         let config = ServerConfig::default();
         assert_eq!(config.connection_share, None);
-        assert_eq!(config.largest_frame(), 64 << 20);
-        assert_eq!(config.share(), 128 << 20);
+        assert_eq!(config.largest_frame(), (64 << 20) + 65_599);
+        assert_eq!(config.share(), (128 << 20) + 2 * 65_599);
         assert!(config.share() <= config.memory_budget);
     }
 

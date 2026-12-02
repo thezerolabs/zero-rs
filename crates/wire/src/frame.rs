@@ -17,9 +17,9 @@
 use std::fmt;
 
 use bytes::Bytes;
-use zr_core::record::get_var;
-use zr_core::{BlobRef, RefusalCode};
-use zr_gateway::{Message, Outbound, RequestId, codec};
+use zr_core::record::{get_var, put_var};
+use zr_core::{BlobRef, Refusal, RefusalCode};
+use zr_gateway::{Message, Outbound, Reply, RequestId, codec};
 
 /// The size of a frame header: the length field and the type byte.
 pub const HEADER_LEN: usize = 5;
@@ -51,7 +51,9 @@ pub const PING: u8 = 4;
 /// credential as two little-endian bytes, the shared credential, then one
 /// entry for each message: its length as an unsigned LEB128 integer, then
 /// the message as [`zr_gateway::codec::encode_message`] writes it. A message
-/// that carries no credential of its own is sent with the shared one.
+/// that carries no credential of its own is sent with the shared one. A
+/// server of zero-rs 0.2 does not know this frame, so a client that has sent
+/// a hello sends it only to a server that named [`CAP_BATCHES`] in its own.
 pub const MESSAGE_BATCH: u8 = 6;
 
 /// Server to client: a reply or a push. The body is
@@ -69,7 +71,8 @@ pub const GOAWAY: u8 = 5;
 /// number of them as two little-endian bytes, then one entry for each: its
 /// length as an unsigned LEB128 integer, then the reply or push as
 /// [`zr_gateway::codec::encode_outbound`] writes it. A server sends it only
-/// on a connection whose client has sent a [`MESSAGE_BATCH`].
+/// to a client that named [`CAP_BATCHES`] in its hello, or, to a client that
+/// sent no hello, once it has sent a [`MESSAGE_BATCH`].
 pub const OUTBOUND_BATCH: u8 = 7;
 
 /// The most entries a batch frame can carry, since its count is two bytes.
@@ -85,28 +88,97 @@ pub const DEFAULT_MAX_BATCH: usize = 4096;
 /// 64 bytes for what surrounds them.
 pub const DEFAULT_MAX_BATCH_FRAME: usize = (4 << 20) + 64;
 
+/// Server to client: the server's hello, the answer to a client's hello and
+/// to nothing else. The body is the version the server speaks as one byte,
+/// the capabilities it has as four little-endian bytes, then fields to the
+/// end of the body: each is an id and a length, both unsigned LEB128
+/// integers, then that many bytes. A field whose id the reader does not
+/// know is skipped. The body is at most [`MAX_HELLO`] bytes. See
+/// [`ServerHello`].
+pub const HELLO: u8 = 8;
+
+/// The first four bytes of the body of a client's hello.
+pub const HELLO_MAGIC: [u8; 4] = *b"ZRHI";
+
+/// The length of the body of a client's hello: [`HELLO_MAGIC`], the version,
+/// the capabilities and the largest frame the client takes. See
+/// [`ClientHello`].
+pub const CLIENT_HELLO_LEN: usize = 13;
+
+/// The largest body of a server's [`HELLO`].
+pub const MAX_HELLO: usize = 1024;
+
+/// A capability: a client that names it takes `OUTBOUND_BATCH` frames of up
+/// to 64 KiB with up to 4096 entries; a server that names it takes
+/// `MESSAGE_BATCH` frames and gathers its replies into `OUTBOUND_BATCH`
+/// frames for a client that named it too.
+pub const CAP_BATCHES: u32 = 1;
+
+/// A capability: a client that names it reads the refusal code 13,
+/// `NotLeader`, with its hint. A server sends that code only to a client
+/// that named it, and `Stopped` to any other, since a zero-rs 0.2 client
+/// cannot read it (D360).
+pub const CAP_NOT_LEADER: u32 = 2;
+
+/// The capabilities this crate has.
+pub const CAPABILITIES: u32 = CAP_BATCHES | CAP_NOT_LEADER;
+
+/// The longest `OUTBOUND_BATCH` a client that names [`CAP_BATCHES`] is sent,
+/// as the value of its length field.
+pub const CAP_BATCHES_BYTES: usize = 64 * 1024;
+
+/// The most entries of an `OUTBOUND_BATCH` a client that names
+/// [`CAP_BATCHES`] is sent.
+pub const CAP_BATCHES_ENTRIES: usize = 4096;
+
+/// The body of a `PING` that tells the server the client reads the refusal
+/// code 13, `NotLeader`, as [`CAP_NOT_LEADER`] does in a hello. A server
+/// honours it at any point of a connection. It came before the hello, and
+/// this crate's client no longer sends it; a server takes it until 1.0.
+pub const NOT_LEADER_PING: &[u8] = b"zr1 reads 13";
+
 /// The largest body of a `PING` and of a `PONG`.
 pub const MAX_PING: usize = 16;
 
-/// The body of the `PING` a client of this version sends right after the
-/// preface, to tell the server that it reads every refusal code this
-/// version sends: code 13, `NotLeader`, with its hint. A server sends that
-/// code only on a connection on which this ping arrived, and `Stopped` on
-/// any other, since a zero-rs 0.2 client cannot read it (D360). A server
-/// from before answers it with a `PONG`, as it answers any ping.
-pub const HELLO: &[u8] = b"zr1 reads 13";
+/// The first frame type of the class a receiver may skip: a frame of type
+/// 0x80 to 0xFF that the receiver does not know is discarded and the
+/// connection goes on. A frame of type 0x01 to 0x7F that it does not know
+/// ends the connection. A peer sends a frame of the first class only on a
+/// connection whose version is 2 or more.
+pub const FIRST_SKIPPABLE: u8 = 0x80;
+
+/// Whether a frame of type `kind` may be skipped by a receiver that does not
+/// know it.
+pub fn is_skippable(kind: u8) -> bool {
+    kind >= FIRST_SKIPPABLE
+}
 
 /// The largest detail text of a `GOAWAY`, in bytes.
 pub const MAX_GOAWAY_DETAIL: usize = 1024;
 
 /// The default limit on the length of an ordinary frame: 1 MiB of payload
-/// and 64 bytes for what surrounds it.
-pub const DEFAULT_MAX_FRAME: usize = (1 << 20) + 64;
+/// and 16 KiB for what surrounds it, which holds the largest message the
+/// gateway's default limits take.
+pub const DEFAULT_MAX_FRAME: usize = (1 << 20) + (16 << 10);
 
-/// The default limit on the length of a frame that may carry a blob: 16 MiB
-/// of content, the longest credential a frame can carry and 64 bytes for
-/// what surrounds them.
-pub const DEFAULT_MAX_BLOB_FRAME: usize = (16 << 20) + MAX_BLOB_CREDENTIAL + 64;
+/// The default limit on the length of a frame that may carry a blob: 64 MiB
+/// of content, the gateway's default for a blob, the longest credential a
+/// frame can carry and 64 bytes for what surrounds them.
+pub const DEFAULT_MAX_BLOB_FRAME: usize = (64 << 20) + MAX_BLOB_CREDENTIAL + 64;
+
+/// The largest `OUTBOUND` frame a client of zero-rs 0.2 takes with its
+/// default settings. A server sends a client that sent no hello no longer
+/// one.
+pub const LEGACY_MAX_OUTBOUND: usize = (16 << 20) + MAX_BLOB_CREDENTIAL + 64;
+
+/// How many times its limit a `MESSAGE` or a `STORE_BLOB` may be and still
+/// be refused alone, by a decoder that takes such frames: see
+/// [`FrameDecoder`].
+pub const OVERSIZE_FACTOR: usize = 4;
+
+/// How many bytes of the head of a frame that is too large a decoder keeps:
+/// enough for the request id of a message or of a blob to store.
+const OVERSIZE_HEAD: usize = 12;
 
 /// The length of a `LOAD_BLOB` frame without its credential: the type byte, a
 /// request id, a hash, a length and the length of the credential.
@@ -189,6 +261,10 @@ fn limit_for(direction: Direction, limits: &FrameLimits, kind: u8) -> Option<usi
         (Direction::ToClient, PONG) => 1 + MAX_PING,
         (Direction::ToClient, GOAWAY) => 2 + MAX_GOAWAY_DETAIL,
         (Direction::ToClient, OUTBOUND_BATCH) => limits.max_batch_frame,
+        (Direction::ToClient, HELLO) => 1 + MAX_HELLO,
+        // A frame of a type this side does not know, which it may skip, is
+        // held to the limit of an ordinary frame.
+        (_, kind) if is_skippable(kind) => limits.max_frame,
         _ => return None,
     })
 }
@@ -255,6 +331,233 @@ pub struct Frame {
     pub body: Bytes,
 }
 
+/// A client's hello: the body of the first `PING` after the preface, when
+/// it is one.
+///
+/// A server of version 2 or more answers it with its own hello, a
+/// [`HELLO`] frame. A server of version 1 answers it with a `PONG`, as it
+/// answers any ping, and the client takes that to mean version 1 and no
+/// capabilities.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ClientHello {
+    /// The version the client speaks, 1 or more.
+    pub version: u8,
+    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`], and
+    /// bits a later version defines, which a server ignores.
+    pub capabilities: u32,
+    /// The largest frame it takes, as a frame's length field.
+    pub max_frame: u32,
+}
+
+impl ClientHello {
+    /// The body of the `PING` that carries the hello.
+    pub fn encode(&self) -> [u8; CLIENT_HELLO_LEN] {
+        let mut body = [0u8; CLIENT_HELLO_LEN];
+        body[..4].copy_from_slice(&HELLO_MAGIC);
+        body[4] = self.version;
+        body[5..9].copy_from_slice(&self.capabilities.to_le_bytes());
+        body[9..13].copy_from_slice(&self.max_frame.to_le_bytes());
+        body
+    }
+
+    /// Reads a client's hello from the body of a `PING`, or returns `None`
+    /// if the body is not one: shorter than [`CLIENT_HELLO_LEN`], without
+    /// [`HELLO_MAGIC`], or naming version 0. Bytes after the hello are
+    /// ignored, for a later version to use.
+    pub fn parse(body: &[u8]) -> Option<ClientHello> {
+        if body.len() < CLIENT_HELLO_LEN || body[..4] != HELLO_MAGIC || body[4] == 0 {
+            return None;
+        }
+        let u32_at =
+            |at: usize| u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+        Some(ClientHello {
+            version: body[4],
+            capabilities: u32_at(5),
+            max_frame: u32_at(9),
+        })
+    }
+}
+
+/// The ids of the fields of a server's hello.
+const FIELD_MAX_FRAME: u64 = 1;
+const FIELD_MAX_BLOB_FRAME: u64 = 2;
+const FIELD_MAX_BATCH_FRAME: u64 = 3;
+const FIELD_MAX_BATCH: u64 = 4;
+const FIELD_MAX_IN_FLIGHT: u64 = 5;
+const FIELD_MAX_SUBSCRIPTIONS: u64 = 6;
+
+/// A server's hello: the body of a [`HELLO`] frame.
+///
+/// Each limit is the server's setting of the same name, or `None` if the
+/// hello does not carry it. Field ids 1 to 6 carry them, in the order of
+/// the fields here, each as an unsigned LEB128 integer; id 7 is kept for the
+/// largest payload of a message.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ServerHello {
+    /// The version the server speaks, 2 or more.
+    pub version: u8,
+    /// The capabilities it has: [`CAP_BATCHES`], [`CAP_NOT_LEADER`], and
+    /// bits a later version defines, which a client ignores.
+    pub capabilities: u32,
+    /// The largest `MESSAGE` frame it takes.
+    pub max_frame: Option<u64>,
+    /// The largest `STORE_BLOB` frame it takes.
+    pub max_blob_frame: Option<u64>,
+    /// The largest `MESSAGE_BATCH` frame it takes.
+    pub max_batch_frame: Option<u64>,
+    /// The most messages a `MESSAGE_BATCH` may carry.
+    pub max_batch: Option<u64>,
+    /// The most requests that may wait for their answers at once.
+    pub max_in_flight: Option<u64>,
+    /// The most subscriptions the connection may have.
+    pub max_subscriptions: Option<u64>,
+}
+
+impl ServerHello {
+    /// The hello of a server that speaks this crate's version and has its
+    /// capabilities, announcing no limits.
+    pub fn new() -> ServerHello {
+        ServerHello {
+            version: crate::VERSION,
+            capabilities: CAPABILITIES,
+            max_frame: None,
+            max_blob_frame: None,
+            max_batch_frame: None,
+            max_batch: None,
+            max_in_flight: None,
+            max_subscriptions: None,
+        }
+    }
+
+    fn fields(&self) -> [(u64, Option<u64>); 6] {
+        [
+            (FIELD_MAX_FRAME, self.max_frame),
+            (FIELD_MAX_BLOB_FRAME, self.max_blob_frame),
+            (FIELD_MAX_BATCH_FRAME, self.max_batch_frame),
+            (FIELD_MAX_BATCH, self.max_batch),
+            (FIELD_MAX_IN_FLIGHT, self.max_in_flight),
+            (FIELD_MAX_SUBSCRIPTIONS, self.max_subscriptions),
+        ]
+    }
+
+    /// Reads a server's hello from the body of a [`HELLO`] frame. A field
+    /// whose id this version does not know is skipped; one that is cut
+    /// short, or a known field whose bytes are not one integer, is an
+    /// error.
+    pub fn parse(body: &[u8]) -> Result<ServerHello, FrameError> {
+        const NAME: &str = "HELLO";
+        if body.len() < 5 {
+            return Err(FrameError::bad_body(
+                NAME,
+                "shorter than a version and capabilities",
+            ));
+        }
+        if body[0] < 2 {
+            return Err(FrameError::bad_body(
+                NAME,
+                format!("version {} has no hello", body[0]),
+            ));
+        }
+        let mut hello = ServerHello {
+            version: body[0],
+            capabilities: u32::from_le_bytes([body[1], body[2], body[3], body[4]]),
+            ..ServerHello::new()
+        };
+        let mut at = 5;
+        while at < body.len() {
+            let cut = || FrameError::bad_body(NAME, "a field is cut short");
+            let (id, used) = get_var(&body[at..]).ok_or_else(cut)?;
+            at += used;
+            let (len, used) = get_var(&body[at..]).ok_or_else(cut)?;
+            at += used;
+            if len > (body.len() - at) as u64 {
+                return Err(cut());
+            }
+            let value = &body[at..at + len as usize];
+            at += len as usize;
+            let slot = match id {
+                FIELD_MAX_FRAME => &mut hello.max_frame,
+                FIELD_MAX_BLOB_FRAME => &mut hello.max_blob_frame,
+                FIELD_MAX_BATCH_FRAME => &mut hello.max_batch_frame,
+                FIELD_MAX_BATCH => &mut hello.max_batch,
+                FIELD_MAX_IN_FLIGHT => &mut hello.max_in_flight,
+                FIELD_MAX_SUBSCRIPTIONS => &mut hello.max_subscriptions,
+                // A field of a later version.
+                _ => continue,
+            };
+            match get_var(value) {
+                Some((v, used)) if used == value.len() => *slot = Some(v),
+                _ => {
+                    return Err(FrameError::bad_body(
+                        NAME,
+                        format!("field {id} is not one integer"),
+                    ));
+                }
+            }
+        }
+        Ok(hello)
+    }
+}
+
+impl Default for ServerHello {
+    fn default() -> ServerHello {
+        ServerHello::new()
+    }
+}
+
+/// Appends a [`HELLO`] frame that carries `hello` to `out`.
+pub fn put_server_hello(out: &mut Vec<u8>, hello: &ServerHello) -> Result<(), FrameError> {
+    let start = begin(out, HELLO);
+    out.push(hello.version);
+    out.extend_from_slice(&hello.capabilities.to_le_bytes());
+    for (id, value) in hello.fields() {
+        if let Some(value) = value {
+            // Every id is below 128 and every value takes at most 10 bytes,
+            // so each fits in one byte.
+            let len = (u64::BITS - value.leading_zeros()).div_ceil(7).max(1);
+            out.push(id as u8);
+            out.push(len as u8);
+            put_var(out, value);
+        }
+    }
+    end(out, start, 1 + MAX_HELLO)
+}
+
+/// What a decoder that takes frames that are too large returns: see
+/// [`FrameDecoder::taking_oversize`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    /// A frame, as [`FrameDecoder::decode`] returns it.
+    Frame(Frame),
+    /// A `MESSAGE` or a `STORE_BLOB` longer than its limit, which was
+    /// discarded as it arrived.
+    Oversize {
+        /// Its type.
+        kind: u8,
+        /// Its length.
+        len: usize,
+        /// The limit it is over.
+        max: usize,
+        /// The first bytes of its body, up to 12.
+        head: Bytes,
+    },
+}
+
+/// A frame the decoder discards as it arrives.
+#[derive(Copy, Clone, Debug)]
+struct Skip {
+    /// How many bytes of its body are still to come.
+    left: usize,
+    /// Its length.
+    len: usize,
+    /// The limit it is over, if it is too large; `None` for a frame of a
+    /// type that may be skipped.
+    over: Option<usize>,
+    /// The first bytes of its body, of a frame that is too large.
+    head: [u8; OVERSIZE_HEAD],
+    head_len: usize,
+}
+
 /// Turns a stream of bytes into frames.
 ///
 /// The bytes may arrive in pieces of any size. The decoder holds at most one
@@ -262,18 +565,28 @@ pub struct Frame {
 /// before it keeps any of the body, and sets memory aside only as the body
 /// arrives, so a peer cannot make it hold more than it has actually sent.
 ///
+/// A frame of a type the decoder does not know, of the class a receiver may
+/// skip ([`is_skippable`]), and no longer than `max_frame`, is discarded as
+/// it arrives and returned with an empty body. A frame of a type it does not
+/// know of the other class is an error.
+///
 /// After an error the decoder is finished: every later call returns the same
 /// error.
 #[derive(Debug)]
 pub struct FrameDecoder {
     direction: Direction,
     limits: FrameLimits,
+    /// Whether a `MESSAGE` or `STORE_BLOB` that is too large is discarded
+    /// rather than an error.
+    oversize: bool,
     header: [u8; HEADER_LEN],
     /// How many header bytes have been gathered.
     have: usize,
     /// The body length of the frame being gathered, once its header is whole.
     need: usize,
     body: Vec<u8>,
+    /// The frame being discarded, once its header is whole.
+    skip: Option<Skip>,
     failed: Option<FrameError>,
 }
 
@@ -283,12 +596,24 @@ impl FrameDecoder {
         FrameDecoder {
             direction,
             limits,
+            oversize: false,
             header: [0; HEADER_LEN],
             have: 0,
             need: 0,
             body: Vec::new(),
+            skip: None,
             failed: None,
         }
+    }
+
+    /// The same decoder, except that a `MESSAGE` or a `STORE_BLOB` longer
+    /// than its limit, but no longer than [`OVERSIZE_FACTOR`] times it, is
+    /// discarded as it arrives and returned as [`Item::Oversize`] by
+    /// [`decode_item`](Self::decode_item), so that the request can be
+    /// refused alone.
+    pub(crate) fn taking_oversize(mut self) -> FrameDecoder {
+        self.oversize = true;
+        self
     }
 
     /// Takes bytes from the front of `input` and returns the next frame, if
@@ -298,6 +623,22 @@ impl FrameDecoder {
     /// to get the frames behind it. When `None` is returned, all of `input`
     /// has been taken and more bytes are needed.
     pub fn decode(&mut self, input: &mut &[u8]) -> Result<Option<Frame>, FrameError> {
+        match self.decode_item(input)? {
+            None => Ok(None),
+            Some(Item::Frame(frame)) => Ok(Some(frame)),
+            // Only a decoder that takes frames that are too large returns
+            // one, and it is read with `decode_item`.
+            Some(Item::Oversize { kind, len, max, .. }) => {
+                let error = FrameError::TooLarge { kind, len, max };
+                self.failed = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// As [`decode`](Self::decode), and returns a frame that is too large
+    /// as an [`Item::Oversize`] if the decoder takes such frames.
+    pub(crate) fn decode_item(&mut self, input: &mut &[u8]) -> Result<Option<Item>, FrameError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
@@ -306,11 +647,53 @@ impl FrameDecoder {
             self.failed = Some(error.clone());
             self.have = 0;
             self.body = Vec::new();
+            self.skip = None;
         }
         result
     }
 
-    fn step(&mut self, input: &mut &[u8]) -> Result<Option<Frame>, FrameError> {
+    /// Whether a frame of `kind` with length `len`, over its limit `max`, is
+    /// discarded rather than an error.
+    fn takes_oversize(&self, kind: u8, len: usize, max: usize) -> bool {
+        self.oversize
+            && self.direction == Direction::ToServer
+            && matches!(kind, MESSAGE | STORE_BLOB)
+            && len <= max.saturating_mul(OVERSIZE_FACTOR)
+    }
+
+    /// Discards what has arrived of the frame being skipped, and returns it
+    /// once it has all arrived.
+    fn discard(&mut self, input: &mut &[u8]) -> Option<Item> {
+        let skip = self.skip.as_mut()?;
+        let take = skip.left.min(input.len());
+        if skip.over.is_some() {
+            let keep = (OVERSIZE_HEAD - skip.head_len).min(take);
+            skip.head[skip.head_len..skip.head_len + keep].copy_from_slice(&input[..keep]);
+            skip.head_len += keep;
+        }
+        skip.left -= take;
+        *input = &input[take..];
+        if skip.left > 0 {
+            return None;
+        }
+        let skip = self.skip.take()?;
+        self.have = 0;
+        let kind = self.header[4];
+        Some(match skip.over {
+            None => Item::Frame(Frame {
+                kind,
+                body: Bytes::new(),
+            }),
+            Some(max) => Item::Oversize {
+                kind,
+                len: skip.len,
+                max,
+                head: Bytes::copy_from_slice(&skip.head[..skip.head_len]),
+            },
+        })
+    }
+
+    fn step(&mut self, input: &mut &[u8]) -> Result<Option<Item>, FrameError> {
         if self.have < HEADER_LEN {
             let take = (HEADER_LEN - self.have).min(input.len());
             self.header[self.have..self.have + take].copy_from_slice(&input[..take]);
@@ -329,20 +712,35 @@ impl FrameDecoder {
             }
             let max = limit_for(self.direction, &self.limits, kind)
                 .ok_or(FrameError::UnknownType(kind))?;
-            if len > max {
+            if len > max && !self.takes_oversize(kind, len, max) {
                 return Err(FrameError::TooLarge { kind, len, max });
             }
-            self.need = len - 1;
-            if input.len() >= self.need {
-                // The whole body is here: copy it once, straight into the
-                // frame.
-                let body = Bytes::copy_from_slice(&input[..self.need]);
-                *input = &input[self.need..];
-                self.have = 0;
-                return Ok(Some(Frame { kind, body }));
+            if len > max || is_skippable(kind) {
+                // Discarded as it arrives: a frame that is too large, or of
+                // a type this side does not know.
+                self.skip = Some(Skip {
+                    left: len - 1,
+                    len,
+                    over: (len > max).then_some(max),
+                    head: [0; OVERSIZE_HEAD],
+                    head_len: 0,
+                });
+            } else {
+                self.need = len - 1;
+                if input.len() >= self.need {
+                    // The whole body is here: copy it once, straight into
+                    // the frame.
+                    let body = Bytes::copy_from_slice(&input[..self.need]);
+                    *input = &input[self.need..];
+                    self.have = 0;
+                    return Ok(Some(Item::Frame(Frame { kind, body })));
+                }
+                let reserve = self.need.min(input.len().max(MIN_BODY_RESERVE));
+                self.body = Vec::with_capacity(reserve);
             }
-            let reserve = self.need.min(input.len().max(MIN_BODY_RESERVE));
-            self.body = Vec::with_capacity(reserve);
+        }
+        if self.skip.is_some() {
+            return Ok(self.discard(input));
         }
         let take = (self.need - self.body.len()).min(input.len());
         if self.body.capacity() - self.body.len() < take {
@@ -361,10 +759,10 @@ impl FrameDecoder {
             return Ok(None);
         }
         self.have = 0;
-        Ok(Some(Frame {
+        Ok(Some(Item::Frame(Frame {
             kind: self.header[4],
             body: Bytes::from(std::mem::take(&mut self.body)),
-        }))
+        })))
     }
 
     /// Whether part of a frame has arrived and the rest has not. If the
@@ -375,7 +773,7 @@ impl FrameDecoder {
 
     /// How many bytes of an unfinished frame the decoder holds.
     pub fn buffered(&self) -> usize {
-        self.have + self.body.len()
+        self.have + self.body.len() + self.skip.map_or(0, |skip| skip.head_len)
     }
 }
 
@@ -494,28 +892,16 @@ impl ClientFrame {
                 Ok(ClientFrame::Ping(body))
             }
             MESSAGE_BATCH => {
-                const NAME: &str = "MESSAGE_BATCH";
-                if body.len() < 4 {
-                    return Err(FrameError::bad_body(
-                        NAME,
-                        "shorter than a count and a credential length",
-                    ));
-                }
-                let count = batch_count(NAME, u16_at(&body, 0), limits)?;
-                let from = 4 + u16_at(&body, 2);
-                if body.len() < from {
-                    return Err(FrameError::bad_body(NAME, "shorter than its credential"));
-                }
-                let max = limits.max_frame.saturating_sub(1);
-                let entries = Entries::check(NAME, body.clone(), from, count, max)?;
-                let mut messages = Vec::with_capacity(count);
+                let (credential, entries) = message_batch(body, limits)?;
+                let mut messages = Vec::with_capacity(entries.left);
                 for (i, entry) in entries.enumerate() {
-                    let message = codec::decode_message(&entry)
-                        .map_err(|e| FrameError::bad_body(NAME, format!("message {i}: {}", e.0)))?;
+                    let message = codec::decode_message(&entry).map_err(|e| {
+                        FrameError::bad_body("MESSAGE_BATCH", format!("message {i}: {}", e.0))
+                    })?;
                     messages.push(message);
                 }
                 Ok(ClientFrame::MessageBatch {
-                    credential: body.slice(4..from),
+                    credential,
                     messages,
                 })
             }
@@ -524,8 +910,106 @@ impl ClientFrame {
     }
 }
 
+/// Checks the layout of the body of a `MESSAGE_BATCH` against `limits`, and
+/// returns its shared credential and its entries.
+fn message_batch(body: Bytes, limits: &FrameLimits) -> Result<(Bytes, Entries), FrameError> {
+    const NAME: &str = "MESSAGE_BATCH";
+    if body.len() < 4 {
+        return Err(FrameError::bad_body(
+            NAME,
+            "shorter than a count and a credential length",
+        ));
+    }
+    let count = batch_count(NAME, u16_at(&body, 0), limits)?;
+    let from = 4 + u16_at(&body, 2);
+    if body.len() < from {
+        return Err(FrameError::bad_body(NAME, "shorter than its credential"));
+    }
+    let max = limits.max_frame.saturating_sub(1);
+    let credential = body.slice(4..from);
+    let entries = Entries::check(NAME, body, from, count, max)?;
+    Ok((credential, entries))
+}
+
+/// A message as the server takes it: decoded, or, if it is of a kind or
+/// carries a flag this version does not know, the request id to refuse.
+pub(crate) type Taken = Result<Message, RequestId>;
+
+/// A frame from a client as the server takes it.
+///
+/// It is read as [`ClientFrame::parse_with`] reads it, but a message of a
+/// kind or with a flag that must be understood, that this version does not
+/// know, is refused alone rather than ending the connection, alone or in a
+/// batch (D257 holds for everything else). A body that cannot be read at
+/// all still ends it.
+pub(crate) enum Received {
+    /// A frame other than a message or a batch.
+    Frame(ClientFrame),
+    /// A `MESSAGE`.
+    Message(Taken),
+    /// A `MESSAGE_BATCH`: its shared credential and its messages, in order.
+    Batch {
+        credential: Bytes,
+        messages: Vec<Taken>,
+    },
+}
+
+/// Reads a frame from a client as the server takes it: see [`Received`].
+pub(crate) fn receive(frame: Frame, limits: &FrameLimits) -> Result<Received, FrameError> {
+    // `entry` names the entry of a batch, as the error of `parse_with` does.
+    let take = |name: &'static str, entry: Option<usize>, body: &Bytes| match codec::decode_message(
+        body,
+    ) {
+        Ok(message) => Ok(Ok(message)),
+        Err(error) => match codec::refusable_request(body) {
+            Some(request) => Ok(Err(request)),
+            None => Err(FrameError::bad_body(
+                name,
+                match entry {
+                    Some(i) => format!("message {i}: {}", error.0),
+                    None => error.0,
+                },
+            )),
+        },
+    };
+    match frame.kind {
+        MESSAGE => take("MESSAGE", None, &frame.body).map(Received::Message),
+        MESSAGE_BATCH => {
+            let (credential, entries) = message_batch(frame.body, limits)?;
+            let mut messages = Vec::with_capacity(entries.left);
+            for (i, entry) in entries.enumerate() {
+                messages.push(take("MESSAGE_BATCH", Some(i), &entry)?);
+            }
+            Ok(Received::Batch {
+                credential,
+                messages,
+            })
+        }
+        _ => ClientFrame::parse_with(frame, limits).map(Received::Frame),
+    }
+}
+
+/// Decodes the body of an `OUTBOUND`, or an entry of an `OUTBOUND_BATCH`
+/// (`frame` names which). A reply of a tag this version does not know is
+/// read as a refusal with the code `Unknown` for its request: the server
+/// did something with the request, and what is not known.
+pub(crate) fn read_outbound(body: &Bytes, frame: &'static str) -> Result<Outbound, FrameError> {
+    codec::decode_outbound(body).or_else(|error| match codec::unknown_outbound(body) {
+        Some((tag, request)) => {
+            let detail = format!(
+                "the server answered with a reply of kind {tag}, which this client cannot read: the outcome is unknown"
+            );
+            Ok(Outbound {
+                request,
+                reply: Reply::Refused(Refusal::new(RefusalCode::Unknown, detail)),
+            })
+        }
+        None => Err(FrameError::bad_body(frame, error.0)),
+    })
+}
+
 /// Checks the count of a batch frame named `name` against `limits`.
-fn batch_count(
+pub(crate) fn batch_count(
     name: &'static str,
     count: usize,
     limits: &FrameLimits,
@@ -627,7 +1111,8 @@ impl Iterator for Entries {
 /// [`OutboundBatch::parse`] checks the frame's layout, its count and the
 /// length of every entry, and each entry is decoded as it is taken. An entry
 /// that does not decode is a protocol error, as an `OUTBOUND` that does not
-/// is.
+/// is, except an entry of a tag this version does not know, which is read
+/// as a refusal with the code `Unknown` for its request.
 #[derive(Clone, Debug)]
 pub struct OutboundBatch {
     entries: Entries,
@@ -669,9 +1154,7 @@ impl Iterator for OutboundBatch {
 
     fn next(&mut self) -> Option<Self::Item> {
         let entry = self.entries.next()?;
-        Some(
-            codec::decode_outbound(&entry).map_err(|e| FrameError::bad_body("OUTBOUND_BATCH", e.0)),
-        )
+        Some(read_outbound(&entry, "OUTBOUND_BATCH"))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1778,7 +2261,8 @@ mod tests {
         codec::encode_outbound(&good, &mut first);
         let mut body = vec![2, 0, first.len() as u8];
         body.extend_from_slice(&first);
-        body.extend_from_slice(&[2, 99, 1]);
+        // A tag with nothing after it.
+        body.extend_from_slice(&[1, first[0]]);
         let frame = Frame {
             kind: OUTBOUND_BATCH,
             body: Bytes::from(body),

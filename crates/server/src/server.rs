@@ -152,6 +152,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// Binds every listener and starts the edge threads.
     pub fn start(mut self) -> Result<Server, ServerError> {
         let mut config = self.config.clone();
+        config.check_limits()?;
         let profile = config.edge_profile(self.runtime.config(), zr_io::thread::can_pin())?;
         if profile == zr_runtime::Profile::Latency {
             config.edge_room(

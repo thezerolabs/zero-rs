@@ -34,7 +34,7 @@ use zr_runtime::{GroupConfig, LinkConfig, ReplicaConfig, Runtime, TcpLinks};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 use zr_wire::PREFACE;
-use zr_wire::frame::{self, ClientFrame, Direction, FrameDecoder};
+use zr_wire::frame::{self, ClientFrame, ClientHello, Direction, FrameDecoder, ServerHello};
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -866,11 +866,15 @@ impl Peer {
         }
         assert_eq!(peer.buf[..PREFACE.len()], PREFACE);
         peer.at = PREFACE.len();
-        // Then it says that it reads every refusal code this version sends.
-        assert_eq!(
-            peer.frame(),
-            ClientFrame::Ping(Bytes::from_static(frame::HELLO))
-        );
+        // Then it says hello, and waits for the server's.
+        let ClientFrame::Ping(body) = peer.frame() else {
+            panic!("the client's hello comes first");
+        };
+        let hello = ClientHello::parse(&body).expect("the client's hello");
+        assert_eq!(hello.version, zr_wire::VERSION);
+        let mut out = Vec::new();
+        frame::put_server_hello(&mut out, &ServerHello::new()).unwrap();
+        peer.send(&out);
         peer
     }
 

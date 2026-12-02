@@ -12,6 +12,7 @@
 //!   u128 idempotency key                 (if flag bit 0)
 //!   u32  partition, u64 position         (if flag bit 1)
 //!   var+bytes  name, key, credential, payload
+//!   what flag bits 4 to 7 bring          (to the end)
 //!
 //! outbound:
 //!   u8   tag
@@ -40,6 +41,14 @@
 //! A decoder of zero-rs 0.2 fails on a refusal code it does not know, so
 //! code 13 goes only to a client that has said it reads it, and any other
 //! is sent what [`for_older_client`] makes of it (D360).
+//!
+//! A message's flag bits are of two classes. Bits 0 to 3 must be
+//! understood: a message with one this version does not know, like a
+//! message of a kind it does not know, is not decoded, and
+//! [`refusable_request`] gives the request id to refuse it under. Bits 4 to
+//! 7 may be skipped: the fields they bring come after the payload, and a
+//! decoder that does not know them skips everything there. Bytes after the
+//! payload are allowed only when one of those bits is set.
 
 use bytes::Bytes;
 use zr_core::record::{get_var, put_var};
@@ -49,6 +58,64 @@ use crate::message::{Kind, Message, Outbound, Reply};
 
 const HAS_IDEM: u8 = 1;
 const HAS_AFTER: u8 = 2;
+
+/// The flag bits that must be understood.
+const CRITICAL_FLAGS: u8 = 0x0f;
+
+/// The flag bits that may be skipped, with what they bring.
+const SKIPPABLE_FLAGS: u8 = 0xf0;
+
+/// The highest outbound tag this version reads.
+const LAST_TAG: u8 = 11;
+
+/// How many bytes `n` takes as an unsigned LEB128 integer.
+fn var_len(n: usize) -> usize {
+    let bits = usize::BITS - n.leading_zeros();
+    (bits as usize).div_ceil(7).max(1)
+}
+
+/// The length of the longest encoding of a message whose name, key,
+/// credential and payload are no longer than these: its kind and flags,
+/// the longest request id, an idempotency key and an "after" position, and
+/// each of the four with its length. It is what a frame that carries any
+/// message within such limits must hold.
+pub fn max_message_len(name: usize, key: usize, credential: usize, payload: usize) -> usize {
+    let fields = [name, key, credential, payload]
+        .into_iter()
+        .map(|n| var_len(n).saturating_add(n))
+        .fold(0usize, usize::saturating_add);
+    // Kind and flags, a request id of ten bytes, a key, a position.
+    (2 + 10 + 16 + 12usize).saturating_add(fields)
+}
+
+/// The request id of a message that is not decoded because its kind, or a
+/// flag bit of the class that must be understood, is one this version does
+/// not know: the request a server refuses, alone, rather than end the
+/// connection. `None` if the message is of a kind and flags this version
+/// knows, whatever else is wrong with it, or if its request id cannot be
+/// read.
+pub fn refusable_request(src: &[u8]) -> Option<u64> {
+    let [kind, flags, rest @ ..] = src else {
+        return None;
+    };
+    let known_flags = flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) == 0;
+    if Kind::from_u8(*kind).is_some() && known_flags {
+        return None;
+    }
+    get_var(rest).map(|(request, _)| request)
+}
+
+/// The tag and the request id of an outbound whose tag this version does
+/// not know, or `None` if it knows the tag or cannot read the request id.
+pub fn unknown_outbound(src: &[u8]) -> Option<(u8, u64)> {
+    let [tag, rest @ ..] = src else {
+        return None;
+    };
+    if (1..=LAST_TAG).contains(tag) {
+        return None;
+    }
+    get_var(rest).map(|(request, _)| (*tag, request))
+}
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     put_var(out, b.len() as u64);
@@ -242,7 +309,7 @@ pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
     let mut r = Reader { src, at: 0 };
     let kind = Kind::from_u8(r.u8()?).ok_or_else(|| CodecError::new("unknown message kind"))?;
     let flags = r.u8()?;
-    if flags & !(HAS_IDEM | HAS_AFTER) != 0 {
+    if flags & CRITICAL_FLAGS & !(HAS_IDEM | HAS_AFTER) != 0 {
         return Err(CodecError::new("unknown message flags"));
     }
     let request = r.var()?;
@@ -263,7 +330,11 @@ pub fn decode_message(src: &Bytes) -> Result<Message, CodecError> {
     let key = r.bytes()?;
     let credential = r.bytes()?;
     let payload = r.bytes()?;
-    r.end()?;
+    // What a flag of a later version brings follows the payload, and is
+    // skipped with it.
+    if flags & SKIPPABLE_FLAGS == 0 {
+        r.end()?;
+    }
     Ok(Message {
         kind,
         request,
@@ -590,5 +661,111 @@ mod tests {
         // Code 0 is never a code.
         let buf = vec![9, 3, 0, 7, 0, 0, 0, 0];
         assert!(decode_outbound(&Bytes::from(buf)).is_err());
+    }
+
+    #[test]
+    fn a_flag_of_the_class_that_may_be_skipped_is_skipped_with_what_it_brings() {
+        for message in sample_messages() {
+            let mut buf = Vec::new();
+            encode_message(&message, &mut buf);
+            for flag in [0x10u8, 0x20, 0x40, 0x80, 0xf0] {
+                let mut later = buf.clone();
+                later[1] |= flag;
+                assert_eq!(
+                    decode_message(&Bytes::from(later.clone())).unwrap(),
+                    message
+                );
+                later.extend_from_slice(b"a field of a later version");
+                assert_eq!(
+                    decode_message(&Bytes::from(later.clone())).unwrap(),
+                    message
+                );
+                assert_eq!(refusable_request(&later), None);
+                // What comes before the payload is still read in full.
+                later.truncate(buf.len() - 1);
+                assert!(decode_message(&Bytes::from(later)).is_err());
+            }
+            // Without one, nothing may follow the payload.
+            let mut trailing = buf.clone();
+            trailing.push(0);
+            assert!(decode_message(&Bytes::from(trailing)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_message_of_a_kind_or_a_flag_this_version_does_not_know_gives_its_request_id() {
+        for message in sample_messages() {
+            let mut buf = Vec::new();
+            encode_message(&message, &mut buf);
+            assert_eq!(refusable_request(&buf), None, "{message:?}");
+            for flag in [0x04u8, 0x08, 0x0c] {
+                let mut critical = buf.clone();
+                critical[1] |= flag;
+                assert!(decode_message(&Bytes::from(critical.clone())).is_err());
+                assert_eq!(refusable_request(&critical), Some(message.request));
+            }
+            for kind in [0u8, 6, 9, 0x80, 0xff] {
+                let mut unknown = buf.clone();
+                unknown[0] = kind;
+                assert!(decode_message(&Bytes::from(unknown.clone())).is_err());
+                assert_eq!(refusable_request(&unknown), Some(message.request));
+                // Its request id has to be readable.
+                let cut = &unknown[..2];
+                assert_eq!(refusable_request(cut), None);
+            }
+        }
+        assert_eq!(refusable_request(&[]), None);
+        assert_eq!(refusable_request(&[9]), None);
+        assert_eq!(refusable_request(&[9, 0, 0x80]), None);
+        // A message of a known kind and flags that is broken in some other
+        // way is not refusable: it breaks the protocol.
+        assert_eq!(refusable_request(&[1, 0, 5]), None);
+    }
+
+    #[test]
+    fn an_outbound_of_a_tag_this_version_does_not_know_gives_its_request_id() {
+        for out in sample_outbounds() {
+            let mut buf = Vec::new();
+            encode_outbound(&out, &mut buf);
+            assert_eq!(unknown_outbound(&buf), None, "{out:?}");
+        }
+        assert_eq!(unknown_outbound(&[0, 7]), Some((0, 7)));
+        assert_eq!(unknown_outbound(&[12, 0x81, 1, 9, 9]), Some((12, 129)));
+        assert_eq!(unknown_outbound(&[255, 3]), Some((255, 3)));
+        assert_eq!(unknown_outbound(&[12]), None);
+        assert_eq!(unknown_outbound(&[12, 0x80]), None);
+        assert_eq!(unknown_outbound(&[]), None);
+    }
+
+    #[test]
+    fn the_longest_message_within_limits_is_as_long_as_said() {
+        for (name, key, credential, payload) in [
+            (0, 0, 0, 0),
+            (1, 127, 128, 16_383),
+            (256, 1024, 8 * 1024, 1 << 20),
+            (300, 5, 70_000, (1 << 21) + 1),
+        ] {
+            let mut message = Message::command(
+                u64::MAX,
+                "n".repeat(name),
+                vec![b'k'; key],
+                vec![b'p'; payload],
+            )
+            .with_idem(IdemKey(u128::MAX))
+            .with_credential(vec![b'c'; credential]);
+            message.after = Some(pos(u32::MAX, u64::MAX));
+            let mut buf = Vec::new();
+            encode_message(&message, &mut buf);
+            assert_eq!(
+                buf.len(),
+                max_message_len(name, key, credential, payload),
+                "{name} {key} {credential} {payload}"
+            );
+        }
+        assert_eq!(
+            max_message_len(usize::MAX, 1, 1, 1),
+            usize::MAX,
+            "it saturates"
+        );
     }
 }

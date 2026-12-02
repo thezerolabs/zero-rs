@@ -10,20 +10,30 @@ use std::fmt;
 
 use bytes::Bytes;
 use zr_core::{BlobRef, RefusalCode};
-use zr_gateway::{Kind, Message, Outbound, RequestId, codec};
+use zr_gateway::{Kind, Message, Outbound, RequestId};
 
 use crate::PREFACE;
-use crate::frame::{self, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch};
+use crate::frame::{
+    self, ClientHello, Direction, Frame, FrameDecoder, FrameError, FrameLimits, OutboundBatch,
+    ServerHello,
+};
 
 /// How much room the output buffer keeps once it has been emptied.
 const KEEP_OUTPUT: usize = 64 * 1024;
+
+/// The largest `MESSAGE` frame a server of zero-rs 0.2 takes with its
+/// default settings. A `STORE_BLOB` it takes is no longer than
+/// [`frame::LEGACY_MAX_OUTBOUND`], the same as its largest `OUTBOUND`.
+const VERSION_1_MAX_FRAME: usize = (1 << 20) + 64;
 
 /// Limits for the client side of a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
     /// The largest frames the server accepts, which this side also takes as
     /// the largest it accepts from the server. They should be the server's
-    /// own settings: a request over the server's limit ends the connection.
+    /// own settings: a request over the server's limit is refused, or, if
+    /// it is far over, ends the connection. Once a server's hello has
+    /// announced its own limits, requests are held to the lower of the two.
     pub limits: FrameLimits,
     /// How many bytes may wait in the output buffer. Once that many are
     /// waiting, further requests are refused with
@@ -64,16 +74,25 @@ impl ClientEvent {
     ///
     /// An `OUTBOUND_BATCH` holds many events, and is an error here:
     /// [`OutboundBatch`] reads one, and [`ClientCodec::receive`] returns its
-    /// events one at a time.
+    /// events one at a time. So is a [`HELLO`](frame::HELLO), which
+    /// [`ServerHello`] reads, and a frame of a type that may be skipped.
+    ///
+    /// A reply of a tag this version does not know is read as a refusal with
+    /// the code `Unknown` for its request: what became of the request is
+    /// not known.
     pub fn parse(frame: Frame) -> Result<ClientEvent, FrameError> {
         match frame.kind {
             frame::OUTBOUND_BATCH => Err(FrameError::bad_body(
                 "OUTBOUND_BATCH",
                 "a batch carries many events: read it with OutboundBatch",
             )),
-            frame::OUTBOUND => codec::decode_outbound(&frame.body)
-                .map(ClientEvent::Outbound)
-                .map_err(|e| FrameError::bad_body("OUTBOUND", e.0)),
+            frame::HELLO => Err(FrameError::bad_body(
+                "HELLO",
+                "a hello is no event: read it with ServerHello",
+            )),
+            frame::OUTBOUND => {
+                frame::read_outbound(&frame.body, "OUTBOUND").map(ClientEvent::Outbound)
+            }
             frame::PONG => {
                 if frame.body.len() > frame::MAX_PING {
                     return Err(FrameError::bad_body(
@@ -197,14 +216,35 @@ impl std::error::Error for ClientError {}
 /// Once the connection is over, because the server said so, broke the
 /// protocol or ended the stream, no more requests are taken: every attempt
 /// returns the error that ended it.
+///
+/// # The hello
+///
+/// [`hello`](Self::hello) sends the client's hello, before anything else.
+/// The server's answer is taken by [`receive`](Self::receive) and returns no
+/// event: a server's hello gives the version the connection speaks, the
+/// capabilities in use and the server's limits, which requests are held to
+/// from then on; a server of version 1 echoes the hello as a pong, and the
+/// connection speaks version 1. A codec that sends no hello speaks version 1
+/// and behaves as it did before there was one.
 #[derive(Debug)]
 pub struct ClientCodec {
+    /// The limits of the configuration: what this side takes.
+    config_limits: FrameLimits,
+    /// The limits requests are held to: those of the configuration, and
+    /// the server's once it has announced them.
     limits: FrameLimits,
     max_output: usize,
     decoder: FrameDecoder,
     /// Output that has not been sent yet, from `sent` on.
     out: Vec<u8>,
     sent: usize,
+    /// Nothing but the preface has been queued, so a hello may still be.
+    fresh: bool,
+    hello: Hello,
+    /// The version the connection speaks.
+    version: u8,
+    /// The capabilities both sides named.
+    capabilities: u32,
     next_request: RequestId,
     credential: Bytes,
     /// What is left of the last `OUTBOUND_BATCH` the server sent.
@@ -213,21 +253,122 @@ pub struct ClientCodec {
     over: Option<ClientError>,
 }
 
+/// Where the codec's hello stands.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Hello {
+    /// None was sent.
+    Unsent,
+    /// One was sent, with this body, and has not been answered.
+    Sent([u8; frame::CLIENT_HELLO_LEN]),
+    /// The server answered: with its hello, or with an echo.
+    Answered(Option<ServerHello>),
+}
+
 impl ClientCodec {
     /// The client side of a new connection. The preface is already in the
     /// output buffer, ahead of anything else.
     pub fn new(config: ClientConfig) -> ClientCodec {
         ClientCodec {
+            config_limits: config.limits,
             limits: config.limits,
             max_output: config.max_output.max(1),
             decoder: FrameDecoder::new(Direction::ToClient, config.limits),
             out: PREFACE.to_vec(),
             sent: 0,
+            fresh: true,
+            hello: Hello::Unsent,
+            version: 1,
+            capabilities: 0,
             next_request: 1,
             credential: Bytes::new(),
             pending: None,
             over: None,
         }
+    }
+
+    /// The version of the protocol the connection speaks: the lower of
+    /// [`VERSION`](crate::VERSION) and the server's once the server has answered the
+    /// hello, and 1 before that or with no hello.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// The capabilities in use on the connection: those both sides named.
+    pub fn capabilities(&self) -> u32 {
+        self.capabilities
+    }
+
+    /// Whether a hello was sent and the server has not answered it yet.
+    pub fn awaiting_hello(&self) -> bool {
+        matches!(self.hello, Hello::Sent(_))
+    }
+
+    /// The server's hello, once it has answered the client's with one.
+    pub fn server_hello(&self) -> Option<&ServerHello> {
+        match &self.hello {
+            Hello::Answered(hello) => hello.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The limits requests are held to: those of the configuration, and,
+    /// once the server has announced its own, the lower of the two. A
+    /// server of version 1, which announces none, is sent no `MESSAGE`
+    /// longer than 1 MiB and 64 bytes and no `STORE_BLOB` longer than
+    /// [`frame::LEGACY_MAX_OUTBOUND`], what zero-rs 0.2 took by default.
+    pub fn limits(&self) -> &FrameLimits {
+        &self.limits
+    }
+
+    /// Whether a `MESSAGE_BATCH` may be sent: the server named batches, or
+    /// no hello was sent, in which case the caller knows the server.
+    fn sends_batches(&self) -> bool {
+        match self.hello {
+            Hello::Unsent => true,
+            Hello::Sent(_) => false,
+            Hello::Answered(_) => self.capabilities & frame::CAP_BATCHES != 0,
+        }
+    }
+
+    /// The capabilities this side names: it reads `NotLeader`, and takes
+    /// the batches a server gathers if its limits allow them.
+    fn own_capabilities(&self) -> u32 {
+        let limits = &self.config_limits;
+        let batches = limits.max_batch_frame >= frame::CAP_BATCHES_BYTES
+            && limits.max_batch.min(frame::MAX_BATCH) >= frame::CAP_BATCHES_ENTRIES;
+        frame::CAP_NOT_LEADER | if batches { frame::CAP_BATCHES } else { 0 }
+    }
+
+    /// Takes the server's answer to the hello: its own, or `None` for the
+    /// echo of a server of version 1.
+    fn answered(&mut self, hello: Option<ServerHello>) {
+        let lower = |ours: usize, theirs: Option<u64>| {
+            theirs.map_or(ours, |n| ours.min(usize::try_from(n).unwrap_or(usize::MAX)))
+        };
+        let config = self.config_limits;
+        match &hello {
+            Some(server) => {
+                self.version = server.version.min(crate::VERSION);
+                self.capabilities = server.capabilities & self.own_capabilities();
+                self.limits = FrameLimits {
+                    max_frame: lower(config.max_frame, server.max_frame),
+                    max_blob_frame: lower(config.max_blob_frame, server.max_blob_frame),
+                    max_batch_frame: lower(config.max_batch_frame, server.max_batch_frame),
+                    max_batch: lower(config.max_batch, server.max_batch),
+                };
+            }
+            // A server of version 1 announces nothing. It ends the connection
+            // on a frame over its limits, so requests are held to what
+            // zero-rs 0.2 took unless set lower.
+            None => {
+                self.limits = FrameLimits {
+                    max_frame: config.max_frame.min(VERSION_1_MAX_FRAME),
+                    max_blob_frame: config.max_blob_frame.min(frame::LEGACY_MAX_OUTBOUND),
+                    ..config
+                };
+            }
+        }
+        self.hello = Hello::Answered(hello);
     }
 
     /// Sets the credential that every message from now on carries, unless
@@ -253,6 +394,7 @@ impl ClientCodec {
         }
         frame::put_message(&mut self.out, &message, self.limits.max_frame)
             .map_err(ClientError::Request)?;
+        self.fresh = false;
         if !named {
             self.next_request = self.next_request.wrapping_add(1);
         }
@@ -276,6 +418,11 @@ impl ClientCodec {
     /// than the limits allow, a message too large for a `MESSAGE` frame, or
     /// more than a batch frame holds, nothing is queued and no request id is
     /// used up, though the messages may have been given ids.
+    ///
+    /// A server that does not take batches is sent the messages one frame
+    /// each, in order: one that answered the hello without naming
+    /// [`CAP_BATCHES`](frame::CAP_BATCHES), or any while the hello waits for
+    /// its answer. A codec that sent no hello sends a batch.
     pub fn request_batch(&mut self, messages: &mut [Message]) -> Result<(), ClientError> {
         self.ready()?;
         let mut next = self.next_request;
@@ -285,8 +432,30 @@ impl ClientCodec {
                 next = next.wrapping_add(1);
             }
         }
-        frame::put_message_batch(&mut self.out, &self.credential, messages, &self.limits)
-            .map_err(ClientError::Request)?;
+        if self.sends_batches() {
+            frame::put_message_batch(&mut self.out, &self.credential, messages, &self.limits)
+                .map_err(ClientError::Request)?;
+        } else {
+            frame::batch_count("MESSAGE_BATCH", messages.len(), &self.limits)
+                .map_err(ClientError::Request)?;
+            let start = self.out.len();
+            for message in messages.iter() {
+                let stamped;
+                let message = if message.credential.is_empty() && !self.credential.is_empty() {
+                    stamped = message.clone().with_credential(self.credential.clone());
+                    &stamped
+                } else {
+                    message
+                };
+                if let Err(error) =
+                    frame::put_message(&mut self.out, message, self.limits.max_frame)
+                {
+                    self.out.truncate(start);
+                    return Err(ClientError::Request(error));
+                }
+            }
+        }
+        self.fresh = false;
         self.next_request = next;
         Ok(())
     }
@@ -304,6 +473,7 @@ impl ClientCodec {
             self.limits.max_blob_frame,
         )
         .map_err(ClientError::Request)?;
+        self.fresh = false;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
     }
@@ -315,6 +485,7 @@ impl ClientCodec {
         let request = self.next_request;
         frame::put_load_blob(&mut self.out, request, &self.credential, blob)
             .map_err(ClientError::Request)?;
+        self.fresh = false;
         self.next_request = self.next_request.wrapping_add(1);
         Ok(request)
     }
@@ -323,15 +494,39 @@ impl ClientCodec {
     /// body, which may be at most [`MAX_PING`](frame::MAX_PING) bytes.
     pub fn ping(&mut self, body: &[u8]) -> Result<(), ClientError> {
         self.ready()?;
-        frame::put_ping(&mut self.out, body).map_err(ClientError::Request)
+        frame::put_ping(&mut self.out, body).map_err(ClientError::Request)?;
+        self.fresh = false;
+        Ok(())
     }
 
-    /// Queues the [`HELLO`](frame::HELLO) ping, which tells the server that
-    /// this client reads every refusal code this version sends. Sent first,
-    /// right after the preface, it reaches the server before any request.
-    /// Its pong is answered like any other and means nothing more.
+    /// Queues the client's hello ([`ClientHello`]): this crate's version,
+    /// its capabilities and the largest frame this side takes. It goes
+    /// first, right after the preface, so it is refused once anything else
+    /// has been queued.
+    ///
+    /// The server's answer is taken by [`receive`](Self::receive), which
+    /// returns no event for it. Until it comes,
+    /// [`awaiting_hello`](Self::awaiting_hello) is true and a batch is sent
+    /// as separate messages.
     pub fn hello(&mut self) -> Result<(), ClientError> {
-        self.ping(frame::HELLO)
+        self.ready()?;
+        if !self.fresh {
+            return Err(ClientError::Request(FrameError::bad_body(
+                "PING",
+                "a hello goes first, right after the preface",
+            )));
+        }
+        let max_frame = self.config_limits.max_outbound().min(u32::MAX as usize) as u32;
+        let body = ClientHello {
+            version: crate::VERSION,
+            capabilities: self.own_capabilities(),
+            max_frame,
+        }
+        .encode();
+        frame::put_ping(&mut self.out, &body).map_err(ClientError::Request)?;
+        self.fresh = false;
+        self.hello = Hello::Sent(body);
+        Ok(())
     }
 
     /// The bytes waiting to be sent, oldest first.
@@ -377,37 +572,60 @@ impl ClientCodec {
     /// nothing more is decoded, and later calls take their input, drop it
     /// and return `None`. After any other end, every call returns the error
     /// that ended the connection.
+    ///
+    /// The server's answer to the hello is taken and returns no event, and
+    /// so is a frame of a type that may be skipped: the call goes on to the
+    /// frames behind it.
     pub fn receive(&mut self, input: &mut &[u8]) -> Result<Option<ClientEvent>, ClientError> {
-        let event = match self.next_pending() {
-            Some(event) => event,
-            None => {
-                match &self.over {
-                    Some(ClientError::GoneAway { .. }) => {
-                        *input = &[];
-                        return Ok(None);
-                    }
-                    Some(error) => return Err(error.clone()),
-                    None => {}
+        let event = loop {
+            if let Some(event) = self.next_pending() {
+                break event;
+            }
+            match &self.over {
+                Some(ClientError::GoneAway { .. }) => {
+                    *input = &[];
+                    return Ok(None);
                 }
-                match self.decoder.decode(input) {
-                    Ok(Some(frame)) if frame.kind == frame::OUTBOUND_BATCH => {
-                        match OutboundBatch::parse(frame, &self.limits) {
-                            Ok(batch) => {
-                                self.pending = Some(batch);
-                                self.next_pending().unwrap_or_else(|| {
-                                    Err(FrameError::bad_body(
-                                        "OUTBOUND_BATCH",
-                                        "it carries nothing",
-                                    ))
-                                })
-                            }
-                            Err(error) => Err(error),
+                Some(error) => return Err(error.clone()),
+                None => {}
+            }
+            match self.decoder.decode(input) {
+                Ok(Some(frame)) if frame.kind == frame::OUTBOUND_BATCH => {
+                    match OutboundBatch::parse(frame, &self.config_limits) {
+                        Ok(batch) => {
+                            self.pending = Some(batch);
+                            break self.next_pending().unwrap_or_else(|| {
+                                Err(FrameError::bad_body("OUTBOUND_BATCH", "it carries nothing"))
+                            });
                         }
+                        Err(error) => break Err(error),
                     }
-                    Ok(Some(frame)) => ClientEvent::parse(frame),
-                    Ok(None) => return Ok(None),
-                    Err(error) => Err(error),
                 }
+                // Of a type this version does not know, and may skip.
+                Ok(Some(frame)) if frame::is_skippable(frame.kind) => {}
+                Ok(Some(frame)) if frame.kind == frame::HELLO => {
+                    if !self.awaiting_hello() {
+                        break Err(FrameError::bad_body(
+                            "HELLO",
+                            "the server sent a hello that answers none",
+                        ));
+                    }
+                    match ServerHello::parse(&frame.body) {
+                        Ok(hello) => self.answered(Some(hello)),
+                        Err(error) => break Err(error),
+                    }
+                }
+                // A server of version 1 echoes the hello as it echoes any
+                // ping.
+                Ok(Some(frame))
+                    if frame.kind == frame::PONG
+                        && matches!(self.hello, Hello::Sent(body) if frame.body[..] == body[..]) =>
+                {
+                    self.answered(None);
+                }
+                Ok(Some(frame)) => break ClientEvent::parse(frame),
+                Ok(None) => return Ok(None),
+                Err(error) => break Err(error),
             }
         };
         match event {
@@ -483,7 +701,7 @@ impl ClientCodec {
 mod tests {
     use super::*;
     use zr_core::{IdemKey, Lsn, Position, Refusal};
-    use zr_gateway::Reply;
+    use zr_gateway::{Reply, codec};
 
     use crate::frame::{ClientFrame, HEADER_LEN};
 
@@ -911,7 +1129,9 @@ mod tests {
             other => panic!("expected a bad body, got {other:?}"),
         };
         assert_eq!(bad(raw(frame::OUTBOUND, b"")).0, "OUTBOUND");
-        assert_eq!(bad(raw(frame::OUTBOUND, b"\x63\x01")).0, "OUTBOUND");
+        // A reply of a kind this version does not know is read as a
+        // refusal, but only once the request it answers can be read.
+        assert_eq!(bad(raw(frame::OUTBOUND, b"\x63")).0, "OUTBOUND");
         assert_eq!(
             bad(raw(frame::GOAWAY, b"")),
             ("GOAWAY", "no refusal code".to_string())
@@ -1181,12 +1401,13 @@ mod tests {
 
     #[test]
     fn a_batch_of_replies_that_does_not_decode_ends_the_connection() {
-        // Two entries: a good reply, then one that does not decode.
+        // Two entries: a good reply, then one that does not decode, a tag
+        // with nothing after it.
         let mut good = Vec::new();
         codec::encode_outbound(&outbound(1, accepted(b"a")), &mut good);
         let mut body = vec![2, 0, good.len() as u8];
         body.extend_from_slice(&good);
-        body.extend_from_slice(&[2, 0x63, 1]);
+        body.extend_from_slice(&[1, good[0]]);
         let mut bytes = ((body.len() + 1) as u32).to_le_bytes().to_vec();
         bytes.push(frame::OUTBOUND_BATCH);
         bytes.extend_from_slice(&body);

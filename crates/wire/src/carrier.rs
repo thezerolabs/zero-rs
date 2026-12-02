@@ -10,7 +10,10 @@ use zr_gateway::{
 
 use crate::PREFACE;
 use crate::config::WireConfig;
-use crate::frame::{self, ClientFrame, Direction, Frame, FrameDecoder, FrameError, FrameLimits};
+use crate::frame::{
+    self, ClientFrame, ClientHello, Direction, Frame, FrameDecoder, FrameError, FrameLimits, Item,
+    Received, ServerHello, Taken,
+};
 
 /// The code the carrier gives to [`Connection::close`] when it gives a
 /// connection up rather than ending it cleanly: after a bad preface, a
@@ -36,11 +39,11 @@ const KEEP_OUTPUT: usize = 1024;
 
 /// The most an `OUTBOUND_BATCH` the carrier gathers may be, as the value of
 /// its length field, unless the batch frame limit is lower.
-const BATCH_BYTES: usize = 64 * 1024;
+const BATCH_BYTES: usize = frame::CAP_BATCHES_BYTES;
 
 /// The most replies and pushes the carrier gathers in one `OUTBOUND_BATCH`,
 /// unless the limit on a batch's messages is lower.
-const BATCH_ENTRIES: usize = 4096;
+const BATCH_ENTRIES: usize = frame::CAP_BATCHES_ENTRIES;
 
 /// Why a connection is closed when the server's budget for what
 /// connections hold has no room for what it holds.
@@ -49,6 +52,12 @@ const SHORT_OF_MEMORY: &str = "the server is short of memory";
 /// Why a connection is closed when a frame of its client's arrives more
 /// slowly than the minimum rate allows.
 const TOO_SLOW: &[u8] = b"frame is arriving too slowly";
+
+/// The decoder of a connection's frames: one that refuses a request that is
+/// too large alone, up to a point.
+fn decoder(limits: FrameLimits) -> FrameDecoder {
+    FrameDecoder::new(Direction::ToServer, limits).taking_oversize()
+}
 
 /// How far along the connection is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -110,31 +119,59 @@ struct Sub {
 /// On a transport with many streams the protocol runs on stream 0, the first
 /// two-way stream the client opens, and every other stream is refused.
 ///
+/// # The hello
+///
+/// A client's hello ([`ClientHello`]), in the first frame after the
+/// preface, is answered with the server's ([`ServerHello`]): the version
+/// and capabilities of this crate and the limits of the connection. The
+/// connection then speaks the lower of the two versions, and a capability
+/// is in use when both named it. A client that sends no hello speaks
+/// version 1 and names no capabilities; it is sent nothing it cannot read
+/// ([`version`](WireCarrier::version)).
+///
+/// # What it does not know
+///
+/// A frame of a type of the class a receiver may skip is skipped. A message
+/// of a kind, or with a flag that must be understood, that this version
+/// does not know is refused with the code `BadMessage`, alone or in a
+/// batch, if its request id can be read. A `MESSAGE` or `STORE_BLOB` longer
+/// than its limit, up to [`frame::OVERSIZE_FACTOR`] times it, is discarded
+/// as it arrives and refused with the code `TooLarge`. Anything else that
+/// is not the protocol ends the connection with a `GOAWAY`.
+///
 /// # Batches
 ///
 /// The messages of a `MESSAGE_BATCH` are handed to the gateway one by one,
 /// with the batch's shared credential (see [`Dispatch::submit_shared`]), and
-/// each is answered on its own. Once a client has sent a batch, the carrier
-/// gathers what it has for the client into `OUTBOUND_BATCH` frames, of up to
-/// 64 KiB and 4096 replies and pushes. To give replies delivered one after
-/// another the chance to go together, a delivery to such a client does not
-/// send at once: [`Carrier::next_timeout`] asks to be driven straight away,
-/// and the drive sends. A client that has sent no batch is sent `OUTBOUND`
-/// frames as they come, as before batches existed.
+/// each is answered on its own. To a client that named
+/// [`frame::CAP_BATCHES`] in its hello, or that sent no hello and has sent a
+/// batch, the carrier gathers what it has into `OUTBOUND_BATCH` frames, of
+/// up to 64 KiB and 4096 replies and pushes. To give replies delivered one
+/// after another the chance to go together, a delivery to such a client
+/// does not send at once: [`Carrier::next_timeout`] asks to be driven
+/// straight away, and the drive sends. Any other client is sent `OUTBOUND`
+/// frames as they come.
 pub struct WireCarrier {
     config: WireConfig,
     limits: FrameLimits,
     max_in_flight: usize,
     max_pending: usize,
+    /// The largest `OUTBOUND` frame the client is sent, as its length field.
+    max_out: usize,
     /// The most an `OUTBOUND_BATCH` may be, as its length field, and how many
     /// replies and pushes it may hold.
     batch_bytes: usize,
     batch_entries: usize,
-    /// The client has sent a `MESSAGE_BATCH`, so it reads `OUTBOUND_BATCH`.
+    /// The client reads `OUTBOUND_BATCH`.
     batching: bool,
-    /// The client has sent the [`HELLO`](frame::HELLO) ping, so it reads
-    /// the refusal code `NotLeader` (D360).
+    /// The client reads the refusal code `NotLeader` (D360).
     reads_not_leader: bool,
+    /// The version the connection speaks.
+    version: u8,
+    /// The client sent a hello.
+    hello: bool,
+    /// No frame has arrived since the preface: the next may be a hello.
+    first_frame: bool,
     /// The frame that what is queued next may be gathered into.
     joinable: Option<Joinable>,
     phase: Phase,
@@ -189,16 +226,22 @@ impl WireCarrier {
             limits,
             max_in_flight: config.max_in_flight.max(1),
             max_pending: config.max_pending_output.max(1),
+            // A client that sends no hello may be one of zero-rs 0.2, which
+            // takes no longer frame with its default settings.
+            max_out: limits.max_outbound().min(frame::LEGACY_MAX_OUTBOUND),
             batch_bytes: BATCH_BYTES.min(limits.max_batch_frame),
             batch_entries: BATCH_ENTRIES.min(limits.max_batch),
             batching: false,
             reads_not_leader: false,
+            version: 1,
+            hello: false,
+            first_frame: true,
             joinable: None,
             config,
             phase: Phase::Preface,
             started: false,
             preface_have: 0,
-            decoder: FrameDecoder::new(Direction::ToServer, limits),
+            decoder: decoder(limits),
             readable: false,
             peer_end: false,
             kept: Vec::new(),
@@ -222,6 +265,13 @@ impl WireCarrier {
     /// How many requests are with the gateway and have not been answered.
     pub fn in_flight(&self) -> usize {
         self.in_flight
+    }
+
+    /// The version of the protocol the connection speaks: the lower of
+    /// [`VERSION`](crate::VERSION) and the client's, or 1 while the client has sent
+    /// no hello.
+    pub fn version(&self) -> u8 {
+        self.version
     }
 
     /// How many subscriptions the connection has open or is asking for.
@@ -477,11 +527,19 @@ impl WireCarrier {
                         break;
                     }
                     let offered = input.len();
-                    match self.decoder.decode(&mut input) {
-                        Ok(Some(frame)) => {
+                    match self.decoder.decode_item(&mut input) {
+                        Ok(Some(item)) => {
                             // The next frame starts with a time of its own.
                             self.arriving = None;
-                            self.on_frame(frame, early, gateway, now);
+                            match item {
+                                Item::Frame(frame) => self.on_frame(frame, early, gateway, now),
+                                Item::Oversize {
+                                    kind,
+                                    len,
+                                    max,
+                                    head,
+                                } => self.on_oversize(kind, len, max, &head, now),
+                            }
                         }
                         Ok(None) => self.note_arriving(offered - input.len(), now),
                         Err(error) => self.fail(&error, now),
@@ -515,28 +573,44 @@ impl WireCarrier {
     fn on_frame(&mut self, frame: Frame, early: bool, gateway: &mut dyn Dispatch, now: Nanos) {
         // A frame starts the idle clock afresh: see `settle`.
         self.idle_at = None;
+        let first = std::mem::replace(&mut self.first_frame, false);
+        if frame::is_skippable(frame.kind) {
+            // Of a type this version does not know, and may skip.
+            return;
+        }
         // A batch is decoded whole before any of it is taken, so a batch
-        // that breaks the protocol is not taken in part (D257).
-        let frame = match ClientFrame::parse_with(frame, &self.limits) {
-            Ok(frame) => frame,
+        // that breaks the protocol is not taken in part (D257). Only a
+        // message of a kind or with a flag this version does not know is
+        // refused alone.
+        let frame = match frame::receive(frame, &self.limits) {
+            Ok(Received::Frame(frame)) => frame,
+            Ok(Received::Message(message)) => {
+                self.take(message, early, None, gateway);
+                return;
+            }
+            Ok(Received::Batch {
+                credential,
+                messages,
+            }) => {
+                // A client that sent no hello reads batches from now on
+                // (D256). One that sent a hello said whether it reads them.
+                if !self.hello {
+                    self.batching = true;
+                }
+                let mut shared = SharedCredential::new(credential);
+                for message in messages {
+                    self.take(message, early, Some(&mut shared), gateway);
+                }
+                return;
+            }
             Err(error) => {
                 self.fail(&error, now);
                 return;
             }
         };
         match frame {
-            ClientFrame::Message(message) => self.take_message(message, early, None, gateway),
-            ClientFrame::MessageBatch {
-                credential,
-                messages,
-            } => {
-                // The client reads batches from now on (D256).
-                self.batching = true;
-                let mut shared = SharedCredential::new(credential);
-                for message in messages {
-                    self.take_message(message, early, Some(&mut shared), gateway);
-                }
-            }
+            // `receive` returns these as their own.
+            ClientFrame::Message(_) | ClientFrame::MessageBatch { .. } => {}
             ClientFrame::StoreBlob {
                 request,
                 credential,
@@ -570,13 +644,99 @@ impl WireCarrier {
                 }
             }
             ClientFrame::Ping(body) => {
-                if body[..] == *frame::HELLO {
+                if first && let Some(hello) = ClientHello::parse(&body) {
+                    self.on_hello(hello);
+                    return;
+                }
+                if body[..] == *frame::NOT_LEADER_PING {
+                    // As a client said before there was a hello; taken
+                    // until 1.0.
                     self.reads_not_leader = true;
                 }
                 // A ping's body is never longer than a pong's may be.
                 let _ = frame::put_pong(&mut self.out, &body);
             }
         }
+    }
+
+    /// Takes a client's hello and answers it with the server's.
+    fn on_hello(&mut self, hello: ClientHello) {
+        let both = hello.capabilities & frame::CAPABILITIES;
+        self.hello = true;
+        self.version = hello.version.min(crate::VERSION);
+        self.batching = both & frame::CAP_BATCHES != 0;
+        self.reads_not_leader = both & frame::CAP_NOT_LEADER != 0;
+        // The client takes no longer frame than it said, and every frame
+        // limit is at least the floor, which a refusal always fits.
+        let takes = (hello.max_frame as usize).max(crate::config::MIN_FRAME_LIMIT);
+        self.max_out = self.limits.max_outbound().min(takes);
+        let limit = |n: usize| Some(n as u64);
+        let ours = ServerHello {
+            max_frame: limit(self.limits.max_frame),
+            max_blob_frame: limit(self.limits.max_blob_frame),
+            max_batch_frame: limit(self.limits.max_batch_frame),
+            max_batch: limit(self.limits.max_batch),
+            max_in_flight: limit(self.max_in_flight),
+            max_subscriptions: limit(self.config.max_subscriptions),
+            ..ServerHello::new()
+        };
+        // Six fields of at most 12 bytes each fit the largest hello.
+        let _ = frame::put_server_hello(&mut self.out, &ours);
+    }
+
+    /// Takes a message, or refuses one this version cannot read.
+    fn take(
+        &mut self,
+        message: Taken,
+        early: bool,
+        shared: Option<&mut SharedCredential>,
+        gateway: &mut dyn Dispatch,
+    ) {
+        match message {
+            Ok(message) => self.take_message(message, early, shared, gateway),
+            Err(request) => {
+                // As for any request: its id is noted, and one in use for a
+                // subscription is refused as such.
+                self.sent(request);
+                if self.refuse_id_in_use(request) {
+                    return;
+                }
+                let refusal = Refusal::new(
+                    RefusalCode::BadMessage,
+                    "the message is of a kind, or carries a flag, that this server does not know",
+                );
+                self.refuse(request, refusal);
+            }
+        }
+    }
+
+    /// Refuses a `MESSAGE` or a `STORE_BLOB` of `len` bytes, over its limit
+    /// of `max`, that was discarded as it arrived. `head` is the start of
+    /// its body. If its request id cannot be read from that, the connection
+    /// ends as it did before such frames were refused alone.
+    fn on_oversize(&mut self, kind: u8, len: usize, max: usize, head: &[u8], now: Nanos) {
+        self.idle_at = None;
+        self.first_frame = false;
+        let request = match kind {
+            frame::MESSAGE => match head {
+                [kind, _, rest @ ..] => zr_core::record::get_var(rest)
+                    .map(|(request, _)| (request, *kind == Kind::Unsubscribe as u8)),
+                _ => None,
+            },
+            _ => head
+                .first_chunk::<8>()
+                .map(|id| (u64::from_le_bytes(*id), false)),
+        };
+        let Some((request, unsubscribe)) = request else {
+            self.fail(&FrameError::TooLarge { kind, len, max }, now);
+            return;
+        };
+        self.sent(request);
+        if !unsubscribe && self.refuse_id_in_use(request) {
+            return;
+        }
+        let detail = format!("the request is {len} bytes, over the limit of {max}");
+        self.refuse(request, Refusal::new(RefusalCode::TooLarge, detail));
     }
 
     /// Hands one message to the gateway, with the shared credential of the
@@ -690,7 +850,7 @@ impl WireCarrier {
             false => codec::for_older_client(outbound),
         };
         let outbound = older.as_ref().unwrap_or(outbound);
-        let max = self.limits.max_outbound();
+        let max = self.max_out;
         let at = self.out.len();
         if let Err(error) = frame::put_outbound(&mut self.out, outbound, max) {
             let detail = format!("the reply does not fit a frame: {error}");
@@ -890,7 +1050,7 @@ impl WireCarrier {
         self.arriving = None;
         self.kept = Vec::new();
         self.kept_from = 0;
-        self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
+        self.decoder = decoder(self.limits);
     }
 
     /// Ends the connection cleanly: everything queued has been handed over,
@@ -915,7 +1075,7 @@ impl WireCarrier {
         self.sent = 0;
         self.kept = Vec::new();
         self.kept_from = 0;
-        self.decoder = FrameDecoder::new(Direction::ToServer, self.limits);
+        self.decoder = decoder(self.limits);
         self.subs = BTreeMap::new();
         self.in_flight = 0;
         self.joinable = None;
@@ -979,7 +1139,7 @@ impl Carrier for WireCarrier {
         self.account(&out);
         let push = matches!(out.reply, Reply::Push { .. });
         if push {
-            let max = self.limits.max_outbound();
+            let max = self.max_out;
             let at = self.out.len();
             match frame::put_outbound(&mut self.out, &out, max) {
                 Ok(()) => self.join(at),
