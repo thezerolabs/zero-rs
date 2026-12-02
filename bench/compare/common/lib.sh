@@ -85,11 +85,17 @@ jars() {
 }
 
 # jar_version <variable> <the start of the jar's file name>: the version in the file name of the
-# first jar of the class path whose name starts so (aeron-all-1.47.0.jar gives 1.47.0), else unknown.
+# first jar of the class path whose name starts so (aeron-all-1.47.0.jar gives 1.47.0), looking into
+# the folder of an entry `folder/*`; else unknown.
 jar_version() {
   eval "list=\${$1:-}"
-  echo "$list" | tr ':' '\n' | sed 's|.*/||' | sed -n "s|^$2-\([0-9][0-9A-Za-z.+_-]*\)\.jar\$|\1|p" |
-    head -n 1 | grep . || echo unknown
+  echo "$list" | tr ':' '\n' | while IFS= read -r entry; do
+    case "$entry" in
+      */\*) ls "${entry%/\*}" 2> /dev/null ;;
+      *) echo "$entry" ;;
+    esac
+  done | sed 's|.*/||' | sed -n "s|^$2-\([0-9][0-9A-Za-z.+_-]*\)\.jar\$|\1|p" | head -n 1 | grep . ||
+    echo unknown
 }
 
 # build_java <folder> <class path>: compiles the shared code and the driver's own sources, with
