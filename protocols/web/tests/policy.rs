@@ -378,3 +378,40 @@ fn a_listener_can_require_a_content_type_for_commands() {
     assert!(f.request(1, request).is_empty());
     assert_eq!(f.gateway.messages.len(), 1);
 }
+
+#[test]
+fn a_content_type_required_with_parameters_is_compared_by_its_media_type() {
+    for setting in [
+        "application/json; charset=utf-8",
+        "Application/JSON;charset=UTF-8",
+        " application/json ; q=1",
+    ] {
+        let config = PlainConfig {
+            command_content_type: Some(setting.parse().expect("a media type")),
+            ..PlainConfig::default()
+        };
+        let status = |sent: &'static str| {
+            let mut f = under_with(OriginPolicy::default(), config.clone());
+            let request = with(
+                addressed(post("/c/x?key=a", b"{}")),
+                &[("content-type", sent)],
+            );
+            let out = f.request(1, request);
+            if out.is_empty() && f.gateway.messages.len() == 1 {
+                None
+            } else {
+                Some(only_response(out, 1).status)
+            }
+        };
+        for sent in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "APPLICATION/json;charset=latin1",
+        ] {
+            assert_eq!(status(sent), None, "{sent:?} under {setting:?}");
+        }
+        for sent in ["text/plain; charset=utf-8", "application/jsonx"] {
+            assert_eq!(status(sent), Some(415), "{sent:?} under {setting:?}");
+        }
+    }
+}
