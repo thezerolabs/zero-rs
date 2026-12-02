@@ -68,6 +68,12 @@ pub(crate) struct IdemTable {
     /// module choose, so that they can put many routing keys at one place.
     #[cfg(test)]
     hash: fn(&[u8]) -> u64,
+    /// What the tests of this module make of the hash an entry waiting behind
+    /// another is found by: that hash, or one value for all, so that every
+    /// such entry is found through one chain, as entries whose hashes meet
+    /// are.
+    #[cfg(test)]
+    names_hash: fn(u64) -> u64,
 }
 
 /// Whether two routing keys are the same. The tests of this module count how
@@ -91,14 +97,30 @@ impl IdemTable {
             max_bytes,
             #[cfg(test)]
             hash: hash64,
+            #[cfg(test)]
+            names_hash: std::convert::identity,
         }
     }
 
     /// A table that files a routing key by `hash` instead of `hash64`.
     #[cfg(test)]
     fn with_hash(max_entries: usize, max_bytes: usize, hash: fn(&[u8]) -> u64) -> IdemTable {
+        IdemTable::with_hashes(max_entries, max_bytes, hash, std::convert::identity)
+    }
+
+    /// A table that files a routing key by `hash` instead of `hash64`, and
+    /// finds an entry waiting behind another by what `names_hash` makes of
+    /// the hash it would be found by.
+    #[cfg(test)]
+    fn with_hashes(
+        max_entries: usize,
+        max_bytes: usize,
+        hash: fn(&[u8]) -> u64,
+        names_hash: fn(u64) -> u64,
+    ) -> IdemTable {
         IdemTable {
             hash,
+            names_hash,
             ..IdemTable::new(max_entries, max_bytes)
         }
     }
@@ -402,8 +424,7 @@ mod tests {
         t.insert(IdemKey(1), &two, Lsn(2), b"second");
         assert_eq!(&*t.get(IdemKey(1), &two).unwrap().reply, b"second");
         assert_eq!(&*t.get(IdemKey(1), &one).unwrap().reply, b"first");
-        // The second counts the copy of its routing key it is found by.
-        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6 + 8));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
     }
 
     /// What `t` lists, oldest first: each entry's idempotency key, routing
@@ -415,10 +436,10 @@ mod tests {
     }
 
     /// The table a snapshot of `t` restores: its entries inserted again, in
-    /// order, into a table of the same limits that files routing keys the
-    /// same way.
+    /// order, into a table of the same limits that files routing keys and
+    /// finds waiting entries the same way.
     fn restored(t: &IdemTable) -> IdemTable {
-        let mut copy = IdemTable::with_hash(t.max_entries, t.max_bytes, t.hash);
+        let mut copy = IdemTable::with_hashes(t.max_entries, t.max_bytes, t.hash, t.names_hash);
         for (k, e) in t.entries() {
             copy.insert(k, &e.key, e.lsn, &e.reply);
         }
@@ -433,25 +454,19 @@ mod tests {
             t.entries().count(),
             "the table counts other than it lists"
         );
-        // Each entry counts its routing key and its reply, and one that waits
-        // behind the entry holding its place counts its routing key once
-        // more, for the copy it is found by.
+        let bytes: usize = t.entries().map(|(_, e)| e.size()).sum();
+        assert_eq!(t.bytes, bytes, "the table counts other bytes than it lists");
         let mut places = std::collections::HashSet::new();
-        let mut bytes = 0;
         for (k, e) in t.entries() {
             let place = t.place(k, &e.key);
-            bytes += e.size();
             if places.insert(place) {
                 assert_eq!(
                     t.map.get(&place).map(|held| held.seq),
                     Some(e.seq),
                     "a place is held by an entry newer than the oldest there"
                 );
-            } else {
-                bytes += e.key.len();
             }
         }
-        assert_eq!(t.bytes, bytes, "the table counts other bytes than it lists");
         let copy = restored(t);
         assert_eq!(
             listed(&copy),
@@ -477,7 +492,7 @@ mod tests {
             .get(IdemKey(1), &two)
             .expect("the second is remembered too");
         assert_eq!((second.lsn, &*second.reply), (Lsn(2), &b"second"[..]));
-        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6 + 8));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
         consistent(&t);
     }
 
@@ -608,30 +623,74 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_entry_counts_the_copy_of_its_routing_key_it_is_found_by() {
+    fn with_every_waiting_entry_in_one_chain_each_is_found_and_goes_alone() {
+        let lsns = |t: &IdemTable| t.entries().map(|(_, e)| e.lsn.0).collect::<Vec<_>>();
+        // Two places, each held by one entry, and the eight waiting behind
+        // them found through one chain, the newest first.
+        let mut t = IdemTable::with_hashes(10, 1000, one_place, one_chain);
+        for i in 0..5u64 {
+            t.insert(IdemKey(1), &key(i), Lsn(i), b"r");
+            t.insert(IdemKey(2), &key(i), Lsn(10 + i), b"s");
+        }
+        for i in 0..5u64 {
+            assert_eq!(t.get(IdemKey(1), &key(i)).map(|e| e.lsn), Some(Lsn(i)));
+            assert_eq!(t.get(IdemKey(2), &key(i)).map(|e| e.lsn), Some(Lsn(10 + i)));
+        }
+        assert!(t.get(IdemKey(1), &key(5)).is_none());
+        assert!(t.get(IdemKey(3), &key(1)).is_none());
+        consistent(&t);
+        // Recorded again, one from the middle of the chain is the newest.
+        t.insert(IdemKey(1), &key(2), Lsn(20), b"again");
+        assert_eq!(lsns(&t), vec![0, 10, 1, 11, 12, 3, 13, 4, 14, 20]);
+        consistent(&t);
+        // The newest, at the head of the chain, goes for a reply that cannot
+        // fit.
+        t.insert(IdemKey(1), &key(2), Lsn(21), &[0; 1000]);
+        assert!(t.get(IdemKey(1), &key(2)).is_none());
+        assert_eq!(lsns(&t), vec![0, 10, 1, 11, 12, 3, 13, 4, 14]);
+        consistent(&t);
+        // The oldest waiting, at the end of the chain, takes its place when
+        // the one holding it is recorded again.
+        t.insert(IdemKey(1), &key(0), Lsn(22), b"later");
+        assert_eq!(lsns(&t), vec![10, 1, 11, 12, 3, 13, 4, 14, 22]);
+        consistent(&t);
+        // They are forgotten in that order, each alone.
+        t.insert(IdemKey(100), b"", Lsn(100), b"f");
+        let mut left = vec![10, 1, 11, 12, 3, 13, 4, 14, 22];
+        while !left.is_empty() {
+            assert_eq!(lsns(&t)[..left.len()], left[..]);
+            t.insert(IdemKey(101 + left.len() as u128), b"", Lsn(100), b"f");
+            left.remove(0);
+            assert_eq!(t.len(), 10);
+            consistent(&t);
+        }
+        assert!((0..5).all(|i| t.get(IdemKey(1), &key(i)).is_none()));
+        assert!((0..5).all(|i| t.get(IdemKey(2), &key(i)).is_none()));
+    }
+
+    #[test]
+    fn a_waiting_entry_counts_its_routing_key_and_reply_once_and_fits_where_a_holder_would() {
         let mut t = IdemTable::with_hash(10, 1000, one_place);
         t.insert(IdemKey(1), b"abc", Lsn(1), b"r");
         assert_eq!(t.bytes, 3 + 1);
         t.insert(IdemKey(1), b"de", Lsn(2), b"s");
-        assert_eq!(t.bytes, 3 + 1 + 2 + 1 + 2);
+        assert_eq!(t.bytes, 3 + 1 + 2 + 1);
         consistent(&t);
-        // When the one holding the place goes, the one that held a copy no
-        // longer waits and no longer counts it.
+        // When the one holding the place goes, the one that waited holds it
+        // and counts what it did.
         t.insert(IdemKey(1), b"abc", Lsn(3), &[0; 1000]);
         assert!(t.get(IdemKey(1), b"abc").is_none());
         assert_eq!((t.len(), t.bytes), (1, 2 + 1));
         consistent(&t);
 
-        // A command that would fit holding a place but not waiting is not
-        // remembered while it would wait, and nothing is forgotten for it.
+        // A command that fits is remembered whether it would hold its place
+        // or wait: the oldest is forgotten to make room, as for any other.
         let mut t = IdemTable::with_hash(10, 20, one_place);
         t.insert(IdemKey(1), b"abcd", Lsn(1), b"rr");
         t.insert(IdemKey(1), b"efgh", Lsn(2), &[0; 13]);
-        assert!(t.get(IdemKey(1), b"efgh").is_none());
-        assert_eq!((t.len(), t.bytes), (1, 4 + 2));
-        consistent(&t);
-        t.insert(IdemKey(2), b"efgh", Lsn(3), &[0; 13]);
-        assert!(t.get(IdemKey(2), b"efgh").is_some());
+        assert!(t.get(IdemKey(1), b"abcd").is_none());
+        assert_eq!(t.get(IdemKey(1), b"efgh").map(|e| e.lsn), Some(Lsn(2)));
+        assert_eq!((t.len(), t.bytes), (1, 4 + 13));
         consistent(&t);
     }
 
@@ -651,15 +710,34 @@ mod tests {
 
     #[test]
     fn a_table_restored_with_entries_waiting_goes_on_as_the_one_it_was_taken_from() {
+        goes_on_as_restored(std::convert::identity);
+    }
+
+    #[test]
+    fn a_restored_table_with_every_waiting_entry_in_one_chain_goes_on_as_the_one_taken() {
+        goes_on_as_restored(one_chain);
+    }
+
+    /// Finds every entry waiting behind another through one chain, as
+    /// entries whose hashes meet are found.
+    fn one_chain(_: u64) -> u64 {
+        9
+    }
+
+    /// Checks that a table restored from a snapshot, and one replayed from
+    /// the start, go on as the table they are taken from, with snapshots
+    /// taken after each twentieth of a fixed run of commands, and waiting
+    /// entries found by what `names_hash` makes of their hash.
+    fn goes_on_as_restored(names_hash: fn(u64) -> u64) {
         let n = 300;
         for cut in (0..n).step_by(20) {
-            let mut original = IdemTable::with_hash(12, 400, one_place);
+            let mut original = IdemTable::with_hashes(12, 400, one_place, names_hash);
             for i in 0..cut {
                 record(&mut original, i);
             }
             consistent(&original);
             let mut copy = restored(&original);
-            let mut replayed = IdemTable::with_hash(12, 400, one_place);
+            let mut replayed = IdemTable::with_hashes(12, 400, one_place, names_hash);
             for i in 0..n {
                 if i >= cut {
                     record(&mut original, i);
@@ -745,7 +823,7 @@ mod tests {
         t.insert(IdemKey(1), &one, Lsn(1), b"a");
         t.insert(IdemKey(1), &two, Lsn(2), b"b");
         t.insert(IdemKey(1), &one, Lsn(3), b"aa");
-        assert_eq!((t.len(), t.bytes), (2, 8 + 2 + 8 + 1 + 8));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 2 + 8 + 1));
         assert_eq!(t.get(IdemKey(1), &one).unwrap().lsn, Lsn(3));
         let lsns: Vec<Lsn> = t.entries().map(|(_, e)| e.lsn).collect();
         assert_eq!(lsns, vec![Lsn(2), Lsn(3)]);
