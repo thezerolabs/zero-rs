@@ -743,7 +743,10 @@ fn with_reconnect_a_batch_reports_the_command_it_may_not_send_again_and_keeps_th
     assert!(
         matches!(
             wire(&error),
-            Some(ClientError::OutcomeUnknown { request: Some(1), .. })
+            Some(ClientError::OutcomeUnknown {
+                request: Some(1),
+                ..
+            })
         ),
         "{error}"
     );
@@ -760,8 +763,7 @@ fn with_reconnect_a_batch_reports_the_command_it_may_not_send_again_and_keeps_th
 }
 
 #[test]
-fn with_reconnect_a_server_that_does_not_come_back_fails_the_call_once_the_time_given_has_passed()
-{
+fn with_reconnect_a_server_that_does_not_come_back_fails_the_call_once_the_time_given_has_passed() {
     let window = Duration::from_secs(1);
     let (_logs, live, proxy, mut client) = restartable();
     client.set_reconnect(Some(window)).unwrap();

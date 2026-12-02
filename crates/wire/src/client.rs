@@ -429,6 +429,37 @@ impl ClientCodec {
         Ok(message.request)
     }
 
+    /// Queues a message under the request id it carries, which
+    /// [`request`](Self::request) would have replaced, and returns that id.
+    /// The credential is stamped as `request` stamps it.
+    ///
+    /// It is for a request sent again on a new connection under the id it
+    /// had on the one before. Keeping the ids of requests in flight apart
+    /// is the caller's affair: [`set_next_request`](Self::set_next_request)
+    /// keeps the codec's own ids clear of them.
+    pub fn request_with_id(&mut self, mut message: Message) -> Result<RequestId, ClientError> {
+        self.ready()?;
+        if message.credential.is_empty() {
+            message.credential = self.credential.clone();
+        }
+        frame::put_message(&mut self.out, &message, self.limits.max_frame)
+            .map_err(ClientError::Request)?;
+        self.fresh = false;
+        Ok(message.request)
+    }
+
+    /// The request id the next request will be given.
+    pub fn next_request(&self) -> RequestId {
+        self.next_request
+    }
+
+    /// Sets the request id the next request will be given. The ids after
+    /// it follow on from it. A client that carries its requests over to a
+    /// new connection has the new codec go on from where the old one was.
+    pub fn set_next_request(&mut self, request: RequestId) {
+        self.next_request = request;
+    }
+
     /// Queues messages to go together in one `MESSAGE_BATCH` frame, and
     /// gives each, in place, the request id it is sent with.
     ///
