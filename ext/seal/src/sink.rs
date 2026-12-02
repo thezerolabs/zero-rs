@@ -21,9 +21,19 @@ use crate::keys::KeyRing;
 /// damaged, or it was never sealed), nothing of the batch is handed on and
 /// [`Sink::deliver`] fails with the partition and position of that record,
 /// so the follower tries the batch again later and the sink's position
-/// stays where it was. A fact is never handed on sealed. To export facts
-/// sealed under a key that was rotated out, keep that key in the ring given
-/// here.
+/// stays where it was. A fact is never handed on sealed, and never skipped.
+/// To export facts sealed under a key that was rotated out, keep that key
+/// in the ring given here.
+///
+/// A fact that never opens, a damaged one or one whose key is gone, so
+/// holds the export of its partition at that position for good: every try
+/// fails the same way. The operator sees it where the runtime reports what
+/// is wrong with each follower: the error names the fact, its record's
+/// position and partition, and how many batches this sink has refused so
+/// far, a count that keeps rising while the export is held. The export
+/// goes on once the sink is made again with a ring that opens the fact;
+/// a fact that is damaged has to be dealt with by hand, since dropping it
+/// from the export is not this sink's to decide.
 ///
 /// ```
 /// use zero_rs_seal::{Algorithm, KeyRing, OpeningSink};
@@ -43,16 +53,28 @@ use crate::keys::KeyRing;
 /// ```
 ///
 /// Opening allocates the plaintext of each fact, as
-/// [`decode_fact`](zr_core::App::decode_fact) under `Sealed` does.
+/// [`decode_fact`](zr_core::App::decode_fact) under `Sealed` does. The
+/// plaintexts of a batch are kept until the wrapped sink returns and are
+/// then freed as they are, not overwritten first, so the opened text can
+/// stay in freed memory until the allocator hands that memory out again;
+/// so can whatever the wrapped sink copies. A fact that fails to open
+/// leaves no text of its own: the decryption overwrites its output with
+/// zeros before it reports the failure. The facts of the batch opened
+/// before it are freed as they are too.
 pub struct OpeningSink<S: Sink> {
     inner: S,
     keys: KeyRing,
+    refused: u64,
 }
 
 impl<S: Sink> OpeningSink<S> {
     /// `inner`, given facts opened with `keys`.
     pub fn new(inner: S, keys: KeyRing) -> OpeningSink<S> {
-        OpeningSink { inner, keys }
+        OpeningSink {
+            inner,
+            keys,
+            refused: 0,
+        }
     }
 
     /// The sink this one hands the opened facts to.
@@ -80,13 +102,17 @@ impl<S: Sink> Sink for OpeningSink<S> {
         for record in batch {
             let mut facts = Vec::with_capacity(record.facts.len());
             for (i, fact) in record.facts.iter().enumerate() {
-                let plain = envelope::open(&self.keys, Kind::Fact, fact).map_err(|error| {
-                    SinkError(format!(
-                        "fact {i} of the record at position {} of partition {} does not open: \
-                         {error}",
-                        record.lsn.0, record.partition
-                    ))
-                })?;
+                let plain = match envelope::open(&self.keys, Kind::Fact, fact) {
+                    Ok(plain) => plain,
+                    Err(error) => {
+                        self.refused = self.refused.saturating_add(1);
+                        return Err(SinkError(format!(
+                            "fact {i} of the record at position {} of partition {} does not \
+                             open: {error}; batches refused so far: {}",
+                            record.lsn.0, record.partition, self.refused
+                        )));
+                    }
+                };
                 facts.push(plain);
             }
             opened.push(facts);
