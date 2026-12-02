@@ -31,7 +31,7 @@ use zr_blob::{BlobConfig, BlobScope, BlobSecret, FileBlobStore, MAX_BLOB_BYTES};
 use zr_core::record::{RecordWriter, put_var};
 use zr_core::{
     App, BlobPin, BlobRef, BlobStore, BlobWriteId, IdemKey, Lsn, SnapshotStore, StoreError,
-    Timestamp, ViewBatch, ViewStore, hash64,
+    Timestamp, ViewBatch, ViewStore,
 };
 use zr_engine::{Core, EngineError};
 use zr_io::{Dir, SimClock, SimDisk};
@@ -316,22 +316,18 @@ struct Model {
 
 impl Model {
     /// Remembers a command as the idempotency table promises to: under its
-    /// idempotency key and the hash of its routing key, where a command
-    /// with another routing key of the same hash stays first; never one
-    /// that cannot fit; the one remembered longest forgotten first.
+    /// idempotency key and its routing key, also beside another routing key
+    /// of the same hash; never one that cannot fit; the one remembered
+    /// longest forgotten first.
     fn remember(&mut self, idem: u128, key: &[u8], lsn: u64, reply: &[u8]) {
         if self.entries == 0 {
             return;
         }
-        let hash = hash64(key);
         if let Some(at) = self
             .remembered
             .iter()
-            .position(|(i, k, _, _)| *i == idem && hash64(k) == hash)
+            .position(|(i, k, _, _)| *i == idem && k == key)
         {
-            if self.remembered[at].1 != key {
-                return;
-            }
             self.remembered.remove(at);
         }
         if key.len() + reply.len() > self.idem_bytes {

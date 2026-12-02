@@ -524,36 +524,38 @@ fn routing_keys_that_share_a_hash_still_scope_their_commands_apart() {
         vec![(1, accepted(1, 5)), (2, accepted(2, 3))],
         "the second is another command, not a repeat of the first"
     );
-    // The first is remembered. The second is not while the first is held,
-    // so its repeat is decided again; neither ever gets the other's reply.
-    // A replay of the log and a snapshot remember the same.
+    // Each is remembered with its own reply, so the repeat of each is
+    // answered from memory, and neither ever gets the other's reply. A
+    // replay of the log and a snapshot remember the same.
     e.command(3, &Caller::key(&two), key, Command::Deposit(3));
     e.command(4, &Caller::key(&one), key, Command::Deposit(5));
-    // The repeat rests on a durable record, so it does not wait for the
-    // command before it (D161).
     assert_eq!(
         settle(&mut e),
-        vec![(4, duplicate(1, 5)), (3, accepted(3, 6))]
+        vec![(3, duplicate(2, 3)), (4, duplicate(1, 5))]
     );
     let mut e = open(&log);
     e.command(5, &Caller::key(&one), key, Command::Deposit(5));
-    assert_eq!(drain(&mut e), vec![(5, duplicate(1, 5))]);
+    e.command(6, &Caller::key(&two), key, Command::Deposit(3));
+    assert_eq!(
+        drain(&mut e),
+        vec![(5, duplicate(1, 5)), (6, duplicate(2, 3))]
+    );
     let bytes = snapshot(&e);
     let mut e: E = Engine::open(
         Arc::new(Ledger),
         (),
         Box::new(log.reopen()),
-        Some((Lsn(3), &bytes)),
+        Some((Lsn(2), &bytes)),
         EngineConfig::default(),
     )
     .unwrap();
-    e.command(6, &Caller::key(&one), key, Command::Deposit(5));
-    e.command(7, &Caller::key(&two), key, Command::Deposit(3));
+    e.command(7, &Caller::key(&one), key, Command::Deposit(5));
+    e.command(8, &Caller::key(&two), key, Command::Deposit(3));
     assert_eq!(
         settle(&mut e),
-        vec![(6, duplicate(1, 5)), (7, accepted(4, 9))]
+        vec![(7, duplicate(1, 5)), (8, duplicate(2, 3))]
     );
-    assert_eq!(e.state().total(), 14);
+    assert_eq!(e.state().total(), 8);
 }
 
 #[test]
