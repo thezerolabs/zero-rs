@@ -8,7 +8,10 @@
 //! One whose fact the application encoded by taking away bytes the record
 //! held before the fact is refused `Internal`, whether the encoder leaves the
 //! record shorter than it found it or writes more in their place. A timer
-//! that leads to such a record is recorded as fired with nothing else.
+//! that leads to such a record, or to one too large, is recorded as fired
+//! with nothing else, under its key unless the key alone is too large. When
+//! that record does not fit beside what the batch being built holds, the
+//! timer keeps its key and fires on a later tick.
 
 use std::sync::Arc;
 
@@ -35,9 +38,33 @@ const SECOND_CUT: u64 = 1_000_003;
 /// routing key `t`: the first, due at 100, leads to [`CUT`], and the second,
 /// due at 200, to a deposit of 4.
 const ARM: u64 = 1_000_004;
+/// A command whose fact [`Cutter`] applies by setting two timers under
+/// [`LONG_KEY`], due at 100 and 200, each leading to [`CUT`].
+const LONG: u64 = 1_000_005;
+/// A command whose fact [`Cutter`] applies by setting two timers whose
+/// records are too large for a log that takes [`SMALL`] bytes at once: the
+/// first, under the key `t` and due at 100, leads to [`BIG`], and the
+/// second, under [`HUGE_KEY`] and due at 200, to a deposit of 4.
+const HUGE: u64 = 1_000_006;
+/// A command whose fact [`Cutter`] encodes as 2,000 bytes.
+const BIG: u64 = 1_000_007;
 
-/// An application that adds up what it is sent, and encodes some facts as an
-/// encoder must not: by taking away bytes that were in `out` before it.
+/// The most framed bytes the log takes in one append, in the tests that
+/// fill a batch. The engine counts a batch as full from half of it.
+const SMALL: usize = 1024;
+/// A routing key that makes a timer's record with no fact 729 framed bytes.
+const LONG_KEY: [u8; 700] = [b'k'; 700];
+/// A routing key too long for any record of a log that takes [`SMALL`]
+/// bytes at once.
+const HUGE_KEY: [u8; 2000] = [b'k'; 2000];
+/// A routing key that makes a command's record 433 framed bytes: less than
+/// the half of [`SMALL`] at which the batch counts as full, but too large to
+/// go beside a record under [`LONG_KEY`] in one append.
+const WIDE: [u8; 400] = [b'c'; 400];
+
+/// An application that adds up what it is sent, sets timers for some
+/// commands, and encodes some facts as an encoder must not: by taking away
+/// bytes that were in `out` before it.
 struct Cutter;
 
 impl App for Cutter {
@@ -70,16 +97,23 @@ impl App for Cutter {
     }
 
     fn apply(&self, state: &mut u64, fact: &u64, ctx: &mut ApplyCtx<'_>) {
-        if *fact != ARM {
-            *state += fact;
-            return;
-        }
-        for (id, due) in [(1, 100), (2, 200)] {
+        // Each timer as its id, when it is due, its key, and what it leads
+        // to in `on_timer`.
+        let timers: &[(u64, u64, &[u8], u8)] = match *fact {
+            ARM => &[(1, 100, b"t", 1), (2, 200, b"t", 2)],
+            LONG => &[(3, 100, &LONG_KEY, 1), (4, 200, &LONG_KEY, 1)],
+            HUGE => &[(5, 100, b"t", 3), (6, 200, &HUGE_KEY, 2)],
+            _ => {
+                *state += fact;
+                return;
+            }
+        };
+        for &(id, due, key, leads_to) in timers {
             ctx.timers.set(Timer {
                 id,
                 due: Timestamp(due),
-                key: b"t".to_vec(),
-                payload: vec![id as u8],
+                key: key.to_vec(),
+                payload: vec![leads_to],
             });
         }
     }
@@ -89,12 +123,17 @@ impl App for Cutter {
     }
 
     fn on_timer(&self, _state: &u64, timer: &Timer) -> Option<u64> {
-        Some(if timer.payload == [1] { CUT } else { 4 })
+        Some(match timer.payload[..] {
+            [1] => CUT,
+            [3] => BIG,
+            _ => 4,
+        })
     }
 
     fn encode_fact(&self, fact: &u64, out: &mut Vec<u8>) {
         match *fact {
             CUT => out.truncate(out.len() - 6),
+            BIG => out.resize(out.len() + 2000, 0),
             CLEARED => {
                 out.clear();
                 out.extend_from_slice(&[0xAB; 64]);
@@ -275,6 +314,119 @@ fn a_timer_whose_fact_cuts_its_record_fires_bare_and_the_next_fires_on_the_same_
     assert_eq!(*again.state(), 4);
     assert_eq!(again.next_timer(), None, "neither timer fires again");
     assert_eq!(again.core().applied(), Lsn(3));
+}
+
+/// A timer whose record can never be written is recorded with nothing else
+/// under its key. When that record does not fit beside what the batch being
+/// built holds, the timer waits for a later tick rather than lose its key.
+#[test]
+fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_fires_on_a_later_tick() {
+    let log = MemLog::with_max_batch(SMALL);
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, LONG);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, LONG))]);
+
+    e.set_time(Timestamp(150));
+    e.command(2, &Caller::key(&WIDE), None, 3);
+    e.tick();
+    let stats = e.stats();
+    assert_eq!(stats.timers_fired, 0, "its record did not fit in the batch");
+    assert_eq!(stats.timers_dropped, 0);
+    assert_eq!(e.assigned(), Lsn(2));
+    assert_eq!(e.next_timer(), Some(Timestamp(100)), "it is still due");
+
+    assert_eq!(settle(&mut e), vec![(2, accepted(2, 3))]);
+    let stats = e.stats();
+    assert_eq!(stats.timers_fired, 1);
+    assert_eq!(stats.timers_dropped, 1);
+    assert_eq!(e.assigned(), Lsn(3));
+    assert_eq!(e.next_timer(), Some(Timestamp(200)));
+
+    let payloads = log.payloads();
+    assert_eq!(payloads.len(), 3);
+    let (command, timer) = (payloads[1].len() + 4, payloads[2].len() + 4);
+    assert!(command < SMALL / 2, "the batch had room to try the timer");
+    assert!(command + timer > SMALL, "but not for its record");
+    let bare = RecordView::parse(&payloads[2]).expect("the bare record reads back");
+    assert_eq!(bare.timer, Some(3));
+    assert_eq!(bare.key, &LONG_KEY[..], "it kept its key");
+    assert_eq!(bare.fact_count(), 0);
+
+    let again = open(&log);
+    assert_eq!(again.assigned(), Lsn(3));
+    assert_eq!(*again.state(), 3);
+    assert_eq!(again.next_timer(), Some(Timestamp(200)));
+}
+
+/// A timer is counted as dropped once, when its record with nothing else is
+/// written, however many ticks it waits for room first.
+#[test]
+fn each_dropped_timer_is_counted_once_however_many_ticks_it_waits_for_room() {
+    let log = MemLog::with_max_batch(SMALL);
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, LONG);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, LONG))]);
+
+    // Both timers are due. Before each is tried, a command fills the batch
+    // so far that the timer's record waits for the next tick.
+    e.set_time(Timestamp(300));
+    let mut counts = Vec::new();
+    for token in [2, 3] {
+        e.command(token, &Caller::key(&WIDE), None, 3);
+        for _ in 0..2 {
+            e.tick();
+            let stats = e.stats();
+            counts.push((stats.timers_fired, stats.timers_dropped));
+        }
+    }
+    assert_eq!(counts, [(0, 0), (1, 1), (1, 1), (2, 2)]);
+    assert_eq!(
+        settle(&mut e),
+        vec![(2, accepted(2, 3)), (3, accepted(4, 6))]
+    );
+    for _ in 0..3 {
+        e.tick();
+    }
+    let stats = e.stats();
+    assert_eq!((stats.timers_fired, stats.timers_dropped), (2, 2));
+    assert_eq!(e.assigned(), Lsn(5));
+    assert_eq!(e.next_timer(), None);
+}
+
+/// A timer whose record is too large is recorded with nothing else under its
+/// key, and one whose key alone is too large is recorded without it.
+#[test]
+fn a_too_large_timer_fires_bare_and_without_its_key_if_the_key_alone_is_too_large() {
+    let log = MemLog::with_max_batch(SMALL);
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, HUGE);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, HUGE))]);
+
+    e.set_time(Timestamp(300));
+    e.tick();
+    let stats = e.stats();
+    assert_eq!(stats.timers_fired, 2, "both timers fired on one tick");
+    assert_eq!(stats.timers_dropped, 2);
+    assert_eq!(e.assigned(), Lsn(3));
+    assert_eq!(e.next_timer(), None);
+    assert_eq!(*e.state(), 0, "nothing either led to was applied");
+    assert_eq!(settle(&mut e), vec![]);
+
+    let payloads = log.payloads();
+    assert_eq!(payloads.len(), 3);
+    for (payload, timer, key) in [(&payloads[1], 5, &b"t"[..]), (&payloads[2], 6, &b""[..])] {
+        let bare = RecordView::parse(payload).expect("the bare record reads back");
+        assert_eq!(bare.timer, Some(timer));
+        assert_eq!(bare.key, key);
+        assert_eq!(bare.fact_count(), 0);
+    }
+
+    let again = open(&log);
+    assert_eq!(again.assigned(), Lsn(3));
+    assert_eq!(again.next_timer(), None);
 }
 
 #[test]
