@@ -19,7 +19,7 @@ use zero_rs_sim::{
     BATCH_AT, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
     NetFaults, run_cluster,
 };
-use zr_cluster::QueryMode;
+use zr_cluster::{QueryMode, Role};
 use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
 
@@ -769,7 +769,7 @@ fn the_cluster_check_catches_a_stale_read_from_a_deposed_primary() {
 /// under leases.
 fn cut_off_and_healed(seed: u64, replicas: u16) {
     let n = replicas as usize;
-    let mut world = if seed % 2 == 0 {
+    let mut world = if seed.is_multiple_of(2) {
         calm(seed, replicas)
     } else {
         calm_under_leases(seed, replicas, 0)
@@ -860,5 +860,91 @@ fn backups_of_a_cluster_cut_off_and_healed_never_depose_a_primary_that_kept_its_
     });
     each(soak_seeds(35_000_000, SEEDS_OF_FIVE), |seed| {
         cut_off_and_healed(seed, 5)
+    });
+}
+
+/// The election timeout of the simulator's replicas.
+const ELECTION: Nanos = 100 * MS;
+
+/// A calm group whose primary no longer hears a quorum while a backup still
+/// hears it, with no link restored. In one half of the seeds what the
+/// primary sends arrives and every answer to it is lost. In the other half
+/// the cut is uneven: in a group of three one backup hears the primary
+/// without being heard and the other is cut from it both ways; in a group
+/// of five the primary reaches one backup only, and of the three that lost
+/// it two reach each other and the third reaches neither of them, every
+/// link cut both ways or not at all. The group has a primary other than
+/// the old one within a bounded number of election timeouts, and commits
+/// with it; the links are restored only after that, and the group settles
+/// with the old primary in it. Every other seed runs under leases.
+fn primary_without_a_quorum(seed: u64, replicas: u16) {
+    let n = replicas as usize;
+    let mut world = if seed.is_multiple_of(2) {
+        calm(seed, replicas)
+    } else {
+        calm_under_leases(seed, replicas, 0)
+    };
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    let both_ways = |world: &mut ClusterWorld, a: usize, b: usize| {
+        world.cut(a, b, true);
+        world.cut(b, a, true);
+    };
+    let turn = 1 + (seed as usize / 4) % 2;
+    if (seed / 2).is_multiple_of(2) {
+        for b in (0..n).filter(|&b| b != p) {
+            world.cut(b, p, true);
+        }
+    } else if n == 3 {
+        let hears = (p + turn) % 3;
+        let lost = (p + 3 - turn) % 3;
+        world.cut(hears, p, true);
+        both_ways(&mut world, p, lost);
+    } else {
+        let alone = if turn == 1 {
+            (p + 1) % n
+        } else {
+            (p + n - 1) % n
+        };
+        let pair = [(p + 2) % n, (p + 3) % n];
+        for lost in pair.into_iter().chain([alone]) {
+            both_ways(&mut world, p, lost);
+        }
+        for other in pair {
+            both_ways(&mut world, alone, other);
+        }
+    }
+    until(&mut world, 20 * ELECTION, |w| {
+        w.primary().is_some_and(|q| q != p)
+    });
+    let q = world.primary().unwrap_or(p);
+    for _ in 0..2 {
+        let last = match world.write(q) {
+            Ok(last) => last,
+            Err(refusal) => panic!(
+                "seed {seed}: the new primary {q} refused a write: {refusal:?}\n{}",
+                world.tail(60)
+            ),
+        };
+        until(&mut world, 20 * ELECTION, |w| {
+            w.replica(q).is_some_and(|r| r.commit() >= last)
+        });
+    }
+    assert_ne!(
+        world.replica(p).map(|r| r.role()),
+        Some(Role::Primary),
+        "seed {seed}: the old primary still leads"
+    );
+    settle(&mut world);
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_cluster_whose_primary_hears_no_quorum_has_a_new_primary_without_a_link_restored() {
+    each(soak_seeds(43_000_000, SEEDS_OF_THREE), |seed| {
+        primary_without_a_quorum(seed, 3)
+    });
+    each(soak_seeds(45_000_000, SEEDS_OF_FIVE), |seed| {
+        primary_without_a_quorum(seed, 5)
     });
 }
