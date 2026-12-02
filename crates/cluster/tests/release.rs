@@ -847,22 +847,39 @@ fn a_position_a_peer_names_inside_a_run_without_headers_is_taken_only_once_its_h
  {
     let (mut g, b, committed) = lost_headers(73, &[4, 5], true);
     peers_release(&mut g, b, 4);
-    let p = g.primary().unwrap();
-    let q = 3 - p - b;
     g.start(b);
     g.recording = true;
 
-    // Wait for its request, to the peer that is not its primary, for the
-    // headers that follow the batch before the run.
-    let asked = |g: &Group, after: u64| {
-        g.sent.iter().any(|(from, to, m, _)| {
-            *from as usize == b
-                && *to as usize == q
-                && matches!(m.body, Body::HeadersRequest { after: a } if a == after)
-        })
+    // Its requests for headers, in the order sent: to whom, and after what.
+    let requests = |g: &Group| -> Vec<(usize, u64)> {
+        g.sent
+            .iter()
+            .filter_map(|(from, to, m, _)| match m.body {
+                Body::HeadersRequest { after } if *from as usize == b => {
+                    Some((*to as usize, after))
+                }
+                _ => None,
+            })
+            .collect()
     };
-    assert!(g.run_until(2_000, |g| asked(g, 3)), "it asks a peer");
+    // Its sync asks after 3 first, below the run; once the primary's answer
+    // took it above the run, the request after 3 is the probe's. Wait for
+    // that one, and take the peer it went to.
+    let probed = |g: &Group| {
+        let sent = requests(g);
+        let above = sent.iter().position(|&(_, after)| after > 3)?;
+        sent[above..]
+            .iter()
+            .find(|&&(_, after)| after == 3)
+            .map(|&(to, _)| to)
+    };
+    assert!(
+        g.run_until(2_000, |g| probed(g).is_some()),
+        "it asks a peer"
+    );
+    let q = probed(&g).unwrap();
     g.sent.clear();
+    let asked = |g: &Group, after: u64| requests(g).contains(&(q, after));
 
     // The peer says its log starts at 4 with a chain hash there that is not
     // the committed one, and then hands headers that follow that chain
