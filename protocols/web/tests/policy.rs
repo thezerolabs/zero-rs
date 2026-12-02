@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use support::*;
-use zero_rs_web::{GatewayHandler, OriginPolicy, PlainBinding, PlainConfig, Router, WebLimits};
+use zero_rs_web::{
+    GatewayHandler, MediaType, OriginPolicy, PlainBinding, PlainConfig, Router, WebLimits,
+};
 use zr_gateway::ConnInfo;
 use zr_gateway::testing::Recorder;
 use zr_http::{HttpOut, HttpRequest, Version};
@@ -323,7 +325,7 @@ fn a_host_the_listener_does_not_answer_for_is_misdirected() {
 #[test]
 fn a_listener_can_require_a_content_type_for_commands() {
     let config = PlainConfig {
-        command_content_type: Some("application/json".to_string()),
+        command_content_type: Some("application/json".parse().expect("a media type")),
         ..PlainConfig::default()
     };
     let command = |fields: &[(&'static str, &'static str)]| {
@@ -413,5 +415,37 @@ fn a_content_type_required_with_parameters_is_compared_by_its_media_type() {
         for sent in ["text/plain; charset=utf-8", "application/jsonx"] {
             assert_eq!(status(sent), Some(415), "{sent:?} under {setting:?}");
         }
+    }
+}
+
+#[test]
+fn a_content_type_that_is_not_a_media_type_is_refused_when_the_configuration_is_built() {
+    for setting in [
+        "",
+        "json",
+        "application/",
+        "/json",
+        "application/json/x",
+        "application json",
+        "application/js\u{f6}n",
+        "*/*",
+        "application/*",
+        "; charset=utf-8",
+    ] {
+        let refused = MediaType::parse(setting).expect_err(setting);
+        assert!(refused.to_string().contains("a media type"), "{refused}");
+        assert!(setting.parse::<MediaType>().is_err(), "{setting:?}");
+    }
+    for (setting, media) in [
+        ("application/json", "application/json"),
+        (
+            "Application/Vnd.API+JSON; ext=x",
+            "application/vnd.api+json",
+        ),
+        ("\ttext/plain ;charset=utf-8", "text/plain"),
+    ] {
+        let parsed = MediaType::parse(setting).expect(setting);
+        assert_eq!(parsed.as_str(), media);
+        assert_eq!(parsed.to_string(), media);
     }
 }

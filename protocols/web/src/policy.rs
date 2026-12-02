@@ -170,7 +170,8 @@ impl OriginPolicy {
     }
 }
 
-/// An entry that [`OriginPolicy`] cannot take.
+/// An entry that [`OriginPolicy`] cannot take, or a value that is not the
+/// media type a [`MediaType`](crate::MediaType) has to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyError {
     /// What the entry should have been.
@@ -190,6 +191,13 @@ impl PolicyError {
     fn host(given: &str) -> PolicyError {
         PolicyError {
             what: "a host, name or name:port",
+            given: given.to_string(),
+        }
+    }
+
+    pub(crate) fn media_type(given: &str) -> PolicyError {
+        PolicyError {
+            what: "a media type, type/subtype",
             given: given.to_string(),
         }
     }

@@ -92,6 +92,6 @@ pub mod ws;
 
 pub use error::{error_response, refusal_name, refusal_response, refusal_status};
 pub use handler::{GatewayHandler, WebLimits, WebTally, upgrade_required};
-pub use plain::{PlainBinding, PlainConfig, idem_key};
+pub use plain::{MediaType, PlainBinding, PlainConfig, idem_key};
 pub use policy::{OriginPolicy, PolicyError};
 pub use router::Router;

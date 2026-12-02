@@ -61,6 +61,9 @@
 //! `Stopped` in its place, as
 //! [`zr_gateway::codec::for_older_client`] says (D360).
 
+use std::fmt;
+use std::str::FromStr;
+
 use bytes::Bytes;
 use zr_core::{BlobRef, IdemKey, Lsn, Position, hash64};
 use zr_gateway::{ConnInfo, Kind, Message, Outbound, Reply, codec};
@@ -71,6 +74,7 @@ use zr_http::{
 
 use crate::error::{error_response, refusal_response};
 use crate::handler::upgrade_required;
+use crate::policy::PolicyError;
 use crate::sse::position_text;
 use crate::ws::close;
 
@@ -97,9 +101,74 @@ pub struct PlainConfig {
     /// `text/plain`, `application/x-www-form-urlencoded` or
     /// `multipart/form-data` without the browser asking the server first,
     /// so requiring any other type keeps such pages out even where the
-    /// origin policy lets them in. Parameters, `; charset=utf-8`, are not
-    /// compared, nor is case.
-    pub command_content_type: Option<String>,
+    /// origin policy lets them in. Only the media type is compared, without
+    /// regard to case: parameters, `; charset=utf-8`, are left out of the
+    /// setting and of what a client sends.
+    pub command_content_type: Option<MediaType>,
+}
+
+/// A media type, `type/subtype`, without its parameters and in lowercase:
+/// what [`PlainConfig::command_content_type`] requires a command to be sent
+/// as.
+///
+/// ```
+/// use zero_rs_web::MediaType;
+///
+/// let json = MediaType::parse("Application/JSON; charset=utf-8")?;
+/// assert_eq!(json.as_str(), "application/json");
+/// assert!(MediaType::parse("json").is_err());
+/// # Ok::<(), zero_rs_web::PolicyError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaType(String);
+
+impl MediaType {
+    /// The media type that `value` names, its parameters left out. A value
+    /// is refused unless its type and its subtype are each a token (RFC 9110
+    /// section 8.3.1), and also when either is the wildcard `*`, which no
+    /// request is sent as.
+    pub fn parse(value: &str) -> Result<MediaType, PolicyError> {
+        let media = value
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim_matches([' ', '\t']);
+        let valid = media.split_once('/').is_some_and(|(kind, subtype)| {
+            is_token(kind) && is_token(subtype) && kind != "*" && subtype != "*"
+        });
+        if valid {
+            Ok(MediaType(media.to_ascii_lowercase()))
+        } else {
+            Err(PolicyError::media_type(value))
+        }
+    }
+
+    /// The media type, in lowercase.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for MediaType {
+    type Err = PolicyError;
+
+    fn from_str(value: &str) -> Result<MediaType, PolicyError> {
+        MediaType::parse(value)
+    }
+}
+
+impl fmt::Display for MediaType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Whether `text` is a token of RFC 9110 section 5.6.2.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
 impl Default for PlainConfig {
@@ -123,7 +192,7 @@ pub struct PlainBinding {
     max_body: usize,
     max_blob: usize,
     content_type: Bytes,
-    command_content_type: Option<String>,
+    command_content_type: Option<MediaType>,
 }
 
 impl PlainBinding {
@@ -133,9 +202,7 @@ impl PlainBinding {
             max_body: config.max_body,
             max_blob: config.max_blob,
             content_type: Bytes::from(config.content_type),
-            command_content_type: config
-                .command_content_type
-                .map(|media| media.trim().to_ascii_lowercase()),
+            command_content_type: config.command_content_type,
         }
     }
 
@@ -150,7 +217,10 @@ impl PlainBinding {
             (Some(sent), None) => sent.split(|&b| b == b';').next().unwrap_or_default(),
             _ => b"",
         };
-        if sent.trim_ascii().eq_ignore_ascii_case(required.as_bytes()) {
+        if sent
+            .trim_ascii()
+            .eq_ignore_ascii_case(required.as_str().as_bytes())
+        {
             Ok(())
         } else {
             let detail = format!("a command is sent as {required}");
