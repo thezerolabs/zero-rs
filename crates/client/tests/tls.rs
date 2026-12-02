@@ -894,6 +894,9 @@ impl Peer {
             }
             match self.conn.read_tls(&mut self.stream) {
                 Ok(_) => {}
+                // A signal that lands in the read is not the client: read
+                // again.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 // A client that goes away with replies it has not read
                 // resets the connection.
                 Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {

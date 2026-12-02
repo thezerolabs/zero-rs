@@ -571,7 +571,8 @@ fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Respons
             Err(e) => return Err(format!("sending the request to {addr}: {e}")),
         }
     }
-    let mut buf = Vec::new();
+    let mut answer = Answer::default();
+    let mut taken = 0usize;
     let mut chunk = vec![0u8; 64 << 10];
     loop {
         let wait = left(deadline).ok_or_else(late)?;
@@ -589,29 +590,30 @@ fn get(addr: &str, path: &str, timeout: Duration, link: &Link) -> Result<Respons
         };
         if n == 0 {
             // At the end of the connection an answer is whole or wrong.
-            return match parse_response(&buf, true) {
+            return match answer.end() {
                 // Only an answer without a length is made whole by the end
                 // of the connection, so the end has to be the server's own:
                 // someone on the way who ends the socket early must not be
                 // able to pass off the first part of an answer as all of it
                 // (DX11415).
-                Ok(Some(_)) if !stream.server_ended() => Err(format!(
+                Ok(_) if !stream.server_ended() => Err(format!(
                     "{addr}: the connection ended without a TLS close, so the answer may have \
                      been cut short"
                 )),
-                Ok(Some(response)) => Ok(response),
-                Ok(None) => Err(format!("{addr}: the answer was cut short")),
+                Ok(response) => Ok(response),
                 Err(why) => Err(format!("{addr}: {why}")),
             };
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if buf.len() > MAX_RESPONSE {
+        taken += n;
+        if taken > MAX_RESPONSE {
             return Err(format!(
                 "the answer from {addr} is longer than {MAX_RESPONSE} bytes"
             ));
         }
-        if let Some(response) =
-            parse_response(&buf, false).map_err(|why| format!("{addr}: {why}"))?
+        // Each byte read is looked at once, as it comes.
+        if let Some(response) = answer
+            .feed(&chunk[..n])
+            .map_err(|why| format!("{addr}: {why}"))?
         {
             return Ok(response);
         }
@@ -652,83 +654,252 @@ fn left(deadline: Instant) -> Option<Duration> {
     (!left.is_zero()).then_some(left)
 }
 
+/// Where an [`Answer`] is in what it reads.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum Part {
+    /// The status line.
+    #[default]
+    Status,
+    /// The header fields, up to the empty line that ends the head.
+    Fields,
+    /// A body of a known length, with this many bytes still to come.
+    Length(usize),
+    /// A body without a length, which runs to the end of the connection.
+    ToEnd,
+    /// The line that gives the size of the next chunk.
+    Size,
+    /// The data of a chunk, with this many bytes still to come.
+    Data(usize),
+    /// The line break after a chunk's data, with this many of its two bytes
+    /// already read.
+    DataEnd(u8),
+    /// Trailer fields after the last chunk, up to an empty line.
+    Trailer,
+    /// The answer is whole.
+    Done,
+}
+
+/// An answer read a piece at a time, as it comes off the connection. Each
+/// byte is looked at once: what has been read is never gone through again,
+/// so reading an answer costs no more than its length, however small the
+/// pieces it comes in.
+#[derive(Debug, Default)]
+struct Answer {
+    part: Part,
+    /// Whether anything at all has come.
+    begun: bool,
+    /// The line being read, up to its line break.
+    line: Vec<u8>,
+    /// How many bytes of the head have been read.
+    head: usize,
+    status: u16,
+    length: Option<usize>,
+    chunked: bool,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    /// Takes the next bytes of the answer. Returns the answer once it is
+    /// whole: what comes after it is not looked at.
+    fn feed(&mut self, mut input: &[u8]) -> Result<Option<Response>, String> {
+        self.begun |= !input.is_empty();
+        while !input.is_empty() && self.part != Part::Done {
+            match self.part {
+                Part::Status | Part::Fields | Part::Size | Part::Trailer => {
+                    let Some(line) = self.take_line(&mut input)? else {
+                        break;
+                    };
+                    self.read_line(&line)?;
+                }
+                Part::Length(left) => {
+                    let n = left.min(input.len());
+                    self.take_body(&mut input, n);
+                    self.part = if n == left {
+                        Part::Done
+                    } else {
+                        Part::Length(left - n)
+                    };
+                }
+                Part::ToEnd => {
+                    let n = input.len();
+                    self.take_body(&mut input, n);
+                }
+                Part::Data(left) => {
+                    let n = left.min(input.len());
+                    self.take_body(&mut input, n);
+                    self.part = if n == left {
+                        Part::DataEnd(0)
+                    } else {
+                        Part::Data(left - n)
+                    };
+                }
+                Part::DataEnd(seen) => {
+                    parsed(1);
+                    let wanted = if seen == 0 { b'\r' } else { b'\n' };
+                    if input[0] != wanted {
+                        return Err("a chunk does not end where its size says".to_string());
+                    }
+                    input = &input[1..];
+                    self.part = if seen == 0 {
+                        Part::DataEnd(1)
+                    } else {
+                        Part::Size
+                    };
+                }
+                Part::Done => {}
+            }
+        }
+        if self.part == Part::Done {
+            return Ok(Some(self.response()));
+        }
+        Ok(None)
+    }
+
+    /// Says that the connection has ended, so that nothing more will come:
+    /// the answer is then whole or wrong.
+    fn end(&mut self) -> Result<Response, String> {
+        match self.part {
+            _ if !self.begun => Err("the connection was closed without an answer".to_string()),
+            Part::Status | Part::Fields => {
+                Err("the connection ended inside the head of the answer".to_string())
+            }
+            Part::ToEnd | Part::Done => Ok(self.response()),
+            Part::Length(_) | Part::Size | Part::Data(_) | Part::DataEnd(_) | Part::Trailer => {
+                Err("the connection ended inside the body of the answer".to_string())
+            }
+        }
+    }
+
+    fn response(&mut self) -> Response {
+        Response {
+            status: self.status,
+            body: std::mem::take(&mut self.body),
+        }
+    }
+
+    /// Moves the first `n` bytes of `input` to the body.
+    fn take_body(&mut self, input: &mut &[u8], n: usize) {
+        parsed(n);
+        self.body.extend_from_slice(&input[..n]);
+        *input = &input[n..];
+    }
+
+    /// Reads from `input` up to the end of a line, and returns the line
+    /// without its line break once it is whole. A line ends with CR LF; a
+    /// lone LF is part of it.
+    fn take_line(&mut self, input: &mut &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let at = input.iter().position(|&b| b == b'\n');
+        let n = at.map_or(input.len(), |at| at + 1);
+        parsed(n);
+        self.line.extend_from_slice(&input[..n]);
+        *input = &input[n..];
+        let in_head = matches!(self.part, Part::Status | Part::Fields);
+        if in_head {
+            self.head += n;
+            if self.head > MAX_HEAD {
+                return Err("the head of the answer is too long".to_string());
+            }
+        } else if self.line.len() > MAX_HEAD {
+            return Err("a line of the chunked body is too long".to_string());
+        }
+        if at.is_none() || !self.line.ends_with(b"\r\n") {
+            return Ok(None);
+        }
+        let mut line = std::mem::take(&mut self.line);
+        line.truncate(line.len() - 2);
+        Ok(Some(line))
+    }
+
+    /// Takes a whole line of the head, a chunk size or a trailer field.
+    fn read_line(&mut self, line: &[u8]) -> Result<(), String> {
+        match self.part {
+            Part::Status => {
+                let line = head_text(line)?;
+                self.status = status_of(line)
+                    .ok_or_else(|| format!("not an HTTP/1 answer: {:?}", one_line(line)))?;
+                self.part = Part::Fields;
+            }
+            Part::Fields if line.is_empty() => self.part = self.after_head(),
+            Part::Fields => {
+                let line = head_text(line)?;
+                let (name, value) = line.split_once(':').ok_or_else(|| {
+                    format!("a header field without a colon: {:?}", one_line(line))
+                })?;
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    let parsed = value.parse::<usize>();
+                    self.length = Some(parsed.map_err(|_| format!("content-length {value:?}"))?);
+                } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                    self.chunked = value
+                        .rsplit(',')
+                        .next()
+                        .is_some_and(|last| last.trim().eq_ignore_ascii_case("chunked"));
+                }
+            }
+            Part::Size => {
+                let line = std::str::from_utf8(line)
+                    .map_err(|_| "a chunk size that is not text".to_string())?;
+                let size = line.split(';').next().unwrap_or_default().trim();
+                if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "a chunk size that is not a number: {:?}",
+                        one_line(line)
+                    ));
+                }
+                let size = usize::from_str_radix(size, 16)
+                    .ok()
+                    .filter(|&size| size <= MAX_RESPONSE)
+                    .ok_or_else(|| "a chunk larger than an answer may be".to_string())?;
+                self.part = if size == 0 {
+                    Part::Trailer
+                } else {
+                    Part::Data(size)
+                };
+            }
+            // Trailer fields, if there are any, end with an empty line.
+            Part::Trailer if line.is_empty() => self.part = Part::Done,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// What comes after the head that has just ended.
+    fn after_head(&mut self) -> Part {
+        // An interim answer, such as 100 Continue, comes before the real
+        // one.
+        if (100..200).contains(&self.status) {
+            self.head = 0;
+            self.length = None;
+            self.chunked = false;
+            return Part::Status;
+        }
+        match (self.chunked, self.length) {
+            (true, _) => Part::Size,
+            (false, Some(0)) => Part::Done,
+            (false, Some(length)) => Part::Length(length),
+            (false, None) => Part::ToEnd,
+        }
+    }
+}
+
+/// A line of the head as text.
+fn head_text(line: &[u8]) -> Result<&str, String> {
+    std::str::from_utf8(line).map_err(|_| "the head of the answer is not text".to_string())
+}
+
 /// Reads a whole answer from `buf`, or says that it is not all there yet.
 /// `eof` says the connection has ended, so that nothing more will come:
 /// the answer is then whole or wrong.
+#[cfg(test)]
 fn parse_response(buf: &[u8], eof: bool) -> Result<Option<Response>, String> {
-    let mut rest = buf;
-    loop {
-        let Some(end) = find(rest, b"\r\n\r\n") else {
-            if eof {
-                return Err(if buf.is_empty() {
-                    "the connection was closed without an answer".to_string()
-                } else {
-                    "the connection ended inside the head of the answer".to_string()
-                });
-            }
-            if rest.len() > MAX_HEAD {
-                return Err("the head of the answer is too long".to_string());
-            }
-            return Ok(None);
-        };
-        let head = std::str::from_utf8(&rest[..end])
-            .map_err(|_| "the head of the answer is not text".to_string())?;
-        let mut lines = head.split("\r\n");
-        let status_line = lines.next().unwrap_or_default();
-        let status = status_of(status_line)
-            .ok_or_else(|| format!("not an HTTP/1 answer: {:?}", one_line(status_line)))?;
-        let mut length = None;
-        let mut chunked = false;
-        for line in lines {
-            let (name, value) = line
-                .split_once(':')
-                .ok_or_else(|| format!("a header field without a colon: {:?}", one_line(line)))?;
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                let parsed = value.parse::<usize>();
-                length = Some(parsed.map_err(|_| format!("content-length {value:?}"))?);
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value
-                    .rsplit(',')
-                    .next()
-                    .is_some_and(|last| last.trim().eq_ignore_ascii_case("chunked"));
-            }
-        }
-        let body = &rest[end + 4..];
-        // An interim answer, such as 100 Continue, comes before the real
-        // one.
-        if (100..200).contains(&status) {
-            rest = body;
-            continue;
-        }
-        let body = if chunked {
-            // A chunked body ends with an empty line; until one has come
-            // there is no use reading it.
-            if !eof && !body.ends_with(b"\r\n\r\n") {
-                return Ok(None);
-            }
-            match dechunk(body)? {
-                Some(body) => body,
-                None if eof => {
-                    return Err("the connection ended inside the body of the answer".to_string());
-                }
-                None => return Ok(None),
-            }
-        } else if let Some(length) = length {
-            if body.len() < length {
-                if eof {
-                    return Err("the connection ended inside the body of the answer".to_string());
-                }
-                return Ok(None);
-            }
-            body[..length].to_vec()
-        } else if eof {
-            body.to_vec()
-        } else {
-            return Ok(None);
-        };
-        return Ok(Some(Response { status, body }));
+    let mut answer = Answer::default();
+    if let Some(response) = answer.feed(buf)? {
+        return Ok(Some(response));
     }
+    if eof {
+        return answer.end().map(Some);
+    }
+    Ok(None)
 }
 
 /// The status code of an HTTP/1 status line.
@@ -740,14 +911,6 @@ fn status_of(line: &str) -> Option<u16> {
         return None;
     }
     code.parse().ok().filter(|code| (100..600).contains(code))
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let at = haystack
-        .windows(needle.len())
-        .position(|window| window == needle);
-    parsed(at.map_or(haystack.len(), |at| at + needle.len()));
-    at
 }
 
 #[cfg(test)]
@@ -768,48 +931,13 @@ fn parsed(n: usize) {
 fn parsed(_: usize) {}
 
 /// The content of a chunked body, if all of it is there.
-fn dechunk(mut body: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(end) = find(body, b"\r\n") else {
-            return Ok(None);
-        };
-        let line = std::str::from_utf8(&body[..end])
-            .map_err(|_| "a chunk size that is not text".to_string())?;
-        let size = line.split(';').next().unwrap_or_default().trim();
-        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!(
-                "a chunk size that is not a number: {:?}",
-                one_line(line)
-            ));
-        }
-        let size = usize::from_str_radix(size, 16)
-            .ok()
-            .filter(|&size| size <= MAX_RESPONSE)
-            .ok_or_else(|| "a chunk larger than an answer may be".to_string())?;
-        body = &body[end + 2..];
-        if size == 0 {
-            // Trailer fields, if there are any, end with an empty line.
-            loop {
-                let Some(end) = find(body, b"\r\n") else {
-                    return Ok(None);
-                };
-                if end == 0 {
-                    return Ok(Some(out));
-                }
-                body = &body[end + 2..];
-            }
-        }
-        if body.len() < size + 2 {
-            return Ok(None);
-        }
-        if &body[size..size + 2] != b"\r\n" {
-            return Err("a chunk does not end where its size says".to_string());
-        }
-        parsed(size + 2);
-        out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
-    }
+#[cfg(test)]
+fn dechunk(body: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut answer = Answer {
+        part: Part::Size,
+        ..Answer::default()
+    };
+    Ok(answer.feed(body)?.map(|response| response.body))
 }
 
 /// One sample of the Prometheus text format: a name, its labels, and its

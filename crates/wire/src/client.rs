@@ -175,8 +175,9 @@ pub enum ClientError {
     /// flight. The server may or may not have carried it out. The codec
     /// never returns this; a client that keeps the connection does.
     OutcomeUnknown {
-        /// The request, or `None` for every request in flight on the
-        /// connection.
+        /// The request, when the error is about that one alone and the
+        /// client goes on, on a connection made again. `None` when the
+        /// connection is over with every request in flight on it.
         request: Option<RequestId>,
         /// What happened, for a person.
         why: String,
@@ -185,11 +186,16 @@ pub enum ClientError {
 
 impl ClientError {
     /// Whether the connection is over. If not, the error is about one
-    /// request and the connection is as it was.
+    /// request and the client can go on.
     pub fn is_fatal(&self) -> bool {
         !matches!(
             self,
-            ClientError::Request(_) | ClientError::OutputFull { .. }
+            ClientError::Request(_)
+                | ClientError::OutputFull { .. }
+                | ClientError::OutcomeUnknown {
+                    request: Some(_),
+                    ..
+                }
         )
     }
 }

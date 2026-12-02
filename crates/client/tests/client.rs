@@ -104,12 +104,16 @@ impl Peer {
                 return Some(ClientFrame::parse(frame).expect("a frame that decodes"));
             }
             self.at = 0;
-            self.len = match self.stream.read(&mut self.buf) {
-                Ok(n) => n,
-                // A client that goes away with replies it has not read
-                // resets the connection.
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => 0,
-                Err(error) => panic!("reading from the client: {error}"),
+            self.len = loop {
+                match self.stream.read(&mut self.buf) {
+                    Ok(n) => break n,
+                    // A signal that lands in the read is not the client.
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    // A client that goes away with replies it has not read
+                    // resets the connection.
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break 0,
+                    Err(error) => panic!("reading from the client: {error}"),
+                }
             };
             if self.len == 0 {
                 return None;

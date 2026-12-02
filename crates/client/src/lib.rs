@@ -94,15 +94,24 @@
 //! A server closes a connection it has heard nothing from for some time. While
 //! a call is waiting for the server, the client sends a ping on its own
 //! whenever it has sent nothing else for a while: see
-//! [`Client::set_keepalive`]. A client that is not being called sends
-//! nothing, so a program that leaves a client unused for long should call
-//! [`Client::ping`] now and then.
+//! [`Client::set_keepalive`]. A client that is not
+//! being called sends nothing, so a program that leaves a client unused for
+//! long should call [`Client::keep_alive`] now and then.
+//!
+//! The pings also tell the client whether the server is still there. A
+//! network can fail without a word: no socket is closed, and nothing more
+//! comes. Once a ping has fallen due, the client waits
+//! [`set_pong_wait`](Client::set_pong_wait) for anything at all from the
+//! server, and if nothing comes it takes the server to be gone. A call
+//! waiting then fails with [`ClientError::OutcomeUnknown`]: what it sent
+//! may or may not have been carried out.
 //!
 //! # Limits
 //!
 //! Everything the client holds has a limit: requests waiting to be sent
-//! ([`ClientConfig::max_output`]), replies and pushes waiting to be received
-//! ([`Client::set_max_queued`]), and bytes read ahead of the caller
+//! ([`ClientConfig::max_output`]), replies and pushes waiting to be received,
+//! by their number and by their bytes ([`Client::set_max_queued`] and
+//! [`Client::set_max_queued_bytes`]), and bytes read ahead of the caller
 //! ([`Client::set_max_read_ahead`]).
 //!
 //! # Errors
@@ -111,6 +120,7 @@
 //! |---|---|---|
 //! | The server said it is closing (`GOAWAY`) | `ConnectionAborted` | over |
 //! | The server closed without a word | `ConnectionAborted` | over |
+//! | Nothing came from the server for the wait after a ping fell due | `ConnectionAborted` | over |
 //! | The connection ended inside a frame | `UnexpectedEof` | over |
 //! | The server sent something that is not the protocol | `InvalidData` | over |
 //! | TLS failed, or the server's certificate, name or protocol was not accepted | `InvalidData` | over, or never made |
@@ -118,7 +128,7 @@
 //! | A read or write timeout passed | `TimedOut` | as before |
 //! | Replies have to be received first | `WouldBlock` | as before |
 //!
-//! An error of one of the first four kinds, or for a request too large to
+//! An error of one of the first five kinds, or for a request too large to
 //! send, carries a [`ClientError`], which [`io::Error::get_ref`] gives access
 //! to. One from TLS carries the `rustls::Error` the same way when it comes
 //! from connecting. Once a connection is over, every call returns the error
@@ -281,6 +291,17 @@ pub struct Client {
     socket_read_timeout: Option<Duration>,
     /// When the client last sent something.
     last_sent: Instant,
+    /// When something last came from the server.
+    last_heard: Instant,
+    /// How long the client waits for anything from the server once a ping
+    /// has fallen due. `None` takes the server to be there however long it
+    /// is silent.
+    pong_wait: Option<Duration>,
+    /// When a ping fell due, if nothing has come from the server since.
+    ping_due: Option<Instant>,
+    /// A ping to show that the client is there has been queued: once it has
+    /// been sent, a ping has fallen due.
+    ping_queued: bool,
     last_request: RequestId,
     pings: u64,
 }
@@ -473,9 +494,14 @@ impl Client {
             keepalive: Some(DEFAULT_KEEPALIVE),
             socket_read_timeout: None,
             last_sent: Instant::now(),
+            last_heard: Instant::now(),
+            pong_wait: Some(DEFAULT_PONG_WAIT),
+            ping_due: None,
+            ping_queued: false,
             last_request: 0,
             pings: 0,
         };
+        client.inbox.set_max_bytes(DEFAULT_MAX_QUEUED_BYTES);
         client.codec.hello().map_err(wire_error)?;
         // A server gives a new connection only a short time to say what it
         // speaks.
@@ -584,9 +610,14 @@ impl Client {
     /// pings. Zero is not allowed, and less than a millisecond is taken to
     /// be a millisecond. A client starts out with [`DEFAULT_KEEPALIVE`].
     ///
-    /// Pings are sent only while a call is waiting for the server, and at
-    /// the latest after twice the interval. The interval should be well
-    /// under half of the server's idle timeout.
+    /// Pings are sent only while a call is waiting for the server, at the
+    /// latest after twice the interval, and by
+    /// [`keep_alive`](Client::keep_alive). When the interval is longer than
+    /// the wait set by [`set_pong_wait`](Client::set_pong_wait), a call
+    /// that starts on a connection that has been quiet both ways for the
+    /// interval also sends one behind its request. The interval should be
+    /// well under half of the server's idle timeout. Without pings there is
+    /// no telling that the server has gone.
     pub fn set_keepalive(&mut self, interval: Option<Duration>) -> io::Result<()> {
         self.keepalive = nonzero(interval)?.map(|interval| interval.max(MIN_KEEPALIVE));
         Ok(())
@@ -605,15 +636,44 @@ impl Client {
         self.inbox.set_max(max);
     }
 
-    /// Sets how many bytes of replies and pushes may wait to be received.
+    /// Sets how many bytes of replies and pushes may wait to be received,
+    /// as [`set_max_queued`](Client::set_max_queued) sets how many of them.
+    /// A client starts out with [`DEFAULT_MAX_QUEUED_BYTES`]. The queue is
+    /// full when either limit is reached.
+    ///
+    /// A reply or push counts for the bytes of its body, its topic or the
+    /// text of its refusal, and 64 bytes more for itself. An empty queue
+    /// takes one, however large, so a single reply larger than the limit
+    /// can still be waited for.
     pub fn set_max_queued_bytes(&mut self, max: usize) {
-        let _ = max;
+        self.inbox.set_max_bytes(max);
     }
 
-    /// Sets how long the client waits for the server once a ping has
-    /// fallen due.
+    /// Sets how long the client waits for the server once a ping has fallen
+    /// due before it takes the server to be gone. `None` never does. Zero is
+    /// not allowed. A client starts out with [`DEFAULT_PONG_WAIT`].
+    ///
+    /// A ping falls due when the client has sent nothing for the keepalive
+    /// interval ([`set_keepalive`](Client::set_keepalive)), whether or not
+    /// it could send one. If nothing at all comes from the server for this
+    /// long after that, not the answer to the ping nor anything else, the
+    /// server is taken to be gone, as when a network fails without a word
+    /// and no socket is ever closed. A call waiting for the server then
+    /// fails with [`ClientError::OutcomeUnknown`], of the kind
+    /// [`io::ErrorKind::ConnectionAborted`], and the connection is over,
+    /// unless [`set_reconnect`](Client::set_reconnect) has the client
+    /// connect again. Without a keepalive interval no ping falls due.
+    ///
+    /// A server that is working on long requests and has stopped reading
+    /// because it holds as many as it takes at once does not answer a ping
+    /// until it has answered one of them. The wait should be longer than
+    /// the longest such request takes.
     pub fn set_pong_wait(&mut self, wait: Option<Duration>) -> io::Result<()> {
-        nonzero(wait).map(|_| ())
+        self.pong_wait = nonzero(wait)?;
+        if self.pong_wait.is_none() {
+            self.ping_due = None;
+        }
+        Ok(())
     }
 
     /// Sets whether, and for how long, the client connects again when its
@@ -622,8 +682,38 @@ impl Client {
         nonzero(within).map(|_| ())
     }
 
-    /// Keeps an idle connection alive.
+    /// Keeps a connection that is not being used alive, and finds out
+    /// whether the server is still there, without waiting for the server.
+    /// A program that leaves a client unused for long calls it now and
+    /// then, more often than the keepalive interval.
+    ///
+    /// It takes what the server has sent, keeping replies and pushes for
+    /// [`recv`](Client::recv) as far as there is room, and sends a ping
+    /// once the keepalive interval has passed with nothing sent. Once a ping
+    /// has fallen due and nothing has come for the wait set by
+    /// [`set_pong_wait`](Client::set_pong_wait), it fails with
+    /// [`ClientError::OutcomeUnknown`], as a waiting call would.
     pub fn keep_alive(&mut self) -> io::Result<()> {
+        if let Some(failure) = &self.failed {
+            return Err(failure.to_error());
+        }
+        let overdue = self.pong_overdue();
+        let room = self.read_ahead()?;
+        self.take_arrived()?;
+        if self.rpos == self.rlen
+            && self.codec.pending() == 0
+            && let Some(error) = self.read_ended()
+        {
+            return Err(error);
+        }
+        if overdue && room && self.ping_due.is_some() {
+            return Err(self.silent());
+        }
+        let quiet = |every: Duration| self.last_sent.elapsed() >= every;
+        if self.write_end.is_none() && self.keepalive.is_some_and(quiet) {
+            self.queue_ping()?;
+            self.send_queued(None)?;
+        }
         Ok(())
     }
 
@@ -1003,6 +1093,7 @@ impl Client {
     /// is on.
     fn queued(&mut self, request: RequestId) -> io::Result<RequestId> {
         self.last_request = request;
+        self.ping_if_quiet();
         if self.autoflush
             && let Err(error) = self.flush()
             && (self.failed.is_some() || self.write_end.is_some())
@@ -1026,10 +1117,18 @@ impl Client {
 
     /// The error for a queue that has no room.
     fn queue_full(&self) -> io::Error {
+        if self.inbox.len() >= self.inbox.max() {
+            return receive_first(format!(
+                "{} replies and pushes are waiting to be received and the most allowed is {}",
+                self.inbox.len(),
+                self.inbox.max()
+            ));
+        }
         receive_first(format!(
-            "{} replies and pushes are waiting to be received and the most allowed is {}",
-            self.inbox.len(),
-            self.inbox.max()
+            "replies and pushes of {} bytes are waiting to be received and the most allowed \
+             is {} bytes",
+            self.inbox.bytes(),
+            self.inbox.max_bytes()
         ))
     }
 
@@ -1117,17 +1216,8 @@ impl Client {
             if self.rpos < self.rlen {
                 return Ok(());
             }
-            match self.read_end.clone() {
-                Some(ReadEnd::Eof) => {
-                    let error = self.codec.end_of_stream();
-                    return Err(self.wire_failure(error));
-                }
-                Some(ReadEnd::Failed(failure)) => {
-                    let error = failure.to_error();
-                    self.failed = Some(failure);
-                    return Err(error);
-                }
-                None => {}
+            if let Some(error) = self.read_ended() {
+                return Err(error);
             }
             self.rpos = 0;
             self.rlen = 0;
@@ -1144,6 +1234,13 @@ impl Client {
             }
             may_ping = true;
             let mut wait = self.keepalive;
+            // Whether the server has been silent for too long is decided by
+            // a read that begins once the wait for it has passed.
+            let overdue = self.pong_overdue();
+            if let Some(left) = self.pong_left() {
+                let left = left.max(Duration::from_millis(1));
+                wait = Some(wait.map_or(left, |tick| tick.min(left)));
+            }
             if let Some(limit) = self.read_timeout {
                 let spent = started.elapsed();
                 if spent >= limit {
@@ -1162,9 +1259,18 @@ impl Client {
             self.set_socket_read_timeout(wait)?;
             match self.stream.read(&mut self.rbuf) {
                 Ok(0) => self.read_end = Some(ReadEnd::Eof),
-                Ok(n) => self.rlen = n,
-                // A timeout is looked into at the top of the loop.
-                Err(error) if error.kind() == io::ErrorKind::Interrupted || is_timeout(&error) => {}
+                Ok(n) => {
+                    self.rlen = n;
+                    self.heard();
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if is_timeout(&error) => {
+                    if overdue {
+                        return Err(self.silent());
+                    }
+                    // Any other timeout is looked into at the top of the
+                    // loop.
+                }
                 Err(error) => {
                     self.failed = Some(Failure::from_io(&error));
                     return Err(error);
@@ -1173,20 +1279,123 @@ impl Client {
         }
     }
 
+    /// The error for the end of what the server sent, once the bytes read
+    /// before it have been taken, if it has ended: the connection is then
+    /// over.
+    fn read_ended(&mut self) -> Option<io::Error> {
+        match self.read_end.clone()? {
+            ReadEnd::Eof => {
+                let error = self.codec.end_of_stream();
+                Some(self.wire_failure(error))
+            }
+            ReadEnd::Failed(failure) => {
+                let error = failure.to_error();
+                self.failed = Some(failure);
+                Some(error)
+            }
+        }
+    }
+
+    /// Notes that something has come from the server, which shows that it
+    /// is there.
+    fn heard(&mut self) {
+        self.last_heard = Instant::now();
+        self.ping_due = None;
+    }
+
+    /// Whether a ping fell due and the wait for the server after it has
+    /// passed.
+    fn pong_overdue(&self) -> bool {
+        match (self.ping_due, self.pong_wait) {
+            (Some(due), Some(wait)) => due.elapsed() >= wait,
+            _ => false,
+        }
+    }
+
+    /// How much is left of the wait for the server after a ping fell due,
+    /// if one did.
+    fn pong_left(&self) -> Option<Duration> {
+        let (due, wait) = (self.ping_due?, self.pong_wait?);
+        Some(wait.saturating_sub(due.elapsed()))
+    }
+
+    /// The server has been silent for too long after a ping fell due: the
+    /// connection is over, and what was in flight on it may or may not have
+    /// been carried out.
+    fn silent(&mut self) -> io::Error {
+        let wait = self.pong_wait.unwrap_or_default();
+        self.wire_failure(ClientError::OutcomeUnknown {
+            request: None,
+            why: format!("nothing came from the server for {wait:?} after a ping fell due"),
+        })
+    }
+
     /// Shows the server that the client is still there, when nothing else
     /// has been sent for a while. `started` is when the call that is waiting
     /// began.
     fn keepalive_ping(&mut self, started: Instant) -> io::Result<()> {
-        // If something is still waiting to be sent, sending that will do. A
-        // ping with an empty body is one whose answer nobody waits for.
-        if self.codec.output().is_empty()
-            && let Err(error) = self.codec.ping(&[])
-        {
-            return Err(self.wire_failure(error));
-        }
+        self.queue_ping()?;
         // If the server will not take it but has sent something, that comes
         // first.
         self.send_queued(Some(started)).map(|_| ())
+    }
+
+    /// Queues a ping with an empty body, one whose answer nobody waits for,
+    /// unless one is queued already or there is no room for it. It goes
+    /// behind whatever else is queued: a server answers a ping at once,
+    /// where a request may take long. Once it has been sent, a ping has
+    /// fallen due.
+    fn queue_ping(&mut self) -> io::Result<()> {
+        if self.ping_queued || self.codec.output_is_full() {
+            return Ok(());
+        }
+        if let Err(error) = self.codec.ping(&[]) {
+            return Err(self.wire_failure(error));
+        }
+        self.ping_queued = true;
+        Ok(())
+    }
+
+    /// Queues a ping behind a request that has just been queued, if nothing
+    /// has gone either way for the keepalive interval: a connection that has
+    /// been quiet that long may have gone without a word, and the call
+    /// should find that out within the wait for the server, not only once it
+    /// has waited the interval again. That is worth a ping only when the
+    /// interval is the longer of the two.
+    fn ping_if_quiet(&mut self) {
+        let Some(every) = self.keepalive else {
+            return;
+        };
+        if self.pong_wait.is_none_or(|wait| wait >= every)
+            || self.ping_due.is_some()
+            || self.write_end.is_some()
+            || self.last_sent.elapsed() < every
+            || self.last_heard.elapsed() < every
+        {
+            return;
+        }
+        // A ping that cannot be queued now is sent later by the wait, as
+        // ever.
+        if !self.ping_queued && !self.codec.output_is_full() && self.codec.ping(&[]).is_ok() {
+            self.ping_queued = true;
+        }
+    }
+
+    /// Decodes what has been read into the queue for `recv`, as far as there
+    /// is room in it.
+    fn take_arrived(&mut self) -> io::Result<()> {
+        while !self.inbox.is_full() {
+            match self.next_event()? {
+                Some(ClientEvent::Outbound(outbound)) => self.inbox.push(outbound),
+                Some(ClientEvent::GoAway { code, detail }) => {
+                    return Err(self.wire_failure(ClientError::GoneAway { code, detail }));
+                }
+                // The answer to a ping nobody is waiting for.
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(())
     }
 
     /// Sends what is queued and returns whether all of it went out.
@@ -1220,10 +1429,20 @@ impl Client {
                 Ok(n) => {
                     self.codec.advance(n);
                     stalled = None;
+                    if self.keepalive.is_some() {
+                        self.last_sent = Instant::now();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if is_timeout(&error) => {
                     let since = *stalled.get_or_insert_with(Instant::now);
+                    // A ping falls due as it would had the client been able
+                    // to send one.
+                    let quiet = |every: Duration| self.last_sent.elapsed() >= every;
+                    if self.pong_wait.is_some() && self.keepalive.is_some_and(quiet) {
+                        self.ping_due.get_or_insert_with(Instant::now);
+                    }
+                    let overdue = self.pong_overdue();
                     // A server that takes no more is, as a rule, waiting
                     // for its replies to be taken.
                     let room = self.read_ahead()?;
@@ -1233,6 +1452,11 @@ impl Client {
                             "the server ended the connection before it took everything sent".into(),
                         );
                         return Err(self.writes_over(cause));
+                    }
+                    // Only a client that could read and found nothing can
+                    // tell that the server is silent.
+                    if overdue && room && self.ping_due.is_some() {
+                        return Err(self.silent());
                     }
                     if let Some(started) = waiting {
                         if self.rpos < self.rlen {
@@ -1264,6 +1488,12 @@ impl Client {
         }
         if self.keepalive.is_some() {
             self.last_sent = Instant::now();
+        }
+        if self.ping_queued {
+            self.ping_queued = false;
+            if self.pong_wait.is_some() {
+                self.ping_due.get_or_insert_with(Instant::now);
+            }
         }
         Ok(true)
     }
@@ -1298,7 +1528,10 @@ impl Client {
             }
             match self.stream.read(&mut self.rbuf[self.rlen..]) {
                 Ok(0) => self.read_end = Some(ReadEnd::Eof),
-                Ok(n) => self.rlen += n,
+                Ok(n) => {
+                    self.rlen += n;
+                    self.heard();
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if is_timeout(&error) => return true,
                 Err(error) => self.read_end = Some(ReadEnd::Failed(Failure::from_io(&error))),
