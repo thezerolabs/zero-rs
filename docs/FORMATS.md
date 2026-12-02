@@ -94,8 +94,8 @@ it is refused, where 0.2 opens it short.
 ## What an open refuses, and what to do
 
 Three refusals of this version come from files that a person, an earlier
-build or a later one can leave. Each leaves the directory as it is, and the open refuses
-again until the files change.
+build or a later one can leave. Each leaves the directory as it is, and the
+open refuses again until the files change.
 
 - **"segment N+1 is missing below segment N+2, which is prepared and holds
   no record: either a written segment was lost, or a build before this one
@@ -107,7 +107,9 @@ again until the files change.
   build and was stopped while it opened the log, remove the file of segment
   N+2: the log then opens with every record, and the next append starts
   segment N+1 afresh. If that is not known, segment N+1 may have held
-  records: in a replication group, rebuild the node from its peers instead.
+  records, and a log opened without it ends before records it answered
+  for: do not remove the file. In a replication group, rebuild the node
+  from its peers; a node on its own restores its log from a backup.
 - **"the log ends at position E and was closed in order at position C".**
   The segments end below the record of a close in order, which no crash
   does: a segment was damaged, or older segment files were put back beside
