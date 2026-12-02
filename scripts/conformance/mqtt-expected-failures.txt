@@ -14,13 +14,15 @@
 #     suite publishes to topics such as TopicA and TopicA/B.
 #   - SUBSCRIBE to anything but t/<key>, wildcards included, gets the failure return code.
 #   - A will in CONNECT is refused with return code 5.
-#   - No session state is kept (session present is always 0), and pushes are sent at QoS 0.
+#   - Sessions are kept for a client that connects with the clean-session flag off (session present says so), and a
+#     subscription for QoS 1 or 2 is granted QoS 1 and its pushes are sent at QoS 1. QoS 2 is not supported, and
+#     will and retained messages are not.
 test_basic|publishes to TopicA, which is not a bound topic: the carrier closes the connection
 test_retained_message|publishes to topics that are not bound, and subscribes to wildcard filters, which get the failure code
 test_will_message|CONNECT with a will is refused with return code 5
-test_offline_message_queueing|subscribes to a filter that is not t/<key> and keeps no session state
+test_offline_message_queueing|subscribes to a filter that is not t/<key>, which gets the failure code
 test_overlapping_subscriptions|subscribes to wildcard filters, which get the failure code
 test_keepalive|CONNECT with a will, which is refused with return code 5
-test_redelivery_on_reconnect|publishes to a topic that is not bound; no session state is kept across a reconnect
+test_redelivery_on_reconnect|publishes to a topic that is not bound, which the carrier closes the connection for (sessions are kept, but the case cannot get that far)
 test_dollar_topics|subscribes to wildcard filters, which get the failure code
 test_unsubscribe|subscribes to a topic that is not t/<key>, which gets the failure code
