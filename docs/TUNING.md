@@ -23,8 +23,9 @@ A runtime runs in one of two profiles, `zero_rs_runtime::Profile`.
   ring and its timers each time (DX12112). Its sleep counts
   (`Handle::sleeps`) stay at zero, and no sender ever has to wake it. An edge
   thread polls its sockets without waiting and never tells its port it
-  sleeps (DX12115). Every memory setting is on, and the logs are written
-  past the page cache where the storage can (`direct_io`).
+  sleeps (DX12115). Every memory setting is on. The logs go through the
+  page cache, as in the frugal profile: writing them past it (`direct_io`)
+  is a setting of its own, off in both profiles (see "What was run").
 
 Choosing one:
 
@@ -45,11 +46,12 @@ In the frugal profile, pin the partitions (`pin_from`) with durable writes
 through io_uring only after measuring: there, the kernel's threads that
 sync a partition's log run on the partition's one processor (see "Threads
 that are not pinned"), and one caller with durable writes had twice the
-median of unpinned partitions on the build server. It is not the pinning
-itself: with `--uring off` pinned and unpinned partitions did the same, and
-so they did once those threads were kept off (see "What was run"). The
-latency profile keeps them off. With durable writes the latency profile is
-not shown to help either.
+median of unpinned partitions on the build server. The pinning itself was
+not shown to cost anything: with `--uring off` the ranges of pinned and
+unpinned partitions overlapped, and they overlapped once those threads were
+kept off (see "What was run"); overlapping ranges show no difference, not
+that there is none. The latency profile keeps them off. With durable writes
+the latency profile is not shown to help either.
 
 A server follows the profile of the runtime it serves unless
 `ServerConfig::profile` says otherwise. The bench takes
@@ -58,7 +60,8 @@ server (`network`, `h3`, `all`) `--edge-pin-from E` as well, which pins the
 server's edges from processor `E` and puts their processors in the
 runtime's `keep_off`; a run that starts no server (`closed`, `open`) pins
 no edge and keeps nothing off for one. `--prefault on|off` overrides the
-profile's choice of `prefault`. In `zr-bench cluster`, `--pin-from N` pins
+profile's choice of `prefault`, and `--direct-io on|off` sets `direct_io`,
+which no profile sets. In `zr-bench cluster`, `--pin-from N` pins
 node `n`'s partitions from processor `N + n * partitions`.
 
 ### What the latency profile refuses
@@ -96,7 +99,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the whole regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
 | `RuntimeConfig::lock_memory` | off | on | Locks all of the process's memory, now and as it grows. | A finite limit on locked memory without `CAP_IPC_LOCK`; any system but Linux. | No |
 | `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). Without it, the hooks are made once the partition's log and snapshots are open (DX12210). | No `pin_from`; a replica of a group; any system but Linux. | No |
-| `RuntimeConfig::direct_io` | off | on | Writes the partitions' logs past the page cache: each batch, padded to the file system's alignment, in one write that is its own sync (`O_DIRECT`, `RWF_DSYNC`), on io_uring (D401, D404). The log builds each batch in memory on the alignment such a write needs, which the write is made from without a copy (`File::begin_write_sync_from`, `File::direct_mem_align`; `StdStats::direct_staged` counts the copies made otherwise, `StdStats::padding_bytes` the padding). Found by trying as the runtime starts: its storage makes a file in its directory, writes one aligned block to it that way, and removes it (`Storage::write_direct`, `Dir::direct`). The snapshots still go through the page cache. `zr-bench --direct-io on\|off` sets it over the profile's choice. | A storage that does not say how (only `DirStorage` on a `StdDir` does), files not written through io_uring, a file system that does not say how direct writes must be aligned (`statx` with `STATX_DIOALIGN`, Linux 6.1) or refuses the write, a replica of a group; any system but Linux. | No |
+| `RuntimeConfig::direct_io` | off | off | Off in both profiles: measured on one virtual machine's disk only, it showed no lower tail in the latency profile (see "What was run"), so it is for the application to try on its own storage. Writes the partitions' logs past the page cache: each batch, padded to the file system's alignment, in one write that is its own sync (`O_DIRECT`, `RWF_DSYNC`), on io_uring (D401, D404). The log builds each batch in memory on the alignment such a write needs, which the write is made from without a copy (`File::begin_write_sync_from`, `File::direct_mem_align`; `StdStats::direct_staged` counts the copies made otherwise, `StdStats::padding_bytes` the padding). Found by trying as the runtime starts: its storage makes a file in its directory, writes one aligned block to it that way, and removes it (`Storage::write_direct`, `Dir::direct`). The snapshots still go through the page cache. `zr-bench --direct-io on\|off` sets it. | A storage that does not say how (only `DirStorage` on a `StdDir` does), files not written through io_uring, a file system that does not say how direct writes must be aligned (`statx` with `STATX_DIOALIGN`, Linux 6.1) or refuses the write, a replica of a group; any system but Linux. | No |
 
 Each refused setting is named, with why, in `Health::refused`, and the
 runtime starts and serves; a refusal does not make `Health::is_ok` false.
@@ -255,22 +258,46 @@ of a gain:
 - In the latency profile, one caller with durable writes had a higher p99:
   1 999 to 3 211 µs, against 393 to 1 638 µs with default settings. The
   kernel's threads that sync the log were waiting on the partition's
-  processor behind its thread, which never sleeps (DX12401). With them kept
-  off it (DX12403), a second comparison of 8 interleaved rounds gave p99
-  590 to 2 556 µs (median 1 524), against 2 490 to 2 818 µs (median
-  2 654) before, lower in 7 rounds of 8: the ranges overlap by one round
-  (DX12405). With default settings, 516 to 2 228 µs.
+  processor behind its thread, which never sleeps (DX12401). They are now
+  kept off it (DX12403), which repairs that: `/proc` shows them allowed only
+  on the other processors, and a test checks it. It is kept as that repair,
+  not for a speed shown. A second comparison of 8 interleaved rounds gave
+  p99 590 to 2 556 µs (median 1 524), against 2 490 to 2 818 µs (median
+  2 654) before: below the whole of the earlier range in 7 rounds of 8 and
+  inside it in one (DX12405). At p99.9 it did not improve: 1 901 to
+  5 243 µs against 3 867 to 4 063 µs, above all of the earlier range in 3
+  rounds. Nor is the latency profile shown to match the default: with
+  default settings p99 was 516 to 1 507 µs in that comparison, and the
+  latency profile's was above that whole range in 4 rounds of 8. The fix
+  was measured with the logs written through the page cache only.
 - In the frugal profile with the partitions pinned, one caller with durable
   writes had twice the median: 401 to 770 µs, against 176 to 377 µs
-  unpinned. The same cause: in the second comparison the median was 434 to
-  786 µs pinned, 434 to 557 µs with the threads of DX12110 let back onto
-  the partitions' processors (so not DX12110), 217 to 770 µs (217 to
-  320 µs in 6 rounds of 8) with the kernel's threads kept off, and 209 to
-  451 µs unpinned; with `--uring off`, 250 to 524 µs pinned against 209
-  to 369 µs unpinned (DX12406). The frugal profile is left as it is.
+  unpinned. The figures point to the same cause: in the second comparison
+  the median was 434 to 786 µs pinned, 434 to 557 µs with the threads of
+  DX12110 let back onto the partitions' processors (so not DX12110), 217 to
+  770 µs (217 to 320 µs in 6 rounds of 8) with the kernel's threads kept
+  off, and 209 to 451 µs unpinned; with `--uring off`, 250 to 524 µs pinned
+  against 209 to 369 µs unpinned, ranges that overlap (DX12406). The frugal
+  profile is left as it is.
+- With the logs written past the page cache (`direct_io`) in the latency
+  profile, against the same build through the page cache, 8 interleaved
+  rounds (DX12412): every range overlapped, at one caller and with 4 × 64
+  callers, at p99 and at p99.9. One caller: p99 655 to 2 687 µs (median
+  1 770) past it, 836 to 3 277 µs (median 1 475) through it; p99.9 1 901
+  to 4 981 µs (median 3 801) and 2 294 to 6 423 µs (median 3 375). 4 × 64:
+  p99 2 687 to 5 636 µs (median 3 015) and 2 556 to 9 175 µs (median
+  3 441); p99.9 4 325 to 9 175 µs (median 5 898) and 4 850 to 22 020 µs
+  (median 7 143). So `direct_io` is off in both profiles (DX12415). This
+  was one disk, the server's virtual one (no polled queues, write cache
+  write-back), under one kernel, 6.8.
+- Polled completions (`IORING_SETUP_IOPOLL`) and a kernel thread polling
+  the submissions (`IORING_SETUP_SQPOLL`) were tried on that disk too, and
+  are not used (DX12410, DX12411).
 
-Whether either change is kept is decided by a run on a machine with
-processors set aside (`TODO.md`, "Measure on real hardware").
+These figures come from one virtual machine, one disk and one kernel.
+Whether the profile's settings are kept, and whether `direct_io` should be
+on anywhere by default, is decided by a run on a machine with processors
+set aside and NVMe storage (`TODO.md`, "Measure on real hardware").
 
 Not run: a host with processors set aside, interrupts moved or a governor
 set; transparent huge pages `always` or `never`; the lock taken (no limit,
