@@ -941,6 +941,52 @@ fn a_position_a_peer_names_inside_a_run_without_headers_is_taken_only_once_its_h
     }
 }
 
+#[test]
+fn a_replica_whose_peers_released_into_a_higher_run_without_headers_cuts_that_run_where_their_logs_start_and_takes_their_snapshot()
+ {
+    // The batches at 2 and 3 lost their headers, and those at 6 and 7: the
+    // store reports two runs, over 2 and 3 and over 6 and 7. The peers
+    // released up to 6, inside the higher run, and release no further.
+    let (mut g, b, committed) = lost_headers(77, &[2, 3, 6, 7], true);
+    peers_release(&mut g, b, 6);
+    g.start(b);
+    let low = g.replica(b).batch_holding(Lsn(2)).unwrap();
+    assert_eq!((low.first, low.last, low.intact), (Lsn(2), Lsn(3), false));
+    let high = g.replica(b).batch_holding(Lsn(6)).unwrap();
+    assert_eq!(
+        (high.first, high.last, high.intact),
+        (Lsn(6), Lsn(7), false)
+    );
+    assert_eq!(g.replica(b).hash_at(Lsn(6)), None);
+
+    // No peer holds the batches of the lower run any more, and their
+    // snapshot at 6 would be refused while the higher run is whole. A
+    // peer's log starts at 6 with its chain hash there, and its header of
+    // the batch at 7 links that chain hash to the one this log knows at 7:
+    // a batch ends at 6. The higher run is cut there, and the peers'
+    // snapshot at 6 takes the place of everything up to 6.
+    g.recording = true;
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "the group settles: {} faulty",
+        g.replica(b).faulty()
+    );
+    g.recording = false;
+    assert_eq!(
+        g.replica(b).counters().anomalies,
+        0,
+        "it took a snapshot it could not install"
+    );
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    assert!(g.replica(b).counters().probed > 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(5).chain(&more) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
 /// The group of `lost_headers` with the batches at 4 and 5 without headers,
 /// the body of the batch at 2 damaged as well, and the peers released up to
 /// `released`. The backup is started. Returns the group, the backup, the
