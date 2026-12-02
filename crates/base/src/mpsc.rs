@@ -167,6 +167,21 @@ impl<T> Sender<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// How many values have been pushed since the queue was made, wrapping
+    /// at the top of a `usize`. Read by a sender just after its own push,
+    /// it is past the position that push wrote: the value is out of the
+    /// queue once [`Sender::taken`] has reached it.
+    pub fn pushed(&self) -> usize {
+        self.queue.tail.load(Ordering::Relaxed) & !CLOSED
+    }
+
+    /// How many values the receiver has taken since the queue was made,
+    /// wrapping as [`Sender::pushed`] does. It may lag behind the receiver,
+    /// and never runs ahead of it.
+    pub fn taken(&self) -> usize {
+        self.queue.head.load(Ordering::Relaxed)
+    }
 }
 
 impl<T> Receiver<T> {
@@ -281,6 +296,31 @@ mod tests {
             tx.push(i).unwrap();
             assert_eq!(rx.pop(), Some(i));
         }
+    }
+
+    #[test]
+    fn a_sender_tells_how_many_were_pushed_and_how_many_taken() {
+        let (tx, mut rx) = channel::<u32>(4);
+        let other = tx.clone();
+        assert_eq!((tx.pushed(), tx.taken()), (0, 0));
+        tx.push(1).unwrap();
+        let mine = tx.pushed();
+        other.push(2).unwrap();
+        assert_eq!((mine, tx.pushed(), other.pushed()), (1, 2, 2));
+        assert_eq!(rx.pop(), Some(1));
+        assert_eq!(tx.taken(), 1);
+        assert!(tx.taken() >= mine, "the first push is out of the queue");
+        assert_eq!(rx.pop(), Some(2));
+        assert_eq!(other.taken(), 2);
+        // A full queue counts nothing it did not take, and a closed one
+        // keeps its count.
+        for i in 0..4 {
+            tx.push(i).unwrap();
+        }
+        assert_eq!(tx.push(9), Err(9));
+        assert_eq!(tx.pushed(), 6);
+        rx.close(|_| {});
+        assert_eq!((tx.pushed(), tx.taken()), (6, 6));
     }
 
     #[test]
