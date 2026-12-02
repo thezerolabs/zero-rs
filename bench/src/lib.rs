@@ -233,6 +233,19 @@ type ClientShare = (u64, u64, Histogram, BTreeMap<String, u64>);
 fn keep_on_their_way<S>(
     depth: usize,
     deadline: Instant,
+    submit: impl FnMut() -> (S, Call<Outcome<Ledger>>),
+    answered: impl FnMut(S, &Outcome<Ledger>),
+) -> ClientShare {
+    keep_on_their_way_from(depth, Instant::now(), deadline, submit, answered)
+}
+
+/// As [`keep_on_their_way`], with the caller's first look at the clock
+/// taken to read `now`: a caller whose clock started at `now` sends its
+/// first commands whenever it gets to them, if `deadline` is after `now`.
+fn keep_on_their_way_from<S>(
+    depth: usize,
+    mut now: Instant,
+    deadline: Instant,
     mut submit: impl FnMut() -> (S, Call<Outcome<Ledger>>),
     mut answered: impl FnMut(S, &Outcome<Ledger>),
 ) -> ClientShare {
@@ -241,7 +254,6 @@ fn keep_on_their_way<S>(
     let mut refused = BTreeMap::new();
     let mut waiting: VecDeque<(Instant, S, Call<Outcome<Ledger>>)> = VecDeque::new();
     loop {
-        let now = Instant::now();
         if now < deadline {
             while waiting.len() < depth.max(1) {
                 // The clock starts before the command is handed over: what
@@ -263,6 +275,7 @@ fn keep_on_their_way<S>(
             tally(&outcome, &mut refused);
         }
         answered(about, &outcome);
+        now = Instant::now();
     }
     (ops, failed, latency, refused)
 }
@@ -275,6 +288,12 @@ fn on_their_way_at_most(callers: usize, depth: usize) -> u64 {
 
 /// Keeps `depth` commands of `load` on their way from each of `threads`
 /// threads for `duration`.
+///
+/// Each thread's clock starts when the thread first runs, and its first
+/// commands go out at that instant: a thread that a busy machine runs late
+/// still sends for `duration`, and a loop of any duration above zero sends
+/// at least `depth` commands from each thread. The report's time runs from
+/// the call to the last answer.
 pub fn closed_loop(
     handle: &Handle<Ledger>,
     threads: usize,
@@ -284,16 +303,17 @@ pub fn closed_loop(
 ) -> Report {
     let load = *load;
     let started = Instant::now();
-    let deadline = started + duration;
     let workers: Vec<_> = (0..threads.max(1))
         .map(|t| {
             let handle = handle.clone();
             std::thread::spawn(move || {
+                let first = Instant::now();
                 let mut next = t as u64 * 1_000_003;
                 let mut idem = load.idem_keys();
-                keep_on_their_way(
+                keep_on_their_way_from(
                     depth,
-                    deadline,
+                    first,
+                    first + duration,
                     || {
                         next += 1;
                         let key = KeyBuf::new(next, load.keys);

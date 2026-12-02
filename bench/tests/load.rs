@@ -126,8 +126,7 @@ fn a_payload_is_in_the_record_so_one_too_large_for_a_record_is_refused() {
     };
     // 100 a second for a twentieth of a second: the open loop sends the 5
     // commands of its schedule however late its thread first runs, so what
-    // is checked is a count and not what a window of time held. A closed
-    // loop whose thread first runs after its deadline sends nothing.
+    // is checked is a count and not what a window of time held.
     let report = open_loop(&handle, 100, &load, Duration::from_millis(50), 1);
     assert_eq!((report.ops, report.failed), (5, 5), "{report}");
     assert_eq!(report.refused.get("TooLarge"), Some(&5), "{report}");
