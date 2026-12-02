@@ -145,6 +145,31 @@ fn a_payload_is_in_the_record_so_one_too_large_for_a_record_is_refused() {
 }
 
 #[test]
+fn each_thread_of_a_closed_loop_sends_however_late_it_first_runs_and_its_refusals_are_counted() {
+    let runtime = runtime(1);
+    let handle = runtime.handle();
+    // Every command is refused, being too large for a record.
+    let load = Load {
+        keys: 1,
+        payload: 4 << 20,
+        idem: false,
+    };
+    // A thread's clock starts when the thread first runs, and its first
+    // commands go out at that instant, so even a closed loop of a
+    // nanosecond sends 2 from each of its 3 threads, however late each
+    // first runs; and no more, as no command is answered within a
+    // nanosecond. The refusals of every thread are counted by reason.
+    let report = closed_loop(&handle, 3, 2, &load, Duration::from_nanos(1));
+    assert_eq!((report.ops, report.failed), (6, 6), "{report}");
+    assert_eq!(report.latency.count(), 6, "{report}");
+    assert_eq!(report.refused.get("TooLarge"), Some(&6), "{report}");
+    assert_eq!(report.refused.len(), 1, "{report}");
+    assert_eq!(Counted::of(&handle), Counted::default());
+    drop(handle);
+    runtime.shutdown();
+}
+
+#[test]
 fn a_payload_and_an_idempotency_key_ride_on_every_command_over_the_native_protocol() {
     let runtime = runtime(2);
     let handle = runtime.handle();
