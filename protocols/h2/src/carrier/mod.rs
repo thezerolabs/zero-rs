@@ -2,14 +2,16 @@
 //!
 //! The carrier is split by what it deals with: [`input`] reads the preface
 //! and frames, [`requests`] turns header blocks and DATA into requests,
-//! [`output`] sends what the handler asks for, and [`timer`] holds the
-//! deadlines. This file has the state they share and the ways a stream or
-//! the connection ends.
+//! [`output`] sends what the handler asks for, [`timer`] holds the
+//! deadlines, and [`window`] counts what a client may do only so often.
+//! This file has the state they share and the ways a stream or the
+//! connection ends.
 
 mod input;
 mod output;
 mod requests;
 mod timer;
+mod window;
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -22,6 +24,8 @@ use crate::config::H2Config;
 use crate::frame::{self, DEFAULT_WINDOW, MAX_FRAME_SIZE, MAX_WINDOW, error, setting};
 use crate::hpack::{self, DEFAULT_TABLE_SIZE};
 use crate::request::Kind;
+
+use window::Window;
 
 /// How much is read from the connection at a time.
 const READ_CHUNK: usize = 16 * 1024;
@@ -383,13 +387,12 @@ pub struct H2Carrier<H: HttpHandler> {
     local_window: u32,
     settings_acked: bool,
 
-    /// Stream resets counted since `resets_since`.
-    resets: u32,
-    resets_since: Nanos,
-    /// SETTINGS frames counted since `settings_since`: every one but the
-    /// two that the start of a connection asks of a client.
-    settings_seen: u32,
-    settings_since: Nanos,
+    /// The stream resets that the client caused, counted over the
+    /// `reset_window` that ends now.
+    resets: Window,
+    /// The SETTINGS frames counted over the same length of time: every one
+    /// but the two that the start of a connection asks of a client.
+    settings_seen: Window,
     /// How many times a stream has been visited by a walk that a SETTINGS
     /// frame set off, for the test that counts them.
     #[cfg(test)]
@@ -470,10 +473,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             recv_credit: 0,
             local_window: DEFAULT_WINDOW,
             settings_acked: false,
-            resets: 0,
-            resets_since: 0,
-            settings_seen: 0,
-            settings_since: 0,
+            resets: Window::default(),
+            settings_seen: Window::default(),
             #[cfg(test)]
             walked: 0,
             empty_frames: 0,
@@ -513,8 +514,6 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// section 3.4) and starts the wait for the client's.
     fn start(&mut self, now: Nanos) {
         self.started = true;
-        self.resets_since = now;
-        self.settings_since = now;
         self.handshake_deadline = Some(now.saturating_add(self.config.handshake_timeout));
         let mut settings = vec![
             (
@@ -611,11 +610,25 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
     }
 
-    /// Resets a stream that is open, by the carrier's own decision.
+    /// Resets a stream that is open, for a reason that is the handler's, the
+    /// clock's or the server's: nothing the client sent set it off. The
+    /// reset does not count against the limit on resets.
     fn reset_stream(&mut self, id: u32, code: u32, gateway: &mut dyn Dispatch) {
         if self.streams.contains_key(&id) {
             frame::put_rst_stream(&mut self.out, id, code);
             self.close_stream(id, Closed::ByUs, gateway);
+        }
+    }
+
+    /// Resets a stream that is open because of a frame the client sent that
+    /// broke no rule and still leaves the carrier nothing else to do: the
+    /// end of a tunnel that the handler has not answered, or bytes for such
+    /// a tunnel that there is no room to keep. The client had the exchange
+    /// dropped, as surely as with a reset of its own, so the reset counts
+    /// against the limit on resets (DX11859).
+    fn reset_for_client(&mut self, id: u32, code: u32, gateway: &mut dyn Dispatch) {
+        if self.count_reset(gateway) {
+            self.reset_stream(id, code, gateway);
         }
     }
 
@@ -635,16 +648,12 @@ impl<H: HttpHandler> H2Carrier<H> {
     }
 
     /// Counts a stream reset that the client caused. Returns false, having
-    /// ended the connection, if that is one too many for the time window.
-    /// This is what stops a client from opening and resetting streams as
-    /// fast as it can send.
+    /// ended the connection, if that is one too many for the `reset_window`
+    /// that ends now. This is what stops a client from opening and
+    /// resetting streams as fast as it can send.
     fn count_reset(&mut self, gateway: &mut dyn Dispatch) -> bool {
-        if self.now.saturating_sub(self.resets_since) >= self.config.reset_window {
-            self.resets_since = self.now;
-            self.resets = 0;
-        }
-        self.resets = self.resets.saturating_add(1);
-        if self.resets > self.config.max_resets {
+        let resets = self.resets.count(self.now, self.config.reset_window);
+        if resets > self.config.max_resets {
             self.connection_error(error::ENHANCE_YOUR_CALM, "too many streams reset", gateway);
             return false;
         }
@@ -653,17 +662,13 @@ impl<H: HttpHandler> H2Carrier<H> {
 
     /// Counts a SETTINGS frame that the start of the connection did not ask
     /// for. Returns false, having ended the connection, if that is one too
-    /// many for the time window. The window and the limit are those of the
-    /// resets, and the count is the SETTINGS frames' own. This is what stops
-    /// a client from sending SETTINGS frames as fast as it can read the
-    /// answers.
+    /// many for the `reset_window` that ends now. The length of time and
+    /// the limit are those of the resets, and the count is the SETTINGS
+    /// frames' own. This is what stops a client from sending SETTINGS frames
+    /// as fast as it can read the answers.
     fn count_settings(&mut self, gateway: &mut dyn Dispatch) -> bool {
-        if self.now.saturating_sub(self.settings_since) >= self.config.reset_window {
-            self.settings_since = self.now;
-            self.settings_seen = 0;
-        }
-        self.settings_seen = self.settings_seen.saturating_add(1);
-        if self.settings_seen > self.config.max_resets {
+        let seen = self.settings_seen.count(self.now, self.config.reset_window);
+        if seen > self.config.max_resets {
             self.connection_error(
                 error::ENHANCE_YOUR_CALM,
                 "too many SETTINGS frames",

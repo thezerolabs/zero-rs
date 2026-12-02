@@ -295,11 +295,14 @@ impl<H: HttpHandler> H2Carrier<H> {
                     // tunnel. The bytes are kept until it does, and their
                     // room is not given back before then, so the client can
                     // send no more than one window of them. They have to fit
-                    // in the server's budget too.
+                    // in the server's budget too. Where they do not, the
+                    // client has had an exchange dropped that the handler
+                    // still works on, by sending ahead of the answer, and
+                    // the reset counts as one of its own does.
                     stream.held.extend_from_slice(data);
                     let holds = stream.holds();
                     if !stream.charge.hold(gateway.budget(), holds) {
-                        self.reset_stream(id, error::CANCEL, gateway);
+                        self.reset_for_client(id, error::CANCEL, gateway);
                         return;
                     }
                     self.credit_stream(id, length - data.len() as u32);
@@ -354,7 +357,9 @@ impl<H: HttpHandler> H2Carrier<H> {
 
     /// The client ended its side of a tunnel. The handler is told that the
     /// exchange is over, and this side is ended too: cleanly if the tunnel
-    /// was open, with a reset if the handler had not answered yet.
+    /// was open, with a reset if the handler had not answered yet. That
+    /// reset is the client's doing, a request taken back before its answer,
+    /// and counts against the limit on resets.
     fn tunnel_ended(&mut self, id: u32, gateway: &mut dyn Dispatch) {
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
@@ -378,7 +383,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             self.wake(id);
             self.watch(id);
         } else {
-            self.reset_stream(id, error::CANCEL, gateway);
+            self.reset_for_client(id, error::CANCEL, gateway);
         }
     }
 

@@ -148,10 +148,23 @@
 //!   Each is still checked in its place: one that would take a stream
 //!   window past the largest there is ends the connection, whatever follows
 //!   it in the frame.
-//! * Resets the carrier makes for its own reasons, such as a timeout or a
-//!   handler's `HttpOut::Reset`, do not count against
-//!   [`H2Config::max_resets`]. Resets the client sends for open streams and
-//!   resets that answer a client's mistake do.
+//! * A reset counts against [`H2Config::max_resets`] when a frame of the
+//!   client's sets it off: the client's own reset of an open stream, a reset
+//!   that answers its mistake, and the reset of an extended `CONNECT` that
+//!   the handler has not answered, whether the client ended it or sent bytes
+//!   ahead of the answer that there was no room to keep. Resets the carrier
+//!   makes for other reasons do not count: a handler's `HttpOut::Reset`, a
+//!   response that the client did not take in time or that outgrew what may
+//!   wait for it or the room in the server's budget, and the reset after a
+//!   complete response to a request that is still arriving.
+//! * Resets and SETTINGS frames are each counted over the
+//!   [`H2Config::reset_window`] that ends at the one being counted, so there
+//!   is no edge at which a count starts again. The count is kept in eight
+//!   slices of that length, not as a time for each event. Never more than
+//!   the limit pass in seven eighths of it, and a client that keeps to the
+//!   limit in every stretch of it is never closed. In between, up to one
+//!   short of twice the limit can pass in one stretch of it, as two bursts
+//!   with seven eighths of it between them.
 //! * Something a handler asks for that the state of the exchange does not
 //!   allow, such as a second response, resets the stream with
 //!   INTERNAL_ERROR. Output for a stream the handler no longer holds is

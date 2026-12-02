@@ -44,19 +44,34 @@ pub struct H2Config {
     pub max_pending_output: usize,
     /// How many streams may be reset within [`H2Config::reset_window`]
     /// before the connection is closed with ENHANCE_YOUR_CALM. Counted are
-    /// the streams a client resets while they are open, and the streams the
-    /// carrier has to reset because the client broke a rule or went over a
-    /// limit. This is the defence against the rapid reset attack.
+    /// the resets that a frame of the client's sets off: its own reset of a
+    /// stream that is open, the reset of a stream because the client broke
+    /// a rule or went over a limit, and the reset of an extended CONNECT
+    /// that the handler has not answered, when the client ends it or sends
+    /// bytes ahead of the answer that there is no room to keep. Not counted
+    /// are the resets a handler asks for, the reset of a response that the
+    /// client did not take in time or that outgrew
+    /// [`H2Config::max_pending_output`] or the room in the server's budget,
+    /// and the reset that follows a complete response to a request still
+    /// arriving (DX11859). This is the defence against the rapid reset
+    /// attack.
     ///
     /// The same number is the most SETTINGS frames a client may send within
-    /// that window, acknowledgements that answer nothing among them. They
-    /// are counted by themselves, apart from the resets, and the two that
-    /// the start of a connection asks of a client are not counted: its
-    /// first SETTINGS frame and its acknowledgement of the carrier's. One
-    /// more closes the connection with ENHANCE_YOUR_CALM (DX11858).
+    /// that length of time, acknowledgements that answer nothing among
+    /// them. They are counted by themselves, apart from the resets, and the
+    /// two that the start of a connection asks of a client are not counted:
+    /// its first SETTINGS frame and its acknowledgement of the carrier's.
+    /// One more closes the connection with ENHANCE_YOUR_CALM (DX11858).
     pub max_resets: u32,
-    /// The length of the window over which resets are counted, and SETTINGS
-    /// frames.
+    /// The length of time over which resets are counted, and SETTINGS
+    /// frames. It ends at the one being counted, so there is no edge at
+    /// which a count starts again. The count is kept in eight slices of
+    /// this length, not as a time for each event, and what that gives is
+    /// this: never more than [`H2Config::max_resets`] pass in seven eighths
+    /// of this length, and a client that keeps to the limit in every
+    /// stretch of this length is never closed for it. In between, up to one
+    /// short of twice the limit can pass in one stretch of this length, as
+    /// two bursts with seven eighths of it between them (DX11860).
     pub reset_window: Nanos,
     /// The most PING acknowledgements that may wait to be written. A client
     /// that sends PING frames faster than it reads the answers reaches this

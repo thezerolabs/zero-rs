@@ -143,6 +143,106 @@ fn the_limit_on_resets_holds_across_any_stretch_of_the_window() {
 }
 
 #[test]
+fn a_client_that_keeps_to_the_limit_in_every_stretch_of_the_window_is_never_closed() {
+    let config = H2Config {
+        max_resets: 10,
+        reset_window: 30 * SECOND,
+        idle_timeout: 600 * SECOND,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    let mut stream = 1;
+    // So many resets and as many SETTINGS frames, all at once.
+    let mut burst = |s: &mut Session, events: u32| {
+        for _ in 0..events {
+            s.get(stream, "/");
+            s.send(&wire::rst_stream(stream, code::CANCEL));
+            stream += 2;
+            s.settings(&[]);
+            assert_eq!(s.next(), Event::SettingsAck);
+        }
+    };
+    s.advance(1_234_567);
+    // Ten of each in every thirty seconds, as three bursts at times that
+    // are no round part of the window. Each burst comes thirty seconds to
+    // the nanosecond after the one before it of the same size, which is a
+    // whole window old by then and counts no more: the client is at the
+    // limit all the time and never over it.
+    for _ in 0..20 {
+        burst(&mut s, 3);
+        s.advance(7 * SECOND + 1);
+        burst(&mut s, 3);
+        s.advance(6 * SECOND + 4);
+        burst(&mut s, 4);
+        s.advance(17 * SECOND - 5);
+    }
+    // The last four are thirteen seconds old. When they are a window old,
+    // all ten at once, and again a window later each time.
+    s.advance(13 * SECOND + 5);
+    for _ in 0..5 {
+        burst(&mut s, 10);
+        s.advance(30 * SECOND);
+    }
+    // And with more than a window between them, a little more each time.
+    for n in 0..8 {
+        burst(&mut s, 10);
+        s.advance(30 * SECOND + n * 1_777_777_777);
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+}
+
+#[test]
+fn resets_of_responses_that_the_client_does_not_take_do_not_count() {
+    // The client allows no data on its streams, and does not change its
+    // mind.
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 2,
+            max_pending_output: 1_000,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    // Responses that wait for room until their time is up.
+    for n in 0..5 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![respond(u64::from(1 + 2 * n))]);
+        assert_eq!(s.exchange(1 + 2 * n).status(), 200);
+    }
+    s.advance(30 * SECOND);
+    for n in 0..5 {
+        s.expect_reset(1 + 2 * n, code::CANCEL);
+    }
+    // Streamed output that outgrows what may wait for the client.
+    for n in 5..10 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![
+            HttpOut::Head {
+                stream: u64::from(1 + 2 * n),
+                response: HttpResponse::new(200),
+            },
+            HttpOut::Data {
+                stream: u64::from(1 + 2 * n),
+                data: Bytes::from(vec![b'#'; 2_000]),
+            },
+        ]);
+        assert_eq!(s.exchange(1 + 2 * n).reset, Some(code::CANCEL));
+    }
+    s.expect_alive();
+    // What is left to the client is what the limit says.
+    for n in 10..12 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.expect_alive();
+    s.get(25, "/");
+    s.send(&wire::rst_stream(25, code::CANCEL));
+    s.expect_goaway(code::ENHANCE_YOUR_CALM);
+}
+
+#[test]
 fn resets_that_answer_what_the_client_did_wrong_count_too() {
     // Requests that are malformed.
     let config = H2Config {
