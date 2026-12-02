@@ -3,6 +3,7 @@
 
 use bytes::Bytes;
 use zero_rs_h2::H2Config;
+use zr_gateway::Budget;
 use zr_http::{HttpOut, HttpResponse};
 
 use crate::script::{Answer, Script};
@@ -316,4 +317,78 @@ fn what_a_tunnel_has_waiting_for_the_client_is_bounded() {
     s.send(&wire::data(1, b"anyone?", false));
     assert!(s.script().tunnel.is_empty());
     assert!(s.events.is_empty());
+}
+
+#[test]
+fn extended_connects_that_end_unanswered_count_against_the_limit_on_resets() {
+    let config = H2Config {
+        max_resets: 10,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    // Each is handed to the handler and ended by the client before the
+    // handler has answered, in the frame that opens it or in the next. The
+    // carrier resets it, and the client is the one that had it reset: this
+    // is a request taken back, whatever the frame that does it.
+    let mut taken = 0;
+    for n in 0..50 {
+        let stream = 1 + 2 * n;
+        if n % 2 == 0 {
+            s.request(stream, &connect_fields("/"), true);
+        } else {
+            s.request(stream, &connect_fields("/"), false);
+            s.send(&wire::data(stream, &[], true));
+        }
+        if s.is_done() {
+            break;
+        }
+        s.expect_reset(stream, code::CANCEL);
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 10,
+        "extended CONNECTs ended unanswered that were taken with max_resets at 10"
+    );
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 21);
+    assert_eq!(why, "too many streams reset");
+    // The handler was given eleven of them, and told that each was over.
+    assert_eq!(s.script().requests.len(), 11);
+    assert_eq!(s.script().closed.len(), 11);
+    assert!(s.script().held().is_empty());
+}
+
+#[test]
+fn tunnels_whose_early_bytes_find_no_room_count_against_the_limit_on_resets() {
+    let config = H2Config {
+        max_resets: 10,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    s.gateway.budget = Budget::new(1_000);
+    // The handler has each request and has not answered. The client sends
+    // more bytes ahead of the answer than there is room to keep, and the
+    // stream is reset for it. It is a frame of the client's that has an
+    // exchange dropped while the handler still works on it.
+    let mut taken = 0;
+    for n in 0..50 {
+        let stream = 1 + 2 * n;
+        s.request(stream, &connect_fields("/"), false);
+        s.send(&wire::data(stream, &[b'.'; 2_000], false));
+        if s.is_done() {
+            break;
+        }
+        s.expect_reset(stream, code::CANCEL);
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 10,
+        "tunnels reset for early bytes without room that were taken with max_resets at 10"
+    );
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 21);
+    assert_eq!(why, "too many streams reset");
+    assert_eq!(s.script().requests.len(), 11);
+    assert_eq!(s.script().closed.len(), 11);
+    assert!(s.script().held().is_empty());
 }

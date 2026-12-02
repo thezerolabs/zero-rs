@@ -99,6 +99,50 @@ fn the_count_of_resets_starts_again_after_a_while() {
 }
 
 #[test]
+fn the_limit_on_resets_holds_across_any_stretch_of_the_window() {
+    let config = H2Config {
+        max_resets: 10,
+        reset_window: 30 * SECOND,
+        idle_timeout: 600 * SECOND,
+        ..H2Config::default()
+    };
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    let mut stream = 1;
+    let mut reset = |s: &mut Session| {
+        s.get(stream, "/");
+        s.send(&wire::rst_stream(stream, code::CANCEL));
+        stream += 2;
+    };
+    // Nothing is counted for the length of a window. Then one reset, and
+    // nine more a nanosecond short of a window after it: ten within the
+    // window, which is what is allowed.
+    s.advance(30 * SECOND);
+    reset(&mut s);
+    s.advance(30 * SECOND - 1);
+    for _ in 0..9 {
+        reset(&mut s);
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    // A nanosecond on, the first is a whole window old and counts no more,
+    // so there is room for one. The nine are a nanosecond old. A count that
+    // began again here, a window after the first, would take ten on top of
+    // them.
+    s.advance(1);
+    let mut taken = 0;
+    for _ in 0..20 {
+        reset(&mut s);
+        if s.is_done() {
+            break;
+        }
+        taken += 1;
+    }
+    assert_eq!(taken, 1, "resets taken a nanosecond after nine others");
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+}
+
+#[test]
 fn resets_that_answer_what_the_client_did_wrong_count_too() {
     // Requests that are malformed.
     let config = H2Config {

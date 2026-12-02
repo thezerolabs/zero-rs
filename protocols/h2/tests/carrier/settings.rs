@@ -204,3 +204,50 @@ fn a_flood_of_settings_frames_closes_the_connection() {
     }
     s.expect_alive();
 }
+
+#[test]
+fn the_limit_on_settings_frames_holds_across_any_stretch_of_the_window() {
+    let config = H2Config {
+        max_resets: 10,
+        reset_window: 30 * SECOND,
+        idle_timeout: 600 * SECOND,
+        ..H2Config::default()
+    };
+    let mut s = Session::open(config);
+    // Nothing is counted for the length of a window. Then one SETTINGS
+    // frame, and nine more a nanosecond short of a window after it, four of
+    // them acknowledgements that answer nothing: ten within the window,
+    // which is what is allowed.
+    s.advance(30 * SECOND);
+    s.settings(&[]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    s.advance(30 * SECOND - 1);
+    for _ in 0..5 {
+        s.settings(&[]);
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    for _ in 0..4 {
+        s.send(&wire::settings_ack());
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    // A nanosecond on, the first is a whole window old and counts no more,
+    // so there is room for one. The nine are a nanosecond old. A count that
+    // began again here, a window after the first, would take ten on top of
+    // them.
+    s.advance(1);
+    let mut taken = 0;
+    for _ in 0..20 {
+        s.send(&wire::settings(&[]));
+        if s.is_done() {
+            break;
+        }
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 1,
+        "SETTINGS frames taken a nanosecond after nine others"
+    );
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many SETTINGS frames");
+}
