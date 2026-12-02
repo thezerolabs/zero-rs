@@ -12,6 +12,317 @@ The protocol conformance scripts are not in the repository yet. Until they
 are, each supported line names the tests that check it. The crate
 documentation of each binding has the full rules.
 
+## HTTP/1.1
+
+The carrier is `protocols/h1` (`H1Carrier`). It serves HTTP/1.1 and answers
+HTTP/1.0, over TCP and TLS (ALPN `http/1.1`). Its requests go to the web
+binding (see "The web binding").
+
+### Supported
+
+| What | Checked by |
+|---|---|
+| Persistent connections, one exchange at a time in order; pipelined requests wait and are answered in order. | `protocols/h1/tests/carrier.rs` |
+| Request bodies framed by `Content-Length` or by the chunked coding, with chunk extensions and trailers (checked, then dropped). | `protocols/h1/tests/carrier.rs` |
+| `Expect: 100-continue`: `100 Continue` before the body is read, unless the body is already refused (413). | `protocols/h1/tests/carrier.rs` (`expect_100_continue_is_answered_before_the_body_is_read`) |
+| Streamed responses, chunked; to HTTP/1.0, ended by the close. | `protocols/h1/tests/carrier.rs` |
+| The WebSocket upgrade of RFC 6455 (version 13), handed to the web binding as a tunnel. | `protocols/web/tests/websocket.rs`, `protocols/web/tests/end_to_end.rs` |
+| HTTP/2 on the same cleartext listener, chosen by the first four bytes (`PRI `), and over TLS by ALPN (D103). | `crates/server/tests/h2.rs` |
+| The check of an authority and of `content-length` that HTTP/2 and HTTP/3 use too; field names and values are held by the parser to the same rules. The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/1.1 as by HTTP/2 and HTTP/3; outside the table the versions differ where their RFCs do. | `protocols/h1/tests/conformance.rs` |
+| A bare LF ends a line of the request head as CRLF does (RFC 9112 section 2.2 lets a server take it); the size line of a chunk must end in CRLF. | `protocols/h1/src/parse.rs` (`bare_line_feeds_end_lines_too`), `protocols/h1/tests/carrier.rs` |
+| A minimum rate both ways (1 KiB a second by default) for slow requests and slow readers. | `protocols/h1/tests/pace.rs` |
+
+### Refused, and how the client is told
+
+Every refusal is a response, after which the connection is closed.
+
+- Framing that could be read two ways (RFC 9112 section 6.3):
+  `Content-Length` with `Transfer-Encoding`, `Content-Length` values that
+  differ or are not one number, a `Transfer-Encoding` that does not end in
+  `chunked`, `Transfer-Encoding` in an HTTP/1.0 request: 400.
+- A request with no `Host`, two, or one that holds what a URI does not allow
+  in an authority (RFC 3986 section 3.2), or a comma: 400. Field names that
+  are not tokens and field values with control characters: 400.
+- A head over 16 KiB or 64 fields: 431. A target too long: 414. A body over
+  the handler's limit (1 MiB by default): 413. A request slower than the
+  minimum rate: 408. A body that finds the server's memory budget full: 503.
+- `CONNECT`: 501. A version other than 1.0 and 1.1: 505.
+- A client that does not read what is sent to it at the minimum rate, or
+  lets more than 1 MiB of a streamed response wait: the connection is
+  closed.
+
+### Left out, and why
+
+- `CONNECT` tunnels: this is an origin server, and the only tunnel it opens
+  is the WebSocket.
+- `Upgrade: h2c` is not acted on: RFC 9113 section 3.1 deprecates it, and
+  prior knowledge does the same in fewer round trips.
+- Interim responses other than `100 Continue`: the handler interface has no
+  call for them.
+- Lingering after an error response to read what the client still sends (RFC
+  9112 section 9.6): that is for the owner of the socket.
+- Request trailers are not given to the application, which has no use for
+  them.
+
+### What a client must do to be safe
+
+- A request whose response did not arrive, because the connection closed,
+  has an unknown outcome. Queries, subscriptions and blob loads can be sent
+  again as they are. A command can be sent again only with the same
+  `idempotency-key` (see "The web binding").
+- Pipelined requests behind one that closed the connection were not read:
+  send them again.
+- A 503 with `retry-after` means wait that long before sending again. Some
+  503s (`stopped`, `notleader`) leave a command's outcome unknown: send a
+  command again only with the same `idempotency-key`.
+
+## HTTP/2
+
+The carrier is `protocols/h2` (`H2Carrier`), for RFC 9113. Header
+compression (HPACK, RFC 7541) is `zero_rs_h2::hpack`.
+
+### Supported
+
+| What | Checked by |
+|---|---|
+| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. h2spec 2.6.0 passes 145 of 146 cases over TLS, none failing (D140). | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs` |
+| Every frame type, checked as section 6 asks; errors answered as section 5.4 asks. Frames of unknown types are ignored. | `protocols/h2/tests/carrier/framing.rs`, `robustness.rs` |
+| Up to 128 streams at once (`max_concurrent_streams`), flow control both ways, a 1 MiB stream window and a 4 MiB connection window. | `protocols/h2/tests/carrier/flow.rs`, `session.rs` |
+| HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs` |
+| The checks of a request of section 8, shared with HTTP/3 (HTTP/1.1 shares the check of an authority and of `content-length`). The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/2 as by HTTP/1.1 and HTTP/3; outside the table the versions differ where their RFCs do. | `protocols/h2/tests/carrier/validation.rs`, `conformance.rs` |
+| Extended `CONNECT` (RFC 8441), for the WebSocket. | `protocols/h2/tests/carrier/tunnel.rs` |
+| `Expect: 100-continue`. | `protocols/h2/tests/carrier/validation.rs` (`a_client_that_waits_for_100_continue_gets_it`) |
+| Streamed responses. | `protocols/h2/tests/carrier/streaming.rs` |
+| An orderly shutdown in two steps (section 6.8): a GOAWAY naming the highest stream id there can be, a PING, then a GOAWAY naming the last stream taken on, once the PING is answered, when the client sends a GOAWAY of its own, or after 10 s. Requests that cross the first GOAWAY are served. With nothing open, one GOAWAY. | `protocols/h2/tests/carrier/drain.rs`, `shutdown.rs` |
+| A minimum rate for request bodies and for output (1,024 bytes a second by default). | `protocols/h2/tests/carrier/pace.rs` |
+
+### Refused, and how the client is told
+
+- A frame that breaks the protocol: GOAWAY with the code section 5.4 gives
+  (PROTOCOL_ERROR, FRAME_SIZE_ERROR, FLOW_CONTROL_ERROR, COMPRESSION_ERROR,
+  STREAM_CLOSED), and the connection ends. A frame larger than 16,384 bytes
+  is FRAME_SIZE_ERROR, whatever the client allowed.
+- A malformed request (a missing or repeated pseudo-header field, an
+  uppercase name, a connection-specific field, `te` other than `trailers`, a
+  value with a blank at either end or a control character, an authority a
+  URI does not allow, a `host` that differs from `:authority`, a wrong
+  `content-length`): RST_STREAM with PROTOCOL_ERROR. The application never
+  sees it.
+- A stream beyond the 128 allowed: RST_STREAM with REFUSED_STREAM.
+- A header list over 64 KiB: 431. A body over the handler's limit: 413. A
+  request that stops arriving: 408. A body that finds the memory budget
+  full: 503; output that does not fit: RST_STREAM with CANCEL.
+- `CONNECT` without `:protocol`: 501.
+- Clients that waste the server's work, with GOAWAY and ENHANCE_YOUR_CALM:
+  more than 1,000 stream resets in 30 s that the client brings on, SETTINGS
+  floods, header blocks that grow too large or too slow across CONTINUATION
+  frames, 16 empty frames in a row, PING or SETTINGS sent faster than their
+  acknowledgements are read.
+
+### Left out, and why
+
+- Server push: disabled in the SETTINGS the server sends. Clients have
+  dropped it, and nothing here has anything to push before it is asked.
+- Priorities, both the PRIORITY frames of RFC 7540 and RFC 9218's: read and
+  not acted on. They are hints a server may ignore; streams take turns, one
+  frame each. The clients of this server send small requests and hold long
+  streams, and do not load pages of many resources whose order matters.
+- A dynamic table for responses: what a response says cannot then be
+  recovered by probing the compression.
+- Frames larger than 16,384 bytes: they would only let one stream hold the
+  connection longer.
+- `Upgrade: h2c`: deprecated by RFC 9113.
+
+### What a client must do to be safe
+
+- A stream reset with REFUSED_STREAM, or opened above the last stream id
+  that a GOAWAY names, was not processed (section 8.7): send it again, on
+  another connection after a GOAWAY.
+- Answer PING promptly. During a shutdown the server waits for that answer,
+  or 10 s, before it stops taking new streams.
+- Any other reset, or a connection that ends while a request is open, leaves
+  the outcome unknown: send a command again only with the same
+  `idempotency-key`.
+
+## HTTP/3
+
+The carrier is `protocols/h3` (`H3Carrier`), for RFC 9114 over QUIC, with
+QPACK (RFC 9204) in `zero_rs_h3::qpack`.
+
+### Supported
+
+| What | Checked by |
+|---|---|
+| Requests on the client's bidirectional streams; its control stream and its two QPACK streams; SETTINGS, GOAWAY and MAX_PUSH_ID on the control stream; frames and streams of unknown types skipped or refused politely, as section 9 asks. | `protocols/h3/tests/exchange.rs`, `errors.rs` |
+| QPACK with no dynamic table in either direction (capacity zero, no blocked streams). | `protocols/h3/tests/exchange.rs`, `errors.rs` |
+| The checks of a request of section 4, shared with HTTP/2 (HTTP/1.1 shares the check of an authority and of `content-length`). The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/3 as by HTTP/1.1 and HTTP/2; outside the table the versions differ where their RFCs do. | `protocols/h3/tests/errors.rs`, `conformance.rs` |
+| Extended `CONNECT` (RFC 9220), for the WebSocket. | `protocols/h3/tests/tunnel.rs` |
+| `expect: 100-continue`: `100 Continue` once the head is taken and none of the body has come, unless the body is already refused (413) or the request is a `CONNECT`. | `protocols/h3/tests/interim.rs` |
+| Early data (0-RTT), with each request marked early; the web binding takes only what is safe to repeat. | `protocols/h3/tests/exchange.rs`, `protocols/web/tests/handler.rs`, `end_to_end.rs` |
+| Up to 128 request streams at once, all of which may hold a request that is still arriving. | `protocols/h3/tests/limits.rs` |
+| A minimum rate for requests and for output (1,024 bytes a second by default). | `protocols/h3/tests/pace.rs` |
+| An orderly shutdown: GOAWAY names the first stream that will not be served, open exchanges are carried through, and the connection closes with H3_NO_ERROR. | `protocols/h3/tests/limits.rs` |
+
+### Refused, and how the client is told
+
+- A connection error closes the connection with the code of RFC 9114 section
+  8.1 or RFC 9204 section 6: frames out of order or on the wrong stream
+  (H3_FRAME_UNEXPECTED), a stream that ends inside a frame (H3_FRAME_ERROR),
+  a push stream from the client (H3_STREAM_CREATION_ERROR), a second control
+  stream (H3_STREAM_CREATION_ERROR) or one that closes
+  (H3_CLOSED_CRITICAL_STREAM), a field section that refers to a dynamic
+  table or cannot be decoded (QPACK_DECOMPRESSION_FAILED).
+- A one-way stream of an unknown type: STOP_SENDING with
+  H3_STREAM_CREATION_ERROR; the connection goes on.
+- A malformed request, by the same rules as HTTP/2, a `host` that differs
+  from `:authority` among them (both versions refuse it), with one
+  difference: blanks at the ends of a field value are dropped, as RFC 9110
+  section 5.5 lets a recipient do, where HTTP/2 refuses them (RFC 9113
+  section 8.2.1). The stream is reset with H3_MESSAGE_ERROR.
+- A field section over 64 KiB: 431. A body over the handler's limit: 413. A
+  request slower than the minimum rate: 408. Each is followed by
+  STOP_SENDING with H3_NO_ERROR.
+- A stream beyond the limits, or opened after a GOAWAY at or above the id it
+  names: reset with H3_REQUEST_REJECTED.
+- Output the client does not take in time, or more than 1 MiB of a streamed
+  body waiting: the stream is reset with H3_REQUEST_CANCELLED.
+- More than 1,000 streams in 30 s that the client brings to an early end:
+  the connection closes with H3_EXCESSIVE_LOAD. Streams it resets or asks to
+  stop count, and so do streams reset for its mistakes or for output it does
+  not take, and streams refused because the carrier's own limits
+  (`max_request_streams`, `max_partial_requests`) are reached. The last is
+  fair only while those limits equal the limit on streams that QUIC tells
+  the client (128 for all three by default): nothing tells an HTTP/3 client
+  of the carrier's own, so with them set lower a client that keeps to every
+  limit it was told of can be counted.
+
+### Left out, and why
+
+- Server push: nothing here has anything to push before it is asked.
+  MAX_PUSH_ID is noted; CANCEL_PUSH is an error, since nothing is ever
+  pushed.
+- A QPACK dynamic table: allowed by RFC 9204 at capacity zero, and it
+  removes a store of state per connection that a client could fill or probe.
+- Priorities (RFC 9218): PRIORITY_UPDATE frames are skipped and the
+  `priority` field ignored, as for HTTP/2.
+- HTTP datagrams (RFC 9297): nothing in the server uses them.
+- Interim responses other than `100 Continue`: the handler interface has no
+  call for them.
+- A GOAWAY from the client changes nothing but what it says about pushes
+  (section 5.2), and nothing is pushed.
+- Responses are not measured against the client's
+  SETTINGS_MAX_FIELD_SECTION_SIZE, which is recorded only.
+
+### What a client must do to be safe
+
+- A stream reset with H3_REQUEST_REJECTED was not processed (section 8.1):
+  send it again, on a new connection after a GOAWAY.
+- In early data send only what may be repeated; anything else is answered
+  425, and is to be sent again once the handshake is done.
+- Any other reset, or a connection that ends while a request is open, leaves
+  the outcome unknown: send a command again only with the same
+  `idempotency-key`.
+
+## The web binding
+
+`protocols/web` is the handler the three carriers hand requests to
+(`GatewayHandler`), with the default meaning of requests (`PlainBinding`),
+the WebSocket (RFC 6455) and server-sent events. It speaks the same over
+HTTP/1.1, HTTP/2 and HTTP/3.
+
+### Supported
+
+| What | Checked by |
+|---|---|
+| `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs` |
+| The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key`, and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
+| Subscriptions that resume from `Last-Event-ID` or `after`: what was published after that position first, from the log, then the live items. | `protocols/web/tests/events.rs` |
+| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs` |
+| An origin policy for each listener: by default a WebSocket handshake, or a request with any method but GET, HEAD, OPTIONS and TRACE, whose `Origin` is not the server's own is answered 403; an `https` origin is let in on a request that arrived as `http`, for a proxy in front that ends TLS. A listener can let in more origins or any, name the hosts it answers for, and require a media type for commands. | `protocols/web/tests/policy.rs` |
+| Refusals of the gateway as HTTP statuses with one JSON body, `{"error": ..., "detail": ...}`, and retry hints in `retry-after` and `zr-retry-after-ms`. | `protocols/web/tests/handler.rs` |
+
+Setting the origin policy:
+
+- `OriginPolicy::any_origin()`, or `allow_origin("*")`, lets a page of any
+  site send commands and open WebSockets through a visitor's browser. It is
+  safe only on a listener that takes no request on the strength of what a
+  browser adds by itself: a cookie, HTTP authentication, a client
+  certificate, or the visitor's address inside a network. A listener whose
+  clients each send a bearer token they hold themselves is such a listener;
+  one that trusts a cookie is not.
+- Behind a proxy that ends TLS, requests arrive as `http`. An `https` origin
+  of the same host is let in, as above, but `allow_host` reads a request
+  with no port as on port 80, not 443, so `allow_host("api.example:443")`
+  would answer it 421. Name the host with no port there
+  (`allow_host("api.example")`), which answers it on any port.
+- A browser sends `Origin: null` on a form `POST` from a page served with
+  `Referrer-Policy: no-referrer`, even to the page's own server. `null` is
+  refused and cannot be let in, so such a page keeps another referrer
+  policy.
+
+### Refused, and how the client is told
+
+- A path no binding handles: 404. A method a resource does not have: 405
+  with `allow`. A plain request to `/ws`: 426 with `upgrade: websocket` over
+  HTTP/1.1, 405 with `allow: CONNECT` over HTTP/2 and HTTP/3. A `CONNECT`
+  that does not ask for a WebSocket: 501.
+- A request the origin policy does not let in (an `Origin` of another
+  origin, two `Origin` fields, or `null`): 403; one for a host the listener
+  does not answer for, when it names its hosts: 421; a command whose
+  `content-type` does not name the required media type (parameters and case
+  aside), or that has none or two: 415. None of them reaches a binding.
+- A body over 1 MiB (`WebLimits::max_body`; blobs 16 MiB): 413. A WebSocket
+  in early data: 425.
+- The gateway's refusals: `Overloaded`, `Stopped`, `ShuttingDown`,
+  `NotLeader` and `Unknown` 503 (`NotLeader` naming the primary in
+  `zr-leader`), `Unauthorized` 401, `Forbidden` 403, `TooLarge` 413,
+  `BadMessage` 400, `TooEarly` 425, `RateLimited` 429, `NotFound` 404,
+  `Unsupported` 501, `Internal` 500. A rejected command is 422.
+- On the WebSocket: a text message closes it with 1003, a message that
+  cannot be decoded with 1007, a message over 1 MiB with 1009, a frame that
+  breaks RFC 6455 with 1002, and a client that sends nothing for two pings
+  with 1001, ending its subscriptions.
+- An event stream ends after a `lagged` event when the log no longer holds
+  what the subscriber missed, or after a `refused` event.
+
+### Left out, and why
+
+- CORS: no `access-control-*` fields are sent and preflights are not
+  answered. A page of another origin that a listener lets in can open a
+  WebSocket and send requests, but its browser does not show it the answers
+  of plain requests. Serving pages from the API's origin, or a proxy in
+  front that adds the fields, covers it; a CORS policy is a separate piece
+  of configuration that nothing here needs yet.
+- WebSocket extensions, `permessage-deflate` among them: the reserved bits
+  must be clear. Compressing what a client chooses next to what it must not
+  learn lets it learn it, and each connection would hold a compression
+  window.
+- Text WebSocket messages: the protocol is binary, the gateway's encoding.
+- Origins are not checked on reads (GET, HEAD, OPTIONS, TRACE): a page of
+  another origin can send one but its browser does not let it read the
+  answer, and no binding changes anything on a read.
+
+### What a client must do to be safe
+
+- Send every command with an `idempotency-key`, 128 random bits as 32 hex
+  digits. A command whose reply was lost can then be sent again with the
+  same key and routing key, to the primary after a failover too: while the
+  key is remembered it is carried out at most once, and the repeat gets the
+  first reply, marked as a repeat.
+- After 503, wait for `retry-after` (`zr-retry-after-ms` in milliseconds)
+  before sending again; after `notleader`, send to the server `zr-leader`
+  names. `stopped` and `notleader` can leave a command's outcome unknown, so
+  a command is sent again only with the same `idempotency-key`.
+- To read its own writes, send `after` with the `zr-position` of the command
+  on the query.
+- On a dropped event stream, reconnect with `Last-Event-ID` (a browser does
+  it by itself); on a dropped WebSocket, subscribe again with `after` set to
+  the last position received. After `lagged`, read the state again and
+  subscribe after its position.
+- A browser page served from another origin than the API needs the listener
+  to let that origin in; requests from programs that send no `Origin` are
+  not checked.
+
 ## MQTT 3.1.1
 
 A transport for commands and signals in MQTT framing, with subscriptions
