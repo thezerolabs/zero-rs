@@ -256,6 +256,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             cfg.pin_from = None;
             notes.push(("pin_from", why));
         }
+        cfg.check_room(allowed.as_ref())?;
         // The threads started from here on that are not pinned, and the
         // threads those and the partitions' threads start in turn (the
         // ones that write and sync a log where io_uring is not used, and

@@ -95,7 +95,9 @@ pub struct RuntimeConfig {
     /// [`pin_from`](RuntimeConfig::pin_from) is not set. A partition pinned
     /// to one of them refuses the start with [`RuntimeError::Pin`]. Where
     /// every processor the runtime may run on is a partition's or one of
-    /// these, the threads share these, and
+    /// these, the latency profile refuses the start with
+    /// [`RuntimeError::Config`], which says how many processors it needs;
+    /// in the frugal profile the threads share these, and
     /// [`Health::refused`](crate::Health::refused) names `keep_off`; where
     /// the system does not say which processors a thread may run on (any
     /// but Linux), nothing is kept off them, and it is named too.
@@ -354,6 +356,39 @@ impl RuntimeConfig {
         Ok(None)
     }
 
+    /// In the latency profile, refuses a start whose partitions' processors
+    /// and those [`keep_off`](RuntimeConfig::keep_off) names take every one
+    /// of `allowed`: the threads that are not pinned would then share a
+    /// processor with a thread that never sleeps, a partition's or an
+    /// edge's. The frugal profile shares them instead, and says so
+    /// ([`kept_cores`](RuntimeConfig::kept_cores)). Call it after
+    /// [`check_pins`](RuntimeConfig::check_pins).
+    pub(crate) fn check_room(&self, allowed: Option<&CoreSet>) -> Result<(), RuntimeError> {
+        let (Profile::Latency, Some(first), Some(allowed)) = (self.profile, self.pin_from, allowed)
+        else {
+            return Ok(());
+        };
+        let mut taken: CoreSet = (0..self.partitions as usize)
+            .map(|partition| first.saturating_add(partition))
+            .collect();
+        let partitions = taken.len();
+        for core in self.keep_off.iter().filter(|core| allowed.contains(*core)) {
+            taken.insert(core);
+        }
+        if allowed.iter().any(|core| !taken.contains(core)) {
+            return Ok(());
+        }
+        let named = taken.len() - partitions;
+        Err(RuntimeError::Config(format!(
+            "the latency profile needs a processor for each of its {partitions} partitions, for \
+             each of the {named} others that keep_off names, and one more for the runtime's \
+             threads that are not pinned, which would otherwise take turns with a thread that \
+             never sleeps: {} processors are needed, and the runtime may run on {} ({allowed})",
+            taken.len() + 1,
+            allowed.len()
+        )))
+    }
+
     /// The processors of `allowed` that no partition is pinned to and
     /// [`keep_off`](RuntimeConfig::keep_off) does not name: where the
     /// threads that are not pinned are kept. `None` when the partitions are
@@ -380,7 +415,9 @@ impl RuntimeConfig {
     /// ([`unpinned_cores`](RuntimeConfig::unpinned_cores)), and the setting
     /// that could not be kept to, with why, for health. Where nothing is
     /// left, they share the processors of `keep_off` that no partition has;
-    /// where none of those is left either, all of `allowed` (DX12123).
+    /// where none of those is left either, all of `allowed` (DX12123). The
+    /// latency profile never comes to either: it refused the start
+    /// ([`check_room`](RuntimeConfig::check_room)).
     pub(crate) fn kept_cores(
         &self,
         allowed: Option<&CoreSet>,
@@ -445,6 +482,48 @@ mod tests {
             pin_from: first,
             ..RuntimeConfig::default()
         }
+    }
+
+    #[test]
+    fn the_latency_profile_needs_a_processor_left_for_the_threads_that_are_not_pinned() {
+        let allowed: CoreSet = (0..8).collect();
+        let edges: CoreSet = [6, 7].into_iter().collect();
+        let mut latency = RuntimeConfig::for_profile(Profile::Latency);
+        latency.partitions = 6;
+        latency.pin_from = Some(0);
+        latency.keep_off = edges;
+        match latency.check_room(Some(&allowed)) {
+            Err(RuntimeError::Config(why)) => {
+                for said in [
+                    "its 6 partitions",
+                    "the 2 others",
+                    "9 processors are needed",
+                    "may run on 8 (0-7)",
+                ] {
+                    assert!(why.contains(said), "{said}: {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        // One partition fewer leaves one processor.
+        latency.partitions = 5;
+        latency.check_room(Some(&allowed)).unwrap();
+        // A partition on every processor, with nothing in keep_off.
+        latency.partitions = 8;
+        latency.keep_off = CoreSet::new();
+        assert!(latency.check_room(Some(&allowed)).is_err());
+        // Processors keep_off names that the runtime may not run on take
+        // none of its own.
+        latency.partitions = 6;
+        latency.keep_off = [6, 8, 9].into_iter().collect();
+        latency.check_room(Some(&allowed)).unwrap();
+        // The frugal profile shares what is there instead.
+        let mut frugal = pinned(6, Some(0));
+        frugal.keep_off = edges;
+        frugal.check_room(Some(&allowed)).unwrap();
+        // Where the system does not say, there is nothing to count.
+        latency.keep_off = edges;
+        latency.check_room(None).unwrap();
     }
 
     #[test]

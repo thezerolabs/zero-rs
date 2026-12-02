@@ -444,6 +444,56 @@ impl ServerConfig {
         }
         Ok(profile)
     }
+
+    /// Refuses edges in the latency profile where the runtime, which was
+    /// told to keep its threads that are not pinned off them, could not:
+    /// its partitions and its `keep_off` took every processor it may run
+    /// on, so it put those threads on the processors of `keep_off`, and its
+    /// health names `keep_off` (a frugal runtime does; a latency one refuses
+    /// to start). `refused` is the runtime's
+    /// [`Health::refused`](zr_runtime::Health::refused), and `allowed` the
+    /// processors it may run on, where the system says.
+    pub(crate) fn edge_room(
+        &self,
+        runtime: &RuntimeConfig,
+        refused: &[(&'static str, String)],
+        allowed: Option<&CoreSet>,
+    ) -> Result<(), ServerError> {
+        if !refused.iter().any(|(setting, _)| *setting == "keep_off") {
+            return Ok(());
+        }
+        let within = |core: &usize| allowed.is_none_or(|allowed| allowed.contains(*core));
+        let partitions: CoreSet = runtime
+            .pin_from
+            .map(|first| {
+                (0..runtime.partitions as usize)
+                    .map(|partition| first.saturating_add(partition))
+                    .filter(within)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut taken = partitions;
+        for core in runtime.keep_off.iter().chain(self.edge_cores().iter()) {
+            if within(&core) {
+                taken.insert(core);
+            }
+        }
+        let may = allowed.map_or_else(
+            || "processors the system does not name".to_string(),
+            |allowed| format!("{} ({allowed})", allowed.len()),
+        );
+        Err(ServerError::Config(format!(
+            "edges in the latency profile would take turns with the runtime's threads that are \
+             not pinned, which share the processors keep_off names ({}) because the runtime's \
+             partitions and those take every processor it may run on: {} processors are needed \
+             (one for each of its {} pinned partitions and of the {} others that keep_off and \
+             the edges name, and one more for those threads), and it may run on {may}",
+            runtime.keep_off,
+            taken.len() + 1,
+            partitions.len(),
+            taken.len() - partitions.len(),
+        )))
+    }
 }
 
 impl Default for ServerConfig {
@@ -606,6 +656,40 @@ mod tests {
             config.edge_profile(&latency, true).unwrap(),
             Profile::Latency
         );
+    }
+
+    #[test]
+    fn a_latency_edge_is_refused_where_the_runtime_says_its_other_threads_share_keep_off() {
+        let config = ServerConfig {
+            edges: 2,
+            pin_from: Some(6),
+            ..ServerConfig::default()
+        };
+        let runtime = RuntimeConfig {
+            partitions: 6,
+            pin_from: Some(0),
+            keep_off: config.edge_cores(),
+            ..RuntimeConfig::default()
+        };
+        let allowed: CoreSet = (0..8).collect();
+        config.edge_room(&runtime, &[], Some(&allowed)).unwrap();
+        let shared = [(
+            "keep_off",
+            "its other threads share those it names".to_string(),
+        )];
+        match config.edge_room(&runtime, &shared, Some(&allowed)) {
+            Err(ServerError::Config(why)) => {
+                for said in [
+                    "6 pinned partitions",
+                    "the 2 others",
+                    "9 processors are needed",
+                    "may run on 8 (0-7)",
+                ] {
+                    assert!(why.contains(said), "{said}: {why}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

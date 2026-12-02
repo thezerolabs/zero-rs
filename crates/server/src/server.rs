@@ -152,8 +152,15 @@ impl<'r, A: App> ServerBuilder<'r, A> {
     /// Binds every listener and starts the edge threads.
     pub fn start(mut self) -> Result<Server, ServerError> {
         let mut config = self.config.clone();
-        config.profile =
-            Some(config.edge_profile(self.runtime.config(), zr_io::thread::can_pin())?);
+        let profile = config.edge_profile(self.runtime.config(), zr_io::thread::can_pin())?;
+        if profile == zr_runtime::Profile::Latency {
+            config.edge_room(
+                self.runtime.config(),
+                &self.runtime.health().refused,
+                zr_io::thread::allowed_cores().as_ref(),
+            )?;
+        }
+        config.profile = Some(profile);
         if config.listeners.is_empty() {
             return Err(ServerError::Config("no listener was given".into()));
         }
