@@ -10,7 +10,8 @@
 //!
 //! `ZR_SIM_SEEDS` sets how many seeds each chaos scenario runs and
 //! `ZR_SIM_STEPS` how many steps each takes. `ZR_SIM_SEED` runs one seed
-//! alone.
+//! alone. `ZR_SIM_SKIP` skips the first seeds of each scenario, so that a
+//! long run can be split into ranges.
 
 mod common;
 
