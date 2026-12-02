@@ -1150,12 +1150,14 @@ mod tests {
     use bytes::Bytes;
     use zr_base::SmallBytes;
     use zr_core::{
-        App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx, Refusal, RefusalCode,
+        App, ApplyCtx, CodecError, DecideCtx, Log, PartitionId, QueryCtx, Refusal, RefusalCode,
+        SnapshotStore, StoreError,
     };
     use zr_io::{Faults, SimClock, SimDisk};
+    use zr_testkit::MemLog;
 
     use super::{EdgeEvent, EdgePort, Origin, Place, Places, default_share};
-    use crate::{DirStorage, Runtime, RuntimeConfig};
+    use crate::{DirStorage, Runtime, RuntimeConfig, RuntimeError, Storage};
 
     /// Far longer than anything here takes when it works.
     const LONG: Duration = Duration::from_secs(20);
@@ -1276,6 +1278,27 @@ mod tests {
             .storage(DirStorage::new(disk.dir("data")))
             .start()
             .unwrap()
+    }
+
+    /// Storage in memory for one partition, whose log holds its appends in
+    /// flight while it is held.
+    struct HeldLog(MemLog);
+
+    impl Storage for HeldLog {
+        fn check_partitions(&mut self, _partitions: u32) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        fn log(&mut self, _partition: PartitionId) -> Result<Box<dyn Log>, RuntimeError> {
+            Ok(Box::new(self.0.reopen()))
+        }
+
+        fn snapshots(
+            &mut self,
+            _partition: PartitionId,
+        ) -> Result<Option<Box<dyn SnapshotStore>>, RuntimeError> {
+            Ok(None)
+        }
     }
 
     /// A key that `port` sends to `partition`.
@@ -1489,6 +1512,42 @@ mod tests {
         assert_eq!((port.waiting_in(0), port.waiting_in(1)), (0, 0));
         port.command(1, 20, Origin::key(held_key), None, 1).unwrap();
         assert_eq!(drain(&mut port), 1);
+    }
+
+    #[test]
+    fn a_request_the_partition_has_taken_gives_its_place_back_while_it_waits_for_the_disk() {
+        let log = MemLog::new();
+        let gate = Arc::new(Gate::default());
+        let runtime = Runtime::builder(Held { gate })
+            .configure(|cfg| cfg.edge_share = NonZeroUsize::new(4))
+            .storage(HeldLog(log.clone()))
+            .start()
+            .unwrap();
+        let handle = runtime.handle();
+        let mut port = runtime.edge(|| {}).unwrap();
+        // The log holds every append in flight: the partition takes each
+        // command from its queue, and the answer waits for the disk.
+        log.hold(true);
+        for round in 0..3 {
+            let refused: Vec<Refusal> = (0..4)
+                .filter_map(|n| {
+                    port.command(1, round * 4 + n, Origin::key("k"), None, 1)
+                        .err()
+                })
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "round {round}: the partition's queue was empty, and a share of 4 refused {refused:?}"
+            );
+            port.flush();
+            wait_for("the partition to take the round", || handle.queued(0) == 0);
+        }
+        assert!(port.poll().is_none(), "the answers wait for the disk");
+        assert_eq!(port.outstanding(), 12);
+        assert_eq!((port.waiting_in(0), port.share_refused()), (0, 0));
+
+        log.hold(false);
+        assert_eq!(drain(&mut port), 12);
     }
 
     #[test]
