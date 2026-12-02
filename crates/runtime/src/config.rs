@@ -242,6 +242,19 @@ pub struct RuntimeConfig {
     /// Requests that name no tenant are not counted. `None`, the default,
     /// sets no limit.
     pub tenant_in_flight: Option<std::num::NonZeroUsize>,
+    /// The most of one tenant's requests that one edge port may have in one
+    /// partition's queue at once: the tenant's part of the port's share
+    /// ([`edge_share`](Self::edge_share)), so that one tenant on a port
+    /// cannot keep the port's other tenants out of a partition. A request
+    /// past it is refused as overloaded, while the port's other requests
+    /// still enter up to its share. The tenant is the one the gateway's
+    /// checks gave the request; requests that name none are not counted.
+    ///
+    /// `None`, the default, gives a tenant half the port's share, at least
+    /// one: 3,584 of the 7,168 places one port has with the default queue.
+    /// A part at or above the share sets none, and the share alone bounds a
+    /// tenant.
+    pub tenant_share: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for RuntimeConfig {
@@ -278,6 +291,7 @@ impl Default for RuntimeConfig {
             shutdown_grace: Duration::from_secs(5),
             edge_share: None,
             tenant_in_flight: None,
+            tenant_share: None,
         }
     }
 }
