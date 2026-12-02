@@ -3179,6 +3179,39 @@ mod tests {
         assert_eq!(disk.stats().rewritten_sectors, 1);
     }
 
+    #[test]
+    fn a_write_over_durable_data_that_fails_is_not_kept_by_place() {
+        let (disk, clock) = disk(4);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.write_at(0, &[7u8; 8192]).unwrap();
+        f.sync().unwrap();
+        disk.record_rewrites();
+        // A plain write and a write-and-sync over durable data, both of
+        // which fail.
+        disk.fail_next_writes(1);
+        assert!(f.write_at(0, &[3u8; 1024]).is_err());
+        disk.fail_next_writes(1);
+        f.begin_write_sync(4096, vec![4u8; 512]).unwrap();
+        let failed = loop {
+            if let Some((_, result)) = f.poll_write_sync() {
+                break result.is_err();
+            }
+            clock.advance(10_000);
+        };
+        assert!(failed);
+        assert!(disk.take_rewrites().is_empty());
+        // The same writes, made, are kept.
+        f.write_at(0, &[3u8; 1024]).unwrap();
+        append(&mut f, &clock, 4096, 512, 4);
+        let p = || "p".to_string();
+        let a = || "a".to_string();
+        assert_eq!(
+            disk.take_rewrites(),
+            vec![(p(), a(), 0..1024), (p(), a(), 4096..4608)]
+        );
+    }
+
     /// The first 100 bytes of a file as a crash leaves them, after they were
     /// synced and a second write, `offset` for `len` bytes, was not.
     fn after_torn_write(seed: u64, offset: u64, len: usize) -> Vec<u8> {
