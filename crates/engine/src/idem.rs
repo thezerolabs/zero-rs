@@ -33,9 +33,16 @@ impl Entry {
 /// first once the table is over its limits.
 ///
 /// The same idempotency key under another routing key is another command,
-/// even when the two routing keys have the same hash. Of two such commands
-/// only the first is remembered while it is held, so a repeat of the second
-/// is decided again; a repeat of either never gets the other's reply.
+/// even when the two routing keys have the same hash, and each such command
+/// is remembered with its own reply. The routing key's bytes are compared on
+/// every lookup, so a repeat of one never gets the other's reply.
+///
+/// An entry is filed under its idempotency key and the hash of its routing
+/// key. The first routing key at a place takes it in `map`; others with the
+/// same hash under the same idempotency key, which only a client that builds
+/// them can send, wait in `shared` under the same place. So an entry costs
+/// what it did when only the first was remembered, and a lookup looks past
+/// `map` only when the place holds another routing key.
 ///
 /// The table is rebuilt from the log on replay, in the same order, so a
 /// restart remembers what the running partition remembered.
@@ -45,6 +52,12 @@ impl Entry {
 /// same position, and then only the later insert is the entry (D479).
 pub(crate) struct IdemTable {
     map: HashMap<Scoped, Entry>,
+    /// The entries whose place in `map` is held by another routing key with
+    /// the same hash, oldest insert first. A place is here only while it is
+    /// held in `map`.
+    shared: HashMap<Scoped, Vec<Entry>>,
+    /// How many entries `shared` holds.
+    sharing: usize,
     order: VecDeque<(u64, Scoped)>,
     /// The number of inserts so far, which numbers the next.
     inserts: u64,
@@ -57,6 +70,8 @@ impl IdemTable {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> IdemTable {
         IdemTable {
             map: HashMap::new(),
+            shared: HashMap::new(),
+            sharing: 0,
             order: VecDeque::new(),
             inserts: 0,
             bytes: 0,
@@ -68,13 +83,16 @@ impl IdemTable {
     /// The command sent with idempotency key `key` and routing key
     /// `routing`, if it is remembered.
     pub(crate) fn get(&self, key: IdemKey, routing: &[u8]) -> Option<&Entry> {
-        self.map
-            .get(&(key, hash64(routing)))
-            .filter(|entry| *entry.key == *routing)
+        let k = (key, hash64(routing));
+        let held = self.map.get(&k)?;
+        if *held.key == *routing {
+            return Some(held);
+        }
+        self.shared.get(&k)?.iter().find(|e| *e.key == *routing)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.sharing
     }
 
     /// Remembers the command sent with idempotency key `key` and routing key
@@ -84,18 +102,13 @@ impl IdemTable {
             return;
         }
         let k = (key, hash64(routing));
-        if let Some(held) = self.map.get(&k)
-            && *held.key != *routing
-        {
-            // Another routing key with the same hash holds the place. It was
-            // first, and it stays.
-            return;
-        }
         if routing.len() + reply.len() > self.max_bytes {
             // A command that can never fit is not remembered, and nothing
             // else is forgotten to make room for it. An older reply for the
             // same command would be stale, so it goes.
-            if let Some(old) = self.map.remove(&k) {
+            if let Some(seq) = self.get(key, routing).map(|e| e.seq)
+                && let Some(old) = self.take(seq, k)
+            {
                 self.bytes -= old.size();
             }
             return;
@@ -109,26 +122,42 @@ impl IdemTable {
             seq,
         };
         self.bytes += entry.size();
-        if let Some(old) = self.map.insert(k, entry) {
+        let old = match self.map.get_mut(&k) {
+            None => self.map.insert(k, entry),
+            Some(held) if *held.key == *routing => Some(std::mem::replace(held, entry)),
+            Some(_) => {
+                // Another routing key with the same hash holds the place.
+                let others = self.shared.entry(k).or_default();
+                let old = match others.iter().position(|e| *e.key == *routing) {
+                    Some(at) => Some(others.remove(at)),
+                    None => {
+                        self.sharing += 1;
+                        None
+                    }
+                };
+                // The newest insert goes last, so the oldest is first.
+                others.push(entry);
+                old
+            }
+        };
+        if let Some(old) = old {
             self.bytes -= old.size();
         }
         self.order.push_back((seq, k));
-        while self.map.len() > self.max_entries || self.bytes > self.max_bytes {
+        while self.len() > self.max_entries || self.bytes > self.max_bytes {
             let Some((seq, k)) = self.order.pop_front() else {
                 break;
             };
             // An entry in the queue may be for a key that has since been
             // recorded again; only the current one counts.
-            if self.map.get(&k).is_some_and(|e| e.seq == seq)
-                && let Some(e) = self.map.remove(&k)
-            {
+            if let Some(e) = self.take(seq, k) {
                 self.bytes -= e.size();
             }
         }
         if self.order.len() > 2 * self.max_entries + 64 {
-            let map = &self.map;
+            let (map, shared) = (&self.map, &self.shared);
             self.order
-                .retain(|(seq, k)| map.get(k).is_some_and(|e| e.seq == *seq));
+                .retain(|&(seq, k)| Self::find(map, shared, seq, k).is_some());
         }
     }
 
@@ -136,7 +165,47 @@ impl IdemTable {
     pub(crate) fn entries(&self) -> impl Iterator<Item = (IdemKey, &Entry)> {
         self.order
             .iter()
-            .filter_map(|(seq, k)| self.map.get(k).filter(|e| e.seq == *seq).map(|e| (k.0, e)))
+            .filter_map(|&(seq, k)| Self::find(&self.map, &self.shared, seq, k).map(|e| (k.0, e)))
+    }
+
+    /// The entry that insert `seq` made at place `k`, if it is still held.
+    fn find<'a>(
+        map: &'a HashMap<Scoped, Entry>,
+        shared: &'a HashMap<Scoped, Vec<Entry>>,
+        seq: u64,
+        k: Scoped,
+    ) -> Option<&'a Entry> {
+        match map.get(&k) {
+            Some(held) if held.seq == seq => Some(held),
+            Some(_) => shared.get(&k)?.iter().find(|e| e.seq == seq),
+            None => None,
+        }
+    }
+
+    /// Removes and returns the entry that insert `seq` made at place `k`, if
+    /// it is still held. When it held the place in `map`, the oldest of the
+    /// others waiting there takes the place.
+    fn take(&mut self, seq: u64, k: Scoped) -> Option<Entry> {
+        let held = self.map.get_mut(&k)?;
+        if held.seq == seq {
+            let Some(others) = self.shared.get_mut(&k) else {
+                return self.map.remove(&k);
+            };
+            let next = others.remove(0);
+            if others.is_empty() {
+                self.shared.remove(&k);
+            }
+            self.sharing -= 1;
+            return Some(std::mem::replace(held, next));
+        }
+        let others = self.shared.get_mut(&k)?;
+        let at = others.iter().position(|e| e.seq == seq)?;
+        let gone = others.remove(at);
+        if others.is_empty() {
+            self.shared.remove(&k);
+        }
+        self.sharing -= 1;
+        Some(gone)
     }
 }
 
@@ -280,12 +349,12 @@ mod tests {
         let mut t = IdemTable::new(10, 1000);
         t.insert(IdemKey(1), &one, Lsn(1), b"first");
         assert!(t.get(IdemKey(1), &two).is_none());
-        // The second is not remembered while the first is held, and the
-        // first keeps its reply.
+        // The second is remembered beside the first, and each keeps its own
+        // reply.
         t.insert(IdemKey(1), &two, Lsn(2), b"second");
-        assert!(t.get(IdemKey(1), &two).is_none());
+        assert_eq!(&*t.get(IdemKey(1), &two).unwrap().reply, b"second");
         assert_eq!(&*t.get(IdemKey(1), &one).unwrap().reply, b"first");
-        assert_eq!((t.len(), t.bytes), (1, 8 + 5));
+        assert_eq!((t.len(), t.bytes), (2, 8 + 5 + 8 + 6));
     }
 
     /// What `t` lists, oldest first: each entry's idempotency key, routing
