@@ -1,6 +1,7 @@
 //! The minimum rate. A client that is owed a response is given a time to
 //! take it in, and what it takes buys more of that time only at the rate:
-//! a byte now and then buys next to none.
+//! a byte now and then buys next to none. The same holds for a request
+//! body the client has begun to send.
 
 use bytes::Bytes;
 use zero_rs_h2::H2Config;
@@ -24,6 +25,24 @@ fn whole(stream: u32, length: usize) -> HttpOut {
         stream: u64::from(stream),
         response: HttpResponse::new(200).body(vec![b'w'; length]),
     }
+}
+
+/// The fields of a request whose body follows.
+const POST: [(&str, &str); 4] = [
+    (":method", "POST"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+    (":path", "/"),
+];
+
+/// Whether the server has answered or reset `stream`.
+fn answered(s: &Session, stream: u32) -> bool {
+    s.events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Headers { stream: id, .. } | Event::Reset { stream: id, .. } if *id == stream
+        )
+    })
 }
 
 /// Whether the server has reset every one of `streams`.
@@ -429,5 +448,63 @@ fn a_connection_that_takes_its_output_at_the_minimum_rate_is_kept_and_so_are_the
             "stream {stream}"
         );
     }
+    s.expect_alive();
+}
+
+#[test]
+fn a_request_body_moved_a_byte_now_and_then_is_answered_408_within_twice_the_time_for_a_stalled_stream()
+ {
+    let budget = Budget::new(1 << 20);
+    let mut s = Session::open(H2Config::default());
+    s.gateway.budget = budget.clone();
+    let before = budget.used();
+    s.request(1, &POST, false);
+    s.send(&wire::data(1, b"some", false));
+    assert!(budget.used() > before);
+
+    let a_byte = |s: &mut Session| s.send(&wire::data(1, b"x", false));
+    let took = now_and_then(&mut s, true, a_byte, |s| answered(s, 1))
+        .expect("the request is still unanswered after ten times the time for a stalled stream");
+    assert!(took <= 2 * GRACE, "answered after {took} ns");
+    let got = s.exchange(1);
+    assert_eq!(got.status(), 408);
+    assert_eq!(got.body, b"request timed out\n");
+    assert!(got.ended);
+    // The client is told to keep the rest.
+    assert_eq!(got.reset, Some(code::NO_ERROR));
+    assert!(s.script().requests.is_empty());
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_request_body_of_16_mib_sent_at_the_minimum_rate_is_accepted() {
+    const LENGTH: usize = 16 << 20;
+    let budget = Budget::new(64 << 20);
+    let mut script = Script::new(Answer::Hold);
+    script.limit = LENGTH;
+    let mut s = Session::open_with(H2Config::default(), script, &[]);
+    s.gateway.budget = budget.clone();
+    let before = budget.used();
+    s.request(1, &POST, false);
+
+    // 1,024 bytes a second, for four and a half hours.
+    let piece = [b'b'; 1_024];
+    let pieces = LENGTH / piece.len();
+    for sent in 1..=pieces {
+        s.advance(SECOND);
+        s.upload(1, &piece, sent == pieces);
+        // Room is given back as the body arrives, and nothing else is said.
+        s.window_updates(0);
+        s.window_updates(1);
+        assert!(s.events.is_empty(), "with {sent} KiB sent: {:?}", s.events);
+    }
+    let requests = &s.script().requests;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1.body.len(), LENGTH);
+
+    s.reply(vec![whole(1, 2)]);
+    assert_eq!(s.exchange(1).status(), 200);
+    assert_eq!(budget.used(), before);
     s.expect_alive();
 }
