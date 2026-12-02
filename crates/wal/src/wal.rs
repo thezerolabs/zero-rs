@@ -1144,6 +1144,16 @@ impl Wal {
         if marked {
             // Gone, and durably, before the first append: a batch torn later
             // at the same place must not find it and be left unwiped (D201).
+            // It is emptied and synced first. A directory sync that fails
+            // can leave the removal off the disk while this machine's cache
+            // shows the name gone, and a power failure after the next
+            // process appended would bring the record back; emptied, it
+            // comes back as no record, and its name has the next open remove
+            // it again (DX20308).
+            let mut file = dir.open(CLOSED_NAME)?;
+            file.set_len(0)?;
+            file.sync()?;
+            drop(file);
             dir.remove(CLOSED_NAME)?;
             dir.sync()?;
         }

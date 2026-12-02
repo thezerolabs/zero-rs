@@ -967,7 +967,7 @@ fn fill(wal: &mut Wal, clock: &SimClock, model: &mut Vec<Vec<u8>>, n: usize) {
 }
 
 #[test]
-fn a_log_closed_in_order_opens_without_writing_or_syncing() {
+fn a_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record() {
     let (disk, clock) = sim(60);
     let mut wal = open(&disk).unwrap();
     let mut model = Vec::new();
@@ -982,8 +982,8 @@ fn a_log_closed_in_order_opens_without_writing_or_syncing() {
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs),
-        "the open after a close in order wrote or synced a file"
+        (before.writes, before.syncs + 1),
+        "the open after a close in order wrote a file or synced more than its close record"
     );
     assert_eq!(
         all_names(&disk),
@@ -1005,7 +1005,7 @@ fn a_log_closed_in_order_opens_without_writing_or_syncing() {
 }
 
 #[test]
-fn an_empty_log_closed_in_order_opens_without_writing_or_syncing() {
+fn an_empty_log_closed_in_order_opens_without_writing_and_syncs_only_its_close_record() {
     let (disk, clock) = sim(66);
     let mut wal = open(&disk).unwrap();
     wal.close().unwrap();
@@ -1016,8 +1016,9 @@ fn an_empty_log_closed_in_order_opens_without_writing_or_syncing() {
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs),
-        "the open of an empty log closed in order wrote or synced a file"
+        (before.writes, before.syncs + 1),
+        "the open of an empty log closed in order wrote a file or synced more than its close \
+         record"
     );
     assert_eq!(
         all_names(&disk),
@@ -1127,7 +1128,7 @@ fn a_record_of_a_close_that_does_not_describe_the_log_is_not_trusted() {
         let mut wal = open(&disk).unwrap();
         let after = disk.stats_in("wal");
         assert!(
-            after.syncs > before.syncs,
+            after.syncs > before.syncs + 1,
             "{damage}: the open trusted a record that does not describe the log"
         );
         assert!(!all_names(&disk).iter().any(|n| n == "closed"), "{damage}");

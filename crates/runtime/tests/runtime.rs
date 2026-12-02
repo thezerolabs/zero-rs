@@ -2540,8 +2540,9 @@ fn a_runtime_shut_down_in_order_opens_its_logs_without_writing_them() {
         let after = disk.stats_in(log);
         assert_eq!(
             (after.writes, after.syncs),
-            (before.writes, before.syncs),
-            "{log}: the start after a shutdown in order wrote or synced the log"
+            (before.writes, before.syncs + 1),
+            "{log}: the start after a shutdown in order wrote the log or synced more than its \
+             close record"
         );
         assert!(
             !disk.durable_names(log).iter().any(|n| n == "closed"),

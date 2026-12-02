@@ -396,8 +396,8 @@ fn a_log_of_format_1_closed_in_order_opens_from_its_closed_file() {
     let after = disk.stats_in("wal");
     assert_eq!(
         (after.writes, after.syncs),
-        (before.writes, before.syncs),
-        "the open after a close in order wrote or synced a file"
+        (before.writes, before.syncs + 1),
+        "the open after a close in order wrote a file or synced more than its close record"
     );
     assert!(!disk.dir("wal").exists("closed").unwrap());
     assert_eq!(wal.last(), Lsn(8));
