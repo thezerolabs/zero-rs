@@ -2008,3 +2008,97 @@ fn a_write_that_hangs_on_a_backups_disk_holds_its_acknowledgement_while_the_grou
         rules_kept(&mut world);
     }
 }
+
+/// A group of three made by `cfg`. A backup's sync of its log's directory
+/// fails while it writes, which leaves in doubt what the directory gained
+/// since its last sync: a crash of the machine keeps of it what the failed
+/// sync settled, and the cache no longer tells which. The replica stops,
+/// and its process starts again on the machine's cache, which still shows
+/// every name. It writes on, its machine crashes, and it starts again: from
+/// a log whose batches follow each other, and the group settles with every
+/// rule kept. Returns whether a name the cache showed when the replica
+/// stopped was one a crash would not have kept.
+fn directory_in_doubt(cfg: ClusterConfig) -> bool {
+    let seed = cfg.seed;
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    let b = (p + 1) % 3;
+    let disk = world.disk(b).clone();
+    let faults = disk.faults();
+    // The crash of its machine at the start that follows its stop is one
+    // of its process alone.
+    disk.set_faults(Faults {
+        crash_keep_cache: (1, 1),
+        ..faults.clone()
+    });
+    disk.fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 1);
+    let mut ms = 0;
+    while disk.stats_in(CLUSTER_LOG_DIR).failed_dir_syncs == 0 {
+        assert!(
+            ms < 2_000,
+            "seed {seed}: replica {b} never synced its log's directory\n{}",
+            world.tail(40)
+        );
+        if ms % 5 == 0 {
+            world
+                .write(p)
+                .unwrap_or_else(|r| panic!("seed {seed}: replica {p} refused a write: {r:?}"));
+        }
+        world.advance(MS);
+        ms += 1;
+    }
+    // The replica has stopped and not started again yet.
+    let shown: std::collections::BTreeSet<String> = disk
+        .dir(CLUSTER_LOG_DIR)
+        .list()
+        .expect("a simulated directory lists its names")
+        .into_iter()
+        .collect();
+    let kept: std::collections::BTreeSet<String> =
+        disk.durable_names(CLUSTER_LOG_DIR).into_iter().collect();
+    let doubted = shown.difference(&kept).next().is_some();
+    settle(&mut world);
+    disk.set_faults(Faults {
+        crash_keep_cache: (0, 1),
+        ..faults.clone()
+    });
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 12);
+    settle(&mut world);
+    world.crash(b);
+    disk.set_faults(faults);
+    world.restart(b);
+    assert!(
+        world.replica(b).is_some(),
+        "seed {seed}: replica {b} did not start after its machine crashed\n{}",
+        world.tail(40)
+    );
+    settle(&mut world);
+    rules_kept(&mut world);
+    doubted
+}
+
+#[test]
+fn a_replica_that_started_on_its_cache_after_a_failed_directory_sync_starts_again_after_its_machine_crashes()
+ {
+    for segments in [false, true] {
+        let doubted = each((89_100..89_116).collect(), |seed| {
+            let cfg = if segments {
+                calm_on_segments(seed, 3, 16)
+            } else {
+                let mut cfg = calm_config(seed, 3);
+                cfg.store = LogStore::Batches;
+                cfg
+            };
+            directory_in_doubt(cfg)
+        });
+        assert!(
+            doubted.iter().any(|&d| d),
+            "no failed sync left a name in doubt in {} seeds on {}",
+            doubted.len(),
+            if segments { "segments" } else { "batches" }
+        );
+    }
+}
