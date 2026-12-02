@@ -97,4 +97,9 @@ pub const TARGETS: &[Target] = &[
         run: targets::snapshot_blob::run,
         seeds: targets::snapshot_blob::seeds,
     },
+    Target {
+        name: "fuzz_replica_segment",
+        run: targets::replica_segment::run,
+        seeds: targets::replica_segment::seeds,
+    },
 ];

@@ -13,6 +13,7 @@
 //! them. The rest of the crate names a format only to compare it with
 //! another or to ask it something (DX11311).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 
@@ -20,6 +21,8 @@ use zr_base::chain::siphash24;
 use zr_base::{batch_chain_hash, crc32c};
 use zr_core::{Lsn, Records};
 use zr_io::File;
+
+use crate::batch::{self, BatchError, BatchHeader};
 
 pub(crate) const SEG_HEADER: usize = 64;
 /// The size of a batch header in the format that is written, and in format
@@ -944,6 +947,1329 @@ impl SegReader {
     pub(crate) fn into_file(self) -> Box<dyn File> {
         self.file
     }
+}
+
+// A replica's log in segments: format 4 (DX15201).
+//
+// Nothing above this line knows of it, and it asks nothing of `Format`: a
+// log on its own writes and accepts what it did. A replica's segment is cut
+// into units of `A` bytes. The header owns the first, each frame starts on
+// a boundary and is padded to the next, and between frames lie marks, one
+// unit each, that say how far the log had been written and synced when
+// they were issued. The crate's documentation has the layout; `class_log`
+// has the rule that decides, at a start, what of the end of the log is
+// kept.
+
+/// The smallest unit of a replica's segment, in bytes.
+pub const MIN_UNIT: u32 = 4096;
+
+/// The largest unit of a replica's segment, in bytes: a frame's padding is
+/// less than a unit and must fit the 16 bits a batch header has for it.
+pub const MAX_UNIT: u32 = 1 << 16;
+
+/// The fewest units a replica's segment has: its header, the mark at the
+/// head of a write, a frame of one unit, and the three units kept free
+/// after every frame (DX15207).
+pub const MIN_SEGMENT_UNITS: u32 = 6;
+
+const REPLICA_MAGIC: [u8; 8] = *b"ZRWAL\0\0\x04";
+const MARK_MAGIC: [u8; 4] = *b"ZRM4";
+/// The second half of the key a mark is sealed under; the first half is the
+/// log's secret.
+const MARK_KEY: [u8; 8] = *b"ZRM4seal";
+/// The bytes of a mark before its copies of headers.
+const MARK_HEAD: usize = 48;
+/// One copy of a header in a mark: the unit its frame starts at, then the
+/// header as it is on disk.
+const MARK_COPY: usize = 4 + FRAME_HEADER;
+const MARK_SEAL: usize = 8;
+
+/// What every segment of one replica's log shares: the size of a unit, and
+/// the secret its frames and marks are sealed under.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    unit: u32,
+    secret: LogSecret,
+}
+
+impl Layout {
+    /// The layout with units of `unit` bytes, a power of two from
+    /// [`MIN_UNIT`] to [`MAX_UNIT`], in the log whose secret is `secret`.
+    pub fn new(unit: u32, secret: LogSecret) -> Option<Layout> {
+        let fits = unit.is_power_of_two() && (MIN_UNIT..=MAX_UNIT).contains(&unit);
+        fits.then_some(Layout { unit, secret })
+    }
+
+    /// The size of a unit in bytes.
+    pub fn unit(self) -> usize {
+        self.unit as usize
+    }
+
+    /// How many copies of headers one mark holds.
+    pub fn copies(self) -> usize {
+        (self.unit() - MARK_HEAD - MARK_SEAL) / MARK_COPY
+    }
+
+    /// The units the frame of a batch of `batch_len` bytes takes.
+    pub fn frame_units(self, batch_len: usize) -> u32 {
+        batch_len.div_ceil(self.unit()) as u32
+    }
+
+    /// The seal of the log's frames: that of format 3.
+    fn frames(self) -> Seal {
+        Seal::new(Format::V3, self.secret)
+    }
+
+    /// The seal of a mark whose bytes before the seal are `covered`.
+    fn seal_mark(self, covered: &[u8]) -> u64 {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&self.secret.0.to_le_bytes());
+        key[8..].copy_from_slice(&MARK_KEY);
+        siphash24(&key, covered)
+    }
+}
+
+/// Whether a write of a frame of `units` units may start at unit `tail` of
+/// a segment of `segment` units: the mark at its head, the frame, and three
+/// units after it must fit (DX15207).
+pub fn frame_fits(tail: u32, units: u32, segment: u32) -> bool {
+    u64::from(tail) + u64::from(units) + 4 <= u64::from(segment)
+}
+
+/// What the header of a replica's segment says.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaSegment {
+    /// The segment's sequence number.
+    pub seq: u64,
+    /// The position of its first record.
+    pub first: Lsn,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The cluster the log belongs to.
+    pub cluster_id: u64,
+    /// The chain hash of the batch before its first.
+    pub prev_chain_hash: u64,
+}
+
+impl ReplicaSegment {
+    /// Appends the unit that starts the segment (DX15202).
+    pub fn encode(&self, layout: Layout, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.resize(start + layout.unit(), 0);
+        let h = &mut out[start..start + SEG_HEADER];
+        h[..8].copy_from_slice(&REPLICA_MAGIC);
+        h[8..16].copy_from_slice(&self.seq.to_le_bytes());
+        h[16..24].copy_from_slice(&self.first.0.to_le_bytes());
+        h[24..32].copy_from_slice(&self.size.to_le_bytes());
+        h[32..40].copy_from_slice(&self.cluster_id.to_le_bytes());
+        h[40..48].copy_from_slice(&self.prev_chain_hash.to_le_bytes());
+        h[48..56].copy_from_slice(&layout.secret.0.to_le_bytes());
+        h[56..60].copy_from_slice(&layout.unit.to_le_bytes());
+        let crc = crc32c(&h[..60]);
+        h[60..64].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// What `unit`, the first unit of a segment, says as the header of a
+    /// segment of the log laid out as `layout`. `None` if it is not one:
+    /// damaged, lost, or of another log.
+    pub fn decode(unit: &[u8], layout: Layout) -> Option<ReplicaSegment> {
+        let (header, named, secret) = Self::read(unit)?;
+        let ours = named == layout.unit && secret == layout.secret && unit.len() == layout.unit();
+        ours.then_some(header)
+    }
+
+    /// Whether `unit` is a whole header of format 4 that is not of the log
+    /// laid out as `layout`: another log's, or this log's under another
+    /// size of unit.
+    pub fn foreign(unit: &[u8], layout: Layout) -> bool {
+        Self::read(unit).is_some() && Self::decode(unit, layout).is_none()
+    }
+
+    /// The header, the size of a unit it names and the secret it carries.
+    fn read(unit: &[u8]) -> Option<(ReplicaSegment, u32, LogSecret)> {
+        if unit.len() < SEG_HEADER || unit[..8] != REPLICA_MAGIC {
+            return None;
+        }
+        if crc32c(&unit[..60]) != u32_at(unit, 60) {
+            return None;
+        }
+        let named = u32_at(unit, 56);
+        Layout::new(named, LogSecret::PUBLIC)?;
+        // The header owns its unit: anything else in it is damage.
+        let rest = &unit[SEG_HEADER..unit.len().min(named as usize)];
+        if rest.iter().any(|b| *b != 0) {
+            return None;
+        }
+        let header = ReplicaSegment {
+            seq: u64_at(unit, 8),
+            first: Lsn(u64_at(unit, 16)),
+            size: u64_at(unit, 24),
+            cluster_id: u64_at(unit, 32),
+            prev_chain_hash: u64_at(unit, 40),
+        };
+        let units = header.size / u64::from(named);
+        let sound = header.first.0 >= 1
+            && header.size.is_multiple_of(u64::from(named))
+            && units >= u64::from(MIN_SEGMENT_UNITS)
+            && header.size <= crate::wal::MAX_SEGMENT;
+        sound.then_some((header, named, LogSecret(u64_at(unit, 48))))
+    }
+}
+
+/// Writes the 48 bytes of the header of a batch that says `f` and is
+/// followed by `pad` zero bytes after its body, under `seal`.
+fn put_frame_header(h: &mut [u8], seal: Seal, f: &BatchHeader, pad: u32) {
+    h[0..4].copy_from_slice(&seal.format.frame_magic());
+    h[4..8].copy_from_slice(&f.count.to_le_bytes());
+    h[8..16].copy_from_slice(&f.first.0.to_le_bytes());
+    h[16..24].copy_from_slice(&f.view.to_le_bytes());
+    h[24..32].copy_from_slice(&f.parent.to_le_bytes());
+    h[32..36].copy_from_slice(&f.body_len.to_le_bytes());
+    h[36..40].copy_from_slice(&f.body_crc.to_le_bytes());
+    h[40..44].copy_from_slice(&(pad << PAD_SHIFT).to_le_bytes());
+    let check = seal.check(&h[..44]);
+    debug_assert!(check.is_some());
+    h[44..48].copy_from_slice(&check.unwrap_or(0).to_le_bytes());
+}
+
+/// The zero bytes after the body of a frame whose header says `f`.
+fn frame_pad(layout: Layout, f: &BatchHeader) -> u32 {
+    let unit = layout.unit();
+    ((unit - f.len() % unit) % unit) as u32
+}
+
+/// Appends the frame a replica's log keeps for `batch`, a batch of format
+/// 2 as replicas send it: the same header sealed under the log's secret,
+/// the same body, and zeros to the next boundary (DX15203). The body is
+/// not checked. Returns what the batch's header says.
+pub fn encode_replica_frame(
+    out: &mut Vec<u8>,
+    layout: Layout,
+    batch: &[u8],
+) -> Result<BatchHeader, BatchError> {
+    let h = batch::decode_batch_header(batch)?;
+    if batch.len() != h.len() {
+        return Err(BatchError("batch is not as long as its header says"));
+    }
+    let start = out.len();
+    let pad = frame_pad(layout, &h);
+    out.extend_from_slice(batch);
+    out.resize(start + batch.len() + pad as usize, 0);
+    put_frame_header(
+        &mut out[start..start + FRAME_HEADER],
+        layout.frames(),
+        &h,
+        pad,
+    );
+    Ok(h)
+}
+
+/// What the header at the start of `head` says of a frame of a replica's
+/// log, and the units the frame takes. `None` if it is not such a header.
+fn peek_replica_frame(head: &[u8], layout: Layout) -> Option<(BatchHeader, u32)> {
+    let Peek::Header(h) = peek_frame(head.get(..FRAME_HEADER)?, layout.frames()) else {
+        return None;
+    };
+    let header = BatchHeader {
+        first: h.first,
+        count: h.count,
+        view: h.view,
+        parent: h.parent,
+        body_len: h.body_len,
+        body_crc: h.body_crc,
+    };
+    // A frame ends on a boundary, with less than a unit of padding.
+    if h.first.0 == 0 || h.pad != frame_pad(layout, &header) {
+        return None;
+    }
+    Some((header, layout.frame_units(header.len())))
+}
+
+/// Checks `frame`, every unit of one frame of a replica's log: its header
+/// seals, it is as long as the header says, its body passes its checksum
+/// and holds its records, and its padding is zero. Returns what the header
+/// says.
+pub fn check_replica_frame(frame: &[u8], layout: Layout) -> Option<BatchHeader> {
+    let (h, units) = peek_replica_frame(frame, layout)?;
+    if frame.len() != units as usize * layout.unit() {
+        return None;
+    }
+    let (body, pad) = frame[FRAME_HEADER..].split_at(h.body_len as usize);
+    let whole =
+        crc32c(body) == h.body_crc && check_body(body, h.count) && pad.iter().all(|b| *b == 0);
+    whole.then_some(h)
+}
+
+/// The batch of format 2 that `frame`, every unit of one whole frame of a
+/// replica's log, holds: what was given to [`encode_replica_frame`].
+pub fn replica_frame_batch(frame: &[u8], layout: Layout) -> Option<Vec<u8>> {
+    let h = check_replica_frame(frame, layout)?;
+    let mut out = frame[..h.len()].to_vec();
+    let plain = Seal::new(Format::V2, LogSecret::PUBLIC);
+    put_frame_header(&mut out[..FRAME_HEADER], plain, &h, 0);
+    Some(out)
+}
+
+/// A copy of a frame's header in a mark, with the frame's place.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HeaderCopy {
+    /// The unit of the segment the frame starts at.
+    pub unit: u32,
+    /// What the frame's header says.
+    pub header: BatchHeader,
+}
+
+/// A completion mark: one unit between frames which says that, when it was
+/// issued, every frame before it up to `through` had been written and
+/// synced (DX15010, DX15204).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// The last position the mark vouches for.
+    pub through: u64,
+    /// The chain hash of the log at `through`; 0 in an open mark.
+    pub hash: u64,
+    /// Whether the batch at the log's end has lost its header: `through`
+    /// is then that batch's first position, how far it reaches is not
+    /// known, and neither is the chain hash (DX15214). Only a start writes
+    /// such a mark.
+    pub open: bool,
+    /// The sequence number of the segment the mark lies in.
+    pub seq: u64,
+    /// The offset of the mark in its segment.
+    pub at: u64,
+    /// The offset in the segment where the next mark would lie: the end of
+    /// the frames written with this mark at their head, the unit after the
+    /// mark when it heads none, and the segment's size for the mark that
+    /// ends its segment (DX15205, DX15206).
+    pub end: u64,
+    /// The headers of the frames this mark is the first to cover.
+    pub copies: Vec<HeaderCopy>,
+}
+
+impl Mark {
+    /// Appends the mark's unit. It holds at most [`Layout::copies`] copies.
+    pub fn encode(&self, layout: Layout, out: &mut Vec<u8>) {
+        debug_assert!(self.copies.len() <= layout.copies());
+        let unit = layout.unit();
+        let start = out.len();
+        out.resize(start + unit, 0);
+        let m = &mut out[start..start + unit];
+        m[..4].copy_from_slice(&MARK_MAGIC);
+        m[4..6].copy_from_slice(&(self.copies.len() as u16).to_le_bytes());
+        m[6] = u8::from(self.open);
+        m[8..16].copy_from_slice(&self.through.to_le_bytes());
+        m[16..24].copy_from_slice(&self.hash.to_le_bytes());
+        m[24..32].copy_from_slice(&self.seq.to_le_bytes());
+        m[32..40].copy_from_slice(&self.at.to_le_bytes());
+        m[40..48].copy_from_slice(&self.end.to_le_bytes());
+        for (i, copy) in self.copies.iter().enumerate() {
+            let at = MARK_HEAD + i * MARK_COPY;
+            m[at..at + 4].copy_from_slice(&copy.unit.to_le_bytes());
+            let pad = frame_pad(layout, &copy.header);
+            put_frame_header(
+                &mut m[at + 4..at + MARK_COPY],
+                layout.frames(),
+                &copy.header,
+                pad,
+            );
+        }
+        let seal = layout.seal_mark(&m[..unit - MARK_SEAL]);
+        m[unit - MARK_SEAL..].copy_from_slice(&seal.to_le_bytes());
+    }
+
+    /// What `unit`, the unit at offset `at` of segment `seq`, says as a
+    /// mark. `None` if it is not a whole mark of that place.
+    pub fn decode(unit: &[u8], layout: Layout, seq: u64, at: u64) -> Option<Mark> {
+        let len = layout.unit();
+        if unit.len() != len || unit[..4] != MARK_MAGIC {
+            return None;
+        }
+        if layout.seal_mark(&unit[..len - MARK_SEAL]) != u64_at(unit, len - MARK_SEAL) {
+            return None;
+        }
+        let count = usize::from(u16::from_le_bytes([unit[4], unit[5]]));
+        // The one flag there is says the mark is open.
+        if unit[6] > 1 || unit[7] != 0 || count > layout.copies() {
+            return None;
+        }
+        let mut mark = Mark {
+            through: u64_at(unit, 8),
+            hash: u64_at(unit, 16),
+            open: unit[6] == 1,
+            seq: u64_at(unit, 24),
+            at: u64_at(unit, 32),
+            end: u64_at(unit, 40),
+            copies: Vec::with_capacity(count),
+        };
+        // A mark that reached another place is no mark there.
+        if mark.seq != seq || mark.at != at || !at.is_multiple_of(len as u64) {
+            return None;
+        }
+        let aligned = mark.end.is_multiple_of(len as u64);
+        if mark.end <= at || !aligned || (mark.open && mark.hash != 0) {
+            return None;
+        }
+        // No batch holds the last position there is, so no mark vouches
+        // for it.
+        if mark.through == u64::MAX {
+            return None;
+        }
+        // The frames it copies lie before it, in order.
+        let mut from = 1u64;
+        for i in 0..count {
+            let o = MARK_HEAD + i * MARK_COPY;
+            let (header, units) = peek_replica_frame(&unit[o + 4..o + MARK_COPY], layout)?;
+            let first = u64::from(u32_at(unit, o));
+            let end = first + u64::from(units);
+            if first < from || end * len as u64 > at {
+                return None;
+            }
+            from = end;
+            mark.copies.push(HeaderCopy {
+                unit: first as u32,
+                header,
+            });
+        }
+        let rest = &unit[MARK_HEAD + count * MARK_COPY..len - MARK_SEAL];
+        rest.iter().all(|b| *b == 0).then_some(mark)
+    }
+}
+
+/// What lies on boundaries of a replica's segment, after its header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    /// Units that are all zero.
+    Zero,
+    /// A whole mark.
+    Mark(Mark),
+    /// A frame whose header seals.
+    Frame {
+        /// What its header says.
+        header: BatchHeader,
+        /// Whether its body and padding pass their checks; true for a body
+        /// that was not read.
+        whole: bool,
+    },
+    /// One unit that is not zero and seals as nothing.
+    Other,
+}
+
+/// One thing on the boundaries of a segment, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// The unit it starts at.
+    pub at: u32,
+    /// The units it takes.
+    pub units: u32,
+    /// What it is.
+    pub kind: ItemKind,
+}
+
+/// What one file of a replica's log holds, unit by unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scanned {
+    /// The sequence number in the file's name.
+    pub seq: u64,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// Its length in units, one that is cut short counted.
+    pub units: u32,
+    /// Its header, if its first unit holds one of this log.
+    pub header: Option<ReplicaSegment>,
+    /// Whether its first unit is all zero.
+    pub blank: bool,
+    /// What lies after the first unit, in order.
+    pub items: Vec<Item>,
+}
+
+impl Scanned {
+    /// Whether the file holds nothing but zeros.
+    pub fn is_zero(&self) -> bool {
+        self.blank && self.items.iter().all(|i| i.kind == ItemKind::Zero)
+    }
+
+    /// Whether unit `unit` is zero, or past the end of the file.
+    fn zero_at(&self, unit: u32) -> bool {
+        self.items
+            .iter()
+            .find(|i| i.at <= unit && unit < i.at + i.units)
+            .is_none_or(|i| i.kind == ItemKind::Zero)
+    }
+
+    /// Whether anything that is not zero lies at unit `unit` or after it.
+    fn holds_from(&self, unit: u32) -> bool {
+        self.items
+            .iter()
+            .any(|i| i.at + i.units > unit && i.kind != ItemKind::Zero)
+    }
+}
+
+/// Fills `buf` from offset `at` of a file of `len` bytes; what lies past
+/// the end of the file reads as zero.
+fn read_unit<E>(
+    read: &mut impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    len: u64,
+    at: u64,
+    buf: &mut [u8],
+) -> Result<(), E> {
+    let have = len.saturating_sub(at).min(buf.len() as u64) as usize;
+    if have > 0 {
+        read(at, &mut buf[..have])?;
+    }
+    buf[have..].fill(0);
+    Ok(())
+}
+
+/// Reads what lies on the boundaries of file `seq` of a replica's log,
+/// `len` bytes long, through `read`, which fills a buffer from an offset
+/// of the file.
+///
+/// Every boundary is looked at, to the end of the file: a unit that is
+/// zero does not end the search (DX15020). The body of a frame is read and
+/// checked if the frame's first position is `bodies_from` or later, and is
+/// taken as whole otherwise (DX15050).
+pub fn scan_segment<E>(
+    layout: Layout,
+    seq: u64,
+    len: u64,
+    bodies_from: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<Scanned, E> {
+    let unit = layout.unit();
+    let units = len.div_ceil(unit as u64).min(u64::from(u32::MAX)) as u32;
+    let mut buf = vec![0u8; unit];
+    let (mut header, mut blank) = (None, true);
+    if units > 0 {
+        read_unit(&mut read, len, 0, &mut buf)?;
+        // A header that reached another file is no header there.
+        header = ReplicaSegment::decode(&buf, layout).filter(|h| h.seq == seq);
+        blank = buf.iter().all(|b| *b == 0);
+    }
+    let mut items: Vec<Item> = Vec::new();
+    let mut frame = Vec::new();
+    let mut at = 1u32;
+    while at < units {
+        let offset = u64::from(at) * unit as u64;
+        read_unit(&mut read, len, offset, &mut buf)?;
+        if buf.iter().all(|b| *b == 0) {
+            match items.last_mut() {
+                Some(Item {
+                    kind: ItemKind::Zero,
+                    units: run,
+                    ..
+                }) => *run += 1,
+                _ => items.push(Item {
+                    at,
+                    units: 1,
+                    kind: ItemKind::Zero,
+                }),
+            }
+            at += 1;
+            continue;
+        }
+        if let Some(mark) = Mark::decode(&buf, layout, seq, offset) {
+            items.push(Item {
+                at,
+                units: 1,
+                kind: ItemKind::Mark(mark),
+            });
+            at += 1;
+            continue;
+        }
+        let taken = match peek_replica_frame(&buf, layout) {
+            Some((header, taken)) if taken <= units - at => {
+                let whole = if header.first.0 < bodies_from {
+                    true
+                } else if taken == 1 {
+                    check_replica_frame(&buf, layout).is_some()
+                } else {
+                    frame.resize(taken as usize * unit, 0);
+                    frame[..unit].copy_from_slice(&buf);
+                    read_unit(&mut read, len, offset + unit as u64, &mut frame[unit..])?;
+                    check_replica_frame(&frame, layout).is_some()
+                };
+                items.push(Item {
+                    at,
+                    units: taken,
+                    kind: ItemKind::Frame { header, whole },
+                });
+                taken
+            }
+            _ => {
+                items.push(Item {
+                    at,
+                    units: 1,
+                    kind: ItemKind::Other,
+                });
+                1
+            }
+        };
+        at += taken;
+    }
+    Ok(Scanned {
+        seq,
+        len,
+        units,
+        header,
+        blank,
+        items,
+    })
+}
+
+/// A batch a start keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The position of its first record.
+    pub first: u64,
+    /// What its header says, from the frame or from a mark's copy; `None`
+    /// if neither is left.
+    pub header: Option<BatchHeader>,
+    /// Whether the frame is whole.
+    pub intact: bool,
+    /// Which of the files given holds it.
+    pub seg: usize,
+    /// The unit it starts at.
+    pub at: u32,
+    /// The units it takes, 0 if they are not known.
+    pub units: u32,
+}
+
+/// One thing a start does to the files before it reports. Each is made
+/// durable before the next begins. `seg` counts the files as they were
+/// given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Set the file's length to 0, sync it, remove it, sync the directory.
+    Remove {
+        /// The file.
+        seg: usize,
+    },
+    /// Set the file's length to `units` units and sync it.
+    Shorten {
+        /// The file.
+        seg: usize,
+        /// Its new length in units.
+        units: u32,
+    },
+    /// Write the marks, one unit each from unit `at`, in one write, and
+    /// sync.
+    Marks {
+        /// The file.
+        seg: usize,
+        /// The unit the first mark goes to.
+        at: u32,
+        /// The marks.
+        marks: Vec<Mark>,
+    },
+    /// Set the file's length to a segment's size, write zeros from unit
+    /// `from` to its end, and sync (DX15021).
+    Fill {
+        /// The file.
+        seg: usize,
+        /// The first unit to write zeros to.
+        from: u32,
+    },
+    /// Write the file's header again: it is lost.
+    Header {
+        /// The file.
+        seg: usize,
+        /// The position of the segment's first record.
+        first: u64,
+        /// The chain hash of the batch before it.
+        prev_chain_hash: u64,
+    },
+}
+
+/// What a start makes of a replica's log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Classed {
+    /// The batches kept, in order.
+    pub batches: Vec<Kept>,
+    /// What the start does before it reports them, in order.
+    pub steps: Vec<Step>,
+    /// The last position of the log, if any is known. When the last batch
+    /// has lost its header this is its first position.
+    pub last: Option<u64>,
+    /// The chain hash at `last`, if it is known.
+    pub hash: Option<u64>,
+    /// Whether the last batch kept has lost its header and nothing says
+    /// where it ends: nothing can be appended until it is written again.
+    pub open: bool,
+    /// Where the next write goes once the steps are done: a file and a
+    /// unit in it. `None` when no file holds anything of the log, or the
+    /// log ends in the mark that ends its segment: the next write starts
+    /// a segment.
+    pub tail: Option<(usize, u32)>,
+    /// The file of zeros after the log that is kept for the next segment.
+    pub prepared: Option<usize>,
+}
+
+/// Files that no crash and no single fault leave behind: a start that
+/// finds them does not guess.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Unsound(pub &'static str);
+
+impl fmt::Display for Unsound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a replica's log is not one a crash leaves: {}", self.0)
+    }
+}
+
+/// The log as a start gathers it, file by file.
+#[derive(Default)]
+struct Walk {
+    batches: Vec<Kept>,
+    /// The last position held so far, and the chain hash there.
+    pos: Option<u64>,
+    hash: Option<u64>,
+    /// The units since the last frame or mark that hold neither: where a
+    /// frame whose header is lost lies, if positions turn out missing.
+    loose: Option<(usize, u32, u32)>,
+    /// Whether those units are more than one run.
+    split: bool,
+    /// Whether the last batch kept has lost its header and nothing after
+    /// it says where it ends: `pos` is then its first position.
+    open: bool,
+}
+
+impl Walk {
+    /// Takes note of units that hold no frame and no mark.
+    fn pass(&mut self, seg: usize, at: u32, units: u32) {
+        match self.loose {
+            Some((s, a, n)) if s == seg && a + n == at => self.loose = Some((s, a, n + units)),
+            Some(_) => self.split = true,
+            None => self.loose = Some((seg, at, units)),
+        }
+    }
+
+    fn settle(&mut self) {
+        self.loose = None;
+        self.split = false;
+    }
+
+    /// The positions up to `upto` that nothing kept so far holds are those
+    /// of frames whose headers are lost: one batch is kept for them.
+    fn lost(&mut self, upto: u64) -> Result<(), Unsound> {
+        let Some(pos) = self.pos else {
+            return Ok(());
+        };
+        if upto <= pos {
+            return Ok(());
+        }
+        // An open batch reaches as far as what follows it says.
+        if !self.open {
+            let Some((seg, at, units)) = self.loose else {
+                return Err(Unsound("positions are missing where no unit holds them"));
+            };
+            self.batches.push(Kept {
+                first: pos + 1,
+                header: None,
+                intact: false,
+                seg,
+                at,
+                units: if self.split { 0 } else { units },
+            });
+        }
+        self.pos = Some(upto);
+        self.hash = None;
+        self.open = false;
+        self.settle();
+        Ok(())
+    }
+
+    /// The units passed over hold a batch whose header is lost, the last
+    /// of the log so far: nothing says where it ends.
+    fn lost_open(&mut self) -> Result<(), Unsound> {
+        if let (Some(pos), false) = (self.pos, self.open) {
+            // No batch holds the last position there is.
+            if pos >= u64::MAX - 1 {
+                return Err(Unsound("a batch lies after the last position there is"));
+            }
+            self.lost(pos + 1)?;
+            self.open = true;
+        }
+        Ok(())
+    }
+
+    /// Keeps a frame whose header is known.
+    fn frame(
+        &mut self,
+        seg: usize,
+        item: &Item,
+        header: &BatchHeader,
+        whole: bool,
+    ) -> Result<(), Unsound> {
+        let first = header.first.0;
+        if self.pos.is_some_and(|pos| first <= pos) {
+            return Err(Unsound("a frame lies after one of a later position"));
+        }
+        self.lost(first - 1)?;
+        self.batches.push(Kept {
+            first,
+            header: Some(*header),
+            intact: whole,
+            seg,
+            at: item.at,
+            units: item.units,
+        });
+        self.pos = Some(header.last().0);
+        self.hash = Some(header.hash());
+        self.open = false;
+        self.settle();
+        Ok(())
+    }
+
+    /// Takes what a whole mark says of the log before it.
+    fn mark(&mut self, mark: &Mark) -> Result<(), Unsound> {
+        match self.pos {
+            Some(pos) if mark.open => {
+                // The batch at `through` has no header and is the last.
+                if mark.through > pos {
+                    self.lost(mark.through)?;
+                    self.open = true;
+                }
+            }
+            Some(pos) if mark.through > pos => {
+                self.lost(mark.through)?;
+                self.hash = Some(mark.hash);
+            }
+            Some(pos) if mark.through == pos => {
+                self.hash = self.hash.or(Some(mark.hash));
+                self.open = false;
+            }
+            Some(_) => {}
+            None if mark.open => {}
+            None => {
+                self.pos = Some(mark.through);
+                self.hash = Some(mark.hash);
+            }
+        }
+        self.settle();
+        Ok(())
+    }
+
+    /// Enters a file whose header, if it has one, says where it starts.
+    fn enter(&mut self, header: Option<&ReplicaSegment>) -> Result<(), Unsound> {
+        if let Some(h) = header {
+            let before = h.first.0 - 1;
+            match self.pos {
+                Some(pos) if before < pos => {
+                    return Err(Unsound("a segment starts before the one before it ends"));
+                }
+                Some(pos) if before > pos || self.open => {
+                    self.lost(before)?;
+                    self.open = false;
+                    self.hash = Some(h.prev_chain_hash);
+                }
+                Some(_) => self.hash = self.hash.or(Some(h.prev_chain_hash)),
+                None => {
+                    self.pos = Some(before);
+                    self.hash = Some(h.prev_chain_hash);
+                }
+            }
+        }
+        self.settle();
+        Ok(())
+    }
+
+    /// Whether a frame whose header says `header` is the next of the log.
+    /// After a batch whose end is not known nothing can be shown to be.
+    fn chains(&self, header: &BatchHeader) -> bool {
+        !self.open
+            && self.pos.is_none_or(|pos| header.first.0 == pos + 1)
+            && self.hash.is_none_or(|hash| header.parent == hash)
+    }
+
+    /// Keeps everything in `items`: they lie before a whole mark, or in a
+    /// segment found short, and every frame among them had completed or
+    /// was whole when a start kept it (points 1 of DX15011, DX15013).
+    fn all(&mut self, seg: usize, items: &[Item]) -> Result<(), Unsound> {
+        for item in items {
+            match &item.kind {
+                ItemKind::Frame { header, whole } => self.frame(seg, item, header, *whole)?,
+                ItemKind::Mark(mark) => self.mark(mark)?,
+                ItemKind::Zero | ItemKind::Other => self.pass(seg, item.at, item.units),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The items of a file with the frames whose headers are lost put back
+/// from the copies the file's marks hold: each is a frame that is not
+/// whole, in the units its copy names.
+fn with_copies(scan: &Scanned, layout: Layout) -> Vec<Item> {
+    let mut copies: BTreeMap<u32, BatchHeader> = BTreeMap::new();
+    for item in &scan.items {
+        if let ItemKind::Mark(mark) = &item.kind {
+            copies.extend(mark.copies.iter().map(|c| (c.unit, c.header)));
+        }
+    }
+    if copies.is_empty() {
+        return scan.items.clone();
+    }
+    let mut out: Vec<Item> = Vec::with_capacity(scan.items.len());
+    // Units before this one are spoken for.
+    let mut done = 1u32;
+    for item in &scan.items {
+        let end = item.at + item.units;
+        if !matches!(item.kind, ItemKind::Zero | ItemKind::Other) {
+            out.push(item.clone());
+            done = done.max(end);
+            continue;
+        }
+        let mut at = item.at.max(done);
+        while at < end {
+            let next = copies.range(at..end).next().map(|(u, h)| (*u, *h));
+            let upto = next.map_or(end, |(u, _)| u);
+            if upto > at {
+                out.push(Item {
+                    at,
+                    units: upto - at,
+                    kind: item.kind.clone(),
+                });
+            }
+            let Some((unit, header)) = next else {
+                break;
+            };
+            let units = layout.frame_units(header.len());
+            out.push(Item {
+                at: unit,
+                units,
+                kind: ItemKind::Frame {
+                    header,
+                    whole: false,
+                },
+            });
+            at = unit + units;
+            done = at;
+        }
+    }
+    out
+}
+
+/// How many whole marks for the end of the log, at position `pos`, stand
+/// one after the other at the very end of what is kept of a file, which
+/// ends before unit `end`: two at most are counted (DX15211).
+fn end_marks(items: &[Item], end: u32, unit: u64, walk: &Walk) -> usize {
+    let mut have = 0;
+    let mut next = end;
+    for item in items.iter().rev().filter(|i| i.at < end) {
+        match &item.kind {
+            ItemKind::Mark(m)
+                if item.at + 1 == next
+                    && Some(m.through) == walk.pos
+                    && m.open == walk.open
+                    && m.end == m.at + unit =>
+            {
+                have += 1;
+                next = item.at;
+                if have == 2 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    have
+}
+
+/// The marks a start writes from unit `at` of file `seq`: `count` of them
+/// or more, as many as it takes to hold `copies`, each for the log's end.
+fn start_marks(
+    layout: Layout,
+    seq: u64,
+    at: u32,
+    count: usize,
+    walk: &Walk,
+    copies: &[HeaderCopy],
+) -> Vec<Mark> {
+    let unit = layout.unit() as u64;
+    let count = count.max(copies.len().div_ceil(layout.copies()));
+    let mut chunks = copies.chunks(layout.copies());
+    (0..count as u64)
+        .map(|i| Mark {
+            through: walk.pos.unwrap_or(0),
+            hash: if walk.open { 0 } else { walk.hash.unwrap_or(0) },
+            open: walk.open,
+            seq,
+            at: (u64::from(at) + i) * unit,
+            end: (u64::from(at) + i + 1) * unit,
+            copies: chunks.next().map_or_else(Vec::new, <[HeaderCopy]>::to_vec),
+        })
+        .collect()
+}
+
+/// The step that writes a lost header again, for each file up to `upto`,
+/// the log's last, whose header is lost, where the position the file
+/// starts at and the chain hash before it are known (DX15218).
+fn lost_headers(
+    segs: &[Scanned],
+    upto: usize,
+    walk: &Walk,
+    entered: &[(Option<u64>, Option<u64>)],
+) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for (seg, scan) in segs.iter().enumerate().take(upto + 1) {
+        if scan.units == 0 || scan.header.is_some() {
+            continue;
+        }
+        let first = walk.batches.iter().find(|b| b.seg == seg);
+        let known = match (first, entered.get(seg)) {
+            (Some(b), at) => match (b.header, at) {
+                (Some(h), _) => Some((h.first.0, h.parent)),
+                (None, Some((Some(pos), Some(hash)))) => Some((pos + 1, *hash)),
+                _ => None,
+            },
+            // No batch lies in it: it is the log's last file, and the next
+            // batch written is its first.
+            (None, _) if seg == upto && !walk.open => {
+                walk.pos.zip(walk.hash).map(|(pos, hash)| (pos + 1, hash))
+            }
+            (None, _) => None,
+        };
+        if let Some((first, prev_chain_hash)) = known {
+            steps.push(Step::Header {
+                seg,
+                first,
+                prev_chain_hash,
+            });
+        }
+    }
+    steps
+}
+
+/// Decides, at a start, what a replica's log holds: the rule for the tail
+/// of the log (DX15011, with DX15012 to DX15015).
+///
+/// `segs` are the files of the log in the order of their sequence
+/// numbers, each as [`scan_segment`] read it, the files after the log's
+/// last segment included; a segment is `segment_units` units long.
+///
+/// Let M be the last whole mark, and U the unit its `end` names, where the
+/// next mark would lie; for the mark that ends its segment, U is the unit
+/// after the next file's header. Then:
+///
+/// 1. Everything before M is kept. A frame there had completed: one that
+///    fails, or has lost its header, is kept as not intact.
+/// 2. The frames between M and U are the write M heads. If U is zero no
+///    later write became durable and none of them was acknowledged: the
+///    whole ones that chain on are kept, up to the first thing that is not
+///    whole. If U is not zero a write was issued there, which happens only
+///    after M's write returned: they are all kept, as under 1.
+/// 3. From U on, when U is not zero, whole frames that chain on are kept
+///    wherever they lie; a unit between them that does not seal was a
+///    mark.
+///
+/// Everything after what is kept is cleared the way a cut is made: the
+/// file is shortened, a mark for the end is written, in two units, and the
+/// file is made long again and filled with zeros. A mark is also written
+/// where nothing is cleared and whole frames stand that no mark covers. A
+/// file found shorter than a segment is a cut or a clearing that did not
+/// finish: everything that seals in it is kept, what does not seal at its
+/// end was the mark being written, and the start finishes from there.
+///
+/// Where no whole mark is left, the start of the log stands for M, and U
+/// is the unit after the first file's header (DX15208). Files after the
+/// one that holds U are removed unless they are zero (DX15209).
+pub fn class_log(layout: Layout, segment_units: u32, segs: &[Scanned]) -> Result<Classed, Unsound> {
+    let unit = layout.unit() as u64;
+    let size = u64::from(segment_units) * unit;
+    if segs
+        .windows(2)
+        .any(|w| w[0].seq.checked_add(1) != Some(w[1].seq))
+    {
+        return Err(Unsound("a file of the log is missing"));
+    }
+    if segs.iter().any(|s| s.len > size) {
+        return Err(Unsound("a file is longer than a segment"));
+    }
+    // A file without a byte is what a removal left behind.
+    let mut removed: Vec<usize> = (0..segs.len()).filter(|i| segs[*i].units == 0).collect();
+    let live = |i: usize| segs[i].units > 0;
+    // The file after the log's last is kept for the next segment if it is
+    // a whole segment of zeros (DX15215).
+    let ready = |i: usize| segs.get(i).is_some_and(|s| s.len == size && s.is_zero());
+    let mut walk = Walk::default();
+    let mut entered = vec![(None, None); segs.len()];
+
+    if let Some(short) = (0..segs.len()).find(|i| live(*i) && segs[*i].len < size) {
+        // A cut and a clearing remove the files after the one they
+        // shorten before they shorten it: what lies in a later file now
+        // is not of the log.
+        let items = with_copies(&segs[short], layout);
+        let sealed = |i: &&Item| matches!(i.kind, ItemKind::Frame { .. } | ItemKind::Mark(_));
+        let Some(end) = items.iter().rev().find(sealed).map(|i| i.at + i.units) else {
+            // Nothing of the log is in it: it goes, and the files before
+            // it are the log.
+            let mut classed = class_log(layout, segment_units, &segs[..short])?;
+            let mut steps: Vec<Step> = (short..segs.len())
+                .rev()
+                .map(|seg| Step::Remove { seg })
+                .collect();
+            steps.append(&mut classed.steps);
+            classed.steps = steps;
+            return Ok(classed);
+        };
+        // Everything in a file found short had completed or was kept whole.
+        let mut covered = 0;
+        for seg in (0..=short).filter(|i| live(*i)) {
+            walk.enter(segs[seg].header.as_ref())?;
+            entered[seg] = (walk.pos, walk.hash);
+            if seg < short {
+                walk.all(seg, &with_copies(&segs[seg], layout))?;
+                continue;
+            }
+            for item in items.iter().filter(|i| i.at < end) {
+                walk.all(seg, std::slice::from_ref(item))?;
+                if matches!(item.kind, ItemKind::Mark(_)) {
+                    covered = walk.batches.len();
+                }
+            }
+        }
+        let prepared = ready(short + 1).then_some(short + 1);
+        removed.extend((short + 1..segs.len()).filter(|i| live(*i) && Some(*i) != prepared));
+        removed.sort_unstable();
+        let mut steps: Vec<Step> = removed
+            .iter()
+            .rev()
+            .map(|seg| Step::Remove { seg: *seg })
+            .collect();
+        if segs[short].len != u64::from(end) * unit {
+            steps.push(Step::Shorten {
+                seg: short,
+                units: end,
+            });
+        }
+        let copies = copies_of(&walk.batches[covered..], short);
+        let need = 2 - end_marks(&items, end, unit, &walk);
+        let marks = if need > 0 {
+            start_marks(layout, segs[short].seq, end, need, &walk, &copies)
+        } else {
+            Vec::new()
+        };
+        let tail = end + marks.len() as u32;
+        if tail > segment_units {
+            return Err(Unsound("no room is left for the mark of the log's end"));
+        }
+        if !marks.is_empty() {
+            steps.push(Step::Marks {
+                seg: short,
+                at: end,
+                marks,
+            });
+        }
+        steps.push(Step::Fill {
+            seg: short,
+            from: tail,
+        });
+        steps.extend(lost_headers(segs, short, &walk, &entered));
+        return Ok(Classed {
+            batches: walk.batches,
+            steps,
+            last: walk.pos,
+            hash: walk.hash,
+            open: walk.open,
+            tail: (tail < segment_units).then_some((short, tail)),
+            prepared,
+        });
+    }
+
+    // M, the last whole mark: the file that holds it and the unit it is at.
+    let last_mark = (0..segs.len()).rev().find_map(|seg| {
+        segs[seg].items.iter().rev().find_map(|i| match &i.kind {
+            ItemKind::Mark(m) => Some((seg, i.at, m)),
+            _ => None,
+        })
+    });
+    let Some(first_live) = (0..segs.len()).find(|i| live(*i)) else {
+        let steps = removed
+            .iter()
+            .rev()
+            .map(|seg| Step::Remove { seg: *seg })
+            .collect();
+        return Ok(Classed {
+            batches: Vec::new(),
+            steps,
+            last: None,
+            hash: None,
+            open: false,
+            tail: None,
+            prepared: None,
+        });
+    };
+    let (ms, m_at, mark) = match last_mark {
+        Some((seg, at, m)) => (seg, at, Some(m)),
+        None => (first_live, 0, None),
+    };
+    // Point 1: everything before M.
+    for seg in (0..=ms).filter(|i| live(*i)) {
+        walk.enter(segs[seg].header.as_ref())?;
+        entered[seg] = (walk.pos, walk.hash);
+        let items = with_copies(&segs[seg], layout);
+        let before = items.iter().filter(|i| seg < ms || i.at < m_at);
+        for item in before {
+            walk.all(seg, std::slice::from_ref(item))?;
+        }
+    }
+    if let Some(m) = mark {
+        walk.mark(m)?;
+    }
+    let covered = walk.batches.len();
+    // U: the file and the unit.
+    let closes = mark.is_some_and(|m| m.end >= size);
+    let (us, uu) = match mark {
+        Some(_) if closes => (ms + 1, 1),
+        Some(m) => (ms, (m.end / unit) as u32),
+        None => (ms, 1),
+    };
+    let u_zero = segs.get(us).is_none_or(|s| s.zero_at(uu));
+    let between = segs[ms]
+        .items
+        .iter()
+        .filter(|i| mark.is_some() && !closes && i.at > m_at && i.at < uu);
+    // Where what is kept ends: a file and a unit.
+    let mut end = (ms, m_at + 1);
+    if u_zero {
+        // Point 2, U zero: nothing between M and U was acknowledged.
+        for item in between {
+            match &item.kind {
+                ItemKind::Frame {
+                    header,
+                    whole: true,
+                } if walk.chains(header) => {
+                    walk.frame(ms, item, header, true)?;
+                    end = (ms, item.at + item.units);
+                }
+                _ => break,
+            }
+        }
+    } else {
+        // Point 2, U not zero: the write M heads had returned.
+        let mut frames = false;
+        for item in between {
+            frames = true;
+            walk.all(ms, std::slice::from_ref(item))?;
+        }
+        if frames {
+            // What is left unsealed there is a frame whose header is lost.
+            if walk.loose.is_some() {
+                walk.lost_open()?;
+            }
+            end = (ms, uu);
+        }
+        walk.settle();
+        // Point 3: whole frames that chain on, wherever they lie from U.
+        let from_u = segs.get(us).map_or(&[][..], |s| &s.items[..]);
+        for item in from_u.iter().filter(|i| i.at >= uu) {
+            match &item.kind {
+                ItemKind::Frame {
+                    header,
+                    whole: true,
+                } if walk.chains(header) => {
+                    if us != ms && end.0 == ms {
+                        walk.enter(segs[us].header.as_ref())?;
+                        entered[us] = (walk.pos, walk.hash);
+                    }
+                    walk.frame(us, item, header, true)?;
+                    end = (us, item.at + item.units);
+                }
+                ItemKind::Frame { .. } | ItemKind::Mark(_) => break,
+                ItemKind::Zero | ItemKind::Other => {}
+            }
+        }
+    }
+    let (ks, ke) = end;
+    let uncovered = walk.batches.len() > covered;
+    // The log ends in the mark that ends its segment: what lies after that
+    // mark in its file is left alone, and the next write starts a segment.
+    let closed = closes && !uncovered;
+    let nothing = mark.is_none() && walk.batches.is_empty();
+    // What is not kept is cleared: whatever is not zero after the end of
+    // what is kept, and the rest of the write M heads where not all of it
+    // is kept, zero or not, since M's `end` then points past the end of
+    // the log as a mark's does after a cut (DX15213).
+    let past = mark.is_some() && !closes && ks == ms && ke < uu;
+    let clear = !closed && !nothing && (past || segs[ks].holds_from(ke));
+    // Files after the log go, highest first, but a whole segment of zeros
+    // right after it, which is kept for the next segment.
+    let after = if nothing { ks } else { ks + 1 };
+    let prepared = ready(after).then_some(after);
+    removed.extend((after..segs.len()).filter(|i| live(*i) && Some(*i) != prepared));
+    removed.sort_unstable();
+    let mut steps: Vec<Step> = removed
+        .iter()
+        .rev()
+        .map(|seg| Step::Remove { seg: *seg })
+        .collect();
+    if nothing {
+        return Ok(Classed {
+            batches: Vec::new(),
+            steps,
+            last: walk.pos,
+            hash: walk.hash,
+            open: false,
+            tail: None,
+            prepared,
+        });
+    }
+    let need = match (clear, uncovered) {
+        (true, _) => 2 - end_marks(&segs[ks].items, ke, unit, &walk),
+        (false, true) => 1,
+        (false, false) => 0,
+    };
+    let copies = copies_of(&walk.batches[covered..], ks);
+    let marks = if need > 0 {
+        start_marks(layout, segs[ks].seq, ke, need, &walk, &copies)
+    } else {
+        Vec::new()
+    };
+    let tail = ke + marks.len() as u32;
+    if tail > segment_units {
+        return Err(Unsound("no room is left for the mark of the log's end"));
+    }
+    if clear {
+        steps.push(Step::Shorten { seg: ks, units: ke });
+    }
+    if !marks.is_empty() {
+        steps.push(Step::Marks {
+            seg: ks,
+            at: ke,
+            marks,
+        });
+    }
+    if clear {
+        steps.push(Step::Fill {
+            seg: ks,
+            from: tail,
+        });
+    }
+    steps.extend(lost_headers(segs, ks, &walk, &entered));
+    Ok(Classed {
+        batches: walk.batches,
+        steps,
+        last: walk.pos,
+        hash: walk.hash,
+        open: walk.open,
+        tail: (!closed && tail < segment_units).then_some((ks, tail)),
+        prepared,
+    })
+}
+
+/// The copies a mark holds for `batches`, those of them that lie in file
+/// `seg` and whose headers are known.
+fn copies_of(batches: &[Kept], seg: usize) -> Vec<HeaderCopy> {
+    let known = |b: &Kept| {
+        Some(HeaderCopy {
+            unit: b.at,
+            header: b.header?,
+        })
+    };
+    batches
+        .iter()
+        .filter(|b| b.seg == seg)
+        .filter_map(known)
+        .collect()
 }
 
 #[cfg(test)]

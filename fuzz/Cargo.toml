@@ -132,3 +132,10 @@ path = "fuzz_targets/fuzz_snapshot_blob.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_replica_segment"
+path = "fuzz_targets/fuzz_replica_segment.rs"
+test = false
+doc = false
+bench = false

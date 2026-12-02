@@ -192,6 +192,45 @@
 //! it last voted in, and how far it knows the log to be committed. A log on
 //! its own does not write it, so its appends write nothing more than the
 //! batches (D299).
+//!
+//! # A replica's log in segments
+//!
+//! [`segments`] holds a fourth format, for the log of a replica of the
+//! replicated cluster. [`Wal`] neither writes nor opens it, and it changes
+//! nothing of the formats above (DX15201). A replica's log differs from a
+//! log on its own in what it must keep: a batch that fails its checks may
+//! not be cut off at the end, since the replica may have answered for it,
+//! and a batch may be written again in place when a peer repairs it.
+//!
+//! A segment is cut into units of `A` bytes, a power of two from 4096 to
+//! 65536 that is the same for every segment of the log. The header owns
+//! the first unit: the 64 bytes of the header of format 3, with format
+//! number 4 and `A` in bytes 56..60, and zeros after them. Each batch
+//! starts on a boundary with the header of format 3 and is padded with
+//! zeros to the next, so a write of one batch touches the units of no
+//! other.
+//!
+//! Between batches lie marks, one unit each (DX15204):
+//!
+//! | bytes | content |
+//! |---|---|
+//! | 0..4 | magic `ZRM4` |
+//! | 4..6 | number of header copies |
+//! | 6..8 | flags: bit 0, the mark is open; the rest zero |
+//! | 8..16 | `through`: the last position the mark vouches for |
+//! | 16..24 | chain hash at `through`; zero in an open mark |
+//! | 24..32 | sequence number of the segment the mark lies in |
+//! | 32..40 | offset of the mark in its segment |
+//! | 40..48 | `end`: offset where the next mark would lie |
+//! | 48.. | the copies, 52 bytes each: the unit a batch starts at, then its header |
+//! | last 8 | SipHash-2-4 of all bytes before, keyed with the secret and `ZRM4seal` |
+//!
+//! A mark says that every batch before it, up to `through`, had been
+//! written and synced when the mark was issued. A store answers for a
+//! batch only once a mark that covers it is durable, and writes a mark at
+//! the head of every write of batches, which names where that write ends.
+//! [`segments::class_log`] is the rule that decides from the marks, at a
+//! start, what of the end of the log is kept; its documentation states it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -204,6 +243,17 @@ pub mod fuzzing;
 mod reader;
 mod superblock;
 mod wal;
+
+/// The format of a replica's log in segments, and the rule for the end of
+/// such a log at a start, as functions over bytes. See the crate's
+/// documentation, "A replica's log in segments".
+pub mod segments {
+    pub use crate::format::{
+        Classed, HeaderCopy, Item, ItemKind, Kept, Layout, MAX_UNIT, MIN_SEGMENT_UNITS, MIN_UNIT,
+        Mark, ReplicaSegment, Scanned, Step, Unsound, check_replica_frame, class_log,
+        encode_replica_frame, frame_fits, replica_frame_batch, scan_segment,
+    };
+}
 
 pub use batch::{BatchError, BatchHeader, check_batch, encode_batch};
 pub use format::LogSecret;
