@@ -68,7 +68,7 @@ as `Dn` are in [DECISIONS.md](DECISIONS.md).
 - **A subscriber gets every fact for its key, in order,** from its
   `Subscribed` position on. If it falls behind, it is told `Lagged` with the
   position where its subscription ended (D71). It then reads the state at or
-  after that position and subscribes again. While a subscription lasts, it
+  after that position and subscribes again. While its connection lasts, it
   never gets a gap without being told. A client that lost its connection
   and subscribes again after the position of the last push it had misses
   no push of a later record and gets none twice; but the pushes of one
