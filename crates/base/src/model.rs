@@ -722,3 +722,69 @@ fn a_value_given_by_one_sender_is_never_replaced_by_the_leaving_of_another() {
         leaving.join().unwrap();
     });
 }
+
+/// Two senders of one use, both of which go without a value, and a caller
+/// that waits for the end of the use. Returns what the caller got, and what
+/// the slot still held once the senders were gone.
+fn two_senders_that_both_leave(slot: Slot) -> (usize, Option<usize>) {
+    let slot = Arc::new(slot);
+    let first = Tx::new(&slot);
+    let second = first.clone();
+    let leaving: Vec<_> = [first, second]
+        .into_iter()
+        .map(|sender| thread::spawn(move || drop(sender)))
+        .collect();
+    let got = slot.wait();
+    for leaver in leaving {
+        leaver.join().unwrap();
+    }
+    (got, slot.end())
+}
+
+#[test]
+fn a_caller_whose_senders_all_leave_without_a_value_is_woken_and_told_so_once() {
+    check(|| {
+        // The mark was given once: the use is over and nothing is left.
+        assert_eq!(two_senders_that_both_leave(Slot::new()), (ABANDONED, None));
+    });
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn without_the_signal_of_the_last_sender_a_caller_waits_for_good() {
+    check(|| {
+        let slot = Slot::without_the_signal_of_a_last_sender();
+        let _ = two_senders_that_both_leave(slot);
+    });
+}
+
+#[test]
+fn a_waker_replaced_as_the_last_sender_leaves_is_the_one_that_is_woken() {
+    check(|| {
+        let slot = Arc::new(Slot::new());
+        let sender = Tx::new(&slot);
+        let (first, first_woken) = counted_waker();
+        let (second, second_woken) = counted_waker();
+        // The caller polled once and registered a waker.
+        assert!(slot.cell.register_waker(&first));
+        drop(first);
+        let leaving = thread::spawn(move || drop(sender));
+        // It polls again, and its waker is another.
+        let registered = slot.cell.register_waker(&second);
+        drop(second);
+        leaving.join().unwrap();
+        let first = first_woken.load(Ordering::Relaxed);
+        let second = second_woken.load(Ordering::Relaxed);
+        if registered {
+            assert_eq!((first, second), (0, 1), "the second took the first's place");
+        } else {
+            // The mark came before the second registration was done: the
+            // signal took the first waker or found none, and the caller was
+            // told not to sleep.
+            assert_eq!(second, 0);
+            assert!(first <= 1);
+        }
+        assert!(slot.cell.is_signalled());
+        assert_eq!(slot.end(), Some(ABANDONED));
+    });
+}
