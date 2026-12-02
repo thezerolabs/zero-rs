@@ -118,6 +118,29 @@ fn largest(size: u64) -> usize {
     (size - SEG_HEADER - FRAME_HEADER - 4) as usize
 }
 
+/// Opens the log with each size in turn, reads every record back, and
+/// closes it in order, then opens it once more: a log whose segments are of
+/// different sizes opens after a close in order too, each segment read by
+/// its own header.
+fn read_back_after_closes(disk: &SimDisk, model: &[Vec<u8>]) {
+    for size in [SMALL, LARGE, SMALL] {
+        let mut wal = open(disk, size).unwrap();
+        assert_eq!(read_all(&wal), model, "opened with {size} after a close");
+        wal.close().unwrap();
+        drop(wal);
+    }
+    let mut wal = open(disk, LARGE).unwrap();
+    assert_eq!(read_all(&wal), model, "opened with {LARGE} after a close");
+    let mut replayed = Vec::new();
+    let from = wal.first();
+    wal.replay(from, &mut |_, payload| {
+        replayed.push(payload.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(replayed, model);
+}
+
 /// Appends a record the segment that holds only its header, `seq`, cannot
 /// hold, with the log opened with larger segments, and checks that it goes
 /// whole into the next segment, which starts at the same position, and that
@@ -160,6 +183,7 @@ fn followed_from_the_same_position(
         .unwrap();
         assert_eq!(replayed, model, "opened with {size}");
     }
+    read_back_after_closes(disk, &model);
 }
 
 #[test]
@@ -225,4 +249,44 @@ fn the_largest_batch_is_the_one_a_segment_of_the_size_the_log_is_opened_with_hol
         let wal = open(&disk, size).unwrap();
         assert_eq!(read_all(&wal), model, "opened with {size}");
     }
+    read_back_after_closes(&disk, &model);
+}
+
+#[test]
+fn a_batch_of_the_largest_size_goes_whole_into_a_segment_of_the_raised_size() {
+    // Made with small segments, of which the first holds records, then
+    // opened with large ones: the largest batch is now the one a large
+    // segment holds, and it opens one, whatever room the small one has left.
+    let (disk, clock) = sim(5);
+    let mut wal = open(&disk, SMALL).unwrap();
+    let mut model = Vec::new();
+    for i in 0..2u8 {
+        let payload = vec![i; 900];
+        append(&mut wal, &clock, &payload).unwrap();
+        model.push(payload);
+    }
+    drop(wal);
+    let mut wal = open(&disk, LARGE).unwrap();
+    assert_eq!(wal.max_batch(), largest(LARGE) + 4);
+    let refused = append(&mut wal, &clock, &vec![1; largest(LARGE) + 1]);
+    assert!(matches!(refused, Err(LogError::Io(_))), "{refused:?}");
+    let big = vec![0x3c; largest(LARGE)];
+    assert_eq!(append(&mut wal, &clock, &big).unwrap(), Lsn(3));
+    model.push(big);
+    assert_eq!(wal.segments(), 2);
+    let second = disk.read_file("wal", &name(2)).unwrap();
+    assert_eq!(u64_at(&second, 16), 3, "where segment 2 starts");
+    assert_eq!(u64_at(&second, 24), LARGE);
+    // The large segment is full: the next batch opens another.
+    assert_eq!(append(&mut wal, &clock, b"after").unwrap(), Lsn(4));
+    model.push(b"after".to_vec());
+    assert_eq!(wal.segments(), 3);
+    assert_eq!(read_all(&wal), model);
+    drop(wal);
+    disk.crash();
+    for size in [SMALL, LARGE] {
+        let wal = open(&disk, size).unwrap();
+        assert_eq!(read_all(&wal), model, "opened with {size}");
+    }
+    read_back_after_closes(&disk, &model);
 }
