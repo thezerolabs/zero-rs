@@ -198,6 +198,109 @@ fn a_runtime_pinned_to_processors_it_may_run_on_runs_each_partition_on_its_own()
     assert!(health.is_ok());
 }
 
+/// A runtime on a directory whose log files are written and synced by
+/// helper threads, as where there is no io_uring, in segments small enough
+/// to roll every few commands.
+#[cfg(target_os = "linux")]
+fn on_helper_threads(
+    root: &std::path::Path,
+    partitions: u32,
+    pin_from: Option<usize>,
+) -> Runtime<Ledger> {
+    let _ = std::fs::remove_dir_all(root);
+    let options = zr_io::StdOptions {
+        uring: false,
+        ..zr_io::StdOptions::default()
+    };
+    let storage = zero_rs_runtime::DirStorage::open_with(root, options)
+        .unwrap()
+        .segment_size(16 << 10);
+    Runtime::builder(Ledger)
+        .storage(storage)
+        .configure(|cfg| {
+            cfg.partitions = partitions;
+            cfg.pin_from = pin_from;
+        })
+        .start()
+        .unwrap()
+}
+
+/// Sends `count` commands that each record some 4 KiB, one at a time.
+#[cfg(target_os = "linux")]
+fn memos(runtime: &Runtime<Ledger>, key: &str, count: usize) {
+    let handle = runtime.handle();
+    for _ in 0..count {
+        let memo = zr_testkit::ledger::Command::Memo(vec![7; 4000]);
+        match handle.command(key.to_string(), memo).wait() {
+            zero_rs_runtime::Outcome::Accepted { .. } => {}
+            other => panic!("a memo was not accepted: {other:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_threads_that_write_a_pinned_partitions_log_keep_off_its_processor() {
+    let _one = one_at_a_time();
+    let allowed = allowed_here();
+    if allowed.len() < 2 {
+        println!("skipped: this needs two processors, and there is {allowed:?}");
+        return;
+    }
+    let core = *allowed.last().unwrap();
+    let root = std::env::temp_dir().join(format!("zr-placement-helpers-{}", std::process::id()));
+    let runtime = on_helper_threads(&root, 1, Some(core));
+    memos(&runtime, "account", 8);
+    let mut helpers = Vec::new();
+    for name in ["zr-sync", "zr-prepare"] {
+        for (id, cores) in threads_named(name) {
+            helpers.push((name, id, cores));
+        }
+    }
+    runtime.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        helpers.iter().any(|(name, ..)| *name == "zr-sync"),
+        "no thread writes the log: {helpers:?}"
+    );
+    for (name, id, cores) in &helpers {
+        assert!(
+            !cores.contains(&core),
+            "{name} (thread {id}) may run on processor {core}, the partition's: {cores:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_roll_of_the_log_starts_no_thread() {
+    let _one = one_at_a_time();
+    let root = std::env::temp_dir().join(format!("zr-placement-rolls-{}", std::process::id()));
+    let runtime = on_helper_threads(&root, 1, None);
+    let segments = || std::fs::read_dir(root.join("p0000/log")).unwrap().count();
+    let ids = |name: &str| {
+        threads_named(name)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    memos(&runtime, "account", 8);
+    let before = (ids("zr-sync"), ids("zr-prepare"), segments());
+    memos(&runtime, "account", 40);
+    let after = (ids("zr-sync"), ids("zr-prepare"), segments());
+    runtime.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        after.2 >= before.2 + 4,
+        "the log did not roll: {} files, then {}",
+        before.2,
+        after.2
+    );
+    assert!(!before.0.is_empty(), "no thread writes the log");
+    assert_eq!(after.0, before.0, "the threads that write the log");
+    assert_eq!(after.1, before.1, "the threads that prepare its files");
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn a_runtime_pinned_where_nothing_can_be_pinned_runs_unpinned_and_says_so() {
