@@ -881,7 +881,7 @@ mod tests {
     /// are recorded again, wait behind others, cannot fit, and are forgotten
     /// by count and by bytes.
     fn record(t: &mut IdemTable, i: u64) {
-        let len = (i * 7 % 40) as usize + if i % 17 == 0 { 400 } else { 0 };
+        let len = (i * 7 % 40) as usize + if i.is_multiple_of(17) { 400 } else { 0 };
         t.insert(
             IdemKey(u128::from(i % 3)),
             &key(i % 11),
