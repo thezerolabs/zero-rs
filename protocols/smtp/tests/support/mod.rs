@@ -69,6 +69,13 @@ pub const BAD_SEQUENCE: &str = "503 5.5.1 Bad sequence of commands\r\n";
 /// Its reply to a message, or a declared size, over the limit.
 pub const TOO_BIG: &str = "552 5.3.4 Message size exceeds fixed maximum message size\r\n";
 
+/// Its reply to a message with a CR or an LF that is not part of a CRLF.
+pub const BARE_LINE_ENDING: &str =
+    "554 5.6.0 Message has a CR or LF that is not part of a CRLF\r\n";
+
+/// Its reply to a message with a line longer than the limit.
+pub const DATA_LINE_TOO_LONG: &str = "554 5.6.0 Message has a line that is too long\r\n";
+
 /// Its reply to RSET, NOOP and anything else that simply worked.
 pub const OK: &str = "250 2.0.0 OK\r\n";
 
