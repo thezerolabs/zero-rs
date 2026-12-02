@@ -1,6 +1,6 @@
 """The cases of scripts/conformance/smtp.sh, run against the sample server.
 
-    python3 -I smtp_roundtrip.py <host> <smtp port> <smtps port>
+    python3 -I smtp_roundtrip.py <host> <smtp port> <smtps port> <mail port> <mail http port>
 
 Prints one line for each case: `pass|1|<name>|` or `fail|1|<name>|<what happened>`. Most cases use
 smtplib, a client from outside the project; the cases that need bytes smtplib would not send (several
@@ -9,20 +9,35 @@ too long) use a plain socket. The replies expected are those of RFC 5321 (4.2, 4
 RFC 4954, RFC 2920 (PIPELINING), RFC 1870 (SIZE), RFC 6152 (8BITMIME) and the carrier's own account
 of itself in protocols/smtp/src/lib.rs, which says what it answers where the RFCs leave it open.
 
-What is not checked here, because the sample server accepts no mail (its application has no command
-for it, so it refuses every message after the end of the data): that dot-stuffing is undone, that the
-content arrives as it was sent, and that AUTH does anything (any credential is let through where the
-gateway has no check). A message that the server refuses is not a sent mail; the cases that send one
-say "the sample server refuses it" and check the reply code.
+The first two listeners are of the sample server's ledger, whose application has no command for mail: it
+refuses every message after the end of the data, and a refused message is not a sent mail. The cases
+that send one there say "the sample server refuses it" and check the reply code; any credential is let
+through there, since the gateway has no check.
+
+The mail port is the sample server's mail mode (`--mail-accept`): an inbox that takes mail, and a check
+that knows one credential (the password `token-1`) and refuses any other. The mail http port is its HTTP
+listener, where `GET /q/count?key=<mailbox>` says how many mails a mailbox holds and `GET
+/blobs/<sha256 of the content in hex>-<length>` gives the content of a mail as it was stored (the
+sample server keeps the blobs under their plain SHA-256). The cases against it check that a mail is
+taken and counted, that its content arrives as it was sent with dot-stuffing undone, that data with a
+bare LF is turned down and counted for nothing, and that AUTH decides: a credential that is not known is
+refused with 535 and the known one taken.
 """
 
+import hashlib
 import re
 import smtplib
 import socket
 import ssl
 import sys
+import time
+import urllib.error
+import urllib.request
 
 host, smtp_port, smtps_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+mail_port, mail_http_port = int(sys.argv[4]), int(sys.argv[5])
+# A mailbox for each run, so that a count starts at zero whatever the server held before.
+RUN = "%d" % (time.time() * 1000)
 TIMEOUT = 20
 BODY = b"From: a@client.test\r\nTo: b@server.test\r\nSubject: hi\r\n\r\nhello\r\n"
 SIZE_LIMIT = 16 * 1024 * 1024  # SmtpConfig::max_message_size, which EHLO announces
@@ -96,8 +111,8 @@ class Raw:
         self.sock.close()
 
 
-def raw_session():
-    raw = Raw(smtp_port)
+def raw_session(port=None):
+    raw = Raw(port or smtp_port)
     expect(raw.reply()[0], (220,), "the greeting")
     raw.send(b"EHLO client.test\r\n")
     expect(raw.reply()[0], (250,), "EHLO")
@@ -302,6 +317,162 @@ def smtps_greeting_auth_and_a_message():
         expect(smtp.quit(), (221,), "QUIT")
 
 
+# ---- the mail mode of the sample server ----
+
+
+def http_get(path):
+    """The status and the body of a GET on the mail mode's HTTP listener."""
+    try:
+        with urllib.request.urlopen("http://%s:%d%s" % (host, mail_http_port, path), timeout=TIMEOUT) as reply:
+            return reply.status, reply.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def count_of(mailbox):
+    status, body = http_get("/q/count?key=" + mailbox)
+    if status != 200:
+        raise AssertionError("the count of %s: status %d, %r" % (mailbox, status, body))
+    return int(body)
+
+
+def wait_for_count(mailbox, wanted):
+    """The count of a mailbox is read from the state the mail was applied to, which may be a moment
+    behind the reply to the mail."""
+    until = time.time() + TIMEOUT
+    while True:
+        got = count_of(mailbox)
+        if got == wanted:
+            return
+        if time.time() > until:
+            raise AssertionError("%s holds %d mails, wanted %d" % (mailbox, got, wanted))
+        time.sleep(0.05)
+
+
+def stored(content):
+    """The content of a mail as the server holds it, or None if it holds no such blob."""
+    status, body = http_get("/blobs/%s-%d" % (hashlib.sha256(content).hexdigest(), len(content)))
+    if status == 200:
+        return body
+    if 400 <= status < 500:
+        return None
+    raise AssertionError("the blob of %d bytes: status %d, %r" % (len(content), status, body))
+
+
+def send_data(raw, rcpt, data, sender="a@client.test"):
+    """MAIL, RCPT and DATA on a session of the mail mode, then the data as given (which holds the
+    line that ends it), and the reply to it."""
+    for line, wanted in (("MAIL FROM:<%s>" % sender, 250), ("RCPT TO:<%s>" % rcpt, 250), ("DATA", 354)):
+        raw.send(line.encode() + b"\r\n")
+        expect(raw.reply()[0], (wanted,), line)
+    raw.send(data)
+    return raw.reply()
+
+
+def a_mail_is_accepted_with_a_position_and_counted():
+    mailbox = "ann-%s@example.test" % RUN
+    wait_for_count(mailbox, 0)
+    with smtplib.SMTP(host, mail_port, timeout=TIMEOUT) as smtp:
+        smtp.ehlo()
+        expect(smtp.mail("a@client.test"), (250,), "MAIL FROM")
+        expect(smtp.rcpt(mailbox), (250,), "RCPT TO")
+        expect(smtp.docmd("DATA"), (354,), "DATA")
+        smtp.send(BODY + b".\r\n")
+        code, text = smtp.getreply()
+        # `250 2.0.0 OK` and the position in the log, as <partition>:<lsn>
+        if code != 250 or re.match(rb"2\.0\.0 OK \d+:\d+$", text.strip()) is None:
+            raise AssertionError("the reply to the end of the data was %d %r" % (code, text))
+        expect(smtp.quit(), (221,), "QUIT")
+    wait_for_count(mailbox, 1)
+
+
+def a_mail_to_a_closed_mailbox_is_550():
+    mailbox = "nobody-%s@example.test" % RUN
+    raw = raw_session(mail_port)
+    try:
+        code, lines = send_data(raw, mailbox, BODY + b".\r\n")
+        if code != 550 or not lines[0].startswith("550 5.7.1 "):
+            raise AssertionError("the reply to the end of the data was %d %r" % (code, lines))
+    finally:
+        raw.close()
+    wait_for_count(mailbox, 0)
+
+
+def the_content_arrives_as_it_was_sent_with_dot_stuffing_undone():
+    mailbox = "dots-%s@example.test" % RUN
+    content = b"Subject: dots\r\n\r\n.starts with a dot\r\n..two dots\r\n.\r\nplain\r\n"
+    # On the wire each line that begins with a dot has one more; the line of one dot alone, which would
+    # end the data, is sent as two.
+    wire = b"Subject: dots\r\n\r\n..starts with a dot\r\n...two dots\r\n..\r\nplain\r\n.\r\n"
+    if stored(content) is not None:
+        raise AssertionError("the content was held before it was sent")
+    raw = raw_session(mail_port)
+    try:
+        code, lines = send_data(raw, mailbox, wire)
+        expect(code, (250,), "the end of the data")
+    finally:
+        raw.close()
+    wait_for_count(mailbox, 1)
+    got = stored(content)
+    if got != content:
+        raise AssertionError("the content as stored was %r, wanted %r" % (got, content))
+
+
+def a_mail_whose_data_has_a_bare_lf_dot_lf_is_turned_down_and_not_counted():
+    mailbox = "bare-%s@example.test" % RUN
+    raw = raw_session(mail_port)
+    try:
+        for line in ("MAIL FROM:<a@client.test>", "RCPT TO:<%s>" % mailbox, "DATA"):
+            raw.send(line.encode() + b"\r\n")
+            raw.reply()
+        raw.send(b"line\n.\nMAIL FROM:<smuggled@client.test>\r\n")
+        if not raw.silent():
+            raise AssertionError("the server answered a bare LF . LF, which does not end the data: %r" % raw.buf)
+        raw.send(b"\r\n.\r\n")
+        code, lines = raw.reply()
+        # A bare LF spoils the message: it is turned down at the end of the data, and nothing is kept.
+        if not (400 <= code < 600 and enhanced(lines[0][4:])):
+            raise AssertionError("the reply to the end of the data was %d %r" % (code, lines))
+        # What came after the bare LF was data and not a command: the one reply was to the data.
+        if not raw.silent():
+            raise AssertionError("a second reply came, as to a command: %r" % raw.buf)
+    finally:
+        raw.close()
+    wait_for_count(mailbox, 0)
+
+
+def auth_with_a_credential_that_is_not_known_is_535_and_the_known_one_is_taken():
+    mailbox = "auth-%s@example.test" % RUN
+    with smtplib.SMTP(host, mail_port, timeout=TIMEOUT) as smtp:
+        smtp.ehlo()
+        expect(smtp.starttls(context=context), (220,), "STARTTLS")
+        smtp.ehlo()
+        if not smtp.has_extn("auth"):
+            raise AssertionError("AUTH is not offered over TLS: %r" % smtp.esmtp_features)
+        try:
+            smtp.login("smith@client.test", "wrong")
+        except smtplib.SMTPAuthenticationError as error:
+            expect(error.smtp_code, (535,), "AUTH with a credential that is not known")
+        else:
+            raise AssertionError("AUTH with a credential that is not known was taken")
+        # The refused credential is not kept: the client may try again.
+        expect(smtp.login("smith@client.test", "token-1"), (235,), "AUTH with the known credential")
+        expect(smtp.mail("smith@client.test"), (250,), "MAIL FROM")
+        expect(smtp.rcpt(mailbox), (250,), "RCPT TO")
+        expect(smtp.docmd("DATA"), (354,), "DATA")
+        smtp.send(BODY + b".\r\n")
+        expect(smtp.getreply(), (250,), "the end of the data")
+        expect(smtp.quit(), (221,), "QUIT")
+    wait_for_count(mailbox, 1)
+
+
+def auth_is_let_through_where_the_gateway_has_no_check():
+    with smtplib.SMTP_SSL(host, smtps_port, timeout=TIMEOUT, context=context) as smtp:
+        smtp.ehlo()
+        expect(smtp.login("smith@client.test", "any password at all"), (235,), "AUTH")
+        expect(smtp.quit(), (221,), "QUIT")
+
+
 case("a greeting, EHLO, and STARTTLS offered on the plain listener", plain_greeting_and_ehlo)
 case("EHLO announces SIZE, 8BITMIME, PIPELINING and enhanced status codes, and no AUTH before TLS", ehlo_announces_the_extensions)
 case("STARTTLS upgrades the session and AUTH is then offered", starttls_then_ehlo_offers_auth)
@@ -322,3 +493,9 @@ case("a bare LF . LF does not end the data", a_bare_lf_dot_lf_does_not_end_the_d
 case("a command in the same packet as STARTTLS is not run (CVE-2011-0411)", a_command_after_starttls_in_the_same_packet_is_not_run)
 case("AUTH before TLS is 502", auth_before_tls_is_502)
 case("SMTPS: EHLO, AUTH PLAIN and a message", smtps_greeting_auth_and_a_message)
+case("the mail mode: a mail is accepted with 250 and a position in the log, and counted", a_mail_is_accepted_with_a_position_and_counted)
+case("the mail mode: a mail to a mailbox that is closed is 550 5.7.1", a_mail_to_a_closed_mailbox_is_550)
+case("the mail mode: the content is stored as sent, with dot-stuffing undone", the_content_arrives_as_it_was_sent_with_dot_stuffing_undone)
+case("the mail mode: data with a bare LF . LF is turned down, nothing after it is run, and it is not counted", a_mail_whose_data_has_a_bare_lf_dot_lf_is_turned_down_and_not_counted)
+case("the mail mode: AUTH with a credential that is not known is 535, the known one 235, and a mail follows", auth_with_a_credential_that_is_not_known_is_535_and_the_known_one_is_taken)
+case("a ledger with no check lets any AUTH credential through", auth_is_let_through_where_the_gateway_has_no_check)

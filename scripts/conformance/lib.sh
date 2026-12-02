@@ -17,7 +17,9 @@
 #
 # Where the listeners are comes from the runner, in CONF_HOST, CONF_HTTP_PORT, CONF_HTTPS_PORT
 # (TCP for HTTPS, and UDP for HTTP/3 on the same number), CONF_MQTT_PORT, CONF_SMTP_PORT and
-# CONF_SMTPS_PORT. CONFORMANCE_REQUIRE makes a missing tool a failure (see run.sh). How long one run of a tool may take is CONFORMANCE_TOOL_SECONDS (default 900).
+# CONF_SMTPS_PORT, and for the sample server's mail mode CONF_MAIL_PORT (SMTP, which takes mail) and
+# CONF_MAIL_HTTP_PORT (HTTP: the count of a mailbox and the content of a mail). The echo endpoint is
+# on the HTTP listener, at /echo. CONFORMANCE_REQUIRE makes a missing tool a failure (see run.sh). How long one run of a tool may take is CONFORMANCE_TOOL_SECONDS (default 900).
 # A script exits 0 when it passed or was skipped, 1 when a case failed, and 2 for its own error.
 
 conf_dir="$(cd "$(dirname "$0")" && pwd)"

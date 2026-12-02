@@ -38,6 +38,8 @@ check "h2spec report where the expected case passed" h2spec-expected-passed.expe
   $py "$here/junit_report.py" "$s/h2spec-expected-passed.junit.xml" 1 "over cleartext" http2/3.5 "invalid connection preface"
 check "Autobahn pattern that matches no case" autobahn-pattern.expected $py "$here/autobahn_report.py" "$s/autobahn-index.json" "2.*,5.9,9.9.*"
 check "Autobahn index with no case" autobahn-empty.expected $py "$here/autobahn_report.py" "$s/autobahn-empty.json"
+check "Autobahn index with a list of expected failures" autobahn-expected.expected \
+  $py "$here/autobahn_report.py" "$s/autobahn-index.json" "*" "$s/autobahn-list.txt"
 # A report in which nothing passed (h2spec-nopass.junit.xml: its one case is the expected failure) goes
 # through the reader and then conf_end, which must fail it by the name "no case passed".
 work="$(mktemp -d)"

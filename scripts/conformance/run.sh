@@ -29,9 +29,11 @@
 #   http2.sh       h2spec (2.6.0 is the version of the run recorded in the decisions)
 #   http3.sh       two independent HTTP/3 clients: curl built with HTTP/3, aioquic's
 #                  http3_client.py, quiche-client
-#   websocket.sh   the Autobahn test suite (wstest) in its fuzzingclient mode
+#   websocket.sh   the Autobahn test suite (wstest) in its fuzzingclient mode, against the echo endpoint
+#                  that the sample server opens under --ws-echo
 #   mqtt.sh        the MQTT interoperability tests of Eclipse Paho (paho.mqtt.testing)
-#   smtp.sh        python3 and its smtplib
+#   smtp.sh        python3 and its smtplib, against the plain and SMTPS listeners (which refuse mail) and the
+#                  listener that takes mail, which the sample server opens under --mail-accept
 #
 # What sets a run:
 #   CONFORMANCE_LEDGER         a built zr-ledger to use instead of building one (default: build it)
@@ -111,14 +113,14 @@ if [ -z "$ledger" ]; then
   ledger="$root/target/release/zr-ledger"
 fi
 
-# Five ports of this machine that are free: the TCP and UDP side of the HTTPS one together. With
+# Seven ports of this machine that are free: the TCP and UDP side of the HTTPS one together. With
 # python3 they are asked of the system; without it they are counted up from a number taken from
 # the process id.
 if command -v python3 > /dev/null 2>&1; then
   ports="$(python3 -I -c '
 import socket
 held, ports = [], []
-while len(ports) < 5:
+while len(ports) < 7:
     tcp = socket.socket(); tcp.bind(("127.0.0.1", 0)); port = tcp.getsockname()[1]
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
@@ -129,7 +131,7 @@ while len(ports) < 5:
 print(*ports)')"
 else
   base=$((20000 + $$ % 20000))
-  ports="$base $((base + 1)) $((base + 2)) $((base + 3)) $((base + 4))"
+  ports="$base $((base + 1)) $((base + 2)) $((base + 3)) $((base + 4)) $((base + 5)) $((base + 6))"
 fi
 set -- $ports "$@"
 http_port=$1
@@ -137,14 +139,17 @@ https_port=$2
 mqtt_port=$3
 smtp_port=$4
 smtps_port=$5
-shift 5
+mail_port=$6
+mail_http_port=$7
+shift 7
 
 "$ledger" --http "$host:$http_port" --https "$host:$https_port" --h3 "$host:$https_port" \
   --mqtt "$host:$mqtt_port" --smtp "$host:$smtp_port" --smtps "$host:$smtps_port" \
+  --ws-echo /echo --mail-accept "$host:$mail_port" --mail-http "$host:$mail_http_port" \
   --seconds "${CONFORMANCE_SERVER_SECONDS:-7200}" > "$work/server.log" 2>&1 &
 server=$!
 n=0
-until [ "$(grep -c " on $host:" "$work/server.log")" -ge 6 ]; do
+until [ "$(grep -c " on $host:" "$work/server.log")" -ge 8 ]; do
   if ! kill -0 "$server" 2> /dev/null || [ "$n" -ge 120 ]; then
     echo "conformance: the sample server did not come up; its output:" >&2
     cat "$work/server.log" >&2
@@ -156,6 +161,7 @@ done
 
 export CONF_HOST="$host" CONF_HTTP_PORT="$http_port" CONF_HTTPS_PORT="$https_port"
 export CONF_MQTT_PORT="$mqtt_port" CONF_SMTP_PORT="$smtp_port" CONF_SMTPS_PORT="$smtps_port"
+export CONF_MAIL_PORT="$mail_port" CONF_MAIL_HTTP_PORT="$mail_http_port"
 export CONF_WORK="$work"
 export CONFORMANCE_RESULTS="${CONFORMANCE_RESULTS:-$here/results}"
 mkdir -p "$CONFORMANCE_RESULTS"

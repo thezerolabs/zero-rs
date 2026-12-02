@@ -1,40 +1,34 @@
 #!/bin/sh
 # WebSocket: the Autobahn test suite (wstest, Autobahn|Testsuite), in its fuzzingclient mode: the
-# suite is the client, and it opens one connection for each case to ws://<host>:CONF_HTTP_PORT/ws
-# on the plain HTTP listener of the sample server (RFC 6455).
+# suite is the client, and it opens one connection for each case to ws://<host>:CONF_HTTP_PORT/echo
+# on the plain HTTP listener of the sample server (RFC 6455). The runner starts the sample server with
+# `--ws-echo /echo`, an endpoint that sends each message back as one message of the same kind and
+# gives the gateway nothing (bench/src/bin/zr-ledger.rs). /ws is not an echo endpoint: its messages
+# are gateway messages, and it closes a text message with 1003.
 #
-# /ws of the sample server is not an echo server. Its messages are gateway messages: a text message
-# closes the connection with 1003, a binary one that cannot be decoded with 1007. A case that sends a
-# valid message first and expects it echoed before the violation would fail for that reason alone, and
-# tell nothing about the framing. A later lane adds an echo endpoint to the example server; until
-# then the default list is the cases that need no echo, and then the list is a setting to widen:
+# The default list is the whole suite but groups 12 and 13 (permessage-deflate: neither /ws nor the echo
+# endpoint negotiates an extension). Settings:
 #   CONFORMANCE_WS_CASES   the comma-separated patterns of the suite's own `cases` (`*` is all of them)
-#   CONFORMANCE_WS_PATH    the path of the endpoint (default /ws); the echo endpoint's path goes here
+#   CONFORMANCE_WS_PATH    the path of the endpoint (default /echo)
 #
-# The default list, and why each group is in it (the numbering is from memory of the suite):
-#   2.*        answers to ping and pong frames: no data message is sent at all.
-#   3.1 3.5-3.7  a frame with reserved bits set, sent first: the server must fail the connection.
-#              (3.2 to 3.4 send a text message first and expect it echoed: left out.)
-#   4.1.1 4.1.2 4.2.1 4.2.2  reserved opcodes, sent first: the server must fail the connection.
-#              (4.1.3 to 4.1.5 and 4.2.3 to 4.2.5 send a text message first: left out.)
-#   5.1 5.2    a ping or a pong that is fragmented: a protocol error.
-#   5.9-5.14, 5.16-5.18  a continuation frame with nothing to continue, or a second text frame where a
-#              continuation is due: a protocol error.
-#   6.3 6.4 6.8 6.12-6.16  invalid UTF-8 in a text message: the server answers 1007 (RFC 6455 8.1)
-#              before the handler would answer 1003 for any text message. Which cases of group 6 are
-#              the invalid ones is from memory.
-#   7.1.2-7.1.5  frames after a close, two closes, a fragment before and after a close: no echo needed.
-#              (7.1.1 and 7.1.6 need an echo: left out.)
-#   7.3.* 7.5.1 7.7.* 7.9.* 7.13.*  the payload and the code of close frames.
-# Left out because they need an echo: groups 1, 5.3-5.8, 5.15, 5.19, 5.20, the valid cases of 6, 9 and
-# 10, and 12 and 13 (the extension is not offered). The list was chosen by reading the suite's case
-# descriptions from memory and is unverified until a first run with the tool.
+# The suite compares what it gets back message by message, not frame by frame, as far as the case
+# descriptions say (from memory, not checked): the echo gives a message back whole, as the carrier
+# puts fragments together before the session sees them, and the cases that send a message in
+# fragments expect the same. If the first run shows a case that compares frames, it is listed in
+# websocket-expected-failures.txt with that reason; protocols/web is not changed for it.
 #
-# FIRST RUN, to check (from the second review): how the suite reports a handshake that failed (a case
-# where the connection was never made: it must show as a failed case, not be dropped); whether groups
-# 6.10 and 6.17-6.21 belong in the list (they are invalid UTF-8 or close-code cases that need no echo,
-# which the list leaves out); and that each pattern of the list matches a case of the run (a pattern
-# that matches none fails the run by name, since the suite drops it without a word).
+# Which cases are expected to fail, and why, is in websocket-expected-failures.txt (group 9's messages
+# over the 1 MiB limit of the server, and the close codes 1012 to 1014 that ws.rs accepts). A case on
+# that list that fails is counted as expected, and one that passes fails the run, by name, as in
+# mqtt.sh. THE LIST AND THE DEFAULT CASES WERE WRITTEN FROM THE CODE OF THE CARRIER AND FROM MEMORY OF
+# THE SUITE, WITHOUT THE TOOL: wstest is not installed where they were written.
+#
+# FIRST RUN, to check: how the suite reports a handshake that failed (a case where the connection was
+# never made: it must show as a failed case, not be dropped); that each pattern of the list matches a
+# case of the run (a pattern that matches none fails the run by name, since the suite drops it without
+# a word); that the numbers in websocket-expected-failures.txt name the cases meant; and how long the
+# run takes (group 9 sends messages of up to 16 MiB). With the first run, compare the outcomes with the
+# list and correct it.
 #
 # A case passes when the suite gives it OK, NON-STRICT or INFORMATIONAL, for its behaviour and for its
 # close. FAILED is a failure. UNIMPLEMENTED counts as neither passed nor failed. A report that cannot
@@ -52,8 +46,8 @@ command -v python3 > /dev/null 2>&1 || conf_skip python3
 # on Twisted's option parser is Twisted's. If `-a` says nothing the version is unknown.
 version="$(conf_probe wstest -a | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 host="${CONF_HOST:-127.0.0.1}"
-path="${CONFORMANCE_WS_PATH:-/ws}"
-cases="${CONFORMANCE_WS_CASES:-2.*,3.1,3.5,3.6,3.7,4.1.1,4.1.2,4.2.1,4.2.2,5.1,5.2,5.9,5.10,5.11,5.12,5.13,5.14,5.16,5.17,5.18,6.3.*,6.4.*,6.8.*,6.12.*,6.13.*,6.14.*,6.15.*,6.16.*,7.1.2,7.1.3,7.1.4,7.1.5,7.3.*,7.5.1,7.7.*,7.9.*,7.13.*}"
+path="${CONFORMANCE_WS_PATH:-/echo}"
+cases="${CONFORMANCE_WS_CASES:-1.*,2.*,3.*,4.*,5.*,6.*,7.*,9.*,10.*}"
 out="$conf_work/autobahn"
 mkdir -p "$out"
 
@@ -75,9 +69,9 @@ code=$?
 if [ "$code" -ne 0 ]; then
   conf_case fail "wstest ran to its end" "exit $code: $(tail -n 3 "$out/wstest.out" | tr '\n' ' ')"
 else
-  python3 -I "$conf_dir/autobahn_report.py" "$out/report/index.json" "$cases" > "$out/cases.txt" 2> "$out/cases.err" ||
+  python3 -I "$conf_dir/autobahn_report.py" "$out/report/index.json" "$cases" "$conf_dir/websocket-expected-failures.txt" > "$out/cases.txt" 2> "$out/cases.err" ||
     conf_case fail "the report was read" "the reader failed: $(tail -n 2 "$out/cases.err" | tr '\n' ' ')"
   conf_append "$out/cases.txt"
 fi
 conf_end "wstest ${version:-unknown} (Autobahn|Testsuite)" "cases run: $cases" \
-  "/ws is not an echo endpoint, so the cases that need an echo are not in the default list"
+  "the endpoint is $path of the sample server's echo mode; the list of expected failures was written without the tool"

@@ -1,18 +1,34 @@
 """Reads the index.json of the Autobahn test suite, for scripts/conformance/websocket.sh.
 
-    python3 -I autobahn_report.py <index.json> [<patterns>]
+    python3 -I autobahn_report.py <index.json> [<patterns> [<file of expected failures>]]
 
-Prints one line for each case: `<pass|fail|skipped>|1|<case>|<detail>`. OK, NON-STRICT and
+Prints one line for each case: `<pass|fail|skipped|expected>|1|<case>|<detail>`. OK, NON-STRICT and
 INFORMATIONAL (for the behaviour and for the close) pass; UNIMPLEMENTED is skipped; anything else
 fails. A report that is not there to read, or holds no case, is one failed case "could not read the
 tool's output". <patterns> is the comma-separated list of case patterns the run was given: each that
 matches no case of the report (fnmatch, as the suite reads them) is one failed case, by name, since
 the suite drops such a pattern without a word.
+
+The file of expected failures has one case on each line, `<case>|<reason>`; blank lines and lines
+that begin with # are skipped. A case on the list that fails is `expected`. A case on the list that
+passes, a case off the list that fails, and a case on the list that the run was to include (one of
+its patterns matches it) and that is not in the report, are `fail`, by name. A case on the list that
+no pattern of the run asks for is not looked at, so that a run of a few cases is not failed by the
+list of all of them.
 """
 
 import fnmatch
 import json
 import sys
+
+patterns = sys.argv[2].split(",") if len(sys.argv) > 2 and sys.argv[2] else []
+listed = {}
+if len(sys.argv) > 3:
+    for line in open(sys.argv[3]):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            name, _, reason = line.partition("|")
+            listed[name.strip()] = reason.strip()
 
 good = ("OK", "NON-STRICT", "INFORMATIONAL")
 try:
@@ -33,12 +49,22 @@ def key(row):
 
 for case, result in sorted(rows, key=key):
     behaviour, close = result.get("behavior"), result.get("behaviorClose")
+    what = "behaviour %s, close %s, the server's close code %s" % (behaviour, close, result.get("remoteCloseCode"))
     if "UNIMPLEMENTED" in (behaviour, close):
         print("skipped|1|%s|unimplemented" % case)
     elif behaviour in good and close in good:
-        print("pass|1|%s|" % case)
+        if case in listed:
+            print("fail|1|%s|it is on the list of expected failures and passed" % case)
+        else:
+            print("pass|1|%s|" % case)
+    elif case in listed:
+        print("expected|1|%s|%s (%s)" % (case, listed[case], what))
     else:
-        print("fail|1|%s|behaviour %s, close %s, the server's close code %s" % (case, behaviour, close, result.get("remoteCloseCode")))
-for pattern in (sys.argv[2].split(",") if len(sys.argv) > 2 and sys.argv[2] else []):
+        print("fail|1|%s|%s%s" % (case, what, ", and it is not on the list of expected failures" if len(sys.argv) > 3 else ""))
+ran = {case for case, _ in rows}
+for name in sorted(listed, key=lambda name: [int(p) if p.isdigit() else 0 for p in name.split(".")]):
+    if name not in ran and any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+        print("fail|1|%s|it is on the list of expected failures and no case of the run has that name" % name)
+for pattern in patterns:
     if not any(fnmatch.fnmatchcase(case, pattern) for case, _ in rows):
         print("fail|1|pattern %s|matches no case of the report" % pattern)

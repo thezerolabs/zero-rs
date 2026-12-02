@@ -1,0 +1,4 @@
+# a hand-written list for the self-test
+3.1|a hand-written reason for the failure
+5.9|a case that passes in the sample
+9.1.4|a case that the sample report does not have
