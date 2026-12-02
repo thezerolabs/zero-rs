@@ -17,13 +17,13 @@ mod common;
 
 use common::{each, one_seed, soak_seeds, soak_steps, total};
 use zero_rs_sim::{
-    BATCH_AT, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
-    LogStore, NetFaults, SIM_CLUSTER, run_cluster,
+    BATCH_AT, CLUSTER_LOG_DIR, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport,
+    ClusterRule, ClusterWorld, LogStore, NetFaults, SIM_CLUSTER, batch_file, run_cluster,
 };
 use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
-use zr_io::Faults;
-use zr_store::segments::{SegmentCounters, Shape};
+use zr_io::{Dir, Faults, File};
+use zr_store::segments::{Part, PartKind, SegmentCounters, Shape};
 use zr_wal::LogSecret;
 
 const MS: Nanos = 1_000_000;
@@ -92,7 +92,7 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 40] = [
+const COUNTS: [&str; 41] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -116,9 +116,10 @@ const COUNTS: [&str; 40] = [
     "batches repaired",
     "batches split",
     "runs learned from a peer where no sync showed them",
-    "batches reported as part of a run",
+    "batches reported joined to the batch before them",
     "runs reported across the commit point",
     "batches truncated",
+    "starts checked against a cut",
     "batches released",
     "released files left by a crash",
     "snapshots installed",
@@ -135,7 +136,7 @@ const COUNTS: [&str; 40] = [
     "views given up by a primary that heard no quorum",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 40] {
+fn counts(r: &ClusterReport) -> [u64; 41] {
     [
         r.writes[0],
         r.writes[1],
@@ -163,6 +164,7 @@ fn counts(r: &ClusterReport) -> [u64; 40] {
         r.runs_joined,
         r.runs_across_commit,
         r.truncated,
+        r.starts_after_cut,
         r.released,
         r.leftovers,
         r.installed,
@@ -227,7 +229,7 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
             || name.contains("restarted")
             || name.contains("split")
             || name.starts_with("runs ")
-            || name.ends_with("part of a run");
+            || name.ends_with("joined to the batch before them");
         if name.contains("under a lease") {
             assert_eq!(n > 0, mode == QueryMode::Lease, "{name}: {n}");
             continue;
@@ -1174,11 +1176,13 @@ fn a_cluster_takes_no_frame_that_changes_the_view_from_outside_its_members() {
 /// follows where each batch ends, and have each written again in its
 /// place.
 ///
-/// The store of batches is made to report the run as one. The store of
-/// segments reports what its own rule finds: a batch whose header another
-/// mark still holds a copy of is reported by itself, and every batch it
-/// reports joined to the one before it is split off once.
-fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) {
+/// The store of batches is made to report the run as one. On segments
+/// every part that tells the header of a batch of the run is damaged, the
+/// frame's own header and each copy a mark holds, and the store reports
+/// what its own rule finds: every batch it reports joined to the one before
+/// it is split off once. Returns how many batches the stores reported
+/// joined.
+fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
     let mut cfg = calm_config(seed, replicas);
     cfg.store = store;
     cfg.runs_as_one = true;
@@ -1202,9 +1206,15 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) {
         _ => files.len() - len,
     };
     world.crash(i);
-    for &first in &files[at..at + len] {
-        assert!(world.corrupt_batch(i, first, 10, 0x01));
-        assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+    let run = &files[at..at + len];
+    match store {
+        LogStore::Batches => {
+            for &first in run {
+                assert!(world.corrupt_batch(i, first, 10, 0x01));
+                assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+            }
+        }
+        LogStore::Segments(_) => lose_headers(&mut world, i, run, 0x01, seed),
     }
     world.restart(i);
     let end = before[at + len - 1].0;
@@ -1231,9 +1241,10 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) {
     } else {
         len
     };
+    let joined = world.report().runs_joined;
     let splits = match store {
         LogStore::Batches => reported as u64 - 1,
-        LogStore::Segments(_) => world.report().runs_joined,
+        LogStore::Segments(_) => joined,
     };
     assert_eq!(
         counts.splits, splits,
@@ -1245,18 +1256,76 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) {
         "seed {seed}: batches were cut off"
     );
     rules_kept(&mut world);
+    joined
+}
+
+/// Whether `kind` tells the header of the batch at `first`: the frame's
+/// own, or a mark's copy of it.
+fn tells_header_of(kind: PartKind, first: u64) -> bool {
+    matches!(kind, PartKind::FrameHeader { first: f } | PartKind::HeaderCopy { first: f } if f == first)
+}
+
+/// Damages, with the bits of `mask`, every part of replica `i`'s log of
+/// segments that tells the header of a batch whose first position is in
+/// `firsts`: each frame's own header and each copy a mark holds. The parts
+/// are all found before any is damaged, so that a frame found only by a
+/// header damaged first is not missed. Each batch must have had its own
+/// header found, and none may be told of after.
+fn lose_headers(world: &mut ClusterWorld, i: usize, firsts: &[u64], mask: u8, seed: u64) {
+    let aimed: Vec<(u64, Part)> = world
+        .segment_parts(i)
+        .into_iter()
+        .flat_map(|(seq, parts)| parts.into_iter().map(move |part| (seq, part)))
+        .filter(|(_, part)| {
+            firsts
+                .iter()
+                .any(|&first| tells_header_of(part.kind, first))
+        })
+        .collect();
+    for &first in firsts {
+        assert!(
+            aimed
+                .iter()
+                .any(|(_, part)| part.kind == PartKind::FrameHeader { first }),
+            "seed {seed}: replica {i} holds no header of the batch at {first}: {aimed:?}"
+        );
+    }
+    for (seq, part) in &aimed {
+        assert!(world.corrupt_segment(i, *seq, part.at + part.len / 2, mask));
+    }
+    let told: Vec<Part> = world
+        .segment_parts(i)
+        .into_iter()
+        .flat_map(|(_, parts)| parts)
+        .filter(|part| {
+            firsts
+                .iter()
+                .any(|&first| tells_header_of(part.kind, first))
+        })
+        .collect();
+    assert!(
+        told.is_empty(),
+        "seed {seed}: replica {i} still tells headers of {firsts:?}: {told:?}"
+    );
 }
 
 #[test]
 fn a_cluster_replica_that_lost_the_headers_of_neighbouring_batches_has_each_written_again() {
-    each(soak_seeds(73_000_000, SEEDS_OF_THREE), |seed| {
+    let mut joined = each(soak_seeds(73_000_000, SEEDS_OF_THREE), |seed| {
         run_of_lost_headers(seed, 3, LogStore::Batches);
-        run_of_lost_headers(seed, 3, LogStore::segments(seed));
+        run_of_lost_headers(seed, 3, LogStore::segments(seed))
     });
-    each(soak_seeds(75_000_000, SEEDS_OF_FIVE), |seed| {
+    joined.extend(each(soak_seeds(75_000_000, SEEDS_OF_FIVE), |seed| {
         run_of_lost_headers(seed, 5, LogStore::Batches);
-        run_of_lost_headers(seed, 5, LogStore::segments(seed));
-    });
+        run_of_lost_headers(seed, 5, LogStore::segments(seed))
+    }));
+    // On segments a run is split only where the store joined it: some
+    // seed must have had a run joined, or the test of the split is empty.
+    assert!(
+        joined.iter().sum::<u64>() > 0,
+        "no run of lost headers was reported joined on segments in {} seeds",
+        joined.len()
+    );
 }
 
 /// A calm group whose replicas keep their logs in segments of `units`
@@ -1274,8 +1343,9 @@ fn a_cluster_on_the_segment_store_writes_each_batch_as_a_frame_and_moves_on_to_s
 {
     for replicas in [3u16, 5] {
         let seed = 60 + u64::from(replicas);
-        // Segments of eight units hold two batches of a unit each, so the
-        // writes fill one segment after another.
+        // A segment of eight units holds one batch: its header, the mark at
+        // the head of the write, the frame, its mark, and no room for the
+        // next. The writes fill one segment after another.
         let mut world = started(calm_on_segments(seed, replicas, 8));
         let p = world.primary().expect("a settled group has a primary");
         commit_writes(&mut world, p, 30);
@@ -1354,5 +1424,414 @@ fn a_new_group_keeps_its_logs_in_the_store_zr_sim_store_names() {
             text.contains("ZR_SIM_STORE"),
             "ZR_SIM_STORE={value:?} was refused without its name:\n{text}"
         );
+    }
+}
+
+/// The kinds of part of a log of segments that damage is aimed at, each
+/// with whether a part is of that kind, given whether its file holds a
+/// frame.
+const AIMS: [(&str, fn(PartKind, bool) -> bool); 8] = [
+    ("segment header", |k, _| k == PartKind::SegmentHeader),
+    ("mark", |k, _| k == PartKind::Mark),
+    ("copy of a header in a mark", |k, _| {
+        matches!(k, PartKind::HeaderCopy { .. })
+    }),
+    ("frame's header", |k, _| {
+        matches!(k, PartKind::FrameHeader { .. })
+    }),
+    ("frame's body", |k, _| matches!(k, PartKind::Body { .. })),
+    ("frame's padding", |k, _| {
+        matches!(k, PartKind::Padding { .. })
+    }),
+    ("zeroed space after the tail", |k, frames| {
+        k == PartKind::Free && frames
+    }),
+    ("zeroed space of a segment made ahead", |k, frames| {
+        k == PartKind::Free && !frames
+    }),
+];
+
+/// Damages one part of the kind `aim` names, the middle one, on each of
+/// the replicas `damaged`, and returns how many frames were hit.
+fn aim_at(world: &mut ClusterWorld, damaged: &[usize], aim: usize) -> u64 {
+    let (name, of_kind) = AIMS[aim];
+    let seed = world.config().seed;
+    let mut frames = 0;
+    for &i in damaged {
+        let files = world.segment_parts(i);
+        let hits: Vec<(u64, Part)> = files
+            .iter()
+            .flat_map(|(seq, parts)| {
+                let held = parts
+                    .iter()
+                    .any(|p| matches!(p.kind, PartKind::FrameHeader { .. }));
+                parts
+                    .iter()
+                    .filter(move |p| of_kind(p.kind, held))
+                    .map(move |p| (*seq, *p))
+            })
+            .collect();
+        assert!(
+            !hits.is_empty(),
+            "seed {seed}: replica {i} has no {name}: {files:?}"
+        );
+        let (seq, part) = hits[hits.len() / 2];
+        assert!(world.corrupt_segment(i, seq, part.at + part.len / 2, 0x10));
+        if matches!(
+            part.kind,
+            PartKind::FrameHeader { .. } | PartKind::Body { .. } | PartKind::Padding { .. }
+        ) {
+            frames += 1;
+        }
+    }
+    frames
+}
+
+#[test]
+fn damage_to_each_part_of_a_log_of_segments_on_f_replicas_heals_and_every_rule_holds() {
+    for replicas in [3u16, 5] {
+        for (aim, (name, _)) in AIMS.iter().enumerate() {
+            let seed = 900 + 10 * u64::from(replicas) + aim as u64;
+            let mut world = started(calm_on_segments(seed, replicas, 16));
+            let p = world.primary().expect("a settled group has a primary");
+            commit_writes(&mut world, p, 12);
+            let before = settle(&mut world);
+            let f = world.faults();
+            // The primary and f - 1 others.
+            let damaged: Vec<usize> = std::iter::once(p)
+                .chain((0..replicas as usize).filter(|&i| i != p).take(f - 1))
+                .collect();
+            let frames = aim_at(&mut world, &damaged, aim);
+            world.crash_all();
+            assert_eq!(
+                settle(&mut world),
+                before,
+                "seed {seed}: the log after damage to a {name} on {damaged:?}"
+            );
+            // A start reads no body below the commit point: damage there is
+            // found by reading the log back while running.
+            let report = world.report();
+            let found = report.faulty_at_start + report.found_faulty;
+            assert!(
+                found >= frames && report.repaired >= frames,
+                "seed {seed}: {found} batches found damaged and {} repaired, of {frames} frames damaged",
+                report.repaired
+            );
+            assert_eq!(
+                report.truncated, 0,
+                "seed {seed}: batches were cut off after damage to a {name}"
+            );
+            rules_kept(&mut world);
+        }
+    }
+}
+
+/// Lets 10 microseconds pass, the finest step the scenarios below take.
+const FINE: Nanos = 10_000;
+
+/// A calm group of three on `store` whose superblocks keep the commit
+/// point of a view's start only, so that every batch written in the view
+/// is above the commit point a start finds.
+fn commit_kept_at_view_start(seed: u64, store: LogStore) -> ClusterConfig {
+    let mut cfg = calm_config(seed, 3);
+    cfg.store = store;
+    cfg.tune = |c| c.commit_every = 1 << 20;
+    cfg
+}
+
+/// The store of the scenarios of cuts: segments of eight units of 4096
+/// bytes, a batch to a segment, so that a cut of several batches removes
+/// several segments; or a file for each batch.
+fn store_of_cuts(seed: u64, segments: bool) -> LogStore {
+    if segments {
+        calm_on_segments(seed, 3, 8).store
+    } else {
+        LogStore::Batches
+    }
+}
+
+/// A group of three on the store `segments` names, in which one replica
+/// cuts batches of its log, and is crashed at a time drawn from the seed,
+/// from the moment the cut is given to its store until a few milliseconds
+/// after: within the cut's steps, between them and the writes that follow,
+/// or within those. It is started again at once, and the group settles
+/// with every rule kept, the rule of cuts among them. Returns how many
+/// starts were checked against a cut.
+///
+/// With `again` false, the replica is the primary, cut off from its
+/// backups while it takes three writes of its own; the backups go on in a
+/// view of their own and commit two writes; once linked again it cuts its
+/// three batches and writes the group's two. With `again` true, it is a
+/// backup whose third and second last batches lost their headers and the
+/// copies of them while it was down: above the commit point it starts
+/// from, it cannot tell them from its primary's, and cuts them and the
+/// last batch, then is sent the same three batches again.
+fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
+    let mut world = started(commit_kept_at_view_start(
+        seed,
+        store_of_cuts(seed, segments),
+    ));
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 5);
+    settle(&mut world);
+    let i = if again {
+        let i = (p + 1 + (seed % 2) as usize) % 3;
+        let files = world.batch_files(i);
+        assert!(files.len() >= 5, "seed {seed}: {files:?}");
+        world.crash(i);
+        for &first in &files[files.len() - 3..files.len() - 1] {
+            assert!(world.corrupt_batch(i, first, 10, 0x01));
+            assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+        }
+        world.restart(i);
+        i
+    } else {
+        world.isolate(p, true);
+        for _ in 0..3 {
+            let _ = world.write(p);
+            world.advance(MS);
+        }
+        for _ in 0..50 {
+            world.advance(MS);
+        }
+        let q = new_primary(&mut world, p);
+        commit_writes(&mut world, q, 2);
+        world.isolate(p, false);
+        p
+    };
+    let cut = world.counters(i).truncated;
+    let end = world.now() + 5_000 * MS;
+    while world.counters(i).truncated == cut {
+        assert!(
+            world.now() < end,
+            "seed {seed}: replica {i} cut nothing\n{}",
+            world.tail(60)
+        );
+        world.advance(FINE);
+    }
+    let removed = world.counters(i).truncated - cut;
+    if !again {
+        assert!(
+            removed >= 2,
+            "seed {seed}: replica {i} cut {removed} batches"
+        );
+    }
+    let wait = (seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % 400;
+    for _ in 0..wait {
+        world.advance(FINE);
+    }
+    world.crash(i);
+    world.restart(i);
+    settle(&mut world);
+    rules_kept(&mut world);
+    world.report().starts_after_cut
+}
+
+#[test]
+fn a_cluster_replica_crashed_across_a_cut_never_finds_a_batch_the_cut_removed() {
+    for segments in [true, false] {
+        for again in [false, true] {
+            let base = 81_000_000 + 2_000_000 * u64::from(!segments) + 1_000_000 * u64::from(again);
+            let checked: u64 = each(soak_seeds(base, 24), |seed| {
+                crash_across_a_cut(seed, segments, again)
+            })
+            .iter()
+            .sum();
+            assert!(
+                checked > 0,
+                "segments {segments}, again {again}: no start was checked against a cut"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_cluster_check_catches_a_batch_found_again_after_a_cut_removed_it() {
+    let seed = 85;
+    let mut world = started(commit_kept_at_view_start(seed, LogStore::Batches));
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    world.isolate(p, true);
+    for _ in 0..4 {
+        let _ = world.write(p);
+        world.advance(MS);
+    }
+    for _ in 0..50 {
+        world.advance(MS);
+    }
+    // What the primary's disk holds of the batches its backups never saw.
+    let disk = world.disk(p).clone();
+    let kept: Vec<(u64, Vec<u8>)> = world
+        .batch_files(p)
+        .into_iter()
+        .filter_map(|first| {
+            disk.read_file(CLUSTER_LOG_DIR, &batch_file(first))
+                .map(|bytes| (first, bytes))
+        })
+        .collect();
+    let q = new_primary(&mut world, p);
+    commit_writes(&mut world, q, 1);
+    world.isolate(p, false);
+    let log = settle(&mut world);
+    assert!(world.counters(p).truncated >= 2, "{}", world.tail(40));
+    let end = log.last().map_or(0, |(lsn, _)| lsn.0);
+    world.crash(p);
+    // One of the batches cut, past the end of the group's log, where no
+    // write began since, put back as it was.
+    let (first, bytes) = kept
+        .iter()
+        .find(|(first, _)| *first > end)
+        .expect("a batch of the old primary lay past the group's log");
+    disk.undisturbed(|| {
+        let dir = disk.dir(CLUSTER_LOG_DIR);
+        let mut file = dir
+            .create(&batch_file(*first))
+            .expect("the file was removed by the cut");
+        file.write_at(0, bytes).expect("an undisturbed disk writes");
+        file.sync().expect("an undisturbed disk syncs");
+        dir.sync().expect("an undisturbed disk syncs");
+    });
+    world.restart(p);
+    let failure = world
+        .check()
+        .expect_err("the check missed a batch found again after its cut");
+    assert!(failure.breaks(ClusterRule::Cut), "{failure}");
+}
+
+/// A group of three on segments, on disks that tear every write a crash
+/// cuts short (in blocks of 4 KiB with `blocks`, in sectors without) and
+/// take long over each step of a write. Its primary takes a write that
+/// one backup never receives. While the write is in flight on the
+/// primary's store and on the other backup's, before either answered,
+/// both crash, at a time drawn from the seed, and start again. The group
+/// settles with every rule kept. No superblock is written while the write
+/// is in flight, so blocks torn around it spare the superblock. Returns
+/// whether the write was in flight on both at the crash, and how many
+/// superblocks were not trusted at a start.
+fn in_flight_on_two(seed: u64, blocks: bool) -> (bool, u64) {
+    let mut cfg = calm_on_segments(seed, 3, 16);
+    cfg.disk = Faults {
+        crash_keep: (0, 1),
+        crash_tear: (1, 1),
+        crash_tear_block: (u64::from(blocks), 1),
+        ..Faults::default()
+    };
+    cfg.disk_latency = (300_000, 600_000);
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 4);
+    settle(&mut world);
+    for _ in 0..100 {
+        world.advance(MS);
+    }
+    let (b, t) = ((p + 1) % 3, (p + 2) % 3);
+    world.cut(p, t, true);
+    let lsn = world.write(p).expect("a settled primary takes a write");
+    let in_flight = |w: &ClusterWorld, i: usize| {
+        w.replica(i)
+            .is_some_and(|r| r.head() >= lsn && r.held() < lsn)
+    };
+    let end = world.now() + 50 * MS;
+    while !(in_flight(&world, p) && in_flight(&world, b)) {
+        assert!(
+            world.now() < end,
+            "seed {seed}: the write was never in flight on both\n{}",
+            world.tail(40)
+        );
+        world.advance(FINE);
+    }
+    for _ in 0..seed % 60 {
+        if !(in_flight(&world, p) && in_flight(&world, b)) {
+            break;
+        }
+        world.advance(FINE);
+    }
+    let both = in_flight(&world, p) && in_flight(&world, b);
+    world.crash(p);
+    world.crash(b);
+    world.cut(p, t, false);
+    world.restart(p);
+    world.restart(b);
+    settle(&mut world);
+    rules_kept(&mut world);
+    (both, world.report().untrusted)
+}
+
+#[test]
+fn a_write_in_flight_on_two_of_three_replicas_that_both_crash_never_keeps_the_group_from_settling()
+{
+    for blocks in [false, true] {
+        let base = 85_000_000 + 1_000_000 * u64::from(blocks);
+        let runs = each(soak_seeds(base, 24), |seed| in_flight_on_two(seed, blocks));
+        let both = runs.iter().filter(|(both, _)| *both).count();
+        assert!(
+            both * 2 >= runs.len(),
+            "blocks {blocks}: the write was in flight on both at {both} crashes of {}",
+            runs.len()
+        );
+        let untrusted: u64 = runs.iter().map(|(_, n)| n).sum();
+        assert_eq!(untrusted, 0, "blocks {blocks}: a superblock was torn");
+    }
+}
+
+/// A group of `replicas` on `store`, settled, in which the last batch of a
+/// backup's log, and then of its primary's, is damaged after it was
+/// committed: on the backup while it runs, found when it reads its log
+/// back; on the primary while it is down, found at its start or by reading
+/// back. Each marks the batch faulty and has it repaired from a peer, and
+/// nothing is cut off.
+fn last_batch_damaged(seed: u64, replicas: u16, store: LogStore) {
+    let mut cfg = calm_config(seed, replicas);
+    cfg.store = store;
+    let mut world = started(cfg);
+    for down in [false, true] {
+        let p = world.primary().expect("a settled group has a primary");
+        let i = if down { p } else { (p + 1) % replicas as usize };
+        commit_writes(&mut world, p, 6);
+        let before = settle(&mut world);
+        let last = *world.batch_files(i).last().expect("a replica holds a log");
+        let (found, at_start, repaired) = (
+            world.counters(i).found_faulty,
+            world.report().faulty_at_start,
+            world.counters(i).repaired,
+        );
+        if down {
+            world.crash(i);
+        }
+        assert!(world.corrupt_batch(i, last, BATCH_AT + 50, 0x10));
+        if down {
+            world.restart(i);
+        }
+        assert_eq!(
+            settle(&mut world),
+            before,
+            "seed {seed}: the log after damage to the last batch of replica {i}"
+        );
+        let marked =
+            world.counters(i).found_faulty - found + world.report().faulty_at_start - at_start;
+        assert!(
+            marked >= 1 && world.counters(i).repaired > repaired,
+            "seed {seed}, down {down}: replica {i} marked {marked} batches faulty and repaired {}",
+            world.counters(i).repaired - repaired
+        );
+    }
+    assert_eq!(
+        world.report().truncated,
+        0,
+        "seed {seed}: batches were cut off"
+    );
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_replica_whose_last_batch_is_damaged_after_it_was_committed_marks_it_faulty_and_repairs_it_from_a_peer()
+ {
+    for replicas in [3u16, 5] {
+        for seed in 0..4 {
+            let seed = 87_000 + 10 * u64::from(replicas) + seed;
+            last_batch_damaged(seed, replicas, LogStore::Batches);
+            last_batch_damaged(seed, replicas, LogStore::segments(seed));
+        }
     }
 }
