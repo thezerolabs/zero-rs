@@ -15,68 +15,44 @@
 # reads as a frame. A preface that begins `PRI ` and goes wrong is answered with GOAWAY and
 # PROTOCOL_ERROR, as the case asks. Over TLS, where ALPN has already said `h2`, the case passes.
 # This script records that one case as expected, and counts it as neither passed nor failed; any
-# other case that fails, and 3.5/2 failing over TLS, is a failure of the run.
+# other case that fails, and 3.5/2 failing over TLS, is a failure of the run. The case is told apart
+# by its suite: the one expected is http2/3.5, "Sends invalid connection preface".
 #
-# Needs h2spec (github.com/summerwind/h2spec). Without it the script is skipped.
+# The result is read from h2spec's JUnit report (`-j`), whose cases are named by their suite and
+# section (http2/3.5, generic/3.5, hpack/...), see junit_report.py. The report and h2spec's own
+# output are kept in the folder the runner prints. The `-j` flag and the names in the report are
+# written from memory and are on the list for the first run with the tool.
+#
+# Needs h2spec (github.com/summerwind/h2spec) and python3. Without them the script is skipped.
 . "$(dirname "$0")/lib.sh"
 conf_begin http2
 command -v h2spec > /dev/null 2>&1 || conf_skip h2spec
-version="$(h2spec --version 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+command -v python3 > /dev/null 2>&1 || conf_skip python3
+version="$(conf_probe h2spec --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
 host="${CONF_HOST:-127.0.0.1}"
 
-# the_failures <output>: the case of each failure in the output of h2spec, once each, as
-# <section>/<number> (3.5/2): the section is the last line that begins with a number, dots and a
-# final dot (at any depth), and the case is a line with a cross, its number before the colon.
-the_failures() {
-  awk '
-    /^ +[0-9]+(\.[0-9]+)*\. / { section = $1; sub(/\.$/, "", section) }
-    /^ +(×|✖|✗|X) [0-9]+:/ { n = $2; sub(/:$/, "", n); print section "/" n }
-  ' "$1" | sort -u
-}
-
-# run_h2spec <label> <expected failures> <argument>...: one run of h2spec, and its cases recorded.
+# run_h2spec <label> <expected class> <expected name part> <argument>...: one run of h2spec, and its
+# cases recorded.
 run_h2spec() {
   label="$1"
-  expected="$2"
-  shift 2
-  out="$conf_work/h2spec-$label.out"
-  conf_run h2spec -h "$host" "$@" > "$out" 2>&1
+  cls="$2"
+  part="$3"
+  shift 3
+  tag="$(echo "$label" | tr ' ' '-')"
+  out="$conf_work/h2spec-$tag.out"
+  report="$conf_work/h2spec-$tag.junit.xml"
+  conf_run h2spec -h "$host" -j "$report" "$@" > "$out" 2>&1
   code=$?
-  summary="$(grep -E '^[0-9]+ tests, [0-9]+ passed, [0-9]+ skipped, [0-9]+ failed' "$out" | tail -n 1)"
   if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
     conf_case fail "$label: h2spec finished" "it hit the limit of $conf_limit seconds"
     return
   fi
-  if [ -z "$summary" ]; then
-    conf_case fail "$label: h2spec finished" "no summary line; exit $code: $(tail -n 3 "$out" | tr '\n' ' ')"
-    return
-  fi
-  passed="$(echo "$summary" | sed 's/^[0-9]* tests, \([0-9]*\) passed.*/\1/')"
-  skipped="$(echo "$summary" | sed 's/.*, \([0-9]*\) skipped.*/\1/')"
-  failed="$(echo "$summary" | sed 's/.*, \([0-9]*\) failed.*/\1/')"
-  conf_cases_n pass "$passed" "$label: the cases that passed"
-  [ "$skipped" -eq 0 ] || conf_cases_n skipped "$skipped" "$label: the cases h2spec skipped"
-  failures="$(the_failures "$out")"
-  unexplained="$failed"
-  for id in $failures; do
-    if [ "$id" = "$expected" ]; then
-      conf_cases_n expected 1 "$label: $id" \
-        "known and kept: bytes that do not begin PRI are HTTP/1.1 on the plain listener"
-      unexplained=$((unexplained - 1))
-    else
-      conf_cases_n fail 1 "$label: $id" "see h2spec's own report"
-      unexplained=$((unexplained - 1))
-    fi
-  done
-  [ "$unexplained" -ge 0 ] || unexplained=0
-  if [ "$unexplained" -gt 0 ]; then
-    conf_cases_n fail "$unexplained" "$label: cases that failed and were not named in the output" \
-      "the cases of h2spec's report could not be read"
-  fi
-  sed -n '/^Failures:/,$p' "$out" | head -n 60 >> "$conf_work/h2spec-failures.txt"
+  python3 -I "$conf_dir/junit_report.py" "$report" "$code" "$label" "$cls" "$part" > "$conf_work/h2spec-$tag.cases" 2> "$conf_work/h2spec-$tag.err" ||
+    conf_case fail "$label: the report was read" "the reader failed: $(tail -n 2 "$conf_work/h2spec-$tag.err" | tr '\n' ' ')"
+  conf_append "$conf_work/h2spec-$tag.cases"
 }
 
-run_h2spec "over TLS" none -p "$CONF_HTTPS_PORT" -t -k
-run_h2spec "over cleartext" 3.5/2 -p "$CONF_HTTP_PORT"
+run_h2spec "over TLS" "" "" -p "$CONF_HTTPS_PORT" -t -k
+run_h2spec "over cleartext" http2/3.5 "invalid connection preface" -p "$CONF_HTTP_PORT"
 conf_end "h2spec $version" "run over TLS: h2spec -t -k against the HTTPS listener; run over cleartext: HTTP/2 with prior knowledge against the plain HTTP listener" \
-  "the failure of 3.5/2 over cleartext is expected and counts as neither passed nor failed"
+  "the failure of http2/3.5 over cleartext is expected and counts as neither passed nor failed"
