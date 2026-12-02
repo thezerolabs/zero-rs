@@ -267,9 +267,10 @@ of a gain:
   inside it in one (DX12405). At p99.9 it did not improve: 1 901 to
   5 243 µs against 3 867 to 4 063 µs, above all of the earlier range in 3
   rounds. Nor is the latency profile shown to match the default: with
-  default settings p99 was 516 to 1 507 µs in that comparison, and the
-  latency profile's was above that whole range in 4 rounds of 8. The fix
-  was measured with the logs written through the page cache only.
+  default settings at the same build p99 was 516 to 1 507 µs in that
+  comparison, and the latency profile's was above that whole range in 4
+  rounds of 8. The fix was measured with the logs written through the
+  page cache only.
 - In the frugal profile with the partitions pinned, one caller with durable
   writes had twice the median: 401 to 770 µs, against 176 to 377 µs
   unpinned. The figures point to the same cause: in the second comparison
