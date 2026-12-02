@@ -106,8 +106,8 @@
 //! point, every delivered record is in the files exactly once and in
 //! order. Bytes that change on the disk after they were synced are another
 //! matter, set out under "Limits": the sink then refuses to open, except
-//! in two cases where it cuts off records it had acknowledged and opens at
-//! a lower position.
+//! in the cases named there, where it opens at a lower position, in two
+//! of them after cutting off records it had acknowledged.
 //!
 //! A record above the next position its partition expects, which is one
 //! after the partition's position and 1 for a partition the sink holds
@@ -215,6 +215,15 @@
 //!   released the log up to the position the sink acknowledged, and then
 //!   the next start fails with `RuntimeError::Behind`, to be put right as
 //!   for a changed line, above.
+//! * A [`JsonlSink::cut_at_open`] of zero does not say that the position
+//!   held. Whole lines lost from the end of the newest file leave a file
+//!   that ends well. And a cut the sink made while it ran, when it read its
+//!   files again after a failed write and found an end to cut, is made and
+//!   synced before the sink reports that its files no longer hold what was
+//!   delivered, so the next start finds nothing to cut. In both the sink
+//!   opens at a lower position and counts nothing. Under the runtime
+//!   neither loses a record: the follower delivers them again, or the
+//!   start fails with `RuntimeError::Behind`.
 //! * Files written before lines carried checksums are read without them. In
 //!   such a newest file, a digit changed in the last position of a
 //!   partition, or in the header for a partition with no record in the
@@ -573,7 +582,8 @@ impl JsonlSink {
 
     /// How many bytes were cut off the end of the newest file when the sink
     /// opened: a torn end, or a line that holds a zero byte and all after
-    /// it. Zero if nothing was cut.
+    /// it. Zero if nothing was cut at this open, which does not say that the
+    /// position held: see the module's "Limits".
     ///
     /// The records of the lines cut off count as not delivered, and the
     /// positions are those of the records before them. Records that had
@@ -605,8 +615,10 @@ impl JsonlSink {
             self.durable.number,
             self.durable.len,
         )?;
-        // The cut just made leaves nothing to put right: what `recover` did
-        // here is not reported.
+        // `recover` reads the files again and, where it finds a torn end or
+        // a zero byte, cuts and syncs before the positions are compared
+        // below. What it did here is not reported, and a later start finds
+        // the file as this left it and counts nothing as cut.
         let (found, file, _) = recover(&*self.dir, &self.config, false)?;
         // Once open, the sink writes only files with checksums. A newest
         // file without them is not one it wrote.
