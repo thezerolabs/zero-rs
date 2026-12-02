@@ -1789,4 +1789,24 @@ mod tests {
         }
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn after_an_opening_whose_sync_failed_the_next_syncs_every_level_again() {
+        let root = root_with_a_file("failed");
+        let path = root.join("a").join("b").join("c");
+        let failing = StdDir::open_syncing(&path, opts(), |_| os_error(libc::EIO));
+        assert_eq!(
+            failing.err().and_then(|e| e.raw_os_error()),
+            Some(libc::EIO),
+            "the failed sync is the opening's error"
+        );
+        // The directories are left where they are, and the next opening
+        // syncs each level again.
+        assert!(path.is_dir());
+        assert_eq!(
+            syncs_of_opening(&path),
+            vec![root.join("a").join("b"), root.join("a"), root.clone()]
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
