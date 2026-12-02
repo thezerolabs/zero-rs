@@ -12,10 +12,15 @@
 //! u64  id of the timer that fired (if flag bit 1)
 //! var  key length, key bytes
 //! var  reply length, reply bytes
-//! var  fact count, then for each fact: var length, bytes
+//! var4 fact count, then for each fact: var4 length, bytes
 //! ```
 //!
-//! Integers are little-endian. `var` is an unsigned LEB128 integer.
+//! Integers are little-endian. `var` is an unsigned LEB128 integer in its
+//! shortest form, the only form [`get_var`] takes. `var4` is an unsigned
+//! LEB128 integer below 2^28 in exactly four bytes, the first three with the
+//! continuation bit, so that the writer can fill it in after what it counts;
+//! every record of this format has its fact count and fact lengths in that
+//! form, and no other form of them is read.
 
 use crate::error::CodecError;
 use crate::ids::{IdemKey, Timestamp};
@@ -36,16 +41,41 @@ pub fn put_var(out: &mut Vec<u8>, mut v: u64) {
 
 /// Reads an unsigned LEB128 integer from the front of `input`, returning the
 /// value and the number of bytes used.
+///
+/// Only the shortest form of a value is taken, the one [`put_var`] writes: a
+/// last byte of zero after the first, which adds nothing to the value, is
+/// refused, and so is a tenth byte with any bit past the 64th. So each value
+/// has one encoding, and two readers cannot disagree about one message.
 #[inline]
 pub fn get_var(input: &[u8]) -> Option<(u64, usize)> {
     let mut v = 0u64;
     for (i, &b) in input.iter().enumerate().take(10) {
-        v |= ((b & 0x7f) as u64) << (7 * i);
+        if i == 9 && b > 1 {
+            // The tenth byte holds bit 63 alone, and ends the integer.
+            return None;
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
         if b & 0x80 == 0 {
-            return Some((v, i + 1));
+            return (b != 0 || i == 0).then_some((v, i + 1));
         }
     }
     None
+}
+
+/// Reads a fact count or a fact length in the one form [`RecordWriter`]
+/// writes them: four bytes, the first three with the continuation bit and
+/// the last without. Any other form is refused.
+fn get_var4(input: &[u8]) -> Option<u32> {
+    let &[a, b, c, d] = input.first_chunk::<4>()?;
+    if (a & b & c & 0x80) == 0 || (d & 0x80) != 0 {
+        return None;
+    }
+    Some(
+        u32::from(a & 0x7f)
+            | (u32::from(b & 0x7f) << 7)
+            | (u32::from(c & 0x7f) << 14)
+            | (u32::from(d) << 21),
+    )
 }
 
 /// Writes one record payload.
@@ -181,12 +211,12 @@ impl<'a> RecordView<'a> {
         };
         let key = take_bytes(&mut p).ok_or_else(bad)?;
         let reply = take_bytes(&mut p).ok_or_else(bad)?;
-        let (count, used) = get_var(p).ok_or_else(bad)?;
-        let facts = &p[used..];
+        let count = get_var4(p).ok_or_else(bad)?;
+        let facts = &p[4..];
         // Check the facts are all there, so iteration cannot fail later.
         let mut q = facts;
         for _ in 0..count {
-            take_bytes(&mut q).ok_or_else(bad)?;
+            take_fact(&mut q).ok_or_else(bad)?;
         }
         if !q.is_empty() {
             return Err(CodecError::new("trailing bytes in record"));
@@ -198,7 +228,7 @@ impl<'a> RecordView<'a> {
             key,
             reply,
             facts,
-            count: count as u32,
+            count,
         })
     }
 
@@ -210,18 +240,26 @@ impl<'a> RecordView<'a> {
     /// The encoded facts in order.
     pub fn facts(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
         let mut p = self.facts;
-        (0..self.count).map(move |_| take_bytes(&mut p).expect("checked in parse"))
+        (0..self.count).map(move |_| take_fact(&mut p).expect("checked in parse"))
     }
 }
 
+/// Takes from the front of `p` a length as a `var` and that many bytes.
 fn take_bytes<'a>(p: &mut &'a [u8]) -> Option<&'a [u8]> {
     let (len, used) = get_var(p)?;
-    let len = usize::try_from(len).ok()?;
-    let rest = &p[used..];
-    if rest.len() < len {
-        return None;
-    }
-    let (head, tail) = rest.split_at(len);
+    take(p, used, usize::try_from(len).ok()?)
+}
+
+/// Takes from the front of `p` a fact: its length as a `var4` and that many
+/// bytes.
+fn take_fact<'a>(p: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = get_var4(p)?;
+    take(p, 4, usize::try_from(len).ok()?)
+}
+
+/// Takes `len` bytes from `p` after the first `used`.
+fn take<'a>(p: &mut &'a [u8], used: usize, len: usize) -> Option<&'a [u8]> {
+    let (head, tail) = p.get(used..)?.split_at_checked(len)?;
     *p = tail;
     Some(head)
 }
