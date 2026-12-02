@@ -1243,6 +1243,14 @@ fn rounds_counted(rounds: u64) -> Vec<PartitionStats> {
         assert_eq!(figures(after), figures(later));
     }
     assert_eq!(clock.now(), 0, "the clock never moved");
+    // Whatever reads a replica's log is counted when it lists the log's
+    // directory: since its start each replica has, for the first read of
+    // what it reads the committed batches with. A store that finds its
+    // batches without listing would show none here.
+    for counted in &after {
+        let disk = &counted.group.as_deref().expect("a replica of a group").disk;
+        assert!(disk.reader_lists >= 1, "{disk:?}");
+    }
     for node in nodes.into_iter().flatten() {
         node.shutdown();
     }
@@ -1290,6 +1298,10 @@ fn a_committed_round_of_a_group_of_three_counts_the_same_hand_offs_and_wake_ups_
                 assert_eq!((sent, delivered), (ROUNDS, ROUNDS), "{node:?}");
             }
             let counted = node.group.as_deref().expect("a replica of a group");
+            // Nothing lists a directory during the rounds: the store only
+            // appends, and whatever reads the log reads on from where it
+            // was.
+            assert_eq!(counted.disk.lists(), 0, "{:?}", counted.disk);
             sum.group.get_or_insert_default().add(counted);
         }
         assert_eq!(led, 1, "one replica led every round");
