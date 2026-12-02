@@ -677,8 +677,11 @@ impl Wal {
     /// as the close left them (D201). Unless the log is empty and its first
     /// segment has no header yet, such an open writes nothing, and syncs
     /// only the record of the close, which it empties before it removes it
-    /// (DX20308). A log that ends below the position the close recorded is
-    /// an error, whatever its segments show (DX20305).
+    /// (DX20308), and any prepared segment other than the one the close
+    /// recorded as ready at the size the log is opened with, which is
+    /// emptied, synced and removed as at any open. A log that ends below
+    /// the position the close recorded is an error, whatever its segments
+    /// show (DX20305).
     ///
     /// A log of an earlier format opens as it is, and goes on in the format
     /// that is written from its next batch on, in a new segment (D293, D294,
