@@ -802,3 +802,71 @@ fn a_waker_replaced_as_the_last_sender_leaves_is_the_one_that_is_woken() {
         assert_eq!(slot.end(), Some(ABANDONED));
     });
 }
+
+/// What a sender of a use that is over does while the slot serves the next
+/// call.
+#[derive(Clone, Copy)]
+enum Late {
+    /// It is dropped.
+    Dropped,
+    /// It is cloned, and the clone is dropped.
+    Cloned,
+}
+
+/// A sender of a call that is over is still alive when the slot begins the
+/// next call, and its late step races the next call's sender, which gives a
+/// value or leaves. The next call gets what its own sender did, once, and is
+/// never told by the old sender that every sender has left.
+fn an_old_sender_that_is_late(late: Late, next_gives: bool) {
+    check(move || {
+        let slot = Arc::new(Slot::new());
+        let old = Tx::new(&slot);
+        // The first caller goes away with no value, and the slot serves the
+        // next call.
+        let _ = slot.end();
+        let next = Tx::new(&slot);
+        let lingering = thread::spawn(move || match late {
+            Late::Dropped => drop(old),
+            Late::Cloned => {
+                let clone = old.clone();
+                drop(clone);
+                drop(old);
+            }
+        });
+        let own = thread::spawn(move || {
+            if next_gives {
+                next.fill(2);
+            }
+            // Otherwise it leaves as it goes out of scope.
+        });
+        let want = if next_gives { 2 } else { ABANDONED };
+        assert_eq!(
+            slot.wait(),
+            want,
+            "the next call ends on its own sender's doing"
+        );
+        lingering.join().unwrap();
+        own.join().unwrap();
+        assert!(slot.end().is_none(), "nothing came to the next call twice");
+    });
+}
+
+#[test]
+fn a_sender_of_a_call_that_is_over_dropped_late_does_not_end_the_next_call_before_its_value() {
+    an_old_sender_that_is_late(Late::Dropped, true);
+}
+
+#[test]
+fn a_sender_of_a_call_that_is_over_dropped_late_leaves_the_next_call_to_its_own_sender() {
+    an_old_sender_that_is_late(Late::Dropped, false);
+}
+
+#[test]
+fn a_sender_of_a_call_that_is_over_cloned_late_does_not_end_the_next_call_before_its_value() {
+    an_old_sender_that_is_late(Late::Cloned, true);
+}
+
+#[test]
+fn a_sender_of_a_call_that_is_over_cloned_late_does_not_keep_the_next_call_waiting_for_good() {
+    an_old_sender_that_is_late(Late::Cloned, false);
+}
