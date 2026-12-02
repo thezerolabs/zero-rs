@@ -180,12 +180,27 @@
 //!
 //! * The lock holds only on a filesystem that locks files as a local one
 //!   does. Some network filesystems do not, and there a second sink may get
-//!   in. [`JsonlSink::open_in`] takes no lock: its caller keeps a second
-//!   sink out.
+//!   in. On one that refuses to lock at all, `open` fails rather than go on
+//!   without the lock. [`JsonlSink::open_in`] takes no lock: its caller
+//!   keeps a second sink out.
 //! * A checksum finds a changed line but does not mend it: the sink does
 //!   not open again until the file is put right by hand. The same holds for
 //!   a tail of stray bytes that a power failure left, if it holds a line
-//!   feed.
+//!   feed. To put it right, cut the file at the start of the line the error
+//!   names, so that the lines before it stay and it and all after it go;
+//!   if that line is the header, remove the file. Never delete the one
+//!   line alone: reading needs positions only to rise, so the sink would
+//!   open without a word with a hole in its file. The positions are then
+//!   those of the lines kept. Under the runtime the follower delivers the
+//!   records cut off again if the log still holds them. If the runtime has
+//!   released the log past them, the next start fails with
+//!   `RuntimeError::Behind`: those records are no longer in the log. Put
+//!   them back from another copy as lines this sink writes, or give up on
+//!   them: add as the next file one that holds only a header, listing each
+//!   partition at its position in the files kept, raised for a partition
+//!   that is behind to the position just before the first record its log
+//!   still holds. The sink starts from there, with a hole in its files. A
+//!   whole line removed from the middle of a file is not found at all.
 //! * Only the newest file is read at a start. A changed line in an older
 //!   one is found only by a reader that checks it.
 //! * Two changes to synced lines of the newest file are taken for what a
@@ -198,7 +213,8 @@
 //!   acknowledged. Under the runtime the follower then delivers those
 //!   records again if the log still holds them. The runtime may have
 //!   released the log up to the position the sink acknowledged, and then
-//!   the next start fails with `RuntimeError::Behind`.
+//!   the next start fails with `RuntimeError::Behind`, to be put right as
+//!   for a changed line, above.
 //! * Files written before lines carried checksums are read without them. In
 //!   such a newest file, a digit changed in the last position of a
 //!   partition, or in the header for a partition with no record in the
