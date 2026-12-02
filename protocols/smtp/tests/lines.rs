@@ -6,7 +6,7 @@ mod support;
 
 use support::*;
 use zero_rs_smtp::SmtpConfig;
-use zr_gateway::Budget;
+use zr_gateway::{Budget, Carrier};
 
 /// The line that ends a message, with the CRLF that ends the line before.
 const END: &[u8] = b"\r\n.\r\n";
