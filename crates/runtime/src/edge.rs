@@ -1094,7 +1094,9 @@ impl Places {
         Places {
             queue,
             max_ports,
-            fixed,
+            // A share above the queue could never be reached, so the marks
+            // of requests taken would never be let go.
+            fixed: fixed.map(|share| share.min(queue)),
             share: default_share(queue, 1),
             share_ports: 1,
             in_queue: (0..partitions).map(|_| VecDeque::new()).collect(),

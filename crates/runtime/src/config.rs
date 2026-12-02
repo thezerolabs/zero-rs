@@ -233,7 +233,8 @@ pub struct RuntimeConfig {
     /// counted as one more port: `(request_queue - request_queue / 8) /
     /// (ports + 1)`, at least one, where `ports` is how many edge ports have
     /// been made so far. With the default queue that is 7,168 for one port,
-    /// 4,778 for two and 220 for 64.
+    /// 4,778 for two and 220 for 64. A share set above `request_queue`
+    /// counts as `request_queue`.
     pub edge_share: Option<std::num::NonZeroUsize>,
     /// The most requests of one tenant that one edge port may have waiting
     /// for their answers, blob jobs included, so that one tenant cannot use
