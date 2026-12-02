@@ -326,7 +326,7 @@ impl LinkSecurity for Secured {
         if stream.replica(names)? != to {
             return Err(refused("the certificate names another replica"));
         }
-        stream.say(*me)?;
+        stream.say(*me, give_up)?;
         if stream.hear(give_up)? != to {
             return Err(refused("the peer says it is another replica"));
         }
@@ -356,7 +356,7 @@ impl LinkSecurity for Secured {
                 "the peer says it is another replica than its certificate names",
             ));
         }
-        stream.say(*me)?;
+        stream.say(*me, give_up)?;
         Ok((Box::new(stream), peer))
     }
 }
@@ -400,15 +400,65 @@ fn waits(e: &io::Error) -> bool {
 /// returns once its records are with the socket, so a link counts a message
 /// as sent only then. Records that do not decrypt, or an alert from the
 /// peer, are an error of kind [`io::ErrorKind::InvalidData`].
+///
+/// While it is set up, its socket is read and written through [`Setup`], so
+/// that the setup ends within a read's timeout of the moment `give_up` says
+/// to stop, however the peer spaces its bytes, or within a write's timeout
+/// if a write is under way, which only a peer that does not read can make
+/// it wait for.
 struct TlsStream {
     tls: rustls::Connection,
     tcp: TcpStream,
+}
+
+/// The socket of a [`TlsStream`] while it is set up. Each read and write
+/// first asks `give_up`, and finds the time up once it says to stop. rustls
+/// reads for as long as bytes come, so without it a peer that sends a byte
+/// at a time, each before a read times out, would keep a setup going past
+/// its deadline, and past a stop of the links.
+struct Setup<'a> {
+    tcp: &'a mut TcpStream,
+    give_up: &'a dyn Fn() -> bool,
+}
+
+impl Setup<'_> {
+    fn in_time(&self) -> io::Result<()> {
+        if (self.give_up)() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the setup did not finish in time",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Read for Setup<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.in_time()?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Setup<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.in_time()?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
 }
 
 impl TlsStream {
     /// Runs the handshake to its end, waiting out the socket's timeouts
     /// until `give_up` says to stop.
     fn handshake(&mut self, give_up: &dyn Fn() -> bool) -> io::Result<()> {
+        let mut io = Setup {
+            tcp: &mut self.tcp,
+            give_up,
+        };
         while self.tls.is_handshaking() {
             if give_up() {
                 return Err(io::Error::new(
@@ -416,13 +466,13 @@ impl TlsStream {
                     "the handshake did not finish in time",
                 ));
             }
-            match self.tls.complete_io(&mut self.tcp) {
+            match self.tls.complete_io(&mut io) {
                 Ok(_) => {}
                 Err(e) if waits(&e) => {}
                 Err(e) => return Err(e),
             }
         }
-        self.write_out()
+        write_out(&mut self.tls, &mut io)
     }
 
     /// The replica the peer's certificate names, once the peer has agreed
@@ -439,13 +489,22 @@ impl TlsStream {
     }
 
     /// Says which replica this end is.
-    fn say(&mut self, replica: u16) -> io::Result<()> {
-        self.write_all(&replica.to_le_bytes())?;
-        self.flush()
+    fn say(&mut self, replica: u16, give_up: &dyn Fn() -> bool) -> io::Result<()> {
+        self.tls.writer().write_all(&replica.to_le_bytes())?;
+        let mut io = Setup {
+            tcp: &mut self.tcp,
+            give_up,
+        };
+        write_out(&mut self.tls, &mut io)?;
+        io.flush()
     }
 
     /// Hears which replica the other end says it is.
     fn hear(&mut self, give_up: &dyn Fn() -> bool) -> io::Result<u16> {
+        let mut io = Setup {
+            tcp: &mut self.tcp,
+            give_up,
+        };
         let mut said = [0u8; 2];
         let mut got = 0;
         while got < said.len() {
@@ -455,7 +514,7 @@ impl TlsStream {
                     "the peer did not say who it is in time",
                 ));
             }
-            match self.read(&mut said[got..]) {
+            match read_through(&mut self.tls, &mut io, &mut said[got..]) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(n) => got += n,
                 Err(e) if waits(&e) => {}
@@ -464,53 +523,63 @@ impl TlsStream {
         }
         Ok(u16::from_le_bytes(said))
     }
+}
 
-    /// Writes to the socket all the records TLS has to send.
-    fn write_out(&mut self) -> io::Result<()> {
-        while self.tls.wants_write() {
-            match self.tls.write_tls(&mut self.tcp) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+/// Writes to `io` all the records `tls` has to send.
+fn write_out(tls: &mut rustls::Connection, io: &mut dyn Write) -> io::Result<()> {
+    while tls.wants_write() {
+        match tls.write_tls(io) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// Reads into `buf` what the peer sent over `tls`, taking records from
+/// `io` as they are needed.
+fn read_through<S: Read + Write>(
+    tls: &mut rustls::Connection,
+    io: &mut S,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    loop {
+        match tls.reader().read(buf) {
+            // Nothing is waiting: more records are needed.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            // Bytes, or the end: a clean one after the peer's
+            // close_notify, an error after a bare end of the socket.
+            done => return done,
+        }
+        tls.read_tls(io)?;
+        if let Err(e) = tls.process_new_packets() {
+            // Tell the peer why, if the socket takes it.
+            let _ = write_out(tls, io);
+            return Err(tls_error(e));
+        }
+        // Answer what the records asked for, such as new keys.
+        write_out(tls, io)?;
     }
 }
 
 impl Read for TlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match self.tls.reader().read(buf) {
-                // Nothing is waiting: more records are needed.
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                // Bytes, or the end: a clean one after the peer's
-                // close_notify, an error after a bare end of the socket.
-                done => return done,
-            }
-            self.tls.read_tls(&mut self.tcp)?;
-            if let Err(e) = self.tls.process_new_packets() {
-                // Tell the peer why, if the socket takes it.
-                let _ = self.write_out();
-                return Err(tls_error(e));
-            }
-            // Answer what the records asked for, such as new keys.
-            self.write_out()?;
-        }
+        read_through(&mut self.tls, &mut self.tcp, buf)
     }
 }
 
 impl Write for TlsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.tls.writer().write(buf)?;
-        self.write_out()?;
+        write_out(&mut self.tls, &mut self.tcp)?;
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.tls.writer().flush()?;
-        self.write_out()?;
+        write_out(&mut self.tls, &mut self.tcp)?;
         self.tcp.flush()
     }
 }

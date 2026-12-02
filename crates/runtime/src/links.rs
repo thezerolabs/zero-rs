@@ -88,9 +88,11 @@ impl<T: Read + Write + Send> LinkStream for T {}
 ///
 /// Both calls get a TCP connection whose reads time out often, and
 /// `give_up`, which says when to stop waiting: the links are stopping, or
-/// the setup has taken too long. An error closes the connection and is
-/// counted; a node that was dialling tries again after a pause that
-/// doubles.
+/// the setup has taken too long. A security asks it before each read of
+/// the setup, and not only when a read has timed out, since a peer may send
+/// its bytes one at a time, each in time for the next read. An error closes
+/// the connection and is counted; a node that was dialling tries again
+/// after a pause that doubles.
 pub trait LinkSecurity: Send + Sync + 'static {
     /// Sets up a connection this node made to replica `to`. It fails unless
     /// the other end proves it is `to` and has taken the connection.
