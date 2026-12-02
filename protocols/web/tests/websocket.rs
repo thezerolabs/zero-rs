@@ -1208,6 +1208,102 @@ fn an_idle_websocket_is_pinged() {
 }
 
 #[test]
+fn a_websocket_that_sends_nothing_for_two_keep_alives_after_a_ping_is_closed() {
+    let mut f = Fixture::plain();
+    open_h2(&mut f, 1);
+    open_h2(&mut f, 3);
+    assert!(say(&mut f, 1, &Message::subscribe(1, "a")).is_empty());
+    f.gateway.take();
+    assert!(f.tick(0).is_empty());
+
+    // Both are pinged, and only the one on stream 3 answers.
+    assert_eq!(f.tick(15 * SECOND).len(), 2);
+    let mut pong = Vec::new();
+    ws::encode_pong(&mut pong, b"", Some(MASK));
+    assert!(f.tunnel(3, &pong).is_empty());
+
+    // One keep-alive later the first is still waited for, and pinged again.
+    assert_eq!(f.tick(30 * SECOND).len(), 2);
+
+    // Two keep-alives after the ping it never answered, it is closed and its
+    // subscription ended. The other is pinged as before.
+    let out = f.tick(45 * SECOND);
+    let on = |stream: u64| -> Vec<HttpOut> {
+        out.iter()
+            .filter(|item| match item {
+                HttpOut::Data { stream: s, .. } | HttpOut::End { stream: s } => *s == stream,
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    };
+    assert_eq!(
+        closed_with(&on(1), 1),
+        (
+            Some(ws::close::GOING_AWAY),
+            "no answer to a ping".to_string()
+        )
+    );
+    let (bytes, ended) = sent(&on(3), 3);
+    assert!(!ended);
+    assert_eq!(server_events(&bytes), vec![WsEvent::Ping(Bytes::new())]);
+    assert_eq!(f.gateway.take(), vec![Message::unsubscribe(1, "a")]);
+    assert_eq!(
+        (f.handler.open_exchanges(), f.handler.open_requests()),
+        (1, 0)
+    );
+
+    // The other has sent nothing since its ping at 30 seconds, so it goes
+    // the same way, and then nothing is left to wake for.
+    assert_eq!(
+        closed_with(&f.tick(60 * SECOND), 3).0,
+        Some(ws::close::GOING_AWAY)
+    );
+    assert_eq!(f.handler.next_timeout(), None);
+    assert!(f.is_idle());
+}
+
+#[test]
+fn anything_the_client_sends_answers_a_ping() {
+    let mut pong = Vec::new();
+    ws::encode_pong(&mut pong, b"", Some(MASK));
+    // A message far longer than what arrives of it in the test.
+    let long = client_text(&"x".repeat(1000));
+    for kind in ["a pong", "a message", "a piece of a frame"] {
+        let mut f = scripted();
+        assert!(f.tick(0).is_empty());
+        for k in 1..=10 {
+            let (bytes, ended) = sent(&f.tick(k * 15 * SECOND), 1);
+            assert!(!ended, "{kind}: closed after {k} keep-alives");
+            assert_eq!(
+                server_events(&bytes),
+                vec![WsEvent::Ping(Bytes::new())],
+                "{kind}"
+            );
+            let piece = (k as usize - 1) * 10..k as usize * 10;
+            let answer = match kind {
+                "a pong" => pong.clone(),
+                "a message" => client_text("still here"),
+                _ => long[piece].to_vec(),
+            };
+            f.tunnel(1, &answer);
+        }
+    }
+}
+
+#[test]
+fn with_no_keep_alive_a_silent_websocket_is_neither_pinged_nor_closed() {
+    let mut f = Fixture::plain_with(WebLimits {
+        keep_alive: 0,
+        ..WebLimits::default()
+    });
+    open_h2(&mut f, 1);
+    assert_eq!(f.handler.next_timeout(), None);
+    assert!(f.tick(3600 * SECOND).is_empty());
+    assert_eq!(f.handler.open_exchanges(), 1);
+}
+
+#[test]
 fn a_session_can_send_text_and_close() {
     let mut f = scripted();
     assert_eq!(

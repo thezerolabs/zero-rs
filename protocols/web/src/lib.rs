@@ -54,6 +54,12 @@
 //! * When a WebSocket is closed from this end, the Close frame is followed
 //!   by the end of the tunnel at once, without waiting for the client's
 //!   Close in return.
+//! * A WebSocket is pinged every [`WebLimits::keep_alive`], and one whose
+//!   client sends nothing for two of those after a ping is closed with code
+//!   1001 and its subscriptions ended, so that a client that vanished
+//!   without a word does not keep them. Anything the client sends counts as
+//!   an answer, not only a pong: a client in the middle of a long frame
+//!   cannot put a pong in before the frame ends.
 //! * An event stream ends after a `lagged` event, or after a `refused`
 //!   event if the gateway ends the subscription with a refusal.
 //! * A subscription resumes from `Last-Event-ID`, which a browser sends on

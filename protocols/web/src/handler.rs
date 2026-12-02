@@ -55,6 +55,10 @@ const MAX_REFUSALS: usize = 1024;
 /// has no room for what it holds.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
+/// The reason a WebSocket is closed with when its client has sent nothing
+/// since a ping that is two keep-alives old.
+const NO_ANSWER: &str = "no answer to a ping";
+
 /// Limits and settings of one connection's handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebLimits {
@@ -75,7 +79,9 @@ pub struct WebLimits {
     pub max_ws_message: usize,
     /// How often an event stream is sent a comment and a WebSocket a ping,
     /// so that an idle one is not taken for a dead one and a dead one is
-    /// noticed. Zero turns this off.
+    /// noticed. A WebSocket whose client sends nothing, not even a pong, for
+    /// twice this long after a ping is closed with code 1001 and its
+    /// subscriptions are ended. Zero turns both off.
     pub keep_alive: Nanos,
 }
 
@@ -312,6 +318,9 @@ struct Socket {
     open: BTreeMap<RequestId, RequestId>,
     /// The subscriptions the session has open, by gateway request.
     subscriptions: BTreeMap<RequestId, Subscription>,
+    /// When the first ping went out that the client has sent nothing
+    /// since. `None` while it has been heard from since the last ping.
+    unanswered: Option<Nanos>,
 }
 
 /// One open exchange.
@@ -659,6 +668,7 @@ impl GatewayHandler {
             session,
             open: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
+            unanswered: None,
         };
         self.exchanges
             .insert(stream, Exchange::Socket(Box::new(socket)));
@@ -995,6 +1005,12 @@ impl HttpHandler for GatewayHandler {
             }
             None => return,
         };
+        // Any byte from the client shows that it is there, a pong or not:
+        // one that is in the middle of a long frame cannot put a pong in
+        // before the frame ends.
+        if !data.is_empty() {
+            socket.unanswered = None;
+        }
         let mut input = data;
         let mut frames = Vec::new();
         let mut closed = false;
@@ -1059,7 +1075,7 @@ impl HttpHandler for GatewayHandler {
         }
     }
 
-    fn tick(&mut self, now: Nanos, _gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
+    fn tick(&mut self, now: Nanos, gateway: &mut dyn Dispatch, out: &mut Vec<HttpOut>) {
         if self.long_lived == 0 || self.limits.keep_alive == 0 {
             self.keep_alive_at = None;
             return;
@@ -1068,6 +1084,11 @@ impl HttpHandler for GatewayHandler {
             if now < at {
                 return;
             }
+            // A ping is given two keep-alives to be answered, so the second
+            // ping after it is never sent: the WebSocket is closed instead.
+            // Both land on a keep-alive, so no other wake-up is needed.
+            let patience = self.limits.keep_alive.saturating_mul(2);
+            let mut silent = Vec::new();
             for (&stream, exchange) in self.exchanges.iter_mut() {
                 match exchange {
                     Exchange::Events(events) if events.started => {
@@ -1075,6 +1096,14 @@ impl HttpHandler for GatewayHandler {
                         out.push(HttpOut::Data { stream, data });
                     }
                     Exchange::Socket(socket) => {
+                        match socket.unanswered {
+                            Some(since) if now.saturating_sub(since) >= patience => {
+                                silent.push(stream);
+                                continue;
+                            }
+                            Some(_) => {}
+                            None => socket.unanswered = Some(now),
+                        }
                         let mut frame = Vec::new();
                         socket.socket.ping(b"", &mut frame);
                         if !frame.is_empty() {
@@ -1086,6 +1115,18 @@ impl HttpHandler for GatewayHandler {
                     }
                     _ => {}
                 }
+            }
+            for stream in silent {
+                if let Some(Exchange::Socket(mut socket)) = self.exchanges.remove(&stream) {
+                    let mut frames = Vec::new();
+                    socket
+                        .socket
+                        .close(ws::close::GOING_AWAY, NO_ANSWER, &mut frames);
+                    self.settle_socket(stream, socket, frames, true, gateway, out);
+                }
+            }
+            if self.long_lived == 0 {
+                return;
             }
         }
         // The first call only learns the time: the handler is not told it
