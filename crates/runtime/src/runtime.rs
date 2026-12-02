@@ -755,7 +755,7 @@ impl<A: App> Runtime<A> {
         let given = self
             .shared
             .next_edge
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 n.checked_add(1).filter(|_| (n as usize) < places)
             });
         let Some((id, place)) = given
