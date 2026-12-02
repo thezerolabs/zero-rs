@@ -1,16 +1,29 @@
 # Protocols
 
 Each protocol zero-rs speaks is a subset chosen on purpose (`D63`, `D64`,
-`D65`, `D125`, `D126`, `D127`): what maps onto a gateway message is served,
-and what would need semantics the engine does not have is left out. This
-page has one section for each protocol. Each says what is supported, what
-is refused and how the client is told, what is left out and why, and what a
+`D65`, `D125`, `D126`, `D127`; for the HTTP pages also `D103`, `D120` and
+`D140`): what maps onto a gateway message is served, and what would need
+semantics the engine does not have is left out. This page has one section
+for each of HTTP/1.1, HTTP/2, HTTP/3, the web binding (the plain requests,
+the WebSocket and server-sent events, over all three versions of HTTP), MQTT
+3.1.1, SMTP and JMAP, in that order. Each says what is supported, what is
+refused and how the client is told, what is left out and why, and what a
 client must do to be safe: what it may send again, and how it learns what
 it missed.
 
-The protocol conformance scripts are not in the repository yet. Until they
-are, each supported line names the tests that check it. The crate
-documentation of each binding has the full rules.
+Each supported line names the tests that check it. Where a conformance
+script checks the same case with a tool from outside the project, the line
+names the script too, and the Supported heading of a protocol says what its
+script runs and what its last result is. The scripts are in
+`scripts/conformance/` (`http2.sh`, `http3.sh`, `websocket.sh`, `mqtt.sh`
+and `smtp.sh`). `scripts/conformance/run.sh` builds the sample server,
+starts it on free loopback ports and runs them, all or those named, and the
+nightly step `conformance` of `scripts/nightly.sh` runs it. A script whose
+tool is not installed prints a `skipped` line and does not fail the run
+(unless `CONFORMANCE_REQUIRE` names it). The last result of each protocol is
+kept in `scripts/conformance/results/<protocol>.txt`, with its date and
+commit. HTTP/1.1 and JMAP have no script. The crate documentation of each
+binding has the full rules.
 
 ## HTTP/1.1
 
@@ -20,13 +33,17 @@ binding (see "The web binding").
 
 ### Supported
 
+HTTP/1.1 has no conformance script. Its lines are checked by the tests they
+name. The WebSocket upgrade over HTTP/1.1 is also run by the script of the
+web binding.
+
 | What | Checked by |
 |---|---|
 | Persistent connections, one exchange at a time in order; pipelined requests wait and are answered in order. | `protocols/h1/tests/carrier.rs` |
 | Request bodies framed by `Content-Length` or by the chunked coding, with chunk extensions and trailers (checked, then dropped). | `protocols/h1/tests/carrier.rs` |
 | `Expect: 100-continue`: `100 Continue` before the body is read, unless the body is already refused (413). | `protocols/h1/tests/carrier.rs` (`expect_100_continue_is_answered_before_the_body_is_read`) |
 | Streamed responses, chunked; to HTTP/1.0, ended by the close. | `protocols/h1/tests/carrier.rs` |
-| The WebSocket upgrade of RFC 6455 (version 13), handed to the web binding as a tunnel. | `protocols/web/tests/websocket.rs`, `protocols/web/tests/end_to_end.rs` |
+| The WebSocket upgrade of RFC 6455 (version 13), handed to the web binding as a tunnel. | `protocols/web/tests/websocket.rs`, `protocols/web/tests/end_to_end.rs`; the script of the web binding runs it |
 | HTTP/2 on the same cleartext listener, chosen by the first four bytes (`PRI `), and over TLS by ALPN (D103). | `crates/server/tests/h2.rs` |
 | The check of an authority and of `content-length` that HTTP/2 and HTTP/3 use too; field names and values are held by the parser to the same rules. The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/1.1 as by HTTP/2 and HTTP/3; outside the table the versions differ where their RFCs do. | `protocols/h1/tests/conformance.rs` |
 | A bare LF ends a line of the request head as CRLF does (RFC 9112 section 2.2 lets a server take it); the size line of a chunk must end in CRLF. | `protocols/h1/src/parse.rs` (`bare_line_feeds_end_lines_too`), `protocols/h1/tests/carrier.rs` |
@@ -83,9 +100,16 @@ compression (HPACK, RFC 7541) is `zero_rs_h2::hpack`.
 
 ### Supported
 
+The script is `scripts/conformance/http2.sh`. It runs h2spec twice against
+the sample server: over TLS on the HTTPS listener, and over cleartext by
+prior knowledge on the plain HTTP listener. The one case it expects to fail
+over cleartext, 3.5/2 (see `D140`), counts as neither passed nor failed. The
+last result is in `scripts/conformance/results/http2.txt`: skipped, because
+h2spec is not installed yet. The nightly step runs the script once it is.
+
 | What | Checked by |
 |---|---|
-| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. h2spec 2.6.0 passes 145 of 146 cases over TLS, none failing (D140). | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs` |
+| HTTP/2 over TLS (ALPN `h2`) and over cleartext by prior knowledge. h2spec 2.6.0 passes 145 of 146 cases over TLS, none failing (D140). | `protocols/h2/tests/carrier/framing.rs`, `states.rs`, `settings.rs`, `wire.rs`; `scripts/conformance/http2.sh` |
 | Every frame type, checked as section 6 asks; errors answered as section 5.4 asks. Frames of unknown types are ignored. | `protocols/h2/tests/carrier/framing.rs`, `robustness.rs` |
 | Up to 128 streams at once (`max_concurrent_streams`), flow control both ways, a 1 MiB stream window and a 4 MiB connection window. | `protocols/h2/tests/carrier/flow.rs`, `session.rs` |
 | HPACK decoding with the dynamic table; responses encoded with the static table and Huffman coding only. | `protocols/h2/tests/carrier/compression.rs`, `vectors.rs` |
@@ -151,9 +175,17 @@ QPACK (RFC 9204) in `zero_rs_h3::qpack`.
 
 ### Supported
 
+The script is `scripts/conformance/http3.sh`. With each client from outside
+the project that it finds (curl built with HTTP/3, aioquic's
+`http3_client.py`, quiche-client) it sends three requests over HTTP/3 to the
+sample server: `GET /healthz`, a command and a query. With one client it
+says so in its line (the aim is two). The last result is in
+`scripts/conformance/results/http3.txt`: skipped, because none of the three
+is installed yet. The nightly step runs the script once one is.
+
 | What | Checked by |
 |---|---|
-| Requests on the client's bidirectional streams; its control stream and its two QPACK streams; SETTINGS, GOAWAY and MAX_PUSH_ID on the control stream; frames and streams of unknown types skipped or refused politely, as section 9 asks. | `protocols/h3/tests/exchange.rs`, `errors.rs` |
+| Requests on the client's bidirectional streams; its control stream and its two QPACK streams; SETTINGS, GOAWAY and MAX_PUSH_ID on the control stream; frames and streams of unknown types skipped or refused politely, as section 9 asks. | `protocols/h3/tests/exchange.rs`, `errors.rs`; `scripts/conformance/http3.sh` |
 | QPACK with no dynamic table in either direction (capacity zero, no blocked streams). | `protocols/h3/tests/exchange.rs`, `errors.rs` |
 | The checks of a request of section 4, shared with HTTP/2 (HTTP/1.1 shares the check of an authority and of `content-length`). The 54 cases of the shared table (authorities, field names and values, `content-length`) are refused or taken by HTTP/3 as by HTTP/1.1 and HTTP/2; outside the table the versions differ where their RFCs do. | `protocols/h3/tests/errors.rs`, `conformance.rs` |
 | Extended `CONNECT` (RFC 9220), for the WebSocket. | `protocols/h3/tests/tunnel.rs` |
@@ -232,12 +264,21 @@ HTTP/1.1, HTTP/2 and HTTP/3.
 
 ### Supported
 
+The script, for the WebSocket, is `scripts/conformance/websocket.sh`. It
+runs the Autobahn test suite (`wstest`, in its fuzzing-client mode) against
+`/ws` on the plain HTTP listener of the sample server, so over HTTP/1.1
+only. The sample server's `/ws` is not an echo, so the script runs the
+cases of the suite that need no echo. The last result is in
+`scripts/conformance/results/websocket.txt`: skipped, because `wstest` is
+not installed yet. The nightly step runs the script once it is. The other
+lines of this table have no script and are checked by the tests they name.
+
 | What | Checked by |
 |---|---|
 | `POST /c/{name}` a command, `GET` or `POST /q/{name}` a query, `POST /s/{name}` a signal, `GET /sub?key=K` a subscription as server-sent events, `GET /ws` a WebSocket, `POST /blobs` and `GET /blobs/{id}` blobs, `GET /healthz`. `HEAD` wherever `GET` is, except `/sub` and `/ws`. | `protocols/web/tests/handler.rs`, `end_to_end.rs` |
 | The routing key in `key` or `zr-key`, a bearer token in `authorization`, an idempotency key in `idempotency-key`, and `after=<partition>:<lsn>` on queries and subscriptions; every accepted command and answered query names its position in `zr-position`. | `protocols/web/tests/handler.rs` |
 | Subscriptions that resume from `Last-Event-ID` or `after`: what was published after that position first, from the log, then the live items. | `protocols/web/tests/events.rs` |
-| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs` |
+| The WebSocket over all three versions (the upgrade over HTTP/1.1, extended `CONNECT` over HTTP/2 and HTTP/3), binary messages in the gateway's encoding, two subprotocol versions, a ping every 15 s. | `protocols/web/tests/websocket.rs`; over HTTP/1.1, `scripts/conformance/websocket.sh` |
 | An origin policy for each listener: by default a WebSocket handshake, or a request with any method but GET, HEAD, OPTIONS and TRACE, whose `Origin` is not the server's own is answered 403; an `https` origin is let in on a request that arrived as `http`, for a proxy in front that ends TLS. A listener can let in more origins or any, name the hosts it answers for, and require a media type for commands. | `protocols/web/tests/policy.rs` |
 | Refusals of the gateway as HTTP statuses with one JSON body, `{"error": ..., "detail": ...}`, and retry hints in `retry-after` and `zr-retry-after-ms`. | `protocols/web/tests/handler.rs` |
 
@@ -329,6 +370,18 @@ A transport for commands and signals in MQTT framing, with subscriptions
 that follow a routing key. It is not a general broker.
 
 ### Supported
+
+The script is `scripts/conformance/mqtt.sh`. It runs the MQTT 3.1.1 tests of
+the Eclipse Paho interoperability suite (`client_test.py`) against the MQTT
+listener of the sample server. The suite expects a general broker, so
+`scripts/conformance/mqtt-expected-failures.txt` lists the cases that fail
+by design (wildcards, wills, retained messages and the like); such a case
+counts as neither passed nor failed, and the list was written without the
+tool and is to be corrected on its first run. No line below is checked by
+name by the script. The last result is in
+`scripts/conformance/results/mqtt.txt`: skipped, because the Paho suite is
+not installed yet (`CONFORMANCE_PAHO_TESTING` names its folder). The nightly
+step runs the script once it is.
 
 | What | How | Checked by |
 |---|---|---|
@@ -429,11 +482,21 @@ deliver or queue anything itself.
 
 ### Supported
 
+The script is `scripts/conformance/smtp.sh`. It runs a client from outside
+the project, Python's `smtplib`, against the plain listener of the sample
+server and its SMTPS listener. Its last result is in
+`scripts/conformance/results/smtp.txt`: 20 cases passed and none failed, on
+2 December 2026 (python3 3.12.3); the file lists them. The sample server
+refuses a message after the end of its data, so the script checks the reply
+codes of a message sent and not the reply to an accepted one. The lines
+whose rows name the script are those whose cases the script checks by name;
+the others are checked by the tests.
+
 | What | How | Checked by |
 |---|---|---|
-| Commands | HELO, EHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY (252) | `protocols/smtp/tests/carrier.rs`, `session.rs` |
-| Extensions | SIZE, 8BITMIME, PIPELINING, ENHANCEDSTATUSCODES, STARTTLS where the connection can turn into TLS, AUTH where it is encrypted | `carrier.rs`, `starttls.rs`, `auth.rs` |
-| AUTH | PLAIN, OAUTHBEARER and XOAUTH2; the password or bearer token is the session's credential, judged by the gateway's checks | `auth.rs` |
+| Commands | HELO, EHLO, MAIL, RCPT, DATA, RSET, NOOP, QUIT, VRFY (252) | `protocols/smtp/tests/carrier.rs`, `session.rs`; `scripts/conformance/smtp.sh` |
+| Extensions | SIZE, 8BITMIME, PIPELINING, ENHANCEDSTATUSCODES, STARTTLS where the connection can turn into TLS, AUTH where it is encrypted | `carrier.rs`, `starttls.rs`, `auth.rs`; `scripts/conformance/smtp.sh` |
+| AUTH | PLAIN, OAUTHBEARER and XOAUTH2; the password or bearer token is the session's credential, judged by the gateway's checks | `auth.rs`; `scripts/conformance/smtp.sh` (PLAIN, and AUTH before TLS) |
 | Recipients judged one by one | Each RCPT is judged by the gateway's checks as a query, `smtp.envelope`, before any content is taken | `envelope.rs` |
 | The reply to a message | `250` with the log position once the application accepted it; `550 5.7.1` with its text if it rejected it | `carrier.rs` |
 | A message sent again | Its idempotency key comes from the content and the envelope, so the same message sent again after a lost reply is applied once | `carrier.rs` |
@@ -483,6 +546,9 @@ API endpoint, and blob upload and download. What the methods mean is the
 application's.
 
 ### Supported
+
+JMAP has no conformance script. Its lines are checked by the tests they
+name.
 
 | What | How | Checked by |
 |---|---|---|
