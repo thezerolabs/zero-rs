@@ -674,7 +674,8 @@ impl Wal {
     ///
     /// After a close in order none of that is needed, and none of it is
     /// done: the end of the log and the segment prepared after it are taken
-    /// as the close left them (D201).
+    /// as the close left them (D201). A log that ends below the position the
+    /// close recorded is an error, whatever its segments show (DX20305).
     ///
     /// A log of an earlier format opens as it is, and goes on in the format
     /// that is written from its next batch on, in a new segment (D293, D294,
@@ -969,6 +970,26 @@ impl Wal {
             return Err(corrupt(
                 end.next,
                 format!("segment {} is missing", last.seq + 1),
+            ));
+        }
+        // A whole record of a close in order is a durable mark of how far
+        // the log reached: everything up to it was durable when it was
+        // written, and the open removes it before anything is appended. A
+        // log that ends below it lost records to damage, as a last segment
+        // of one batch does when it loses its first sector and reads as one
+        // never written; no crash shortens it. A record naming the last
+        // position there is names no log (D475) (DX20305).
+        let found = end.as_ref().map_or(0, |e| e.next.0 - 1);
+        if let Some(c) = closed
+            && c.last.0 < u64::MAX
+            && found < c.last.0
+        {
+            return Err(corrupt(
+                Lsn(found + 1),
+                format!(
+                    "the log ends at position {found} and was closed in order at position {}",
+                    c.last.0
+                ),
             ));
         }
         // A log closed in order before anything was appended to it: its
