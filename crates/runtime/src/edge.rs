@@ -1697,11 +1697,14 @@ mod tests {
         // answers each with what the partition's closed queue says.
         gate.open();
         runtime.shutdown();
+        // The partition ends every subscription as it closes, with a notice
+        // that is no answer; only the answers are looked at.
         let mut answers = Vec::new();
         wait_for("an answer to each unsubscribe", || {
             while let Some(event) = port.poll() {
                 if let EdgeEvent::Outcome { conn, outcome, .. } = event
                     && conn != 0
+                    && outcome.is_answer()
                 {
                     answers.push((conn, outcome));
                 }
