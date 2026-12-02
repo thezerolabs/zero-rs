@@ -1274,6 +1274,7 @@ dependencies = [
  "zero-rs-runtime",
  "zero-rs-seal",
  "zero-rs-smtp",
+ "zero-rs-tenancy",
  "zero-rs-testkit",
  "zero-rs-transport",
  "zero-rs-web",
