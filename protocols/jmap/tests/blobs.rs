@@ -77,7 +77,7 @@ fn expand(template: &str, values: &[(&str, &str)]) -> String {
 
 /// The Session object of the server under test.
 fn session(binding: &JmapBinding) -> Value {
-    json(&respond(binding, request("GET", "/jmap/session")))
+    json(&shared_session(binding, request("GET", "/jmap/session")))
 }
 
 #[test]

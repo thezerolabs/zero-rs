@@ -38,7 +38,7 @@ fn the_session_resource_is_served_at_both_paths() {
     let binding = binding();
     let mut bodies = Vec::new();
     for path in [WELL_KNOWN_PATH, SESSION_PATH] {
-        let response = respond(&binding, request("GET", path));
+        let response = shared_session(&binding, request("GET", path));
         assert_eq!(response.status, 200);
         assert_eq!(
             response.headers.get_str("content-type"),
@@ -114,7 +114,7 @@ fn the_session_says_what_the_settings_say() {
         .insert(MAIL.to_string(), "A13824".to_string());
 
     let binding = JmapBinding::new(config);
-    let session = json(&respond(&binding, request("GET", WELL_KNOWN_PATH)));
+    let session = json(&shared_session(&binding, request("GET", WELL_KNOWN_PATH)));
     let core = &session["capabilities"][CORE];
     assert_eq!(core["maxSizeRequest"], 2_000_000);
     assert_eq!(core["maxCallsInRequest"], 32);
@@ -153,8 +153,11 @@ fn the_session_says_what_the_settings_say() {
         username: "jane@example.com".to_string(),
         ..JmapConfig::default()
     });
-    let first = json(&respond(&again, request("GET", SESSION_PATH)));
-    let second = json(&respond(&again.clone(), request("GET", SESSION_PATH)));
+    let first = json(&shared_session(&again, request("GET", SESSION_PATH)));
+    let second = json(&shared_session(
+        &again.clone(),
+        request("GET", SESSION_PATH),
+    ));
     assert_eq!(first, second);
     assert_ne!(first["state"], session["state"]);
 }
@@ -163,7 +166,7 @@ fn the_session_says_what_the_settings_say() {
 fn every_response_carries_the_state_of_the_session() {
     for config in [config(), JmapConfig::default()] {
         let binding = JmapBinding::new(config);
-        let session = json(&respond(&binding, request("GET", SESSION_PATH)));
+        let session = json(&shared_session(&binding, request("GET", SESSION_PATH)));
         let outcome = exchange(&binding, calls("[]"), |_| unreachable!());
         assert_eq!(outcome.json()["sessionState"], session["state"]);
     }
@@ -173,9 +176,9 @@ fn every_response_carries_the_state_of_the_session() {
 fn the_session_resource_is_read_with_get_or_head() {
     let binding = binding();
     for path in [WELL_KNOWN_PATH, SESSION_PATH] {
-        let get = respond(&binding, request("GET", path));
+        let get = shared_session(&binding, request("GET", path));
         // The body of the answer to HEAD is dropped by the HTTP layer.
-        let head = respond(&binding, request("HEAD", path));
+        let head = shared_session(&binding, request("HEAD", path));
         assert_eq!(head, get);
         for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS", "get", ""] {
             let response = respond(&binding, request(method, path));

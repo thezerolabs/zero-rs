@@ -5,7 +5,7 @@
 
 use bytes::Bytes;
 use serde_json::Value;
-use zero_rs_jmap::{JmapBinding, JmapConfig, JsonObject};
+use zero_rs_jmap::{JmapBinding, JmapConfig, JsonObject, SESSION_QUERY};
 use zr_core::{Lsn, Position, Refusal, RefusalCode};
 use zr_gateway::{ConnInfo, Message, Reply};
 use zr_http::{HttpBinding, HttpRequest, HttpResponse, Step, Version};
@@ -147,6 +147,19 @@ pub fn respond(binding: &JmapBinding, request: HttpRequest) -> HttpResponse {
     let outcome = exchange(binding, request, |message| {
         panic!("nothing should reach the gateway, but this did: {message:?}")
     });
+    outcome.response
+}
+
+/// Runs a request for the Session resource on a server whose application
+/// does not describe its callers' accounts: each caller the gateway lets
+/// through is served the Session that is the same for everyone. The
+/// gateway must be asked once.
+pub fn shared_session(binding: &JmapBinding, request: HttpRequest) -> HttpResponse {
+    let outcome = exchange(binding, request, |_| {
+        refused(RefusalCode::Unsupported, "no such query")
+    });
+    assert_eq!(outcome.messages.len(), 1);
+    assert_eq!(outcome.messages[0].name_str(), SESSION_QUERY);
     outcome.response
 }
 

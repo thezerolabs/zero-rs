@@ -548,7 +548,7 @@ fn odd_http_requests_are_answered() {
     // A session request with a body, and with a query.
     let mut odd = request("GET", "/jmap/session?x=1&y=%ff");
     odd.body = Bytes::from_static(b"\xff\xff\xff");
-    assert_eq!(respond(&binding, odd).status, 200);
+    assert_eq!(shared_session(&binding, odd).status, 200);
 }
 
 // Made-up requests, checked against the words of the specification.

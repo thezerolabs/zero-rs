@@ -98,15 +98,23 @@ pub struct JmapConfig {
     /// How deep the arrays and objects of a request may nest. Taken as at
     /// least 4, which the smallest method call needs, and at most 127.
     pub max_depth: usize,
-    /// Whether the Session object is served only to a caller with a bearer
-    /// token, with the accounts the application gives that caller. When
-    /// set, a request for the Session resource without a token is answered
-    /// 401, and one with a token becomes a query named `jmap.session` with
-    /// the token as its credential and `{}` as its payload. The answer is a
-    /// JSON object whose `accounts`, `primaryAccounts` and `username`, those
-    /// it has, take the place of the ones above; anything else in it is not
-    /// used, and the `state` stays the server's. Off by default: the Session
-    /// object is the same for everyone and is served without a credential.
+    /// Whether each request for the Session resource is judged, and served
+    /// with the accounts the application gives the caller. When set, as it
+    /// is by default, the request becomes a query named `jmap.session`
+    /// with the bearer token, if there is one, as its credential and `{}`
+    /// as its payload, and the gateway's checks judge it as they judge
+    /// every message: a caller they refuse as unauthorized is answered 401
+    /// with `www-authenticate: Bearer`, as RFC 8620 has it. The answer is
+    /// a JSON object whose `accounts`, `primaryAccounts` and `username`,
+    /// those it has, take the place of the ones above; anything else in it
+    /// is not used, and the `state` stays the server's. An application
+    /// that refuses the query as unsupported has the caller served the
+    /// Session object that is the same for everyone. So does a server
+    /// with no check that judges credentials, which has nothing to refuse.
+    ///
+    /// Off, the Session object is the same for everyone and is served
+    /// without asking the gateway, to any request: only for a server with
+    /// no authentication, which would answer the same.
     pub session_per_caller: bool,
 }
 
@@ -115,7 +123,8 @@ impl Default for JmapConfig {
     /// state made from the rest, the limits RFC 8620 suggests as minimums
     /// (50 MB uploads, 4 at once; 10 MB requests, 4 at once, 16 calls each;
     /// 500 objects in a get or a set), no collations, no methods out of the
-    /// ordinary, nesting up to 64 deep, and one Session object for everyone.
+    /// ordinary, nesting up to 64 deep, and the Session judged for each
+    /// caller.
     fn default() -> JmapConfig {
         JmapConfig {
             capabilities: BTreeMap::new(),
@@ -138,7 +147,7 @@ impl Default for JmapConfig {
             collation_algorithms: Vec::new(),
             methods: BTreeMap::new(),
             max_depth: 64,
-            session_per_caller: false,
+            session_per_caller: true,
         }
     }
 }

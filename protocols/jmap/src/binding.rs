@@ -8,7 +8,7 @@ use std::vec;
 
 use bytes::Bytes;
 use serde_json::Value;
-use zr_core::{BlobRef, IdemKey, Refusal, hash64};
+use zr_core::{BlobRef, IdemKey, Refusal, RefusalCode, hash64};
 use zr_gateway::{ConnInfo, Kind, Message, Reply};
 use zr_http::{Headers, HttpBinding, HttpRequest, HttpResponse, State, Step, percent_decode};
 
@@ -180,6 +180,9 @@ impl JmapBinding {
 
     /// Starts on a request for the Session resource. Unless the application
     /// is asked for each caller's accounts, it is answered at once.
+    /// Otherwise it is asked, with the bearer token if there is one: the
+    /// gateway's checks judge the caller, with or without a token, since
+    /// they may know it by its connection.
     fn session(&self, request: &HttpRequest) -> Step {
         let method = request.method_str();
         if method != "GET" && method != "HEAD" {
@@ -188,15 +191,10 @@ impl JmapBinding {
         if self.per_caller.is_none() {
             return Step::Respond(session_response(self.session.clone()));
         }
-        let credential = bearer_token(&request.headers);
-        if credential.is_empty() {
-            let detail = "The Session resource is served only with a bearer token.";
-            return Step::Respond(unauthorized(detail));
-        }
         let mut message = Message::new(Kind::Query, 0);
         message.name = Bytes::from_static(SESSION_QUERY.as_bytes());
         message.payload = Bytes::from_static(b"{}");
-        message.credential = credential;
+        message.credential = bearer_token(&request.headers);
         message.early = request.early;
         Step::Submit {
             message,
@@ -285,6 +283,12 @@ impl JmapBinding {
     /// Ends a request that waited for something other than a method call.
     fn finish(&self, ask: Ask, reply: Reply) -> HttpResponse {
         if let Reply::Refused(refusal) = &reply {
+            // An application that does not describe its callers' accounts
+            // has every caller the checks let through served the Session
+            // that is the same for everyone.
+            if matches!(ask, Ask::Session) && refusal.code == RefusalCode::Unsupported {
+                return session_response(self.session.clone());
+            }
             return refused(refusal);
         }
         match (ask, reply) {

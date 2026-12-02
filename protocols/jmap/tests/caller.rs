@@ -1,4 +1,4 @@
-//! The Session object made for each caller: served only with a bearer token,
+//! The Session object made for each caller: judged by the gateway's checks,
 //! with the accounts the application gives the caller.
 
 mod support;
@@ -75,14 +75,18 @@ fn by_default_each_caller_is_judged_before_it_is_served_the_session() {
 }
 
 #[test]
-fn by_default_the_session_is_served_to_anyone() {
-    let response = respond(&binding(), request("GET", SESSION_PATH));
+fn with_the_setting_off_the_session_is_served_to_anyone() {
+    let binding = JmapBinding::new(JmapConfig {
+        session_per_caller: false,
+        ..config()
+    });
+    let response = respond(&binding, request("GET", SESSION_PATH));
     assert_eq!(response.status, 200);
     assert!(json(&response)["apiUrl"].is_string());
 }
 
 #[test]
-fn a_caller_without_a_token_is_asked_for_one() {
+fn a_caller_without_a_token_is_judged_and_asked_for_one() {
     let binding = per_caller();
     for path in [WELL_KNOWN_PATH, SESSION_PATH] {
         for method in ["GET", "HEAD"] {
@@ -92,11 +96,16 @@ fn a_caller_without_a_token_is_asked_for_one() {
             requests.push(basic);
             requests.push(with_token(method, path, ""));
             for request in requests {
-                // Nothing reaches the gateway.
-                let response = respond(&binding, request);
+                // The gateway is asked, with no credential, and refuses.
+                let outcome = exchange(&binding, request, |_| {
+                    refused(RefusalCode::Unauthorized, "no credential")
+                });
+                assert_eq!(outcome.messages.len(), 1);
+                assert!(outcome.messages[0].credential.is_empty());
+                let response = &outcome.response;
                 assert_eq!(response.status, 401);
                 assert_eq!(response.headers.get_str("www-authenticate"), Some("Bearer"));
-                problem(&response);
+                problem(response);
             }
         }
     }
@@ -131,7 +140,7 @@ fn a_caller_with_a_token_gets_the_accounts_the_application_gives_it() {
     assert_eq!(session["primaryAccounts"], ada["primaryAccounts"]);
     assert_eq!(session["username"], "ada@example.com");
     // The rest is the server's.
-    let everyone = json(&respond(&binding(), request("GET", SESSION_PATH)));
+    let everyone = json(&shared_session(&binding(), request("GET", SESSION_PATH)));
     for name in [
         "capabilities",
         "apiUrl",
