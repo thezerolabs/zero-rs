@@ -963,13 +963,22 @@ impl Wal {
         // file shows that the missing one had its name for good: it was
         // written, or was to be, and may have held records. A file without
         // a byte there is what a removal left, whichever of the removals a
-        // crash kept (DX20302).
-        if let (Some(last), Some(end), Some(_)) = (valid.last(), end.as_ref(), prepared)
+        // crash kept (DX20302). An earlier build removed them lowest first
+        // with no sync between, and one stopped between two removals leaves
+        // the same files with no record lost; they cannot be told apart, and
+        // ending the log early without a word is the worse error, so the
+        // open refuses and names both (DX20307).
+        if let (Some(last), Some(end), Some(above)) = (valid.last(), end.as_ref(), prepared)
             && blank.first() != Some(&(last.seq + 1))
         {
             return Err(corrupt(
                 end.next,
-                format!("segment {} is missing", last.seq + 1),
+                format!(
+                    "segment {} is missing below segment {above}, which is prepared and holds \
+                     no record: either a written segment was lost, or a build before this one \
+                     was stopped while it removed prepared segments",
+                    last.seq + 1
+                ),
             ));
         }
         // A whole record of a close in order is a durable mark of how far
