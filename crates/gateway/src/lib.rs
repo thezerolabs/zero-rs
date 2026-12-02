@@ -26,6 +26,6 @@ pub use conn::{
     CloseReason, ConnEvent, ConnInfo, Connection, Read, StreamError, StreamId, StreamKind,
     Transport,
 };
-pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits};
+pub use gate::{Backend, ConnGate, ConnState, Gateway, GatewayStats, Limits, MAX_KEY_PREFIX};
 pub use message::{BLOB_LOAD, BLOB_STORE, Kind, Message, Outbound, Reply, RequestId};
 pub use pace::Pace;

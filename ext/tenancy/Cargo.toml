@@ -12,4 +12,5 @@ zr-gateway.workspace = true
 zr-core.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 zr-base.workspace = true

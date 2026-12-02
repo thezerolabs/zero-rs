@@ -1336,6 +1336,7 @@ dependencies = [
 name = "zero-rs-tenancy"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "zero-rs-base",
  "zero-rs-core",
  "zero-rs-gateway",

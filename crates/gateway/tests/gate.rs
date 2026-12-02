@@ -4,7 +4,8 @@ use bytes::Bytes;
 use zero_rs_gateway::testing::Recorder;
 use zero_rs_gateway::{
     BLOB_LOAD, BLOB_STORE, Backend, Budget, Check, CheckCtx, Checks, ConnInfo, ConnState, Dispatch,
-    Gateway, Kind, Limits, Message, Outbound, Reply, RequestId, SharedCredential, Slot, Verdict,
+    Gateway, Kind, Limits, MAX_KEY_PREFIX, Message, Outbound, Reply, RequestId, SharedCredential,
+    Slot, Verdict,
 };
 use zr_core::{BlobRef, IdemKey, Lsn, PartitionId, Position, Refusal, RefusalCode, Timestamp};
 
@@ -1791,4 +1792,65 @@ fn a_subscription_the_backend_was_told_to_drop_does_not_free_its_id_for_a_subscr
     assert_eq!(g.backend().routed.len(), routed);
     assert_eq!(g.backend().dropped, dropped);
     assert_eq!(c.subscriptions(), 0);
+}
+
+/// Puts as many bytes in front of every key as the message's payload is
+/// long: a check of the application's that lengthens keys by any amount.
+struct Lengthen;
+
+impl Check for Lengthen {
+    fn name(&self) -> &'static str {
+        "lengthen"
+    }
+
+    fn check(&mut self, message: &mut Message, _: &CheckCtx<'_>) -> Verdict {
+        let mut key = vec![b'x'; message.payload.len()];
+        key.extend_from_slice(&message.key);
+        message.key = key.into();
+        Verdict::Pass
+    }
+}
+
+#[test]
+fn a_key_the_checks_lengthen_past_the_room_for_a_tenant_is_refused_before_the_backend() {
+    let limits = Limits {
+        max_key: 8,
+        ..Limits::default()
+    };
+    let mut g = gateway(Checks::new().with(Slot::Custom, Box::new(Lengthen)), limits);
+    let mut c = ConnState::new(ConnInfo::memory(1));
+    let grown = |request, by: usize| Message::command(request, "n", "12345678", vec![0u8; by]);
+
+    // Up to the room for a tenant, the longer key is routed.
+    g.conn(&mut c).submit(grown(1, MAX_KEY_PREFIX)).unwrap();
+    assert_eq!(g.backend().routed[0].1.key.len(), 8 + MAX_KEY_PREFIX);
+
+    // One byte more is refused for its size, and nothing reaches the
+    // backend.
+    let refused = g
+        .conn(&mut c)
+        .submit(grown(2, MAX_KEY_PREFIX + 1))
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        Refusal::new(
+            RefusalCode::TooLarge,
+            format!(
+                "the key is {} bytes after the checks, more than the {} allowed",
+                8 + MAX_KEY_PREFIX + 1,
+                8 + MAX_KEY_PREFIX
+            )
+        )
+    );
+    assert_eq!(g.backend().routed.len(), 1);
+    assert_eq!(g.stats().too_large, 1);
+
+    // A message that is only judged is measured again too.
+    let refused = g
+        .conn(&mut c)
+        .judge(grown(3, MAX_KEY_PREFIX + 1))
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::TooLarge);
+    assert_eq!(g.stats().too_large, 2);
+    g.conn(&mut c).judge(grown(4, MAX_KEY_PREFIX)).unwrap();
 }

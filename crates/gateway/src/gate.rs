@@ -76,6 +76,11 @@ pub trait Backend {
     ) -> Result<(), Refusal>;
 }
 
+/// The most bytes the checks may put in front of a routing key: room for a
+/// tenant name of up to 255 bytes and the byte between it and the key, the
+/// form a tenant check gives a key when it isolates keys.
+pub const MAX_KEY_PREFIX: usize = 256;
+
 /// The gateway's limits. A message over any of them is refused `TooLarge`,
 /// and a connection over one of its counts is refused before anything is
 /// queued.
