@@ -28,8 +28,7 @@ driver keeps one rule:
 - A call that waits until the system has room blocks the writer, which
   falls behind. The message is handed over when the call returns.
 - An answer that the message was not taken, for any reason, including that
-  there is no room now (Aeron's `BACK_PRESSURED`, a full ring), is a
-  refusal. The message is counted as refused, under the client's own word
+  there is no room now (Aeron's `BACK_PRESSURED`), is a refusal. The message is counted as refused, under the client's own word
   for why, and not offered again.
 - The one exception is an answer that the client did not look at the
   message at all, because it was busy with its own upkeep, and that asks to

@@ -18,6 +18,7 @@ public final class Writer {
      */
     public static Run drive(Shape shape, Target target) {
         Run run = new Run(shape, System.nanoTime());
+        target.started(run);
         long next = 0;
         long due = run.due(0);
         while (true) {

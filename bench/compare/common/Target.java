@@ -19,6 +19,13 @@ package compare.common;
  */
 public interface Target {
     /**
+     * The run is about to start: its schedule starts now. A system whose acknowledgements come on
+     * a thread of its own (a handler, a client's callback) keeps `run` here for that thread, before
+     * the first message is handed over.
+     */
+    default void started(Run run) {}
+
+    /**
      * Hands message `n` over, once. Returns null when the system took it, or why it did not, in a
      * word or two; an exception counts as a refusal too. A system whose acknowledgement is the
      * return of this call itself calls {@link Run#acked} before returning.
