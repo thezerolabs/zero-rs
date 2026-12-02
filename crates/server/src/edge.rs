@@ -126,6 +126,52 @@ pub(crate) struct EdgeParts<A: App> {
     /// HTTP/3.
     pub(crate) steer: Option<Steer>,
     pub(crate) shared: Arc<Shared>,
+    /// What the runtime's memory settings ask of the memory the edge takes
+    /// for itself as it starts.
+    pub(crate) memory: EdgeMemory,
+}
+
+/// The runtime's settings for memory that bear on an edge's own: whether it
+/// is offered huge pages and touched when the edge starts, as the runtime's
+/// is at the end of its start.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EdgeMemory {
+    /// [`RuntimeConfig::prefault`](zr_runtime::RuntimeConfig::prefault).
+    pub(crate) prefault: bool,
+    /// [`RuntimeConfig::huge_pages`](zr_runtime::RuntimeConfig::huge_pages).
+    pub(crate) huge_pages: bool,
+}
+
+impl EdgeMemory {
+    /// Offers huge pages to, and touches, as the settings say, the regions
+    /// of the process's private memory that hold the calling thread's stack
+    /// and each of `addresses`. What a region holds is not changed, and a
+    /// refusal of the system is passed over: the runtime has named the
+    /// setting in its health at its start.
+    fn settle(self, addresses: &[usize]) {
+        if !self.prefault && !self.huge_pages {
+            return;
+        }
+        let Ok(regions) = zr_io::mem::private_regions() else {
+            return;
+        };
+        let here = 0u8;
+        let stack = std::hint::black_box(&here) as *const u8 as usize;
+        let mut held: Vec<zr_io::mem::Region> = Vec::new();
+        for address in std::iter::once(stack).chain(addresses.iter().copied()) {
+            if let Some(region) = regions.iter().find(|region| region.contains(address))
+                && !held.contains(region)
+            {
+                held.push(*region);
+            }
+        }
+        if self.huge_pages {
+            let _ = zr_io::mem::offer_huge_pages(&held);
+        }
+        if self.prefault {
+            let _ = zr_io::mem::populate(&held);
+        }
+    }
 }
 
 /// HTTP/3 on one UDP socket: the socket, the QUIC endpoint that holds every
@@ -357,6 +403,7 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         quic,
         steer,
         shared,
+        memory,
     } = parts;
     let app = port.app().clone();
     let gateway = Gateway::new(EdgeBackend { port }, checks, shared.config.limits.clone())
@@ -399,6 +446,14 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
         counts: EdgeCounts::default(),
         published: EdgeCounts::default(),
     };
+    let events = Events::with_capacity(1024);
+    // The edge's working space for reads, through which the bytes of every
+    // connection it holds pass, and its thread's stack, are made after the
+    // runtime's start and its port's: they are offered huge pages and
+    // touched here, on the edge's thread, where the settings say so
+    // (DX12203). The events and the rest of what was just allocated share
+    // the read buffer's region where they are not mapped on their own.
+    memory.settle(&[edge.buf.as_ptr() as usize, edge.rx.as_ptr() as usize]);
     #[cfg(test)]
     edge.shared
         .faults
@@ -409,7 +464,7 @@ fn run<A: App>(parts: EdgeParts<A>) -> Result<(), String> {
             ("buf", edge.buf.as_ptr() as usize, edge.buf.len()),
             ("rx", edge.rx.as_ptr() as usize, edge.rx.len()),
         ]);
-    edge.run()
+    edge.run(events)
 }
 
 /// How much the gateway has routed so far, in all and for WebSockets. Each
@@ -426,8 +481,7 @@ impl<A: App> Edge<A> {
         self.shared.clock.now()
     }
 
-    fn run(&mut self) -> Result<(), String> {
-        let mut events = Events::with_capacity(1024);
+    fn run(&mut self, mut events: Events) -> Result<(), String> {
         let mut ended = Ok(());
         // In the latency profile the edge never sleeps: it polls without
         // waiting, and so no partition has to wake it.

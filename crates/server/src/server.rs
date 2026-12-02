@@ -19,7 +19,7 @@ use zr_transport::{QuicEndpoint, QuicGroup, rustls};
 use zr_web::{PlainBinding, Router};
 
 use crate::config::{Listener, Protocol, ServerConfig, TlsSettings};
-use crate::edge::{self, EdgeParts, QuicSide, WAKER, listener_token};
+use crate::edge::{self, EdgeMemory, EdgeParts, QuicSide, WAKER, listener_token};
 use crate::error::ServerError;
 use crate::health::{EdgeHealth, HealthBinding, ServerHealth};
 use crate::listen;
@@ -436,6 +436,10 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 quic,
                 steer: steers[index].take(),
                 shared: shared.clone(),
+                memory: EdgeMemory {
+                    prefault: self.runtime.config().prefault,
+                    huge_pages: self.runtime.config().huge_pages,
+                },
             };
             // Where nothing can be pinned, edges run unpinned, as they did.
             let core = (shared.config.pin_from)
