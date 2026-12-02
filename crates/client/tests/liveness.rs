@@ -19,7 +19,7 @@ use zr_server::{Protocol, Server};
 use zr_testkit::ledger::{Command, Query};
 use zr_testkit::{Ledger, MemLog};
 use zr_wire::PREFACE;
-use zr_wire::frame::{ClientFrame, Direction, FrameDecoder};
+use zr_wire::frame::{ClientFrame, Direction, Frame, FrameDecoder, OUTBOUND, OUTBOUND_BATCH};
 
 /// Far longer than anything here takes when it works.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -44,6 +44,9 @@ enum Pass {
     Hold,
     /// Throws them away.
     Drop,
+    /// Reads none of them, so that they wait in the sockets, and the
+    /// sender is held up once those are full.
+    Stall,
 }
 
 /// What the proxy has been told, and what it has seen.
@@ -55,9 +58,23 @@ struct Shared {
     hold_new: AtomicBool,
     /// Every connection made so far: set once it has been cut.
     cut: Mutex<Vec<Arc<AtomicBool>>>,
+    /// Every connection made so far: set once the server's side of it is
+    /// to end.
+    ended: Mutex<Vec<Arc<AtomicBool>>>,
+    /// How many connections have had their end passed on to the client.
+    ends: AtomicUsize,
+    /// On connections made from now on, how many messages are passed on to
+    /// the server before the proxy reads no more of what the client sends.
+    allowance: Mutex<Option<usize>>,
+    /// While set, connections made from now on keep every reply and push
+    /// the server sends until they end, and pass on everything else.
+    hold_replies: AtomicBool,
     accepted: AtomicUsize,
     /// Every frame the clients sent, as the proxy read them.
     seen: Mutex<Vec<ClientFrame>>,
+    /// How many replies and pushes the server has sent, alone or in
+    /// batches, as the proxy read them.
+    replies: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -84,8 +101,13 @@ impl Proxy {
             to_client: Mutex::new(Pass::Forward),
             hold_new: AtomicBool::new(false),
             cut: Mutex::new(Vec::new()),
+            ended: Mutex::new(Vec::new()),
+            ends: AtomicUsize::new(0),
+            allowance: Mutex::new(None),
+            hold_replies: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
+            replies: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
         let accepting = Arc::clone(&shared);
@@ -123,6 +145,41 @@ impl Proxy {
         for cut in lock(&self.shared.cut).iter() {
             cut.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// The server's side of every connection made so far ends, as a server
+    /// ends it: what the proxy holds for the client is passed on, then the
+    /// end of the connection. From then on nothing the client sends on it
+    /// is read.
+    fn end(&self) {
+        for ended in lock(&self.shared.ended).iter() {
+            ended.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// How many connections have had their end passed on to the client.
+    fn ends(&self) -> usize {
+        self.shared.ends.load(Ordering::SeqCst)
+    }
+
+    /// On connections made from now on, passes at most `messages` messages
+    /// on to the server and then reads no more from the client, as a
+    /// server that has stopped reading. `None` passes on everything.
+    fn allow(&self, messages: Option<usize>) {
+        *lock(&self.shared.allowance) = messages;
+    }
+
+    /// While set, connections made from now on keep every reply and push
+    /// the server sends until they end, and pass on everything else, such
+    /// as the server's hello.
+    fn hold_replies(&self, hold: bool) {
+        self.shared.hold_replies.store(hold, Ordering::SeqCst);
+    }
+
+    /// How many replies and pushes the server has sent through the proxy,
+    /// whether or not the proxy passed them on.
+    fn replies(&self) -> usize {
+        self.shared.replies.load(Ordering::SeqCst)
     }
 
     /// Takes new connections from now on without passing them on, until
@@ -190,23 +247,56 @@ fn link(client: TcpStream, shared: Arc<Shared>) {
     };
     let cut = Arc::new(AtomicBool::new(false));
     lock(&shared.cut).push(Arc::clone(&cut));
+    let ended = Arc::new(AtomicBool::new(false));
+    lock(&shared.ended).push(Arc::clone(&ended));
+    let link = Link {
+        cut,
+        ended,
+        allowance: *lock(&shared.allowance),
+        hold_replies: shared.hold_replies.load(Ordering::SeqCst),
+    };
     let (client_in, server_out) = (client.try_clone().unwrap(), server.try_clone().unwrap());
     let up = {
-        let (shared, cut) = (Arc::clone(&shared), Arc::clone(&cut));
-        thread::spawn(move || pump(client_in, server_out, &shared, &cut, true))
+        let (shared, link) = (Arc::clone(&shared), link.clone());
+        thread::spawn(move || pump(client_in, server_out, &shared, link, true))
     };
-    pump(server, client, &shared, &cut, false);
+    pump(server, client, &shared, link, false);
     let _ = up.join();
 }
 
+/// What the proxy was told about one connection.
+#[derive(Clone)]
+struct Link {
+    cut: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+    /// How many messages to pass on to the server, if not all.
+    allowance: Option<usize>,
+    /// Whether the replies and pushes are kept until the connection ends.
+    hold_replies: bool,
+}
+
+/// A frame as it goes on the wire.
+fn encoded(frame: &Frame) -> Vec<u8> {
+    let mut bytes = (frame.body.len() as u32 + 1).to_le_bytes().to_vec();
+    bytes.push(frame.kind);
+    bytes.extend_from_slice(&frame.body);
+    bytes
+}
+
 /// Moves bytes one way until either end is gone, as the proxy has been
-/// told to. What goes to the server is read as frames on the way.
-fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBool, up: bool) {
+/// told to. What goes to the server is read as frames on the way, and so
+/// is what comes back, to count the replies.
+fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, mut link: Link, up: bool) {
     from.set_read_timeout(Some(TICK)).unwrap();
     let mut decoder = FrameDecoder::new(Direction::ToServer, FrameLimits::default());
+    let mut replies = FrameDecoder::new(Direction::ToClient, FrameLimits::default());
     let mut preface = PREFACE.len();
     let mut held = Vec::new();
+    // The replies and pushes kept until the connection ends.
+    let mut kept = Vec::new();
+    let mut stalled = false;
     let mut buf = vec![0u8; 64 * 1024];
+    let cut = Arc::clone(&link.cut);
     let pass = || {
         if cut.load(Ordering::SeqCst) {
             Pass::Drop
@@ -217,6 +307,20 @@ fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBoo
         }
     };
     while !shared.stop.load(Ordering::SeqCst) {
+        if link.ended.load(Ordering::SeqCst) {
+            if !up {
+                held.extend_from_slice(&kept);
+                let _ = to.write_all(&held);
+                let _ = to.shutdown(Shutdown::Write);
+                shared.ends.fetch_add(1, Ordering::SeqCst);
+            }
+            // Nothing more is read either way: what the client sends from
+            // now on waits in the sockets.
+            while !shared.stop.load(Ordering::SeqCst) {
+                thread::sleep(TICK);
+            }
+            return;
+        }
         let now = pass();
         if now == Pass::Forward && !held.is_empty() {
             if to.write_all(&held).is_err() {
@@ -226,6 +330,10 @@ fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBoo
         }
         if now == Pass::Drop {
             held.clear();
+        }
+        if now == Pass::Stall || stalled {
+            thread::sleep(TICK);
+            continue;
         }
         let n = match from.read(&mut buf) {
             Ok(n) => n,
@@ -249,6 +357,8 @@ fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBoo
             }
             return;
         }
+        // How much of what was read is passed on.
+        let mut n = n;
         if up {
             let mut input = &buf[..n];
             let skip = preface.min(input.len());
@@ -259,7 +369,47 @@ fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBoo
                 .expect("a well-formed frame from the client")
             {
                 let frame = ClientFrame::parse(frame).expect("a frame that decodes");
+                let message = matches!(
+                    frame,
+                    ClientFrame::Message(_) | ClientFrame::MessageBatch { .. }
+                );
                 lock(&shared.seen).push(frame);
+                if let (true, Some(left)) = (message, link.allowance.as_mut()) {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        // The rest of what was read is never passed on.
+                        n -= input.len();
+                        stalled = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut input = &buf[..n];
+            let mut others = Vec::new();
+            while let Ok(Some(frame)) = replies.decode(&mut input) {
+                let reply = frame.kind == OUTBOUND || frame.kind == OUTBOUND_BATCH;
+                // A batch says first how many it holds.
+                let count = match (frame.kind, &frame.body[..]) {
+                    (OUTBOUND_BATCH, [low, high, ..]) => {
+                        usize::from(u16::from_le_bytes([*low, *high]))
+                    }
+                    _ => usize::from(reply),
+                };
+                shared.replies.fetch_add(count, Ordering::SeqCst);
+                if link.hold_replies {
+                    let bytes = encoded(&frame);
+                    match reply {
+                        true => kept.extend_from_slice(&bytes),
+                        false => others.extend_from_slice(&bytes),
+                    }
+                }
+            }
+            if link.hold_replies {
+                if to.write_all(&others).is_err() {
+                    return;
+                }
+                continue;
             }
         }
         match pass() {
@@ -268,7 +418,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream, shared: &Shared, cut: &AtomicBoo
                     return;
                 }
             }
-            Pass::Forward | Pass::Hold => held.extend_from_slice(&buf[..n]),
+            Pass::Forward | Pass::Hold | Pass::Stall => held.extend_from_slice(&buf[..n]),
             Pass::Drop => {}
         }
     }
@@ -464,7 +614,7 @@ fn a_server_that_holds_its_answers_for_less_than_the_wait_is_not_taken_for_gone(
     });
     thread::sleep(Duration::from_millis(500));
     proxy.set(Pass::Forward, Pass::Forward);
-    let (mut client, reply) = call.join().unwrap();
+    let (mut client, reply) = within(move || call.join().unwrap());
     let reply = reply.unwrap();
     assert!(matches!(reply, Reply::Accepted { .. }), "{reply:?}");
     // The pings went on while it waited.
@@ -863,5 +1013,235 @@ fn with_reconnect_a_subscription_resumes_after_the_last_push_it_had() {
     }
     assert_eq!(client.waiting(), 0);
     drop(client);
+    live.stop();
+}
+
+/// The payload of a request large enough that a few of them are more than
+/// the sockets between the client and the proxy hold: a client that sends
+/// them to a proxy that reads nothing is held up.
+const BIG: usize = 512 * 1024;
+
+/// Waits until the proxy has passed the end of `n` connections on to the
+/// client.
+fn until_ended(proxy: &Proxy, n: usize) {
+    until("the end of the connection has been passed on", || {
+        proxy.ends() >= n
+    });
+}
+
+/// Checks that every request in `sent` was answered once, in `got`, by the
+/// server: none of them was lost.
+fn answered_once(sent: &[u64], got: &[io::Result<Outbound>]) {
+    let mut answered: Vec<u64> = got
+        .iter()
+        .map(|got| match got {
+            Ok(outbound) => {
+                assert!(
+                    matches!(outbound.reply, Reply::Answer { .. }),
+                    "{outbound:?}"
+                );
+                outbound.request
+            }
+            Err(error) => panic!("{error}"),
+        })
+        .collect();
+    answered.sort_unstable();
+    let mut sent = sent.to_vec();
+    sent.sort_unstable();
+    assert_eq!(answered, sent);
+}
+
+#[test]
+fn with_reconnect_a_reply_read_while_a_resend_is_held_up_still_reaches_the_call_waiting_for_it() {
+    let (_logs, live, proxy, mut client) = restartable();
+    client.set_keepalive(None).unwrap();
+    // What the server answers on the first connection never arrives.
+    proxy.set(Pass::Forward, Pass::Drop);
+    let big = "x".repeat(BIG);
+    let call = thread::spawn(move || {
+        let mut commands = vec![BatchCmd::new("deposit", "max", "1").with_idem(IdemKey(31))];
+        for n in 0..6 {
+            commands.push(BatchCmd::new("deposit", "max", &big).with_idem(IdemKey(32 + n)));
+        }
+        let replies = client.command_batch(&commands);
+        (client, replies)
+    });
+    until("the server has answered every command", || {
+        proxy.replies() >= 7
+    });
+    assert_eq!(live.balance("max"), 1);
+    // The next connection passes on the first command sent again and then
+    // reads no more, so that the client is held up sending the rest; the
+    // answer to it comes with the end of that connection.
+    proxy.allow(Some(1));
+    proxy.hold_replies(true);
+    proxy.set(Pass::Forward, Pass::Forward);
+    proxy.end();
+    until_ended(&proxy, 1);
+    until("the server has answered the command sent again", || {
+        proxy.replies() >= 8
+    });
+    proxy.allow(None);
+    proxy.hold_replies(false);
+    proxy.end();
+    until_ended(&proxy, 2);
+
+    let (_client, replies) = within(move || call.join().unwrap());
+    let replies = replies.unwrap();
+    assert_eq!(replies.len(), 7);
+    assert!(
+        matches!(&replies[0], Reply::Accepted { body, .. } if number(body) == 1),
+        "{:?}",
+        replies[0]
+    );
+    // The others are not deposits the ledger can read.
+    for reply in &replies[1..] {
+        assert!(matches!(reply, Reply::Refused(_)), "{reply:?}");
+    }
+    assert_eq!(live.balance("max"), 1);
+    assert_eq!(proxy.accepted(), 3);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_a_pipeline_counts_the_replies_read_before_a_write_failed() {
+    let (_logs, live, proxy, mut client) = restartable();
+    client.set_keepalive(None).unwrap();
+    let (go, gate) = mpsc::channel::<()>();
+    let big = "x".repeat(BIG);
+    let call = thread::spawn(move || {
+        let mut pipeline = client.pipeline(64);
+        let mut sent = vec![
+            pipeline
+                .send(Message::query(0, "balance", "lee", ""))
+                .unwrap(),
+        ];
+        gate.recv().unwrap();
+        for _ in 0..16 {
+            let query = Message::query(0, "balance", "lee", big.clone());
+            sent.push(pipeline.send(query).unwrap());
+        }
+        let got: Vec<io::Result<Outbound>> = sent.iter().map(|_| pipeline.recv()).collect();
+        let left = pipeline.in_flight();
+        drop(pipeline);
+        (client, sent, got, left)
+    });
+    // The answer to the first query is in the client's socket, then the
+    // end of the connection, and the client finds both when it is held up
+    // sending the rest.
+    until("the server has answered the first query", || {
+        proxy.replies() >= 1
+    });
+    proxy.end();
+    until_ended(&proxy, 1);
+    go.send(()).unwrap();
+
+    let (_client, sent, got, left) = within(move || call.join().unwrap());
+    answered_once(&sent, &got);
+    assert_eq!(left, 0);
+    assert_eq!(proxy.accepted(), 2);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_replies_read_before_a_write_failed_are_received_in_the_order_they_came() {
+    let (_logs, live, proxy, mut client) = restartable();
+    client.set_keepalive(None).unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    // The answer to the first query is held, and the proxy then reads no
+    // more of what the client sends.
+    proxy.set(Pass::Forward, Pass::Hold);
+    let first = client
+        .send(Message::query(0, "balance", "lee", ""))
+        .unwrap();
+    until("the server has answered the first query", || {
+        proxy.replies() >= 1
+    });
+    proxy.set(Pass::Stall, Pass::Hold);
+    let (stalled, held_up) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
+    let big = "x".repeat(BIG);
+    let call = thread::spawn(move || {
+        let mut sent = vec![first];
+        // Sending goes on until the output has no room and the write
+        // timeout passes: the rest is still queued.
+        loop {
+            assert!(sent.len() < 64, "sending was never held up");
+            match client.send(Message::query(0, "balance", "lee", big.clone())) {
+                Ok(request) => sent.push(request),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        stalled.send(()).unwrap();
+        gate.recv().unwrap();
+        let got: Vec<io::Result<Outbound>> = sent.iter().map(|_| client.recv()).collect();
+        (client, sent, got)
+    });
+    held_up.recv_timeout(PATIENCE).unwrap();
+    // The answer comes with the end of the connection, while the client
+    // is waiting to send the rest.
+    proxy.end();
+    until_ended(&proxy, 1);
+    proxy.set(Pass::Forward, Pass::Forward);
+    go.send(()).unwrap();
+
+    let (_client, sent, got) = within(move || call.join().unwrap());
+    let came_first = got[0].as_ref().map(|outbound| outbound.request);
+    assert_eq!(came_first.ok(), Some(first), "{:?}", got[0]);
+    answered_once(&sent, &got);
+    assert_eq!(proxy.accepted(), 2);
+    live.stop();
+}
+
+#[test]
+fn with_reconnect_a_caller_that_only_sends_across_losses_is_told_to_receive_first() {
+    let (_logs, live, proxy, mut client) = restartable();
+    client.set_keepalive(None).unwrap();
+    client.set_max_queued(4);
+    let big = "9".repeat(BIG);
+    let (client, proxy, refused, most) = within(move || {
+        let mut most = 0;
+        for round in 0..16 {
+            // The connection ends; the next command finds out when it is
+            // held up sending, and may not be sent again.
+            proxy.end();
+            until_ended(&proxy, round + 1);
+            let command = Message::command(0, "deposit", "nia", big.clone());
+            if let Err(error) = client.send(command) {
+                return (client, proxy, Some(error), most);
+            }
+            most = most.max(client.waiting());
+        }
+        (client, proxy, None, most)
+    });
+    // What waits to be received is held to the queue's limit, give or
+    // take what one loss brings.
+    assert!(most <= 5, "{most} waiting");
+    let refused = refused.expect("sending was refused once enough waited to be received");
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+    let mut client = client;
+    let waiting = client.waiting();
+    assert!(waiting >= 4, "{waiting}");
+    for _ in 0..waiting {
+        let lost = client.recv().unwrap_err();
+        assert!(
+            matches!(
+                wire(&lost),
+                Some(ClientError::OutcomeUnknown {
+                    request: Some(_),
+                    ..
+                })
+            ),
+            "{lost}"
+        );
+    }
+    // Once they have been received, the client sends again.
+    let reply = client.query("balance", "nia", "").unwrap();
+    assert!(matches!(&reply, Reply::Answer { body, .. } if number(body) == 0));
+    drop(client);
+    drop(proxy);
     live.stop();
 }

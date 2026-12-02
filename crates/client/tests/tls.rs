@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -477,6 +477,147 @@ fn a_self_signed_certificate_is_accepted_only_as_a_root_the_caller_names() {
         matches!(tls(&error), Some(rustls::Error::InvalidCertificate(_))),
         "{error:?}"
     );
+    server.shutdown();
+    runtime.shutdown();
+}
+
+/// Carries bytes both ways between its clients and a server, untouched, and
+/// can stop passing on what the server sends or cut the connections it
+/// carries, as a network would.
+struct Relay {
+    addr: SocketAddr,
+    shared: Arc<Relayed>,
+}
+
+#[derive(Default)]
+struct Relayed {
+    /// Both sockets of every connection carried, until it is cut.
+    sockets: Mutex<Vec<TcpStream>>,
+    /// Whether each connection carried passes on what the server sends.
+    muted: Mutex<Vec<Arc<AtomicBool>>>,
+    accepted: AtomicU64,
+    /// Bytes from the server that were not passed on.
+    dropped: AtomicU64,
+    stop: AtomicBool,
+}
+
+impl Relay {
+    fn start(upstream: SocketAddr) -> Relay {
+        let listener = TcpListener::bind(local()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Relayed::default());
+        let relayed = Arc::clone(&shared);
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                if relayed.stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let (Ok(client), Ok(server)) = (client, TcpStream::connect(upstream)) else {
+                    continue;
+                };
+                relayed.accepted.fetch_add(1, Ordering::SeqCst);
+                let muted = Arc::new(AtomicBool::new(false));
+                relayed.muted.lock().unwrap().push(Arc::clone(&muted));
+                relayed
+                    .sockets
+                    .lock()
+                    .unwrap()
+                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+                let up = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let none = Arc::new(AtomicBool::new(false));
+                for (mut from, mut to, muted) in [(up.0, up.1, none), (server, client, muted)] {
+                    let relayed = Arc::clone(&relayed);
+                    thread::spawn(move || {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        while let Ok(n @ 1..) = from.read(&mut buf) {
+                            if muted.load(Ordering::SeqCst) {
+                                relayed.dropped.fetch_add(n as u64, Ordering::SeqCst);
+                            } else if to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+        Relay { addr, shared }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Stops passing on what the server sends over the connections carried
+    /// so far.
+    fn mute(&self) {
+        for muted in self.shared.muted.lock().unwrap().iter() {
+            muted.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Cuts every connection carried so far. Later ones are carried as
+    /// before.
+    fn cut(&self) {
+        for socket in self.shared.sockets.lock().unwrap().drain(..) {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn accepted(&self) -> u64 {
+        self.shared.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.cut();
+        // Wakes the loop that accepts.
+        drop(TcpStream::connect(self.addr));
+    }
+}
+
+#[test]
+fn with_reconnect_a_client_over_tls_dials_again_and_sends_a_keyed_command_again() {
+    let authority = Authority::new();
+    let runtime = runtime();
+    let (server, addr) = tls_server(&runtime, &authority);
+    let relay = Relay::start(addr);
+    let mut client = Client::connect_tls(relay.addr(), "localhost", authority.roots()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    client.set_reconnect(Some(PATIENCE)).unwrap();
+    let reply = client
+        .command_idem("deposit", "una", "5", IdemKey(41))
+        .unwrap();
+    assert_eq!(balance(&reply), Some(5), "{reply:?}");
+
+    // The reply to the next one is lost on the way, and then the connection.
+    relay.mute();
+    let keyed = client
+        .send(Message::command(0, "deposit", "una", "2").with_idem(IdemKey(42)))
+        .unwrap();
+    let started = Instant::now();
+    while relay.dropped() == 0 {
+        assert!(started.elapsed() < PATIENCE, "no reply came");
+        thread::sleep(Duration::from_millis(5));
+    }
+    relay.cut();
+
+    // The client dials again, with TLS, and sends the command again: the
+    // server answers it as it did the first time, and carries it out once.
+    let outbound = client.recv().unwrap();
+    assert_eq!(outbound.request, keyed);
+    assert_eq!(balance(&outbound.reply), Some(7), "{outbound:?}");
+    let reply = client.query("balance", "una", "").unwrap();
+    assert_eq!(balance(&reply), Some(7), "{reply:?}");
+    assert_eq!(relay.accepted(), 2);
+    drop(client);
+    drop(relay);
     server.shutdown();
     runtime.shutdown();
 }

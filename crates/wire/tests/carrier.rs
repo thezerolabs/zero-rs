@@ -4325,6 +4325,69 @@ fn a_reply_is_held_to_the_largest_frame_the_client_takes() {
 }
 
 #[test]
+fn a_command_that_was_carried_out_is_not_said_to_be_too_large_when_its_reply_does_not_fit() {
+    let mut rig = Rig::open(WireConfig::default());
+    let hello = ClientHello {
+        version: VERSION,
+        capabilities: 0,
+        max_frame: 4096,
+    };
+    rig.send(&ping_frame(&hello.encode()));
+    server_hello(&mut rig);
+    rig.send(&message_frame(&command(1)));
+    rig.send(&message_frame(&command(2)));
+    rig.send(&message_frame(&command(3)));
+    // The first was carried out: a refusal that says nothing was done would
+    // have the caller do it again.
+    rig.deliver(
+        1,
+        Reply::Accepted {
+            position: position(1),
+            body: Bytes::from(vec![7u8; 8192]),
+        },
+    );
+    // The second was not: nothing was done, so it is too large as before.
+    rig.deliver(
+        2,
+        Reply::Rejected {
+            body: Bytes::from(vec![7u8; 8192]),
+        },
+    );
+    rig.deliver(
+        3,
+        Reply::Accepted {
+            position: position(2),
+            body: Bytes::from_static(b"small"),
+        },
+    );
+    let events = rig.read();
+    let refusal = events
+        .iter()
+        .find_map(|event| match event {
+            ClientEvent::Outbound(Outbound {
+                request: 1,
+                reply: Reply::Refused(refusal),
+            }) => Some(refusal.clone()),
+            _ => None,
+        })
+        .expect("a refusal for the first");
+    assert_eq!(refusal.code, RefusalCode::Internal, "{refusal:?}");
+    assert!(refusal.detail.contains("carried out"), "{refusal:?}");
+    assert_eq!(refusal_code(&events, 2), Some(RefusalCode::TooLarge));
+    assert!(
+        events.contains(&reply_event(
+            3,
+            Reply::Accepted {
+                position: position(2),
+                body: Bytes::from_static(b"small"),
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(rig.largest <= 4096);
+}
+
+#[test]
 fn a_message_up_to_four_times_its_limit_is_refused_alone_and_a_larger_one_ends_the_connection() {
     let config = WireConfig {
         max_frame: 2000,

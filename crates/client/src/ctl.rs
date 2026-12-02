@@ -520,7 +520,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// An answer, as much of it as `zr-ctl` reads.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Response {
     status: u16,
     body: Vec<u8>,
@@ -1736,6 +1736,84 @@ mod tests {
         assert!(dechunk(b"5\r\nhello!\r\n0\r\n\r\n").is_err());
         assert!(dechunk(b"x\r\n").is_err());
         assert!(dechunk(b"ffffffffffffffffff\r\n").is_err());
+    }
+
+    /// What an answer read in two pieces, cut at `at`, comes to.
+    fn fed_in_two(whole: &[u8], at: usize) -> Result<Option<Response>, String> {
+        let mut answer = Answer::default();
+        if let Some(response) = answer.feed(&whole[..at])? {
+            return Ok(Some(response));
+        }
+        answer.feed(&whole[at..])
+    }
+
+    #[test]
+    fn an_answer_fed_in_two_pieces_is_read_alike_wherever_it_is_split() {
+        let answers: [(&[u8], Response); 3] = [
+            (
+                b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello",
+                Response {
+                    status: 200,
+                    body: b"hello".to_vec(),
+                },
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                  5;name=value\r\nhello\r\n7\r\n, world\r\n0\r\ntrailer: yes\r\n\r\n",
+                Response {
+                    status: 200,
+                    body: b"hello, world".to_vec(),
+                },
+            ),
+            (
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n",
+                Response {
+                    status: 204,
+                    body: Vec::new(),
+                },
+            ),
+        ];
+        for (whole, answer) in answers {
+            for at in 0..=whole.len() {
+                assert_eq!(
+                    fed_in_two(whole, at),
+                    Ok(Some(answer.clone())),
+                    "{at}: {:?}",
+                    String::from_utf8_lossy(whole)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_line_feed_inside_a_line_is_part_of_the_line_and_the_rest_is_read() {
+        let ok = Response {
+            status: 200,
+            body: b"ok".to_vec(),
+        };
+        for whole in [
+            // In a header field.
+            &b"HTTP/1.1 200 OK\r\nX: a\nb\r\ncontent-length: 2\r\n\r\nok"[..],
+            // In the extension of a chunk size.
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2;x\ny\r\nok\r\n0\r\n\r\n",
+            // In a trailer field.
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nT: a\nb\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_response(whole, false),
+                Ok(Some(ok.clone())),
+                "{:?}",
+                String::from_utf8_lossy(whole)
+            );
+            for at in 0..=whole.len() {
+                assert_eq!(
+                    fed_in_two(whole, at),
+                    Ok(Some(ok.clone())),
+                    "{at}: {:?}",
+                    String::from_utf8_lossy(whole)
+                );
+            }
+        }
     }
 
     #[test]

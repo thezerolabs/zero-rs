@@ -297,6 +297,43 @@ fn a_server_of_version_1_is_sent_nothing_longer_than_its_defaults_took() {
 }
 
 #[test]
+fn until_the_hello_is_answered_requests_are_held_to_the_limits_of_version_1() {
+    let (mut codec, _) = greeting(ClientConfig::default());
+    assert!(codec.awaiting_hello());
+
+    // A MESSAGE frame of version 1 is at most 1 MiB and 64 bytes long, less
+    // than this version's default.
+    let longest = (1 << 20) + 64;
+    assert!(ClientConfig::default().limits.max_frame > longest);
+    let command = |len: usize| Message::command(1, "set", "k", vec![0u8; len]);
+    let mut probe = Vec::new();
+    zr_gateway::codec::encode_message(&command(1 << 20), &mut probe);
+    let overhead = 1 + probe.len() - (1 << 20);
+    let fits = longest - overhead;
+    assert!(matches!(
+        codec.request(command(fits + 1)),
+        Err(ClientError::Request(FrameError::TooLarge { .. }))
+    ));
+    assert!(sent(&mut codec).is_empty());
+    codec.request(command(fits)).unwrap();
+    assert_eq!(sent(&mut codec).len(), 1);
+    let blob = frame::LEGACY_MAX_OUTBOUND - 1 - 8 - 2;
+    assert!(matches!(
+        codec.store_blob(&vec![0u8; blob + 1]),
+        Err(ClientError::Request(FrameError::TooLarge { .. }))
+    ));
+
+    // A server of this version that announces no limits of its own is sent
+    // what the configuration allows once it has answered.
+    assert!(events(&mut codec, &hello_frame(&ServerHello::new())).is_empty());
+    assert!(!codec.awaiting_hello());
+    codec.request(command(fits + 1)).unwrap();
+    codec.store_blob(&vec![0u8; blob + 1]).unwrap();
+    assert_eq!(sent(&mut codec).len(), 2);
+    assert!(codec.error().is_none());
+}
+
+#[test]
 fn a_hello_that_answers_none_ends_the_connection() {
     let mut codec = ClientCodec::new(ClientConfig::default());
     let mut input = &hello_frame(&ServerHello::new())[..];

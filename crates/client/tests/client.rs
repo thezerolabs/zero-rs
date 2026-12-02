@@ -2048,7 +2048,10 @@ fn a_server_that_does_not_answer_the_hello_is_given_up_on_in_time() {
     let started = Instant::now();
     let error = Client::connect_timeout(&addr, limit).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
-    assert!(started.elapsed() >= limit);
+    // The timeout holds connecting and the answer together.
+    let took = started.elapsed();
+    assert!(took >= limit, "{took:?}");
+    assert!(took < limit + Duration::from_secs(1), "{took:?}");
     server.thread.join().expect("the server's script");
 
     // A server that says goodbye instead is not connected to either.
