@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -85,8 +85,13 @@ pub struct SessionLimits {
     /// have any.
     pub max_client_id: usize,
     /// How long a kept session that no connection holds lasts before it is
-    /// ended, at the next CONNECT that names a session; it is charged until
-    /// then. Zero sets no bound.
+    /// ended. It is ended at the next drive of any MQTT connection whose
+    /// settings share the table, or at the next CONNECT that names a
+    /// session, whichever comes first, and is charged until then. One
+    /// drive ends at most 32, the oldest first, and the next goes on. Where
+    /// no MQTT connection is driven, none is ended: it stays counted in the
+    /// table and charged to the memory budget until one is. Zero sets no
+    /// bound.
     pub max_idle: Nanos,
 }
 
@@ -125,6 +130,10 @@ struct Shared {
     /// drawn when it is made.
     keys: RandomState,
     table: Mutex<Table>,
+    /// When the next kept session falls due to be ended, as the table last
+    /// said under its lock: read without the lock by every drive, so that a
+    /// drive with none due locks nothing. `Nanos::MAX` when none will.
+    next_sweep: AtomicU64,
     /// How often the table has been locked, for tests that count it.
     #[cfg(test)]
     locks: std::sync::atomic::AtomicUsize,
@@ -136,6 +145,22 @@ impl Shared {
         #[cfg(test)]
         self.locks.fetch_add(1, Ordering::Relaxed);
         lock(&self.table)
+    }
+
+    /// Ends at most `most` of the kept sessions no connection has held for
+    /// the bound's time by `now`, the oldest first, and notes when the next
+    /// falls due.
+    fn expire(&self, table: &mut Table, now: Nanos, most: usize) {
+        table.expire(self.limits.max_idle, now, most);
+        self.settle(table);
+    }
+
+    /// Notes when the next kept session of `table` falls due to be ended.
+    /// Called, with the lock held, wherever the oldest idle session may
+    /// have changed.
+    fn settle(&self, table: &Table) {
+        let due = table.next_due(self.limits.max_idle);
+        self.next_sweep.store(due, Ordering::Relaxed);
     }
 }
 
@@ -227,13 +252,26 @@ impl Table {
         Some(entry)
     }
 
-    /// Ends the kept sessions no connection has held for `max_idle` by
-    /// `now`. What they held is given back as they go.
-    fn expire(&mut self, max_idle: Nanos, now: Nanos) {
+    /// When the oldest kept session no connection holds falls due to be
+    /// ended: never when `max_idle` sets no bound or none is idle.
+    fn next_due(&self, max_idle: Nanos) -> Nanos {
+        match self.idle.first_key_value() {
+            Some(((since, _), _)) if max_idle > 0 => since.saturating_add(max_idle),
+            _ => Nanos::MAX,
+        }
+    }
+
+    /// Ends at most `most` of the kept sessions no connection has held for
+    /// `max_idle` by `now`, the oldest first. What they held is given back
+    /// as they go.
+    fn expire(&mut self, max_idle: Nanos, now: Nanos, most: usize) {
         if max_idle == 0 {
             return;
         }
-        while let Some(oldest) = self.idle.first_entry() {
+        for _ in 0..most {
+            let Some(oldest) = self.idle.first_entry() else {
+                return;
+            };
             let (since, _) = *oldest.key();
             if now.saturating_sub(since) < max_idle {
                 return;
@@ -352,6 +390,7 @@ impl Sessions {
                 limits,
                 keys: RandomState::new(),
                 table: Mutex::new(Table::default()),
+                next_sweep: AtomicU64::new(Nanos::MAX),
                 #[cfg(test)]
                 locks: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -385,6 +424,19 @@ impl Sessions {
     /// a fixed amount.
     pub fn kept_bytes(&self) -> usize {
         self.shared.table().bytes
+    }
+
+    /// Ends at most `SWEEP_MOST` of the kept sessions no connection has
+    /// held for the bound's time by `now`, the oldest first. Called from
+    /// every drive of a connection: when none is due, which it learns from
+    /// one load of an atomic, it locks nothing. When more are due than it
+    /// ends, the next call goes on.
+    pub(crate) fn sweep(&self, now: Nanos) {
+        if now < self.shared.next_sweep.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut table = self.shared.table();
+        self.shared.expire(&mut table, now, SWEEP_MOST);
     }
 
     /// Claims the session of the client that presents `password` and
@@ -425,7 +477,7 @@ impl Sessions {
         };
         let name = name_of(&caller, client_id);
         let mut table = self.shared.table();
-        table.expire(limits.max_idle, now);
+        self.shared.expire(&mut table, now, usize::MAX);
         let found = table
             .entries
             .get(&name)
@@ -518,6 +570,8 @@ impl Sessions {
         if let Some(bytes) = ended {
             table.remove(&caller, 1, bytes);
         }
+        // The session claimed may have been the oldest one idle.
+        self.shared.settle(&table);
         drop(table);
         Ok(Claimed {
             claim: Claim {
@@ -736,6 +790,7 @@ impl Drop for Claim {
             entry.idle_since = (self.seen, *serial);
             idle.insert(entry.idle_since, self.name.clone());
         }
+        self.shared.settle(&table);
     }
 }
 

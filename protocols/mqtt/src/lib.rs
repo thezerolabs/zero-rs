@@ -192,7 +192,13 @@
 //!   end another's. A client identifier longer than the bound for a kept
 //!   session is answered with return code 2.
 //! * A kept session that no connection has held for the bound's time (a
-//!   day by default) is ended, at the next CONNECT that names any session.
+//!   day by default) is ended at the next drive of any MQTT connection
+//!   that shares the table, or at the next CONNECT that names any session,
+//!   whichever comes first, and what it held is given back then. One drive
+//!   ends at most 32, the oldest first, and the next drive goes on; a drive
+//!   with none due locks nothing. Where no MQTT connection is driven, none
+//!   is ended: such sessions stay counted in the table and charged to the
+//!   memory budget until a connection is driven again.
 //! * A signal is pushed only to the connections there are when it is
 //!   signalled: a session does not catch up on signals.
 

@@ -1506,6 +1506,10 @@ impl MqttCarrier {
 
 impl Carrier for MqttCarrier {
     fn drive(&mut self, conn: &mut dyn Connection, gateway: &mut dyn Dispatch, now: Nanos) {
+        // Kept sessions idle past their bound are ended by whichever
+        // connection is driven, a few at a time. When none is due, this
+        // costs one load of an atomic.
+        self.config.sessions.sweep(now);
         if self.phase == Phase::Done || self.taken_over(conn) {
             return;
         }
