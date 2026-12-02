@@ -547,10 +547,15 @@ fn load_in_loop(load: &Load, listeners: Option<&Listeners>, began: (Counted, u64
     println!("{line}");
 }
 
-/// What the storage has done so far, if the log is on disk, and the writes
-/// the partitions held back for more commands ([`waits`]).
-fn stats(dir: Option<&StdDir>, handle: &Handle<Ledger>) -> (StdStats, (u64, u64)) {
-    (dir.map(StdDir::stats).unwrap_or_default(), waits(handle))
+/// What the storage has done so far, if the log is on disk, the writes the
+/// partitions held back for more commands ([`waits`]), and the records
+/// written.
+fn stats(dir: Option<&StdDir>, handle: &Handle<Ledger>) -> (StdStats, (u64, u64), u64) {
+    (
+        dir.map(StdDir::stats).unwrap_or_default(),
+        waits(handle),
+        Counted::of(handle).records,
+    )
 }
 
 /// The writes the partitions have held back for more commands so far, and
@@ -563,15 +568,21 @@ fn waits(handle: &Handle<Ledger>) -> (u64, u64) {
 }
 
 /// Prints what the storage did during one loop, from `before` on: its
-/// write-and-syncs, the full flushes shared between them, and the writes
-/// held back for more commands.
-fn storage_in_loop(dir: Option<&StdDir>, handle: &Handle<Ledger>, before: (StdStats, (u64, u64))) {
+/// write-and-syncs, those past the page cache with the copies made for them
+/// and the padding they wrote, the full flushes shared between them, and the
+/// writes held back for more commands.
+fn storage_in_loop(
+    dir: Option<&StdDir>,
+    handle: &Handle<Ledger>,
+    before: (StdStats, (u64, u64), u64),
+) {
     let Some(dir) = dir else {
         return;
     };
-    let (before, held) = before;
+    let (before, held, records) = before;
     let after = dir.stats();
     let now = waits(handle);
+    let records = Counted::of(handle).records - records;
     let held = format!(
         "{} held back for more commands, {} of them until the wait ran out",
         now.0 - held.0,
@@ -579,14 +590,25 @@ fn storage_in_loop(dir: Option<&StdDir>, handle: &Handle<Ledger>, before: (StdSt
     );
     let writes = (after.direct_writes + after.paired_writes + after.thread_writes)
         - (before.direct_writes + before.paired_writes + before.thread_writes);
+    let direct = after.direct_writes - before.direct_writes;
+    let writes = if direct == 0 {
+        format!("{writes} write-and-syncs")
+    } else {
+        let padding = after.padding_bytes - before.padding_bytes;
+        format!(
+            "{writes} write-and-syncs, {direct} past the page cache, {} of those from a copy; {padding} bytes of padding, {:.1} a record for {records} records",
+            after.direct_staged - before.direct_staged,
+            padding as f64 / records.max(1) as f64,
+        )
+    };
     let flushes = after.shared_flushes - before.shared_flushes;
     if flushes == 0 {
-        println!("  storage in this loop: {writes} write-and-syncs; {held}");
+        println!("  storage in this loop: {writes}; {held}");
         return;
     }
     let waits = after.shared_flush_waits - before.shared_flush_waits;
     println!(
-        "  storage in this loop: {writes} write-and-syncs; {flushes} shared full flushes for {waits} of them, {:.2} each, {} after waiting for others, {} until the wait ran out; {held}",
+        "  storage in this loop: {writes}; {flushes} shared full flushes for {waits} of them, {:.2} each, {} after waiting for others, {} until the wait ran out; {held}",
         waits as f64 / flushes as f64,
         after.shared_flush_gathers - before.shared_flush_gathers,
         after.shared_flush_gather_timeouts - before.shared_flush_gather_timeouts,
@@ -1073,8 +1095,10 @@ fn describe(path: &str, options: &StdOptions) -> String {
 fn print_storage(what: &str, dir: &StdDir) {
     let s = dir.stats();
     println!(
-        "{what}: {} writes past the page cache, {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out; rings whose kernel threads were kept where asked {}, refused {}",
+        "{what}: {} writes past the page cache, {} of them from a copy, with {} bytes of padding in all; {} as a write and a sync on a ring, {} by helper threads; {} files asked to write past the page cache wrote through it; rings set up plain {}, cooperative {}, single issuer {}, deferred {}; {} shared full flushes for {} write-and-syncs, {} of them after waiting for others, {} until the wait ran out; rings whose kernel threads were kept where asked {}, refused {}",
         s.direct_writes,
+        s.direct_staged,
+        s.padding_bytes,
         s.paired_writes,
         s.thread_writes,
         s.direct_refused,

@@ -228,6 +228,24 @@ fn padding(end: u64, align: u64, size: u64) -> u64 {
     end.next_multiple_of(align).min(size).saturating_sub(end)
 }
 
+/// Empties `buf` for what one write takes, at most `len` bytes, and says
+/// where in it that is to start: at 0, or, where the file writes past the
+/// page cache from memory on `mem_align` (more than 1), at the first byte
+/// on it, with room behind it for all `len`, so that nothing moves while it
+/// is built and the file writes it from where it is. The bytes before it
+/// are zeros, which are not written.
+fn lead(buf: &mut IoBuf, mem_align: usize, len: usize) -> usize {
+    buf.clear();
+    if mem_align <= 1 {
+        return 0;
+    }
+    buf.reserve(len + mem_align);
+    let addr = buf.as_ptr().addr();
+    let from = (mem_align - addr % mem_align) % mem_align;
+    buf.resize(from, 0);
+    from
+}
+
 struct InFlight {
     /// The last position once this append is durable.
     last: Lsn,
@@ -243,8 +261,12 @@ struct InFlight {
 
 /// A batch waiting for the next segment (D202).
 struct Rolling {
-    /// The next segment's header and the batch, written together.
+    /// The next segment's header and the batch, written together, from
+    /// `from` on.
     buf: IoBuf,
+    from: usize,
+    /// The padding at the end of `buf`.
+    pad: usize,
     /// Whether a failed preparation of the segment has been tried again.
     retried: bool,
 }
@@ -1179,7 +1201,7 @@ impl Wal {
             // log (DX11314). This waits for the sync, once in the life of a
             // log that an earlier version wrote. The batch then goes out
             // with the same header, as in every roll.
-            file.write_at(0, &rolling.buf[..SEG_HEADER])?;
+            file.write_at(0, &rolling.buf[rolling.from..][..SEG_HEADER])?;
             file.sync()?;
             self.keyed = true;
         }
@@ -1207,7 +1229,7 @@ impl Wal {
         self.prepare_spare();
         self.active
             .file
-            .begin_write_sync(0, rolling.buf)
+            .begin_write_sync_from(0, rolling.buf, rolling.from, rolling.pad)
             .map_err(LogError::Io)
     }
 
@@ -1247,8 +1269,11 @@ impl Wal {
             )));
         };
         let last = Lsn(after - 1);
+        // Built where the file writes it from, with room for a segment's
+        // header and the most padding there can be.
         let mut buf = std::mem::take(&mut self.buf);
-        buf.clear();
+        let room = SEG_HEADER + frame as usize + self.active.align as usize;
+        let from = lead(&mut buf, self.active.file.direct_mem_align(), room);
         // A segment of an earlier format takes no more batches (D294,
         // DX11316). Nor does one whose batches end off the alignment the
         // log pads to, as one written before the log padded them: the next
@@ -1290,6 +1315,8 @@ impl Wal {
                 empty: false,
                 rolling: Some(Rolling {
                     buf,
+                    from,
+                    pad: pad as usize,
                     retried: false,
                 }),
                 chain,
@@ -1329,7 +1356,11 @@ impl Wal {
             records,
             pad as usize,
         );
-        if let Err(e) = self.active.file.begin_write_sync(at, buf) {
+        if let Err(e) = self
+            .active
+            .file
+            .begin_write_sync_from(at, buf, from, pad as usize)
+        {
             self.stopped = true;
             self.shared.halted.store(true, Ordering::Release);
             return Err(LogError::Io(e));
@@ -1499,5 +1530,29 @@ impl Log for Wal {
         file.sync()?;
         dir.sync()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_built_for_memory_on_an_alignment_starts_on_it_and_does_not_move_as_it_grows() {
+        for (mem_align, len) in [(4096, 1), (4096, 5000), (512, 48), (16, 100)] {
+            let mut buf = vec![9u8; 3];
+            let from = lead(&mut buf, mem_align, len);
+            assert!(from < mem_align);
+            assert_eq!(buf.len(), from);
+            assert!(buf.iter().all(|byte| *byte == 0));
+            assert_eq!((buf.as_ptr().addr() + from) % mem_align, 0);
+            let at = buf.as_ptr();
+            buf.resize(from + len, 1);
+            assert_eq!(buf.as_ptr(), at, "{mem_align} {len}");
+        }
+        // Nothing before it where the file asks for no alignment.
+        let mut buf = vec![9u8; 3];
+        assert_eq!(lead(&mut buf, 1, 100), 0);
+        assert!(buf.is_empty());
     }
 }

@@ -141,6 +141,31 @@ pub trait File: Send {
     /// [`io::ErrorKind::WouldBlock`] and drops nothing.
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()>;
 
+    /// As [`File::begin_write_sync`], of `buf[from..]` only: the bytes
+    /// before `from` are not written, and come back with the buffer. `pad`
+    /// of the bytes written are padding, which a file may count. By default
+    /// the bytes before `from` are taken out of the buffer first, so a
+    /// caller asks for this with `from` more than 0 only where it is on
+    /// [`File::direct_mem_align`], more than 1: a file that says so writes
+    /// such a buffer from where it is.
+    fn begin_write_sync_from(
+        &mut self,
+        offset: u64,
+        mut buf: IoBuf,
+        from: usize,
+        pad: usize,
+    ) -> io::Result<()> {
+        let _ = pad;
+        if from > buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a write that starts past the end of its buffer",
+            ));
+        }
+        buf.drain(..from);
+        self.begin_write_sync(offset, buf)
+    }
+
     /// The outcome of the operation in flight: `None` while it is pending,
     /// then once the buffer together with the result. Success means the data
     /// is durable.
@@ -173,6 +198,15 @@ pub trait File: Send {
     /// A log pads its batches to it, so that each starts on it and no write
     /// touches a block that holds data written before (D401).
     fn direct_align(&self) -> usize {
+        1
+    }
+
+    /// The alignment, in bytes, of the memory a write past the page cache
+    /// is made from in place: a buffer given to
+    /// [`File::begin_write_sync_from`] whose bytes to write start on it is
+    /// written from where it is, and any other is first copied. 1 for a file
+    /// that never writes so, or copies every such write.
+    fn direct_mem_align(&self) -> usize {
         1
     }
 }

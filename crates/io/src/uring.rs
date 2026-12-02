@@ -219,8 +219,11 @@ fn write_direct_block(file: &fs::File, path: &Path) -> io::Result<()> {
 
 struct InFlight {
     buf: IoBuf,
+    /// Where in `buf` the bytes to write start: those before it are not
+    /// written.
+    from: usize,
     offset: u64,
-    /// Bytes of `buf` already written by earlier, short, writes.
+    /// Bytes of `buf[from..]` already written by earlier, short, writes.
     written: usize,
     /// Whether the completion of the write, and of the sync, of the pair
     /// submitted last has come, or never will.
@@ -231,12 +234,18 @@ struct InFlight {
     error: Option<io::Error>,
     /// The number of bytes the last write reported.
     last_write: usize,
-    /// A write past the page cache: one entry, its own sync, made from the
+    /// A write past the page cache: one entry, its own sync, made from
+    /// `buf` where it is on the alignment, otherwise from a copy in the
     /// staging memory.
     direct: bool,
 }
 
 impl InFlight {
+    /// What is to be written.
+    fn data(&self) -> &[u8] {
+        &self.buf[self.from..]
+    }
+
     /// Takes what the kernel reported of the write (`WRITE`) or of the sync
     /// (`SYNC`) of the pair submitted last.
     fn completed(&mut self, kind: u64, res: i32) {
@@ -547,7 +556,7 @@ impl UringFile {
                 "io_uring takes nothing more after a failed submission",
             ));
         }
-        let rest = &op.buf[op.written..];
+        let rest = &op.data()[op.written..];
         let len = rest.len().min(1 << 30) as u32;
         let fd = types::Fd(self.file.as_raw_fd());
         let write = opcode::Write::new(fd, rest.as_ptr(), len)
@@ -625,7 +634,7 @@ impl UringFile {
     fn submit_direct(&mut self) -> io::Result<()> {
         let (fd, align) = {
             let direct = self.direct().expect("a direct write has a direct file");
-            (direct.file.as_raw_fd(), direct.mem_align.max(4096))
+            (direct.file.as_raw_fd(), mem_align(direct))
         };
         let op = self
             .in_flight
@@ -635,21 +644,31 @@ impl UringFile {
         // the write is its own sync.
         op.write_done = true;
         op.sync_done = true;
-        let (offset, len) = (op.offset, op.buf.len());
+        let (offset, len) = (op.offset, op.data().len());
+        let in_place = op.data().as_ptr().addr().is_multiple_of(align);
         if self.spoiled {
             return Err(io::Error::other(
                 "io_uring takes nothing more after a failed submission",
             ));
         }
-        self.stage(len, align);
-        let (Some(staging), Some(op)) = (self.staging.as_mut(), self.in_flight.as_ref()) else {
-            unreachable!("staged, with an operation in flight");
+        // Written from where it is, where it is on the alignment, and
+        // otherwise from a copy in the staging memory. The memory of the
+        // buffer is not registered with the ring: it is the caller's, which
+        // may let it go between writes, and the kernel would go on writing
+        // from the pages it registered.
+        let ptr = if in_place {
+            op.data().as_ptr()
+        } else {
+            self.stage(len, align);
+            let (Some(staging), Some(op)) = (self.staging.as_mut(), self.in_flight.as_ref()) else {
+                unreachable!("staged, with an operation in flight");
+            };
+            staging.as_mut_slice()[..len].copy_from_slice(op.data());
+            self.counters.direct_staged.fetch_add(1, Relaxed);
+            staging.as_ptr()
         };
-        staging.as_mut_slice()[..len].copy_from_slice(&op.buf);
-        self.counters.direct_staged.fetch_add(1, Relaxed);
-        let ptr = staging.as_ptr();
         let len32 = len as u32;
-        let entry = match (self.fixed_buf, self.fixed_file) {
+        let entry = match (self.fixed_buf && !in_place, self.fixed_file) {
             (true, true) => opcode::WriteFixed::new(types::Fixed(0), ptr, len32, 0)
                 .offset(offset)
                 .rw_flags(DSYNC)
@@ -668,11 +687,13 @@ impl UringFile {
                 .build(),
         }
         .user_data(WRITE);
-        // SAFETY: the write reads the staging memory, which is neither
-        // changed nor let go of until its completion is collected (`stage`
-        // runs only with nothing in flight, and `abandon` leaks the memory
-        // if the kernel cannot be shown to be done with it), and the file it
-        // writes to, registered or not, stays open for as long as the ring.
+        // SAFETY: the write reads either the operation's buffer, a heap
+        // allocation owned by `self.in_flight`, or the staging memory, and
+        // neither is changed nor let go of until its completion is collected
+        // (`stage` runs only with nothing in flight, and `poll_write_sync`,
+        // `drop` and `abandon` leak the memory if the kernel cannot be shown
+        // to be done with it); the file it writes to, registered or not,
+        // stays open for as long as the ring.
         let queued = unsafe {
             let mut sq = self.ring().submission();
             sq.is_empty() && sq.push(&entry).is_ok()
@@ -810,13 +831,32 @@ impl File for UringFile {
     }
 
     fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+        self.begin_write_sync_from(offset, buf, 0, 0)
+    }
+
+    /// Writes `buf[from..]` from where it is if it goes past the page cache
+    /// and is on [`File::direct_mem_align`], and counts `pad` as padding.
+    fn begin_write_sync_from(
+        &mut self,
+        offset: u64,
+        buf: IoBuf,
+        from: usize,
+        pad: usize,
+    ) -> io::Result<()> {
         if self.in_flight.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        if from > buf.len() || pad > buf.len() - from {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a write that starts, or has its padding start, past the end of its buffer",
+            ));
+        }
         self.own_ring()?;
-        let direct = self.goes_direct(offset, buf.len());
+        let direct = self.goes_direct(offset, buf.len() - from);
         self.in_flight = Some(InFlight {
             buf,
+            from,
             offset,
             written: 0,
             write_done: false,
@@ -841,6 +881,9 @@ impl File for UringFile {
             &self.counters.paired_writes
         };
         way.fetch_add(1, Relaxed);
+        if pad > 0 {
+            self.counters.padding_bytes.fetch_add(pad as u64, Relaxed);
+        }
         Ok(())
     }
 
@@ -870,7 +913,7 @@ impl File for UringFile {
             let op = self.in_flight.take()?;
             let result = match op.error {
                 Some(e) => Err(e),
-                None if op.last_write == op.buf.len() => Ok(()),
+                None if op.last_write == op.data().len() => Ok(()),
                 // A direct write is made whole or not at all: one cut short
                 // is not finished, and the log stops (D404).
                 None => Err(io::Error::new(
@@ -884,7 +927,7 @@ impl File for UringFile {
             op.written += op.last_write;
             let stalled = op.last_write == 0;
             op.last_write = 0;
-            if op.written < op.buf.len() {
+            if op.written < op.data().len() {
                 // A short write: the linked sync was cancelled. Write the
                 // rest, with a new sync behind it.
                 if stalled {
@@ -924,6 +967,17 @@ impl File for UringFile {
     fn direct_align(&self) -> usize {
         self.direct().map_or(1, |direct| direct.align)
     }
+
+    fn direct_mem_align(&self) -> usize {
+        self.direct().map_or(1, mem_align)
+    }
+}
+
+/// What the memory a write past the page cache is made from is aligned to:
+/// what the file system asks, and at least a page, which keeps a write of a
+/// few blocks on as few pages as it can be.
+fn mem_align(direct: &Direct) -> usize {
+    direct.mem_align.max(4096)
 }
 
 /// The longest a wait in a ring without a bell lasts. Unparking the thread
@@ -1389,9 +1443,13 @@ mod tests {
         f.begin_write_sync(0, vec![1; align]).unwrap();
         wait_done(&mut f).unwrap();
         want.extend(vec![1; align]);
-        // More than the staging memory first made holds.
+        // More than the staging memory first made holds, from memory off
+        // the alignment, so that it is copied there.
         let big = (STAGING + align).next_multiple_of(align);
-        f.begin_write_sync(want.len() as u64, vec![2; big]).unwrap();
+        let mut off = vec![0; big + 1];
+        off[1..].fill(2);
+        f.begin_write_sync_from(want.len() as u64, off, 1, 0)
+            .unwrap();
         wait_done(&mut f).unwrap();
         want.extend(vec![2; big]);
         assert!(f.staging.as_ref().unwrap().len() >= big);
@@ -1419,6 +1477,69 @@ mod tests {
             .read_exact_at(&mut back, 0)
             .unwrap();
         assert!(back == want);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Waits for the write and sync in flight, for at most ten seconds, and
+    /// gives back the buffer with the result.
+    fn wait_back(f: &mut UringFile) -> (IoBuf, io::Result<()>) {
+        let start = Instant::now();
+        loop {
+            f.wait_write_sync(Duration::from_secs(10));
+            if let Some(done) = f.poll_write_sync() {
+                return done;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never done");
+        }
+    }
+
+    #[test]
+    fn a_direct_write_from_memory_on_the_alignment_is_made_from_where_it_is_and_any_other_from_a_copy()
+     {
+        let base = std::env::temp_dir();
+        let Some((dir, mut f)) = file_under(&base, "in-place", true) else {
+            return;
+        };
+        let Some(align) = f.direct().map(|d| d.align) else {
+            assert_ne!(reports_direct(&base), Some(true), "direct writes expected");
+            assert_eq!(f.direct_mem_align(), 1);
+            return;
+        };
+        let mem = f.direct_mem_align();
+        assert!(mem >= 4096 && mem.is_power_of_two(), "{mem}");
+        let mut want = Vec::new();
+        // On the alignment, one byte off it, and on it again; each buffer
+        // led by bytes that are not written.
+        for (round, off) in [(1u8, 0usize), (2, 1), (3, 0)] {
+            let mut buf: IoBuf = Vec::with_capacity(2 * align + 2 * mem);
+            let from = (mem - buf.as_ptr().addr() % mem) % mem + off;
+            buf.resize(from, 0xee);
+            buf.extend(vec![round; 2 * align]);
+            let (at, staged) = (buf.as_ptr(), f.counters.snapshot().direct_staged);
+            f.begin_write_sync_from(want.len() as u64, buf, from, align / 2)
+                .unwrap();
+            let (back, result) = wait_back(&mut f);
+            result.unwrap();
+            want.extend(vec![round; 2 * align]);
+            assert_eq!(back.as_ptr(), at, "the same buffer comes back");
+            assert_eq!(back.len(), from + 2 * align);
+            assert!(back[..from].iter().all(|&b| b == 0xee));
+            let copied = f.counters.snapshot().direct_staged - staged;
+            assert_eq!(copied, u64::from(off != 0), "round {round}");
+        }
+        assert_reads(&f, &want);
+        let stats = f.counters.snapshot();
+        assert_eq!((stats.direct_writes, stats.paired_writes), (3, 0));
+        assert_eq!(stats.padding_bytes, 3 * (align / 2) as u64);
+        // A start, or padding, past the end of the buffer is refused, and
+        // leaves nothing in flight.
+        for (from, pad) in [(5, 0), (2, 3)] {
+            let refused = f.begin_write_sync_from(0, vec![1; 4], from, pad);
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(f.poll_write_sync().is_none());
+        }
+        assert_eq!(f.counters.snapshot().direct_writes, 3);
+        drop(f);
         fs::remove_dir_all(dir).unwrap();
     }
 

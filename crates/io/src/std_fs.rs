@@ -151,6 +151,10 @@ pub struct StdStats {
     /// Of `direct_writes`, those made from a copy of the buffer, in memory
     /// of the file's own on the alignment such a write needs.
     pub direct_staged: u64,
+    /// Bytes of padding in the asynchronous writes through io_uring, as the
+    /// writers said: a log pads its batches to the alignment a write past
+    /// the page cache needs ([`File::direct_align`](crate::File::direct_align)).
+    pub padding_bytes: u64,
     /// Asynchronous writes through io_uring as a write with a sync after it.
     pub paired_writes: u64,
     /// Asynchronous writes made by a helper thread.
@@ -188,6 +192,7 @@ pub struct StdStats {
 pub(crate) struct Counters {
     pub(crate) direct_writes: AtomicU64,
     pub(crate) direct_staged: AtomicU64,
+    pub(crate) padding_bytes: AtomicU64,
     pub(crate) paired_writes: AtomicU64,
     pub(crate) thread_writes: AtomicU64,
     pub(crate) rings: [AtomicU64; 4],
@@ -205,6 +210,7 @@ impl Counters {
         StdStats {
             direct_writes: self.direct_writes.load(Relaxed),
             direct_staged: self.direct_staged.load(Relaxed),
+            padding_bytes: self.padding_bytes.load(Relaxed),
             paired_writes: self.paired_writes.load(Relaxed),
             thread_writes: self.thread_writes.load(Relaxed),
             rings: std::array::from_fn(|i| self.rings[i].load(Relaxed)),
