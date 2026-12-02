@@ -585,3 +585,36 @@ fn a_scope_longer_than_the_bound_is_refused_before_it_is_decided() {
     );
     assert_eq!(log.payloads()[2][0], 1, "a record of version 1");
 }
+
+#[test]
+fn the_longest_tenant_and_principal_a_token_carries_are_taken_as_a_scope_by_default() {
+    // A token carries a tenant and a principal of up to 255 bytes each. Their
+    // scope is the tenant's length in two bytes and the 510 bytes after it.
+    let tenant = [b't'; 255];
+    let principal = [b'p'; 255];
+    let log = MemLog::new();
+    let mut e = open(&log, None);
+    let longest = (&principal[..], &tenant[..]);
+    assert_eq!(deposit(&mut e, 1, longest, 5), vec![(1, accepted(1, 5))]);
+    assert_eq!(deposit(&mut e, 2, longest, 5), vec![(2, duplicate(1, 5))]);
+    // The record holds the whole scope of 512 bytes after the key.
+    let record = &log.payloads()[0];
+    assert_eq!(record[..2], [0x02, 0x01]);
+    assert_eq!(record[26..30], [0x80, 0x04, 0xff, 0x01]);
+    assert_eq!(record[30..285], tenant);
+    assert_eq!(record[285..540], principal);
+    // One byte more is refused, and nothing of it is recorded.
+    let principal = [b'p'; 256];
+    match &deposit(&mut e, 3, (&principal[..], &tenant[..]), 5)[..] {
+        [(3, Outcome::Refused(refusal))] => {
+            assert_eq!(
+                refusal.code,
+                zr_core::RefusalCode::BadMessage,
+                "{refusal:?}"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(log.payloads().len(), 1);
+    assert_eq!(e.state().balance(b"acct"), 5);
+}
