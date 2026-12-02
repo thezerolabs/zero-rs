@@ -181,26 +181,30 @@ impl<T> Sender<T> {
         self.queue.mask + 1
     }
 
-    /// Roughly how many values are waiting, for statistics only.
+    /// How many values are waiting, for statistics only.
     ///
-    /// It reads the receiver's position and then the producers', and
-    /// nothing orders the second read after the pop that wrote the first, so
-    /// while other threads push or pop it can report any number from 0 to
-    /// the capacity: the producers' position read may be older than the
-    /// receiver's, and then a queue that is empty, or nearly so, is
-    /// reported as full. It is exact only when no other thread pushes or
-    /// pops during the call. Do not use it to decide whether a push will
-    /// succeed or a pop will find a value: `push` and `pop` say that
-    /// themselves.
+    /// It is exact when the calling thread has seen every push and pop made
+    /// so far: it made them, or it joined the threads that did. Otherwise it
+    /// reads the receiver's position and then the producers', which is never
+    /// below the first, and counts the positions between them; values among
+    /// those may be taken between the two reads, so it may be more than wait
+    /// at any one moment. It is never more than the capacity. Do not use it
+    /// to decide whether a push will succeed or a pop will find a value:
+    /// `push` and `pop` say that themselves.
     pub fn len(&self) -> usize {
         let (head, tail) = self.positions();
-        // Never above the capacity, which is a `usize`.
+        // `head <= tail` (see `positions`), so the difference does not wrap;
+        // it is never above the capacity, which is a `usize`.
         tail.wrapping_sub(head).min(self.queue.mask as u64 + 1) as usize
     }
 
     /// The receiver's position and the producers', `(head, tail)`, read as
-    /// [`Sender::len`] reads them: the receiver's first. A model reads them
-    /// through this too.
+    /// [`Sender::len`] reads them; a model reads them through this too.
+    ///
+    /// The receiver's position is read first, with `Acquire`, against the
+    /// `Release` store of it in `Receiver::pop`. Every push of a position
+    /// below it then happened before the producers' position is read, so
+    /// that read is never below it.
     #[inline(always)]
     pub(crate) fn positions(&self) -> (u64, u64) {
         let head = self.queue.head.load(Ordering::Acquire);
@@ -214,7 +218,8 @@ impl<T> Sender<T> {
         self.queue.tail.load(Ordering::Relaxed) & CLOSED != 0
     }
 
-    /// Whether nothing is waiting, roughly.
+    /// Whether nothing is waiting, by the count of [`Sender::len`], and as
+    /// exact as that is.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -256,7 +261,10 @@ impl<T> Receiver<T> {
         slot.seq
             .store(self.head.wrapping_add(q.mask as u64 + 1), Ordering::Release);
         self.head = self.head.wrapping_add(1);
-        q.head.store(self.head, Ordering::Relaxed);
+        // `Release`, so that a sender that reads this position with
+        // `Acquire` reads a producers' position no older than it (see
+        // `Sender::positions`).
+        q.head.store(self.head, Ordering::Release);
         Some(value)
     }
 
@@ -307,9 +315,9 @@ impl<T> Receiver<T> {
 mod tests {
     use super::*;
 
-    // No test on one thread can show that `len` is off while other threads
-    // work, because it is only off when a pop lands between its two loads.
-    // This one stands in: it pins that `len` is exact when nothing else runs.
+    // `len` is exact when the calling thread has seen every push and pop, as
+    // here, where it made them all. What it reads while other threads push
+    // and pop no test on one thread can show; a model in `crate::model` does.
     #[test]
     fn len_is_exact_when_no_other_thread_is_at_work() {
         let (tx, mut rx) = channel::<u32>(4);
