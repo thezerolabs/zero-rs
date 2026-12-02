@@ -390,6 +390,9 @@ pub struct Call<T> {
     slot: Option<Arc<Slot<T>>>,
     /// Keeps the slot for a later call, once this one is over.
     keep: fn(Arc<Slot<T>>),
+    /// How long [`Call::wait`] looks for the result before it sleeps, on
+    /// top of its few looks (DX12009).
+    spin: Duration,
 }
 
 /// The panic of a call used after it gave its result.
@@ -403,7 +406,19 @@ impl<T> Call<T> {
         Call {
             slot: Some(slot),
             keep: keep::<T>,
+            spin: Duration::ZERO,
         }
+    }
+
+    /// Sets how long [`Call::wait`] keeps looking for the result before the
+    /// thread sleeps. The default is zero: it looks a few times, then sleeps
+    /// until the result's sender wakes it. A caller whose results come within
+    /// microseconds, on a processor it need not share, may spend the
+    /// processor's time looking instead of being woken. A result that comes
+    /// while the caller looks wakes nobody.
+    pub fn spin(mut self, time: Duration) -> Call<T> {
+        self.spin = time;
+        self
     }
 
     /// Whether the result has arrived.
@@ -413,8 +428,9 @@ impl<T> Call<T> {
 
     /// Blocks the calling thread until the result arrives.
     ///
-    /// It looks a few times first, then registers the thread with the slot
-    /// and parks until the value's sender wakes it.
+    /// It looks a few times first, and for as long as [`Call::spin`] said,
+    /// then registers the thread with the slot and parks until the value's
+    /// sender wakes it.
     pub fn wait(mut self) -> T {
         let slot = self.slot.take().expect(OVER);
         for _ in 0..SPINS {
@@ -422,6 +438,12 @@ impl<T> Call<T> {
                 break;
             }
             std::hint::spin_loop();
+        }
+        if !self.spin.is_zero() && !slot.is_ready() {
+            let start = Instant::now();
+            while !slot.is_ready() && start.elapsed() < self.spin {
+                std::hint::spin_loop();
+            }
         }
         slot.cell.wait();
         let value = slot.take();
@@ -873,6 +895,45 @@ mod tests {
         };
         assert_eq!(value, 4);
         filler.join().unwrap();
+    }
+
+    #[test]
+    fn a_wait_that_does_not_spin_sleeps_and_is_woken_once() {
+        let (tx, call) = pair::<u32>();
+        assert!(call.spin.is_zero(), "a call does not spin unless told to");
+        let filler = std::thread::spawn(move || {
+            // The caller sleeps on the slot long before this ends.
+            let start = Instant::now();
+            while !tx.slot.cell.has_waiter() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "the caller never slept"
+                );
+                std::thread::yield_now();
+            }
+            tx.fill(5);
+            wakes_here()
+        });
+        assert_eq!(call.wait(), 5);
+        assert_eq!(filler.join().unwrap(), 1, "it slept, and was woken");
+    }
+
+    #[test]
+    fn a_wait_that_spins_takes_a_value_that_comes_meanwhile_without_sleeping() {
+        let (tx, call) = pair::<u32>();
+        let slot = call.slot.as_ref().unwrap().clone();
+        let call = call.spin(Duration::from_secs(20));
+        let filler = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!tx.slot.cell.has_waiter(), "the caller is still looking");
+            tx.fill(6);
+            wakes_here()
+        });
+        let start = Instant::now();
+        assert_eq!(call.wait(), 6);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert_eq!(filler.join().unwrap(), 0, "nobody slept, so none was woken");
+        assert!(!slot.cell.has_waiter() && !slot.is_ready());
     }
 
     #[test]
