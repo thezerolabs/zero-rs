@@ -51,7 +51,18 @@ conf_run() {
 # conf_case <pass|fail|expected> <name> [<detail>]: records one case. An `expected` case is one that
 # is known to fail and why: it counts as neither passed nor failed, and the detail says why.
 conf_case() {
-  printf '%s|%s|%s\n' "$1" "$2" "${3:-}" >> "$conf_cases"
+  conf_cases_n "$1" 1 "$2" "${3:-}"
+}
+
+# conf_cases_n <pass|fail|expected> <count> <name> [<detail>]: records a count of cases of a tool
+# that gives only a total, under one name.
+conf_cases_n() {
+  printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "${4:-}" >> "$conf_cases"
+}
+
+# conf_count <pass|fail|expected>: how many cases of that kind were recorded.
+conf_count() {
+  awk -F '|' -v kind="$1" '$1 == kind { n += $2 } END { print n + 0 }' "$conf_cases"
 }
 
 # conf_write <result line> <tool> [<note>...]: the file of the protocol, from the cases so far.
@@ -69,8 +80,8 @@ conf_write() {
       echo "note: $note"
     done
     awk -F '|' '{
-      detail = $3; for (i = 4; i <= NF; i++) detail = detail "|" $i
-      printf "%s: %s%s\n", $1, $2, detail == "" ? "" : " (" detail ")"
+      detail = $4; for (i = 5; i <= NF; i++) detail = detail "|" $i
+      printf "%s: %s%s%s\n", $1, $3, ($2 == 1 ? "" : " [" $2 " cases]"), (detail == "" ? "" : " (" detail ")")
     }' "$conf_cases"
   } > "$conf_results/$conf_protocol.txt"
 }
@@ -87,13 +98,13 @@ conf_skip() {
 conf_end() {
   tool="$1"
   shift
-  passed="$(grep -c '^pass|' "$conf_cases" || true)"
-  failed="$(grep -c '^fail|' "$conf_cases" || true)"
+  passed="$(conf_count pass)"
+  failed="$(conf_count fail)"
   conf_write "passed $passed, failed $failed" "$tool" "$@"
   echo "conformance: $conf_protocol: passed $passed, failed $failed, tool $tool"
   awk -F '|' -v p="$conf_protocol" '$1 == "fail" {
-    detail = $3; for (i = 4; i <= NF; i++) detail = detail "|" $i
-    printf "conformance: %s: failed case: %s%s\n", p, $2, detail == "" ? "" : " (" detail ")"
+    detail = $4; for (i = 5; i <= NF; i++) detail = detail "|" $i
+    printf "conformance: %s: failed case: %s%s\n", p, $3, (detail == "" ? "" : " (" detail ")")
   }' "$conf_cases"
   [ "$failed" -eq 0 ] || exit 1
   exit 0

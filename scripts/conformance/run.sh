@@ -140,11 +140,11 @@ export CONFORMANCE_COMMIT
 
 status=0
 for p in "$@"; do
-  sh "$here/$p.sh" > "$work/$p.out" 2> "$work/$p.err"
+  sh "$here/$p.sh" > "$work/run-$p.stdout" 2> "$work/run-$p.stderr"
   code=$?
-  cat "$work/$p.out"
-  if [ "$code" -ne 0 ] && ! grep -q "^conformance: $p: passed" "$work/$p.out"; then
-    echo "conformance: $p: failed: its script exited with $code; the end of what it said: $(tail -n 5 "$work/$p.err" | tr '\n' ' ')"
+  cat "$work/run-$p.stdout"
+  if [ "$code" -ne 0 ] && ! grep -q "^conformance: $p: passed" "$work/run-$p.stdout"; then
+    echo "conformance: $p: failed: its script exited with $code; the end of what it said: $(tail -n 5 "$work/run-$p.stderr" | tr '\n' ' ')"
   fi
   [ "$code" -eq 0 ] || status=1
 done
