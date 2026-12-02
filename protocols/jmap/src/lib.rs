@@ -76,9 +76,9 @@
 //!   which sees the caller's principal, says which accounts it shows. Every
 //!   such query goes to one partition. The application must answer the
 //!   query, or return `CodecError::unsupported()` for a query name it does
-//!   not know: every caller the checks let through is then served the
-//!   Session made from [`JmapConfig`], which holds only the settings. One
-//!   that answers a name it does not know with another error has the
+//!   not know, in which case every caller the checks let through is served
+//!   the Session made from [`JmapConfig`], which holds only the settings.
+//!   One that answers a name it does not know with another error has the
 //!   Session refused with 400 until it does so, or until
 //!   [`JmapConfig::session_per_caller`] is turned off, which serves that
 //!   Session to anyone without asking. A check that refuses a caller as
@@ -95,10 +95,10 @@
 //!   `Core/echo` get none. A request without the field gets no keys, as
 //!   before. The keys are a hash of the id that anyone can compute, so a
 //!   client that knows another's id could make a key collide with one of
-//!   its keys; the id should be random.
-//!   Keys are not kept apart by caller either: when two callers on the same
-//!   accounts send the same id, the later one is given the earlier one's
-//!   answers, and its commands are taken as repeats and not carried out.
+//!   its keys; the id should be random. Keys are not kept apart by caller
+//!   either: when two callers on the same accounts send the same id, the
+//!   later one is given the earlier one's answers, and its commands are
+//!   taken as repeats and not carried out.
 //! * Of the limits in the Session object, the binding enforces
 //!   `maxSizeRequest`, `maxCallsInRequest` and `maxSizeUpload`. The others
 //!   are announced for the application and the server around it to keep.
