@@ -61,7 +61,8 @@ and whose CRC-32C is in bytes 60 to 64 in every format so far.
   format 2 still.
 - **Format 3** is what this version writes.
 - **Format 4** is the format of a replica's log in segments, in files
-  named `.rseg`. Nothing writes it yet.
+  named `.rseg`. The store that writes it is in this version; nothing
+  uses that store yet.
 
 This version reads segments of formats 1, 2 and 3, each by the rules of its
 format, and writes only format 3: the first append to a log whose last
