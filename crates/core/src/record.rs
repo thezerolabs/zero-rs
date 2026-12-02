@@ -85,7 +85,7 @@ fn get_var4(input: &[u8]) -> Option<u32> {
 pub struct RecordWriter<'a> {
     out: &'a mut Vec<u8>,
     count_at: usize,
-    facts: u32,
+    facts: usize,
 }
 
 impl<'a> RecordWriter<'a> {
@@ -129,31 +129,44 @@ impl<'a> RecordWriter<'a> {
     }
 
     /// Appends one fact, written by `fill`.
+    ///
+    /// A fact of 2^28 bytes or more has a length that its four bytes cannot
+    /// hold. It is written all the same, with a length that no reader takes,
+    /// so the record never reads back with a length cut short; such a record
+    /// is longer than any the engine stores, and the engine refuses it.
     pub fn fact(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
         // Reserve a fixed four-byte length, then patch it.
         let len_at = self.out.len();
         self.out.extend_from_slice(&[0x80, 0x80, 0x80, 0x00]);
         let start = self.out.len();
         fill(self.out);
-        let len = (self.out.len() - start) as u32;
+        let len = self.out.len() - start;
         patch_var4(&mut self.out[len_at..len_at + 4], len);
         self.facts += 1;
     }
 
-    /// Completes the record and returns the number of facts in it.
+    /// Completes the record and returns the number of facts in it, or
+    /// `u32::MAX` if there are more. A count of 2^28 or more is written, as a
+    /// fact length too large for its four bytes is, in a form no reader
+    /// takes.
     pub fn finish(self) -> u32 {
         patch_var4(&mut self.out[self.count_at..self.count_at + 4], self.facts);
-        self.facts
+        u32::try_from(self.facts).unwrap_or(u32::MAX)
     }
 }
 
-/// Writes `v` (below 2^28) as a four-byte LEB128 integer.
-fn patch_var4(slot: &mut [u8], v: u32) {
-    debug_assert!(v < (1 << 28));
+/// Writes `v` as a four-byte LEB128 integer, the one form of a `var4`. A
+/// value of 2^28 or more does not fit: its slot gets four bytes that all
+/// have the continuation bit, which no reader takes.
+fn patch_var4(slot: &mut [u8], v: usize) {
+    let Some(v) = u32::try_from(v).ok().filter(|v| *v < 1 << 28) else {
+        slot.copy_from_slice(&[0x80; 4]);
+        return;
+    };
     slot[0] = (v as u8) | 0x80;
     slot[1] = ((v >> 7) as u8) | 0x80;
     slot[2] = ((v >> 14) as u8) | 0x80;
-    slot[3] = ((v >> 21) as u8) & 0x7f;
+    slot[3] = (v >> 21) as u8;
 }
 
 /// A decoded view of one record payload. It borrows from the payload.
@@ -287,6 +300,21 @@ mod tests {
         }
         assert_eq!(get_var(&[0x80]), None);
         assert_eq!(get_var(&[]), None);
+    }
+
+    #[test]
+    fn a_length_or_count_too_large_for_four_bytes_is_written_in_a_form_no_reader_takes() {
+        for v in [1usize << 28, (1 << 28) + 1, u32::MAX as usize, usize::MAX] {
+            let mut slot = [0u8; 4];
+            patch_var4(&mut slot, v);
+            assert_eq!(slot, [0x80; 4], "{v}");
+            assert_eq!(get_var4(&slot), None, "{v}");
+        }
+        for v in [0u32, 1, 127, 128, (1 << 21) - 1, 1 << 21, (1 << 28) - 1] {
+            let mut slot = [0u8; 4];
+            patch_var4(&mut slot, v as usize);
+            assert_eq!(get_var4(&slot), Some(v));
+        }
     }
 
     #[test]
