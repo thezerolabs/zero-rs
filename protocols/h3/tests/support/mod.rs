@@ -3,15 +3,15 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bytes::Bytes;
 use zero_rs_h3::{H3Carrier, H3Config, frame, qpack, varint};
 use zr_core::{Nanos, Timestamp};
 use zr_gateway::testing::{MemConn, Recorder};
 use zr_gateway::{
-    Carrier, CloseReason, ConnEvent, Connection, Dispatch, Outbound, Read, Reply, StreamError,
-    StreamId, StreamKind,
+    Carrier, CloseReason, ConnEvent, ConnInfo, Connection, Dispatch, Outbound, Read, Reply,
+    StreamError, StreamId, StreamKind,
 };
 use zr_http::{HttpHandler, HttpOut, HttpRequest, HttpResponse};
 
@@ -521,6 +521,85 @@ pub struct Inbox {
     pub tail: Tail,
 }
 
+/// An allowance that the server's request streams share for what they
+/// write, as the streams of a QUIC connection share its flow control and
+/// its send window. A write takes no more than is left of it. When more is
+/// given, every stream that was turned away for want of it is told it may
+/// write, in the order they were turned away, and the first to write takes
+/// what it can.
+#[derive(Default)]
+pub struct Pool {
+    /// The bytes the request streams may still write between them.
+    pub room: usize,
+    /// The streams turned away for want of room, in order.
+    blocked: Vec<StreamId>,
+    /// `Writable` events owed to the carrier.
+    due: VecDeque<ConnEvent>,
+}
+
+/// The server end of a connection, with a [`Pool`] in front of its request
+/// streams.
+struct Pooled<'a> {
+    conn: &'a mut MemConn,
+    pool: &'a mut Pool,
+}
+
+impl Connection for Pooled<'_> {
+    fn info(&self) -> &ConnInfo {
+        self.conn.info()
+    }
+
+    fn is_multi_stream(&self) -> bool {
+        self.conn.is_multi_stream()
+    }
+
+    fn in_early_data(&self) -> bool {
+        self.conn.in_early_data()
+    }
+
+    fn poll_event(&mut self) -> Option<ConnEvent> {
+        self.pool.due.pop_front().or_else(|| self.conn.poll_event())
+    }
+
+    fn open(&mut self, kind: StreamKind) -> Result<StreamId, StreamError> {
+        self.conn.open(kind)
+    }
+
+    fn read(&mut self, stream: StreamId, buf: &mut [u8]) -> Result<Read, StreamError> {
+        self.conn.read(stream, buf)
+    }
+
+    fn write(&mut self, stream: StreamId, data: &[u8]) -> Result<usize, StreamError> {
+        // The carrier's own one-way streams are left out of it.
+        if stream.0 & 3 != 0 {
+            return self.conn.write(stream, data);
+        }
+        let allowed = data.len().min(self.pool.room);
+        let n = self.conn.write(stream, &data[..allowed])?;
+        self.pool.room -= n;
+        if n < data.len() && n == allowed && !self.pool.blocked.contains(&stream) {
+            self.pool.blocked.push(stream);
+        }
+        Ok(n)
+    }
+
+    fn finish(&mut self, stream: StreamId) -> Result<(), StreamError> {
+        self.conn.finish(stream)
+    }
+
+    fn reset(&mut self, stream: StreamId, code: u64) {
+        self.conn.reset(stream, code);
+    }
+
+    fn stop(&mut self, stream: StreamId, code: u64) {
+        self.conn.stop(stream, code);
+    }
+
+    fn close(&mut self, code: u64, reason: &[u8]) {
+        self.conn.close(code, reason);
+    }
+}
+
 /// A carrier with the scripted handler on the server end of an in-memory
 /// connection, and the client end to talk to it.
 pub struct Harness {
@@ -540,6 +619,8 @@ pub struct Harness {
     pub inbox: BTreeMap<u64, Inbox>,
     /// The client's control stream, once opened.
     pub control: Option<StreamId>,
+    /// The allowance the request streams share, if they share one.
+    pub pool: Option<Pool>,
 }
 
 impl Harness {
@@ -580,14 +661,25 @@ impl Harness {
             seen: Vec::new(),
             inbox: BTreeMap::new(),
             control: None,
+            pool: None,
         }
     }
 
     /// Drives the carrier, and checks that it never asks to be driven again
     /// at a time that has already come.
     pub fn drive(&mut self) {
-        self.carrier
-            .drive(&mut self.server, &mut self.gateway, self.now);
+        match &mut self.pool {
+            Some(pool) => {
+                let mut conn = Pooled {
+                    conn: &mut self.server,
+                    pool,
+                };
+                self.carrier.drive(&mut conn, &mut self.gateway, self.now);
+            }
+            None => self
+                .carrier
+                .drive(&mut self.server, &mut self.gateway, self.now),
+        }
         if let Some(at) = self.carrier.next_timeout() {
             assert!(
                 at > self.now,
@@ -610,8 +702,59 @@ impl Harness {
             request: 1,
             reply: Reply::Signalled,
         };
-        self.carrier
-            .deliver(&mut self.server, &mut self.gateway, out, self.now);
+        match &mut self.pool {
+            Some(pool) => {
+                let mut conn = Pooled {
+                    conn: &mut self.server,
+                    pool,
+                };
+                self.carrier
+                    .deliver(&mut conn, &mut self.gateway, out, self.now);
+            }
+            None => self
+                .carrier
+                .deliver(&mut self.server, &mut self.gateway, out, self.now),
+        }
+    }
+
+    /// From now on the request streams share an allowance for what they
+    /// write, of `room` bytes to start with.
+    pub fn pool(&mut self, room: usize) {
+        self.pool = Some(Pool {
+            room,
+            ..Pool::default()
+        });
+    }
+
+    /// Gives the request streams `bytes` more of the allowance they share,
+    /// tells the streams that were turned away for want of it, and drives
+    /// the carrier.
+    pub fn grant(&mut self, bytes: usize) {
+        let pool = self.pool.as_mut().expect("the streams share an allowance");
+        pool.room += bytes;
+        for stream in pool.blocked.drain(..) {
+            pool.due.push_back(ConnEvent::Writable { stream });
+        }
+        self.drive();
+    }
+
+    /// Reads at most `n` bytes of a stream for the client, without driving
+    /// the carrier. Returns how many it read.
+    pub fn take(&mut self, stream: StreamId, n: usize) -> usize {
+        let mut buf = vec![0u8; n];
+        let mut got = 0;
+        while got < n {
+            match self.client.read(stream, &mut buf[got..]) {
+                Ok(Read::Data(k)) if k > 0 => got += k,
+                _ => break,
+            }
+        }
+        self.inbox
+            .entry(stream.0)
+            .or_default()
+            .bytes
+            .extend_from_slice(&buf[..got]);
+        got
     }
 
     /// Opens a one-way stream from the client and announces its type.
