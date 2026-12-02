@@ -110,6 +110,63 @@ fn a_changed_last_line_is_reported_and_not_cut_off_as_a_torn_end() {
 }
 
 #[test]
+fn a_last_line_that_lost_only_its_line_feed_is_kept_and_its_line_feed_put_back() {
+    let records = run(0, 1..=3);
+    // The line feed gone, or turned into another byte, zero among them.
+    let ends: [Option<u8>; 6] = [
+        None,
+        Some(b' '),
+        Some(b'x'),
+        Some(b'}'),
+        Some(0),
+        Some(0xFF),
+    ];
+    for (case, end) in ends.iter().enumerate() {
+        let dir = dir(&format!("line-feed-{case}"));
+        let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+        deliver(&mut sink, &records).unwrap();
+        drop(sink);
+        let first = dir.join("facts-000001.jsonl");
+        let whole = fs::read(&first).unwrap();
+        let mut changed = whole.clone();
+        assert_eq!(changed.pop(), Some(b'\n'));
+        changed.extend(end);
+        fs::write(&first, &changed).unwrap();
+
+        let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+        assert_eq!(sink.position(0).unwrap(), Lsn(3), "case {case}");
+        assert_eq!(fs::read(&first).unwrap(), whole, "case {case}");
+        // The next record goes after the line kept, on a line of its own.
+        deliver(&mut sink, &run(0, 3..=4)).unwrap();
+        assert_eq!(sink.repeats(), 1, "case {case}");
+        drop(sink);
+        assert_eq!(
+            common::read_sink(&dir, "facts"),
+            run(0, 1..=4),
+            "case {case}"
+        );
+        // Opened again, it finds nothing to put right.
+        let before = fs::read(&first).unwrap();
+        let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+        assert_eq!(sink.position(0).unwrap(), Lsn(4), "case {case}");
+        assert_eq!(fs::read(&first).unwrap(), before, "case {case}");
+    }
+
+    // A line of a file written before lines carried checksums cannot be
+    // checked: without its line feed it is a torn end, and cut off.
+    let dir = dir("line-feed-before");
+    fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("facts-000001.jsonl");
+    let header = common::header_before_checksums(&BTreeMap::new());
+    let kept = format!("{header}{}", common::lines_before_checksums(&run(0, 1..=2)));
+    let old = format!("{header}{}", common::lines_before_checksums(&records));
+    fs::write(&first, &old.as_bytes()[..old.len() - 1]).unwrap();
+    let mut sink = JsonlSink::open(JsonlConfig::new(&dir)).unwrap();
+    assert_eq!(sink.position(0).unwrap(), Lsn(2));
+    assert_eq!(fs::read_to_string(&first).unwrap(), kept);
+}
+
+#[test]
 fn files_written_before_checksums_are_read_and_the_sink_goes_on_in_a_new_file() {
     let dir = dir("before");
     fs::create_dir_all(&dir).unwrap();
