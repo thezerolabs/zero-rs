@@ -1,9 +1,9 @@
 # The cases of the Autobahn test suite that are expected to fail against the echo endpoint of the sample
-# server, one on each line: `<case>|<reason>`. websocket.sh passes this file to autobahn_report.py, which
+# server, one on each line: `<case>|<close code>|<reason>`. websocket.sh passes this file to autobahn_report.py, which
 # counts such a case that fails as expected; one on this list that passes, one off it that fails, and one
 # on it that the run was to include and that is not in the report, fail the run, by name.
 #
-# THIS LIST WAS WRITTEN FROM THE CODE OF THE CARRIER (protocols/web/src/ws.rs and handler.rs) AND FROM
+# THE TOOL HAS NEVER BEEN RUN AGAINST THIS LIST. THIS LIST WAS WRITTEN FROM THE CODE OF THE CARRIER (protocols/web/src/ws.rs and handler.rs) AND FROM
 # MEMORY OF THE SUITE'S CASE DESCRIPTIONS, WITHOUT THE TOOL: wstest is not installed where this was
 # written. The case numbers, the sizes and which codes group 7.9 sends are not checked. Correct it on
 # the first real run (`CONFORMANCE_REQUIRE=websocket`): remove what passes, add what fails for a reason
@@ -18,44 +18,51 @@
 #   - Group 7.9: the close codes 1012 (service restart), 1013 (try again later) and 1014 (bad gateway) are
 #     accepted by ws.rs, which follows the IANA registry; the suite sends them as codes that may not
 #     appear in a Close frame and expects 1002. Which of the cases of 7.9 these are is from memory.
+# The close code in the middle field is the code the server's own Close frame must carry (the suite's
+# remoteCloseCode); a listed case that fails with another code fails the run, so a real defect in
+# fragmentation or in chopped frames cannot hide behind a listed case.
+#
+# DOUBT: 9.5.x and 9.6.x may send 1 MiB, not 4 MiB, in chops; ws.rs:371 lets a message of exactly the
+# limit through (the test is `>`), so those cases may pass and then fail the run as listed-but-passing.
+# 7.9.6 to 7.9.8 may not be the cases that send 1012 to 1014, or may not send them at all.
 # Groups 12 and 13 (permessage-deflate) are not in the default list: neither /ws nor the echo endpoint
 # negotiates an extension.
-9.1.4|a text a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.1.5|a text a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.1.6|a text a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.2.4|a binary a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.2.5|a binary a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.2.6|a binary a message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
-9.3.1|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.2|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.3|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.4|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.5|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.6|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.7|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.8|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.3.9|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.1|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.2|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.3|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.4|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.5|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.6|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.7|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.8|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.4.9|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
-9.5.1|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.5.2|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.5.3|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.5.4|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.5.5|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.5.6|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.1|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.2|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.3|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.4|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.5|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-9.6.6|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
-7.9.6|a Close with code 1012, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close
-7.9.7|a Close with code 1013, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close
-7.9.8|a Close with code 1014, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close
+9.1.4|1009|a text message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.1.5|1009|a text message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.1.6|1009|a text message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.2.4|1009|a binary message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.2.5|1009|a binary message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.2.6|1009|a binary message of more than 1 MiB, which the server closes with 1009 (WebLimits::max_ws_message is 1 MiB)
+9.3.1|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.2|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.3|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.4|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.5|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.6|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.7|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.8|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.3.9|1009|a text message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.1|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.2|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.3|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.4|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.5|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.6|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.7|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.8|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.4.9|1009|a binary message of 4 MiB in fragments, which the server closes with 1009 once the fragments add up to more than 1 MiB
+9.5.1|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.5.2|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.5.3|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.5.4|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.5.5|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.5.6|1009|a text message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.1|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.2|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.3|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.4|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.5|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+9.6.6|1009|a binary message of 4 MiB sent in chops, which the server closes with 1009 once it is more than 1 MiB
+7.9.6|1012|a Close with code 1012, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close
+7.9.7|1013|a Close with code 1013, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close
+7.9.8|1014|a Close with code 1014, which the suite sends as an invalid code and expects the connection to be failed for (1002); the server accepts 1012 to 1014 (ws.rs is_valid_close_code) and echoes the Close

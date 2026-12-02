@@ -40,6 +40,8 @@ check "Autobahn pattern that matches no case" autobahn-pattern.expected $py "$he
 check "Autobahn index with no case" autobahn-empty.expected $py "$here/autobahn_report.py" "$s/autobahn-empty.json"
 check "Autobahn index with a list of expected failures" autobahn-expected.expected \
   $py "$here/autobahn_report.py" "$s/autobahn-index.json" "*" "$s/autobahn-list.txt"
+check "Autobahn expected failure with another close code" autobahn-wrongcode.expected \
+  $py "$here/autobahn_report.py" "$s/autobahn-index.json" "*" "$s/autobahn-list-wrongcode.txt"
 # A report in which nothing passed (h2spec-nopass.junit.xml: its one case is the expected failure) goes
 # through the reader and then conf_end, which must fail it by the name "no case passed".
 work="$(mktemp -d)"
