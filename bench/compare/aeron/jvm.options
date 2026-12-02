@@ -1,0 +1,4 @@
+# What Aeron and Agrona need of a JDK 17 or later, added to ../common/jvm.options, for the writer and
+# every process of the system: the module Aeron reaches into for its UDP channels, as its
+# documentation lists it as remembered (see "Not checked here" in README.md).
+--add-opens=java.base/sun.nio.ch=ALL-UNNAMED

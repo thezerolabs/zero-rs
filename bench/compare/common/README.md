@@ -63,8 +63,9 @@ media driver, cluster members) starts them for the run, and stops them
 however the run ends: TERM, then KILL after 60 s. A run in which one of
 them ended before the writer did fails. Where the machine has cores set
 aside for the test, a variable of the driver's (`COMPARE_REDPANDA_CPUS`,
-`COMPARE_TIGERBEETLE_CPUS`, `COMPARE_AERON_CPUS`) names a core for each of
-those processes, apart from the writer's (the runner's `COMPARE_CPUS`).
+`COMPARE_TIGERBEETLE_CPUS`, `COMPARE_AERON_CPUS`) names a core, or a list
+of cores as `taskset` takes it, for each of those processes, apart from
+the writer's (the runner's `COMPARE_CPUS`).
 
 A JDK is found from `COMPARE_JAVA_HOME`, else `JAVA_HOME`, else the `PATH`.
 The drivers are compiled with `javac --release 17` and no build tool, from

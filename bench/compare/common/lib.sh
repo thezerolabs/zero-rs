@@ -136,19 +136,26 @@ java_writer() {
   "$JAVA" $opts $gc -cp "$classes:$path" "$main" "$@"
 }
 
-# java_daemon <log> <folder> <class path> <main class> <argument>...: starts a JVM of the system
-# (a media driver, an archive, a cluster member) in the background, with the options java_writer
-# gives, its output in <log>, and adds its process id to `daemons`. Call it in the driver's own
-# shell, not in $(...), or the process is not the driver's to stop.
+# java_daemon <log> <cores> <folder> <class path> <main class> <argument>...: starts a JVM of the
+# system (a media driver, an archive, a cluster member) in the background, with the options
+# java_writer gives, under `taskset -c <cores>` unless <cores> is empty, its output in <log>, and
+# adds its process id to `daemons`. Call it in the driver's own shell, not in $(...), or the process
+# is not the driver's to stop.
 java_daemon() {
   log="$1"
-  classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$2"
-  path="$3"
-  main="$4"
-  shift 4
+  cores="$2"
+  classes="${COMPARE_CLASSES:?COMPARE_CLASSES is not set}/$3"
+  path="$4"
+  main="$5"
+  shift 5
   opts="$(options_of "$common/jvm.options") $(options_of "$here/jvm.options")"
-  # shellcheck disable=SC2086
-  "$JAVA" $opts -cp "$classes:$path" "$main" "$@" > "$log" 2>&1 < /dev/null &
+  if [ -n "$cores" ]; then
+    # shellcheck disable=SC2086
+    taskset -c "$cores" "$JAVA" $opts -cp "$classes:$path" "$main" "$@" > "$log" 2>&1 < /dev/null &
+  else
+    # shellcheck disable=SC2086
+    "$JAVA" $opts -cp "$classes:$path" "$main" "$@" > "$log" 2>&1 < /dev/null &
+  fi
   daemons="$daemons $!"
 }
 
@@ -157,16 +164,17 @@ java_daemon() {
 # driver ends. The runner stops whatever is left after that, but a driver does not leave it to it.
 daemons=""
 
-# cpu_of <variable> <i>: the i-th core, counted from 0, of those the variable names (separated by
-# spaces); empty when it names none. Where the machine has cores set aside for the test, a driver
-# that starts processes of its own takes their cores from such a variable, apart from the writer's
-# (the runner's COMPARE_CPUS), and starts process i under `taskset -c <core>`.
+# cpu_of <variable> <i>: the i-th word, counted from 0, of the variable (words separated by spaces),
+# each a core or a list of cores as taskset takes it (`3`, `4-6`, `7,9`); empty when it has none.
+# Where the machine has cores set aside for the test, a driver that starts processes of its own
+# takes their cores from such a variable, apart from the writer's (the runner's COMPARE_CPUS), and
+# starts process i under `taskset -c <word i>`.
 cpu_of() {
   eval "list=\${$1:-}"
   echo "$list" | tr ' ' '\n' | grep . | sed -n "$(($2 + 1))p"
 }
 
-# cpus_enough <variable> <count>: whether the variable, when it is set, names a core for each of the
+# cpus_enough <variable> <count>: whether the variable, when it is set, has a word for each of the
 # count processes, and taskset is there to pin them. Says what is wrong and returns 1 if not.
 cpus_enough() {
   eval "list=\${$1:-}"
@@ -174,7 +182,7 @@ cpus_enough() {
     return 0
   fi
   if [ -z "$(cpu_of "$1" $(($2 - 1)))" ]; then
-    echo "$1 names fewer cores than the $2 processes of this level"
+    echo "$1 gives cores to fewer than the $2 processes of this level"
     return 1
   fi
   if ! command -v taskset > /dev/null 2>&1; then
