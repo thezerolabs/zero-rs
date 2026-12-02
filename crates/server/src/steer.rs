@@ -105,20 +105,24 @@ impl Steer {
     }
 
     /// Passes a datagram to edge `to`, and wakes it unless it was woken
-    /// already. The datagram is dropped when too many wait for that edge,
-    /// or it has stopped.
+    /// already. The datagram is dropped, and counted, when too many wait
+    /// for that edge, it has stopped, or it is longer than any endpoint
+    /// lets its peers send.
     pub(crate) fn pass(&self, to: usize, arrival: Arrival, data: &[u8]) {
-        let Some(door) = self.doors.get(to) else {
+        let door = self.doors.get(to).filter(|_| data.len() <= LONGEST);
+        let Some(door) = door else {
+            self.dropped.set(self.dropped.get() + 1);
             return;
         };
-        if data.len() > LONGEST {
-            return;
-        }
         let passed = Passed {
             arrival,
             data: data.to_vec(),
         };
-        if door.queue.try_send(passed).is_ok() && !door.knocked.swap(true, Ordering::SeqCst) {
+        if door.queue.try_send(passed).is_err() {
+            self.dropped.set(self.dropped.get() + 1);
+            return;
+        }
+        if !door.knocked.swap(true, Ordering::SeqCst) {
             let _ = door.waker.wake();
         }
     }
