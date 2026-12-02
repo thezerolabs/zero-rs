@@ -1086,7 +1086,6 @@ fn a_cluster_refuses_every_frame_of_the_view_that_cannot_be_raised_and_writes_it
 /// a sender outside the group, or the replica itself. None moves, nothing
 /// is counted against a peer, and every rule holds.
 fn frames_from_outside_the_group(seed: u64, replicas: u16) {
-    let n = replicas as usize;
     let (mut world, p, views) = calm_with_views(seed, replicas);
     let about = world.config().replica(0);
     for (to, &view) in views.iter().enumerate() {
