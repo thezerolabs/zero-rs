@@ -656,16 +656,13 @@ impl<B: Backend> Gateway<B> {
         self.refuse_checked_size(&message)?;
 
         if let Some(after) = message.after {
-            let owner = self.backend.partition_of(&message.key);
-            if after.partition != owner {
+            // Refused as the partition refuses a position it has not
+            // reached, naming neither partition: the key may have been
+            // rewritten for a tenant, and its partition is no business of
+            // the client's.
+            if after.partition != self.backend.partition_of(&message.key) {
                 self.stats.bookkeeping += 1;
-                return Err(Refusal::new(
-                    RefusalCode::BadMessage,
-                    format!(
-                        "the position is in partition {}, but the key belongs to partition {owner}",
-                        after.partition
-                    ),
-                ));
+                return Err(Refusal::no_such_position());
             }
         }
 

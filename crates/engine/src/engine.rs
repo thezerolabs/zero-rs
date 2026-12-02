@@ -1027,13 +1027,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if after.is_some_and(|lsn| lsn > self.assigned) {
-            return self.refuse(
-                token,
-                Refusal::new(
-                    RefusalCode::BadMessage,
-                    "the position asked for has not been reached",
-                ),
-            );
+            // As the gateway refuses a position of another partition.
+            return self.refuse(token, Refusal::no_such_position());
         }
         let ctx = QueryCtx {
             partition: self.cfg.partition,
@@ -1118,13 +1113,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse(token, refusal);
         }
         if after > self.assigned {
-            return self.refuse(
-                token,
-                Refusal::new(
-                    RefusalCode::BadMessage,
-                    "the position asked for has not been reached",
-                ),
-            );
+            // As the gateway refuses a position of another partition.
+            return self.refuse(token, Refusal::no_such_position());
         }
         if after == self.assigned {
             return self.subscribe(token, key);

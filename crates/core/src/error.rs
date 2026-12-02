@@ -127,6 +127,16 @@ impl Refusal {
             leader,
         }
     }
+
+    /// The refusal of a read after a position the key has not got: one of
+    /// another partition than the key's, or one the key's partition has not
+    /// reached. Both are refused alike, `BadMessage` with the same text, so
+    /// that the refusal names no partition and no position: a client of one
+    /// tenant learns nothing from it of where another tenant's keys are
+    /// kept or how far a partition it shares with them has gone.
+    pub fn no_such_position() -> Refusal {
+        Refusal::new(RefusalCode::BadMessage, "the key has no such position")
+    }
 }
 
 impl fmt::Display for Refusal {
