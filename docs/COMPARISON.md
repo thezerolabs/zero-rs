@@ -121,6 +121,14 @@ includes the client's hop to the system and back: over TCP or UDP on the
 loopback interface, or for Aeron over shared memory through a media driver
 to another process. Rows of different transport are not like for like.
 
+At `none`, zero-rs has two rows. The first keeps its log in memory and
+writes nothing to a disk, as Aeron and the Disruptor do at `none`. The
+second, "zero-rs, log on disk" (the run `zero-rs-dir`, `storage=dir` on its
+line), keeps its log in the run's data folder with relaxed durability: it
+acknowledges before the disk and writes and flushes the log after, as
+Chronicle Queue and Redpanda write to a disk at `none` without waiting for
+it. Set it beside those two.
+
 How each system waits for work, which shows in its tails:
 
 - every writer, zero-rs's too, never sleeps: between messages it spins;
@@ -142,6 +150,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -159,6 +168,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -176,6 +186,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -193,6 +204,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -210,6 +222,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -227,6 +240,7 @@ How each system waits for work, which shows in its tails:
 | System | Level | Transport | Nodes | Cores | p50 | p99 | p99.9 | p99.99 | max | missed | length |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | zero-rs | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
+| zero-rs, log on disk | `none` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `disk` | `inproc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | zero-rs | `quorum` | `inproc`, nodes over `tcp` | 3 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
 | Aeron, IPC | `none` | `ipc` | 1 | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run | not yet run |
@@ -250,6 +264,7 @@ each is to be opened and checked before any figure is published.
 | System | Level | The acknowledgement |
 |---|---|---|
 | zero-rs | `none` | The command was decided and its record is in the log, which is kept in memory. Nothing is written to a disk. |
+| zero-rs, log on disk | `none` | The command was decided and its record handed to the log on disk, with relaxed durability: the acknowledgement does not wait for the write or the flush, which follow (`--sync full`). |
 | zero-rs | `disk` | The record is in the log on disk, with strict durability and `--sync full`, and a flush that covers it has returned. |
 | zero-rs | `quorum` | The primary of a group of three has decided the command, and a majority of the three nodes have its record on disk, each with a flush that has returned. |
 | Aeron, IPC and UDP | `none` | The subscriber in another process has taken the message from its subscription, in the stream's order, and run the decide step, and its reply has come back on a second stream. Aeron writes nothing to a disk. |
@@ -276,6 +291,7 @@ of `quorum` here is not a measure of a network.
 
 | System | Level or run | Why |
 |---|---|---|
+| zero-rs, log on disk | `disk`, `quorum` | zero-rs keeps its log on disk at those levels already, with a flush before each acknowledgement: those are the rows of zero-rs. |
 | Aeron, IPC and UDP | `disk`, `quorum` | Aeron itself keeps nothing on a disk. `disk` is Aeron Archive, recording the IPC stream on the node that has it; `quorum` is Aeron Cluster. |
 | Aeron Archive | `none`, `quorum` | `none` is Aeron without the archive; `quorum` is Aeron Cluster. Archive over UDP is not run: a local recording of a UDP stream is made from the publisher's own buffers, so its figures would be those of IPC. |
 | Aeron Cluster | `none`, `disk` | A cluster has three members and a log on each; one member is not a cluster. |

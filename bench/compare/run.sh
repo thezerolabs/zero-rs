@@ -16,7 +16,10 @@
 #
 #   zero-rs          `zr-bench compare` (bench/src), built here in release with --offline and
 #                    --locked; or COMPARE_ZR_BENCH, a zr-bench built already
-#   aeron-ipc        aeron/: a publication over shared memory, and Aeron Archive for `disk`
+#   zero-rs-dir      the same zr-bench, at `none` only, with its log on disk (--dir): acknowledged
+#                    before the disk, the log written and flushed after (relaxed durability), to
+#                    set beside the systems whose `none` writes to a disk
+#   aeron-ipc       aeron/: a publication over shared memory, and Aeron Archive for `disk`
 #   aeron-udp        aeron/: a publication over UDP on the loopback interface
 #   aeron-cluster    aeron/: Aeron Cluster of three members, for `quorum`
 #   chronicle-queue  chronicle-queue/
@@ -48,9 +51,10 @@
 # user running it with the run's data folder or logs folder in its command line (a broker or a media
 # driver names only files of the logs folder): TERM, then KILL ten seconds later. It checks with
 # pgrep that nothing is left. A command of one's own that names either folder while a run is under
-# way, such as a `tail` of a log, is stopped with the run. The three nodes of `quorum` all run on this one machine. The runner chooses free ports on
-# the loopback interface for them and gives them to the driver, and the output says which; zero-rs
-# runs its three nodes in its one process, on ports it takes itself.
+# way, such as a `tail` of a log, is stopped with the run. The three nodes of `quorum` all run on
+# this one machine. The runner chooses free ports on the loopback interface for them and gives them
+# to the driver, and the output says which; zero-rs runs its three nodes in its one process, on
+# ports it takes itself.
 #
 # The logs of a system's own processes (a broker, a media driver, a replica) go to DIR/<run>.logs,
 # which is removed when the run passed and kept when it failed.
@@ -81,7 +85,7 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
-NAMES="zero-rs aeron-ipc aeron-udp aeron-cluster chronicle-queue redpanda tigerbeetle disruptor"
+NAMES="zero-rs zero-rs-dir aeron-ipc aeron-udp aeron-cluster chronicle-queue redpanda tigerbeetle disruptor"
 
 die() {
   echo "compare: $*" >&2
@@ -99,17 +103,19 @@ number() {
 # dir_of <system>: the folder of its driver, beside this script; none for zero-rs.
 dir_of() {
   case "$1" in
-    zero-rs) echo "" ;;
+    zero-rs | zero-rs-dir) echo "" ;;
     aeron-*) echo aeron ;;
     *) echo "$1" ;;
   esac
 }
 
 # system_of <run name>: the `system=` its line gives: the three of Aeron all say `aeron`, and are
-# told apart by `transport` and `level`.
+# told apart by `transport` and `level`; both of zero-rs's say `zero-rs`, and are told apart by
+# `storage`.
 system_of() {
   case "$1" in
     aeron-*) echo aeron ;;
+    zero-rs-dir) echo zero-rs ;;
     *) echo "$1" ;;
   esac
 }
@@ -398,7 +404,9 @@ check_line() {
 
 zrbench=""
 zrbench_ok=no
-# prepare_zero_rs: builds zr-bench in release, or takes COMPARE_ZR_BENCH.
+zrbench_tried=no
+# prepare_zero_rs: builds zr-bench in release, or takes COMPARE_ZR_BENCH. It is called once, for
+# whichever of zero-rs and zero-rs-dir comes first.
 prepare_zero_rs() {
   if [ -n "${COMPARE_ZR_BENCH:-}" ]; then
     zrbench="$COMPARE_ZR_BENCH"
@@ -434,7 +442,7 @@ run_one() {
   run="$name-$level-$payload-$rate-$seconds"
   file="$out/$run.txt"
   dir="$data/$run"
-  if [ "$name" = zero-rs ] && [ "$zrbench_ok" = no ]; then
+  if { [ "$name" = zero-rs ] || [ "$name" = zero-rs-dir ]; } && [ "$zrbench_ok" = no ]; then
     : > "$file"
     fail "$run" "zr-bench is not built"
     return
@@ -449,16 +457,18 @@ run_one() {
   ports=""
   logs=""
   data_said="$dir"
-  if [ "$name" = zero-rs ]; then
+  if [ "$name" = zero-rs ] || [ "$name" = zero-rs-dir ]; then
     nodes_said="1, in the zr-bench process"
-    if [ "$level" = none ]; then
+    if [ "$name" = zero-rs-dir ]; then
+      data_said="$dir: the log on disk, each message acknowledged before it reaches the disk and written and flushed after (relaxed durability)"
+    elif [ "$level" = none ]; then
       data_said="none: the log is kept in memory"
     fi
     if [ "$level" = quorum ]; then
       nodes_said="3, all on this one machine, in the one zr-bench process, talking over TCP on the loopback interface on ports zr-bench takes from the system (zr-bench compare has no option to be given them, so the runner chooses none)"
     fi
     set -- "$zrbench" compare --level "$level" --payload "$payload" --rate "$rate" --seconds "$seconds" --warmup "$warmup" --grace "$grace"
-    if [ "$level" != none ]; then
+    if [ "$level" != none ] || [ "$name" = zero-rs-dir ]; then
       set -- "$@" --dir "$dir"
     fi
   else
@@ -551,12 +561,15 @@ else
 fi
 for name in $chosen; do
   d="$(dir_of "$name")"
-  if [ "$name" = zero-rs ]; then
+  if [ "$name" = zero-rs ] || [ "$name" = zero-rs-dir ]; then
     version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)"
     if [ "$list" = yes ]; then
-      echo "compare: zero-rs: zr-bench $version from this checkout, built in release first"
-    elif prepare_zero_rs; then
-      zrbench_ok=yes
+      echo "compare: $name: zr-bench $version from this checkout, built in release first"
+    elif [ "$zrbench_tried" = no ]; then
+      zrbench_tried=yes
+      if prepare_zero_rs; then
+        zrbench_ok=yes
+      fi
     fi
   else
     if [ ! -f "$here/$d/driver.sh" ]; then
@@ -589,7 +602,11 @@ for name in $chosen; do
   for level in $levels; do
     for payload in $payloads; do
       why=""
-      if [ "$name" != zero-rs ]; then
+      if [ "$name" = zero-rs-dir ]; then
+        if [ "$level" != none ]; then
+          why="zero-rs keeps its log on disk at $level already, with a flush before each acknowledgement: those are the runs of zero-rs"
+        fi
+      elif [ "$name" != zero-rs ]; then
         if ! why="$(sh "$here/$d/driver.sh" can "$name" "$level" "$payload" 2>&1)"; then
           [ -n "$why" ] || why="its driver says it cannot, and not why"
         else
