@@ -3,7 +3,8 @@
 Two scripts hold everything that is checked:
 
 - `scripts/gate.sh`: what every commit has to pass. The lock files, the format, the lints, the
-  tests, the documentation build and the check of the fuzz workspace.
+  tests, the documentation build, the check of the fuzz workspace and the tests again under the
+  toolchain of the `rust-version`.
 - `scripts/nightly.sh`: the long checks. Miri, the models of the two queues under loom, every
   fuzz target for a fixed time on the corpus kept from earlier runs, the soak of one node, and
   the chaos runs of a replicated group.
@@ -25,9 +26,12 @@ starts it. Its head describes its variables and where the results go.
 
 To turn it on, on the server, as the user that builds:
 
-1. Install the toolchains the scripts need: the stable toolchain with rustfmt and clippy, and
-   for the long checks the pinned nightly with Miri and rust-src and cargo-fuzz (the heads of
-   `scripts/miri.sh` and `scripts/fuzz.sh` give the commands).
+1. Install the toolchains the scripts need: the stable toolchain with rustfmt and clippy; the
+   toolchain that is the `rust-version` of `Cargo.toml` (`1.100` means any release 1.100.x, and
+   the stable toolchain is that one while the two are the same), which the `msrv` step of the gate
+   looks for and never installs; and for the long checks the pinned nightly with Miri and
+   rust-src and cargo-fuzz (the heads of `scripts/miri.sh` and `scripts/fuzz.sh` give the
+   commands).
 2. Clone the repository into a directory that nothing else uses, for example `/srv/ci/zero-rs`.
    The clone's `origin` must be reachable without a password.
 3. Copy `build-server/crontab`, set `ZR_CI_REPO` and `ZR_CI_BRANCHES` in the copy, and set

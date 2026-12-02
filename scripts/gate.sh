@@ -8,6 +8,8 @@
 #   test    the tests of the whole workspace, with every feature
 #   doc     the documentation builds with no warning
 #   fuzz    scripts/fuzz.sh check: the fuzz workspace's lints and tests, and every seed run once
+#   msrv    the tests of the whole workspace, with every feature, under the toolchain that is the
+#           rust-version of Cargo.toml (see step_msrv below)
 #
 #   scripts/gate.sh [<step>...]
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
@@ -18,18 +20,20 @@
 # message included), and then the end of the log. The next run overwrites the log, so a failure
 # that comes now and then is known only from what the gate printed.
 #
-# Needs the stable toolchain with rustfmt and clippy, and nothing else. The script says nothing
+# Needs the stable toolchain with rustfmt and clippy. The msrv step also needs an installed
+# toolchain whose version is the rust-version of Cargo.toml; it never installs one, and fails,
+# naming the toolchains it found, when there is none. (ZR_MSRV replaces the version it reads, for
+# trying that failure.) The script says nothing
 # about the machine it runs on: what a runner has to declare, such as ZR_EXPECT_URING=1 where
 # io_uring must be there, is set where the runner is defined, under scripts/ci/.
 #
 # Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
 #   deny    cargo deny check, once there is a deny.toml
-#   msrv    a build and a test run with the rust-version of Cargo.toml
 #   api     the public API compared with the last release's
 set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
-steps="lock fmt clippy test doc fuzz"
+steps="lock fmt clippy test doc fuzz msrv"
 
 step_lock() {
   cargo metadata --locked --format-version 1 > /dev/null &&
@@ -55,6 +59,44 @@ step_doc() {
 
 step_fuzz() {
   scripts/fuzz.sh check
+}
+
+# step_msrv: the tests of the whole workspace under the toolchain that is the rust-version of
+# Cargo.toml. A version of two parts ("1.100") matches any installed 1.100.x release; one of three
+# parts matches only itself. The installed toolchains come from `rustup toolchain list`, each is
+# asked for its rustc --version, and a pre-release or nightly never matches. Only a toolchain found
+# this way is ever named, and RUSTUP_AUTO_INSTALL=0 keeps rustup from fetching anything. ZR_MSRV
+# replaces the version read from Cargo.toml, to try the case where no toolchain matches.
+step_msrv() {
+  want="${ZR_MSRV:-$(sed -n '/^\[workspace\.package\]/,/^\[/s/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)}"
+  if [ -z "$want" ]; then
+    echo "msrv: no rust-version in the [workspace.package] table of Cargo.toml" >&2
+    return 1
+  fi
+  if ! command -v rustup > /dev/null; then
+    echo "msrv: rustup is not installed, so the toolchains cannot be listed; wanted $want" >&2
+    return 1
+  fi
+  found=""
+  use=""
+  for tc in $(rustup toolchain list 2> /dev/null | awk '$1 != "no" { print $1 }'); do
+    have="$(RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$tc" rustc --version 2> /dev/null | awk '{ print $2 }')"
+    [ -n "$have" ] || continue
+    found="$found $tc (rustc $have)"
+    case "$have" in *-*) continue ;; esac
+    case "$want" in
+      *.*.*) [ "$have" = "$want" ] || continue ;;
+      *) case "$have" in "$want".*) ;; *) continue ;; esac ;;
+    esac
+    use="$tc"
+    break
+  done
+  if [ -z "$use" ]; then
+    echo "msrv: no installed toolchain is $want, the rust-version of Cargo.toml; the installed ones are:${found:- none}" >&2
+    return 1
+  fi
+  echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
+  RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
 }
 
 # counts <log>: the tests a log reports, summed over its test binaries, if it reports any.
