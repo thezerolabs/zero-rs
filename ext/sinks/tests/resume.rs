@@ -454,6 +454,7 @@ fn whatever_it_is_given_a_sink_can_start_again_from_what_it_wrote() {
             rec(3, u64::MAX, 9),
         ],
     ];
+    // It accepts gaps, as these batches skip ahead in their partitions.
     let mut sink = open_accepting_gaps(&dir, limit);
     let mut expected: Vec<Rec> = Vec::new();
     let mut positions: BTreeMap<PartitionId, u64> = BTreeMap::new();

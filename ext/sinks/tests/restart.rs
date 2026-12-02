@@ -26,7 +26,7 @@ fn first(dir: &Path) -> PathBuf {
 }
 
 /// The configuration of a sink that accepts gaps in the positions of a
-/// partition, as some of these tests deliver them.
+/// partition, as one of these tests delivers them.
 fn accepting_gaps(dir: &Path) -> JsonlConfig {
     JsonlConfig {
         accept_gaps: true,
@@ -157,17 +157,14 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
         },
         Rec {
             at: 10,
-            ..Rec::new(1, 5, b"c", &[b"y", b"z"])
+            ..Rec::new(1, 1, b"c", &[b"y", b"z"])
         },
         Rec {
             at: 11,
             ..Rec::new(2, 2, b"d", &[])
         },
     ];
-    let source = dir("truncation-source");
-    let mut sink = JsonlSink::open(accepting_gaps(&source)).unwrap();
-    deliver(&mut sink, &records).unwrap();
-    drop(sink);
+    let source = holding("truncation-source", &records);
     let bytes = fs::read(first(&source)).unwrap();
     assert_eq!(
         bytes,
@@ -183,7 +180,7 @@ fn every_truncation_of_a_file_opens_at_its_last_whole_line() {
     fs::create_dir_all(&dir).unwrap();
     for cut in 0..bytes.len() {
         fs::write(first(&dir), &bytes[..cut]).unwrap();
-        let opened = JsonlSink::open(accepting_gaps(&dir));
+        let opened = JsonlSink::open(JsonlConfig::new(&dir));
         if cut < ends[0] {
             // Without a whole header nothing can be read, and nothing is
             // changed.
@@ -443,31 +440,31 @@ fn several_partitions_share_one_sink() {
 #[test]
 fn a_batch_may_hold_records_of_several_partitions() {
     let dir = dir("mixed-batch");
-    let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
+    let mut sink = open(&dir);
     let batch = [
         Rec::plain(2, 1),
         Rec::plain(0, 1),
         Rec::plain(2, 2),
-        Rec::plain(1, 9),
+        Rec::plain(1, 1),
         Rec::plain(0, 2),
     ];
     deliver(&mut sink, &batch).unwrap();
-    assert_eq!(positions(&mut sink), [2, 9, 2, 0]);
+    assert_eq!(positions(&mut sink), [2, 1, 2, 0]);
     // Again, with one new record of each partition after the old ones.
     let more = [
         Rec::plain(2, 2),
         Rec::plain(2, 3),
         Rec::plain(0, 1),
-        Rec::plain(1, 10),
+        Rec::plain(1, 2),
         Rec::plain(0, 3),
     ];
     deliver(&mut sink, &more).unwrap();
     assert_eq!(sink.repeats(), 2);
-    assert_eq!(positions(&mut sink), [3, 10, 3, 0]);
+    assert_eq!(positions(&mut sink), [3, 2, 3, 0]);
     drop(sink);
     let written = [&batch[..], &more[1..2], &more[3..]].concat();
     assert_eq!(common::read_sink(&dir, "facts"), written);
-    assert_eq!(positions(&mut open(&dir)), [3, 10, 3, 0]);
+    assert_eq!(positions(&mut open(&dir)), [3, 2, 3, 0]);
 }
 
 #[test]
@@ -492,6 +489,7 @@ fn records_delivered_again_are_left_out() {
     // The same holds after a restart, when the sink knows its position
     // only from the file.
     drop(sink);
+    // It accepts gaps, as 12 below comes before 11 does.
     let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
     deliver(&mut sink, &run(0, 7..=10)).unwrap();
     assert_eq!(sink.repeats(), 2);

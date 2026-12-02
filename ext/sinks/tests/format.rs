@@ -101,6 +101,8 @@ fn a_record_is_one_line_with_its_five_fields_in_order() {
             ],
         },
     ];
+    // It accepts gaps, as the largest partition is first seen at the largest
+    // position.
     assert_eq!(
         written_by(accepting_gaps(&dir("one-line")), &records),
         concat!(
@@ -291,6 +293,7 @@ fn any_bytes(rng: &mut Rng) -> Vec<u8> {
 #[test]
 fn every_line_reads_back_as_what_was_delivered() {
     let dir = dir("round-trip");
+    // It accepts gaps, as the positions below go up in steps of 1 or 2.
     let mut sink = JsonlSink::open(accepting_gaps(&dir)).unwrap();
     let mut rng = Rng::new(0xF0_12_A7);
     let mut next = [1u64; 4];
