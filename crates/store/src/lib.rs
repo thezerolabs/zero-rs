@@ -11,6 +11,9 @@
 //! * [`BatchStore`](batches::BatchStore) keeps one replica's log of the
 //!   replicated cluster, a file per batch, and its superblock. See
 //!   [`batches`].
+//! * [`SegmentStore`](segments::SegmentStore) keeps the same log in
+//!   segments made ahead and written in place. Nothing uses it yet. See
+//!   [`segments`].
 //!
 //! The file-backed stores reach storage only through [`zr_io::Dir`] and
 //! [`zr_io::File`], so they run unchanged on a real disk and on the
@@ -30,6 +33,7 @@
 
 pub mod batches;
 pub mod mem;
+pub mod segments;
 pub mod snapshot;
 mod util;
 pub mod view;

@@ -1,0 +1,4023 @@
+//! The store that keeps one replica's log in segments, with its superblock:
+//! the work of [`BatchStore`](crate::batches::BatchStore) on files that are
+//! made ahead and written in place. Nothing uses it yet.
+//!
+//! The log is a row of files of one size, each named by a sequence number
+//! ([`segment_file`]) and laid out in units of one size, the larger of 4096
+//! bytes and what the device aligns to ([`Shape`]). The first unit of a
+//! segment is its header. After it lie frames, each a batch padded to whole
+//! units, and marks, each one unit that says how far the log reaches and
+//! holds copies of the headers of the frames before it. The bytes and the
+//! rule that reads them back at a start are in [`zr_wal::segments`]; this
+//! module is the store that writes them.
+//!
+//! Every operation is a list of steps, and each step is made durable before
+//! the next is issued (DX15227): one write and a sync of its file, a change
+//! of length and a sync, a removal and a sync of the directory.
+//! [`SegmentStore::begin`] issues the first step and each
+//! [`SegmentStore::step`] makes the one issued durable and issues the next,
+//! so a simulator can let a crash fall between any two. A start runs the
+//! steps its rule asks for through the same code. A write, a sync, a change
+//! of length or a removal that fails is never tried again: the store
+//! reports it and stops, and starting it again reads back what the files
+//! really hold.
+//!
+//! * An append is one write of a mark and the frame, then one write of the
+//!   mark that covers the frame, and is answered when that mark is durable.
+//!   A frame that does not fit the rest of its segment goes into the next,
+//!   after a mark that ends the segment. The file of the next segment is
+//!   prepared ahead, so that no file is made and no directory synced on the
+//!   way of an append that finds it ready.
+//! * A cut removes the files above it, highest first, shortens the segment
+//!   it falls in to where the first frame cut away starts, writes a mark
+//!   there, and makes the segment long again with zeros.
+//! * A release hides the batches up to a position and removes the segments
+//!   that hold nothing later, lowest first.
+//! * A repair writes one frame again in the units it was found in, and
+//!   nothing else: a write torn by a crash harms no other batch.
+//!
+//! No write but a repair, and a start's write of a segment header that was
+//! lost, goes over a unit that holds a frame or a mark: every other write
+//! lands on zeros that are durable.
+//!
+//! That a shortening, once synced, is whole and final, and that the bytes a
+//! lengthening adds read as zero, is assumed of the file system.
+//!
+//! A reader finds a batch through an index the store keeps in memory, for
+//! each segment its first position and the place of each frame, and never
+//! lists the directory ([`SegmentReader`], DX15024).
+
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use bytes::Bytes;
+use zr_cluster::{Boot, DiskDone, DiskOp, Found, OpenReader};
+use zr_core::{LogError, LogReader, Lsn};
+use zr_io::{Dir, File};
+use zr_wal::batch::{BatchHeader, batch_records, decode_batch_header};
+use zr_wal::segments::{
+    HeaderCopy, ItemKind, Layout, MIN_SEGMENT_UNITS, MIN_UNIT, Mark, ReplicaSegment, Step,
+    check_replica_frame, class_log, encode_replica_frame, frame_fits, replica_frame_batch,
+    scan_segment,
+};
+use zr_wal::{LogSecret, SUPERBLOCK_NAME, Superblock, SuperblockState};
+
+pub use crate::batches::{BootStats, Held, RECEIVED_SNAPSHOT, StoreStats};
+use crate::snapshot::HEADER as SNAPSHOT_HEADER;
+use crate::util::{parse_number, read_full, remove_if_present};
+use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
+
+/// The most units a segment may have: where a frame starts in its segment,
+/// and how long it is, are kept in 16 bits each of the index readers use
+/// (DX15024).
+pub const MAX_SEGMENT_UNITS: u32 = u16::MAX as u32;
+
+/// How many bytes of zeros one write of a zero-fill carries at most.
+const FILL: usize = 1 << 18;
+
+/// The name of the file of the segment with sequence number `seq`.
+pub fn segment_file(seq: u64) -> String {
+    format!("{seq:020}.rseg")
+}
+
+/// The sequence number of the segment whose file is `name`, if it is the
+/// file of a segment.
+pub fn segment_of(name: &str) -> Option<u64> {
+    parse_number(name.strip_suffix(".rseg")?)
+}
+
+/// What every segment of one replica's log shares, given by the caller
+/// when the store starts and the same at every start (DX15226): the size
+/// of a unit, how many units a segment has, the secret the log's frames and
+/// marks are sealed under, and the number of the cluster.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Shape {
+    layout: Layout,
+    segment_units: u32,
+    cluster_id: u64,
+}
+
+impl Shape {
+    /// The shape with units of `unit` bytes, a power of two from 4096 to
+    /// 65,536, and segments of `segment_units` units, from 6 to
+    /// [`MAX_SEGMENT_UNITS`]. `None` for any other size.
+    pub fn new(unit: u32, segment_units: u32, secret: LogSecret, cluster_id: u64) -> Option<Shape> {
+        let layout = Layout::new(unit, secret)?;
+        let fits = (MIN_SEGMENT_UNITS..=MAX_SEGMENT_UNITS).contains(&segment_units);
+        fits.then_some(Shape {
+            layout,
+            segment_units,
+            cluster_id,
+        })
+    }
+
+    /// The size of a unit for a device that aligns its writes to `align`
+    /// bytes: the larger of 4096 and that. It is fixed when the store is
+    /// made.
+    pub fn unit_for(align: usize) -> u32 {
+        u32::try_from(align).unwrap_or(u32::MAX).max(MIN_UNIT)
+    }
+
+    /// The size of a unit in bytes.
+    pub fn unit(self) -> usize {
+        self.layout.unit()
+    }
+
+    /// How many units a segment has.
+    pub fn segment_units(self) -> u32 {
+        self.segment_units
+    }
+
+    /// The size of a segment in bytes.
+    pub fn segment_bytes(self) -> u64 {
+        self.at(self.segment_units)
+    }
+
+    /// The offset in bytes of unit `unit` of a segment.
+    fn at(self, unit: u32) -> u64 {
+        u64::from(unit) * self.layout.unit() as u64
+    }
+}
+
+/// What only the store knows of its own work, for the report of a run
+/// (DX15235).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SegmentCounters {
+    /// Writes that carried frames.
+    pub frame_writes: u64,
+    /// Batches in those writes.
+    pub frames: u64,
+    /// Marks that rode at the head of a write of frames.
+    pub marks_at_head: u64,
+    /// Marks written without a frame: the one that covers a frame, the one
+    /// that ends a segment, those of a cut and those a start wrote.
+    pub marks_alone: u64,
+    /// Appends that found the file of the next segment not ready and
+    /// waited for it.
+    pub waited_for_segment: u64,
+    /// Files prepared for a next segment.
+    pub prepared: u64,
+    /// Preparations that failed and were tried once more.
+    pub retried: u64,
+    /// The durable writes appends waited for, all of them together: two
+    /// for a batch, and one more for each segment it ended.
+    pub append_syncs: u64,
+    /// The steps the start took before it reported: 0 when it found the
+    /// log as a store that ran whole leaves it.
+    pub start_steps: u64,
+}
+
+/// Where one batch lies in its segment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct Batch {
+    first: u64,
+    /// The unit its frame starts at.
+    at: u32,
+    /// The units its frame takes, or for a batch whose header is lost the
+    /// units it was found in; 0 if they are not known.
+    units: u32,
+    /// What its header says; `None` once it is lost.
+    header: Option<BatchHeader>,
+}
+
+/// One entry of a segment's index as a reader gets it.
+struct Slot {
+    first: u64,
+    at: u32,
+    units: u32,
+}
+
+/// The index of one segment that readers share (DX15233): the first
+/// position of each frame as a distance from the segment's, the unit it
+/// starts at and the units it takes, 8 bytes for each. The store adds an
+/// entry and then publishes the count; nothing in it is changed in place.
+struct SegIndex {
+    seq: u64,
+    first: u64,
+    slots: Box<[AtomicU64]>,
+    end: AtomicUsize,
+}
+
+impl SegIndex {
+    /// The index of segment `seq`, which starts at `first`, with `batches`
+    /// in it and room for `room` entries in all.
+    fn of(seq: u64, first: u64, batches: &[Batch], room: usize) -> Arc<SegIndex> {
+        let slots = (0..room.max(batches.len()))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let index = SegIndex {
+            seq,
+            first,
+            slots,
+            end: AtomicUsize::new(0),
+        };
+        for batch in batches {
+            index.push(batch);
+        }
+        Arc::new(index)
+    }
+
+    /// Adds the entry of `batch` after the others. Only the store calls
+    /// it. Returns `false` if no room is left.
+    fn push(&self, batch: &Batch) -> bool {
+        let end = self.end.load(Ordering::Relaxed);
+        let Some(slot) = self.slots.get(end) else {
+            return false;
+        };
+        let distance = u32::try_from(batch.first.saturating_sub(self.first)).unwrap_or(u32::MAX);
+        let entry = (u64::from(distance) << 32)
+            | (u64::from(batch.at & 0xffff) << 16)
+            | u64::from(batch.units & 0xffff);
+        slot.store(entry, Ordering::Relaxed);
+        self.end.store(end + 1, Ordering::Release);
+        true
+    }
+
+    /// The entry of the last frame that starts at `lsn` or before it.
+    fn find(&self, lsn: u64) -> Option<Slot> {
+        let distance = lsn.checked_sub(self.first)?;
+        let end = self.end.load(Ordering::Acquire).min(self.slots.len());
+        let slots = &self.slots[..end];
+        let after = slots.partition_point(|s| (s.load(Ordering::Relaxed) >> 32) <= distance);
+        let entry = slots.get(after.checked_sub(1)?)?.load(Ordering::Relaxed);
+        Some(Slot {
+            first: self.first + (entry >> 32),
+            at: ((entry >> 16) & 0xffff) as u32,
+            units: (entry & 0xffff) as u32,
+        })
+    }
+}
+
+/// What the store and its readers share.
+struct Shared {
+    dir: Arc<dyn Dir>,
+    layout: Layout,
+    /// The first position a reader may ask for: the one after the last
+    /// released.
+    start: AtomicU64,
+    /// The index of each segment, in order. The store takes the lock when
+    /// a segment is added, removed or given a new index; a reader when it
+    /// moves to another segment, or finds nothing where it looked.
+    segs: Mutex<Vec<Arc<SegIndex>>>,
+}
+
+impl Shared {
+    fn segs(&self) -> MutexGuard<'_, Vec<Arc<SegIndex>>> {
+        self.segs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One segment of the log, as the store knows it.
+struct Seg {
+    seq: u64,
+    /// The first position in it.
+    first: u64,
+    batches: Vec<Batch>,
+    index: Arc<SegIndex>,
+}
+
+/// The file prepared ahead for the next segment.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Spare {
+    /// None was asked for.
+    None,
+    /// It is being made.
+    Preparing { seq: u64, retried: bool },
+    /// It is there: a whole segment of zeros, durable with its name.
+    Ready(u64),
+    /// It could not be made.
+    Failed { seq: u64, retried: bool },
+}
+
+impl Spare {
+    /// The sequence number of the file, there or not.
+    fn seq(self) -> Option<u64> {
+        match self {
+            Spare::None => None,
+            Spare::Preparing { seq, .. } | Spare::Ready(seq) | Spare::Failed { seq, .. } => {
+                Some(seq)
+            }
+        }
+    }
+}
+
+/// One change to the files of the log. Each is made durable before the
+/// next is issued (DX15227).
+enum Io {
+    /// One write, then a sync of the file.
+    Write { seq: u64, at: u32, bytes: Vec<u8> },
+    /// A change of length, then a sync of the file. The file prepared
+    /// ahead (`spare`) may be missing.
+    SetLen { seq: u64, units: u32, spare: bool },
+    /// The file made a whole segment long and zeros written from unit
+    /// `from` to its end, then a sync (DX15021).
+    Fill { seq: u64, from: u32 },
+    /// A removal, then a sync of the directory.
+    Unlink { seq: u64, spare: bool },
+    /// The file of segment `seq`, prepared: waited for if it is being
+    /// made, asked for if it is not.
+    Prepare { seq: u64 },
+    /// Whatever is being prepared has come to an end, one way or the
+    /// other.
+    Quiet,
+}
+
+/// The files of the log and the steps taken on them.
+struct Disk {
+    dir: Arc<dyn Dir>,
+    shape: Shape,
+    /// The files open now: those of the operation under way, and the last
+    /// segment's.
+    files: BTreeMap<u64, Box<dyn File>>,
+    spare: Spare,
+    /// The preparation under way, while `spare` says there is one.
+    preparing: Option<Box<dyn zr_io::Pending>>,
+    counters: SegmentCounters,
+}
+
+impl Disk {
+    fn file(&mut self, seq: u64) -> io::Result<&mut Box<dyn File>> {
+        match self.files.entry(seq) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => Ok(e.insert(self.dir.open(&segment_file(seq))?)),
+        }
+    }
+
+    /// Starts making the file of segment `seq`.
+    fn prepare(&mut self, seq: u64, retried: bool) {
+        let handle = self
+            .dir
+            .begin_prepare(&segment_file(seq), self.shape.segment_bytes());
+        self.preparing = Some(handle);
+        self.spare = Spare::Preparing { seq, retried };
+    }
+
+    /// Makes the file of segment `seq` once more, after a preparation that
+    /// failed: what it left under the name goes first.
+    fn prepare_again(&mut self, seq: u64) -> io::Result<()> {
+        remove_if_present(&*self.dir, &segment_file(seq))?;
+        self.counters.retried += 1;
+        self.prepare(seq, true);
+        Ok(())
+    }
+
+    /// Looks whether the preparation under way has ended.
+    fn poll_spare(&mut self) {
+        let Spare::Preparing { seq, retried } = self.spare else {
+            return;
+        };
+        let result = match self.preparing.as_mut() {
+            Some(handle) => handle.poll(),
+            None => Some(Err(io::Error::other("the preparation was lost"))),
+        };
+        match result {
+            None => {}
+            Some(Ok(())) => {
+                self.preparing = None;
+                self.counters.prepared += 1;
+                self.spare = Spare::Ready(seq);
+            }
+            Some(Err(_)) => {
+                self.preparing = None;
+                self.spare = Spare::Failed { seq, retried };
+            }
+        }
+    }
+
+    /// Lets the preparation under way go on for a moment.
+    fn wait(&mut self) {
+        if let Some(handle) = self.preparing.as_mut() {
+            handle.wait(Duration::from_micros(100));
+        }
+    }
+
+    /// Issues `io`: its change reaches the cache.
+    fn issue(&mut self, io: &Io) -> io::Result<()> {
+        match io {
+            Io::Write { seq, at, bytes } => {
+                let offset = self.shape.at(*at);
+                self.file(*seq)?.write_at(offset, bytes)
+            }
+            Io::SetLen { seq, units, spare } => {
+                let len = self.shape.at(*units);
+                match self.file(*seq) {
+                    Ok(file) => file.set_len(len),
+                    Err(e) if *spare && e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
+            }
+            Io::Fill { seq, from } => {
+                let size = self.shape.segment_bytes();
+                let mut at = self.shape.at(*from);
+                let file = self.file(*seq)?;
+                file.set_len(size)?;
+                let zeros = vec![0u8; FILL.min(size.saturating_sub(at) as usize)];
+                while at < size {
+                    let n = zeros.len().min((size - at) as usize);
+                    file.write_at(at, &zeros[..n])?;
+                    at += n as u64;
+                }
+                Ok(())
+            }
+            Io::Unlink { seq, spare } => {
+                self.files.remove(seq);
+                let name = segment_file(*seq);
+                if *spare {
+                    self.spare = Spare::None;
+                    self.preparing = None;
+                    remove_if_present(&*self.dir, &name)
+                } else {
+                    self.dir.remove(&name)
+                }
+            }
+            Io::Prepare { seq } => {
+                self.poll_spare();
+                match self.spare {
+                    Spare::Ready(ready) if ready == *seq => Ok(()),
+                    Spare::Preparing { seq: making, .. } if making == *seq => {
+                        self.counters.waited_for_segment += 1;
+                        Ok(())
+                    }
+                    Spare::Failed {
+                        seq: failed,
+                        retried: false,
+                    } if failed == *seq => {
+                        self.counters.waited_for_segment += 1;
+                        self.prepare_again(*seq)
+                    }
+                    Spare::None => {
+                        self.counters.waited_for_segment += 1;
+                        self.prepare(*seq, false);
+                        Ok(())
+                    }
+                    _ => Err(io::Error::other(
+                        "the file prepared is not the next segment's, or could not be made",
+                    )),
+                }
+            }
+            Io::Quiet => Ok(()),
+        }
+    }
+
+    /// Makes `io`, which was issued, durable. Returns `false` if it is
+    /// waiting for a file that is still being prepared: nothing was done,
+    /// and it is to be called again.
+    fn settle(&mut self, io: &Io) -> io::Result<bool> {
+        match io {
+            Io::Write { seq, .. } | Io::Fill { seq, .. } => {
+                self.file(*seq)?.sync()?;
+                Ok(true)
+            }
+            Io::SetLen { seq, spare, .. } => match self.file(*seq) {
+                Ok(file) => file.sync().map(|()| true),
+                Err(e) if *spare && e.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(e),
+            },
+            Io::Unlink { .. } => {
+                self.dir.sync()?;
+                Ok(true)
+            }
+            Io::Prepare { seq } => {
+                self.poll_spare();
+                match self.spare {
+                    Spare::Ready(ready) if ready == *seq => Ok(true),
+                    Spare::Preparing { .. } => Ok(false),
+                    Spare::Failed {
+                        seq: failed,
+                        retried: false,
+                    } if failed == *seq => {
+                        // Once more, and no more than that.
+                        self.prepare_again(*seq)?;
+                        Ok(false)
+                    }
+                    _ => Err(io::Error::other(
+                        "the file of the next segment could not be prepared",
+                    )),
+                }
+            }
+            Io::Quiet => {
+                self.poll_spare();
+                Ok(!matches!(self.spare, Spare::Preparing { .. }))
+            }
+        }
+    }
+
+    /// Carries out `ios` in order, each durable before the next, as a
+    /// start does. `done` counts the steps made durable. With `stop`, it
+    /// returns `false` right after it issued the step of that number,
+    /// before it made it durable, for a test to let a crash fall there.
+    fn carry(&mut self, ios: &[Io], done: &mut u64, stop: Option<u64>) -> io::Result<bool> {
+        for io in ios {
+            self.issue(io)?;
+            if stop == Some(*done) {
+                return Ok(false);
+            }
+            while !self.settle(io)? {
+                self.wait();
+            }
+            *done += 1;
+        }
+        Ok(true)
+    }
+}
+
+/// What a list of steps changes in what the store knows, once the last of
+/// them is durable.
+enum After {
+    Nothing,
+    Append {
+        seq: u64,
+        /// Whether the batch is the first of a new segment.
+        fresh: bool,
+        batch: Batch,
+        /// Where the next write goes.
+        tail: u32,
+        /// The marks written without a frame.
+        alone: u64,
+        /// The durable writes the append waited for.
+        writes: u64,
+    },
+    Repair {
+        si: usize,
+        bi: usize,
+        header: BatchHeader,
+        units: u32,
+        /// What is left of a batch without a header that the frame did not
+        /// fill.
+        rest: Option<Batch>,
+        /// Whether the batch was the open end of the log.
+        closes: bool,
+        /// Whether the batch is the last of the log.
+        ends: bool,
+    },
+}
+
+enum Job {
+    Steps {
+        ios: Vec<Io>,
+        /// The step issued and not yet durable.
+        at: usize,
+        after: After,
+    },
+    Read {
+        first: u64,
+    },
+    Superblock(SuperblockState),
+    SnapRead {
+        lsn: u64,
+        offset: u64,
+        len: usize,
+    },
+    SnapWrite {
+        offset: u64,
+        bytes: Bytes,
+    },
+    SnapInstall {
+        lsn: u64,
+        len: u64,
+        /// Whether what was received is synced and checked.
+        checked: bool,
+    },
+    Failed,
+}
+
+/// An operation under way, from [`SegmentStore::begin`] to the
+/// [`SegmentStore::step`] that reports it done.
+pub struct Pending {
+    job: Job,
+    waiting: bool,
+}
+
+impl Pending {
+    /// Whether the last step did nothing because the file of the next
+    /// segment is still being prepared: whoever steps it may wait a moment
+    /// before the next step.
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+}
+
+fn log_io(e: LogError) -> io::Error {
+    match e {
+        LogError::Io(e) => e,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+/// The error for an operation the store cannot carry out as asked.
+fn refuse(why: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why.to_string())
+}
+
+/// The error for files a start does not take for this replica's log.
+fn unsound(why: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why.to_string())
+}
+
+/// The mark in unit `at` of segment `seq` that says the log reaches
+/// `through`, where its chain hash is `hash`, and that the next mark, if
+/// one follows, lies at unit `end`.
+fn mark(shape: Shape, seq: u64, at: u32, end: u32, through: u64, hash: u64, open: bool) -> Mark {
+    Mark {
+        through,
+        hash,
+        open,
+        seq,
+        at: shape.at(at),
+        end: shape.at(end),
+        copies: Vec::new(),
+    }
+}
+
+/// What a start gives: the store, what it found and what it did about it.
+type Started = (SegmentStore, Boot, BootStats);
+
+/// One replica's store, while the replica runs.
+pub struct SegmentStore {
+    disk: Disk,
+    shared: Arc<Shared>,
+    /// The directory of the replica's snapshots, if it keeps any.
+    snapshots: Option<Arc<dyn Dir>>,
+    /// The file of the snapshot last read for a peer, checked whole when
+    /// it was opened and kept open: a transfer then outlives the pruning
+    /// of its snapshot, since a file removed stays readable through a
+    /// handle opened before (D372).
+    sending: Option<(u64, Box<dyn File>)>,
+    superblock: Superblock,
+    stopped: bool,
+    stats: StoreStats,
+    held: Vec<Held>,
+    tracked: bool,
+    /// The segments that hold the log, in order.
+    segs: Vec<Seg>,
+    /// The last position released: a batch that starts at or below it is
+    /// hidden, whether its segment is still there or not.
+    base: u64,
+    /// The last position of the log, `None` while no segment holds
+    /// anything of it. When the log is open, the first position of its
+    /// last batch.
+    last: Option<u64>,
+    /// The chain hash at `last`, if it is known.
+    hash: Option<u64>,
+    /// Whether the last batch has lost its header and nothing says where
+    /// it ends: nothing can be appended until it is written again
+    /// (DX15214).
+    open: bool,
+    /// The unit of the last segment the next write goes to. `None` when
+    /// the next write starts a segment.
+    tail: Option<u32>,
+    /// A sequence number above every one this store has seen, for a
+    /// segment that follows none.
+    fresh_from: u64,
+}
+
+impl SegmentStore {
+    /// Formats the superblock of a new replica: view 0 of the cluster and
+    /// partition given, written once so that both copies are whole
+    /// (D310). `log` is the directory of its segments and `meta` that of
+    /// its superblock. No segment is made: the first append makes one.
+    pub fn format(
+        log: &dyn Dir,
+        meta: Arc<dyn Dir>,
+        cluster_id: u64,
+        partition: u32,
+    ) -> io::Result<()> {
+        let mut superblock = Superblock::open(meta).map_err(log_io)?;
+        let state = SuperblockState {
+            cluster_id,
+            partition,
+            ..SuperblockState::default()
+        };
+        superblock.write(&state).map_err(log_io)?;
+        log.sync()
+    }
+
+    /// Whether `meta` holds a superblock: whether a replica was ever
+    /// formatted there.
+    pub fn formatted(meta: &dyn Dir) -> io::Result<bool> {
+        meta.exists(SUPERBLOCK_NAME)
+    }
+
+    /// Opens the store as a replica starts, and says what it found.
+    ///
+    /// The directory is synced and listed once, and each file synced
+    /// before it is read: a replica that started after its process died,
+    /// with the machine still up, may find writes that were never synced,
+    /// and acts on them. The rule for the end of the log is applied
+    /// ([`zr_wal::segments::class_log`]) and what it asks for is done,
+    /// each step durable before the next. Then the segments that hold
+    /// nothing above the base of a superblock that can be trusted are
+    /// removed. Everything reported is durable when this returns, and the
+    /// batches reported are those above that base (DX15234).
+    ///
+    /// The body of a batch is read and checked only above the commit
+    /// point of a superblock that can be trusted: one damaged below it is
+    /// reported whole and found when it is read (DX15050).
+    ///
+    /// A start is refused, with nothing changed, by files that no crash
+    /// leaves behind, such as a gap in the sequence numbers, and by a
+    /// segment whose header names another log, another size of unit or of
+    /// segment, or another cluster.
+    pub fn boot(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        shape: Shape,
+    ) -> io::Result<(SegmentStore, Boot, BootStats)> {
+        match Self::start(log, meta, shape, None)? {
+            Some(started) => Ok(started),
+            None => Err(io::Error::other("the start stopped before it was done")),
+        }
+    }
+
+    /// A start that returns `None` right after it issued its step number
+    /// `stop`, before it made it durable.
+    fn start(
+        log: Arc<dyn Dir>,
+        meta: Arc<dyn Dir>,
+        shape: Shape,
+        stop: Option<u64>,
+    ) -> io::Result<Option<Started>> {
+        let mut stats = BootStats::default();
+        let superblock = match Superblock::open(meta.clone()) {
+            Ok(sb) => sb,
+            Err(LogError::Io(e)) => return Err(e),
+            Err(_) => {
+                // Neither copy is whole: nothing in it can be used, and a
+                // new one lets the replica write the view it recovers.
+                stats.remade += 1;
+                meta.remove(SUPERBLOCK_NAME)?;
+                meta.sync()?;
+                Superblock::open(meta.clone()).map_err(log_io)?
+            }
+        };
+        let trusted = !superblock.damaged_copy() && superblock.generation() > 0;
+        if !trusted {
+            stats.untrusted += 1;
+        }
+        let state = *superblock.state();
+        if trusted && state.cluster_id != shape.cluster_id {
+            return Err(unsound("the superblock is of another cluster"));
+        }
+        let base = if trusted { state.base.0 } else { 0 };
+        // A superblock that is recovering says only where the log starts.
+        let bodies_from = if !trusted {
+            0
+        } else if state.recovering {
+            base.saturating_add(1)
+        } else {
+            state.commit_lsn.0.max(base).saturating_add(1)
+        };
+        let layout = shape.layout;
+        let unit = shape.unit();
+        let n = shape.segment_units;
+
+        log.sync()?;
+        let mut seqs: Vec<u64> = log
+            .list()?
+            .iter()
+            .filter_map(|name| segment_of(name))
+            .collect();
+        seqs.sort_unstable();
+        let mut scans = Vec::with_capacity(seqs.len());
+        for &seq in &seqs {
+            let mut file = log.open(&segment_file(seq))?;
+            file.sync()?;
+            let len = file.len()?;
+            let read = |at: u64, buf: &mut [u8]| -> io::Result<()> {
+                if read_full(&*file, at, buf)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "a segment ended while it was read",
+                    ))
+                }
+            };
+            let scan = scan_segment(layout, seq, len, bodies_from, read)?;
+            match scan.header {
+                Some(h) if h.size != shape.segment_bytes() || h.cluster_id != shape.cluster_id => {
+                    return Err(unsound(
+                        "a segment is of another cluster, or of segments of another size",
+                    ));
+                }
+                None if !scan.blank && len >= unit as u64 => {
+                    let mut head = vec![0u8; unit];
+                    if read_full(&*file, 0, &mut head)? && ReplicaSegment::foreign(&head, layout) {
+                        return Err(unsound("a segment is of another log"));
+                    }
+                }
+                _ => {}
+            }
+            scans.push(scan);
+        }
+        let classed = class_log(layout, n, &scans).map_err(unsound)?;
+
+        let mut disk = Disk {
+            dir: log.clone(),
+            shape,
+            files: BTreeMap::new(),
+            spare: Spare::None,
+            preparing: None,
+            counters: SegmentCounters::default(),
+        };
+        // What the rule asks for, as steps.
+        let mut ios = Vec::new();
+        let mut gone = vec![false; scans.len()];
+        let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
+        for step in &classed.steps {
+            match step {
+                Step::Remove { seg } => {
+                    let seq = scans[*seg].seq;
+                    if scans[*seg].units > 0 {
+                        ios.push(Io::SetLen {
+                            seq,
+                            units: 0,
+                            spare: false,
+                        });
+                    }
+                    ios.push(Io::Unlink { seq, spare: false });
+                    gone[*seg] = true;
+                }
+                Step::Shorten { seg, units } => ios.push(Io::SetLen {
+                    seq: scans[*seg].seq,
+                    units: *units,
+                    spare: false,
+                }),
+                Step::Marks { seg, at, marks } => {
+                    let mut bytes = Vec::with_capacity(marks.len() * unit);
+                    for mark in marks {
+                        mark.encode(layout, &mut bytes);
+                    }
+                    stats.recorded += marks.len() as u64;
+                    disk.counters.marks_alone += marks.len() as u64;
+                    ios.push(Io::Write {
+                        seq: scans[*seg].seq,
+                        at: *at,
+                        bytes,
+                    });
+                }
+                Step::Fill { seg, from } => ios.push(Io::Fill {
+                    seq: scans[*seg].seq,
+                    from: *from,
+                }),
+                Step::Header {
+                    seg,
+                    first,
+                    prev_chain_hash,
+                } => {
+                    let seq = scans[*seg].seq;
+                    let mut bytes = Vec::with_capacity(unit);
+                    ReplicaSegment {
+                        seq,
+                        first: Lsn(*first),
+                        size: shape.segment_bytes(),
+                        cluster_id: shape.cluster_id,
+                        prev_chain_hash: *prev_chain_hash,
+                    }
+                    .encode(layout, &mut bytes);
+                    heads.insert(*seg, *first);
+                    ios.push(Io::Write { seq, at: 0, bytes });
+                }
+            }
+        }
+        let mut done = 0;
+        if !disk.carry(&ios, &mut done, stop)? {
+            return Ok(None);
+        }
+        disk.files.clear();
+
+        // The segments that are left, each with its batches.
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut next = 0;
+        let mut floor = 0;
+        for (i, scan) in scans.iter().enumerate() {
+            if gone[i] || classed.prepared == Some(i) {
+                continue;
+            }
+            let mut batches = Vec::new();
+            while let Some(kept) = classed.batches.get(next).filter(|kept| kept.seg == i) {
+                batches.push(Batch {
+                    first: kept.first,
+                    at: kept.at,
+                    units: kept.units,
+                    header: kept.header,
+                });
+                next += 1;
+            }
+            let said = scan
+                .header
+                .map(|h| h.first.0)
+                .or_else(|| heads.get(&i).copied());
+            let first = match (said, batches.first()) {
+                (Some(said), Some(batch)) => said.min(batch.first),
+                (Some(said), None) => said,
+                (None, Some(batch)) => batch.first,
+                (None, None) => floor,
+            };
+            let far = |b: &Batch| {
+                b.first.saturating_sub(first) > u64::from(u32::MAX)
+                    || b.at > MAX_SEGMENT_UNITS
+                    || b.units > MAX_SEGMENT_UNITS
+            };
+            if batches.iter().any(far) {
+                return Err(unsound(
+                    "a batch lies too far from the start of its segment",
+                ));
+            }
+            floor = batches.last().map_or(first, |b| b.first);
+            let index = SegIndex::of(scan.seq, first, &batches, batches.len());
+            segs.push(Seg {
+                seq: scan.seq,
+                first,
+                batches,
+                index,
+            });
+        }
+        if next != classed.batches.len() {
+            return Err(unsound("a batch lies in a file the log does not keep"));
+        }
+        // The last segment takes the appends: its index has room for them.
+        if let Some(seg) = segs.last_mut() {
+            seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n as usize);
+        }
+        let last_live = segs.last().map(|seg| seg.seq);
+        let tail = classed
+            .tail
+            .filter(|(seg, _)| Some(scans[*seg].seq) == last_live)
+            .map(|(_, at)| at);
+        let (last, hash, open) = match last_live {
+            Some(_) => (classed.last, classed.hash, classed.open),
+            None => (None, None, false),
+        };
+        if let Some(seq) = classed.prepared.map(|i| scans[i].seq) {
+            disk.spare = Spare::Ready(seq);
+        }
+        let shared = Arc::new(Shared {
+            dir: log,
+            layout,
+            start: AtomicU64::new(1),
+            segs: Mutex::new(Vec::new()),
+        });
+        let mut store = SegmentStore {
+            disk,
+            shared,
+            snapshots: None,
+            sending: None,
+            superblock,
+            stopped: false,
+            stats: StoreStats::default(),
+            held: Vec::new(),
+            tracked: false,
+            segs,
+            base: 0,
+            last,
+            hash,
+            open,
+            tail,
+            fresh_from: seqs.last().map_or(1, |seq| seq.saturating_add(1)),
+        };
+        store.publish();
+
+        // What a release left behind when a crash cut it short.
+        let (ios, _, leftovers) = store.release(base);
+        stats.leftovers = leftovers;
+        if !store.disk.carry(&ios, &mut done, stop)? {
+            return Ok(None);
+        }
+        store.disk.files.clear();
+        store.disk.counters.start_steps = done;
+
+        let kept: BTreeSet<(usize, u32)> = classed.batches.iter().map(|b| (b.seg, b.at)).collect();
+        for (i, scan) in scans.iter().enumerate() {
+            let dropped = |item: &&zr_wal::segments::Item| {
+                matches!(item.kind, ItemKind::Frame { .. }) && !kept.contains(&(i, item.at))
+            };
+            stats.dropped += scan.items.iter().filter(dropped).count() as u64;
+        }
+        let mut batches = Vec::new();
+        for kept in classed.batches.iter().filter(|kept| kept.first > base) {
+            if !kept.intact {
+                stats.faulty += 1;
+            } else if let Some(h) = kept.header {
+                store.held.push(Held::Durable {
+                    first: kept.first,
+                    hash: h.hash(),
+                });
+            }
+            batches.push(Found {
+                first: kept.first,
+                header: kept.header,
+                intact: kept.intact,
+            });
+        }
+        let boot = Boot {
+            superblock: trusted.then_some(state),
+            batches,
+        };
+        Ok(Some((store, boot, stats)))
+    }
+
+    /// Keeps the replica's snapshots in `dir`, where its standby saves
+    /// them, so that the store can read them for peers and install one
+    /// received from a peer. A snapshot left half received by a crash is
+    /// removed. Without it the store has no snapshot to read and refuses
+    /// one received.
+    pub fn keep_snapshots(&mut self, dir: Arc<dyn Dir>) -> io::Result<()> {
+        if dir.exists(RECEIVED_SNAPSHOT)? {
+            dir.remove(RECEIVED_SNAPSHOT)?;
+            dir.sync()?;
+        }
+        self.snapshots = Some(dir);
+        Ok(())
+    }
+
+    /// Starts an operation: its first step reaches the cache. A store that
+    /// has stopped fails it at its first step, and so does an operation
+    /// the store cannot carry out as asked.
+    pub fn begin(&mut self, op: DiskOp) -> Pending {
+        if !self.tracked {
+            self.held.clear();
+        }
+        let job = if self.stopped {
+            Job::Failed
+        } else {
+            self.job(op).unwrap_or(Job::Failed)
+        };
+        Pending {
+            job,
+            waiting: false,
+        }
+    }
+
+    /// Takes the next step of `pending`: makes the step issued durable and
+    /// issues the one after it. Returns its report once the last is
+    /// durable. After a report of [`DiskDone::Failed`] the store has
+    /// stopped.
+    pub fn step(&mut self, pending: &mut Pending) -> Option<DiskDone> {
+        pending.waiting = false;
+        let done = if self.stopped {
+            DiskDone::Failed
+        } else {
+            match self.advance(pending) {
+                Ok(None) => return None,
+                Ok(Some(done)) => done,
+                Err(_) => DiskDone::Failed,
+            }
+        };
+        if done == DiskDone::Failed {
+            // Nothing of it is tried again.
+            pending.job = Job::Failed;
+            if !self.stopped {
+                self.stats.failed += 1;
+                self.stopped = true;
+            }
+        }
+        Some(done)
+    }
+
+    /// Carries out `op` from start to end.
+    pub fn run(&mut self, op: DiskOp) -> DiskDone {
+        let mut pending = self.begin(op);
+        loop {
+            if let Some(done) = self.step(&mut pending) {
+                return done;
+            }
+            if pending.waiting {
+                self.disk.wait();
+            }
+        }
+    }
+
+    /// Whether the store has stopped after a failure.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// What the store has done.
+    pub fn stats(&self) -> &StoreStats {
+        &self.stats
+    }
+
+    /// What only this kind of store counts.
+    pub fn counters(&self) -> &SegmentCounters {
+        &self.disk.counters
+    }
+
+    /// Keeps every change in which batches the store holds durable, from
+    /// its start, until [`SegmentStore::take_held`] takes them. Without it
+    /// the store keeps only those of the operation under way, so that a
+    /// store nobody asks holds nothing that grows.
+    pub fn track_held(&mut self) {
+        self.tracked = true;
+    }
+
+    /// The changes in which batches it holds durable since this was last
+    /// called.
+    pub fn take_held(&mut self) -> Vec<Held> {
+        std::mem::take(&mut self.held)
+    }
+
+    /// A reader of the log this store keeps.
+    pub fn reader(&self) -> SegmentReader {
+        SegmentReader {
+            shared: self.shared.clone(),
+            cur: None,
+            seen: None,
+            frame: Vec::new(),
+        }
+    }
+
+    /// Opens readers of the log this store keeps.
+    pub fn opener(&self) -> OpenReader {
+        let shared = self.shared.clone();
+        Arc::new(move || {
+            let reader = SegmentReader {
+                shared: shared.clone(),
+                cur: None,
+                seen: None,
+                frame: Vec::new(),
+            };
+            Ok(Box::new(reader) as Box<dyn LogReader>)
+        })
+    }
+
+    /// Gives readers the list of segments as it is now.
+    fn publish(&self) {
+        let list = self.segs.iter().map(|seg| seg.index.clone()).collect();
+        *self.shared.segs() = list;
+    }
+
+    /// The sequence number of the segment the next one to be made gets.
+    fn next_seq(&self) -> u64 {
+        match (self.segs.last(), self.disk.spare.seq()) {
+            (Some(seg), _) => seg.seq.saturating_add(1),
+            (None, Some(seq)) => seq,
+            (None, None) => self.fresh_from,
+        }
+    }
+
+    /// The batch that starts at `first`, if the store holds it and has not
+    /// released it: its segment and its place among that segment's
+    /// batches.
+    fn find(&self, first: u64) -> Option<(usize, usize)> {
+        if first <= self.base {
+            return None;
+        }
+        let mut si = self.segs.partition_point(|seg| seg.first <= first);
+        while si > 0 {
+            si -= 1;
+            match self.segs[si]
+                .batches
+                .binary_search_by_key(&first, |b| b.first)
+            {
+                Ok(bi) => return Some((si, bi)),
+                // Every batch in it starts later: it is in a segment
+                // before, if anywhere.
+                Err(0) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    fn job(&mut self, op: DiskOp) -> io::Result<Job> {
+        let (ios, after) = match op {
+            DiskOp::Append { first, frame } => self.plan_append(first, &frame)?,
+            DiskOp::Replace { first, frame } => self.plan_repair(first, &frame)?,
+            DiskOp::Truncate { after } => {
+                self.held.push(Held::Above { after });
+                (self.plan_cut(after), After::Nothing)
+            }
+            DiskOp::Release { upto } => {
+                self.held.push(Held::Below { upto });
+                let (ios, hidden, _) = self.release(upto);
+                self.stats.released += hidden;
+                (ios, After::Nothing)
+            }
+            DiskOp::Read { first } => return Ok(Job::Read { first }),
+            DiskOp::Superblock(state) => return Ok(Job::Superblock(state)),
+            DiskOp::SnapRead { lsn, offset, len } => {
+                return Ok(Job::SnapRead { lsn, offset, len });
+            }
+            DiskOp::SnapWrite { offset, bytes } => return Ok(Job::SnapWrite { offset, bytes }),
+            DiskOp::SnapInstall { lsn, len } => {
+                return Ok(Job::SnapInstall {
+                    lsn,
+                    len,
+                    checked: false,
+                });
+            }
+        };
+        if let Some(first) = ios.first() {
+            self.disk.issue(first)?;
+        }
+        Ok(Job::Steps { ios, at: 0, after })
+    }
+
+    /// An append (DX15228): the mark that ends the segment if the frame
+    /// does not fit the rest of it; the file of the next segment, waited
+    /// for if it is not ready; one write of the mark at its head and the
+    /// frame, with the segment's header before them in a new segment; then
+    /// the mark that covers the frame, alone.
+    fn plan_append(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
+        let shape = self.disk.shape;
+        let (layout, n) = (shape.layout, shape.segment_units);
+        let header = decode_batch_header(frame).map_err(refuse)?;
+        let units = layout.frame_units(header.len());
+        let follows = self
+            .last
+            .is_none_or(|last| last.checked_add(1) == Some(first));
+        let ends = first.checked_add(u64::from(header.count)).is_some();
+        if header.first.0 != first || first == 0 || !ends {
+            return Err(refuse("an append whose frame is not the batch it names"));
+        }
+        if self.open || !follows || !frame_fits(1, units, n) {
+            return Err(refuse(
+                "an append that does not follow the log, or does not fit a segment",
+            ));
+        }
+        // The mark at the head of the write says where the log ended
+        // before it: the position before the frame's first, and the chain
+        // hash the frame names as its parent.
+        let (before, parent) = (first - 1, header.parent);
+        let mut ios = Vec::new();
+        let mut alone = 1;
+        let mut place = self
+            .segs
+            .last()
+            .zip(self.tail)
+            .map(|(seg, at)| (seg.seq, seg.first, at));
+        if let Some((seq, seg_first, at)) = place {
+            // A distance that does not fit the index starts a segment too.
+            let far = first.saturating_sub(seg_first) > u64::from(u32::MAX);
+            if far || !frame_fits(at, units, n) {
+                let mut bytes = Vec::with_capacity(shape.unit());
+                mark(shape, seq, at, n, before, parent, false).encode(layout, &mut bytes);
+                ios.push(Io::Write { seq, at, bytes });
+                alone += 1;
+                place = None;
+            }
+        }
+        let fresh = place.is_none();
+        let (seq, at) = match place {
+            Some((seq, _, at)) => (seq, at),
+            None => (self.next_seq(), 1),
+        };
+        let frame_at = at + 1;
+        let after_frame = frame_at + units;
+        let mut bytes = Vec::with_capacity((units as usize + 2) * shape.unit());
+        if fresh {
+            ios.push(Io::Prepare { seq });
+            ReplicaSegment {
+                seq,
+                first: Lsn(first),
+                size: shape.segment_bytes(),
+                cluster_id: shape.cluster_id,
+                prev_chain_hash: parent,
+            }
+            .encode(layout, &mut bytes);
+        }
+        mark(shape, seq, at, after_frame, before, parent, false).encode(layout, &mut bytes);
+        encode_replica_frame(&mut bytes, layout, frame).map_err(refuse)?;
+        ios.push(Io::Write {
+            seq,
+            at: if fresh { 0 } else { at },
+            bytes,
+        });
+        let mut covers = mark(
+            shape,
+            seq,
+            after_frame,
+            after_frame + 1,
+            header.last().0,
+            header.hash(),
+            false,
+        );
+        covers.copies.push(HeaderCopy {
+            unit: frame_at,
+            header,
+        });
+        let mut bytes = Vec::with_capacity(shape.unit());
+        covers.encode(layout, &mut bytes);
+        ios.push(Io::Write {
+            seq,
+            at: after_frame,
+            bytes,
+        });
+        let writes = ios
+            .iter()
+            .filter(|io| matches!(io, Io::Write { .. }))
+            .count() as u64;
+        let batch = Batch {
+            first,
+            at: frame_at,
+            units,
+            header: Some(header),
+        };
+        let after = After::Append {
+            seq,
+            fresh,
+            batch,
+            tail: after_frame + 1,
+            alone,
+            writes,
+        };
+        Ok((ios, after))
+    }
+
+    /// A cut (DX15229): the batches that start after `after` go. The file
+    /// prepared ahead goes first unless it is still the next, then the
+    /// segments that keep nothing, highest first, each emptied before it
+    /// is removed; the segment that keeps a batch is shortened to where
+    /// the first frame cut away starts, a mark is written in two units,
+    /// and the segment is made long again and filled with zeros. What the
+    /// store knows changes at once, so that no reader is given a batch
+    /// that is going.
+    fn plan_cut(&mut self, after: u64) -> Vec<Io> {
+        let found = self.segs.iter().enumerate().find_map(|(si, seg)| {
+            let bi = seg.batches.partition_point(|b| b.first <= after);
+            (bi < seg.batches.len()).then_some((si, bi))
+        });
+        let Some((si, bi)) = found else {
+            return Vec::new();
+        };
+        let shape = self.disk.shape;
+        let n = shape.segment_units;
+        let cut = self.segs[si].batches[bi];
+        let stays = bi > 0;
+        // The last batch kept, and the segments kept.
+        let kept = match bi.checked_sub(1) {
+            Some(before) => Some(self.segs[si].batches[before]),
+            None => self.segs[..si]
+                .iter()
+                .rev()
+                .find_map(|seg| seg.batches.last().copied()),
+        };
+        let keep = if stays {
+            si + 1
+        } else {
+            self.segs[..si]
+                .iter()
+                .rposition(|seg| !seg.batches.is_empty())
+                .map_or(0, |i| i + 1)
+        };
+        // Where a batch without a header ends is known only from what
+        // follows it, and what follows is what the cut removes.
+        let (last, hash, open) = match (kept, cut.header) {
+            (None, _) => (None, None, false),
+            (
+                Some(Batch {
+                    header: Some(h), ..
+                }),
+                _,
+            ) => (Some(h.last().0), Some(h.hash()), false),
+            (Some(_), Some(next)) => (
+                Some(next.first.0.saturating_sub(1)),
+                Some(next.parent),
+                false,
+            ),
+            (Some(kept), None) => (Some(kept.first), None, true),
+        };
+        let mut ios = Vec::new();
+        let keeps_spare = stays && si + 1 == self.segs.len();
+        if !keeps_spare && let Some(seq) = self.disk.spare.seq() {
+            ios.push(Io::Quiet);
+            ios.push(Io::SetLen {
+                seq,
+                units: 0,
+                spare: true,
+            });
+            ios.push(Io::Unlink { seq, spare: true });
+        }
+        for seg in self.segs[keep..].iter().rev() {
+            ios.push(Io::SetLen {
+                seq: seg.seq,
+                units: 0,
+                spare: false,
+            });
+            ios.push(Io::Unlink {
+                seq: seg.seq,
+                spare: false,
+            });
+        }
+        let mut removed: usize = self.segs[keep..].iter().map(|seg| seg.batches.len()).sum();
+        self.segs.truncate(keep);
+        let mut tail = None;
+        if stays {
+            let seq = self.segs[si].seq;
+            ios.push(Io::SetLen {
+                seq,
+                units: cut.at,
+                spare: false,
+            });
+            let marks = n.saturating_sub(cut.at).min(2);
+            // The mark of an end that is open names the first position of
+            // the batch that has no end, and no chain hash.
+            let through = last.unwrap_or(0);
+            let chain = if open { 0 } else { hash.unwrap_or(0) };
+            let mut bytes = Vec::with_capacity(marks as usize * shape.unit());
+            for at in cut.at..cut.at + marks {
+                mark(shape, seq, at, at + 1, through, chain, open).encode(shape.layout, &mut bytes);
+            }
+            if marks > 0 {
+                self.disk.counters.marks_alone += u64::from(marks);
+                ios.push(Io::Write {
+                    seq,
+                    at: cut.at,
+                    bytes,
+                });
+            }
+            ios.push(Io::Fill {
+                seq,
+                from: cut.at + marks,
+            });
+            tail = (cut.at + marks < n).then_some(cut.at + marks);
+            let seg = &mut self.segs[si];
+            removed += seg.batches.len() - bi;
+            seg.batches.truncate(bi);
+            seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n as usize);
+        }
+        (self.last, self.hash, self.open, self.tail) = (last, hash, open, tail);
+        self.stats.removed += removed as u64;
+        self.publish();
+        // What is left may hold nothing above the last position released:
+        // it goes as a release would have taken it.
+        let (more, _, _) = self.release(self.base);
+        ios.extend(more);
+        ios
+    }
+
+    /// A release (DX15230): the batches that start at `upto` or before it
+    /// are hidden, and the segments that hold nothing later are removed,
+    /// lowest first, each removal durable before the next, so that
+    /// whatever a crash leaves is a whole log that starts later. When no
+    /// batch above the position released is left, every segment goes and
+    /// the next append starts the log anew, at any position. The file
+    /// prepared ahead stays.
+    ///
+    /// Returns the removals, how many batches it hid, and how many batches
+    /// the segments it removes hold. A start and a cut call it too, with
+    /// the position already released.
+    fn release(&mut self, upto: u64) -> (Vec<Io>, u64, u64) {
+        let old = self.base;
+        let base = old.max(upto);
+        self.base = base;
+        // Readers are turned away before anything goes.
+        self.shared
+            .start
+            .store(base.saturating_add(1), Ordering::Release);
+        let (mut hidden, mut above, mut any) = (0, false, false);
+        for batch in self.segs.iter().flat_map(|seg| &seg.batches) {
+            any = true;
+            if batch.first > base {
+                above = true;
+            } else if batch.first > old {
+                hidden += 1;
+            }
+        }
+        // A log that ends before the position released, with or without a
+        // batch in it, cannot take the batch after that position.
+        let all = !above && (any || self.last.is_none_or(|last| last < base));
+        let mut gone = if all {
+            self.segs.len()
+        } else {
+            let held = |seg: &Seg| seg.batches.last().is_some_and(|b| b.first > base);
+            self.segs.iter().position(held).unwrap_or(self.segs.len())
+        };
+        // A segment without a batch right before what is kept stays: the
+        // log's last may be one, waiting for its first.
+        while !all && gone > 0 && self.segs[gone - 1].batches.is_empty() {
+            gone -= 1;
+        }
+        let removed: Vec<Seg> = self.segs.drain(..gone).collect();
+        let ios = removed
+            .iter()
+            .map(|seg| Io::Unlink {
+                seq: seg.seq,
+                spare: false,
+            })
+            .collect();
+        let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
+        if all {
+            (self.last, self.hash, self.open, self.tail) = (None, None, false, None);
+        }
+        if gone > 0 {
+            self.publish();
+        }
+        (ios, hidden, leftovers)
+    }
+
+    /// A repair (DX15231): one write of the frame in the units the batch
+    /// was found in. For a batch whose header is known the frame must be
+    /// that batch. For one whose header is lost it must fit the units and
+    /// the positions the batch was found to take; if it ends before those
+    /// positions do, what is left of the units is a batch without a header
+    /// that starts after it (DX15030), and a repair of the open end of the
+    /// log closes it.
+    fn plan_repair(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
+        let layout = self.disk.shape.layout;
+        let mut bytes = Vec::new();
+        let header = encode_replica_frame(&mut bytes, layout, frame).map_err(refuse)?;
+        let units = layout.frame_units(header.len());
+        let Some((si, bi)) = self.find(first) else {
+            return Err(refuse("a repair of a batch the store does not hold"));
+        };
+        let batch = self.segs[si].batches[bi];
+        // The first position of what follows the batch, if anything does.
+        let next = self.segs[si]
+            .batches
+            .get(bi + 1)
+            .or_else(|| {
+                self.segs[si + 1..]
+                    .iter()
+                    .find_map(|seg| seg.batches.first())
+            })
+            .map(|b| b.first);
+        let ends = next.is_none();
+        let closes = ends && self.open;
+        let last = header.last().0;
+        let mut rest = None;
+        let fits = match batch.header {
+            Some(known) => {
+                units == batch.units && header.hash() == known.hash() && last == known.last().0
+            }
+            None => {
+                let end = match next {
+                    Some(next) => Some(next - 1),
+                    None if closes => None,
+                    None => self.last,
+                };
+                let short = end.is_some_and(|end| last < end);
+                if short && units < batch.units {
+                    rest = Some(Batch {
+                        first: last + 1,
+                        at: batch.at + units,
+                        units: batch.units - units,
+                        header: None,
+                    });
+                }
+                batch.units != 0
+                    && units <= batch.units
+                    && end.is_none_or(|end| last <= end)
+                    && (!short || rest.is_some())
+            }
+        };
+        if header.first.0 != first || !fits {
+            return Err(refuse("a repair that does not fit the batch it is for"));
+        }
+        self.held.push(Held::Writing {
+            first,
+            hash: header.hash(),
+        });
+        let ios = vec![Io::Write {
+            seq: self.segs[si].seq,
+            at: batch.at,
+            bytes,
+        }];
+        let after = After::Repair {
+            si,
+            bi,
+            header,
+            units,
+            rest,
+            closes,
+            ends,
+        };
+        Ok((ios, after))
+    }
+
+    /// Takes note of what a list of steps did, now that all are durable.
+    fn finish(&mut self, after: After) {
+        let n = self.disk.shape.segment_units as usize;
+        match after {
+            After::Nothing => {}
+            After::Append {
+                seq,
+                fresh,
+                batch,
+                tail,
+                alone,
+                writes,
+            } => {
+                let mut list = fresh;
+                if fresh {
+                    // The file prepared ahead is the segment now.
+                    self.disk.spare = Spare::None;
+                    self.disk.preparing = None;
+                    self.fresh_from = self.fresh_from.max(seq.saturating_add(1));
+                    self.segs.push(Seg {
+                        seq,
+                        first: batch.first,
+                        batches: Vec::new(),
+                        index: SegIndex::of(seq, batch.first, &[], n),
+                    });
+                }
+                if let Some(seg) = self.segs.last_mut() {
+                    seg.batches.push(batch);
+                    if !seg.index.push(&batch) {
+                        seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, n);
+                        list = true;
+                    }
+                }
+                if list {
+                    self.publish();
+                }
+                if let Some(header) = batch.header {
+                    self.last = Some(header.last().0);
+                    self.hash = Some(header.hash());
+                    self.held.push(Held::Durable {
+                        first: batch.first,
+                        hash: header.hash(),
+                    });
+                }
+                self.open = false;
+                self.tail = Some(tail);
+                self.stats.appended += 1;
+                let counters = &mut self.disk.counters;
+                counters.frame_writes += 1;
+                counters.frames += 1;
+                counters.marks_at_head += 1;
+                counters.marks_alone += alone;
+                counters.append_syncs += writes;
+                if fresh {
+                    // The next segment is made ahead of need, and not
+                    // waited for.
+                    let next = seq.saturating_add(1);
+                    self.fresh_from = self.fresh_from.max(next.saturating_add(1));
+                    self.disk.prepare(next, false);
+                }
+            }
+            After::Repair {
+                si,
+                bi,
+                header,
+                units,
+                rest,
+                closes,
+                ends,
+            } => {
+                let count = self.segs.len();
+                let mut list = false;
+                if let Some(seg) = self.segs.get_mut(si)
+                    && let Some(batch) = seg.batches.get_mut(bi)
+                {
+                    list = batch.units != units || rest.is_some();
+                    batch.header = Some(header);
+                    batch.units = units;
+                    if let Some(rest) = rest {
+                        seg.batches.insert(bi + 1, rest);
+                    }
+                    if list {
+                        let room = if si + 1 == count {
+                            n
+                        } else {
+                            seg.batches.len()
+                        };
+                        seg.index = SegIndex::of(seg.seq, seg.first, &seg.batches, room);
+                    }
+                }
+                if list {
+                    self.publish();
+                }
+                if closes {
+                    self.last = Some(header.last().0);
+                    self.hash = Some(header.hash());
+                    self.open = false;
+                } else if ends && rest.is_none() && self.last == Some(header.last().0) {
+                    self.hash = Some(header.hash());
+                }
+                self.stats.replaced += 1;
+                self.held.push(Held::Durable {
+                    first: header.first.0,
+                    hash: header.hash(),
+                });
+            }
+        }
+        // Only the last segment's file stays open between operations.
+        let last = self.segs.last().map(|seg| seg.seq);
+        self.disk.files.retain(|seq, _| Some(*seq) == last);
+    }
+
+    /// One step of the work under way. Returns the report once it is done.
+    fn advance(&mut self, pending: &mut Pending) -> io::Result<Option<DiskDone>> {
+        match &mut pending.job {
+            Job::Failed => Ok(Some(DiskDone::Failed)),
+            Job::Steps { ios, at, after } => {
+                if let Some(io) = ios.get(*at) {
+                    if !self.disk.settle(io)? {
+                        pending.waiting = true;
+                        return Ok(None);
+                    }
+                    *at += 1;
+                    if let Some(next) = ios.get(*at) {
+                        self.disk.issue(next)?;
+                        return Ok(None);
+                    }
+                }
+                let after = std::mem::replace(after, After::Nothing);
+                self.finish(after);
+                Ok(Some(DiskDone::Done))
+            }
+            Job::Read { first } => {
+                let first = *first;
+                self.read(first).map(Some)
+            }
+            Job::Superblock(state) => {
+                let state = *state;
+                self.superblock.write(&state).map_err(log_io)?;
+                self.stats.superblocks += 1;
+                Ok(Some(DiskDone::Done))
+            }
+            Job::SnapRead { lsn, offset, len } => {
+                let none = DiskDone::Chunk {
+                    total: 0,
+                    bytes: Bytes::new(),
+                };
+                let Some(dir) = &self.snapshots else {
+                    return Ok(Some(none));
+                };
+                if self.sending.as_ref().is_none_or(|(at, _)| *at != *lsn) {
+                    self.sending = None;
+                    let file = match dir.open(&FileSnapshotStore::file_name(Lsn(*lsn))) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(none)),
+                        Err(e) => return Err(e),
+                    };
+                    // A damaged snapshot is not sent: the peer would find
+                    // it damaged and ask for it again, and again.
+                    let total = file.len()?;
+                    if !crate::snapshot::check_file(&*file, *lsn, total)? {
+                        return Ok(Some(none));
+                    }
+                    self.sending = Some((*lsn, file));
+                }
+                let Some((_, file)) = &self.sending else {
+                    return Ok(Some(none));
+                };
+                let total = file.len()?;
+                let n = total.saturating_sub(*offset).min(*len as u64) as usize;
+                let mut bytes = vec![0u8; n];
+                if !read_full(&**file, *offset, &mut bytes)? {
+                    return Ok(Some(none));
+                }
+                self.stats.chunks_read += 1;
+                Ok(Some(DiskDone::Chunk {
+                    total,
+                    bytes: Bytes::from(bytes),
+                }))
+            }
+            Job::SnapWrite { offset, bytes } => {
+                let Some(dir) = &self.snapshots else {
+                    return Ok(Some(DiskDone::Refused));
+                };
+                let end = offset.checked_add(bytes.len() as u64);
+                if end.is_none_or(|end| end > DEFAULT_MAX_SNAPSHOT_BYTES + SNAPSHOT_HEADER as u64) {
+                    // Larger than a snapshot the store would read.
+                    self.stats.refused += 1;
+                    return Ok(Some(DiskDone::Refused));
+                }
+                let there = dir.exists(RECEIVED_SNAPSHOT)?;
+                if there && *offset == 0 {
+                    dir.remove(RECEIVED_SNAPSHOT)?;
+                }
+                let mut file = if there && *offset > 0 {
+                    dir.open(RECEIVED_SNAPSHOT)?
+                } else {
+                    dir.create(RECEIVED_SNAPSHOT)?
+                };
+                file.write_at(*offset, bytes)?;
+                self.stats.chunks_written += 1;
+                Ok(Some(DiskDone::Done))
+            }
+            Job::SnapInstall { lsn, len, checked } => {
+                let Some(dir) = self.snapshots.clone() else {
+                    return Ok(Some(DiskDone::Refused));
+                };
+                if !*checked {
+                    let mut file = match dir.open(RECEIVED_SNAPSHOT) {
+                        Ok(file) => file,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.stats.refused += 1;
+                            return Ok(Some(DiskDone::Refused));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    file.sync()?;
+                    if file.len()? != *len || !crate::snapshot::check_file(&*file, *lsn, *len)? {
+                        drop(file);
+                        dir.remove(RECEIVED_SNAPSHOT)?;
+                        self.stats.refused += 1;
+                        return Ok(Some(DiskDone::Refused));
+                    }
+                    *checked = true;
+                    return Ok(None);
+                }
+                dir.rename(RECEIVED_SNAPSHOT, &FileSnapshotStore::file_name(Lsn(*lsn)))?;
+                dir.sync()?;
+                self.stats.installed += 1;
+                Ok(Some(DiskDone::Done))
+            }
+        }
+    }
+
+    /// A read (DX15232): one read of the frame's units. A whole frame is
+    /// given back as the batch it was made from. One that fails its checks
+    /// is given back as it lies, which no check of a batch passes, and one
+    /// whose units are not known as nothing at all.
+    fn read(&mut self, first: u64) -> io::Result<DiskDone> {
+        self.stats.read += 1;
+        let Some((si, bi)) = self.find(first) else {
+            return Ok(DiskDone::Read(None));
+        };
+        let shape = self.disk.shape;
+        let batch = self.segs[si].batches[bi];
+        let file = match self.disk.dir.open(&segment_file(self.segs[si].seq)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DiskDone::Read(None)),
+            Err(e) => return Err(e),
+        };
+        let mut frame = vec![0u8; batch.units as usize * shape.unit()];
+        if frame.is_empty() || !read_full(&*file, shape.at(batch.at), &mut frame)? {
+            return Ok(DiskDone::Read(Some(Bytes::new())));
+        }
+        let names = |b: &Vec<u8>| decode_batch_header(b).is_ok_and(|h| h.first.0 == first);
+        let bytes = replica_frame_batch(&frame, shape.layout)
+            .filter(names)
+            .unwrap_or(frame);
+        Ok(DiskDone::Read(Some(Bytes::from(bytes))))
+    }
+}
+
+/// What a reader found where it looked for a position.
+enum Got {
+    /// The batch that holds it, read into the reader's buffer.
+    Hit(BatchHeader),
+    /// No batch there holds it.
+    Nothing,
+    /// The batch that starts at the position given could not be read.
+    Bad(u64, &'static str),
+}
+
+/// A reader of the log a [`SegmentStore`] keeps, read as it is on disk
+/// now.
+///
+/// It finds a batch through the index the store keeps (DX15024): the
+/// segment by its first position, the frame by its entry, and the frame
+/// with one read. It lists no directory, and takes the lock on the list of
+/// segments only when it moves to another segment or finds nothing where
+/// it looked.
+///
+/// It has no end of its own, and reads whatever the files hold, so it is
+/// only of use behind the replica's read point
+/// ([`Bounded`](zr_cluster::Bounded)), which keeps it to batches that are
+/// committed, whole and written, and so no longer change. A position that
+/// was released is [`LogError::OutOfRange`]. A batch it finds damaged is
+/// [`LogError::Corrupt`], once it has looked at the list of segments again.
+pub struct SegmentReader {
+    shared: Arc<Shared>,
+    /// The segment it is in: its index and its file.
+    cur: Option<(Arc<SegIndex>, Box<dyn File>)>,
+    /// The first and last positions of the batch read last from `cur`.
+    seen: Option<(u64, u64)>,
+    frame: Vec<u8>,
+}
+
+impl SegmentReader {
+    /// Looks in the list for the segment that may hold `lsn`. Returns
+    /// whether it is another than the one the reader was in.
+    fn resolve(&mut self, lsn: u64) -> io::Result<bool> {
+        let found = {
+            let segs = self.shared.segs();
+            let after = segs.partition_point(|seg| seg.first <= lsn);
+            after.checked_sub(1).map(|i| segs[i].clone())
+        };
+        let same = match (&self.cur, &found) {
+            (Some((have, _)), Some(index)) => Arc::ptr_eq(have, index),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return Ok(false);
+        }
+        self.seen = None;
+        self.cur = None;
+        if let Some(index) = found {
+            match self.shared.dir.open(&segment_file(index.seq)) {
+                Ok(file) => self.cur = Some((index, file)),
+                // Removed between the lookup and the open.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads the batch that holds `lsn` from the segment the reader is in.
+    fn attempt(&mut self, lsn: u64) -> io::Result<Got> {
+        let layout = self.shared.layout;
+        let Some((index, file)) = &self.cur else {
+            return Ok(Got::Nothing);
+        };
+        let Some(slot) = index.find(lsn) else {
+            return Ok(Got::Nothing);
+        };
+        // The batch read last ends before it: nothing to read again.
+        if self
+            .seen
+            .is_some_and(|(first, last)| first == slot.first && last < lsn)
+        {
+            return Ok(Got::Nothing);
+        }
+        if slot.units == 0 {
+            return Ok(Got::Bad(slot.first, "its header is lost"));
+        }
+        self.frame.resize(slot.units as usize * layout.unit(), 0);
+        let offset = u64::from(slot.at) * layout.unit() as u64;
+        if !read_full(&**file, offset, &mut self.frame)? {
+            return Ok(Got::Bad(slot.first, "its segment ends before it does"));
+        }
+        match check_replica_frame(&self.frame, layout) {
+            Some(header) if header.first.0 == slot.first => {
+                self.seen = Some((slot.first, header.last().0));
+                if header.last().0 < lsn {
+                    Ok(Got::Nothing)
+                } else {
+                    Ok(Got::Hit(header))
+                }
+            }
+            _ => Ok(Got::Bad(slot.first, "it fails its checks")),
+        }
+    }
+
+    /// Reads the batch that holds `lsn` into the buffer and returns what
+    /// its header says, or `None` if the log holds no such batch.
+    fn batch(&mut self, lsn: u64) -> Result<Option<BatchHeader>, LogError> {
+        let mut looked = false;
+        if self.cur.as_ref().is_none_or(|(index, _)| index.first > lsn) {
+            self.resolve(lsn)?;
+            looked = true;
+        }
+        let mut got = self.attempt(lsn)?;
+        // Before it settles for less than a batch, it looks at the list
+        // once: the batch may lie in another segment by now.
+        if !looked && !matches!(got, Got::Hit(_)) && self.resolve(lsn)? {
+            got = self.attempt(lsn)?;
+        }
+        match got {
+            Got::Hit(header) => Ok(Some(header)),
+            Got::Nothing => Ok(None),
+            // A reader that was inside a released segment says so.
+            Got::Bad(..) if lsn < self.shared.start.load(Ordering::Acquire) => {
+                Err(LogError::OutOfRange(Lsn(lsn)))
+            }
+            Got::Bad(first, detail) => Err(LogError::Corrupt {
+                lsn: Lsn(first),
+                detail: format!("the batch cannot be read: {detail}"),
+            }),
+        }
+    }
+}
+
+impl LogReader for SegmentReader {
+    /// No end of its own: the read point is the end.
+    fn last(&self) -> Lsn {
+        Lsn(u64::MAX - 1)
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let mut at = from;
+        let mut left = max;
+        while left > 0 {
+            if at.0 < self.shared.start.load(Ordering::Acquire) {
+                return Err(LogError::OutOfRange(at));
+            }
+            let Some(header) = self.batch(at.0)? else {
+                break;
+            };
+            let first = header.first.0;
+            for (j, record) in batch_records(&self.frame[..header.len()]).enumerate() {
+                let lsn = Lsn(first + j as u64);
+                if lsn < at {
+                    continue;
+                }
+                if left == 0 {
+                    break;
+                }
+                visit(lsn, record)?;
+                at = lsn.next();
+                left -= 1;
+            }
+        }
+        Ok(at)
+    }
+
+    /// The store keeps every batch until its replica removes it.
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Range;
+
+    use super::*;
+    use zr_base::Rng;
+    use zr_core::Records;
+    use zr_io::{Faults, IoBuf, SimClock, SimDisk};
+    use zr_wal::{check_batch, encode_batch};
+
+    const LOG: &str = "log";
+    const META: &str = "meta";
+    const SNAP: &str = "snap";
+    /// The size of a unit in these tests, in bytes.
+    const UNIT: u64 = 4096;
+    const SECRET: LogSecret = LogSecret::new(0x5ec2_e75e_c2e7_0002);
+
+    fn shape(n: u32) -> Shape {
+        Shape::new(UNIT as u32, n, SECRET, 9).unwrap()
+    }
+
+    /// A batch of one record.
+    fn frame(first: u64, parent: u64, payload: &[u8]) -> (Bytes, u64) {
+        batch(first, parent, &[payload])
+    }
+
+    /// A batch of one record for each payload.
+    fn batch(first: u64, parent: u64, payloads: &[&[u8]]) -> (Bytes, u64) {
+        let mut records = Records::new();
+        for payload in payloads {
+            records.push(payload);
+        }
+        let mut out = Vec::new();
+        let hash = encode_batch(&mut out, Lsn(first), 1, parent, &records);
+        (Bytes::from(out), hash)
+    }
+
+    fn formatted(seed: u64) -> SimDisk {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        SegmentStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap();
+        disk
+    }
+
+    /// Starts a store on segments of `n` units.
+    fn boot_n(disk: &SimDisk, n: u32) -> Started {
+        SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(n)).unwrap()
+    }
+
+    /// Starts a store on segments of sixteen units, which hold four batches
+    /// of one unit each.
+    fn boot(disk: &SimDisk) -> Started {
+        boot_n(disk, 16)
+    }
+
+    /// Appends `count` more batches of one record each after `frames`, each
+    /// chained on the one before it.
+    fn extend(store: &mut SegmentStore, frames: &mut Vec<Bytes>, count: u64, payload: &[u8]) {
+        for _ in 0..count {
+            let end = frames.last().map(|f| check_batch(f).unwrap());
+            let (first, parent) = end.map_or((1, 0), |h| (h.last().0 + 1, h.hash()));
+            let (f, _) = frame(first, parent, payload);
+            let op = DiskOp::Append {
+                first,
+                frame: f.clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            frames.push(f);
+        }
+    }
+
+    /// Appends batches of one record each at 1, 2, ... and returns their
+    /// frames.
+    fn append(store: &mut SegmentStore, count: u64, payload: &[u8]) -> Vec<Bytes> {
+        let mut frames = Vec::new();
+        extend(store, &mut frames, count, payload);
+        frames
+    }
+
+    /// The superblock of a replica that has committed and released
+    /// everything up to the end of the batch `header`.
+    fn released(header: &BatchHeader) -> SuperblockState {
+        SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: header.last(),
+            commit_chain_hash: header.hash(),
+            base: header.last(),
+            base_chain_hash: header.hash(),
+            ..SuperblockState::default()
+        }
+    }
+
+    /// Releases the first `count` of `frames` as a replica does: the
+    /// superblock first, then the log.
+    fn release(store: &mut SegmentStore, frames: &[Bytes], count: usize) {
+        let header = check_batch(&frames[count - 1]).unwrap();
+        let state = released(&header);
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        let upto = header.last().0;
+        assert_eq!(store.run(DiskOp::Release { upto }), DiskDone::Done);
+    }
+
+    /// Where the batch that starts at `first` lies: its segment, the unit
+    /// its frame starts at and the units it takes.
+    fn place(store: &SegmentStore, first: u64) -> (u64, u32, u32) {
+        let (si, bi) = store.find(first).expect("the store holds the batch");
+        let batch = store.segs[si].batches[bi];
+        (store.segs[si].seq, batch.at, batch.units)
+    }
+
+    /// Everything a store knows of its log, to tell whether a store that
+    /// ran and one that started on what it left know the same.
+    fn fingerprint(store: &SegmentStore) -> String {
+        let segs: Vec<(u64, u64, &[Batch])> = store
+            .segs
+            .iter()
+            .map(|seg| (seg.seq, seg.first, &seg.batches[..]))
+            .collect();
+        let rest = (store.tail, store.last, store.hash, store.open, store.base);
+        format!("{:?}", (segs, rest, store.disk.spare.seq()))
+    }
+
+    /// What a start reported: the first position and the chain hash of
+    /// each batch, 0 for one whose header is lost.
+    fn report(found: &Boot) -> Vec<(u64, u64)> {
+        let hash = |b: &Found| b.header.map_or(0, |h| h.hash());
+        found.batches.iter().map(|b| (b.first, hash(b))).collect()
+    }
+
+    /// For each batch a start reported: its first position, whether its
+    /// header is known and whether it is whole.
+    fn found_as(found: &Boot) -> Vec<(u64, bool, bool)> {
+        let one = |b: &Found| (b.first, b.header.is_some(), b.intact);
+        found.batches.iter().map(one).collect()
+    }
+
+    /// What a start reports of a log that holds `frames`, all whole.
+    fn want(frames: &[Bytes]) -> Vec<(u64, u64)> {
+        let one = |f: &Bytes| check_batch(f).map(|h| (h.first.0, h.hash())).unwrap();
+        frames.iter().map(one).collect()
+    }
+
+    /// What the store itself holds above the last position released, in
+    /// the shape of a start's report.
+    fn held(store: &SegmentStore) -> Vec<(u64, u64)> {
+        store
+            .segs
+            .iter()
+            .flat_map(|seg| &seg.batches)
+            .filter(|b| b.first > store.base)
+            .map(|b| (b.first, b.header.map_or(0, |h| h.hash())))
+            .collect()
+    }
+
+    /// The records of `frames`, each with its position.
+    fn records_of(frames: &[Bytes]) -> Vec<(u64, Vec<u8>)> {
+        let mut records = Vec::new();
+        for frame in frames {
+            let first = check_batch(frame).unwrap().first.0;
+            for (j, record) in batch_records(frame).enumerate() {
+                records.push((first + j as u64, record.to_vec()));
+            }
+        }
+        records
+    }
+
+    /// Reads up to `max` records from `from`: the records, and where the
+    /// next read starts.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the records with their positions, and the next position"
+    )]
+    fn read(
+        reader: &mut SegmentReader,
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<(u64, Vec<u8>)>, u64), LogError> {
+        let mut got = Vec::new();
+        let next = reader.read(Lsn(from), max, &mut |lsn: Lsn, record: &[u8]| {
+            got.push((lsn.0, record.to_vec()));
+            Ok(())
+        })?;
+        Ok((got, next.0))
+    }
+
+    /// Starts a second store on what `store` left on the disk, with no
+    /// crash between, and checks that it knows the same log and found
+    /// nothing to do. Returns what it reports.
+    fn agrees(disk: &SimDisk, n: u32, store: &SegmentStore) -> Boot {
+        let (other, found, _) = boot_n(disk, n);
+        assert_eq!(other.counters().start_steps, 0);
+        assert_eq!(fingerprint(&other), fingerprint(store));
+        found
+    }
+
+    #[test]
+    fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
+        let disk = formatted(1);
+        assert!(SegmentStore::formatted(&*disk.dir(META)).unwrap());
+        let (mut store, boot_found, _) = boot(&disk);
+        assert!(boot_found.batches.is_empty());
+        let frames = append(&mut store, 3, b"payload");
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(frames[1].clone()))
+        );
+        assert_eq!(store.run(DiskOp::Read { first: 9 }), DiskDone::Read(None));
+        assert_eq!(store.stats().appended, 3);
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot(&disk);
+        assert_eq!(found.batches.len(), 3);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats, BootStats::default());
+    }
+
+    #[test]
+    fn a_disk_never_formatted_is_told_from_one_that_was() {
+        let disk = SimDisk::new(2, SimClock::new(0));
+        assert!(!SegmentStore::formatted(&*disk.dir(META)).unwrap());
+    }
+
+    /// The bytes of a segment's file outside the units `at..at + units`.
+    fn outside(disk: &SimDisk, seq: u64, at: u32, units: u32) -> Vec<u8> {
+        let mut file = disk.read_file(LOG, &segment_file(seq)).unwrap();
+        let from = (u64::from(at) * UNIT) as usize;
+        file.drain(from..from + (u64::from(units) * UNIT) as usize);
+        file
+    }
+
+    #[test]
+    fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
+        let disk = formatted(3);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, &[5u8; 700]);
+        let (seq, at, units) = place(&store, 2);
+        drop(store);
+        let damaged = u64::from(at) * UNIT + 600;
+        assert!(disk.corrupt(LOG, &segment_file(seq), damaged, 0x10));
+        let before = outside(&disk, seq, at, units);
+        let (mut store, found, stats) = boot(&disk);
+        assert_eq!(stats.faulty, 1);
+        assert!(!found.batches[1].intact);
+        let op = DiskOp::Replace {
+            first: 2,
+            frame: frames[1].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot(&disk);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.faulty, 0);
+        assert_eq!(before, outside(&disk, seq, at, units));
+    }
+
+    #[test]
+    fn a_repair_torn_or_scrambled_by_a_crash_harms_no_other_batch_and_is_never_dropped() {
+        for seed in 0..64 {
+            let disk = formatted(100 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 3, &[6u8; 1500]);
+            let (seq, at, units) = place(&store, 3);
+            drop(store);
+            // The last batch is damaged, and its repair is cut short by a
+            // crash that tears every write it had not synced, scrambling
+            // what it can.
+            let damaged = u64::from(at) * UNIT + 900;
+            assert!(disk.corrupt(LOG, &segment_file(seq), damaged, 0x01));
+            let before = outside(&disk, seq, at, units);
+            let (mut store, _, _) = boot(&disk);
+            disk.set_faults(Faults {
+                crash_keep: (0, 1),
+                crash_tear: (1, 1),
+                crash_scramble: (1, 1),
+                ..Faults::default()
+            });
+            let mut pending = store.begin(DiskOp::Replace {
+                first: 3,
+                frame: frames[2].clone(),
+            });
+            if seed % 2 == 1 {
+                // Or later: the frame is synced, which is all a repair
+                // here is.
+                assert_eq!(store.step(&mut pending), Some(DiskDone::Done));
+            }
+            drop(pending);
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot(&disk);
+            assert_eq!(found.batches.len(), 3, "seed {seed}: a batch was dropped");
+            assert!(found.batches[..2].iter().all(|b| b.intact));
+            assert_eq!(found.batches[2].first, 3);
+            if seed % 2 == 1 {
+                assert!(found.batches[2].intact, "seed {seed}: a repair was lost");
+            }
+            assert_eq!(stats.dropped, 0);
+            let after = outside(&disk, seq, at, units);
+            assert_eq!(before, after, "seed {seed}: a neighbour changed");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_stops_the_store_and_what_follows_fails() {
+        let disk = formatted(4);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 1, b"one");
+        disk.fail_next_writes_in(LOG, 1);
+        let (f, _) = frame(2, 0, b"two");
+        assert_eq!(
+            store.run(DiskOp::Append { first: 2, frame: f }),
+            DiskDone::Failed
+        );
+        assert!(store.stopped());
+        assert_eq!(store.run(DiskOp::Read { first: 1 }), DiskDone::Failed);
+        assert_eq!(store.stats().failed, 1);
+    }
+
+    #[test]
+    fn a_store_nobody_asks_keeps_no_record_of_what_it_holds() {
+        let disk = formatted(5);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 50, b"x");
+        assert!(store.take_held().len() <= 2);
+        drop(store);
+
+        let (mut store, _, _) = boot(&disk);
+        store.track_held();
+        let (f, _) = frame(51, 0, b"y");
+        assert_eq!(
+            store.run(DiskOp::Append {
+                first: 51,
+                frame: f
+            }),
+            DiskDone::Done
+        );
+        // The fifty found at the start, then the one written.
+        assert_eq!(store.take_held().len(), 51);
+    }
+
+    /// Saves a snapshot at `lsn` in the snapshot directory of `disk`, as a
+    /// standby does, and returns the bytes of its file.
+    fn saved(disk: &SimDisk, lsn: u64, payload: &[u8]) -> Vec<u8> {
+        use zr_core::SnapshotStore;
+        let mut snapshots = FileSnapshotStore::new(disk.dir(SNAP)).unwrap();
+        snapshots.save(Lsn(lsn), payload).unwrap();
+        disk.read_file(SNAP, &FileSnapshotStore::file_name(Lsn(lsn)))
+            .unwrap()
+    }
+
+    fn none() -> DiskDone {
+        DiskDone::Chunk {
+            total: 0,
+            bytes: Bytes::new(),
+        }
+    }
+
+    #[test]
+    fn a_release_cut_short_by_a_crash_leaves_files_the_next_start_removes() {
+        let mut leftovers = 0;
+        for seed in 0..32 {
+            let disk = formatted(200 + seed);
+            // Three batches to a segment: the first three fill one.
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 6, b"released");
+            let hash = |k: usize| check_batch(&frames[k]).unwrap().hash();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: hash(5),
+                base: Lsn(3),
+                base_chain_hash: hash(2),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            // The segment goes, and the machine crashes before the
+            // directory is synced: it may come back.
+            let pending = store.begin(DiskOp::Release { upto: 3 });
+            assert_eq!(store.stats().released, 3);
+            drop(pending);
+            drop(store);
+            disk.crash();
+            let (_, found, stats) = boot_n(&disk, 12);
+            assert_eq!(found.superblock.map(|s| s.base), Some(Lsn(3)));
+            let firsts: Vec<u64> = found.batches.iter().map(|b| b.first).collect();
+            assert_eq!(firsts, vec![4, 5, 6], "seed {seed}");
+            assert!(found.batches.iter().all(|b| b.intact));
+            leftovers += stats.leftovers;
+            // It is gone for good.
+            disk.crash();
+            let (_, found, stats) = boot_n(&disk, 12);
+            assert_eq!(found.batches.len(), 3);
+            assert_eq!(stats.leftovers, 0, "seed {seed}");
+        }
+        assert!(leftovers > 0, "no crash brought a removed segment back");
+    }
+
+    #[test]
+    fn a_snapshot_is_read_for_a_peer_from_a_file_kept_open_even_once_pruned() {
+        let disk = formatted(6);
+        let payload: Vec<u8> = (0..3000u32).map(|k| (k * 7) as u8).collect();
+        let file = saved(&disk, 10, &payload);
+        let (mut store, _, _) = boot(&disk);
+        let read = |store: &mut SegmentStore, lsn: u64, offset: u64| {
+            store.run(DiskOp::SnapRead {
+                lsn,
+                offset,
+                len: 1000,
+            })
+        };
+        // Without the directory of its snapshots, it has none to give.
+        assert_eq!(read(&mut store, 10, 0), none());
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        let mut got = Vec::new();
+        let DiskDone::Chunk { total, bytes } = read(&mut store, 10, 0) else {
+            panic!("a chunk");
+        };
+        assert_eq!(total, file.len() as u64);
+        got.extend_from_slice(&bytes);
+        // Two newer snapshots, and the one being sent is pruned.
+        saved(&disk, 20, b"newer");
+        saved(&disk, 30, b"newest");
+        assert!(
+            disk.read_file(SNAP, &FileSnapshotStore::file_name(Lsn(10)))
+                .is_none()
+        );
+        while got.len() < file.len() {
+            let DiskDone::Chunk { total, bytes } = read(&mut store, 10, got.len() as u64) else {
+                panic!("a chunk");
+            };
+            assert_eq!(total, file.len() as u64);
+            assert!(!bytes.is_empty());
+            got.extend_from_slice(&bytes);
+        }
+        assert_eq!(got, file);
+        assert_eq!(store.stats().chunks_read, 4);
+        // Once it reads another, the pruned one is gone.
+        assert_eq!(read(&mut store, 99, 0), none());
+        assert_eq!(read(&mut store, 10, 0), none());
+        // A damaged snapshot is not sent at all.
+        let name = FileSnapshotStore::file_name(Lsn(30));
+        assert!(disk.corrupt(SNAP, &name, 34, 0x01));
+        assert_eq!(read(&mut store, 30, 0), none());
+        assert_eq!(store.stats().chunks_read, 4);
+    }
+
+    #[test]
+    fn a_snapshot_received_from_a_peer_is_installed_only_whole_and_as_named() {
+        let source = formatted(7);
+        let payload: Vec<u8> = (0..2000u32).map(|k| (k * 13) as u8).collect();
+        let file = saved(&source, 40, &payload);
+        let len = file.len() as u64;
+        let disk = formatted(8);
+        let (mut store, _, _) = boot(&disk);
+        let one = DiskOp::SnapWrite {
+            offset: 0,
+            bytes: Bytes::from_static(b"x"),
+        };
+        // Without the directory of its snapshots, it refuses what it is
+        // sent.
+        assert_eq!(store.run(one), DiskDone::Refused);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        let write = |store: &mut SegmentStore, bytes: &[u8]| {
+            for (k, chunk) in bytes.chunks(300).enumerate() {
+                let op = DiskOp::SnapWrite {
+                    offset: k as u64 * 300,
+                    bytes: Bytes::copy_from_slice(chunk),
+                };
+                assert_eq!(store.run(op), DiskDone::Done);
+            }
+        };
+        let install = |store: &mut SegmentStore, lsn: u64, len: u64| {
+            store.run(DiskOp::SnapInstall { lsn, len })
+        };
+        // Damaged on its way: the whole fails its check, and goes.
+        let mut damaged = file.clone();
+        damaged[1000] ^= 0x04;
+        write(&mut store, &damaged);
+        assert_eq!(install(&mut store, 40, len), DiskDone::Refused);
+        assert!(!disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
+        // Whole, but not the snapshot named, or not all of it.
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 41, len), DiskDone::Refused);
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 40, len - 1), DiskDone::Refused);
+        // Nothing was received at all.
+        assert_eq!(install(&mut store, 40, len), DiskDone::Refused);
+        // Larger than any snapshot the store would read.
+        let far = DiskOp::SnapWrite {
+            offset: DEFAULT_MAX_SNAPSHOT_BYTES + SNAPSHOT_HEADER as u64,
+            bytes: Bytes::from_static(b"x"),
+        };
+        assert_eq!(store.run(far), DiskDone::Refused);
+        assert_eq!(store.stats().refused, 5);
+        // Whole and as named: it takes its place among the snapshots, and
+        // outlives a crash.
+        write(&mut store, &file);
+        assert_eq!(install(&mut store, 40, len), DiskDone::Done);
+        assert_eq!(store.stats().installed, 1);
+        drop(store);
+        disk.crash();
+        {
+            use zr_core::SnapshotStore;
+            let mut snapshots = FileSnapshotStore::new(disk.dir(SNAP)).unwrap();
+            assert_eq!(snapshots.latest().unwrap(), Some((Lsn(40), payload)));
+        }
+        // What a transfer cut short leaves behind goes at the next start.
+        let (mut store, _, _) = boot(&disk);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        write(&mut store, &file[..600]);
+        drop(store);
+        assert!(disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
+        let (mut store, _, _) = boot(&disk);
+        store.keep_snapshots(disk.dir(SNAP)).unwrap();
+        assert!(!disk.dir(SNAP).exists(RECEIVED_SNAPSHOT).unwrap());
+    }
+
+    #[test]
+    fn a_shape_takes_the_larger_of_4096_bytes_and_what_the_device_aligns_to() {
+        assert_eq!(Shape::unit_for(1), 4096);
+        assert_eq!(Shape::unit_for(512), 4096);
+        assert_eq!(Shape::unit_for(8192), 8192);
+        assert!(Shape::new(5000, 12, SECRET, 9).is_none());
+        assert!(Shape::new(4096, MIN_SEGMENT_UNITS - 1, SECRET, 9).is_none());
+        assert!(Shape::new(4096, MAX_SEGMENT_UNITS + 1, SECRET, 9).is_none());
+        let shape = Shape::new(8192, 12, SECRET, 9).unwrap();
+        assert_eq!(shape.unit(), 8192);
+        assert_eq!(shape.segment_units(), 12);
+        assert_eq!(shape.segment_bytes(), 12 * 8192);
+        assert_eq!(segment_of(&segment_file(7)), Some(7));
+        assert_eq!(segment_of("00000000000000000007.batch"), None);
+    }
+
+    #[test]
+    fn appends_fill_segment_after_segment_and_a_start_finds_what_the_store_knew() {
+        let disk = formatted(11);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 8, b"roll");
+        // A segment of twelve units holds three batches of one unit: after
+        // its header, a mark, the frame and the mark that covers it for
+        // each, and then no room for a fourth.
+        assert_eq!(place(&store, 1), (1, 2, 1));
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        assert_eq!(place(&store, 8), (3, 5, 1));
+        let counters = store.counters().clone();
+        assert_eq!(counters.frames, 8);
+        assert_eq!(counters.frame_writes, 8);
+        assert_eq!(counters.marks_at_head, 8);
+        // One after each frame, and one to end each of the two segments
+        // that filled.
+        assert_eq!(counters.marks_alone, 10);
+        assert_eq!(counters.append_syncs, 18);
+        // Only the first segment was not made ahead.
+        assert_eq!(counters.waited_for_segment, 1);
+        assert_eq!(counters.prepared, 3);
+        assert_eq!(counters.retried, 0);
+        for (k, frame) in frames.iter().enumerate() {
+            let first = k as u64 + 1;
+            assert_eq!(
+                store.run(DiskOp::Read { first }),
+                DiskDone::Read(Some(frame.clone()))
+            );
+        }
+        let knew = fingerprint(&store);
+        drop(store);
+        disk.crash();
+        let (store, found, stats) = boot_n(&disk, 12);
+        assert_eq!(stats, BootStats::default());
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(store.counters().start_steps, 0);
+        assert_eq!(fingerprint(&store), knew);
+    }
+
+    #[test]
+    fn a_cut_inside_a_segment_at_its_start_and_of_the_whole_log_each_leave_a_log_that_goes_on() {
+        let disk = formatted(12);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let mut frames = append(&mut store, 8, b"cut");
+        let names = |disk: &SimDisk| disk.dir(LOG).list().unwrap().len();
+        // Inside the last segment: batch 8 goes, and two marks stand where
+        // its frame did.
+        assert_eq!(store.run(DiskOp::Truncate { after: 7 }), DiskDone::Done);
+        assert_eq!(store.stats().removed, 1);
+        frames.truncate(7);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        assert_eq!(store.run(DiskOp::Read { first: 8 }), DiskDone::Read(None));
+        extend(&mut store, &mut frames, 1, b"again");
+        assert_eq!(place(&store, 8), (3, 8, 1));
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        // At the start of a segment: the segment goes whole, and the file
+        // made ahead before it.
+        assert_eq!(names(&disk), 4);
+        assert_eq!(store.run(DiskOp::Truncate { after: 6 }), DiskDone::Done);
+        assert_eq!(store.stats().removed, 3);
+        assert_eq!(names(&disk), 2);
+        frames.truncate(6);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        extend(&mut store, &mut frames, 2, b"third");
+        assert_eq!(place(&store, 7), (3, 2, 1));
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        // Into an earlier segment: the later ones go, and what is appended
+        // next finds no room after the marks and starts the second anew.
+        assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Done);
+        assert_eq!(names(&disk), 1);
+        frames.truncate(2);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        extend(&mut store, &mut frames, 2, b"fourth");
+        assert_eq!(place(&store, 3), (2, 2, 1));
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        // Of everything: no file is left, and the log starts anew.
+        assert_eq!(store.run(DiskOp::Truncate { after: 0 }), DiskDone::Done);
+        assert_eq!(names(&disk), 0);
+        frames.clear();
+        assert!(agrees(&disk, 12, &store).batches.is_empty());
+        extend(&mut store, &mut frames, 4, b"anew");
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert_eq!(stats, BootStats::default());
+    }
+
+    #[test]
+    fn a_release_hides_batches_at_once_and_removes_the_segments_that_hold_nothing_later() {
+        let disk = formatted(13);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let mut frames = append(&mut store, 8, b"release");
+        // Through 4: the first segment goes. The second stays for 5 and 6,
+        // and 4 in it is hidden.
+        release(&mut store, &frames, 4);
+        assert_eq!(store.stats().released, 4);
+        assert_eq!(disk.dir(LOG).list().unwrap().len(), 3);
+        assert_eq!(store.run(DiskOp::Read { first: 4 }), DiskDone::Read(None));
+        assert_eq!(
+            store.run(DiskOp::Read { first: 5 }),
+            DiskDone::Read(Some(frames[4].clone()))
+        );
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames[4..]));
+        // Through the end: every segment goes, and only the file made
+        // ahead is left.
+        release(&mut store, &frames, 8);
+        assert_eq!(store.stats().released, 8);
+        assert_eq!(disk.dir(LOG).list().unwrap(), vec![segment_file(4)]);
+        assert!(agrees(&disk, 12, &store).batches.is_empty());
+        // The log goes on from there, in that file.
+        extend(&mut store, &mut frames, 2, b"on");
+        assert_eq!(place(&store, 9), (4, 2, 1));
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames[8..]));
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames[8..]));
+        assert_eq!(stats, BootStats::default());
+    }
+
+    #[test]
+    fn a_batch_that_does_not_follow_is_refused_until_the_log_is_released_whole() {
+        let disk = formatted(14);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 2, b"gone");
+        let (far, _) = frame(30, 7, b"far");
+        let op = || DiskOp::Append {
+            first: 30,
+            frame: far.clone(),
+        };
+        // Refused, and the store stops as it does after a failed write.
+        assert_eq!(store.run(op()), DiskDone::Failed);
+        assert!(store.stopped());
+        drop(store);
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        // A log released whole holds no position: it takes any.
+        release(&mut store, &frames, 2);
+        assert_eq!(store.run(op()), DiskDone::Done);
+        let found = agrees(&disk, 12, &store);
+        assert_eq!(found_as(&found), vec![(30, true, true)]);
+    }
+
+    #[test]
+    fn a_segment_header_that_is_lost_is_written_again_at_a_start_and_nothing_else_is_written_over()
+    {
+        let disk = formatted(15);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 5, b"header");
+        let knew = fingerprint(&store);
+        drop(store);
+        assert!(disk.corrupt(LOG, &segment_file(2), 10, 0x40));
+        disk.record_rewrites();
+        let (store, found, stats) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats, BootStats::default());
+        assert_eq!(store.counters().start_steps, 1);
+        assert_eq!(fingerprint(&store), knew);
+        let rewrites = disk.take_rewrites();
+        assert!(!rewrites.is_empty());
+        for (dir, name, span) in rewrites {
+            assert_eq!((dir.as_str(), name), (LOG, segment_file(2)));
+            assert!(span.end <= UNIT, "a write over {span:?}");
+        }
+        drop(store);
+        // The second start has nothing to do.
+        let (store, _, _) = boot_n(&disk, 12);
+        assert_eq!(store.counters().start_steps, 0);
+        assert_eq!(fingerprint(&store), knew);
+        assert!(disk.take_rewrites().is_empty());
+    }
+
+    #[test]
+    fn a_frame_whose_header_is_lost_is_known_by_the_copy_in_the_mark_after_it_and_written_again() {
+        let disk = formatted(16);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 3, b"copy");
+        let (seq, at, _) = place(&store, 2);
+        drop(store);
+        let damaged = u64::from(at) * UNIT + 8;
+        assert!(disk.corrupt(LOG, &segment_file(seq), damaged, 0x01));
+        let (mut store, found, stats) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, true, false), (3, true, true)]
+        );
+        assert_eq!(stats.faulty, 1);
+        assert_eq!(store.counters().start_steps, 0);
+        // What lies there is given as it is, and passes no check.
+        let DiskDone::Read(Some(bytes)) = store.run(DiskOp::Read { first: 2 }) else {
+            panic!("a read");
+        };
+        assert!(check_batch(&bytes).is_err());
+        let op = DiskOp::Replace {
+            first: 2,
+            frame: frames[1].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        assert_eq!(store.stats().replaced, 1);
+        assert_eq!(
+            store.run(DiskOp::Read { first: 2 }),
+            DiskDone::Read(Some(frames[1].clone()))
+        );
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot_n(&disk, 12);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats, BootStats::default());
+    }
+
+    #[test]
+    fn a_run_of_frames_whose_headers_are_lost_is_one_batch_until_each_is_written_again() {
+        let disk = formatted(17);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 4, b"run");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        drop(store);
+        // The frames of 2 and 3 lose their headers, and so do the marks
+        // around them: nothing says where one ends and the next starts.
+        for unit in 5..=9 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, stats) = boot(&disk);
+        assert_eq!(
+            found_as(&found),
+            vec![(1, true, true), (2, false, false), (4, true, true)]
+        );
+        assert_eq!(stats.faulty, 1);
+        assert_eq!(place(&store, 2), (1, 5, 5));
+        assert_eq!(store.run(DiskOp::Read { first: 3 }), DiskDone::Read(None));
+        let mut reader = store.reader();
+        assert!(matches!(
+            read(&mut reader, 1, 9),
+            Err(LogError::Corrupt { lsn: Lsn(2), .. })
+        ));
+        // 2 written again: what is left of the units is a batch that
+        // starts at 3.
+        let op = |k: usize| DiskOp::Replace {
+            first: k as u64 + 1,
+            frame: frames[k].clone(),
+        };
+        assert_eq!(store.run(op(1)), DiskDone::Done);
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        assert_eq!(place(&store, 3), (1, 6, 4));
+        let found = agrees(&disk, 16, &store);
+        assert_eq!(
+            found_as(&found),
+            vec![
+                (1, true, true),
+                (2, true, true),
+                (3, false, false),
+                (4, true, true)
+            ]
+        );
+        // 3 written again, where the units that were left start.
+        assert_eq!(store.run(op(2)), DiskDone::Done);
+        assert_eq!(place(&store, 3), (1, 6, 1));
+        let found = agrees(&disk, 16, &store);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(read(&mut reader, 1, 9).unwrap(), (records_of(&frames), 5));
+    }
+
+    #[test]
+    fn a_log_whose_last_frame_lost_its_header_and_its_mark_is_open_until_it_is_written_again() {
+        let disk = formatted(18);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let mut frames = append(&mut store, 2, b"open");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        drop(store);
+        for unit in [5, 6] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, stats) = boot_n(&disk, 12);
+        assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
+        // The start cleared what followed the frame, and wrote the mark of
+        // an end that is open, in two units.
+        assert_eq!(stats.recorded, 2);
+        assert_eq!(store.counters().start_steps, 3);
+        assert!(store.open);
+        // Nothing is appended to a log whose end is not known.
+        let (third, _) = frame(3, 0, b"three");
+        let op = DiskOp::Append {
+            first: 3,
+            frame: third,
+        };
+        assert_eq!(store.run(op), DiskDone::Failed);
+        assert!(store.stopped());
+        drop(store);
+        let (mut store, found, _) = boot_n(&disk, 12);
+        assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
+        assert_eq!(store.counters().start_steps, 0);
+        // Written again, the batch closes the log, and the log goes on.
+        let op = DiskOp::Replace {
+            first: 2,
+            frame: frames[1].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        assert!(!store.open);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+        extend(&mut store, &mut frames, 2, b"closed");
+        let found = agrees(&disk, 12, &store);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_made_for_a_segment_is_made_once_more_and_then_stops_the_store() {
+        // The file of the first segment fails once: the append makes it
+        // again and goes on.
+        let disk = formatted(19);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        disk.fail_next_creates_in(LOG, 1);
+        let mut frames = Vec::new();
+        extend(&mut store, &mut frames, 3, b"once");
+        assert_eq!(store.counters().retried, 1);
+        assert_eq!(store.counters().waited_for_segment, 1);
+        // The file made ahead fails: the append that needs it finds that
+        // out, and makes it again.
+        disk.fail_next_creates_in(LOG, 1);
+        extend(&mut store, &mut frames, 4, b"ahead");
+        assert_eq!(store.counters().retried, 2);
+        assert_eq!(store.counters().waited_for_segment, 2);
+        assert_eq!(place(&store, 7), (3, 2, 1));
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
+
+        // Twice in a row: the store stops, and nothing is left behind.
+        let disk = formatted(20);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        disk.fail_next_creates_in(LOG, 2);
+        let (f, _) = frame(1, 0, b"never");
+        assert_eq!(
+            store.run(DiskOp::Append { first: 1, frame: f }),
+            DiskDone::Failed
+        );
+        assert!(store.stopped());
+        assert_eq!(store.counters().retried, 1);
+        assert_eq!(store.stats().failed, 1);
+        assert!(disk.dir(LOG).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_sync_change_of_length_removal_or_sync_of_the_directory_stops_the_store_for_good() {
+        for fault in 0..4 {
+            let disk = formatted(40 + fault);
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 5, b"fail");
+            let end = check_batch(&frames[4]).unwrap();
+            let (sixth, _) = frame(6, end.hash(), b"six");
+            // With each, what a new start may find afterwards: the first
+            // batch, and the last at the least and at the most.
+            let (op, from, to) = match fault {
+                0 => {
+                    // The frame may be in the file all the same.
+                    disk.fail_next_syncs_in(LOG, 1);
+                    let op = DiskOp::Append {
+                        first: 6,
+                        frame: sixth.clone(),
+                    };
+                    (op, 1, (5, 6))
+                }
+                1 => {
+                    disk.fail_next_set_lens_in(LOG, 1);
+                    (DiskOp::Truncate { after: 4 }, 1, (5, 5))
+                }
+                2 => {
+                    disk.fail_next_removes_in(LOG, 1);
+                    (DiskOp::Truncate { after: 3 }, 1, (5, 5))
+                }
+                _ => {
+                    let state = released(&check_batch(&frames[2]).unwrap());
+                    assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+                    disk.fail_next_dir_syncs_in(LOG, 1);
+                    (DiskOp::Release { upto: 3 }, 4, (5, 5))
+                }
+            };
+            assert_eq!(store.run(op), DiskDone::Failed, "fault {fault}");
+            assert!(store.stopped());
+            assert_eq!(store.stats().failed, 1);
+            // Nothing is tried again: what follows fails, and none of it
+            // reaches the disk.
+            let quiet = disk.stats_in(LOG);
+            assert_eq!(store.run(DiskOp::Truncate { after: 1 }), DiskDone::Failed);
+            let op = DiskOp::Append {
+                first: 6,
+                frame: sixth,
+            };
+            assert_eq!(store.run(op), DiskDone::Failed);
+            assert_eq!(disk.stats_in(LOG), quiet, "fault {fault}");
+            assert_eq!(store.stats().failed, 1);
+            // A new start reads back what the files hold: a log that is
+            // whole.
+            drop(store);
+            let (_, found, _) = boot_n(&disk, 12);
+            assert!(
+                found.batches.iter().all(|b| b.intact && b.header.is_some()),
+                "fault {fault}"
+            );
+            let firsts: Vec<u64> = found.batches.iter().map(|b| b.first).collect();
+            let last = firsts.last().copied().unwrap_or(0);
+            assert!(
+                (from..=last).eq(firsts.iter().copied()) && to.0 <= last && last <= to.1,
+                "fault {fault}: the log holds {firsts:?}"
+            );
+        }
+    }
+
+    /// What a store did to the directory of its log, as the tests count
+    /// it.
+    struct Seen {
+        /// The size of a unit, in bytes.
+        unit: u64,
+        /// Reads of the files.
+        reads: AtomicU64,
+        /// Listings of the directory.
+        lists: AtomicU64,
+        /// Writes and changes of length that are not whole units.
+        ragged: AtomicU64,
+    }
+
+    /// The directory of the log as these tests hand it to a store. It
+    /// counts what the store does, and when it is `slow` it makes a file
+    /// ahead in steps, as a directory that works in the background does,
+    /// where the simulated one makes it at once: the file with its length,
+    /// then at one poll each the sync of the file, the sync of the
+    /// directory and the answer.
+    struct Probe {
+        inner: Arc<dyn Dir>,
+        seen: Arc<Seen>,
+        slow: bool,
+    }
+
+    impl Probe {
+        fn counted(&self, inner: Box<dyn File>) -> Box<dyn File> {
+            let seen = self.seen.clone();
+            Box::new(Counted { inner, seen })
+        }
+    }
+
+    impl Dir for Probe {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.seen.lists.fetch_add(1, Ordering::Relaxed);
+            self.inner.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.inner.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.counted(self.inner.open(name)?))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.counted(self.inner.create(name)?))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.inner.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.inner.subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            if !self.slow {
+                return self.inner.begin_prepare(name, len);
+            }
+            let mut file = match self.inner.create(name) {
+                Ok(file) => file,
+                Err(e) => return Box::new(zr_io::Ready(Some(Err(e)))),
+            };
+            if let Err(e) = file.set_len(len) {
+                let _ = self.inner.remove(name);
+                return Box::new(zr_io::Ready(Some(Err(e))));
+            }
+            let dir = self.inner.clone();
+            Box::new(Slow {
+                dir,
+                file,
+                polls: 0,
+            })
+        }
+    }
+
+    /// A file being made ahead by a [`Probe`] that is slow.
+    struct Slow {
+        dir: Arc<dyn Dir>,
+        file: Box<dyn File>,
+        polls: u32,
+    }
+
+    impl zr_io::Pending for Slow {
+        fn poll(&mut self) -> Option<io::Result<()>> {
+            self.polls += 1;
+            match self.polls {
+                1 => self.file.sync().err().map(Err),
+                2 => self.dir.sync().err().map(Err),
+                _ => Some(Ok(())),
+            }
+        }
+
+        fn wait(&mut self, _timeout: Duration) {}
+    }
+
+    /// A file of a [`Probe`].
+    struct Counted {
+        inner: Box<dyn File>,
+        seen: Arc<Seen>,
+    }
+
+    impl Counted {
+        fn whole(&self, bytes: u64) {
+            if !bytes.is_multiple_of(self.seen.unit) {
+                self.seen.ragged.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl File for Counted {
+        fn len(&self) -> io::Result<u64> {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.seen.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.whole(offset);
+            self.whole(data.len() as u64);
+            self.inner.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.inner.sync()
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.whole(len);
+            self.inner.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.inner.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            self.inner.poll_write_sync()
+        }
+    }
+
+    /// A simulated disk with a replica formatted on it, and the directory
+    /// of its log behind a [`Probe`].
+    struct Stage {
+        disk: SimDisk,
+        seen: Arc<Seen>,
+        unit: u32,
+        n: u32,
+        slow: bool,
+    }
+
+    impl Stage {
+        fn new(seed: u64, n: u32, slow: bool) -> Stage {
+            Stage::sized(seed, UNIT as u32, n, slow)
+        }
+
+        fn sized(seed: u64, unit: u32, n: u32, slow: bool) -> Stage {
+            let disk = formatted(seed);
+            disk.record_rewrites();
+            let seen = Arc::new(Seen {
+                unit: u64::from(unit),
+                reads: AtomicU64::new(0),
+                lists: AtomicU64::new(0),
+                ragged: AtomicU64::new(0),
+            });
+            Stage {
+                disk,
+                seen,
+                unit,
+                n,
+                slow,
+            }
+        }
+
+        fn log(&self) -> Arc<dyn Dir> {
+            Arc::new(Probe {
+                inner: self.disk.dir(LOG),
+                seen: self.seen.clone(),
+                slow: self.slow,
+            })
+        }
+
+        fn shape(&self) -> Shape {
+            Shape::new(self.unit, self.n, SECRET, 9).unwrap()
+        }
+
+        fn boot(&self) -> Started {
+            SegmentStore::boot(self.log(), self.disk.dir(META), self.shape()).unwrap()
+        }
+
+        /// A start that stops right after it issued its step number
+        /// `stop`: `None` if it did, and the store if it had fewer steps
+        /// to take.
+        fn boot_until(&self, stop: u64) -> Option<Started> {
+            SegmentStore::start(self.log(), self.disk.dir(META), self.shape(), Some(stop)).unwrap()
+        }
+
+        fn reads(&self) -> u64 {
+            self.seen.reads.load(Ordering::Relaxed)
+        }
+
+        /// The writes that went over durable data in the directory of the
+        /// log since this was last asked: the file and the bytes.
+        fn rewrites(&self) -> Vec<(String, Range<u64>)> {
+            let log = |(dir, name, span): (String, String, Range<u64>)| {
+                (dir == LOG).then_some((name, span))
+            };
+            self.disk
+                .take_rewrites()
+                .into_iter()
+                .filter_map(log)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_append_waits_for_the_file_of_its_segment_while_it_is_being_made() {
+        let stage = Stage::new(21, 12, true);
+        let (mut store, _, _) = stage.boot();
+        let (f, _) = frame(1, 0, b"slow");
+        let mut pending = store.begin(DiskOp::Append { first: 1, frame: f });
+        let mut waits = Vec::new();
+        let done = loop {
+            let done = store.step(&mut pending);
+            waits.push(pending.waiting());
+            if let Some(done) = done {
+                break done;
+            }
+        };
+        assert_eq!(done, DiskDone::Done);
+        // Two steps find the file not made yet and do nothing. Then the
+        // write, the mark that covers it, and the answer.
+        assert_eq!(waits, vec![true, true, false, false, false]);
+        assert_eq!(store.counters().waited_for_segment, 1);
+        // A crash while the next file is being made leaves a log that
+        // starts and goes on, whatever became of that file.
+        drop(store);
+        stage.disk.crash();
+        let (mut store, found, _) = stage.boot();
+        let (first, _) = frame(1, 0, b"slow");
+        let mut frames = vec![first];
+        assert_eq!(report(&found), want(&frames));
+        extend(&mut store, &mut frames, 7, b"on");
+        drop(store);
+        stage.disk.crash();
+        let (_, found, _) = stage.boot();
+        assert_eq!(report(&found), want(&frames));
+    }
+
+    #[test]
+    fn an_append_is_two_durable_writes_and_one_more_for_each_segment_it_ends() {
+        let stage = Stage::new(24, 12, true);
+        let (mut store, _, _) = stage.boot();
+        let mut frames = Vec::new();
+        extend(&mut store, &mut frames, 1, b"first");
+        // What one more append costs: writes, syncs of files and syncs of
+        // the directory as the disk counts them, then the durable writes
+        // and the waits for a file as the store counts them.
+        let cost = |store: &mut SegmentStore, frames: &mut Vec<Bytes>| {
+            let (disk, counters) = (stage.disk.stats_in(LOG), store.counters().clone());
+            extend(store, frames, 1, b"next");
+            let (now, after) = (stage.disk.stats_in(LOG), store.counters().clone());
+            (
+                now.writes - disk.writes,
+                now.syncs - disk.syncs,
+                now.dir_syncs - disk.dir_syncs,
+                after.append_syncs - counters.append_syncs,
+                after.waited_for_segment - counters.waited_for_segment,
+            )
+        };
+        // Inside a segment: the mark and the frame, then the mark that
+        // covers it.
+        assert_eq!(cost(&mut store, &mut frames), (2, 2, 0, 2, 0));
+        assert_eq!(cost(&mut store, &mut frames), (2, 2, 0, 2, 0));
+        // The file of the next segment comes ready in the background.
+        while matches!(store.disk.spare, Spare::Preparing { .. }) {
+            store.disk.poll_spare();
+        }
+        assert_eq!(store.disk.spare, Spare::Ready(2));
+        // Into the next segment: one more write, for the mark that ends
+        // the one before. No file is made on the way, and the directory is
+        // not synced.
+        assert_eq!(cost(&mut store, &mut frames), (3, 3, 0, 3, 0));
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        assert_eq!(cost(&mut store, &mut frames), (2, 2, 0, 2, 0));
+        assert_eq!(cost(&mut store, &mut frames), (2, 2, 0, 2, 0));
+        // Found not ready, the file is waited for: its sync and the sync
+        // of the directory fall on the way of the append.
+        assert_eq!(cost(&mut store, &mut frames), (3, 4, 1, 3, 1));
+        assert_eq!(place(&store, 7), (3, 2, 1));
+    }
+
+    #[test]
+    fn a_reader_finds_batches_through_the_index_and_lists_no_directory() {
+        let stage = Stage::new(22, 12, false);
+        let (mut store, _, _) = stage.boot();
+        let mut frames = append(&mut store, 8, b"read");
+        let end = check_batch(&frames[7]).unwrap();
+        let payloads: [&[u8]; 3] = [b"nine", b"ten", b"eleven"];
+        let (three, _) = batch(9, end.hash(), &payloads);
+        let op = DiskOp::Append {
+            first: 9,
+            frame: three.clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        frames.push(three);
+        let all = records_of(&frames);
+        let mut reader = store.reader();
+        assert_eq!(reader.last(), Lsn(u64::MAX - 1));
+        // Everything, across three segments.
+        assert_eq!(read(&mut reader, 1, usize::MAX).unwrap(), (all.clone(), 12));
+        // No more than asked for, and from the middle of a batch.
+        assert_eq!(read(&mut reader, 1, 3).unwrap(), (all[..3].to_vec(), 4));
+        assert_eq!(read(&mut reader, 10, 1).unwrap(), (all[9..10].to_vec(), 11));
+        // Nothing after the end, until there is.
+        assert_eq!(read(&mut reader, 12, 5).unwrap(), (Vec::new(), 12));
+        extend(&mut store, &mut frames, 1, b"twelve");
+        let all = records_of(&frames);
+        assert_eq!(read(&mut reader, 11, 5).unwrap(), (all[10..].to_vec(), 13));
+        // A reader opened as the replica opens one reads the same.
+        let open = store.opener();
+        let mut other = (open.as_ref())().unwrap();
+        let mut got = Vec::new();
+        let next = other
+            .read(Lsn(1), usize::MAX, &mut |lsn: Lsn, record: &[u8]| {
+                got.push((lsn.0, record.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!((got, next), (all.clone(), Lsn(13)));
+        other.release_before(Lsn(5)).unwrap();
+        // Released: out of range at once, whatever segment the reader was
+        // in, and whether the batch's segment is gone or not.
+        release(&mut store, &frames, 4);
+        assert!(matches!(
+            read(&mut reader, 2, 5),
+            Err(LogError::OutOfRange(Lsn(2)))
+        ));
+        assert!(matches!(
+            read(&mut reader, 4, 5),
+            Err(LogError::OutOfRange(Lsn(4)))
+        ));
+        assert_eq!(
+            read(&mut reader, 5, usize::MAX).unwrap(),
+            (all[4..].to_vec(), 13)
+        );
+        // A cut, and other batches in the place of those it took: the
+        // reader gives what the log holds now.
+        assert_eq!(store.run(DiskOp::Truncate { after: 6 }), DiskDone::Done);
+        frames.truncate(6);
+        let all = records_of(&frames);
+        assert_eq!(
+            read(&mut reader, 5, usize::MAX).unwrap(),
+            (all[4..].to_vec(), 7)
+        );
+        extend(&mut store, &mut frames, 3, b"other");
+        let all = records_of(&frames);
+        assert_eq!(
+            read(&mut reader, 5, usize::MAX).unwrap(),
+            (all[4..].to_vec(), 10)
+        );
+        // Damage: the batch is named, and what lies before it was given.
+        let (seq, at, _) = place(&store, 6);
+        let damaged = u64::from(at) * UNIT + 55;
+        assert!(stage.disk.corrupt(LOG, &segment_file(seq), damaged, 0x20));
+        let mut got = Vec::new();
+        let failed = reader.read(Lsn(5), usize::MAX, &mut |lsn: Lsn, _: &[u8]| {
+            got.push(lsn.0);
+            Ok(())
+        });
+        assert!(matches!(failed, Err(LogError::Corrupt { lsn: Lsn(6), .. })));
+        assert_eq!(got, vec![5]);
+        // The start listed the directory once, and nothing has since.
+        assert_eq!(stage.seen.lists.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_start_is_refused_by_files_that_are_not_of_this_log_and_changes_none_of_them() {
+        let disk = formatted(23);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 8, b"mine");
+        drop(store);
+        let names = disk.dir(LOG).list().unwrap();
+        let files = |disk: &SimDisk| -> Vec<Option<Vec<u8>>> {
+            names.iter().map(|n| disk.read_file(LOG, n)).collect()
+        };
+        let before = files(&disk);
+        let refused = |shape: Option<Shape>| {
+            let shape = shape.expect("a shape");
+            match SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape) {
+                Ok(_) => panic!("the start was not refused"),
+                Err(e) => e.kind(),
+            }
+        };
+        let not_this = io::ErrorKind::InvalidData;
+        // Sealed under another secret.
+        assert_eq!(
+            refused(Shape::new(4096, 12, LogSecret::new(77), 9)),
+            not_this
+        );
+        // Segments of another size.
+        assert_eq!(refused(Shape::new(4096, 16, SECRET, 9)), not_this);
+        // Another cluster's.
+        assert_eq!(refused(Shape::new(4096, 12, SECRET, 10)), not_this);
+        assert_eq!(before, files(&disk));
+        let (store, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        drop(store);
+        // A segment is missing from the middle of the log.
+        disk.dir(LOG).remove(&segment_file(2)).unwrap();
+        assert_eq!(refused(Shape::new(4096, 12, SECRET, 9)), not_this);
+    }
+
+    #[test]
+    fn a_start_reads_no_more_for_what_was_released() {
+        // Each time three segments are left and the file made ahead, with
+        // nine batches above the position released.
+        let reads = |count: u64, gone: usize| {
+            let stage = Stage::new(25, 16, false);
+            let (mut store, _, _) = stage.boot();
+            let frames = append(&mut store, count, b"kept");
+            release(&mut store, &frames, gone);
+            drop(store);
+            let before = stage.reads();
+            let (_, found, _) = stage.boot();
+            assert_eq!(found.batches.len(), count as usize - gone);
+            assert_eq!(stage.disk.dir(LOG).list().unwrap().len(), 4);
+            stage.reads() - before
+        };
+        let (few, many) = (reads(39, 30), reads(199, 190));
+        assert!(few > 0);
+        assert_eq!(few, many);
+    }
+
+    #[test]
+    fn a_start_reads_no_body_at_or_below_the_commit_point_and_a_read_finds_the_damage() {
+        let start = |committed: usize| {
+            let stage = Stage::new(30, 12, false);
+            let (mut store, _, _) = stage.boot();
+            // Frames of two units: a body that is not read is a unit that
+            // is not read.
+            let frames = append(&mut store, 3, &[9u8; 5000]);
+            let header = check_batch(&frames[committed - 1]).unwrap();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: header.last(),
+                commit_chain_hash: header.hash(),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            let (seq, at, _) = place(&store, 2);
+            drop(store);
+            let damaged = u64::from(at) * UNIT + 600;
+            assert!(stage.disk.corrupt(LOG, &segment_file(seq), damaged, 0x10));
+            let before = stage.reads();
+            let (mut store, found, stats) = stage.boot();
+            let reads = stage.reads() - before;
+            assert_eq!(found.batches.len(), 3);
+            // Whatever the start says of it, a read finds it.
+            let DiskDone::Read(Some(bytes)) = store.run(DiskOp::Read { first: 2 }) else {
+                panic!("a read");
+            };
+            assert!(check_batch(&bytes).is_err());
+            let mut reader = store.reader();
+            assert!(matches!(
+                read(&mut reader, 1, 9),
+                Err(LogError::Corrupt { lsn: Lsn(2), .. })
+            ));
+            (stats.faulty, found.batches[1].intact, reads)
+        };
+        // Committed through 3: the damaged body of 2 is not read, and 2 is
+        // reported whole.
+        let (faulty, intact, few) = start(3);
+        assert_eq!((faulty, intact), (0, true));
+        // Committed through 1: it is read, and found.
+        let (faulty, intact, more) = start(1);
+        assert_eq!((faulty, intact), (1, false));
+        assert!(few < more, "{few} reads against {more}");
+    }
+
+    #[test]
+    fn every_write_is_whole_units_of_the_size_the_store_was_made_with() {
+        for unit in [4096, 8192] {
+            let stage = Stage::sized(27, unit, 8, false);
+            let (mut store, _, _) = stage.boot();
+            let mut frames = Vec::new();
+            extend(&mut store, &mut frames, 3, &[3u8; 100]);
+            extend(&mut store, &mut frames, 2, &[4u8; 9000]);
+            assert_eq!(store.run(DiskOp::Truncate { after: 4 }), DiskDone::Done);
+            frames.truncate(4);
+            release(&mut store, &frames, 1);
+            let op = DiskOp::Replace {
+                first: 3,
+                frame: frames[2].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+            drop(store);
+            stage.disk.crash();
+            let (_, found, _) = stage.boot();
+            assert_eq!(report(&found), want(&frames[1..]));
+            assert_eq!(stage.seen.ragged.load(Ordering::Relaxed), 0, "unit {unit}");
+        }
+    }
+
+    /// One act of a history.
+    #[derive(Clone, Debug)]
+    enum Act {
+        /// A batch appended.
+        Append(Bytes),
+        /// Everything after a position cut away.
+        Cut(u64),
+        /// The superblock written with a later base, and the log released
+        /// up to it.
+        Release(SuperblockState),
+        /// The body of a batch damaged, and the batch written again.
+        Repair(u64, Bytes),
+        /// The store stopped and started, with no crash.
+        Restart,
+    }
+
+    impl Act {
+        fn tell(&self) -> String {
+            match self {
+                Act::Append(frame) => {
+                    let header = check_batch(frame).unwrap();
+                    format!("append {}..={}", header.first.0, header.last().0)
+                }
+                Act::Cut(after) => format!("cut after {after}"),
+                Act::Release(state) => format!("release through {}", state.base.0),
+                Act::Repair(first, _) => format!("damage and repair {first}"),
+                Act::Restart => "restart".to_string(),
+            }
+        }
+    }
+
+    /// What the log holds above its base, as the test knows it.
+    #[derive(Clone, Debug)]
+    struct Truth {
+        /// The last position released, and the chain hash there.
+        base: (u64, u64),
+        batches: Vec<(BatchHeader, Bytes)>,
+    }
+
+    impl Truth {
+        /// Where the log ends: the position, and the chain hash there.
+        fn end(&self) -> (u64, u64) {
+            let end = |(h, _): &(BatchHeader, Bytes)| (h.last().0, h.hash());
+            self.batches.last().map_or(self.base, end)
+        }
+
+        /// What a start must report of it.
+        fn report(&self) -> Vec<(u64, u64)> {
+            let one = |(h, _): &(BatchHeader, Bytes)| (h.first.0, h.hash());
+            self.batches.iter().map(one).collect()
+        }
+
+        fn records(&self) -> Vec<(u64, Vec<u8>)> {
+            let frames: Vec<Bytes> = self.batches.iter().map(|(_, f)| f.clone()).collect();
+            records_of(&frames)
+        }
+    }
+
+    /// A batch of one to three records whose frame takes one to three
+    /// units, after a log that ends at `end`.
+    fn some_batch(rng: &mut Rng, end: (u64, u64)) -> (BatchHeader, Bytes) {
+        let bytes = match rng.below(3) {
+            0 => 200 + rng.below(3000),
+            1 => 4200 + rng.below(3000),
+            _ => 8300 + rng.below(3000),
+        } as usize;
+        let count = 1 + rng.below(3) as usize;
+        let fill = 1 + rng.below(255) as u8;
+        let mut records = Records::new();
+        for _ in 0..count {
+            records.push(&vec![fill; bytes / count]);
+        }
+        let mut out = Vec::new();
+        let hash = encode_batch(&mut out, Lsn(end.0 + 1), 1, end.1, &records);
+        let header = check_batch(&out).unwrap();
+        assert_eq!(header.hash(), hash);
+        (header, Bytes::from(out))
+    }
+
+    /// A history of `len` acts, drawn from `seed`, and what the log holds
+    /// before the first act and after each.
+    fn history(seed: u64, len: usize) -> (Vec<Act>, Vec<Truth>) {
+        let mut rng = Rng::new(seed);
+        let mut truth = Truth {
+            base: (0, 0),
+            batches: Vec::new(),
+        };
+        let mut acts = Vec::new();
+        let mut truths = vec![truth.clone()];
+        for k in 0..len {
+            let held = truth.batches.len() as u64;
+            let roll = if held == 0 || k < 2 { 0 } else { rng.below(12) };
+            let act = match roll {
+                0..=5 => {
+                    let (header, frame) = some_batch(&mut rng, truth.end());
+                    truth.batches.push((header, frame.clone()));
+                    Act::Append(frame)
+                }
+                6 | 7 => {
+                    truth.batches.truncate(rng.below(held) as usize);
+                    Act::Cut(truth.end().0)
+                }
+                8 => {
+                    let gone = 1 + rng.below(held) as usize;
+                    let header = truth.batches[gone - 1].0;
+                    truth.base = (header.last().0, header.hash());
+                    truth.batches = truth.batches.split_off(gone);
+                    Act::Release(released(&header))
+                }
+                9 | 10 => {
+                    let (header, frame) = truth.batches[rng.below(held) as usize].clone();
+                    Act::Repair(header.first.0, frame)
+                }
+                _ => Act::Restart,
+            };
+            acts.push(act);
+            truths.push(truth.clone());
+        }
+        (acts, truths)
+    }
+
+    /// Where a history is stopped for a crash: the act, and how many of
+    /// its steps were taken. No step at all is the act begun, its first
+    /// change in the cache; all of them is the act answered.
+    type Stop = (usize, u64);
+
+    /// The crashes: what becomes of the writes that were not synced.
+    const KINDS: [&str; 6] = [
+        "a crash that loses every write not synced",
+        "a crash that keeps every write",
+        "a crash that tears every write not synced, in sectors",
+        "a crash that tears every write not synced, in blocks of 4 KiB",
+        "a crash that keeps, loses or tears each write by chance",
+        "a crash of the process alone",
+    ];
+    /// Which of [`KINDS`] leaves the machine and its cache up.
+    const PROCESS: usize = 5;
+
+    fn faults(kind: usize) -> Faults {
+        let (never, always) = ((0, 1), (1, 1));
+        match kind {
+            0 => Faults {
+                crash_keep: never,
+                crash_tear: never,
+                ..Faults::default()
+            },
+            1 => Faults {
+                crash_keep: always,
+                ..Faults::default()
+            },
+            2 => Faults {
+                crash_keep: never,
+                crash_tear: always,
+                ..Faults::default()
+            },
+            3 => Faults {
+                crash_keep: never,
+                crash_tear: always,
+                crash_tear_block: always,
+                ..Faults::default()
+            },
+            _ => Faults {
+                crash_tear_block: (1, 2),
+                ..Faults::default()
+            },
+        }
+    }
+
+    /// What an act may write over, of what is durable.
+    enum Over {
+        /// Nothing.
+        Nothing,
+        /// The header of a segment, at a start.
+        Headers,
+        /// The units of the batch a repair is for: the file and the bytes.
+        Units(String, Range<u64>),
+    }
+
+    /// How much the histories covered.
+    #[derive(Default)]
+    struct Tally {
+        /// Places a crash fell: a step of an act of a history.
+        points: u64,
+        /// Starts after a crash that were checked.
+        starts: u64,
+        /// Of those, starts after a crash that fell in a start.
+        cut_short: u64,
+    }
+
+    /// A history, and what the test knows of it.
+    struct Case {
+        acts: Vec<Act>,
+        /// What the log holds before the first act and after each.
+        truths: Vec<Truth>,
+        /// How many steps each act takes when nothing stops it.
+        steps: Vec<u64>,
+        n: u32,
+        slow: bool,
+    }
+
+    impl Case {
+        fn told(&self) -> Vec<String> {
+            self.acts.iter().map(Act::tell).collect()
+        }
+
+        /// Plays the history on a new disk, up to `stop` if one is given.
+        /// With `checks`, everything the test knows is checked after each
+        /// act. Returns the disk, the store as it stands, and how many
+        /// steps each act played whole took.
+        fn play(
+            &self,
+            seed: u64,
+            stop: Option<Stop>,
+            checks: bool,
+        ) -> (Stage, SegmentStore, Vec<u64>) {
+            let stage = Stage::new(seed, self.n, self.slow);
+            let (mut store, found, _) = stage.boot();
+            assert!(found.batches.is_empty());
+            let mut reader = store.reader();
+            let mut steps = Vec::new();
+            for (i, act) in self.acts.iter().enumerate() {
+                stage.rewrites();
+                let mut over = Over::Nothing;
+                let op = match act {
+                    Act::Append(frame) => DiskOp::Append {
+                        first: check_batch(frame).unwrap().first.0,
+                        frame: frame.clone(),
+                    },
+                    Act::Cut(after) => DiskOp::Truncate { after: *after },
+                    Act::Release(state) => {
+                        // Never cut short here: a crash that tears blocks
+                        // could take both copies of the superblock.
+                        assert_eq!(store.run(DiskOp::Superblock(*state)), DiskDone::Done);
+                        DiskOp::Release { upto: state.base.0 }
+                    }
+                    Act::Repair(first, frame) => {
+                        let (seq, at, units) = place(&store, *first);
+                        let name = segment_file(seq);
+                        let from = u64::from(at) * UNIT;
+                        assert!(stage.disk.corrupt(LOG, &name, from + 60, 0x04));
+                        over = Over::Units(name, from..from + u64::from(units) * UNIT);
+                        DiskOp::Replace {
+                            first: *first,
+                            frame: frame.clone(),
+                        }
+                    }
+                    Act::Restart => {
+                        if stop == Some((i, 0)) {
+                            return (stage, store, steps);
+                        }
+                        drop(store);
+                        (store, _, _) = stage.boot();
+                        reader = store.reader();
+                        steps.push(0);
+                        if checks {
+                            self.check_act(&stage, &store, &mut reader, i, Over::Headers);
+                        }
+                        continue;
+                    }
+                };
+                let mut pending = store.begin(op);
+                let mut taken = 0;
+                let done = loop {
+                    if stop == Some((i, taken)) {
+                        return (stage, store, steps);
+                    }
+                    let done = store.step(&mut pending);
+                    taken += 1;
+                    match done {
+                        Some(done) => break done,
+                        None if pending.waiting() => store.disk.wait(),
+                        None => {}
+                    }
+                };
+                assert_eq!(done, DiskDone::Done, "act {i} of {:?}", self.told());
+                if stop == Some((i, taken)) {
+                    return (stage, store, steps);
+                }
+                steps.push(taken);
+                if checks {
+                    self.check_act(&stage, &store, &mut reader, i, over);
+                }
+            }
+            (stage, store, steps)
+        }
+
+        /// After act `i` ran whole: it wrote over nothing but what `over`
+        /// allows, the store and its readers hold what the test knows, and
+        /// a second store started on the same files finds the same and
+        /// has nothing to do.
+        fn check_act(
+            &self,
+            stage: &Stage,
+            store: &SegmentStore,
+            reader: &mut SegmentReader,
+            i: usize,
+            over: Over,
+        ) {
+            let told = format!("after act {i} of {:?}", self.told());
+            for (name, span) in stage.rewrites() {
+                let allowed = match &over {
+                    Over::Nothing => false,
+                    Over::Headers => span.end <= UNIT,
+                    Over::Units(file, units) => {
+                        name == *file && units.start <= span.start && span.end <= units.end
+                    }
+                };
+                assert!(allowed, "{told}: a write went over {span:?} of {name}");
+            }
+            let truth = &self.truths[i + 1];
+            assert_eq!(held(store), truth.report(), "{told}: the store");
+            let records = truth.records();
+            let from = truth.base.0 + 1;
+            let kept_open = read(reader, from, usize::MAX).unwrap().0;
+            assert_eq!(kept_open, records, "{told}: a reader kept open");
+            let new = read(&mut store.reader(), from, usize::MAX).unwrap().0;
+            assert_eq!(new, records, "{told}: a new reader");
+            if truth.base.0 > 0 {
+                let below = read(reader, truth.base.0, 1);
+                assert!(
+                    matches!(below, Err(LogError::OutOfRange(_))),
+                    "{told}: a read of what was released"
+                );
+            }
+            let (other, found, _) = stage.boot();
+            assert_eq!(report(&found), truth.report(), "{told}: a start");
+            assert!(found.batches.iter().all(|b| b.intact), "{told}");
+            assert_eq!(other.counters().start_steps, 0, "{told}");
+            assert_eq!(fingerprint(&other), fingerprint(store), "{told}");
+            assert!(stage.rewrites().is_empty(), "{told}: a start wrote");
+        }
+
+        /// Plays the history to `stop` and crashes there.
+        fn crashed(&self, seed: u64, stop: Stop, kind: usize) -> Stage {
+            let (stage, store, _) = self.play(seed, Some(stop), false);
+            stage.disk.set_faults(faults(kind));
+            drop(store);
+            if kind == PROCESS {
+                stage.disk.crash_process();
+            } else {
+                stage.disk.crash();
+            }
+            stage
+        }
+
+        /// Checks what a start reported after a crash at `stop` against
+        /// what the act that was cut short allows: nothing answered is
+        /// lost, and nothing is reported that is not whole.
+        fn legal(&self, stop: Stop, found: &Boot, told: &str) {
+            let (i, k) = stop;
+            let answered = k == self.steps[i];
+            let before = self.truths[i].report();
+            let after = self.truths[i + 1].report();
+            let got = report(found);
+            let ok = match &self.acts[i] {
+                Act::Append(_) => got == after || (!answered && got == before),
+                // A cut may have gone any part of its way.
+                Act::Cut(_) if answered => got == after,
+                Act::Cut(_) => got.len() >= after.len() && before.starts_with(&got),
+                // The superblock was durable before the release began.
+                Act::Release(_) => got == after,
+                Act::Repair(..) | Act::Restart => got == before,
+            };
+            assert!(
+                ok,
+                "{told}: a start reports {got:?}; the log held {before:?} before the act and \
+                 {after:?} after it"
+            );
+            let mending = match &self.acts[i] {
+                Act::Repair(first, _) if !answered => Some(*first),
+                _ => None,
+            };
+            for batch in &found.batches {
+                assert!(
+                    batch.intact || Some(batch.first) == mending,
+                    "{told}: the batch at {} is reported damaged",
+                    batch.first
+                );
+            }
+        }
+
+        /// Starts on what a crash left and checks the start: what it
+        /// reports is legal, it wrote over nothing but a segment's header,
+        /// a second start finds the same with nothing to do, another crash
+        /// takes nothing of it, and a batch appended after it is taken and
+        /// kept. Returns how many steps the start took.
+        fn starts_whole(&self, stage: &Stage, stop: Stop, told: &str) -> u64 {
+            stage.rewrites();
+            let (store, found, _) = stage.boot();
+            for (name, span) in stage.rewrites() {
+                assert!(
+                    span.end <= UNIT,
+                    "{told}: the start wrote over {span:?} of {name}"
+                );
+            }
+            self.legal(stop, &found, told);
+            let reported = report(&found);
+            let knew = fingerprint(&store);
+            let steps = store.counters().start_steps;
+            drop(store);
+            let (store, again, _) = stage.boot();
+            assert_eq!(report(&again), reported, "{told}: a second start");
+            assert_eq!(store.counters().start_steps, 0, "{told}: a second start");
+            assert_eq!(fingerprint(&store), knew, "{told}: a second start");
+            drop(store);
+            stage.disk.crash();
+            let (mut store, third, _) = stage.boot();
+            assert_eq!(report(&third), reported, "{told}: after one more crash");
+            assert_eq!(fingerprint(&store), knew, "{told}: after one more crash");
+            // The log goes on from what was reported, as the replica has
+            // it: after the last batch, or after the base.
+            let base = third
+                .superblock
+                .map_or((0, 0), |s| (s.base.0, s.base_chain_hash));
+            let last = third.batches.last().and_then(|b| b.header);
+            let end = last.map_or(base, |h| (h.last().0, h.hash()));
+            let (next, hash) = frame(end.0 + 1, end.1, &[0xa5; 300]);
+            let op = DiskOp::Append {
+                first: end.0 + 1,
+                frame: next,
+            };
+            assert_eq!(store.run(op), DiskDone::Done, "{told}: the log goes on");
+            drop(store);
+            stage.disk.crash();
+            let (_, fourth, _) = stage.boot();
+            let mut longer = reported;
+            longer.push((end.0 + 1, hash));
+            assert_eq!(report(&fourth), longer, "{told}: a batch answered later");
+            steps
+        }
+
+        /// A crash at `stop`, a start after it, and a crash at every step
+        /// of that start with a start after each.
+        fn check(&self, seed: u64, stop: Stop, kind: usize, tally: &mut Tally) {
+            let told = format!(
+                "{} after {} steps of act {} of {:?}, on segments of {} units{}, seed {seed:#x}",
+                KINDS[kind],
+                stop.1,
+                stop.0,
+                self.told(),
+                self.n,
+                if self.slow { " made slowly" } else { "" },
+            );
+            let stage = self.crashed(seed, stop, kind);
+            let steps = self.starts_whole(&stage, stop, &told);
+            tally.starts += 1;
+            for cut in 0..steps {
+                let stage = self.crashed(seed, stop, kind);
+                let told = format!("{told}, and a crash after {cut} steps of the start");
+                assert!(
+                    stage.boot_until(cut).is_none(),
+                    "{told}: the start was done"
+                );
+                stage.disk.crash();
+                self.starts_whole(&stage, stop, &told);
+                tally.starts += 1;
+                tally.cut_short += 1;
+            }
+        }
+    }
+
+    fn scale(name: &str, default: u64) -> u64 {
+        let set = std::env::var(name).ok().and_then(|text| text.parse().ok());
+        set.unwrap_or(default)
+    }
+
+    /// The three properties of the design, on the store and the simulated
+    /// disk: a crash at every step of every operation of a history, with
+    /// writes lost, kept, torn in sectors and torn in blocks, and of the
+    /// process alone; a start after each; and a crash at every step of
+    /// that start, with a start after it.
+    ///
+    /// `ZR_SEGMENT_STORE_HISTORIES`, `ZR_SEGMENT_STORE_ACTS` and
+    /// `ZR_SEGMENT_STORE_SEED` set how many histories are drawn, how long
+    /// each is, and from what.
+    #[test]
+    fn a_crash_at_any_step_of_any_operation_or_of_the_start_after_it_leaves_a_whole_log() {
+        let histories = scale("ZR_SEGMENT_STORE_HISTORIES", 12);
+        let len = scale("ZR_SEGMENT_STORE_ACTS", 9) as usize;
+        let seed = scale("ZR_SEGMENT_STORE_SEED", 0x5e9_5701e);
+        let mut tally = Tally::default();
+        for h in 0..histories {
+            let seed = seed.wrapping_add(h);
+            let (acts, truths) = history(seed, len);
+            let mut case = Case {
+                acts,
+                truths,
+                steps: Vec::new(),
+                // Three batches of one unit to a segment, or four.
+                n: if h % 2 == 0 { 12 } else { 16 },
+                // Every other pair makes the files of its segments slowly.
+                slow: h % 4 >= 2,
+            };
+            // Whole first, with every check after every act: that also
+            // gives the steps each act takes.
+            let (stage, store, steps) = case.play(seed, None, true);
+            let ragged = stage.seen.ragged.load(Ordering::Relaxed);
+            assert_eq!(ragged, 0, "writes that are not whole units");
+            drop(store);
+            case.steps = steps;
+            for (i, taken) in case.steps.iter().enumerate() {
+                for k in 0..=*taken {
+                    tally.points += 1;
+                    for kind in 0..KINDS.len() {
+                        // The disk draws what a crash does from its seed:
+                        // another for each place and kind.
+                        let salt = (i as u64) * 1000 + k * 10 + kind as u64;
+                        let seed = seed.wrapping_mul(1_000_003).wrapping_add(salt);
+                        case.check(seed, (i, k), kind, &mut tally);
+                    }
+                }
+            }
+        }
+        println!(
+            "segment store: {histories} histories of {len} acts, {} places for a crash, {} \
+             starts after a crash checked, {} of them after a crash in a start",
+            tally.points, tally.starts, tally.cut_short
+        );
+        assert!(tally.starts >= tally.points * KINDS.len() as u64);
+        if histories >= 8 {
+            assert!(tally.cut_short > 0, "no start had a step to cut short");
+        }
+    }
+}

@@ -73,7 +73,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use zr_base::Rng;
@@ -676,6 +676,10 @@ struct Disk {
     capacity: Option<u64>,
     /// How many callers of [`SimDisk::undisturbed`] are at work.
     undisturbed: u32,
+    /// Where writes went over durable data, once a test has asked for it
+    /// ([`SimDisk::record_rewrites`]): the directory, the file's name and
+    /// the bytes of the sectors at risk.
+    rewrites: Option<Vec<(String, String, Range<u64>)>>,
 }
 
 fn apply(content: &mut Vec<u8>, pend: &Pend) {
@@ -1208,13 +1212,13 @@ impl Disk {
         fail
     }
 
-    /// Counts the sectors of file `id` whose durable data a write of `data`
-    /// at `offset` puts at risk: those with a byte that is not zero which
-    /// the write leaves out or changes.
-    fn count_rewrites(&mut self, id: u64, offset: u64, data: &[u8]) {
-        let Some(f) = self.files.get(&id) else {
-            return;
-        };
+    /// The sectors of file `id` whose durable data a write of `data` at
+    /// `offset` puts at risk: those with a byte that is not zero which the
+    /// write leaves out or changes. Gives how many they are, and the bytes
+    /// from the start of the first to the end of the last; `None` if there
+    /// is none.
+    fn at_risk(&self, id: u64, offset: u64, data: &[u8]) -> Option<(u64, Range<u64>)> {
+        let f = self.files.get(&id)?;
         let from = offset as usize;
         let to = from + data.len();
         let at_risk = |i: usize| {
@@ -1222,19 +1226,51 @@ impl Disk {
             old != 0 && (i < from || i >= to || data[i - from] != old)
         };
         let mut held = 0;
+        let mut span: Option<(usize, usize)> = None;
         let mut sector = from / SECTOR * SECTOR;
         while sector < to.min(f.durable.len()) {
             let end = (sector + SECTOR).min(f.durable.len());
             if (sector..end).any(at_risk) {
                 held += 1;
+                span = Some((span.map_or(sector, |s| s.0), end));
             }
             sector += SECTOR;
         }
-        if held > 0 {
-            self.stats.rewritten_sectors += held;
-            if let Some(d) = self.dir_of(id) {
-                d.stats.rewritten_sectors += held;
-            }
+        span.map(|(first, end)| (held, first as u64..end as u64))
+    }
+
+    /// Counts the sectors of file `id` whose durable data a write of `data`
+    /// at `offset` puts at risk, and keeps where they are for a test that
+    /// asked.
+    fn count_rewrites(&mut self, id: u64, offset: u64, data: &[u8]) {
+        let Some((held, span)) = self.at_risk(id, offset, data) else {
+            return;
+        };
+        self.stats.rewritten_sectors += held;
+        if let Some(d) = self.dir_of(id) {
+            d.stats.rewritten_sectors += held;
+        }
+        self.note_rewrite(id, span);
+    }
+
+    /// Keeps where a write to file `id` went over durable data, the bytes
+    /// `span`, if a test asked for it.
+    fn note_rewrite(&mut self, id: u64, span: Range<u64>) {
+        if self.rewrites.is_none() {
+            return;
+        }
+        let Some(f) = self.files.get(&id) else {
+            return;
+        };
+        let dir = f.dir.to_string();
+        let name = self
+            .dirs
+            .get(&*f.dir)
+            .and_then(|d| d.current.iter().find(|(_, held)| **held == id))
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default();
+        if let Some(kept) = self.rewrites.as_mut() {
+            kept.push((dir, name, span));
         }
     }
 
@@ -1770,6 +1806,7 @@ impl SimDisk {
                 used: 0,
                 capacity: None,
                 undisturbed: 0,
+                rewrites: None,
             })),
         }
     }
@@ -2092,6 +2129,33 @@ impl SimDisk {
             .map(|d| d.durable.keys().cloned().collect())
             .unwrap_or_default()
     }
+
+    /// Starts keeping where writes go over durable data, for a test that
+    /// must tell one such write from another: from now on, every write
+    /// that leaves out or changes a byte that is not zero in a sector
+    /// already durable is kept with its place. A plain write is kept as
+    /// well as a write-and-sync. Nothing else changes: the disk makes no
+    /// random choice for it, and [`SimStats::rewritten_sectors`] counts
+    /// what it counted.
+    pub fn record_rewrites(&self) {
+        let mut d = self.lock();
+        if d.rewrites.is_none() {
+            d.rewrites = Some(Vec::new());
+        }
+    }
+
+    /// Takes the writes over durable data kept since
+    /// [`SimDisk::record_rewrites`] or since this was last called, oldest
+    /// first: for each, the directory, the name of the file as it is now,
+    /// and the bytes from the start of the first sector at risk to the end
+    /// of the last.
+    pub fn take_rewrites(&self) -> Vec<(String, String, Range<u64>)> {
+        self.lock()
+            .rewrites
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
 }
 
 struct SimDir {
@@ -2391,6 +2455,13 @@ impl File for SimFile {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut d = self.live()?;
         d.stall();
+        // Only the place is kept, and only for a test that asked: the count
+        // of sectors is of asynchronous writes, as it was.
+        if d.rewrites.is_some()
+            && let Some((_, span)) = d.at_risk(self.id, offset, data)
+        {
+            d.note_rewrite(self.id, span);
+        }
         d.write(self.id, offset, data).map_err(WriteError::into_io)
     }
 
@@ -3068,6 +3139,44 @@ mod tests {
         append(&mut f, &clock, 0, 100, 10);
         assert_eq!(disk.stats().rewritten_sectors, 4);
         assert_eq!(disk.stats_in("p").rewritten_sectors, 4);
+    }
+
+    #[test]
+    fn writes_over_durable_data_are_kept_by_place_once_a_test_asks() {
+        let (disk, clock) = disk(4);
+        let dir = disk.dir("p");
+        let mut f = dir.create("a").unwrap();
+        f.set_len(8192).unwrap();
+        f.write_at(0, &[7u8; 1024]).unwrap();
+        f.sync().unwrap();
+        // Nobody asked yet: a write over what is durable leaves no trace.
+        f.write_at(0, &[8u8; 512]).unwrap();
+        f.sync().unwrap();
+        assert!(disk.take_rewrites().is_empty());
+
+        disk.record_rewrites();
+        // Into zeros, and the same bytes over whole sectors: nothing is at
+        // risk.
+        f.write_at(4096, &[9u8; 4096]).unwrap();
+        f.write_at(512, &[7u8; 512]).unwrap();
+        assert!(disk.take_rewrites().is_empty());
+        // What is in the cache and was never synced is not durable.
+        f.write_at(4096, &[1u8; 512]).unwrap();
+        assert!(disk.take_rewrites().is_empty());
+        f.sync().unwrap();
+        // A plain write over the first two sectors, which both hold data.
+        f.write_at(0, &[3u8; 1024]).unwrap();
+        // A write-and-sync over part of one sector, later in the file.
+        append(&mut f, &clock, 4096 + 600, 100, 5);
+        let p = || "p".to_string();
+        let a = || "a".to_string();
+        assert_eq!(
+            disk.take_rewrites(),
+            vec![(p(), a(), 0..1024), (p(), a(), 4608..5120)]
+        );
+        assert!(disk.take_rewrites().is_empty(), "taking them clears them");
+        // The count is of write-and-syncs alone, as it was.
+        assert_eq!(disk.stats().rewritten_sectors, 1);
     }
 
     /// The first 100 bytes of a file as a crash leaves them, after they were
