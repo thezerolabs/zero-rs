@@ -1753,6 +1753,66 @@ mod tests {
         }
     }
 
+    /// A connection of no protocol yet over `socket`, as the edge would
+    /// hold it.
+    fn a_conn(socket: std::net::TcpStream) -> Conn {
+        socket.set_nonblocking(true).unwrap();
+        Conn::new(
+            mio::net::TcpStream::from_std(socket),
+            Box::new(TcpLink::new(ConnInfo::memory(1))),
+            Phase::Closing,
+            0,
+            Nanos::MAX,
+            Budget::unlimited(),
+        )
+    }
+
+    /// Where the connection `id` of the table is in memory.
+    fn whereabouts(conns: &Slab<Entry>, id: u64) -> usize {
+        match conns.get(id) {
+            Some(Entry::Tcp(conn)) => std::ptr::from_ref::<Conn>(conn).addr(),
+            _ => panic!("connection {id} is not in the table"),
+        }
+    }
+
+    /// The table grows as connections come, and growing it must not move
+    /// the connections it holds already: a move copies every byte of each,
+    /// on the edge's thread, while the connection that made the table grow
+    /// waits to be taken in.
+    #[test]
+    fn a_connection_stays_where_it_is_while_the_table_grows() {
+        const N: usize = 128;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut conns: Slab<Entry> = Slab::new(table_limit(N));
+        // Each connection and where it was last seen.
+        let mut seen: Vec<(u64, usize)> = Vec::new();
+        let mut moves = 0;
+        for _ in 0..N {
+            // Every connection is over a descriptor of its own for one
+            // socket: what is counted is where the connection is, not what
+            // it is connected to.
+            let conn = a_conn(socket.try_clone().unwrap());
+            let Ok(id) = conns.insert(Entry::Tcp(conn)) else {
+                panic!("the table is full before {N} connections");
+            };
+            for (id, at) in &mut seen {
+                let now = whereabouts(&conns, *id);
+                if now != *at {
+                    moves += 1;
+                    *at = now;
+                }
+            }
+            seen.push((id, whereabouts(&conns, id)));
+        }
+        println!("{moves} moves of a connection while the table grew to {N}");
+        assert_eq!(
+            moves, 0,
+            "connections were moved {moves} times while the table grew to {N}"
+        );
+    }
+
     #[test]
     fn the_handshake_chooses_by_alpn() {
         assert_eq!(alpn_choice(b"h2"), Choice::H2);
