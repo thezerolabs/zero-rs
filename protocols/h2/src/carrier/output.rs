@@ -596,8 +596,9 @@ impl<H: HttpHandler> H2Carrier<H> {
             self.ready.push_back(id);
         }
         if stream.recv == Recv::Body {
-            // The client has just been told that the body is wanted, so the
-            // wait for it starts again.
+            // The only frame sent while a body is arriving is the one that
+            // tells the client the body is wanted, so the wait for it
+            // starts here, once. After that only the body moves it.
             let pace = Pace::start(now, grace);
             stream.pace = Some(pace);
             let deadline = pace.deadline();

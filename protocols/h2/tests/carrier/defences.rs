@@ -498,21 +498,26 @@ fn a_request_that_stops_arriving_is_answered_408() {
     assert!(s.events.is_empty());
     s.expect_alive();
 
-    // Every piece of the body gives the request its time again. A frame
-    // without any does not.
-    s.request(3, &POST, false);
+    // Where no minimum rate is asked for, every piece of the body gives the
+    // request its time again. A frame without any does not. With a rate a
+    // piece buys only what it is worth: the tests of the rate show that.
+    let mut z = Session::open(H2Config {
+        min_rate: 0,
+        ..H2Config::default()
+    });
+    z.request(3, &POST, false);
     for _ in 0..5 {
-        s.advance(20 * SECOND);
-        s.send(&wire::data(3, b"x", false));
+        z.advance(20 * SECOND);
+        z.send(&wire::data(3, b"x", false));
     }
-    assert!(s.events.is_empty());
-    s.advance(20 * SECOND);
-    s.send(&wire::data(3, &[], false));
-    s.advance(10 * SECOND - 1);
-    assert!(s.events.is_empty());
-    s.advance(1);
-    assert_eq!(s.exchange(3).status(), 408);
-    assert!(s.script().requests.is_empty());
+    assert!(z.events.is_empty());
+    z.advance(20 * SECOND);
+    z.send(&wire::data(3, &[], false));
+    z.advance(10 * SECOND - 1);
+    assert!(z.events.is_empty());
+    z.advance(1);
+    assert_eq!(z.exchange(3).status(), 408);
+    assert!(z.script().requests.is_empty());
 
     // In time is in time.
     s.request(5, &POST, false);

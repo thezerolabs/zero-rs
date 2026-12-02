@@ -270,9 +270,9 @@ impl<H: HttpHandler> H2Carrier<H> {
                         return;
                     }
                     self.credit_stream(id, length);
-                    if !data.is_empty() {
-                        self.progress(id);
-                    }
+                    // Only what the frame carries of the body counts: its
+                    // padding buys no time.
+                    self.body_moved(id, data.len());
                 } else if expected.is_some_and(|expected| received != expected) {
                     // Less than content-length said.
                     self.stream_error(id, error::PROTOCOL_ERROR, gateway);

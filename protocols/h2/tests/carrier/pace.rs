@@ -508,3 +508,113 @@ fn a_request_body_of_16_mib_sent_at_the_minimum_rate_is_accepted() {
     assert_eq!(budget.used(), before);
     s.expect_alive();
 }
+
+#[test]
+fn a_request_body_sent_at_half_the_minimum_rate_is_answered_408_within_twice_the_time_for_a_stalled_stream()
+ {
+    let budget = Budget::new(1 << 20);
+    let mut s = Session::open(H2Config::default());
+    s.gateway.budget = budget.clone();
+    let before = budget.used();
+    s.request(1, &POST, false);
+
+    // 512 bytes a second. Each second of it buys half a second.
+    let start = s.now;
+    while !answered(&s, 1) {
+        assert!(
+            s.now < start + 2 * GRACE,
+            "the request is still unanswered after twice the time for a stalled stream"
+        );
+        s.send(&wire::data(1, &[b'b'; 512], false));
+        s.advance(SECOND);
+    }
+    assert_eq!(s.exchange(1).status(), 408);
+    assert!(s.script().requests.is_empty());
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_frame_that_carries_none_of_a_request_body_buys_it_no_time() {
+    let mut s = Session::open(H2Config::default());
+    s.request(1, &POST, false);
+    let due = s.now + GRACE;
+    assert_eq!(s.next_timeout(), Some(due));
+
+    // A DATA frame of padding alone, one of nothing at all, a PING, room
+    // on the stream and a SETTINGS frame.
+    s.advance(10 * SECOND);
+    s.send(&wire::padded_data(1, b"", 200, false));
+    s.send(&wire::data(1, &[], false));
+    s.send(&wire::ping(*b"anybody?"));
+    assert_eq!(s.next_timeout(), Some(due));
+    s.advance(10 * SECOND);
+    s.grant(1, 1_000);
+    s.settings(&[(setting::ENABLE_PUSH, 0)]);
+    assert_eq!(s.next_timeout(), Some(due));
+    s.now = due - 1;
+    s.pump();
+    assert!(!answered(&s, 1));
+    s.advance(1);
+    assert_eq!(s.exchange(1).status(), 408);
+
+    // A byte of the body buys the thousandth of a second it is worth, and
+    // the padding it comes with buys nothing.
+    s.request(3, &POST, false);
+    let due = s.now + GRACE;
+    s.advance(10 * SECOND);
+    s.send(&wire::padded_data(3, b"x", 200, false));
+    s.now = due;
+    s.pump();
+    assert!(!answered(&s, 3));
+    s.advance(SECOND / 500);
+    assert_eq!(s.exchange(3).status(), 408);
+    assert!(s.script().requests.is_empty());
+    s.expect_alive();
+}
+
+#[test]
+fn a_tunnel_given_a_byte_of_room_now_and_then_is_reset_within_twice_the_time_for_a_stalled_stream()
+{
+    let (mut s, budget) = no_room();
+    let before = budget.used();
+    s.request(
+        1,
+        &[
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ],
+        false,
+    );
+    s.reply(vec![
+        HttpOut::Tunnel {
+            stream: 1,
+            response: HttpResponse::new(200),
+        },
+        HttpOut::Data {
+            stream: 1,
+            data: Bytes::from(vec![b'w'; 10_000]),
+        },
+    ]);
+    assert_eq!(s.exchange(1).status(), 200);
+    assert_eq!(budget.used(), before + 10_000);
+
+    // A byte of room for the tunnel's output, and a byte of the client's
+    // own on the tunnel, which the handler sends back. Neither the frame
+    // the client sends nor the output that is added buys time.
+    let a_byte = |s: &mut Session| {
+        s.send(&wire::data(1, b"x", false));
+        s.grant(1, 1);
+    };
+    let took = now_and_then(&mut s, true, a_byte, |s| all_reset(s, &[1]))
+        .expect("the tunnel is still open after ten times the time for a stalled stream");
+    assert!(took <= 2 * GRACE, "reset after {took} ns");
+    assert_eq!(s.exchange(1).reset, Some(code::CANCEL));
+    // The handler held the tunnel, so it is told.
+    assert_eq!(s.script().closed, [1]);
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}

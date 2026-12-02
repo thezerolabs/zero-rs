@@ -71,26 +71,33 @@ pub struct H2Config {
     /// How long a stream may wait for the client: for the next part of a
     /// request that is still arriving, or to take a response that is ready
     /// to go. A request that stalls is answered 408; a response that stalls
-    /// is reset. The time for a response starts when the stream first holds
-    /// output, and what the client takes buys more of it only at
-    /// [`min_rate`](H2Config::min_rate), never more than this long from when
-    /// it was taken. A header block that is not completed within this time
-    /// closes the connection, since nothing else can be read until it is.
+    /// is reset. The time for a request body starts when its header block
+    /// has arrived, and the time for a response when the stream first holds
+    /// output. What the client sends of the one, or takes of the other,
+    /// buys more of it only at [`min_rate`](H2Config::min_rate), never more
+    /// than this long from when it moved. A header block that is not
+    /// completed within this time closes the connection, since nothing else
+    /// can be read until it is.
     pub stream_timeout: Nanos,
     /// How long output may wait for the connection to take it before the
     /// connection is closed. What the connection takes buys more of this
     /// time only at [`min_rate`](H2Config::min_rate), never more than this
     /// long from when it was taken.
     pub write_timeout: Nanos,
-    /// The slowest a client may be at taking what is held for it, in bytes
-    /// a second, once it has used up the time it starts with:
+    /// The slowest a client may be at taking what is held for it, and at
+    /// sending a request body it has begun, in bytes a second, once it has
+    /// used up the time it starts with:
     /// [`stream_timeout`](H2Config::stream_timeout) for the response on a
-    /// stream, a whole one, a streamed one and a tunnel alike, and
-    /// [`write_timeout`](H2Config::write_timeout) for the frames that wait
-    /// for the connection. Bytes that move push a deadline on by the time
-    /// they are worth at this rate, so a client that keeps to it is never
-    /// cut off, and one that takes a byte now and then is cut off about as
-    /// soon as one that takes none (DX11850).
+    /// stream, a whole one, a streamed one and a tunnel alike, and for a
+    /// request body, and [`write_timeout`](H2Config::write_timeout) for the
+    /// frames that wait for the connection. Bytes that move push a deadline
+    /// on by the time they are worth at this rate, so a client that keeps
+    /// to it is never cut off, whatever the size of what it takes or sends,
+    /// and one that moves a byte now and then is cut off about as soon as
+    /// one that moves none (DX11850).
+    ///
+    /// For a request body it is the content of the stream's own DATA frames
+    /// that counts, and their padding does not (DX11856).
     ///
     /// For a stream it is the content of DATA frames that counts, and what
     /// any stream of the connection sends counts for every stream that was

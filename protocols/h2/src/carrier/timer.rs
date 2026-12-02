@@ -126,6 +126,21 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
     }
 
+    /// Counts bytes of a request body that have just arrived on a stream.
+    /// The wait for the rest of the body moves on by what they are worth at
+    /// the minimum rate, and not at all once it has run out. A frame with
+    /// none of the body in it moves nothing.
+    pub(super) fn body_moved(&mut self, id: u32, bytes: usize) {
+        let now = self.now;
+        if let Some(stream) = self.streams.get_mut(&id)
+            && let Some(pace) = &mut stream.pace
+            && !pace.expired(now)
+        {
+            let grace = self.config.stream_timeout;
+            pace.moved(now, bytes, self.config.min_rate, grace);
+        }
+    }
+
     /// Starts the wait for the client on a stream if the stream has begun to
     /// wait, and leaves a wait that is already running as it is: output
     /// that is added to what a stream holds buys the client no time.
