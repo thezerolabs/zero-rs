@@ -1,0 +1,26 @@
+# The node configuration of one Redpanda broker of the comparison. driver.sh fills in the words
+# between @ signs for each broker of each run: its number (0, 1 or 2), its data directory in the
+# run's data folder, the ports the runner chose on the loopback interface, and the seed servers
+# (none for one broker, which starts a cluster of its own; all three for three brokers, which start
+# one cluster together). Every setting not named here, and every cluster setting, is Redpanda's
+# default: write caching is off, so an acknowledgement with acks=all waits for the flush.
+redpanda:
+  data_directory: "@DATA@"
+  node_id: @NODE@
+  empty_seed_starts_cluster: @EMPTY_SEED@
+  seed_servers: [@SEEDS@]
+  rpc_server:
+    address: 127.0.0.1
+    port: @RPC@
+  advertised_rpc_api:
+    address: 127.0.0.1
+    port: @RPC@
+  kafka_api:
+    - address: 127.0.0.1
+      port: @KAFKA@
+  advertised_kafka_api:
+    - address: 127.0.0.1
+      port: @KAFKA@
+  admin:
+    - address: 127.0.0.1
+      port: @ADMIN@
