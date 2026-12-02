@@ -1020,7 +1020,7 @@ fn frames_of_the_view_that_cannot_be_raised(seed: u64, replicas: u16) {
     let (mut world, p, views) = calm_with_views(seed, replicas);
     let about = world.config().replica(0);
     for round in 0..2 + seed % 3 {
-        for to in 0..n {
+        for (to, &view) in views.iter().enumerate() {
             for from in (0..n).filter(|&from| from != to) {
                 for body in frames_about_views(round) {
                     let message = Message {
@@ -1033,7 +1033,7 @@ fn frames_of_the_view_that_cannot_be_raised(seed: u64, replicas: u16) {
                     world.hand(to, &message);
                     assert_eq!(
                         world.replica(to).map(|r| r.view()),
-                        views[to],
+                        view,
                         "seed {seed}: replica {to} took a view from {message:?}\n{}",
                         world.tail(40)
                     );
@@ -1089,14 +1089,14 @@ fn frames_from_outside_the_group(seed: u64, replicas: u16) {
     let n = replicas as usize;
     let (mut world, p, views) = calm_with_views(seed, replicas);
     let about = world.config().replica(0);
-    for to in 0..n {
+    for (to, &view) in views.iter().enumerate() {
         for from in [
             replicas,
             replicas + 1 + (seed % 9) as u16,
             u16::MAX,
             to as u16,
         ] {
-            let later = views[to].unwrap_or(0) + 1 + seed % 3;
+            let later = view.unwrap_or(0) + 1 + seed % 3;
             for body in frames_about_views(later) {
                 let message = Message {
                     cluster_id: about.cluster_id,
@@ -1108,7 +1108,7 @@ fn frames_from_outside_the_group(seed: u64, replicas: u16) {
                 world.hand(to, &message);
                 assert_eq!(
                     world.replica(to).map(|r| r.view()),
-                    views[to],
+                    view,
                     "seed {seed}: replica {to} took a view from {message:?}\n{}",
                     world.tail(40)
                 );
