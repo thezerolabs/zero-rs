@@ -1901,7 +1901,7 @@ mod tests {
             .and_then(|kib| kib.trim().parse::<usize>().ok())
             .expect("the size of a page")
             * 1024;
-        let (first, end) = (start.next_multiple_of(page) / page, (start + len) / page);
+        let (first, end) = (start.div_ceil(page), (start + len) / page);
         if end <= first {
             return (0, 0);
         }
@@ -1909,9 +1909,10 @@ mod tests {
         map.seek(SeekFrom::Start(first as u64 * 8)).unwrap();
         let mut entries = vec![0u8; (end - first) * 8];
         map.read_exact(&mut entries).unwrap();
+        let (entries, _) = entries.as_chunks::<8>();
         let present = entries
-            .chunks_exact(8)
-            .filter(|entry| u64::from_le_bytes((*entry).try_into().unwrap()) & (1 << 63) != 0)
+            .iter()
+            .filter(|entry| u64::from_le_bytes(**entry) & (1 << 63) != 0)
             .count();
         (present, end - first)
     }
