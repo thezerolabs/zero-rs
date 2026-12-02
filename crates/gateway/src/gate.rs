@@ -11,7 +11,10 @@
 //!    them, whether the id of a subscribe is above every id the connection
 //!    has sent, and whether an unsubscribe names one of them;
 //! 4. the check slots, after the principal and the tenant have been cleared,
-//!    so only a check can set them;
+//!    so only a check can set them, and then the size limits again, with
+//!    room for [`MAX_KEY_PREFIX`] more bytes in the key, since a check may
+//!    have rewritten it: the backend never sees a key longer than
+//!    [`Limits::max_key`] plus that;
 //! 5. a position to read after, or to catch a subscription up from, must
 //!    come from the partition that owns the key;
 //! 6. for a subscribe, room in the server's budget for the keys the
@@ -79,6 +82,11 @@ pub trait Backend {
 /// The most bytes the checks may put in front of a routing key: room for a
 /// tenant name of up to 255 bytes and the byte between it and the key, the
 /// form a tenant check gives a key when it isolates keys.
+///
+/// The gateway measures a message again after its checks, which may have
+/// rewritten its key, and refuses it `TooLarge` if the key is now longer
+/// than [`Limits::max_key`] plus this. So the backend is never given a key
+/// longer than `max_key + MAX_KEY_PREFIX` bytes, whatever the checks do.
 pub const MAX_KEY_PREFIX: usize = 256;
 
 /// The gateway's limits. A message over any of them is refused `TooLarge`,
@@ -88,7 +96,9 @@ pub const MAX_KEY_PREFIX: usize = 256;
 pub struct Limits {
     /// The longest command, query or signal name, in bytes.
     pub max_name: usize,
-    /// The longest routing key, in bytes.
+    /// The longest routing key a client may send, in bytes. The checks may
+    /// lengthen it by up to [`MAX_KEY_PREFIX`] bytes, for a tenant, before
+    /// it is routed.
     pub max_key: usize,
     /// The largest payload, in bytes.
     pub max_payload: usize,
@@ -479,6 +489,38 @@ impl<B: Backend> Gateway<B> {
         Ok(())
     }
 
+    /// Measures a message again after the checks, which may have rewritten
+    /// its key, with room in the key for a tenant in front of it.
+    fn refuse_checked_size(&mut self, message: &Message) -> Result<(), Refusal> {
+        let limits = &self.limits;
+        let sizes = [
+            ("name", message.name.len(), limits.max_name),
+            (
+                "key",
+                message.key.len(),
+                limits.max_key.saturating_add(MAX_KEY_PREFIX),
+            ),
+            ("payload", message.payload.len(), limits.max_payload),
+            (
+                "credential",
+                message.credential.len(),
+                limits.max_credential,
+            ),
+        ];
+        for (what, len, max) in sizes {
+            if len > max {
+                self.stats.too_large += 1;
+                return Err(Refusal::new(
+                    RefusalCode::TooLarge,
+                    format!(
+                        "the {what} is {len} bytes after the checks, more than the {max} allowed"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Takes a message for the gateway. A message sent with a batch's
     /// shared credential comes with `shared`, which keeps what the checks
     /// that look at nothing but the credential decided.
@@ -609,6 +651,9 @@ impl<B: Backend> Gateway<B> {
                 return Err(refusal);
             }
         }
+        // A check may have lengthened the key: the backend is given none
+        // longer than the documented bound.
+        self.refuse_checked_size(&message)?;
 
         if let Some(after) = message.after {
             let owner = self.backend.partition_of(&message.key);
@@ -745,7 +790,7 @@ impl<B: Backend> Gateway<B> {
             self.stats.checks += 1;
             return Err(refusal);
         }
-        Ok(())
+        self.refuse_checked_size(&message)
     }
 }
 
