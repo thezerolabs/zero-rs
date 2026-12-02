@@ -1356,9 +1356,11 @@ impl QuicEndpoint {
     /// on to let [`QuicConfig::zero_rtt`] take effect.
     ///
     /// `seed` drives the protocol library's random choices, so that the
-    /// same input gives the same behaviour. TLS and the keys for stateless
-    /// resets and address tokens draw their own randomness, so the bytes on
-    /// the wire still differ from run to run.
+    /// same input gives the same behaviour. TLS, the keys for stateless
+    /// resets and address tokens, and the connection IDs draw their own
+    /// randomness, so the bytes on the wire still differ from run to run.
+    /// The connection IDs are those a member of a [`QuicGroup`] issues, of
+    /// a group of one: 48 of their 64 bits are random.
     ///
     /// This is the one place in the crate that reads a clock, once: the
     /// protocol library counts in `Instant`, which cannot be made from a
@@ -1408,7 +1410,21 @@ impl QuicEndpoint {
             )?)),
             None => None,
         };
-        let endpoint = endpoint_config(seed, group);
+        // Alone, the endpoint issues the IDs of a group of one: six random
+        // bytes each. The protocol library's own have three, and it draws
+        // the ID of a Retry with no look at those in use: with 65,536
+        // connections of five IDs each, about two Retries in a hundred
+        // would give an ID in use, and the client's answer would go to that
+        // connection and be dropped.
+        let lone;
+        let ids = match group {
+            Some(member) => member,
+            None => {
+                lone = QuicGroup::new(1)?;
+                (&lone, 0)
+            }
+        };
+        let endpoint = endpoint_config(seed, Some(ids));
         let inner = quinn::Endpoint::new(Arc::new(endpoint), server, cfg.mtu_discovery, Some(seed));
         let base = Instant::now();
         Ok(QuicEndpoint {
@@ -2106,7 +2122,7 @@ fn server_side(
 
 /// The protocol library's settings for an endpoint: its seed, the longest
 /// datagram it takes and, in a group, the group's reset key and connection
-/// IDs.
+/// IDs. A lone endpoint passes a group of one of its own.
 fn endpoint_config(seed: [u8; 32], group: Option<(&QuicGroup, usize)>) -> quinn::EndpointConfig {
     let mut endpoint = quinn::EndpointConfig::default();
     endpoint.rng_seed(Some(seed));
