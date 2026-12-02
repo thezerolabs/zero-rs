@@ -179,7 +179,8 @@ pub struct Counters {
     /// Snapshots received from peers and installed.
     pub installed: u64,
     /// Transfers started again, or given up, because the snapshot changed,
-    /// went missing, failed its checks, or its sender stopped answering.
+    /// went missing, failed its checks, would be refused once installed, or
+    /// its sender stopped answering.
     pub transfers_restarted: u64,
 }
 
@@ -3058,9 +3059,14 @@ impl Replica {
         // A peer without the batch: the request goes to the next peer when
         // it times out. One that released it holds it in its snapshots, and
         // a damaged batch here that a peer released is released, not lost:
-        // the peer's snapshot takes its place (D370).
+        // the peer's snapshot takes its place (D370). Not while this log
+        // would refuse a snapshot at the position the peer released to,
+        // where its snapshot most likely starts: it would be dropped once
+        // named and asked for again, and each time hold back the peer's
+        // release past that position, which is what this log waits for
+        // (DX15136).
         let Some(frame) = frame else {
-            if base >= first && f.hash == hash {
+            if base >= first && f.hash == hash && !self.would_refuse(base) {
                 let need = match f.kind {
                     Kind::Replace => self.log.starting(first).map(|e| e.last),
                     Kind::Append => Some(base),
@@ -3484,6 +3490,11 @@ impl Replica {
         let timeout = self.cfg.request_timeout;
         let room = self.room();
         let limit = self.is_primary().then_some(self.commit);
+        let refused = self
+            .transfer
+            .as_ref()
+            .and_then(|t| t.id)
+            .is_some_and(|id| self.would_refuse(id.base));
         let Some(t) = self.transfer.as_mut() else {
             return;
         };
@@ -3500,6 +3511,14 @@ impl Replica {
         {
             // Begun as a backup by a replica that leads now: a primary takes
             // no snapshot past its commit point (D377).
+            self.counters.transfers_restarted += 1;
+            self.transfer = None;
+            return;
+        }
+        if refused {
+            // Since it was named, the commit point passed its base, which no
+            // batch of this log ends at with a known chain hash: it would be
+            // refused once installed (DX15136).
             self.counters.transfers_restarted += 1;
             self.transfer = None;
             return;
@@ -3571,6 +3590,7 @@ impl Replica {
         let chunk_bytes = self.cfg.snapshot_chunk as u64;
         let window = self.cfg.snapshot_window;
         let limit = self.is_primary().then_some(self.commit);
+        let refused = self.would_refuse(id.base);
         let Some(t) = self.transfer.as_mut() else {
             return;
         };
@@ -3592,9 +3612,17 @@ impl Replica {
         }
         match t.id {
             None => {
-                if id.base < t.need || id.base <= base || limit.is_some_and(|c| id.lsn > c) {
+                if id.base < t.need
+                    || id.base <= base
+                    || limit.is_some_and(|c| id.lsn > c)
+                    || refused
+                {
                     // It would not bring this log far enough, or a primary's
-                    // past its commit point (D377).
+                    // past its commit point (D377), or it would be refused
+                    // once installed: the source's base lies past what was
+                    // asked for, where no batch of this log ends with a known
+                    // chain hash, and committed batches of this log go on
+                    // past it (DX15136).
                     self.counters.transfers_restarted += 1;
                     self.transfer = None;
                     return;
