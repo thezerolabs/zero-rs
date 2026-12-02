@@ -10,10 +10,10 @@ mod support;
 
 use bytes::Bytes;
 use support::{CLUSTER, Group, Store};
-use zero_rs_cluster::{Body, Config, DiskOp, Role};
+use zero_rs_cluster::{Body, Config, DiskOp, Message, Role};
 use zr_core::{Lsn, Records};
 use zr_wal::SuperblockState;
-use zr_wal::batch::encode_batch;
+use zr_wal::batch::{check_batch, encode_batch};
 
 /// Small chunks, windows and release steps, so that a snapshot takes many
 /// chunks and windows, and a release several steps.
@@ -802,12 +802,13 @@ fn peers_release(g: &mut Group, b: usize, lsn: u64) -> Vec<usize> {
 }
 
 #[test]
-fn a_run_without_headers_its_peers_released_up_to_a_position_inside_takes_no_snapshot_it_would_refuse()
+fn a_run_without_headers_its_peers_released_up_to_a_position_inside_takes_no_snapshot_it_would_refuse_and_takes_theirs_once_it_is_cut_there()
  {
     // The batches at 4 and 5 lost their headers, and the store reports them
-    // as one batch over 4 and 5; the peers released up to 4.
+    // as one batch over 4 and 5; the peers released up to 4, and release no
+    // further.
     let (mut g, b, committed) = lost_headers(65, &[4, 5], true);
-    let peers = peers_release(&mut g, b, 4);
+    peers_release(&mut g, b, 4);
     g.start(b);
     let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
     assert_eq!((run.first, run.last, run.intact), (Lsn(4), Lsn(5), false));
@@ -815,33 +816,110 @@ fn a_run_without_headers_its_peers_released_up_to_a_position_inside_takes_no_sna
 
     // A snapshot at 4 would leave committed batches after it that this log
     // cannot show to follow it, and would be refused: it is not asked for.
-    // The replica follows its primary all the same, and the run stays
-    // faulty.
+    // A peer's log starts at 4 with its chain hash there, and its header
+    // of the batch at 5 links that chain hash to the one this log knows at
+    // 5: a batch ends at 4. The run is cut there, and the peers' snapshot
+    // at 4 takes the place of the part up to 4.
     g.recording = true;
-    g.run(5_000);
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "the group settles: {} faulty",
+        g.replica(b).faulty()
+    );
     g.recording = false;
     assert_eq!(
         g.replica(b).counters().anomalies,
         0,
         "it took a snapshot it could not install"
     );
-    assert!(g.nodes[b].installed.is_empty());
-    assert!(!g.replica(b).receiving());
-    assert!(snapshot_sources(&g).is_empty(), "a snapshot was sent to it");
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    assert!(g.replica(b).counters().probed > 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
     let more = g.commit_batches(2);
-    g.run(100);
-    for &(lsn, hash) in &more {
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(3).chain(&more) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
-    assert_eq!(g.replica(b).faulty(), 1);
+}
 
-    // Once the peers released all of the run, their snapshot takes its
-    // place.
-    release_on(&mut g, &peers, 5);
-    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
-    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
+#[test]
+fn a_position_a_peer_names_inside_a_run_without_headers_is_taken_only_once_its_headers_lead_to_the_chain_hash_known_at_the_run_end()
+ {
+    let (mut g, b, committed) = lost_headers(73, &[4, 5], true);
+    peers_release(&mut g, b, 4);
+    let p = g.primary().unwrap();
+    let q = 3 - p - b;
+    g.start(b);
+    g.recording = true;
+
+    // Wait for its request, to the peer that is not its primary, for the
+    // headers that follow the batch before the run.
+    let asked = |g: &Group, after: u64| {
+        g.sent.iter().any(|(from, to, m, _)| {
+            *from as usize == b
+                && *to as usize == q
+                && matches!(m.body, Body::HeadersRequest { after: a } if a == after)
+        })
+    };
+    assert!(g.run_until(2_000, |g| asked(g, 3)), "it asks a peer");
+    g.sent.clear();
+
+    // The peer says its log starts at 4 with a chain hash there that is not
+    // the committed one, and then hands headers that follow that chain
+    // hash: the last does not end with the chain hash this log knows at 5.
+    let view = g.replica(b).view();
+    let (h4, h5) = (committed[3].1, committed[4].1);
+    let false_hash = h4 ^ 1;
+    let mut header = check_batch(&g.nodes[q].store.batches[&5]).unwrap();
+    assert_eq!((header.parent, header.hash()), (h4, h5));
+    header.parent = false_hash;
+    let answer = |g: &mut Group, after: u64, after_hash: u64, headers| {
+        let body = Body::Headers {
+            normal: true,
+            log_view: view,
+            head: 8,
+            head_hash: committed[7].1,
+            after,
+            after_hash,
+            base: 4,
+            base_hash: false_hash,
+            headers,
+        };
+        g.call(b, |r, now, out| {
+            let message = Message {
+                cluster_id: CLUSTER,
+                partition: 0,
+                from: q as u16,
+                view,
+                body,
+            };
+            r.receive(now, message, out)
+        });
+    };
+    answer(&mut g, 3, 0, vec![]);
+    assert!(
+        asked(&g, 4),
+        "it asks for the headers after the peer's start"
+    );
+    answer(&mut g, 4, false_hash, vec![header]);
+    let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
+    assert_eq!((run.first, run.last), (Lsn(4), Lsn(5)), "nothing was cut");
+    assert_eq!(g.replica(b).hash_at(Lsn(4)), None);
+    assert_eq!(g.replica(b).counters().splits, 0);
+    assert_eq!(g.replica(b).counters().probed, 0);
     assert_eq!(g.replica(b).counters().anomalies, 0);
-    for &(lsn, hash) in committed.iter().skip(4).chain(&more) {
+
+    // The peers' own answers are taken: the run is cut at 4, and their
+    // snapshot there takes the place of the part up to 4.
+    g.recording = false;
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "the group settles: {} faulty",
+        g.replica(b).faulty()
+    );
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
+    for &(lsn, hash) in committed.iter().skip(3) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
 }
@@ -865,36 +943,35 @@ fn damaged_below_lost_headers(
 }
 
 #[test]
-fn a_damaged_batch_below_a_run_without_headers_takes_no_snapshot_from_peers_that_released_to_a_position_inside_the_run()
+fn a_damaged_batch_below_a_run_without_headers_takes_no_snapshot_from_peers_that_released_to_a_position_inside_the_run_until_the_run_is_cut_there()
  {
-    let (mut g, b, peers, committed) = damaged_below_lost_headers(69, true, 4);
+    let (mut g, b, _, committed) = damaged_below_lost_headers(69, true, 4);
     let run = g.replica(b).batch_holding(Lsn(4)).unwrap();
     assert_eq!((run.first, run.last, run.intact), (Lsn(4), Lsn(5), false));
     assert_eq!(g.replica(b).faulty(), 2);
 
     // The peers released the damaged batch at 2, and their log starts after
     // 4, inside the run. A snapshot from 2 on would take the batch's place,
-    // and theirs is at 4: installed, it would leave committed batches after
-    // it that this log cannot show to follow it. It is not asked for.
+    // and theirs is at 4: installed while the run is whole, it would leave
+    // committed batches after it that this log cannot show to follow it, so
+    // it is not asked for then. Once a peer's headers show that a batch
+    // ends at 4, the run is cut there, and their snapshot at 4 takes the
+    // place of the batches up to 4; the batch at 5 is written again.
     g.recording = true;
-    g.run(5_000);
+    assert!(
+        g.run_until(20_000, |g| g.settled()),
+        "the group settles: {} faulty",
+        g.replica(b).faulty()
+    );
     g.recording = false;
     assert_eq!(
         g.replica(b).counters().anomalies,
         0,
         "it took a snapshot it could not install"
     );
-    assert!(g.nodes[b].installed.is_empty());
-    assert!(snapshot_sources(&g).is_empty(), "a snapshot was sent to it");
-    assert_eq!(g.replica(b).faulty(), 2);
-
-    // Once the peers released all of the run, their snapshot takes the
-    // place of both.
-    release_on(&mut g, &peers, 5);
-    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
-    assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
-    assert_eq!(g.replica(b).counters().anomalies, 0);
-    for &(lsn, hash) in committed.iter().skip(5) {
+    assert_eq!(g.replica(b).counters().transfers_restarted, 0);
+    assert_eq!(g.nodes[b].installed, vec![Lsn(4)]);
+    for &(lsn, hash) in committed.iter().skip(3) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
 }
