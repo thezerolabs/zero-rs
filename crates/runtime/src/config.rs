@@ -7,6 +7,32 @@ use zr_io::thread::{CoreSet, MAX_CORES};
 
 use crate::error::RuntimeError;
 
+/// How long a caller that waits for an answer looks for it before it
+/// sleeps, in the latency profile.
+pub const LATENCY_CALL_SPIN: Duration = Duration::from_micros(50);
+
+/// How a runtime's partitions wait for work, and what that costs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// A partition with nothing to do looks again
+    /// [`spin`](RuntimeConfig::spin) times and then sleeps until a sender
+    /// wakes it, a timer is due or its log's write ends. An idle runtime
+    /// costs next to no processor time. The default.
+    #[default]
+    Frugal,
+    /// A partition never sleeps: it looks at its queue, its log and its
+    /// timers on every turn, and spins in between. It answers sooner after
+    /// a pause and is never woken by a system call, and it takes a whole
+    /// processor while it runs, loaded or not. So each partition must be
+    /// pinned ([`pin_from`](RuntimeConfig::pin_from)), on a system that can
+    /// pin: otherwise the runtime refuses to start. A server's edges follow
+    /// the profile of the runtime they serve unless their own configuration
+    /// says otherwise; in this one they never sleep either.
+    ///
+    /// A replica of a group cannot use it yet.
+    Latency,
+}
+
 /// The settings of a [`Runtime`](crate::Runtime).
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -56,6 +82,16 @@ pub struct RuntimeConfig {
     /// partitions unpinned and says so in
     /// [`Health::refused`](crate::Health::refused).
     pub pin_from: Option<usize>,
+    /// How the partitions wait for work. [`Profile::Frugal`] by default.
+    /// [`RuntimeConfig::set_profile`] sets it together with the settings
+    /// the profile chooses.
+    pub profile: Profile,
+    /// How long a caller that waits for an answer looks for it before it
+    /// sleeps, for a wait that is given a time to spin. Zero by default and
+    /// in the frugal profile: the caller sleeps at once.
+    /// [`LATENCY_CALL_SPIN`] in the latency profile. The runtime does not
+    /// read it; it is here for whoever waits.
+    pub call_spin: Duration,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group
     /// must be able to hold twice this many batches in its log
@@ -115,6 +151,8 @@ impl Default for RuntimeConfig {
             max_sleep: Duration::from_millis(50),
             bell: true,
             pin_from: None,
+            profile: Profile::Frugal,
+            call_spin: Duration::ZERO,
             snapshot_every: 100_000,
             snapshot_on_shutdown: true,
             follower_threads: 0,
@@ -130,6 +168,63 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// The default settings, with those that `profile` chooses.
+    pub fn for_profile(profile: Profile) -> RuntimeConfig {
+        let mut cfg = RuntimeConfig::default();
+        cfg.set_profile(profile);
+        cfg
+    }
+
+    /// Sets the profile, and the settings it chooses: for the frugal
+    /// profile those of [`RuntimeConfig::default`], for the latency profile
+    /// [`call_spin`](RuntimeConfig::call_spin) at [`LATENCY_CALL_SPIN`].
+    /// Every other setting is left as it is; the latency profile needs
+    /// [`pin_from`](RuntimeConfig::pin_from) set as well.
+    pub fn set_profile(&mut self, profile: Profile) {
+        self.profile = profile;
+        match profile {
+            Profile::Frugal => {
+                self.call_spin = Duration::ZERO;
+            }
+            Profile::Latency => {
+                self.call_spin = LATENCY_CALL_SPIN;
+            }
+        }
+    }
+
+    /// Checks that the profile can work here, before anything is opened.
+    /// The latency profile takes a processor for each partition, so it
+    /// needs them pinned, on a system that can pin, and it is not made for
+    /// the replicas of a group yet.
+    pub(crate) fn check_profile(&self, can_pin: bool, grouped: bool) -> Result<(), RuntimeError> {
+        if self.profile != Profile::Latency {
+            return Ok(());
+        }
+        if grouped {
+            return Err(RuntimeError::Config(
+                "a replica of a group cannot use the latency profile yet: its partitions sleep \
+                 as in the frugal profile"
+                    .to_string(),
+            ));
+        }
+        let Some(first) = self.pin_from else {
+            return Err(RuntimeError::Config(
+                "the latency profile takes a processor for each partition: set pin_from"
+                    .to_string(),
+            ));
+        };
+        if !can_pin {
+            return Err(RuntimeError::Pin {
+                partition: 0,
+                core: first,
+                reason: "this system cannot pin a thread to a processor, and the latency \
+                         profile needs each partition pinned"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Checks the processors the partitions are to be pinned to, before
     /// anything is opened. Each must be one that `allowed`, the processors
     /// the thread that starts the runtime may run on (where the system
@@ -282,6 +377,46 @@ mod tests {
             pinned(8, Some(0)).unpinned_cores(Some(&allowed)),
             Some(CoreSet::new())
         );
+    }
+
+    #[test]
+    fn the_frugal_profile_is_the_default_and_chooses_the_default_settings() {
+        let default = RuntimeConfig::default();
+        assert_eq!(default.profile, Profile::Frugal);
+        assert_eq!(default.call_spin, Duration::ZERO);
+        assert_eq!(
+            format!("{default:?}"),
+            format!("{:?}", RuntimeConfig::for_profile(Profile::Frugal))
+        );
+        let mut back = RuntimeConfig::for_profile(Profile::Latency);
+        back.set_profile(Profile::Frugal);
+        assert_eq!(format!("{default:?}"), format!("{back:?}"));
+        assert!(default.check_profile(false, true).is_ok());
+    }
+
+    #[test]
+    fn the_latency_profile_needs_pinned_partitions_a_system_that_pins_and_no_group() {
+        let mut cfg = RuntimeConfig::for_profile(Profile::Latency);
+        assert_eq!(cfg.profile, Profile::Latency);
+        assert_eq!(cfg.call_spin, LATENCY_CALL_SPIN);
+        match cfg.check_profile(true, false) {
+            Err(RuntimeError::Config(why)) => assert!(why.contains("pin_from"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        cfg.pin_from = Some(3);
+        assert!(cfg.check_profile(true, false).is_ok());
+        match cfg.check_profile(false, false) {
+            Err(RuntimeError::Pin {
+                partition: 0,
+                core: 3,
+                reason,
+            }) => assert!(reason.contains("cannot pin"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        match cfg.check_profile(true, true) {
+            Err(RuntimeError::Config(why)) => assert!(why.contains("group"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

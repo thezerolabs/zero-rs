@@ -10,6 +10,7 @@ use zr_h1::H1Config;
 use zr_h2::H2Config;
 use zr_h3::H3Config;
 use zr_mqtt::MqttConfig;
+use zr_runtime::{Profile, RuntimeConfig};
 use zr_smtp::SmtpConfig;
 use zr_transport::pki_types::pem::PemObject;
 use zr_transport::pki_types::{CertificateDer, PrivateKeyDer};
@@ -181,6 +182,17 @@ pub struct ServerConfig {
     pub edges: usize,
     /// Pin edge thread `i` to core `pin_from + i`.
     pub pin_from: Option<usize>,
+    /// How the edge threads wait for work. `None`, the default, is the
+    /// profile of the runtime the server serves.
+    ///
+    /// In [`Profile::Frugal`] an edge with nothing to do sleeps in its poll
+    /// until a socket, a partition or a timer wakes it. In
+    /// [`Profile::Latency`] it never sleeps: it polls without waiting, and
+    /// takes a whole processor while it runs. Each edge must then be pinned
+    /// with [`ServerConfig::pin_from`], on a system that can pin, and to a
+    /// processor no partition of the runtime is pinned to; otherwise the
+    /// server refuses to start.
+    pub profile: Option<Profile>,
     /// What the server does when one of its edge threads dies: by a panic
     /// in what the edge runs, the application's checks and bindings among
     /// it, or because the system's poll failed. The dead edge is over
@@ -361,6 +373,46 @@ impl ServerConfig {
         self.connection_share
             .unwrap_or_else(|| self.largest_frame().saturating_mul(2))
     }
+
+    /// The profile the edges run in, given the settings of the runtime the
+    /// server serves, checked: in the latency profile each edge must be
+    /// pinned, where pinning can be done, and away from every partition's
+    /// processor, since both would spin there.
+    pub(crate) fn edge_profile(
+        &self,
+        runtime: &RuntimeConfig,
+        can_pin: bool,
+    ) -> Result<Profile, ServerError> {
+        let profile = self.profile.unwrap_or(runtime.profile);
+        if profile != Profile::Latency {
+            return Ok(profile);
+        }
+        let Some(first) = self.pin_from else {
+            return Err(ServerError::Config(
+                "the latency profile takes a processor for each edge: set pin_from".into(),
+            ));
+        };
+        if !can_pin {
+            return Err(ServerError::Config(
+                "this system cannot pin a thread to a processor, and the latency profile needs \
+                 each edge pinned"
+                    .into(),
+            ));
+        }
+        if let Some(partitions) = runtime.pin_from {
+            for edge in 0..self.edges {
+                let core = first.saturating_add(edge);
+                let partition = core.wrapping_sub(partitions);
+                if core >= partitions && partition < runtime.partitions as usize {
+                    return Err(ServerError::Config(format!(
+                        "edge {edge} would be pinned to processor {core}, which partition \
+                         {partition} is pinned to"
+                    )));
+                }
+            }
+        }
+        Ok(profile)
+    }
 }
 
 impl Default for ServerConfig {
@@ -370,6 +422,7 @@ impl Default for ServerConfig {
             metrics_listeners: Vec::new(),
             edges: 1,
             pin_from: None,
+            profile: None,
             on_edge_failure: EdgeFailure::Report,
             tls: None,
             limits: Limits::default(),
@@ -457,5 +510,63 @@ mod tests {
         config.connection_share = None;
         config.limits.max_blob = usize::MAX;
         assert_eq!(config.share(), usize::MAX);
+    }
+
+    #[test]
+    fn the_edges_follow_the_runtimes_profile_unless_told_and_spin_only_pinned_off_the_partitions() {
+        let frugal = RuntimeConfig::default();
+        let mut latency = RuntimeConfig::for_profile(Profile::Latency);
+        latency.partitions = 4;
+        latency.pin_from = Some(4);
+        let mut config = ServerConfig {
+            edges: 2,
+            ..ServerConfig::default()
+        };
+        // Frugal, by default and when told, needs nothing.
+        assert_eq!(
+            config.edge_profile(&frugal, false).unwrap(),
+            Profile::Frugal
+        );
+        config.profile = Some(Profile::Frugal);
+        assert_eq!(
+            config.edge_profile(&latency, false).unwrap(),
+            Profile::Frugal
+        );
+        // Latency, from the runtime or when told, needs each edge pinned.
+        config.profile = None;
+        let refused = |config: &ServerConfig, runtime: &RuntimeConfig, can_pin: bool| match config
+            .edge_profile(runtime, can_pin)
+        {
+            Err(ServerError::Config(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(refused(&config, &latency, true).contains("pin_from"));
+        config.profile = Some(Profile::Latency);
+        assert!(refused(&config, &frugal, true).contains("pin_from"));
+        config.pin_from = Some(2);
+        assert!(refused(&config, &frugal, false).contains("cannot pin"));
+        assert_eq!(
+            config.edge_profile(&frugal, true).unwrap(),
+            Profile::Latency
+        );
+        // Never on a partition's processor: edges on 2 and 3 are clear of
+        // partitions on 4 to 7; on 3 and 4, the second is not.
+        assert_eq!(
+            config.edge_profile(&latency, true).unwrap(),
+            Profile::Latency
+        );
+        config.pin_from = Some(3);
+        let why = refused(&config, &latency, true);
+        assert!(
+            why.contains("edge 1") && why.contains("processor 4") && why.contains("partition 0"),
+            "{why}"
+        );
+        config.pin_from = Some(7);
+        assert!(refused(&config, &latency, true).contains("partition 3"));
+        config.pin_from = Some(8);
+        assert_eq!(
+            config.edge_profile(&latency, true).unwrap(),
+            Profile::Latency
+        );
     }
 }

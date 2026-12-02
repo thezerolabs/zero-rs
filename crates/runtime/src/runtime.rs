@@ -19,7 +19,7 @@ use zr_engine::{
 use zr_io::{Clock, StdOptions, SystemClock};
 
 use crate::blob::{self, BlobJob, BlobShared, LoadTo, StoreTo};
-use crate::config::RuntimeConfig;
+use crate::config::{Profile, RuntimeConfig};
 use crate::edge::{EdgePort, Notify, Origin};
 use crate::error::RuntimeError;
 use crate::follow::{self, PartFollowers};
@@ -83,6 +83,14 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
     /// Sets the limits of each partition's engine.
     pub fn engine(mut self, engine: EngineConfig) -> Self {
         self.cfg.engine = engine;
+        self
+    }
+
+    /// Sets the profile, and the settings it chooses
+    /// ([`RuntimeConfig::set_profile`]). The latency profile needs
+    /// [`pin_from`](RuntimeConfig::pin_from) too.
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.cfg.set_profile(profile);
         self
     }
 
@@ -238,6 +246,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         if cfg.intake_burst == 0 || cfg.max_edges == 0 || cfg.blob_workers == 0 {
             return bad("intake_burst, max_edges and blob_workers must be at least one");
         }
+        cfg.check_profile(zr_io::thread::can_pin(), group.is_some())?;
         // Before anything is opened: a partition pinned where its thread
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.

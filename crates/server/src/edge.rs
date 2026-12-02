@@ -38,7 +38,7 @@ use zr_h3::H3Carrier;
 use zr_h3::error::H3_EXCESSIVE_LOAD;
 use zr_io::Clock;
 use zr_mqtt::MqttCarrier;
-use zr_runtime::EdgePort;
+use zr_runtime::{EdgePort, Profile};
 use zr_smtp::SmtpCarrier;
 use zr_transport::{ByteLink, QuicEndpoint, QuicHandle, TcpLink, TlsLink};
 use zr_web::{GatewayHandler, WebTally};
@@ -419,6 +419,9 @@ impl<A: App> Edge<A> {
     fn run(&mut self) -> Result<(), String> {
         let mut events = Events::with_capacity(1024);
         let mut ended = Ok(());
+        // In the latency profile the edge never sleeps: it polls without
+        // waiting, and so no partition has to wake it.
+        let never_sleeps = self.shared.config.profile == Some(Profile::Latency);
         loop {
             let now = self.now();
             if self.shared.stop.load(Ordering::SeqCst) && self.draining.is_none() {
@@ -435,7 +438,7 @@ impl<A: App> Edge<A> {
                 || !self.qready.is_empty()
                 || self.quic_more
                 || self.accepting.contains(&true);
-            let wait = if busy {
+            let wait = if busy || never_sleeps {
                 Some(Duration::ZERO)
             } else {
                 Some(self.wait(now))
@@ -1637,5 +1640,71 @@ mod tests {
         assert_eq!(alpn_choice(b"http/1.1"), Choice::H1);
         assert_eq!(alpn_choice(b""), Choice::H1);
         assert_eq!(alpn_choice(b"zr1"), Choice::Native);
+    }
+
+    /// Starts a server of one edge in `profile`, pinned from `pin_from`,
+    /// over a frugal runtime.
+    fn serve(
+        profile: Profile,
+        pin_from: Option<usize>,
+    ) -> Result<(crate::Server, zr_runtime::Runtime<zr_testkit::Ledger>), crate::ServerError> {
+        let runtime = zr_runtime::Runtime::builder(zr_testkit::Ledger)
+            .memory()
+            .partitions(1)
+            .start()
+            .unwrap();
+        let server = crate::Server::builder(&runtime)
+            .listen(Protocol::Http, "127.0.0.1:0".parse().unwrap())
+            .configure(|c| {
+                c.profile = Some(profile);
+                c.pin_from = pin_from;
+            })
+            .start()?;
+        Ok((server, runtime))
+    }
+
+    /// How many turns the loop of an idle edge makes in `idle`.
+    fn idle_turns(server: &crate::Server, idle: Duration) -> u64 {
+        let turns = || server.faults().turns.load(Ordering::Relaxed);
+        // The edge's first turns, while it starts, are not idle ones.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = turns();
+        std::thread::sleep(idle);
+        turns() - before
+    }
+
+    #[test]
+    fn an_idle_edge_sleeps_in_the_frugal_profile_and_polls_without_waiting_in_the_latency_one() {
+        const IDLE: Duration = Duration::from_millis(300);
+        let (server, runtime) = serve(Profile::Frugal, None).unwrap();
+        let frugal = idle_turns(&server, IDLE);
+        server.shutdown();
+        runtime.shutdown();
+        // With no connection, an idle edge wakes every 100 ms.
+        assert!(
+            frugal <= 20,
+            "{frugal} turns of an idle frugal edge in {IDLE:?}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let core = zr_io::thread::allowed_cores()
+                .and_then(|cores| cores.iter().last())
+                .unwrap();
+            let (server, runtime) = serve(Profile::Latency, Some(core)).unwrap();
+            let latency = idle_turns(&server, IDLE);
+            server.shutdown();
+            runtime.shutdown();
+            assert!(
+                latency >= 1000,
+                "{latency} turns of an idle latency edge in {IDLE:?}, against {frugal} of a \
+                 frugal one"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        match serve(Profile::Latency, Some(0)) {
+            Err(crate::ServerError::Config(why)) => assert!(why.contains("cannot pin"), "{why}"),
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("a latency edge started where nothing can be pinned"),
+        }
     }
 }

@@ -8,6 +8,7 @@
 //!          [--dir PATH] [--sync full|os] [--uring on|off]
 //!          [--ring deferred|single|coop|plain] [--direct-io on|off]
 //!          [--shared-flush on|off] [--bell on|off]
+//!          [--profile frugal|latency] [--pin-from N]
 //! zr-bench compare --level none|disk|quorum [--payload 100] [--rate 100000]
 //!          [--seconds 1800] [--warmup 60] [--grace 30] [--dir PATH]
 //!          [the options after --dir above] [--bell on|off]
@@ -81,6 +82,11 @@
 //! partitions, on macOS, D407). By default a partition whose write is on
 //! its way sleeps in its log until the write ends or a sender rings its
 //! bell; `--bell off` has it nap, as before there were bells (D406).
+//!
+//! `--profile latency --pin-from N` runs `closed`, `open` and `allocs` on a
+//! runtime in the latency profile, its partitions pinned to processors `N`
+//! on, where they never sleep. The default, `--profile frugal`, is the
+//! runtime as it always was; `--pin-from` pins its partitions too.
 //!
 //! Each run ends with what the storage did and how the partitions slept,
 //! counted from the start, so that a comparison can see that its options
@@ -236,7 +242,7 @@ use zero_rs_bench::{
 };
 use zr_base::alloc::Counting;
 use zr_io::{RingSetup, StdDir, StdOptions, StdStats, SyncMode};
-use zr_runtime::{DirStorage, Durability, Handle, Runtime, Sleeps};
+use zr_runtime::{DirStorage, Durability, Handle, Profile, Runtime, Sleeps};
 use zr_server::{Protocol, Server, TlsSettings};
 use zr_testkit::Ledger;
 
@@ -303,9 +309,21 @@ fn main() {
     let load = options.load;
 
     let bell = options.bell;
+    let profile = match args.get("profile") {
+        None | Some("frugal") => Profile::Frugal,
+        Some("latency") => Profile::Latency,
+        Some(other) => panic!("--profile {other}: frugal or latency"),
+    };
+    let pin_from = args.get("pin-from").map(|_| args.num("pin-from", 0usize));
     let builder = Runtime::builder(Ledger)
         .partitions(partitions)
         .configure(|cfg| cfg.bell = bell);
+    let builder = match (profile, pin_from) {
+        (Profile::Frugal, None) => builder,
+        _ => builder
+            .profile(profile)
+            .configure(|cfg| cfg.pin_from = pin_from),
+    };
     let (builder, storage, dir) = match args.get("dir") {
         Some(path) => {
             let options = std_options(&args);
@@ -326,6 +344,12 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         on(bell)
     );
+    if let (Profile::Latency, _) | (_, Some(_)) = (profile, pin_from) {
+        println!(
+            "profile {profile:?}, partitions pinned from processor {}",
+            pin_from.map_or("none".to_string(), |first| first.to_string())
+        );
+    }
     let subscribers = subscribe(&options, |_| &handle);
     let listeners = subscribers.as_ref();
 

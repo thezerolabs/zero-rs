@@ -148,7 +148,9 @@ impl<'r, A: App> ServerBuilder<'r, A> {
 
     /// Binds every listener and starts the edge threads.
     pub fn start(mut self) -> Result<Server, ServerError> {
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        config.profile =
+            Some(config.edge_profile(self.runtime.config(), zr_io::thread::can_pin())?);
         if config.listeners.is_empty() {
             return Err(ServerError::Config("no listener was given".into()));
         }

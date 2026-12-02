@@ -28,6 +28,8 @@ const KNOWN: &[&str] = &[
     "edges",
     "batch",
     "bell",
+    "profile",
+    "pin-from",
     "dir",
     "sync",
     "uring",

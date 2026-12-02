@@ -15,6 +15,7 @@ use zr_base::mpsc;
 use zr_core::{App, Hooks, PartitionId, Refusal, RefusalCode};
 use zr_engine::{Caller, Engine, EngineStats, Outcome};
 
+use crate::config::Profile;
 use crate::edge::EdgeEvent;
 use crate::request::{Request, Token};
 use crate::shared::{AWAKE, IN_RING, PARKED, Shared, shutting_down};
@@ -122,6 +123,9 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
         // What the engine recovered shows before the first request.
         self.publish();
         let spin = shared.cfg.spin.max(1);
+        // In the latency profile the thread never sleeps: every turn looks
+        // at the queue, the log and the timers, and it spins in between.
+        let never_sleeps = shared.cfg.profile == Profile::Latency;
         let mut idle: u32 = 0;
         let mut panics = 0;
         while !shared.shutdown.load(Ordering::Relaxed) {
@@ -142,6 +146,10 @@ impl<A: App, H: Hooks<A>> Partition<A, H> {
             self.report_stop();
             if worked {
                 idle = 0;
+                continue;
+            }
+            if never_sleeps {
+                std::hint::spin_loop();
                 continue;
             }
             if idle < spin {
