@@ -188,6 +188,46 @@ impl Log {
         was
     }
 
+    /// The first position of the lowest faulty batch that has no header. Of
+    /// such a batch the log knows where it starts, not that it is one
+    /// batch: a store that finds two neighbouring batches without their
+    /// headers may report them as one.
+    pub fn first_without_header(&self) -> Option<u64> {
+        self.faulty
+            .iter()
+            .copied()
+            .find(|&first| self.starting(first).is_some_and(|e| e.header.is_none()))
+    }
+
+    /// Splits batch `i`, a faulty batch without a header, where the batch
+    /// that `header` describes ends inside it: that batch starts where
+    /// batch `i` starts. The first part becomes that batch, with its header
+    /// and chain hash; the second is what follows it, without a header,
+    /// with the chain hash the whole had. Both stay faulty.
+    pub fn split(&mut self, i: usize, header: BatchHeader) {
+        let e = &mut self.entries[i];
+        let at = header.last().0;
+        debug_assert!(e.header.is_none() && !e.intact);
+        debug_assert!(header.first.0 == e.first && at < e.last);
+        let rest = Entry {
+            first: at + 1,
+            last: e.last,
+            hash: e.hash,
+            header: None,
+            intact: false,
+            written: e.written,
+        };
+        e.last = at;
+        e.hash = Some(header.hash());
+        e.header = Some(header);
+        self.unknown.remove(&e.first);
+        self.faulty.insert(rest.first);
+        if rest.hash.is_none() {
+            self.unknown.insert(rest.first);
+        }
+        self.entries.insert(i + 1, rest);
+    }
+
     /// Records that batch `i` was written whole again by operation `seq`.
     pub fn rewritten(&mut self, i: usize, header: BatchHeader, seq: u64) {
         let e = &mut self.entries[i];
@@ -296,6 +336,69 @@ mod tests {
         assert_eq!(log.truncate_after(3), 2);
         assert_eq!(log.head(), 3);
         assert!(log.faulty().is_empty() && log.unknown().is_empty());
+    }
+
+    fn header(first: u64, count: u32, parent: u64) -> BatchHeader {
+        BatchHeader {
+            first: zr_core::Lsn(first),
+            count,
+            view: 1,
+            parent,
+            body_len: 0,
+            body_crc: 0,
+        }
+    }
+
+    #[test]
+    fn a_batch_without_a_header_is_split_where_a_batch_ends_inside_it() {
+        let mut log = Log::default();
+        log.push(entry(1, 3, Some(10), true));
+        log.push(entry(4, 12, Some(40), false));
+        log.push(entry(13, 14, Some(50), true));
+        assert_eq!(log.first_without_header(), Some(4));
+
+        // A batch of three ends inside it, then one of four.
+        let a = header(4, 3, 10);
+        log.split(1, a);
+        let parts: Vec<_> = log.entries().iter().map(|e| (e.first, e.last)).collect();
+        assert_eq!(parts, [(1, 3), (4, 6), (7, 12), (13, 14)]);
+        assert_eq!(log.hash_at(6), Some(a.hash()));
+        assert_eq!(log.hash_at(12), Some(40));
+        assert_eq!(log.get(1).header, Some(a));
+        assert!(!log.get(1).intact && !log.get(2).intact);
+        assert_eq!(log.faulty().iter().copied().collect::<Vec<_>>(), [4, 7]);
+        assert!(log.unknown().is_empty());
+        assert_eq!(log.first_without_header(), Some(7));
+
+        let b = header(7, 4, a.hash());
+        log.split(2, b);
+        let parts: Vec<_> = log.entries().iter().map(|e| (e.first, e.last)).collect();
+        assert_eq!(parts, [(1, 3), (4, 6), (7, 10), (11, 12), (13, 14)]);
+        assert_eq!(log.hash_at(10), Some(b.hash()));
+        assert_eq!(log.hash_at(12), Some(40));
+        assert_eq!(log.faulty().iter().copied().collect::<Vec<_>>(), [4, 7, 11]);
+        assert_eq!(log.first_without_header(), Some(11));
+        assert_eq!(log.index_holding(11), Some(3));
+
+        // The last part is one batch: its header is learned, and it is
+        // faulty until it is written again.
+        let c = header(11, 2, b.hash());
+        log.learn(3, 40, Some(c));
+        assert_eq!(log.first_without_header(), None);
+        assert_eq!(log.faulty().len(), 3);
+    }
+
+    #[test]
+    fn a_split_keeps_what_is_not_known_of_the_part_that_follows() {
+        let mut log = Log::default();
+        log.push(entry(1, 9, None, false));
+        assert_eq!(log.unknown().iter().copied().collect::<Vec<_>>(), [1]);
+        let a = header(1, 4, 0);
+        log.split(0, a);
+        assert_eq!(log.hash_at(4), Some(a.hash()));
+        assert_eq!(log.hash_at(9), None);
+        assert_eq!(log.unknown().iter().copied().collect::<Vec<_>>(), [5]);
+        assert_eq!(log.faulty().iter().copied().collect::<Vec<_>>(), [1, 5]);
     }
 
     #[test]

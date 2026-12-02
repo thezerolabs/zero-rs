@@ -155,6 +155,9 @@ pub struct Counters {
     pub truncated: u64,
     /// Faulty batches replaced with a copy from a peer.
     pub repaired: u64,
+    /// Faulty batches without a header that it split, because a header of
+    /// the log it followed showed that a batch ends inside.
+    pub splits: u64,
     /// Batches found damaged while it ran.
     pub found_faulty: u64,
     /// Times the reading back of the log wrapped around.
@@ -2453,11 +2456,20 @@ impl Replica {
 
     /// Where a sync starts: the commit point, or below the lowest batch at
     /// or below it whose chain hash is not known, so that the source's
-    /// headers can tell it (D316).
+    /// headers can tell it (D316), or below the lowest faulty batch there
+    /// that has no header, whichever is lower. Of a batch without a header
+    /// the replica knows the chain hash at most, from the batch after it,
+    /// and not whether it is one batch: only the source's headers show
+    /// where a batch ends inside it.
     fn sync_floor(&self) -> (u64, u64) {
         let mut pos = self.commit;
         if let Some(&first) = self.log.unknown().iter().next()
             && first <= self.commit
+        {
+            pos = first - 1;
+        }
+        if let Some(first) = self.log.first_without_header()
+            && first <= pos
         {
             pos = first - 1;
         }
@@ -2597,6 +2609,27 @@ impl Replica {
                     // A committed batch whose chain hash was lost: the
                     // source's is the committed one.
                     self.log.learn(i, h.hash(), Some(h));
+                    self.matched_to(h);
+                    return true;
+                }
+                if e.header.is_none() && !e.intact && h.last().0 < e.last {
+                    // A store that tells where a batch starts only by its
+                    // header reports neighbouring batches that lost theirs
+                    // as one. All of it is committed, so the source's batch
+                    // is the one that starts here, and ends inside: the
+                    // batch is split there. The first part is repaired in
+                    // its place, the start of the run, and the source's
+                    // next header tells what the rest is.
+                    self.log.split(i, h);
+                    if self
+                        .fetch
+                        .get(&first)
+                        .is_some_and(|f| f.kind == Kind::Replace)
+                    {
+                        // Asked for as one batch, which no peer has.
+                        self.fetch.remove(&first);
+                    }
+                    self.counters.splits += 1;
                     self.matched_to(h);
                     return true;
                 }

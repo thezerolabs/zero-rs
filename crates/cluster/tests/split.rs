@@ -102,6 +102,7 @@ fn a_run_of_two_batches_without_headers_is_split_where_the_first_ends_and_both_a
     );
     assert_whole(&g, b, p, &batches);
     assert_eq!(g.replica(b).counters().repaired, 2);
+    assert_eq!(g.replica(b).counters().splits, 1);
 
     // And its disk now holds two batches there, each with its header.
     g.crash(b);
@@ -132,6 +133,7 @@ fn a_run_of_three_batches_at_the_start_of_the_log_is_split_twice() {
     );
     assert_whole(&g, b, p, &batches);
     assert_eq!(g.replica(b).counters().repaired, 3);
+    assert_eq!(g.replica(b).counters().splits, 2);
 }
 
 #[test]
@@ -163,6 +165,7 @@ fn a_run_before_the_last_batch_of_the_log_is_split_though_its_chain_hash_is_not_
     );
     assert_whole(&g, b, p, &batches);
     assert_eq!(g.replica(b).counters().repaired, 3);
+    assert_eq!(g.replica(b).counters().splits, 1);
 }
 
 #[test]
@@ -182,6 +185,7 @@ fn a_primary_started_again_with_such_a_run_has_it_split_and_repaired_by_the_prim
     assert_ne!(p, old, "a primary started again hands its view on");
     assert_whole(&g, old, p, &batches);
     assert_eq!(g.replica(old).counters().repaired, 2);
+    assert_eq!(g.replica(old).counters().splits, 1);
 }
 
 #[test]
@@ -195,4 +199,5 @@ fn a_single_batch_without_a_header_is_repaired_as_one_batch() {
     assert!(g.run_until(10_000, |g| g.settled()), "it is repaired");
     assert_whole(&g, b, p, &batches);
     assert_eq!(g.replica(b).counters().repaired, 1);
+    assert_eq!(g.replica(b).counters().splits, 0);
 }

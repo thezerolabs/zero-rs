@@ -1199,6 +1199,18 @@ fn run_of_lost_headers(seed: u64, replicas: u16) {
         "seed {seed}: replica {i} had {} batches written again, of {len}",
         counts.repaired
     );
+    // The last batch of the log is reported by itself, so a run that
+    // holds it is one batch shorter in the report.
+    let reported = if at + len == files.len() {
+        len - 1
+    } else {
+        len
+    };
+    assert_eq!(
+        counts.splits,
+        reported as u64 - 1,
+        "seed {seed}: replica {i} split the run of {len} at {at}"
+    );
     assert_eq!(
         world.report().truncated,
         0,

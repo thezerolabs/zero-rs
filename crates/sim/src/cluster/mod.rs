@@ -490,6 +490,7 @@ fn add(sum: &mut Counters, c: &Counters) {
     sum.recoveries += c.recoveries;
     sum.truncated += c.truncated;
     sum.repaired += c.repaired;
+    sum.splits += c.splits;
     sum.found_faulty += c.found_faulty;
     sum.scrub_passes += c.scrub_passes;
     sum.anomalies += c.anomalies;
