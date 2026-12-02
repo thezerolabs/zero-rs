@@ -12,8 +12,10 @@ Each prints one line for every step and exits 1 if any step failed. The head of 
 lists its steps and the variables that size them.
 
 This directory holds a definition for each of two runners. Each only calls those two scripts.
-**Neither is turned on**: nothing in the repository runs by itself until one of the two is
-installed as described below. Which one is to run is not decided here.
+**The build server is the runner this project uses.** Nothing in the repository turns itself on:
+the runs start when the crontab is installed on the server as described below. The definition
+for a hosted runner is kept for a copy of the repository that has no such server, and is not
+turned on.
 
 ## The build server (`build-server/`)
 
