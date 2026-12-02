@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use zero_rs_h2::H2Config;
-use zr_gateway::{Budget, CloseReason};
+use zr_gateway::{Budget, Charge, CloseReason};
 use zr_http::{HttpOut, HttpResponse};
 
 use crate::script::{Answer, Script};
@@ -345,6 +345,239 @@ fn resets_that_are_the_servers_own_doing_do_not_count() {
     s.get(25, "/");
     s.send(&wire::rst_stream(25, code::CANCEL));
     s.expect_goaway(code::ENHANCE_YOUR_CALM);
+}
+
+/// A whole response with a body of `length` bytes.
+fn respond_with(stream: u64, length: usize) -> HttpOut {
+    HttpOut::Response {
+        stream,
+        response: HttpResponse::new(200).body(vec![b'#'; length]),
+    }
+}
+
+#[test]
+fn responses_that_the_client_does_not_take_in_time_count_against_the_limit_on_resets() {
+    // The client allows no data on its streams, and does not change its
+    // mind. It asks for fifty responses and takes none of them.
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 10,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    for n in 0..50 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![respond(u64::from(1 + 2 * n))]);
+        assert_eq!(s.exchange(1 + 2 * n).status(), 200);
+    }
+    // Their time is up together. Each reset is one the client brought on,
+    // by asking for what it then left lying.
+    s.advance(30 * SECOND);
+    let mut taken = 0;
+    for n in 0..50 {
+        if s.exchange(1 + 2 * n).reset == Some(code::CANCEL) {
+            taken += 1;
+        }
+    }
+    assert_eq!(
+        taken, 10,
+        "responses reset when their time was up that were taken with max_resets at 10"
+    );
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+}
+
+#[test]
+fn streamed_output_that_outgrows_what_may_wait_counts_against_the_limit_on_resets() {
+    // The client keeps its streams shut while handlers stream to it.
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 10,
+            max_pending_output: 1_000,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    // A stream is reset as soon as more waits on it than may, and that
+    // frees it for the next. Uncounted, the client has a handler's output
+    // made and thrown away for every request it sends, as fast as it sends
+    // them and without taking a byte.
+    let mut taken = 0;
+    for n in 0..50 {
+        let stream = 1 + 2 * n;
+        s.get(stream, "/");
+        s.reply(vec![
+            HttpOut::Head {
+                stream: u64::from(stream),
+                response: HttpResponse::new(200),
+            },
+            HttpOut::Data {
+                stream: u64::from(stream),
+                data: Bytes::from(vec![b'#'; 2_000]),
+            },
+        ]);
+        if s.is_done() {
+            break;
+        }
+        assert_eq!(s.exchange(stream).reset, Some(code::CANCEL));
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 10,
+        "streams reset for output past what may wait that were taken with max_resets at 10"
+    );
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+    // The handler was told that each of its exchanges is over.
+    assert!(s.script().held().is_empty());
+}
+
+#[test]
+fn output_past_the_connections_own_share_of_the_budget_counts_against_the_limit_on_resets() {
+    // The server has room to spare. The connection's share of it has room
+    // for one of these responses and not for two, and the client allows no
+    // data on its streams.
+    let server = Budget::new(1 << 20);
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 10,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    s.gateway.budget = server.share(3_000);
+    // The first response waits for the client and fills the share.
+    s.get(1, "/");
+    s.reply(vec![respond_with(1, 2_000)]);
+    let got = s.exchange(1);
+    assert_eq!((got.status(), got.reset), (200, None));
+    assert_eq!(s.gateway.budget.used(), 2_000);
+    // Every one after it is reset for want of room that the client itself
+    // has taken up, and no other connection.
+    let mut taken = 0;
+    for n in 1..=50 {
+        let stream = 1 + 2 * n;
+        s.get(stream, "/");
+        s.reply(vec![respond_with(u64::from(stream), 2_000)]);
+        if s.is_done() {
+            break;
+        }
+        let got = s.exchange(stream);
+        assert_eq!((got.status(), got.reset), (200, Some(code::CANCEL)));
+        taken += 1;
+    }
+    assert_eq!(
+        taken, 10,
+        "responses reset for want of room in the connection's share that were taken with \
+         max_resets at 10"
+    );
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+    // The server's budget as a whole never refused anything.
+    assert_eq!(server.refused().full, 0);
+}
+
+#[test]
+fn output_that_finds_the_whole_budget_full_and_not_its_own_share_does_not_count() {
+    // Another connection holds all but a little of the server's budget.
+    let server = Budget::new(100_000);
+    let mut other = Charge::new();
+    assert!(other.hold(&server.share(100_000), 99_000));
+    // This one has a share that it never comes near, and a client that
+    // allows no data on its streams.
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 2,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
+    s.gateway.budget = server.share(50_000);
+    // Its responses find no room, through no doing of its client's.
+    for n in 0..5 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![respond_with(u64::from(1 + 2 * n), 2_000)]);
+        let got = s.exchange(1 + 2 * n);
+        assert_eq!((got.status(), got.reset), (200, Some(code::CANCEL)));
+    }
+    assert_eq!((s.gateway.budget.used(), server.used()), (0, 99_000));
+    s.expect_alive();
+    // What is left to the client is what the limit says.
+    for n in 5..7 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.expect_alive();
+    s.get(15, "/");
+    s.send(&wire::rst_stream(15, code::CANCEL));
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
+    assert_eq!(other.bytes(), 99_000);
+}
+
+#[test]
+fn resets_after_an_answer_of_the_carriers_own_and_for_a_handlers_fault_do_not_count() {
+    let mut s = Session::open_with(
+        H2Config {
+            max_resets: 2,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[],
+    );
+    s.gateway.budget = Budget::new(1_000);
+    // A handler that asks for what its exchange does not allow: a second
+    // head.
+    for n in 0..5 {
+        s.get(1 + 2 * n, "/");
+        s.reply(vec![
+            HttpOut::Head {
+                stream: u64::from(1 + 2 * n),
+                response: HttpResponse::new(200),
+            },
+            HttpOut::Head {
+                stream: u64::from(1 + 2 * n),
+                response: HttpResponse::new(200),
+            },
+        ]);
+        s.expect_reset(1 + 2 * n, code::INTERNAL_ERROR);
+    }
+    // Requests whose bodies find no room in the server's budget. Each is
+    // answered, and the reset after the answer only asks the client to send
+    // no more of the request.
+    for n in 5..10 {
+        s.request(1 + 2 * n, &POST, false);
+        s.send(&wire::data(1 + 2 * n, &[b'x'; 2_000], false));
+        let got = s.exchange(1 + 2 * n);
+        assert_eq!((got.status(), got.reset), (503, Some(code::NO_ERROR)));
+    }
+    // Requests whose bodies do not arrive. They are answered when their
+    // time is up, which is found where a response that was not taken in
+    // time is.
+    for n in 10..15 {
+        s.request(1 + 2 * n, &POST, false);
+    }
+    s.advance(30 * SECOND);
+    for n in 10..15 {
+        let got = s.exchange(1 + 2 * n);
+        assert_eq!((got.status(), got.reset), (408, Some(code::NO_ERROR)));
+    }
+    s.expect_alive();
+    // What is left to the client is what the limit says.
+    for n in 15..17 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+    }
+    s.expect_alive();
+    s.get(35, "/");
+    s.send(&wire::rst_stream(35, code::CANCEL));
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many streams reset");
 }
 
 /// A header block of exactly `length` bytes: a request, and one more field
