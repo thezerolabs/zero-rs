@@ -1,23 +1,29 @@
 //! A subscription held by a thread of the embedding program.
+//!
+//! The items wait in the stream under its mutex. Whether one has been queued
+//! since the subscriber last looked, and whether the subscriber sleeps, is
+//! the stream's [`WaitCell`]: an item that nobody sleeps on is queued without
+//! a system call, and only a subscriber that registered before it slept is
+//! woken (DX12003).
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use zr_base::SmallBytes;
+use zr_base::{SmallBytes, WaitCell, Waiter};
 use zr_core::{App, Lsn, PartitionId, Refusal, RefusalCode};
 use zr_engine::{Delivery, Outcome};
 
 use crate::request::{Request, Token};
 use crate::shared::Shared;
+use crate::slot::wake;
 
 struct State<A: App> {
     items: VecDeque<Outcome<A>>,
-    waker: Option<Waker>,
     /// The last item has been queued. Nothing more will be.
     ended: bool,
 }
@@ -25,7 +31,11 @@ struct State<A: App> {
 /// The buffer between a partition core and one subscriber.
 pub(crate) struct Stream<A: App> {
     state: Mutex<State<A>>,
-    cond: Condvar,
+    /// Signalled when an item is queued, and holds the subscriber while it
+    /// waits for one. It is signalled under the lock, and the subscriber
+    /// makes it new before it looks at the items again, so no item waits
+    /// unseen while the subscriber sleeps.
+    cell: WaitCell,
     cap: usize,
     /// The subscriber has gone away.
     gone: AtomicBool,
@@ -46,10 +56,9 @@ impl<A: App> Stream<A> {
         Stream {
             state: Mutex::new(State {
                 items: VecDeque::new(),
-                waker: None,
                 ended: false,
             }),
-            cond: Condvar::new(),
+            cell: WaitCell::new(),
             cap: cap.max(1),
             gone: AtomicBool::new(false),
         }
@@ -61,18 +70,11 @@ impl<A: App> Stream<A> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn wake(&self, waker: Option<Waker>) {
-        self.cond.notify_all();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
     pub(crate) fn offer(&self, outcome: Outcome<A>) -> Offer<A> {
         if self.gone.load(Ordering::Relaxed) {
             return Offer::Gone(outcome);
         }
-        let waker = {
+        let waiter = {
             let mut state = self.lock();
             if state.ended {
                 return Offer::Gone(outcome);
@@ -82,9 +84,9 @@ impl<A: App> Stream<A> {
             }
             state.ended = outcome.is_final();
             state.items.push_back(outcome);
-            state.waker.take()
+            self.cell.signal()
         };
-        self.wake(waker);
+        wake(waiter);
         Offer::Taken
     }
 
@@ -95,7 +97,7 @@ impl<A: App> Stream<A> {
         if self.gone.load(Ordering::Relaxed) {
             return Delivery::Gone;
         }
-        let waker = {
+        let waiter = {
             let mut state = self.lock();
             if state.ended {
                 return Delivery::Gone;
@@ -104,24 +106,92 @@ impl<A: App> Stream<A> {
                 return Delivery::Full;
             }
             state.items.push_back(outcome);
-            state.waker.take()
+            self.cell.signal()
         };
-        self.wake(waker);
+        wake(waiter);
         Delivery::Taken
     }
 
     /// Ends the stream with one last item, whatever room there is.
     pub(crate) fn end(&self, outcome: Outcome<A>) {
-        let waker = {
+        let waiter = {
             let mut state = self.lock();
             if state.ended {
                 return;
             }
             state.ended = true;
             state.items.push_back(outcome);
-            state.waker.take()
+            self.cell.signal()
         };
-        self.wake(waker);
+        wake(waiter);
+    }
+
+    /// The next item, or `Ready(None)` once the stream has ended and every
+    /// item has been read. `Pending` if nothing is waiting.
+    fn look(&self) -> Poll<Option<Outcome<A>>> {
+        let mut state = self.lock();
+        match state.items.pop_front() {
+            Some(item) => Poll::Ready(Some(item)),
+            None if state.ended => Poll::Ready(None),
+            None => Poll::Pending,
+        }
+    }
+
+    fn recv(&self) -> Option<Outcome<A>> {
+        loop {
+            if let Poll::Ready(item) = self.look() {
+                return item;
+            }
+            // Returns at once if an item was queued since the look, or if the
+            // signal of an item taken before is still there; the next look
+            // tells which.
+            self.cell.wait();
+            drop(self.cell.reset());
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<Option<Outcome<A>>, TimedOut> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Poll::Ready(item) = self.look() {
+                return Ok(item);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(TimedOut);
+            }
+            if self.cell.register(Waiter::Thread(std::thread::current())) {
+                // Only the cell or the deadline ends the wait: an unpark meant
+                // for something else makes the thread look and park again.
+                while !self.cell.is_signalled() {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::park_timeout(deadline - now);
+                }
+            }
+            // Takes the thread back if nothing came, and clears the signal if
+            // something did: the next look tells which.
+            drop(self.cell.reset());
+        }
+    }
+
+    fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<Outcome<A>>> {
+        loop {
+            let found = self.look();
+            if found.is_ready() {
+                return found;
+            }
+            // A waker that wakes the same task as the one registered at the
+            // last poll is not cloned again; another one takes its place.
+            if self.cell.register_waker(cx.waker()) {
+                return Poll::Pending;
+            }
+            // An item was queued since the look, or the signal of one taken
+            // before is still there.
+            drop(self.cell.reset());
+        }
     }
 }
 
@@ -232,20 +302,7 @@ impl<A: App> Subscription<A> {
 
     /// Blocks until the next item. `None` once the subscription has ended.
     pub fn recv(&mut self) -> Option<Outcome<A>> {
-        let mut state = self.stream.lock();
-        loop {
-            if let Some(item) = state.items.pop_front() {
-                return Some(item);
-            }
-            if state.ended {
-                return None;
-            }
-            state = self
-                .stream
-                .cond
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
+        self.stream.recv()
     }
 
     /// Blocks until the next item or until `timeout` has passed.
@@ -253,26 +310,7 @@ impl<A: App> Subscription<A> {
     /// `Ok(None)` means the subscription has ended; `Err(TimedOut)` that
     /// nothing came in time.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<Outcome<A>>, TimedOut> {
-        let deadline = Instant::now() + timeout;
-        let mut state = self.stream.lock();
-        loop {
-            if let Some(item) = state.items.pop_front() {
-                return Ok(Some(item));
-            }
-            if state.ended {
-                return Ok(None);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(TimedOut);
-            }
-            state = self
-                .stream
-                .cond
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-        }
+        self.stream.recv_timeout(timeout)
     }
 
     /// The next item, as a future for any executor. Resolves to `None` once
@@ -316,14 +354,201 @@ impl<A: App> Future for Next<'_, A> {
     type Output = Option<Outcome<A>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Outcome<A>>> {
-        let mut state = self.stream.lock();
-        if let Some(item) = state.items.pop_front() {
-            return Poll::Ready(Some(item));
+        self.stream.poll_next(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Wake, Waker};
+
+    use bytes::Bytes;
+    use zr_core::Position;
+    use zr_testkit::ledger::Ledger;
+
+    use crate::slot::WAKES;
+
+    /// The waiters this thread has woken so far, of streams and of slots.
+    fn wakes_here() -> u64 {
+        WAKES.with(std::cell::Cell::get)
+    }
+
+    /// Item `n` of a subscription.
+    fn push(n: u64) -> Outcome<Ledger> {
+        Outcome::Push {
+            key: Bytes::from_static(b"k"),
+            position: Position {
+                lsn: Lsn(n),
+                ..Position::default()
+            },
+            body: Bytes::new(),
         }
-        if state.ended {
-            return Poll::Ready(None);
+    }
+
+    /// The number of item `n`, or `None` for any other outcome.
+    fn number(item: Option<Outcome<Ledger>>) -> Option<u64> {
+        match item {
+            Some(Outcome::Push { position, .. }) => Some(position.lsn.0),
+            _ => None,
         }
-        state.waker = Some(cx.waker().clone());
-        Poll::Pending
+    }
+
+    /// Offers item `n`, as often as the stream is full.
+    fn offer(stream: &Stream<Ledger>, n: u64) {
+        let mut item = push(n);
+        loop {
+            match stream.offer(item) {
+                Offer::Taken => return,
+                Offer::Full(back) => {
+                    item = back;
+                    std::thread::yield_now();
+                }
+                Offer::Gone(_) => panic!("the subscriber is there"),
+            }
+        }
+    }
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn items_that_nobody_sleeps_on_wake_nobody() {
+        const ITEMS: u64 = 100_000;
+        let stream = Arc::new(Stream::<Ledger>::new(1024));
+        let producer = {
+            let stream = stream.clone();
+            std::thread::spawn(move || {
+                for n in 0..ITEMS {
+                    offer(&stream, n);
+                }
+                stream.end(Outcome::Unsubscribed);
+                wakes_here()
+            })
+        };
+        // The subscriber looks until an item has come, and never sleeps.
+        let mut next = 0;
+        loop {
+            match stream.look() {
+                Poll::Ready(Some(Outcome::Unsubscribed)) => {}
+                Poll::Ready(Some(item)) => {
+                    assert_eq!(number(Some(item)), Some(next));
+                    next += 1;
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => std::hint::spin_loop(),
+            }
+        }
+        assert_eq!(next, ITEMS);
+        assert_eq!(
+            producer.join().unwrap(),
+            0,
+            "nobody slept, so none was woken"
+        );
+    }
+
+    #[test]
+    fn a_subscriber_that_sleeps_is_woken_once_for_each_sleep() {
+        const ITEMS: u64 = 1_000;
+        let stream = Arc::new(Stream::<Ledger>::new(16));
+        let producer = {
+            let stream = stream.clone();
+            std::thread::spawn(move || {
+                for n in 0..ITEMS {
+                    // Offers only once the subscriber sleeps on the stream.
+                    while !stream.cell.has_waiter() {
+                        std::thread::yield_now();
+                    }
+                    offer(&stream, n);
+                }
+                while !stream.cell.has_waiter() {
+                    std::thread::yield_now();
+                }
+                stream.end(Outcome::Unsubscribed);
+                wakes_here()
+            })
+        };
+        for n in 0..ITEMS {
+            assert_eq!(number(stream.recv()), Some(n));
+        }
+        assert!(matches!(stream.recv(), Some(Outcome::Unsubscribed)));
+        assert!(stream.recv().is_none());
+        assert_eq!(
+            producer.join().unwrap(),
+            ITEMS + 1,
+            "one wake-up for each sleep"
+        );
+    }
+
+    #[test]
+    fn a_task_is_woken_only_for_an_item_that_came_after_it_left_its_waker() {
+        let stream = Stream::<Ledger>::new(16);
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let waker = Waker::from(count.clone());
+        let mut cx = Context::from_waker(&waker);
+        let before = wakes_here();
+        assert!(stream.poll_next(&mut cx).is_pending());
+        offer(&stream, 0);
+        offer(&stream, 1);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1, "two items, one wake-up");
+        for n in 0..2 {
+            match stream.poll_next(&mut cx) {
+                Poll::Ready(item) => assert_eq!(number(item), Some(n)),
+                Poll::Pending => panic!("item {n} is there"),
+            }
+        }
+        // An item that comes while the task is not waiting wakes nobody, and
+        // the signal it left does not keep the next poll from waiting.
+        offer(&stream, 2);
+        match stream.poll_next(&mut cx) {
+            Poll::Ready(item) => assert_eq!(number(item), Some(2)),
+            Poll::Pending => panic!("item 2 is there"),
+        }
+        assert!(stream.poll_next(&mut cx).is_pending());
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        stream.end(Outcome::Unsubscribed);
+        assert_eq!(count.0.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_here() - before, 2);
+    }
+
+    #[test]
+    fn a_wait_that_times_out_leaves_no_waiter_behind() {
+        let stream = Stream::<Ledger>::new(16);
+        assert!(matches!(
+            stream.recv_timeout(Duration::from_millis(5)),
+            Err(TimedOut)
+        ));
+        assert!(!stream.cell.has_waiter(), "the thread was taken back");
+        let before = wakes_here();
+        offer(&stream, 7);
+        assert_eq!(wakes_here(), before, "so the item wakes nobody");
+        match stream.recv_timeout(Duration::from_secs(5)) {
+            Ok(item) => assert_eq!(number(item), Some(7)),
+            Err(TimedOut) => panic!("the item is there"),
+        }
+        // A wait that times out again and again while an item comes still
+        // gets it.
+        let stream = Arc::new(stream);
+        let producer = {
+            let stream = stream.clone();
+            std::thread::spawn(move || {
+                while !stream.cell.has_waiter() {
+                    std::thread::yield_now();
+                }
+                offer(&stream, 8);
+            })
+        };
+        let item = loop {
+            if let Ok(item) = stream.recv_timeout(Duration::from_micros(50)) {
+                break item;
+            }
+        };
+        assert_eq!(number(item), Some(8));
+        producer.join().unwrap();
     }
 }
