@@ -1127,7 +1127,50 @@ fn a_peer_is_heard_at_once_while_one_address_holds_all_the_slots_it_may_with_con
     let took = heard_within(&la, &cb, HEARD_WITHIN);
     println!("heard in {took:?}");
     assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+    // What the address opened past its share was closed as it came.
+    let stats = lb.stats();
+    assert!(stats.refused_per_address >= 1, "{stats:?}");
     drop(flood);
+}
+
+#[test]
+fn a_peer_that_has_proved_its_replica_no_longer_counts_against_its_address() {
+    let ours = Authority::new("ours");
+    let cfg = LinkConfig {
+        max_unproven_per_address: 1,
+        ..LinkConfig::default()
+    };
+    let mut group = Group::new();
+    let (la, _ca) = group.node(0, ours.peer(0), cfg);
+    let (lb, cb) = group.node(1, ours.peer(1), cfg);
+    // Replica 0's connection proves its replica in its setup...
+    until_heard(&la, &cb);
+    // ...so a connection from the same address that says nothing is
+    // taken, and one more is closed as it comes.
+    let began = Instant::now();
+    let mut silent = TcpStream::connect(lb.local_addr()).unwrap();
+    let mut more = TcpStream::connect(lb.local_addr()).unwrap();
+    wait_for(|| lb.stats().refused_per_address == 1);
+    more.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(!matches!(more.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    // The silent one holds its slot until its setup times out.
+    silent.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert!(!matches!(silent.read(&mut [0u8; 1]), Ok(n) if n > 0));
+    let held = began.elapsed();
+    assert!(held >= Duration::from_millis(1900), "{held:?}");
+    // Replica 0 is heard on its connection throughout.
+    let before = cb.count();
+    assert!(la.send(1, message(0, 1000)));
+    wait_for(|| cb.count() > before);
+    assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+    // The node counts a setup that timed out once it has closed it.
+    wait_for(|| lb.stats().refused == 2);
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.refused, stats.refused_per_address),
+        (2, 1),
+        "{stats:?}"
+    );
 }
 
 /// Plain links on the listener of replica `at` of `group`, started, and
@@ -1154,5 +1197,7 @@ fn over_plain_links_a_peer_is_heard_at_once_while_one_address_holds_all_the_slot
     let took = heard_within(&la, &cb, HEARD_WITHIN);
     println!("heard in {took:?}");
     assert_eq!(la.stats().connects, 1, "{:?}", la.stats());
+    let stats = lb.stats();
+    assert!(stats.refused_per_address >= 1, "{stats:?}");
     drop(flood);
 }

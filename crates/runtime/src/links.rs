@@ -19,10 +19,23 @@
 //! network may drop it: the protocol sends again what matters. A peer that
 //! cannot be reached is tried again after a pause that doubles, up to
 //! [`LinkConfig::max_backoff`], and what is sent to it meanwhile is dropped.
+//!
+//! The connections a node takes from its peers are bounded too, and a
+//! connection that has not yet proved which replica it is holds less than
+//! one that has. Over a [`LinkSecurity`] a connection proves it by its
+//! setup; over plain TCP, where nothing is proved, by a first whole message
+//! that names a replica of the group, other than this node, as its sender.
+//! Until then it has two seconds to bring that setup or that message, one
+//! address holds at most [`LinkConfig::max_unproven_per_address`] such
+//! connections, and together they never take the last
+//! [`LinkConfig::reserved_for_proven`] slots of [`LinkConfig::max_inbound`].
+//! So connections that say nothing, from one address, cannot keep the
+//! group's replicas out.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -108,6 +121,21 @@ pub struct LinkConfig {
     /// The longest pause before a peer that could not be reached is tried
     /// again.
     pub max_backoff: Duration,
+    /// How many connections from one address are read at once before they
+    /// have proved which replica they are. More from that address are
+    /// closed as they come, and counted in
+    /// [`LinkStats::refused_per_address`]. A connection proves it over a
+    /// [`LinkSecurity`] by its setup, and over plain TCP by a first whole
+    /// message that names a replica of the group, other than this node, as
+    /// its sender; it then no longer counts here. 0 is taken as 1.
+    pub max_unproven_per_address: usize,
+    /// How many of the [`max_inbound`](Self::max_inbound) slots connections
+    /// that have not proved which replica they are never take: they are
+    /// kept for connections that have. Fewer are kept where `max_inbound`
+    /// would otherwise leave the unproven connections less room than one
+    /// address may hold, so that a node with few slots still takes its
+    /// peers; the guard against one address then no longer holds.
+    pub reserved_for_proven: usize,
 }
 
 impl Default for LinkConfig {
@@ -117,7 +145,23 @@ impl Default for LinkConfig {
             max_message: 4 << 20,
             max_inbound: 64,
             max_backoff: Duration::from_secs(1),
+            max_unproven_per_address: 8,
+            reserved_for_proven: 16,
         }
+    }
+}
+
+impl LinkConfig {
+    /// How many connections that have not proved which replica they are
+    /// may be read at once: `max_inbound` less the slots kept for those
+    /// that have, as many of them as leave room for what one address may
+    /// hold.
+    fn unproven_room(&self) -> usize {
+        let per_address = self.max_unproven_per_address.max(1);
+        let kept = self
+            .reserved_for_proven
+            .min(self.max_inbound.saturating_sub(per_address));
+        self.max_inbound - kept
     }
 }
 
@@ -137,12 +181,18 @@ pub struct LinkStats {
     /// down, or could not prove it is the replica dialled. Each is tried
     /// again after a pause.
     pub failed: u64,
-    /// Connections from peers closed: too many at once, a setup that
+    /// Connections from peers closed: too many at once, or too many from
+    /// one address before they proved which replica they are, a setup that
     /// failed or took too long, over plain TCP a first whole message that
     /// did not come in the time a setup may take, bytes the stream could
     /// not take, a message too long, or a message that names another sender
     /// than the replica the peer proved it is.
     pub refused: u64,
+    /// Of [`refused`](Self::refused), the connections closed as they came
+    /// because their address already held as many connections that had not
+    /// proved which replica they are as
+    /// [`LinkConfig::max_unproven_per_address`] allows.
+    pub refused_per_address: u64,
 }
 
 /// How long a link thread waits before it looks whether it is to stop.
@@ -173,8 +223,112 @@ struct State {
     connects: AtomicU64,
     failed: AtomicU64,
     refused: AtomicU64,
-    /// Connections from peers being read.
-    inbound: AtomicUsize,
+    refused_per_address: AtomicU64,
+    /// The connections from peers being read.
+    held: Mutex<Held>,
+}
+
+/// The slots of [`LinkConfig::max_inbound`] that connections from peers
+/// hold, and which of them have not yet proved which replica they are.
+#[derive(Debug, Default)]
+struct Held {
+    /// Connections being read.
+    all: usize,
+    /// Of them, those not yet proven.
+    unproven: usize,
+    /// Those not yet proven, by the address they come from. An address has
+    /// an entry only while it holds one, so the table holds at most
+    /// [`LinkConfig::unproven_room`] entries.
+    by_address: HashMap<IpAddr, usize>,
+}
+
+/// Why a connection from a peer was not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crowded {
+    /// Its address holds as many unproven connections as it may.
+    Address,
+    /// The node reads as many connections, or as many unproven ones, as it
+    /// may.
+    Node,
+}
+
+impl Held {
+    /// Takes a connection from `from`, not yet proven, if there is room for
+    /// it.
+    fn take(&mut self, from: IpAddr, cfg: &LinkConfig) -> Result<(), Crowded> {
+        let per_address = cfg.max_unproven_per_address.max(1);
+        if self.by_address.get(&from).copied().unwrap_or(0) >= per_address {
+            return Err(Crowded::Address);
+        }
+        if self.all >= cfg.max_inbound || self.unproven >= cfg.unproven_room() {
+            return Err(Crowded::Node);
+        }
+        self.all += 1;
+        self.unproven += 1;
+        *self.by_address.entry(from).or_insert(0) += 1;
+        Ok(())
+    }
+
+    /// A connection from `from` has proved which replica it is: it gives
+    /// back its unproven slot and keeps its slot.
+    fn prove(&mut self, from: IpAddr) {
+        self.unproven -= 1;
+        if let Some(held) = self.by_address.get_mut(&from) {
+            *held -= 1;
+            if *held == 0 {
+                self.by_address.remove(&from);
+            }
+        }
+    }
+
+    /// A connection from `from` has closed: it gives back its slot, and its
+    /// unproven slot if it had not proved which replica it is.
+    fn close(&mut self, from: IpAddr, proven: bool) {
+        if !proven {
+            self.prove(from);
+        }
+        self.all -= 1;
+    }
+}
+
+/// The slot one connection from a peer holds, from when the node takes it
+/// until its thread ends.
+struct Slot {
+    state: Arc<State>,
+    from: IpAddr,
+    proven: bool,
+}
+
+impl Slot {
+    /// Takes a slot for a connection from `from`, if there is room.
+    fn take(state: &Arc<State>, from: IpAddr, cfg: &LinkConfig) -> Result<Slot, Crowded> {
+        lock(&state.held).take(from, cfg)?;
+        Ok(Slot {
+            state: state.clone(),
+            from,
+            proven: false,
+        })
+    }
+
+    /// The connection has proved which replica it is.
+    fn prove(&mut self) {
+        if !self.proven {
+            self.proven = true;
+            lock(&self.state.held).prove(self.from);
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.state.held).close(self.from, self.proven);
+    }
+}
+
+/// The address a connection from `at` counts against: an IPv4 address
+/// written as IPv6 is the IPv4 address.
+fn address(at: SocketAddr) -> IpAddr {
+    at.ip().to_canonical()
 }
 
 /// What every thread of a node's links knows of the node.
@@ -185,6 +339,13 @@ struct Node {
     replicas: usize,
     cfg: LinkConfig,
     security: Option<Arc<dyn LinkSecurity>>,
+}
+
+impl Node {
+    /// Whether `replica` is a replica of the group other than this node.
+    fn is_peer(&self, replica: u16) -> bool {
+        replica != self.me && usize::from(replica) < self.replicas
+    }
 }
 
 /// Links over TCP: a listener for the peers, and a connection to each of
@@ -293,6 +454,7 @@ impl TcpLinks {
             connects: s.connects.load(Ordering::Relaxed),
             failed: s.failed.load(Ordering::Relaxed),
             refused: s.refused.load(Ordering::Relaxed),
+            refused_per_address: s.refused_per_address.load(Ordering::Relaxed),
         }
     }
 }
@@ -354,7 +516,7 @@ impl PeerLinks for TcpLinks {
         }
         // The readers end within a poll; they hold nothing to wait for.
         let deadline = Instant::now() + 4 * POLL;
-        while self.state.inbound.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+        while lock(&self.state.held).all > 0 && Instant::now() < deadline {
             std::thread::sleep(POLL / 10);
         }
     }
@@ -374,23 +536,30 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>, node: &Node) {
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
-                if state.inbound.load(Ordering::SeqCst) >= node.cfg.max_inbound
-                    || prepare(&stream).is_err()
-                {
+            Ok((stream, at)) => {
+                let slot = match Slot::take(state, address(at), &node.cfg) {
+                    Ok(slot) => slot,
+                    Err(crowded) => {
+                        state.refused.fetch_add(1, Ordering::Relaxed);
+                        if crowded == Crowded::Address {
+                            state.refused_per_address.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                };
+                if prepare(&stream).is_err() {
                     state.refused.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                state.inbound.fetch_add(1, Ordering::SeqCst);
                 let state2 = state.clone();
                 let inbound = inbound.clone();
                 let node = node.clone();
+                // The slot goes with the thread, and back when it ends, or
+                // at once if it cannot start.
                 let started = spawn("zr-link-in".to_string(), move || {
-                    take(&state2, stream, &*inbound, &node);
-                    state2.inbound.fetch_sub(1, Ordering::SeqCst);
+                    take(&state2, stream, &*inbound, &node, slot);
                 });
                 if started.is_err() {
-                    state.inbound.fetch_sub(1, Ordering::SeqCst);
                     state.refused.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -416,18 +585,29 @@ fn prepare(stream: &TcpStream) -> io::Result<()> {
 /// The setup must end within [`SETUP_TIMEOUT`]. Over plain TCP there is no
 /// setup, and the connection must bring its first whole message as soon,
 /// so that a connection that says nothing gives its slot back as it does
-/// over a security (D397).
-fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node) {
+/// over a security (D397). A setup that proves a replica of the group, or
+/// over plain TCP a first message that names one, proves the connection.
+fn take(state: &State, mut tcp: TcpStream, inbound: &dyn Inbound, node: &Node, mut slot: Slot) {
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let Some(security) = &node.security else {
-        return read(state, &mut tcp, None, Some(deadline), inbound, node.cfg);
+        let first_by = Some(deadline);
+        return read(state, &mut tcp, None, first_by, inbound, node, &mut slot);
     };
     let give_up = || state.stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
     match security.accept(tcp, &give_up) {
         // A peer that proves to be this node, or no replica of the group,
         // is not one of its peers.
-        Ok((mut stream, peer)) if peer != node.me && usize::from(peer) < node.replicas => {
-            read(state, &mut *stream, Some(peer), None, inbound, node.cfg);
+        Ok((mut stream, peer)) if node.is_peer(peer) => {
+            slot.prove();
+            read(
+                state,
+                &mut *stream,
+                Some(peer),
+                None,
+                inbound,
+                node,
+                &mut slot,
+            );
         }
         _ if state.stop.load(Ordering::Relaxed) => {}
         _ => {
@@ -489,21 +669,26 @@ fn sender(message: &[u8]) -> Option<u16> {
 /// Reads the messages of one connection. With `peer`, the replica the
 /// connection proved it is, each message must name it as its sender: the
 /// connection is proven, but the runtime believes the sender a message
-/// names (D394). With `first_by`, the first message must have come whole
-/// by then, or the connection is closed and counted as refused.
+/// names (D394). With `first_by`, over plain TCP, the first message must
+/// have come whole by then, or the connection is closed and counted as
+/// refused; if it names a replica of the group other than this node as its
+/// sender, it proves the connection's `slot`. A first message that names no
+/// such replica is taken as any other, since plain links check nothing, and
+/// leaves the connection unproven for as long as it lasts.
 fn read<S: Read + ?Sized>(
     state: &State,
     stream: &mut S,
     peer: Option<u16>,
     first_by: Option<Instant>,
     inbound: &dyn Inbound,
-    cfg: LinkConfig,
+    node: &Node,
+    slot: &mut Slot,
 ) {
     let mut by = first_by;
     let mut head = [0u8; 4];
     while fill(state, stream, &mut head, by) {
         let len = u32::from_le_bytes(head) as usize;
-        if len == 0 || len > cfg.max_message {
+        if len == 0 || len > node.cfg.max_message {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -511,7 +696,9 @@ fn read<S: Read + ?Sized>(
         if !fill(state, stream, &mut body, by) {
             return;
         }
-        by = None;
+        if by.take().is_some() && sender(&body).is_some_and(|from| node.is_peer(from)) {
+            slot.prove();
+        }
         if peer.is_some_and(|peer| sender(&body) != Some(peer)) {
             state.refused.fetch_add(1, Ordering::Relaxed);
             return;
@@ -720,6 +907,95 @@ mod tests {
         }
         .encode(&mut out);
         Bytes::from(out)
+    }
+
+    #[test]
+    fn connections_not_yet_proven_are_held_to_their_address_and_kept_from_the_last_slots() {
+        let cfg = LinkConfig {
+            max_inbound: 8,
+            max_unproven_per_address: 2,
+            reserved_for_proven: 3,
+            ..LinkConfig::default()
+        };
+        assert_eq!(cfg.unproven_room(), 5);
+        let at = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let mut held = Held::default();
+        // One address holds two, and no more.
+        assert_eq!(held.take(at(1), &cfg), Ok(()));
+        assert_eq!(held.take(at(1), &cfg), Ok(()));
+        assert_eq!(held.take(at(1), &cfg), Err(Crowded::Address));
+        // Others hold the rest of five, and no more: the last three slots
+        // are kept.
+        for n in [2, 2, 3] {
+            assert_eq!(held.take(at(n), &cfg), Ok(()));
+        }
+        assert_eq!(held.take(at(4), &cfg), Err(Crowded::Node));
+        assert_eq!(held.take(at(2), &cfg), Err(Crowded::Address));
+        assert_eq!((held.all, held.unproven), (5, 5));
+        // A connection that proves itself gives back its unproven slot and
+        // keeps its slot, so its address may hold another.
+        held.prove(at(1));
+        assert_eq!(held.take(at(1), &cfg), Ok(()));
+        assert_eq!((held.all, held.unproven), (6, 5));
+        // Proven connections may hold the kept slots, and once every slot is
+        // held nothing more is taken.
+        held.prove(at(2));
+        held.prove(at(3));
+        assert_eq!(held.take(at(4), &cfg), Ok(()));
+        assert_eq!(held.take(at(5), &cfg), Ok(()));
+        assert_eq!((held.all, held.unproven), (8, 5));
+        assert_eq!(held.take(at(6), &cfg), Err(Crowded::Node));
+        // Closing gives back what each held, and the table forgets an
+        // address that holds nothing.
+        for (n, proven) in [
+            (1, true),
+            (1, false),
+            (1, false),
+            (2, true),
+            (2, false),
+            (3, true),
+            (4, false),
+            (5, false),
+        ] {
+            held.close(at(n), proven);
+        }
+        assert_eq!((held.all, held.unproven), (0, 0));
+        assert!(held.by_address.is_empty(), "{held:?}");
+
+        // By default one address holds 8 of the 48 that are not kept.
+        let usual = LinkConfig::default();
+        assert_eq!(
+            (usual.max_unproven_per_address, usual.unproven_room()),
+            (8, 48)
+        );
+        // With fewer slots than one address may hold and the kept ones
+        // together, fewer are kept: with two slots, none.
+        let few = LinkConfig {
+            max_inbound: 2,
+            ..LinkConfig::default()
+        };
+        assert_eq!(few.unproven_room(), 2);
+        let some = LinkConfig {
+            max_inbound: 20,
+            ..LinkConfig::default()
+        };
+        assert_eq!(some.unproven_room(), 8);
+        // No limit per address is one connection.
+        let one = LinkConfig {
+            max_unproven_per_address: 0,
+            ..cfg
+        };
+        let mut held = Held::default();
+        assert_eq!(held.take(at(1), &one), Ok(()));
+        assert_eq!(held.take(at(1), &one), Err(Crowded::Address));
+    }
+
+    #[test]
+    fn an_ipv4_address_written_as_ipv6_is_the_same_address() {
+        let at = |s: &str| address(s.parse().unwrap());
+        assert_eq!(at("[::ffff:127.0.0.2]:7"), at("127.0.0.2:9"));
+        assert_ne!(at("[::1]:7"), at("127.0.0.1:7"));
+        assert_ne!(at("127.0.0.2:7"), at("127.0.0.1:7"));
     }
 
     #[test]

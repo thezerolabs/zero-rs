@@ -187,3 +187,37 @@ fn a_plain_connection_that_has_brought_a_whole_message_may_then_be_quiet() {
     wait_for(|| cb.count() == 2);
     assert_eq!(lb.stats().refused, 0, "{:?}", lb.stats());
 }
+
+#[test]
+fn a_plain_connection_proves_itself_by_a_first_message_that_names_a_replica_of_the_group() {
+    let cfg = LinkConfig {
+        max_unproven_per_address: 1,
+        ..LinkConfig::default()
+    };
+    let (_la, _ca, lb, cb) = pair(cfg);
+    // A connection whose first message names replica 0 has proved what it
+    // can over plain TCP, and no longer counts against its address...
+    let mut proven = TcpStream::connect(lb.local_addr()).unwrap();
+    proven.write_all(&frame(&[message(0, 1)])).unwrap();
+    wait_for(|| cb.count() == 1);
+    // ...so another from there is taken. Its first message names no
+    // replica of the group of three: it is taken as any message is over
+    // plain links, but the connection stays unproven...
+    let mut unproven = TcpStream::connect(lb.local_addr()).unwrap();
+    unproven.write_all(&frame(&[message(5, 2)])).unwrap();
+    wait_for(|| cb.count() == 2);
+    // ...so one more from there is closed as it comes, and counted.
+    let mut more = TcpStream::connect(lb.local_addr()).unwrap();
+    closed(&mut more);
+    wait_for(|| lb.stats().refused_per_address == 1);
+    // The two that were taken are still read.
+    proven.write_all(&frame(&[message(0, 3)])).unwrap();
+    unproven.write_all(&frame(&[message(5, 4)])).unwrap();
+    wait_for(|| cb.count() == 4);
+    let stats = lb.stats();
+    assert_eq!(
+        (stats.refused, stats.refused_per_address),
+        (1, 1),
+        "{stats:?}"
+    );
+}
