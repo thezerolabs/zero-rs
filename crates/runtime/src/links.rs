@@ -29,14 +29,22 @@
 //! that names a replica of the group, other than this node, as its sender.
 //! Until then it has two seconds to bring that setup or that message, and
 //! one address holds at most [`LinkConfig::max_unproven_per_address`] such
-//! connections, so connections that say nothing, from one address, cannot
-//! keep the group's replicas out. Together the unproven connections never
-//! take the last [`LinkConfig::reserved_for_proven`] slots of
-//! [`LinkConfig::max_inbound`]; since every connection arrives unproven,
-//! those slots let no new connection in, and connections from several
-//! addresses can still fill the rest. Over plain TCP a first message that
-//! names a replica is believed (D351), so it is no guard against a sender
-//! that names one.
+//! connections in the room there is for them, so connections that say
+//! nothing, from one address, cannot keep the group's replicas out. That
+//! room is [`LinkConfig::max_inbound`] less the
+//! [`LinkConfig::reserved_for_proven`] slots kept for the addresses the
+//! group's replicas listen at: when the room is full, or a replica's address
+//! holds as many there as it may, a connection from that address takes a
+//! kept slot, up to as many at once as there are replicas at that address.
+//! So connections from several other addresses cannot keep out a replica
+//! that dials from the address it listens at. That is a mitigation, not a
+//! proof: an address proves nothing of who sends from it, whoever can send
+//! from a replica's address shares its kept slots, and a replica that dials
+//! from another address than the one it listens at, as from a host with
+//! several addresses, through address translation, or from a temporary
+//! IPv6 address, finds none. Over plain TCP a first message that names a
+//! replica is believed (D351), so it is no guard against a sender that
+//! names one.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -133,19 +141,36 @@ pub struct LinkConfig {
     /// The longest pause before a peer that could not be reached is tried
     /// again.
     pub max_backoff: Duration,
-    /// How many connections from one address are read at once before they
-    /// have proved which replica they are. More from that address are
-    /// closed as they come, and counted in
-    /// [`LinkStats::refused_per_address`]. A connection proves it over a
-    /// [`LinkSecurity`] by its setup, and over plain TCP by a first whole
-    /// message that names a replica of the group, other than this node, as
-    /// its sender; it then no longer counts here. 0 is taken as 1.
+    /// How many connections from one address are read at once, in the room
+    /// for connections from any address, before they have proved which
+    /// replica they are. More from that address are closed as they come,
+    /// and counted in [`LinkStats::refused_per_address`], unless replicas of
+    /// the group listen at that address and it has a kept slot left (see
+    /// [`reserved_for_proven`](Self::reserved_for_proven)). A connection
+    /// proves it over a [`LinkSecurity`] by its setup, and over plain TCP by
+    /// a first whole message that names a replica of the group, other than
+    /// this node, as its sender; it then no longer counts here. 0 is taken
+    /// as 1.
     pub max_unproven_per_address: usize,
-    /// How many of the [`max_inbound`](Self::max_inbound) slots connections
-    /// that have not proved which replica they are never take. Every
-    /// connection arrives unproven, so these slots let no new connection
-    /// in: they only bound how many unproven connections are read at once,
-    /// and connections from several addresses can still fill the rest.
+    /// How many of the [`max_inbound`](Self::max_inbound) slots are kept
+    /// for the addresses the group's replicas listen at, as the list of
+    /// peers gives them. A connection not yet proven from such an address
+    /// takes a kept slot when the room for connections from any address is
+    /// full, or its address holds as many there as it may, up to as many at
+    /// once as there are replicas at that address; each is counted in
+    /// [`LinkStats::taken_into_reserve`]. Connections from other addresses
+    /// never take them. A connection in a kept slot that proves which
+    /// replica it is gives the kept slot back and keeps its slot of
+    /// `max_inbound`, as any proven connection does.
+    ///
+    /// It is a mitigation, not a proof. An address proves nothing of who
+    /// sends from it: whoever can send from a replica's address, as another
+    /// process on its host, shares that address's kept slots. A replica
+    /// that dials from another address than the one it listens at, as from
+    /// a host with several addresses, through address translation, or from
+    /// a temporary IPv6 address, finds no kept slot, only the room from any
+    /// address.
+    ///
     /// The kept slots give way first: fewer are kept where `max_inbound`
     /// would otherwise leave the unproven connections less room than twice
     /// what one address may hold, and none where it has fewer slots than
@@ -236,11 +261,14 @@ pub struct LinkStats {
     /// Of [`refused`](Self::refused), the connections closed as they came
     /// because their address already held as many connections that had not
     /// proved which replica they are as
-    /// [`LinkConfig::max_unproven_per_address`] allows.
+    /// [`LinkConfig::max_unproven_per_address`] allows in the room for them
+    /// from any address, and, if replicas of the group listen at it, found
+    /// no kept slot either.
     pub refused_per_address: u64,
     /// Connections from a peer's address taken into the slots kept for the
-    /// group's replicas, because the room for connections not yet proven
-    /// was full, or their address held as many there as it may.
+    /// group's replicas ([`LinkConfig::reserved_for_proven`]), because the
+    /// room for connections not yet proven was full, or their address held
+    /// as many there as it may.
     pub taken_into_reserve: u64,
     /// The connections from peers read now, each in one of the
     /// [`LinkConfig::max_inbound`] slots. Not a count from the start: it
@@ -285,63 +313,158 @@ struct State {
     held: Mutex<Held>,
 }
 
+/// What decides which connections from peers a node takes, as its settings
+/// and the addresses of its group give it. With [`Held::take`], it is the
+/// one place where that is decided.
+///
+/// A connection not yet proven goes into the room for such connections from
+/// any address, [`LinkConfig::unproven_room`], while its address holds
+/// fewer there than it may. When that room is full, or its address holds as
+/// many there as it may, a connection from an address that a replica of
+/// the group listens at goes into the kept slots, [`LinkConfig::kept`], up
+/// to as many at once as there are replicas at that address. Addresses are
+/// compared without their port, an IPv4 address written as IPv6 being the
+/// IPv4 address.
+#[derive(Debug)]
+struct Admission {
+    /// [`LinkConfig::max_inbound`].
+    max_inbound: usize,
+    /// How many connections not yet proven one address may hold in the
+    /// room for them.
+    per_address: usize,
+    /// The room for connections not yet proven, from any address.
+    open: usize,
+    /// The slots kept for the addresses of the group's replicas.
+    kept: usize,
+    /// How many replicas of the group, other than this node, listen at
+    /// each address.
+    replicas_at: HashMap<IpAddr, usize>,
+}
+
+impl Admission {
+    /// What decides for replica `me` of a group whose replicas listen at
+    /// `peers`, under `cfg`. Refuses settings that [`LinkConfig::check`]
+    /// refuses.
+    fn new(me: u16, peers: &[SocketAddr], cfg: &LinkConfig) -> io::Result<Admission> {
+        cfg.check()?;
+        let mut replicas_at = HashMap::new();
+        for (at, peer) in peers.iter().enumerate() {
+            if at != usize::from(me) {
+                *replicas_at.entry(address(*peer)).or_insert(0) += 1;
+            }
+        }
+        Ok(Admission {
+            max_inbound: cfg.max_inbound,
+            per_address: cfg.per_address(),
+            open: cfg.unproven_room(),
+            kept: cfg.kept(),
+            replicas_at,
+        })
+    }
+
+    /// How many replicas of the group, other than this node, listen at
+    /// `from`.
+    fn replicas_at(&self, from: IpAddr) -> usize {
+        self.replicas_at.get(&from).copied().unwrap_or(0)
+    }
+}
+
+/// Where a connection not yet proven holds its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pool {
+    /// The room for connections not yet proven, from any address.
+    Open,
+    /// The slots kept for the addresses of the group's replicas.
+    Kept,
+}
+
 /// The slots of [`LinkConfig::max_inbound`] that connections from peers
-/// hold, and which of them have not yet proved which replica they are.
+/// hold, and where those that have not yet proved which replica they are
+/// hold their place.
 #[derive(Debug, Default)]
 struct Held {
     /// Connections being read.
     all: usize,
-    /// Of them, those not yet proven.
-    unproven: usize,
-    /// Those not yet proven, by the address they come from. An address has
-    /// an entry only while it holds one, so the table holds at most
-    /// [`LinkConfig::unproven_room`] entries.
-    by_address: HashMap<IpAddr, usize>,
+    /// Of them, those not yet proven in the room for them from any address.
+    open: usize,
+    /// Of them, those not yet proven in the kept slots.
+    kept: usize,
+    /// Those in the room from any address, by the address they come from.
+    /// An address has an entry only while it holds one, so the table holds
+    /// at most [`LinkConfig::unproven_room`] entries.
+    open_by_address: HashMap<IpAddr, usize>,
+    /// Those in the kept slots, by the address they come from, as
+    /// `open_by_address`: at most [`LinkConfig::kept`] entries.
+    kept_by_address: HashMap<IpAddr, usize>,
 }
 
 /// Why a connection from a peer was not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Crowded {
-    /// Its address holds as many unproven connections as it may.
+    /// Its address holds as many unproven connections as it may in the room
+    /// from any address, and, if replicas of the group listen at it, it
+    /// found no kept slot either. The address is looked at first, so a
+    /// connection refused for both reasons counts here.
     Address,
     /// The node reads as many connections, or as many unproven ones, as it
     /// may.
     Node,
 }
 
+/// How many `by_address` holds for `from`.
+fn count(by_address: &HashMap<IpAddr, usize>, from: IpAddr) -> usize {
+    by_address.get(&from).copied().unwrap_or(0)
+}
+
 impl Held {
     /// Takes a connection from `from`, not yet proven, if there is room for
-    /// it.
-    fn take(&mut self, from: IpAddr, cfg: &LinkConfig) -> Result<(), Crowded> {
-        if self.by_address.get(&from).copied().unwrap_or(0) >= cfg.per_address() {
+    /// it, and says where it holds its place.
+    fn take(&mut self, from: IpAddr, admission: &Admission) -> Result<Pool, Crowded> {
+        let open_here = count(&self.open_by_address, from);
+        let kept_here = count(&self.kept_by_address, from);
+        let free = self.all < admission.max_inbound;
+        let pool = if free && open_here < admission.per_address && self.open < admission.open {
+            Pool::Open
+        } else if free && kept_here < admission.replicas_at(from) && self.kept < admission.kept {
+            Pool::Kept
+        } else if open_here >= admission.per_address {
             return Err(Crowded::Address);
-        }
-        if self.all >= cfg.max_inbound || self.unproven >= cfg.unproven_room() {
+        } else {
             return Err(Crowded::Node);
-        }
+        };
+        let (held, by_address) = self.pool(pool);
+        *held += 1;
+        *by_address.entry(from).or_insert(0) += 1;
         self.all += 1;
-        self.unproven += 1;
-        *self.by_address.entry(from).or_insert(0) += 1;
-        Ok(())
+        Ok(pool)
+    }
+
+    /// The count of `pool`, and its table by address.
+    fn pool(&mut self, pool: Pool) -> (&mut usize, &mut HashMap<IpAddr, usize>) {
+        match pool {
+            Pool::Open => (&mut self.open, &mut self.open_by_address),
+            Pool::Kept => (&mut self.kept, &mut self.kept_by_address),
+        }
     }
 
     /// A connection from `from` has proved which replica it is: it gives
-    /// back its unproven slot and keeps its slot.
-    fn prove(&mut self, from: IpAddr) {
-        self.unproven -= 1;
-        if let Some(held) = self.by_address.get_mut(&from) {
-            *held -= 1;
-            if *held == 0 {
-                self.by_address.remove(&from);
+    /// back its place in `pool` and keeps its slot.
+    fn prove(&mut self, from: IpAddr, pool: Pool) {
+        let (held, by_address) = self.pool(pool);
+        *held -= 1;
+        if let Some(here) = by_address.get_mut(&from) {
+            *here -= 1;
+            if *here == 0 {
+                by_address.remove(&from);
             }
         }
     }
 
     /// A connection from `from` has closed: it gives back its slot, and its
-    /// unproven slot if it had not proved which replica it is.
-    fn close(&mut self, from: IpAddr, proven: bool) {
+    /// place in `pool` if it had not proved which replica it is.
+    fn close(&mut self, from: IpAddr, pool: Pool, proven: bool) {
         if !proven {
-            self.prove(from);
+            self.prove(from, pool);
         }
         self.all -= 1;
     }
@@ -352,16 +475,22 @@ impl Held {
 struct Slot {
     state: Arc<State>,
     from: IpAddr,
+    /// Where it held its place until it proved which replica it is.
+    pool: Pool,
     proven: bool,
 }
 
 impl Slot {
     /// Takes a slot for a connection from `from`, if there is room.
-    fn take(state: &Arc<State>, from: IpAddr, cfg: &LinkConfig) -> Result<Slot, Crowded> {
-        lock(&state.held).take(from, cfg)?;
+    fn take(state: &Arc<State>, from: IpAddr, admission: &Admission) -> Result<Slot, Crowded> {
+        let pool = lock(&state.held).take(from, admission)?;
+        if pool == Pool::Kept {
+            state.taken_into_reserve.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Slot {
             state: state.clone(),
             from,
+            pool,
             proven: false,
         })
     }
@@ -370,14 +499,14 @@ impl Slot {
     fn prove(&mut self) {
         if !self.proven {
             self.proven = true;
-            lock(&self.state.held).prove(self.from);
+            lock(&self.state.held).prove(self.from, self.pool);
         }
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.state.held).close(self.from, self.proven);
+        lock(&self.state.held).close(self.from, self.pool, self.proven);
     }
 }
 
@@ -394,6 +523,7 @@ struct Node {
     /// How many replicas the group has.
     replicas: usize,
     cfg: LinkConfig,
+    admission: Arc<Admission>,
     security: Option<Arc<dyn LinkSecurity>>,
 }
 
@@ -421,6 +551,7 @@ pub struct TcpLinks {
     me: u16,
     peers: Vec<SocketAddr>,
     cfg: LinkConfig,
+    admission: Arc<Admission>,
     local: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
     queues: Vec<Option<SyncSender<Bytes>>>,
@@ -465,7 +596,7 @@ impl TcpLinks {
                 "more peers than there are replica numbers",
             ));
         }
-        cfg.check()?;
+        let admission = Arc::new(Admission::new(me, &peers, &cfg)?);
         let local = listener.local_addr()?;
         let mut queues = Vec::with_capacity(peers.len());
         let mut receivers = Vec::with_capacity(peers.len());
@@ -483,6 +614,7 @@ impl TcpLinks {
             me,
             peers,
             cfg,
+            admission,
             local,
             listener: Mutex::new(Some(listener)),
             queues,
@@ -513,7 +645,7 @@ impl TcpLinks {
         let s = &self.state;
         let (inbound, inbound_unproven) = {
             let held = lock(&s.held);
-            (held.all as u64, held.unproven as u64)
+            (held.all as u64, (held.open + held.kept) as u64)
         };
         LinkStats {
             sent: s.sent.load(Ordering::Relaxed),
@@ -546,6 +678,7 @@ impl PeerLinks for TcpLinks {
             me,
             replicas: self.peers.len(),
             cfg: self.cfg,
+            admission: self.admission.clone(),
             security: self.security.clone(),
         };
         let (state, accepting) = (self.state.clone(), node.clone());
@@ -608,7 +741,7 @@ fn accept(state: &Arc<State>, listener: &TcpListener, inbound: &Arc<dyn Inbound>
     while !state.stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, at)) => {
-                let slot = match Slot::take(state, address(at), &node.cfg) {
+                let slot = match Slot::take(state, address(at), &node.admission) {
                     Ok(slot) => slot,
                     Err(crowded) => {
                         state.refused.fetch_add(1, Ordering::Relaxed);
@@ -980,6 +1113,13 @@ mod tests {
         Bytes::from(out)
     }
 
+    /// What decides for replica 0 of a group whose replicas listen at
+    /// `peers`, under `cfg`.
+    fn admission(cfg: &LinkConfig, peers: &[&str]) -> Admission {
+        let peers: Vec<SocketAddr> = peers.iter().map(|p| p.parse().unwrap()).collect();
+        Admission::new(0, &peers, cfg).unwrap()
+    }
+
     #[test]
     fn connections_not_yet_proven_are_held_to_their_address_and_kept_from_the_last_slots() {
         let cfg = LinkConfig {
@@ -988,34 +1128,36 @@ mod tests {
             reserved_for_proven: 3,
             ..LinkConfig::default()
         };
-        assert_eq!(cfg.unproven_room(), 5);
+        assert_eq!((cfg.unproven_room(), cfg.kept()), (5, 3));
+        // A group of one: no address but this node's has a replica.
+        let alone = admission(&cfg, &["10.0.0.9:1"]);
         let at = |n: u8| IpAddr::from([10, 0, 0, n]);
         let mut held = Held::default();
         // One address holds two, and no more.
-        assert_eq!(held.take(at(1), &cfg), Ok(()));
-        assert_eq!(held.take(at(1), &cfg), Ok(()));
-        assert_eq!(held.take(at(1), &cfg), Err(Crowded::Address));
+        assert_eq!(held.take(at(1), &alone), Ok(Pool::Open));
+        assert_eq!(held.take(at(1), &alone), Ok(Pool::Open));
+        assert_eq!(held.take(at(1), &alone), Err(Crowded::Address));
         // Others hold the rest of five, and no more: the last three slots
         // are kept.
         for n in [2, 2, 3] {
-            assert_eq!(held.take(at(n), &cfg), Ok(()));
+            assert_eq!(held.take(at(n), &alone), Ok(Pool::Open));
         }
-        assert_eq!(held.take(at(4), &cfg), Err(Crowded::Node));
-        assert_eq!(held.take(at(2), &cfg), Err(Crowded::Address));
-        assert_eq!((held.all, held.unproven), (5, 5));
+        assert_eq!(held.take(at(4), &alone), Err(Crowded::Node));
+        assert_eq!(held.take(at(2), &alone), Err(Crowded::Address));
+        assert_eq!((held.all, held.open, held.kept), (5, 5, 0));
         // A connection that proves itself gives back its unproven slot and
         // keeps its slot, so its address may hold another.
-        held.prove(at(1));
-        assert_eq!(held.take(at(1), &cfg), Ok(()));
-        assert_eq!((held.all, held.unproven), (6, 5));
+        held.prove(at(1), Pool::Open);
+        assert_eq!(held.take(at(1), &alone), Ok(Pool::Open));
+        assert_eq!((held.all, held.open), (6, 5));
         // Proven connections may hold the kept slots, and once every slot is
         // held nothing more is taken.
-        held.prove(at(2));
-        held.prove(at(3));
-        assert_eq!(held.take(at(4), &cfg), Ok(()));
-        assert_eq!(held.take(at(5), &cfg), Ok(()));
-        assert_eq!((held.all, held.unproven), (8, 5));
-        assert_eq!(held.take(at(6), &cfg), Err(Crowded::Node));
+        held.prove(at(2), Pool::Open);
+        held.prove(at(3), Pool::Open);
+        assert_eq!(held.take(at(4), &alone), Ok(Pool::Open));
+        assert_eq!(held.take(at(5), &alone), Ok(Pool::Open));
+        assert_eq!((held.all, held.open), (8, 5));
+        assert_eq!(held.take(at(6), &alone), Err(Crowded::Node));
         // Closing gives back what each held, and the table forgets an
         // address that holds nothing.
         for (n, proven) in [
@@ -1028,10 +1170,10 @@ mod tests {
             (4, false),
             (5, false),
         ] {
-            held.close(at(n), proven);
+            held.close(at(n), Pool::Open, proven);
         }
-        assert_eq!((held.all, held.unproven), (0, 0));
-        assert!(held.by_address.is_empty(), "{held:?}");
+        assert_eq!((held.all, held.open, held.kept), (0, 0, 0));
+        assert!(held.open_by_address.is_empty(), "{held:?}");
 
         // By default one address holds 8 of the 48 that are not kept.
         let usual = LinkConfig::default();
@@ -1057,9 +1199,114 @@ mod tests {
             max_unproven_per_address: 0,
             ..cfg
         };
+        let alone = admission(&one, &["10.0.0.9:1"]);
         let mut held = Held::default();
-        assert_eq!(held.take(at(1), &one), Ok(()));
-        assert_eq!(held.take(at(1), &one), Err(Crowded::Address));
+        assert_eq!(held.take(at(1), &alone), Ok(Pool::Open));
+        assert_eq!(held.take(at(1), &alone), Err(Crowded::Address));
+    }
+
+    #[test]
+    fn a_replicas_address_is_taken_into_the_kept_slots_as_many_times_as_it_has_replicas() {
+        let cfg = LinkConfig {
+            max_inbound: 8,
+            max_unproven_per_address: 2,
+            reserved_for_proven: 3,
+            ..LinkConfig::default()
+        };
+        // Replica 0 is this node, at 10.0.0.9; replicas 1 and 2 listen at
+        // 10.0.0.7, the one written as IPv6, and replica 3 at 10.0.0.8.
+        let group = admission(
+            &cfg,
+            &[
+                "10.0.0.9:1",
+                "[::ffff:10.0.0.7]:2",
+                "10.0.0.7:3",
+                "10.0.0.8:4",
+            ],
+        );
+        assert_eq!((group.open, group.kept), (5, 3));
+        let at = |n: u8| IpAddr::from([10, 0, 0, n]);
+        let mut held = Held::default();
+        // The address of two replicas holds two in the room from any
+        // address, and then, though there is room left there, two of the
+        // kept slots, and no more.
+        assert_eq!(held.take(at(7), &group), Ok(Pool::Open));
+        assert_eq!(held.take(at(7), &group), Ok(Pool::Open));
+        assert_eq!(held.take(at(7), &group), Ok(Pool::Kept));
+        assert_eq!(held.take(at(7), &group), Ok(Pool::Kept));
+        assert_eq!(held.take(at(7), &group), Err(Crowded::Address));
+        // Other addresses fill the room from any address...
+        for n in [1, 1, 2] {
+            assert_eq!(held.take(at(n), &group), Ok(Pool::Open));
+        }
+        // ...and then find none, nor does this node's own address, which
+        // has no replica of the group but this node.
+        assert_eq!(held.take(at(3), &group), Err(Crowded::Node));
+        assert_eq!(held.take(at(9), &group), Err(Crowded::Node));
+        // The address of replica 3 still finds a kept slot, its one.
+        assert_eq!(held.take(at(8), &group), Ok(Pool::Kept));
+        assert_eq!((held.all, held.open, held.kept), (8, 5, 3));
+        assert_eq!(held.take(at(8), &group), Err(Crowded::Node));
+        // A connection in a kept slot that proves itself gives the kept slot
+        // back, and keeps its slot; once a stranger closes, the address may
+        // hold another in the kept slots.
+        held.prove(at(7), Pool::Kept);
+        assert_eq!((held.all, held.open, held.kept), (8, 5, 2));
+        held.close(at(1), Pool::Open, false);
+        assert_eq!(held.take(at(7), &group), Ok(Pool::Kept));
+        assert_eq!((held.all, held.open, held.kept), (8, 4, 3));
+        // Every count comes back to nothing as the connections close, from
+        // either pool, proven or not.
+        for (n, pool, proven) in [
+            (7, Pool::Open, false),
+            (7, Pool::Open, false),
+            (7, Pool::Kept, true),
+            (7, Pool::Kept, false),
+            (7, Pool::Kept, false),
+            (1, Pool::Open, false),
+            (2, Pool::Open, false),
+            (8, Pool::Kept, false),
+        ] {
+            held.close(at(n), pool, proven);
+        }
+        assert_eq!((held.all, held.open, held.kept), (0, 0, 0));
+        assert!(
+            held.open_by_address.is_empty() && held.kept_by_address.is_empty(),
+            "{held:?}"
+        );
+    }
+
+    #[test]
+    fn by_default_a_replica_that_dials_anew_finds_a_kept_slot_while_every_peer_holds_one() {
+        // A group of fifteen, each replica at an address of its own, with
+        // the settings by default: 48 slots for connections not yet proven
+        // and 16 kept.
+        let peers: Vec<String> = (0..15).map(|n| format!("10.0.1.{n}:7")).collect();
+        let peers: Vec<&str> = peers.iter().map(String::as_str).collect();
+        let group = admission(&LinkConfig::default(), &peers);
+        assert_eq!((group.open, group.kept), (48, 16));
+        let replica = |n: u8| IpAddr::from([10, 0, 1, n]);
+        let stranger = |n: u8| IpAddr::from([10, 0, 2, n]);
+        let mut held = Held::default();
+        // Each of the fourteen peers holds a proven connection...
+        for n in 1..15 {
+            assert_eq!(held.take(replica(n), &group), Ok(Pool::Open));
+            held.prove(replica(n), Pool::Open);
+        }
+        // ...and connections that say nothing, from six other addresses,
+        // fill the room for those not yet proven.
+        for n in 0..48 {
+            assert_eq!(held.take(stranger(n / 8), &group), Ok(Pool::Open));
+        }
+        assert_eq!(held.take(stranger(6), &group), Err(Crowded::Node));
+        assert_eq!((held.all, held.open, held.kept), (62, 48, 0));
+        // A peer that dials anew while its old connection is still held is
+        // taken, into a kept slot; so is a second; then every slot is held.
+        assert_eq!(held.take(replica(5), &group), Ok(Pool::Kept));
+        assert_eq!(held.take(replica(5), &group), Err(Crowded::Node));
+        assert_eq!(held.take(replica(6), &group), Ok(Pool::Kept));
+        assert_eq!(held.take(replica(7), &group), Err(Crowded::Node));
+        assert_eq!((held.all, held.open, held.kept), (64, 48, 2));
     }
 
     #[test]
