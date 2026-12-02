@@ -159,6 +159,39 @@ fn a_message_no_source_gives_a_tenant_is_forbidden() {
 }
 
 #[test]
+fn a_principal_is_refused_the_tenant_of_another_tenants_server_name_by_default() {
+    let mut check = TenantCheck::new()
+        .principal("alice", "acme")
+        .unwrap()
+        .server_name("acme.example.com", "acme")
+        .unwrap()
+        .server_name("globex.example.com", "globex")
+        .unwrap();
+    // A principal of acme, and one the table does not know, that connect
+    // with globex's server name.
+    for principal in ["alice", "mallory"] {
+        let mut m = message(principal, "");
+        let before = m.clone();
+        let verdict = run(&mut check, &mut m, "globex.example.com");
+        assert_eq!(
+            verdict,
+            Verdict::Refuse(Refusal::new(RefusalCode::Forbidden, "tenant required")),
+            "{principal} was given tenant {:?}",
+            String::from_utf8_lossy(&m.tenant)
+        );
+        assert_eq!(m, before, "a refused message must not be changed");
+    }
+    // A principal of acme with acme's server name, and a client with no
+    // principal, are given the tenant of the name.
+    let mut m = message("alice", "");
+    assert_eq!(run(&mut check, &mut m, "acme.example.com"), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"acme");
+    let mut m = message("", "");
+    assert_eq!(run(&mut check, &mut m, "globex.example.com"), Verdict::Pass);
+    assert_eq!(&m.tenant[..], b"globex");
+}
+
+#[test]
 fn a_message_without_a_principal_never_matches_the_principal_table() {
     let mut check = TenantCheck::new().principal("alice", "acme").unwrap();
     let refused = refusal(run(&mut check, &mut message("", ""), ""));
