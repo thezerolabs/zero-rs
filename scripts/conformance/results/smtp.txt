@@ -1,0 +1,12 @@
+protocol: smtp
+date: 2026-12-02T17:54:49Z
+commit: 0dd594e
+tool: python3 3.12.3 (smtplib)
+result: passed 7, failed 0
+pass: a greeting, EHLO, and STARTTLS offered on the plain listener
+pass: STARTTLS upgrades the session and AUTH is then offered
+pass: a mail over plain TCP, then RSET, NOOP and QUIT
+pass: a mail after STARTTLS
+pass: RCPT before MAIL is 503
+pass: an unknown command is 500
+pass: SMTPS: EHLO, AUTH PLAIN and a mail

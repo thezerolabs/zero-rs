@@ -1,0 +1,4 @@
+protocol: mqtt
+date: 2026-12-02T17:54:49Z
+commit: 0dd594e
+result: skipped: the Paho interoperability suite (paho.mqtt.testing; CONFORMANCE_PAHO_TESTING names its folder) missing

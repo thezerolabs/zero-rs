@@ -1,0 +1,4 @@
+protocol: websocket
+date: 2026-12-02T17:54:49Z
+commit: 0dd594e
+result: skipped: wstest missing
