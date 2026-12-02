@@ -67,8 +67,8 @@ pub struct MqttConfig {
     /// The most QoS 1 pushes that may wait for the client's PUBACK. A push
     /// waits until it and every push sent before it for the same
     /// subscription have theirs. A client that lets more wait is
-    /// disconnected; one whose session is kept resumes after the last push
-    /// it acknowledged. At most 65,535, the packet identifiers there are;
+    /// disconnected; one whose session is kept resumes where it got to. At
+    /// most 65,535, the packet identifiers there are;
     /// zero is taken as one.
     pub max_unacknowledged: usize,
     /// The sessions kept for clients that connect with the clean-session

@@ -502,6 +502,35 @@ fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
 }
 
 #[test]
+fn a_session_subscription_at_qos0_that_lags_keeps_the_session() {
+    // Made again from now, not from a position, so a lag says nothing of
+    // what the log holds.
+    let config = MqttConfig::default();
+    let (mut h, _) = join(&config, keeping("t"));
+    h.send(&subscribe(1, &[("t/room", 0)]));
+    let sub = h.gateway.take();
+    h.deliver(sub[0].request, Reply::Subscribed { position: at(10) });
+    assert_eq!(h.packets(), [suback(1, &[0])]);
+    cut_off(&mut h);
+    let (mut h, answer) = join(&config, keeping("t"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, None);
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(30) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Lagged {
+            topic: text("room"),
+            position: at(31),
+        },
+    );
+    h.assert_closed("subscription lagged");
+    let (mut h, answer) = join(&config, keeping("t"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(h.gateway.take().len(), 1);
+}
+
+#[test]
 fn a_subscription_of_a_session_unsubscribed_before_it_is_made_again_ends_quietly() {
     let config = MqttConfig::default();
     let lagged = Reply::Lagged {

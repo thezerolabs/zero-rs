@@ -76,8 +76,8 @@
 //!   rest of it. MQTT 3.1.1 has no answer that refuses a whole packet.
 //! * If the gateway drops a subscription because the client fell behind, or
 //!   ends one for any other reason of its own, the connection is closed. A
-//!   client whose session is kept reconnects and is sent what came after
-//!   the last push it acknowledged; any other subscribes again.
+//!   client whose session is kept reconnects and is sent again what it may
+//!   not have had (see Sessions below); any other subscribes again.
 //! * A CONNECT with the client identifier and password of a connection that
 //!   is open takes over: the older connection is closed (MQTT 3.1.1
 //!   section 3.1.4).
@@ -126,22 +126,32 @@
 //! kept, in the [`Sessions`] table of the configuration, under its client
 //! identifier and password: a client that presents another password is
 //! another client. A session is the client's subscriptions, each with the
-//! QoS granted and, at QoS 1, the position in the log of the last push the
-//! client acknowledged, or that it was made at. The messages themselves are
-//! in the log, not in the session.
+//! QoS granted and, at QoS 1, the position in the log up to which the
+//! client has had everything: the position the subscription was made at,
+//! then that of the last record whose pushes were all acknowledged, each
+//! with every push before it. The items a record publishes share its
+//! position, and a record counts only once a push from a later one has been
+//! sent, since until then more of its items may be to come. The messages
+//! themselves are in the log, not in the session.
 //!
 //! * When the client comes back with the flag off, CONNACK says session
 //!   present = 1, and its subscriptions are made again without a SUBSCRIBE.
-//!   Those at QoS 1 push what was published after the last push
-//!   acknowledged; those at QoS 0 push what is published from then on.
+//!   Those at QoS 1 push what was published after that position, so the
+//!   client may see again pushes it had acknowledged, those of the last
+//!   record at least; those at QoS 0 push what is published from then on.
 //!   Pushes sent again carry new packet identifiers and DUP = 0.
 //! * With the flag on, a kept session is ended, and CONNACK says session
 //!   present = 0. The session lasts as long as the connection.
-//! * If the log no longer holds what a session missed, the connection is
-//!   closed and the session ended: the client is told no session is
-//!   present when it next connects, and starts afresh. A session whose
-//!   subscriptions cannot be made again for now is answered with return
-//!   code 3, and is kept for the next try.
+//! * If the log no longer holds what a session missed, the gateway makes
+//!   the subscription and says at once that it lags. A subscription made
+//!   again from a position that lags before anything has been pushed for it
+//!   is taken for that: the connection is closed and the session ended, so
+//!   the client
+//!   is told no session is present when it next connects, and starts
+//!   afresh. One that lags later is kept, and resumes where it got to. A
+//!   session whose subscriptions cannot be made again for now is answered
+//!   with return code 3, or its connection closed, and is kept for the next
+//!   try.
 //! * Sessions are held in memory: a server that restarts has none, and
 //!   says so. They are counted against the server's memory budget; a
 //!   subscription with no room in it gets the failure return code. A full

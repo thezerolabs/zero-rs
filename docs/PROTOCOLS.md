@@ -24,7 +24,7 @@ that follow a routing key. It is not a general broker.
 | Topic layout | PUBLISH to `c/<name>/<key>` is a command, to `c/<name>/<key>/<idem>` a command with an idempotency key, to `s/<name>/<key>` a signal. SUBSCRIBE to `t/<key>` follows the routing key. | `protocols/mqtt/tests/carrier.rs` |
 | QoS 0 and QoS 1 publishes | A QoS 1 PUBLISH gets its PUBACK once the gateway has handled it: accepted, or rejected by the application (3.1.1 cannot say rejected). A repeat of a publish still in flight is answered by the one PUBACK. | `carrier.rs`, `sessions.rs` |
 | QoS 0 and QoS 1 pushes | A subscription asked for at QoS 0 is pushed at QoS 0; one asked for at 1 or 2 is granted 1 and pushed at QoS 1, each push waiting for its PUBACK. Subscribing again to a filter changes its QoS. | `sessions.rs`, `carrier.rs` |
-| Sessions (CleanSession 0) | The client's subscriptions are kept under its client identifier and password, each with the position of the last push it acknowledged. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. | `sessions.rs` |
+| Sessions (CleanSession 0) | The client's subscriptions are kept under its client identifier and password, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. | `sessions.rs` |
 | Takeover | A CONNECT with the client identifier and password of an open connection takes the session over; the older connection is closed. | `sessions.rs` |
 | Keep-alive, PINGREQ, DISCONNECT | Silence for one and a half keep-alives closes the connection. | `carrier.rs`, `pace.rs` |
 | Credential | The password is the credential of every message, judged by the gateway's checks; with `require_credential` it is judged at CONNECT too. | `connect.rs` |
@@ -44,8 +44,8 @@ that follow a routing key. It is not a general broker.
 | A QoS 1 publish refused for now (overloaded, rate limited, stopping) | no PUBACK; nothing more is read, the publishes before it are answered, and the connection ends cleanly |
 | A QoS 0 publish refused for now | lost, as QoS 0 allows; the connection goes on |
 | More than `max_unacknowledged` pushes (4,096) held for their PUBACK | the connection is closed |
-| A subscription the gateway drops because the client fell behind | the connection is closed; a kept session resumes after its last acknowledged push |
-| A session the log can no longer catch up | the connection is closed and the session ended: the next CONNACK says session present = 0 |
+| A subscription the gateway drops because the client fell behind | the connection is closed; a kept session resumes where it got to |
+| A session the log can no longer catch up: a QoS 1 subscription made again that lags before anything is pushed for it | the connection is closed and the session ended: the next CONNACK says session present = 0 |
 
 ### Left out, and why
 
@@ -79,9 +79,12 @@ that follow a routing key. It is not a general broker.
   command that must not be applied twice: a publish sent again is then
   taken once.
 - Subscribe at QoS 1 to learn what it missed, and acknowledge each push
-  once it has handled it: a session resumes after the last push
-  acknowledged in order.
-- Expect to see an item twice after a reconnect, and handle it the same.
+  once it has handled it. A session resumes after the last record whose
+  pushes were all acknowledged in order, and a record counts only once a
+  push from a later one was sent: the items of one record share its
+  position, and more of them may have been on their way.
+- Expect to see items again after a reconnect, those of the last record
+  at least, and handle them the same.
 - When CONNACK says session present = 0, subscribe again: anything the
   session held is gone, and what was published meanwhile is not sent.
 

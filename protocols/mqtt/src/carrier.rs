@@ -221,13 +221,22 @@ struct Subscription {
     /// Made again for a session the client came back to, rather than
     /// asked for on this connection.
     resumed: bool,
-    /// Where the client has got to: the position the subscription was made
-    /// at, then that of the last push sent at QoS 0 or acknowledged at
-    /// QoS 1. A session resumes after it.
+    /// Made again from a position for a session, with nothing pushed for
+    /// it yet on this connection.
+    catching_up: bool,
+    /// Where a session resumes: after this position, the last up to which
+    /// the client has had everything. It is the position the subscription
+    /// was made at, or made again after, until a record whose items have
+    /// all passed is known to be whole.
     after: Option<Position>,
-    /// The QoS 1 pushes sent and not yet followed by an unbroken run of
-    /// PUBACKs from the oldest, oldest first: the packet identifier, the
-    /// position, and whether its PUBACK has come.
+    /// The position of the last push that has passed: sent at QoS 0, or
+    /// acknowledged at QoS 1 along with every push before it. The items of
+    /// one record share its position, and more of them may be still to
+    /// come, so the session resumes after it only once a push from a later
+    /// record has been sent.
+    passed: Option<Position>,
+    /// The QoS 1 pushes sent and not yet passed, oldest first: the packet
+    /// identifier, the position, and whether its PUBACK has come.
     unacked: VecDeque<(u16, Position, bool)>,
 }
 
@@ -242,8 +251,51 @@ impl Subscription {
             },
             granted,
             resumed: false,
+            catching_up: false,
             after: None,
+            passed: None,
             unacked: VecDeque::new(),
+        }
+    }
+
+    /// Lets the pushes at the front of `unacked` that have their PUBACK
+    /// pass, and moves `after` on as far as that allows. Returns how many
+    /// passed, and whether `after` moved.
+    fn settle(&mut self) -> (usize, bool) {
+        let before = self.after;
+        let mut passed = 0;
+        while let Some(&(_, position, true)) = self.unacked.front() {
+            self.unacked.pop_front();
+            self.pass(position);
+            passed += 1;
+        }
+        // A push from a later record shows that the last one passed was
+        // whole.
+        if let (Some(last), Some(&(_, next, _))) = (self.passed, self.unacked.front())
+            && next.lsn > last.lsn
+        {
+            self.reach(last);
+        }
+        (passed, self.after != before)
+    }
+
+    /// Notes that a push from the record at `position` has passed. The
+    /// record passed before it, if it was an earlier one, was whole.
+    fn pass(&mut self, position: Position) {
+        match self.passed {
+            Some(last) if position.lsn > last.lsn => {
+                self.reach(last);
+                self.passed = Some(position);
+            }
+            Some(_) => {}
+            None => self.passed = Some(position),
+        }
+    }
+
+    /// Moves `after` on to `position`, if that is further.
+    fn reach(&mut self, position: Position) {
+        if self.after.is_none_or(|after| position.lsn > after.lsn) {
+            self.after = Some(position);
         }
     }
 
@@ -699,6 +751,7 @@ impl MqttCarrier {
             let topic = Bytes::from([&b"t/"[..], &key[..]].concat());
             let mut subscription = Subscription::pending(topic, Vec::new(), kept.granted);
             subscription.resumed = true;
+            subscription.catching_up = kept.after.is_some();
             subscription.after = kept.after;
             self.by_key.insert(key, request);
             self.subscriptions.insert(request, subscription);
@@ -1042,19 +1095,31 @@ impl MqttCarrier {
                 let key = subscription.key();
                 let lagged = matches!(reply, Reply::Lagged { .. });
                 let resumed = subscription.resumed;
+                // One made again from a position that lags before anything
+                // is pushed for it: the log no longer holds what the session
+                // missed. The engine says so by making the subscription and
+                // at once saying it lags, at the first position it holds.
+                let lost = lagged && subscription.catching_up;
                 match subscription.state {
-                    // The log no longer holds what the session missed. The
-                    // session is ended, so that when the client comes back
-                    // it is told none is present, and starts afresh.
-                    SubState::Pending { .. } if resumed && lagged => {
+                    // The session is ended, so that when the client comes
+                    // back it is told none is present, and starts afresh.
+                    SubState::Pending {
+                        cancelled: false, ..
+                    }
+                    | SubState::Active
+                        if lost =>
+                    {
                         if let Some(claim) = &self.claim {
                             claim.lose();
                         }
                         self.abandon(conn, b"session cannot catch up");
                     }
                     // Not made again for now: the session is kept for the
-                    // client's next try.
-                    SubState::Pending { .. } if resumed => {
+                    // client's next try. One the client has unsubscribed
+                    // from in the meantime is nothing to it.
+                    SubState::Pending {
+                        cancelled: false, ..
+                    } if resumed => {
                         self.abandon(conn, b"subscription ended");
                     }
                     SubState::Pending { waiters, .. } => {
@@ -1094,9 +1159,9 @@ impl MqttCarrier {
         }
     }
 
-    /// Takes a PUBACK for a push. The client has got as far as the end of
-    /// the unbroken run of acknowledged pushes from the oldest, and its
-    /// session moves on to there. A PUBACK for nothing that waits is let
+    /// Takes a PUBACK for a push. The pushes acknowledged with every push
+    /// before them have passed, and the session moves on past each record
+    /// of them known to be whole. A PUBACK for nothing that waits is let
     /// pass.
     fn on_puback(&mut self, packet_id: u16) {
         let Some(request) = self.pushes.remove(&packet_id) else {
@@ -1114,13 +1179,8 @@ impl MqttCarrier {
         {
             entry.2 = true;
         }
-        let mut moved = false;
-        while let Some(&(_, position, true)) = subscription.unacked.front() {
-            subscription.unacked.pop_front();
-            subscription.after = Some(position);
-            self.held_pushes = self.held_pushes.saturating_sub(1);
-            moved = true;
-        }
+        let (passed, moved) = subscription.settle();
+        self.held_pushes = self.held_pushes.saturating_sub(passed);
         if moved
             && subscription.granted > 0
             && let Some(claim) = &self.claim
@@ -1195,13 +1255,28 @@ impl MqttCarrier {
         let Some(subscription) = self.subscriptions.get_mut(&request) else {
             return;
         };
-        match packet_id {
+        subscription.catching_up = false;
+        let moved = match packet_id {
             Some(id) => {
                 subscription.unacked.push_back((id, position, false));
                 self.pushes.insert(id, request);
                 self.held_pushes += 1;
+                subscription.settle().1
             }
-            None => subscription.after = Some(position),
+            // Passed as it is sent, unless pushes sent before it at QoS 1
+            // have not.
+            None if subscription.unacked.is_empty() => {
+                let before = subscription.after;
+                subscription.pass(position);
+                subscription.after != before
+            }
+            None => false,
+        };
+        if moved
+            && qos1
+            && let Some(claim) = &self.claim
+        {
+            claim.update(&subscription.key(), subscription.kept());
         }
         let topic = subscription.topic.clone();
         let mut head = std::mem::take(&mut self.scratch);
