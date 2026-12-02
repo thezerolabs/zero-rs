@@ -36,7 +36,7 @@
 #   the group, from both placements, durable and in memory, at 1 x 1, 4 x 64, 4 x 256,
 #     8 x 512 and 16 x 1024:   group-native-... (callers on the client over the native protocol)
 #                              group-inproc-... (callers in the primary's process)
-# and, once for each round, three cases that zr-bench has no tool for, which are printed as skipped.
+# and, once at the end of the run, three cases that zr-bench has no tool for, which are printed as skipped.
 #
 # The whole output of a role's part of a case goes to OUT/<round>-<build>-<case>-<role><id>.txt
 # (the role of the client has no id), and one line is printed for it:
@@ -48,7 +48,7 @@
 # measurement is printed here: they are in the files, and the verdicts say whether to trust them.
 # The exit status is 1 if any case failed on this machine, and 2 for a refused command line.
 #
-# Needs a POSIX sh, date, awk, sleep, kill and mkdir. Nothing is installed or downloaded.
+# Needs a POSIX sh, awk, kill and mkdir, a date that has +%s and a sleep that takes fractions (Linux, macOS, BSD and busybox have both). Nothing is installed or downloaded.
 #
 # Options (the defaults in brackets):
 #   --role server|client       what this machine is
@@ -76,6 +76,7 @@
 # A slot lasts lead + (2 x seconds + 3) + tail seconds.
 
 set -u
+set -f
 
 say() {
   printf 'machines: %s\n' "$*"
@@ -319,6 +320,7 @@ NOW
     ;;
   *) die "--start-at $STARTAT: HH:MM, HH:MM:SS (UTC, today) or @EPOCHSECONDS" ;;
 esac
+[ "$START" -le $(($(now) + 43200)) ] || die "--start-at $STARTAT is more than 12 hours ahead: a time of day that has just passed, in UTC? Give @EPOCHSECONDS"
 [ "$START" -gt "$(now)" ] || die "--start-at $STARTAT has already passed (the times are UTC; give a later one, or @EPOCHSECONDS)"
 
 # ---------------------------------------------------------------- the files of this run
@@ -793,17 +795,18 @@ do_case() {
     verdict_of "$dc_vkind" "$dc_file"
     report "$dc_name" "$dc_round" "$dc_build" "$VERDICT" "$dc_file"
   fi
-  # The slot is over for every role at its end, whatever this one did.
-  wait_until "$dc_end"
   if [ -n "$dc_dir" ] && [ "$KEEP" -eq 0 ]; then
     rm -rf "$dc_dir"
   fi
+  # The slot is over for every role at its end, whatever this one did.
+  wait_until "$dc_end"
 }
 
 # ---------------------------------------------------------------- the run
 
 NSLOTS=$((ROUNDS * NBUILDS * NCASES))
-say "plan: $WHO of $NSERVERS servers (links $PEERS; native $NATIVES) and the client $CLIENT; $ROUNDS rounds of $NBUILDS builds$BUILD_NAMES; $NCASES cases each, in $NSLOTS slots of $SL s (lead $LEAD, loops of $SECONDS_RUN s, tail $TAIL, gap $GAP); the first starts at $START (UTC seconds) and the last ends at $((START + NSLOTS * SL))"
+SUM=$(printf '%s' "$BUILD_NAMES $ROUNDS $SL $LEAD $GAP $SECONDS_RUN $SERVERS $PARTITIONS $EDGES $NODE_EDGES $START" | cksum | cut -d' ' -f1)
+say "plan: $WHO of $NSERVERS servers (links $PEERS; native $NATIVES) and the client $CLIENT; $ROUNDS rounds of $NBUILDS builds$BUILD_NAMES; $NCASES cases each, in $NSLOTS slots of $SL s (lead $LEAD, loops of $SECONDS_RUN s, tail $TAIL, gap $GAP; checksum of the settings $SUM, the same on every machine); the first starts at $START (UTC seconds) and the last ends at $((START + NSLOTS * SL))"
 say "clock: this machine reads $(now) (UTC seconds since 1970); the machines' clocks must agree to within a second"
 wait_until $((START - 1))
 
