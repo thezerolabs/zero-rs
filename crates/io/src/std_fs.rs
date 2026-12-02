@@ -1698,8 +1698,7 @@ mod tests {
 
     #[test]
     fn opening_a_new_path_syncs_each_directory_a_new_one_was_made_in_and_no_other() {
-        let root = temp_dir("open-new");
-        fs::create_dir_all(&root).unwrap();
+        let root = root_with_a_file("open-new");
         let path = root.join("a").join("b").join("c");
         let mut synced = Vec::new();
         StdDir::open_syncing(&path, opts(), |dir| {
@@ -1713,7 +1712,8 @@ mod tests {
             vec![root.join("a").join("b"), root.join("a"), root.clone()]
         );
 
-        // A path that is there costs no sync.
+        // A path that holds a file costs no sync.
+        drop(fs::File::create(path.join("x")).unwrap());
         synced.clear();
         StdDir::open_syncing(&path, opts(), |dir| {
             synced.push(dir.to_path_buf());
@@ -1730,7 +1730,7 @@ mod tests {
             Some(libc::EIO)
         );
 
-        // The syncs of an opening go to the directories themselves.
+        // `open` itself makes the directories, and its real syncs succeed.
         let made = root.join("f").join("g");
         drop(StdDir::open(&made, opts()).unwrap());
         assert!(made.is_dir());
