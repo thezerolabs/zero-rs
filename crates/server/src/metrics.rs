@@ -330,7 +330,7 @@ pub(crate) fn render(
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.closed_at_limit);
     }
     let name = "zr_edge_accept_errors_total";
-    let help = "Accepts of the edge's listeners that failed for want of something, such as file descriptors or memory.";
+    let help = "Tries to accept on the edge's listeners that failed (each retry and each pending network error counted), and accepted sockets the edge could not open, register or put in its table.";
     header(&mut out, name, COUNTER, help);
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.accept_errors);

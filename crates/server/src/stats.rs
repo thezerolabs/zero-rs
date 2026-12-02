@@ -311,12 +311,20 @@ pub struct EdgeStats {
     ///
     /// [`ServerConfig::max_connections`]: crate::ServerConfig::max_connections
     pub closed_at_limit: u64,
-    /// Accepts of the edge's listeners that failed for want of something,
-    /// such as file descriptors or memory, since the server started. After
-    /// one the edge tries its listeners again 10 ms later, and the
-    /// connection waits in the system's queue meanwhile. A failed accept
-    /// that the system retries by itself, or one whose client had already
-    /// left, is not counted.
+    /// Tries to accept on the edge's listeners that failed, and sockets the
+    /// edge accepted and then closed with nothing sent because it could not
+    /// open them, register them with its poll or put them in its table,
+    /// since the server started.
+    ///
+    /// It counts tries, not connections. A try fails for want of something,
+    /// such as file descriptors or memory, or because the system hands back
+    /// a network error left pending on a connection (Linux does so, as
+    /// `EPROTO` among others). After one the edge tries its listeners again
+    /// 10 ms later, and the connection waits in the system's queue
+    /// meanwhile; while the want lasts, each retry that fails is counted
+    /// again, and so is each try for a connection that arrives meanwhile. A
+    /// failed accept that the system retries by itself, or one whose client
+    /// had already left, is not counted.
     pub accept_errors: u64,
     /// Datagrams the edge read for an HTTP/3 connection that another edge
     /// holds, and dropped instead of passing them on, since the server
