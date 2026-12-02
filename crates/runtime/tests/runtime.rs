@@ -1188,6 +1188,8 @@ fn a_drop_that_finds_the_queue_full_is_sent_once_there_is_room() {
         .configure(|cfg| {
             cfg.request_queue = 8;
             cfg.engine.max_waiting = 4;
+            // A share of the whole queue, so that the handle fills it.
+            cfg.edge_share = std::num::NonZeroUsize::new(8);
         })
         .start()
         .unwrap();
