@@ -31,6 +31,50 @@ estimate with a figure when it is done.
    step by step. The commands for a group on three machines are written
    out in the section "A group on separate machines" of
    `docs/BENCHMARKS.md`.
+
+   The cases are one script, `scripts/machines.sh`, run on every machine
+   with the same list of addresses and its own role; it uses no ssh and
+   opens no port. It also runs, on server 0 alone, the single-node cases
+   that items 1 and 2 need. Build each commit to compare in release from
+   the repository (as the baseline `702d58e` or later, then the tips after
+   the work on grouped writes and on the counters of the replicas) and copy
+   each binary to every machine. A build with no `node` command, `v0.2.0`
+   among them, has every case printed as skipped; one whose output has
+   lines the script does not know prints failed; use the script of the
+   newest commit. The script cannot detect a difference between the
+   machines' clocks, which must agree to within 1 s (the margin is the 3 s
+   of `--gap`; `--lead` does not widen it): check `chronyc tracking`, or
+   read `date -u +%s` on all machines at once, and compare the checksum of
+   the settings in each plan line. Choose a start a few minutes ahead and
+   give it as the same `--start-at HH:MM` (UTC) on every machine. On each
+   server N of three:
+
+   ```text
+   scripts/machines.sh --role server --id N --servers A,B,C --client X --dir DIR --build base=PATH --build new=PATH --rounds 8 --start-at HH:MM
+   ```
+
+   and on the client machine:
+
+   ```text
+   scripts/machines.sh --role client --servers A,B,C --client X --build base=PATH --build new=PATH --rounds 8 --start-at HH:MM
+   ```
+
+   The full run of 8 rounds of 2 builds is 416 slots of 28 s, about
+   3 h 14 min, and a hang-up ends a machine's role: run it under `nohup` or
+   `tmux`. Each machine writes
+   `machines-out/<round>-<build>-<case>-<role><id>.txt` (the client's has
+   no id) and prints one verdict line per case. What no single machine can
+   see: with no client running, every server prints ok for the native
+   cases, so the `done` line of each machine must account for every slot
+   and the four are compared; a group case in one process ran only if one
+   server prints a plain `ok` and the others print `ok (not the primary of
+   every partition...)`. Read every `warn` and `failed` line before any
+   figure, and report with the machine description (CPU, kernel, drive
+   model and firmware, file system and mount options, network card, the
+   settings of `docs/TUNING.md`). What it does not measure and prints as
+   skipped: the durable write of 4 KiB timed by the benchmark's own loop,
+   failover across machines, and the breakdown of one durable replicated
+   command.
 4. **Held connections at scale.** 1,000,000 and then 10,000,000 connections
    held by one node. The server's processor time for a ping, for taking a
    connection and for a TLS handshake through a network card, in place of

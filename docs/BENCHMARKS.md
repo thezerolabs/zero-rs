@@ -733,6 +733,37 @@ B one message at a time and prints how long each took to come back. The
 message has 15 bytes, the smallest a link carries over TLS. With the four
 options of TLS the round trip goes over TLS.
 
+### Every case from one command on each machine
+
+`scripts/machines.sh` runs all of the cases of this section from one
+command on each machine (the same list of addresses, `--build NAME=PATH`
+once for each build, `--rounds N`, `--start-at`, and for a server its
+`--id` and `--dir`; for the client `--role client`). It starts only
+processes of its own machine, with no ssh and no port of its own, and keeps
+the machines in step by a schedule: each case has a slot of one length from
+`--start-at`, a server starts its nodes at the slot's start and the client
+starts `drive` `--lead` seconds later, so that the clocks of the machines
+must agree to within 1 s: the margin is the 3 s (`--gap`) between the end
+of a case's nodes and the end of its slot, `--lead` does not widen it, and
+the script cannot detect a difference between clocks, so they are checked
+before the run. No latency uses two machines' clocks. A case that one
+machine finds broken is printed as failed there and the next slot starts on
+time.
+
+In each round, for each build (in the opposite order every second round),
+it runs: `closed --dir DIR --sync full`, `allocs` with the log in memory
+and on disk, and `network` at depth 1 and at depth 64 in batches of 64, all
+on server 0; the round trip of `link` between servers 0 and 1; and the
+group from both placements, durable and in memory, at 1 x 1, 4 x 64,
+4 x 256, 8 x 512 and 16 x 1,024, each with a new directory. The output of
+every case is kept whole in a file, and the verdict printed for it is ok
+only when the process ended with status 0 and every line of its output was
+one the commands print, in the number expected. It prints as skipped, and
+does not run, the durable write of 4 KiB timed by the benchmark's own loop,
+failover with the replicas on separate machines, and the breakdown of one
+durable replicated command, for which `zr-bench` has no command; and every
+case of a build that has no `node` command.
+
 ### What is measured where
 
 Every latency is measured in the process that waits for the answer, from
