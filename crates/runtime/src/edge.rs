@@ -1767,6 +1767,28 @@ mod tests {
     }
 
     #[test]
+    fn a_port_that_is_dropped_keeps_its_part_of_the_queue_and_calls_past_the_most_ports_take_none()
+    {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.max_edges = 3);
+        let first = runtime.edge(|| {}).unwrap();
+        let second = runtime.edge(|| {}).unwrap();
+        assert_eq!(first.share(), 4_778);
+        // A port is not given out again once dropped, and what it sent may
+        // still be in the queue: the others' share does not grow.
+        drop(second);
+        assert_eq!(first.share(), 4_778);
+        // Every call counts in the number of ports made, the ones refused
+        // too, but the share is worked out for at most the most there can
+        // be, so the refused calls take nothing from it.
+        let third = runtime.edge(|| {}).unwrap();
+        for _ in 0..10 {
+            assert!(runtime.edge(|| {}).is_err());
+        }
+        assert_eq!((first.share(), third.share()), (3_584, 3_584));
+    }
+
+    #[test]
     fn a_place_comes_back_when_the_partition_takes_the_request_and_another_partition_does_not_count()
      {
         let gate = Arc::new(Gate::default());
