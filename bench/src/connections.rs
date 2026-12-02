@@ -50,18 +50,39 @@
 //! Both processes end by themselves after `--stop-after` seconds, whatever
 //! state they are in, and the holder gives up at once when the memory the
 //! machine has available falls under `--floor-mb` (DX14007).
+//!
+//! # Over TLS
+//!
+//! With `--cert FILE` the server makes a certificate for `localhost` that
+//! its own key has signed, writes it to the file, and takes the native
+//! protocol over TLS at its addresses, as a listener of HTTP over TLS does
+//! for a client that asks for it in the handshake. The holder given the
+//! same file trusts that certificate and connects over TLS. A client that
+//! is dropped says in TLS that it is leaving, so over TLS the holder keeps
+//! every client to the end, and its own memory grows with theirs (DX14009).
+//!
+//! With `--handshakes N` the holder holds nothing: it makes N connections
+//! over TLS, each ended as soon as its handshake is over and the session
+//! tickets the server sends after it are read, and prints the server's
+//! processor time for one. They are made as the client of zero-rs makes
+//! them, with new settings and so a new store of sessions for every
+//! connection, which is why none resumes. With `--resume 1` they share one
+//! store, and all but the first resume a session (DX14010).
 
 use std::fs;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use zr_client::rustls::{self, RootCertStore};
 use zr_client::{Client, ClientConfig, Reply};
 use zr_core::{App, ApplyCtx, CodecError, DecideCtx, PartitionId, QueryCtx};
 use zr_runtime::Runtime;
-use zr_server::{Protocol, Server, ServerConfig};
+use zr_server::{Protocol, Server, ServerConfig, TlsSettings};
 
 use crate::Args;
 use crate::node::addresses;
@@ -82,10 +103,23 @@ pub const CONNECTIONS_OPTIONS: &[&str] = &[
     "start-mb",
     "floor-mb",
     "stop-after",
+    "cert",
+    "handshakes",
+    "resume",
 ];
 
 /// The most connections the holder opens to one address of the server.
 const PER_ADDRESS: usize = 20_000;
+
+/// The name the server's certificate is for, and the holder asks for.
+const SERVER_NAME: &str = "localhost";
+
+/// What a client asks for in the handshake of TLS to speak the native
+/// protocol.
+const ALPN: &[u8] = b"zr1";
+
+/// How long a handshake waits for what the server sends after it.
+const TICKETS: Duration = Duration::from_secs(2);
 
 /// How long one connection may take to be made.
 const CONNECT: Duration = Duration::from_secs(10);
@@ -182,6 +216,9 @@ pub struct ServeOptions {
     pub idle_timeout: Option<Duration>,
     /// `--stop-after`: how many seconds the server runs.
     pub stop_after: Duration,
+    /// `--cert`: the file the server writes its certificate to. With it the
+    /// server takes the native protocol over TLS, without it over plain TCP.
+    pub cert: Option<PathBuf>,
 }
 
 /// What the command line says the holder does.
@@ -216,6 +253,15 @@ pub struct HoldOptions {
     /// `--stop-after`: the holder ends after this many seconds, whatever
     /// it is doing.
     pub stop_after: Duration,
+    /// `--cert`: the file with the server's certificate. With it the holder
+    /// connects over TLS and trusts that certificate.
+    pub cert: Option<PathBuf>,
+    /// `--handshakes`: how many connections over TLS to make and end at
+    /// once, in place of holding any. Zero, which it is unless given, holds.
+    pub handshakes: usize,
+    /// `--resume`: whether the handshakes of `--handshakes` share one store
+    /// of sessions, so that all but the first resume.
+    pub resume: bool,
 }
 
 /// Which of its two processes a line of `zr-bench connections` starts.
@@ -260,8 +306,11 @@ impl Role {
             "hold",
             "start-mb",
             "floor-mb",
+            "handshakes",
+            "resume",
         ];
         let stop_after = seconds(args, "stop-after", 600.0);
+        let cert = args.get("cert").map(PathBuf::from);
         match (args.get("listen"), args.get("to")) {
             (Some(listen), None) => {
                 for option in of_holder {
@@ -280,6 +329,7 @@ impl Role {
                         .get("idle-timeout")
                         .map(|_| seconds(args, "idle-timeout", 0.0)),
                     stop_after,
+                    cert,
                 })
             }
             (None, Some(to)) => {
@@ -290,8 +340,14 @@ impl Role {
                     );
                 }
                 let to = addresses("to", to);
+                let handshakes: usize = args.num("handshakes", 0);
+                assert!(
+                    handshakes == 0 || cert.is_some(),
+                    "--handshakes {handshakes}: handshakes are of TLS, so --cert FILE as well"
+                );
                 let count: usize = match args.get("count") {
                     Some(_) => args.num("count", 0),
+                    None if handshakes > 0 => 0,
                     None => panic!("--count: how many connections to hold"),
                 };
                 assert!(
@@ -315,6 +371,9 @@ impl Role {
                     start_mb: args.num("start-mb", 12 * 1024),
                     floor_mb: args.num("floor-mb", 8 * 1024),
                     stop_after,
+                    cert,
+                    handshakes,
+                    resume: args.num("resume", 0u8) != 0,
                 })
             }
             _ => panic!(
@@ -343,17 +402,52 @@ pub struct Holding {
     pub requests: u64,
 }
 
+/// Makes a certificate for [`SERVER_NAME`] that its own key has signed, and
+/// writes it to `file` as it goes over the wire, for the holder to trust.
+fn certificate(file: &Path) -> io::Result<TlsSettings> {
+    let settings = TlsSettings::self_signed(&[SERVER_NAME])
+        .map_err(|e| io::Error::other(format!("no certificate: {e}")))?;
+    let own = settings
+        .cert_chain
+        .first()
+        .ok_or_else(|| io::Error::other("no certificate"))?;
+    fs::write(file, own.as_ref())
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
+    Ok(settings)
+}
+
+/// The roots a client trusts when the server's certificate is the one in
+/// `file`.
+fn roots(file: &Path) -> io::Result<RootCertStore> {
+    let der =
+        fs::read(file).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file.display())))?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(der))
+        .map_err(|e| io::Error::other(format!("{}: {e}", file.display())))?;
+    Ok(roots)
+}
+
 impl Serving {
     /// Starts the server that `options` describe.
     pub fn start(options: &ServeOptions) -> io::Result<Serving> {
+        let tls = options.cert.as_deref().map(certificate).transpose()?;
+        let protocol = if tls.is_some() {
+            Protocol::Https
+        } else {
+            Protocol::Native
+        };
         let runtime = Runtime::builder(Echo)
             .partitions(1)
             .memory()
             .start()
             .map_err(|e| io::Error::other(format!("the runtime did not start: {e}")))?;
         let mut builder = Server::builder(&runtime);
+        if let Some(settings) = tls {
+            builder = builder.tls(settings);
+        }
         for &at in &options.listen {
-            builder = builder.listen(Protocol::Native, at);
+            builder = builder.listen(protocol, at);
         }
         let started = builder
             .configure(|c| {
@@ -408,11 +502,12 @@ fn serve(options: &ServeOptions) {
     let defaults = ServerConfig::default();
     let at: Vec<String> = serving.at().iter().map(ToString::to_string).collect();
     println!(
-        "zero-rs {}: connections: the server, process {}, takes the native protocol over plain \
-         TCP at {}; {} edges, at most {} connections an edge, a connection may be idle for {:?}; \
-         stops after {:?}",
+        "zero-rs {}: connections: the server, process {}, takes the native protocol over {} at \
+         {}; {} edges, at most {} connections an edge, a connection may be idle for {:?}; stops \
+         after {:?}",
         env!("CARGO_PKG_VERSION"),
         std::process::id(),
+        carrier(options.cert.is_some()),
         at.join(", "),
         options.edges,
         options.max_connections.unwrap_or(defaults.max_connections),
@@ -685,11 +780,23 @@ fn echo(client: &mut Client, payload: Bytes) -> io::Result<()> {
     }
 }
 
-/// Opens one connection to `to` and has one small request answered on it.
-fn open_one(to: SocketAddr) -> io::Result<Held> {
+/// What the native protocol goes over, in words.
+fn carrier(tls: bool) -> &'static str {
+    if tls { "TLS" } else { "plain TCP" }
+}
+
+/// Opens one connection to `to`, over TLS if there are `roots` to trust, and
+/// has one small request answered on it.
+fn open_one(to: SocketAddr, roots: Option<&RootCertStore>) -> io::Result<Held> {
     let stream = TcpStream::connect_timeout(&to, CONNECT)?;
     let socket = stream.try_clone()?;
-    let mut client = Client::from_stream(stream, ClientConfig::default())?;
+    let config = ClientConfig::default();
+    let mut client = match roots {
+        Some(roots) => {
+            Client::from_stream_tls(stream, SERVER_NAME, roots.clone(), config, Some(CONNECT))?
+        }
+        None => Client::from_stream(stream, config)?,
+    };
     client.set_read_timeout(Some(ANSWER))?;
     echo(&mut client, Bytes::from_static(SMALL))?;
     Ok(Held {
@@ -705,6 +812,7 @@ fn open(
     to: &[SocketAddr],
     first: usize,
     count: usize,
+    roots: Option<&RootCertStore>,
     watch: &Watch,
 ) -> (Vec<Held>, Option<String>) {
     let mut held = Vec::with_capacity(count);
@@ -713,7 +821,7 @@ fn open(
             break;
         }
         let at = to[(first + n) % to.len()];
-        match open_one(at) {
+        match open_one(at, roots) {
             Ok(one) => held.push(one),
             Err(e) => {
                 watch.stop();
@@ -725,9 +833,14 @@ fn open(
 }
 
 /// Has every connection of `held` carry one request of `bytes` bytes and
-/// its answer, and drops its client. Returns how many did, how many failed,
-/// and the first failure.
-fn exchange(held: &mut [Held], bytes: usize, watch: &Watch) -> (usize, usize, Option<String>) {
+/// its answer, and drops its client unless it is to `keep` it. Returns how
+/// many did, how many failed, and the first failure.
+fn exchange(
+    held: &mut [Held],
+    bytes: usize,
+    keep: bool,
+    watch: &Watch,
+) -> (usize, usize, Option<String>) {
     let payload = Bytes::from(vec![0x5a; bytes]);
     let (mut done, mut failed, mut first) = (0, 0, None);
     for (n, one) in held.iter_mut().enumerate() {
@@ -738,7 +851,12 @@ fn exchange(held: &mut [Held], bytes: usize, watch: &Watch) -> (usize, usize, Op
             continue;
         };
         match echo(&mut client, payload.clone()) {
-            Ok(()) => done += 1,
+            Ok(()) => {
+                done += 1;
+                if keep {
+                    one.client = Some(client);
+                }
+            }
             Err(e) => {
                 failed += 1;
                 first.get_or_insert_with(|| e.to_string());
@@ -787,6 +905,8 @@ pub struct Outcome {
     pub open: usize,
     /// Whether the holder gave up because the machine's memory ran low.
     pub gave_up: bool,
+    /// The handshakes of `--handshakes` that resumed a session.
+    pub resumed: usize,
 }
 
 /// How many of `count` things the thread `thread` of `threads` takes, when
@@ -819,12 +939,24 @@ pub fn hold(options: &HoldOptions) -> Outcome {
     let to: Vec<String> = options.to.iter().map(ToString::to_string).collect();
     println!(
         "zero-rs {}: connections: the holder opens {} connections of the native protocol over \
-         plain TCP to {}, from {} threads",
+         {} to {}, from {} threads",
         env!("CARGO_PKG_VERSION"),
         options.count,
+        carrier(options.cert.is_some()),
         to.join(", "),
         options.threads
     );
+    let roots = match options.cert.as_deref().map(roots).transpose() {
+        Ok(roots) => roots,
+        Err(e) => {
+            println!("not started: the server's certificate: {e}");
+            outcome.failed = options.count;
+            return outcome;
+        }
+    };
+    // A client of TLS says that it is leaving when it is dropped, so over
+    // TLS every client is kept.
+    let keep = roots.is_some();
     if let Some(mb) = available_mb()
         && mb < options.start_mb
     {
@@ -851,9 +983,9 @@ pub fn hold(options: &HoldOptions) -> Outcome {
     let opened: Vec<(Vec<Held>, Option<String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|thread| {
-                let (to, watch) = (&options.to, &watch);
+                let (to, roots, watch) = (&options.to, roots.as_ref(), &watch);
                 let count = share(options.count, threads, thread);
-                scope.spawn(move || open(to, thread, count, watch))
+                scope.spawn(move || open(to, thread, count, roots, watch))
             })
             .collect();
         handles
@@ -912,7 +1044,7 @@ pub fn hold(options: &HoldOptions) -> Outcome {
                 .chunks_mut(chunk)
                 .map(|part| {
                     let watch = &watch;
-                    scope.spawn(move || exchange(part, options.exchange, watch))
+                    scope.spawn(move || exchange(part, options.exchange, keep, watch))
                 })
                 .collect();
             handles
@@ -1016,6 +1148,216 @@ pub fn hold(options: &HoldOptions) -> Outcome {
     outcome
 }
 
+/// The settings of a client of TLS made here and not by the client of
+/// zero-rs. They are as its own: they trust `roots`, ask for the native
+/// protocol, offer no certificate and send no early data.
+fn tls_settings(roots: &RootCertStore) -> io::Result<Arc<rustls::ClientConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(Arc::new(config))
+}
+
+/// Makes one connection to `to` over TLS and ends it once the handshake is
+/// over and what the server sends after it, its session tickets, is read.
+/// Says whether the handshake resumed an earlier session, and how the two
+/// sides agreed to speak.
+fn handshake(to: SocketAddr, settings: &Arc<rustls::ClientConfig>) -> io::Result<(bool, String)> {
+    let mut stream = TcpStream::connect_timeout(&to, CONNECT)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(CONNECT))?;
+    stream.set_write_timeout(Some(CONNECT))?;
+    let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).map_err(io::Error::other)?;
+    let mut conn =
+        rustls::ClientConnection::new(Arc::clone(settings), name).map_err(io::Error::other)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream)?;
+    }
+    while conn.wants_write() {
+        conn.write_tls(&mut stream)?;
+    }
+    // The server sends its tickets when it has the end of the client's
+    // handshake. A server that sends none is not waited for long.
+    stream.set_read_timeout(Some(TICKETS))?;
+    match conn.read_tls(&mut stream) {
+        Ok(_) => {
+            conn.process_new_packets().map_err(io::Error::other)?;
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        Err(e) => return Err(e),
+    }
+    let resumed = matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+    let how = format!(
+        "{}, {}, key exchange {}",
+        conn.protocol_version()
+            .map_or_else(|| String::from("no version"), |v| format!("{v:?}")),
+        conn.negotiated_cipher_suite()
+            .map_or_else(|| String::from("no suite"), |s| format!("{:?}", s.suite())),
+        conn.negotiated_key_exchange_group()
+            .map_or_else(|| String::from("not known"), |g| format!("{:?}", g.name())),
+    );
+    conn.send_close_notify();
+    let _ = conn.write_tls(&mut stream);
+    Ok((resumed, how))
+}
+
+/// What the handshakes of one thread came to.
+#[derive(Clone, Debug, Default)]
+struct Shaken {
+    /// The handshakes that were made.
+    made: usize,
+    /// Those of them that resumed a session.
+    resumed: usize,
+    /// Those that failed, and the first failure.
+    failed: usize,
+    why: Option<String>,
+    /// How the two sides of the first agreed to speak.
+    how: Option<String>,
+}
+
+/// Makes `count` handshakes one after another with the addresses of `to` in
+/// turn from the one at `first`: with the settings in `shared` if there are
+/// any, and with new settings for each if not.
+fn shake(
+    to: &[SocketAddr],
+    first: usize,
+    count: usize,
+    roots: &RootCertStore,
+    shared: Option<&Arc<rustls::ClientConfig>>,
+    watch: &Watch,
+) -> Shaken {
+    let mut shaken = Shaken::default();
+    for n in 0..count {
+        if watch.stopped() || (n % LOOK_EVERY == 0 && watch.low()) {
+            break;
+        }
+        let at = to[(first + n) % to.len()];
+        let done = match shared {
+            Some(settings) => handshake(at, settings),
+            None => tls_settings(roots).and_then(|settings| handshake(at, &settings)),
+        };
+        match done {
+            Ok((resumed, how)) => {
+                shaken.made += 1;
+                shaken.resumed += usize::from(resumed);
+                shaken.how.get_or_insert(how);
+            }
+            Err(e) => {
+                shaken.failed += 1;
+                shaken
+                    .why
+                    .get_or_insert_with(|| format!("a handshake with {at}: {e}"));
+                if shaken.failed >= MOST_FAILURES {
+                    watch.stop();
+                    break;
+                }
+            }
+        }
+    }
+    shaken
+}
+
+/// Makes the handshakes that `options` ask for, each on a connection of its
+/// own that is ended at once, and prints the server's processor time for
+/// one.
+pub fn handshakes(options: &HoldOptions) -> Outcome {
+    let mut outcome = Outcome::default();
+    let pid = options.server_pid;
+    let to: Vec<String> = options.to.iter().map(ToString::to_string).collect();
+    println!(
+        "zero-rs {}: connections: {} handshakes of TLS with {}, from {} threads, each on a \
+         connection that is ended when the handshake is over; {}",
+        env!("CARGO_PKG_VERSION"),
+        options.handshakes,
+        to.join(", "),
+        options.threads,
+        if options.resume {
+            "they share one store of sessions, so that all but the first resume"
+        } else {
+            "each has settings and a store of sessions of its own, as a client of zero-rs has, \
+             so that none resumes"
+        }
+    );
+    let settings = options
+        .cert
+        .as_deref()
+        .ok_or_else(|| io::Error::other("no --cert"))
+        .and_then(roots)
+        .and_then(|roots| {
+            let shared = if options.resume {
+                Some(tls_settings(&roots)?)
+            } else {
+                None
+            };
+            Ok((roots, shared))
+        });
+    let (roots, shared) = match settings {
+        Ok(settings) => settings,
+        Err(e) => {
+            println!("not started: the server's certificate: {e}");
+            outcome.failed = options.handshakes;
+            return outcome;
+        }
+    };
+    let watch = Watch::new(options.floor_mb);
+    let start = sample("no handshake", pid);
+    let began = Instant::now();
+    let threads = options.threads.min(options.handshakes.max(1));
+    let shaken: Vec<Shaken> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let (to, roots, shared, watch) = (&options.to, &roots, shared.as_ref(), &watch);
+                let count = share(options.handshakes, threads, thread);
+                scope.spawn(move || shake(to, thread, count, roots, shared, watch))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("a thread of the holder panicked"))
+            .collect()
+    });
+    let took = began.elapsed();
+    let end = sample("handshakes made", pid);
+    let mut how = None;
+    for one in shaken {
+        outcome.made += one.made;
+        outcome.resumed += one.resumed;
+        outcome.failed += one.failed;
+        if let Some(why) = one.why {
+            println!("a handshake failed: {why}");
+        }
+        how = how.or(one.how);
+    }
+    outcome.open = outcome.made;
+    println!(
+        "handshakes: made {} of {} in {:.2} s, {:.0} a second; {} of them resumed a session; {} \
+         failed; the first: {}",
+        outcome.made,
+        options.handshakes,
+        took.as_secs_f64(),
+        outcome.made as f64 / took.as_secs_f64().max(1e-9),
+        outcome.resumed,
+        outcome.failed,
+        how.as_deref().unwrap_or("none")
+    );
+    processor_each(
+        "over the handshakes, each with its connection made and ended",
+        &start,
+        &end,
+        outcome.made,
+        "a handshake",
+    );
+    outcome
+}
+
 /// Runs `zr-bench connections`: the server or the holder, as the options
 /// say, and ends the process with 0 when the run did all it was asked to,
 /// 2 when connections were not made, failed or were ended, 3 when the
@@ -1037,7 +1379,11 @@ pub fn run(args: &Args) {
     match role {
         Role::Serve(options) => serve(&options),
         Role::Hold(options) => {
-            let outcome = hold(&options);
+            let outcome = if options.handshakes > 0 {
+                handshakes(&options)
+            } else {
+                hold(&options)
+            };
             let code = if outcome.gave_up {
                 3
             } else if outcome.failed > 0 || outcome.open < outcome.made {
@@ -1082,6 +1428,7 @@ mod tests {
                 max_connections: Some(200),
                 idle_timeout: Some(Duration::from_secs(90)),
                 stop_after: Duration::from_secs(30),
+                cert: None,
             })
         );
         let holder = role(&[
@@ -1095,21 +1442,173 @@ mod tests {
             "--server-pid",
             "77",
         ]);
+        let plain = HoldOptions {
+            to: vec!["127.0.0.1:7101".parse().unwrap()],
+            count: 50,
+            threads: 4,
+            exchange: 65536,
+            server_pid: Some(77),
+            settle: Duration::from_secs(5),
+            hold: Duration::ZERO,
+            start_mb: 12 * 1024,
+            floor_mb: 8 * 1024,
+            stop_after: Duration::from_secs(600),
+            cert: None,
+            handshakes: 0,
+            resume: false,
+        };
+        assert_eq!(holder, Role::Hold(plain.clone()));
+        // Handshakes are counted by their own option, and need no --count.
+        let shaker = role(&[
+            "connections",
+            "--to",
+            "127.0.0.1:7101",
+            "--cert",
+            "server.der",
+            "--handshakes",
+            "300",
+            "--resume",
+            "1",
+        ]);
         assert_eq!(
-            holder,
+            shaker,
             Role::Hold(HoldOptions {
-                to: vec!["127.0.0.1:7101".parse().unwrap()],
-                count: 50,
-                threads: 4,
-                exchange: 65536,
-                server_pid: Some(77),
-                settle: Duration::from_secs(5),
-                hold: Duration::ZERO,
-                start_mb: 12 * 1024,
-                floor_mb: 8 * 1024,
-                stop_after: Duration::from_secs(600),
+                count: 0,
+                exchange: 0,
+                server_pid: None,
+                cert: Some(PathBuf::from("server.der")),
+                handshakes: 300,
+                resume: true,
+                ..plain
             })
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "--handshakes 5: handshakes are of TLS")]
+    fn handshakes_without_a_certificate_to_trust_are_refused() {
+        role(&["connections", "--to", "127.0.0.1:7101", "--handshakes", "5"]);
+    }
+
+    /// A file of this test process alone, for a server's certificate.
+    fn cert_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("zr-connections-{}-{name}.der", std::process::id()))
+    }
+
+    /// A server at two addresses of this machine, over TLS if there is a
+    /// file for its certificate.
+    fn serving(cert: Option<PathBuf>) -> Serving {
+        Serving::start(&ServeOptions {
+            listen: vec![
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            ],
+            edges: 1,
+            max_connections: None,
+            idle_timeout: None,
+            stop_after: Duration::from_secs(60),
+            cert,
+        })
+        .expect("the server starts")
+    }
+
+    /// A holder of `count` connections to `to` that waits for nothing and
+    /// reads no process.
+    fn holder(to: Vec<SocketAddr>, count: usize) -> HoldOptions {
+        HoldOptions {
+            to,
+            count,
+            threads: 3,
+            exchange: 0,
+            server_pid: None,
+            settle: Duration::from_millis(50),
+            hold: Duration::ZERO,
+            start_mb: 0,
+            floor_mb: 0,
+            stop_after: Duration::from_secs(60),
+            cert: None,
+            handshakes: 0,
+            resume: false,
+        }
+    }
+
+    /// Waits until the server holds no connection, and says what it counted.
+    fn emptied(serving: &Serving) -> Holding {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while serving.holding().connections > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        serving.holding()
+    }
+
+    #[test]
+    fn connections_over_tls_are_held_with_their_clients_and_counted_as_the_native_protocol() {
+        let file = cert_file("held");
+        let serving = serving(Some(file.clone()));
+        let outcome = hold(&HoldOptions {
+            exchange: 60_000,
+            cert: Some(file.clone()),
+            ..holder(serving.at(), 30)
+        });
+        assert_eq!(
+            outcome,
+            Outcome {
+                made: 30,
+                exchanged: 30,
+                failed: 0,
+                open: 30,
+                gave_up: false,
+                resumed: 0,
+            }
+        );
+        let now = emptied(&serving);
+        assert_eq!(now.connections, 0);
+        assert_eq!(now.requests, 60);
+        serving.stop();
+        let _ = fs::remove_file(file);
+    }
+
+    #[test]
+    fn a_holder_that_does_not_trust_the_certificate_makes_no_connection() {
+        let (file, other) = (cert_file("own"), cert_file("other"));
+        let serving = serving(Some(file.clone()));
+        // The certificate of another server, made the same way.
+        certificate(&other).expect("a certificate");
+        let outcome = hold(&HoldOptions {
+            cert: Some(other.clone()),
+            threads: 1,
+            ..holder(serving.at(), 3)
+        });
+        assert_eq!(outcome.made, 0);
+        assert_eq!(outcome.failed, 3);
+        serving.stop();
+        let _ = fs::remove_file(file);
+        let _ = fs::remove_file(other);
+    }
+
+    #[test]
+    fn handshakes_with_settings_of_their_own_resume_none_and_those_that_share_a_store_resume() {
+        let file = cert_file("shaken");
+        let serving = serving(Some(file.clone()));
+        let options = HoldOptions {
+            cert: Some(file.clone()),
+            handshakes: 12,
+            threads: 1,
+            ..holder(serving.at(), 0)
+        };
+        let full = handshakes(&options);
+        assert_eq!((full.made, full.resumed, full.failed), (12, 0, 0));
+        let resumed = handshakes(&HoldOptions {
+            resume: true,
+            ..options
+        });
+        // The first has no session to resume.
+        assert_eq!((resumed.made, resumed.resumed, resumed.failed), (12, 11, 0));
+        let now = emptied(&serving);
+        assert_eq!(now.connections, 0);
+        assert_eq!(now.requests, 0);
+        serving.stop();
+        let _ = fs::remove_file(file);
     }
 
     #[test]
@@ -1156,30 +1655,12 @@ mod tests {
 
     #[test]
     fn connections_are_held_through_an_exchange_and_counted_by_the_server() {
-        let serving = Serving::start(&ServeOptions {
-            listen: vec![
-                "127.0.0.1:0".parse().unwrap(),
-                "127.0.0.1:0".parse().unwrap(),
-            ],
-            edges: 1,
-            max_connections: None,
-            idle_timeout: None,
-            stop_after: Duration::from_secs(60),
-        })
-        .expect("the server starts");
+        let serving = serving(None);
         let to = serving.at();
         assert_eq!(to.len(), 2);
         let outcome = hold(&HoldOptions {
-            to,
-            count: 60,
-            threads: 3,
             exchange: 64 * 1024,
-            server_pid: None,
-            settle: Duration::from_millis(50),
-            hold: Duration::ZERO,
-            start_mb: 0,
-            floor_mb: 0,
-            stop_after: Duration::from_secs(60),
+            ..holder(to, 60)
         });
         assert_eq!(
             outcome,
@@ -1189,15 +1670,12 @@ mod tests {
                 failed: 0,
                 open: 60,
                 gave_up: false,
+                resumed: 0,
             }
         );
         // The holder's connections are closed by now: the server sees them
         // go within a moment.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while serving.holding().connections > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let now = serving.holding();
+        let now = emptied(&serving);
         assert_eq!(now.connections, 0);
         assert_eq!(now.requests, 120);
         serving.stop();

@@ -25,10 +25,13 @@
 //!          [--stop-after SECONDS]
 //!          [--tls-names NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //! zr-bench connections --listen ADDR,ADDR [--edges 1] [--max-connections N]
-//!          [--idle-timeout SECONDS] [--stop-after 600]
+//!          [--idle-timeout SECONDS] [--cert FILE] [--stop-after 600]
 //! zr-bench connections --to ADDR,ADDR --count N [--threads 4]
 //!          [--exchange BYTES] [--server-pid PID] [--settle 5] [--hold 0]
-//!          [--start-mb 12288] [--floor-mb 8192] [--stop-after 600]
+//!          [--cert FILE] [--start-mb 12288] [--floor-mb 8192]
+//!          [--stop-after 600]
+//! zr-bench connections --to ADDR,ADDR --cert FILE --handshakes N
+//!          [--resume 1] [--threads 4] [--server-pid PID] [--stop-after 600]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -192,7 +195,13 @@
 //! connection held. Both end by themselves after `--stop-after` seconds,
 //! and the holder gives up when the memory the machine has available falls
 //! under `--floor-mb`. What the machine needs for many connections is in
-//! the documentation of `zero_rs_bench::connections` (DX14001).
+//! the documentation of `zero_rs_bench::connections` (DX14001). With
+//! `--cert FILE` the server writes a certificate of its own making to the
+//! file and takes the native protocol over TLS, and the holder that is
+//! given the file connects over TLS. With `--handshakes N` the holder
+//! holds nothing and makes N handshakes of TLS, each on a connection it
+//! ends at once, and prints the server's processor time for one; with
+//! `--resume 1` all but the first resume a session (DX14009, DX14010).
 //!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
