@@ -691,6 +691,9 @@ fn a_peer_that_cannot_be_reached_over_tls_costs_dropped_messages_and_nothing_mor
     // The rest of the group is reached as before.
     assert!(la.send(2, message(0, 2)));
     wait_for(|| cc.count() == 1);
+    // A link counts a message as sent once its write has returned, which
+    // may be after the peer has read it.
+    wait_for(|| la.stats().sent >= 1);
     let stats = la.stats();
     assert_eq!(
         (stats.sent, stats.connects, stats.refused),
