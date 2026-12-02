@@ -320,10 +320,14 @@ def smtps_greeting_auth_and_a_message():
 # ---- the mail mode of the sample server ----
 
 
+NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_get(path):
     """The status and the body of a GET on the mail mode's HTTP listener."""
     try:
-        with urllib.request.urlopen("http://%s:%d%s" % (host, mail_http_port, path), timeout=TIMEOUT) as reply:
+        # No proxy: whatever http_proxy says, the request stays on this machine.
+        with NO_PROXY.open("http://%s:%d%s" % (host, mail_http_port, path), timeout=TIMEOUT) as reply:
             return reply.status, reply.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
@@ -400,10 +404,11 @@ def a_mail_to_a_closed_mailbox_is_550():
 
 def the_content_arrives_as_it_was_sent_with_dot_stuffing_undone():
     mailbox = "dots-%s@example.test" % RUN
-    content = b"Subject: dots\r\n\r\n.starts with a dot\r\n..two dots\r\n.\r\nplain\r\n"
+    subject = b"Subject: dots " + RUN.encode() + b"\r\n\r\n"
+    content = subject + b".starts with a dot\r\n..two dots\r\n.\r\nplain\r\n"
     # On the wire each line that begins with a dot has one more; the line of one dot alone, which would
     # end the data, is sent as two.
-    wire = b"Subject: dots\r\n\r\n..starts with a dot\r\n...two dots\r\n..\r\nplain\r\n.\r\n"
+    wire = subject + b"..starts with a dot\r\n...two dots\r\n..\r\nplain\r\n.\r\n"
     if stored(content) is not None:
         raise AssertionError("the content was held before it was sent")
     raw = raw_session(mail_port)
@@ -422,9 +427,9 @@ def a_mail_whose_data_has_a_bare_lf_dot_lf_is_turned_down_and_not_counted():
     mailbox = "bare-%s@example.test" % RUN
     raw = raw_session(mail_port)
     try:
-        for line in ("MAIL FROM:<a@client.test>", "RCPT TO:<%s>" % mailbox, "DATA"):
+        for line, wanted in (("MAIL FROM:<a@client.test>", 250), ("RCPT TO:<%s>" % mailbox, 250), ("DATA", 354)):
             raw.send(line.encode() + b"\r\n")
-            raw.reply()
+            expect(raw.reply()[0], (wanted,), line)
         raw.send(b"line\n.\nMAIL FROM:<smuggled@client.test>\r\n")
         if not raw.silent():
             raise AssertionError("the server answered a bare LF . LF, which does not end the data: %r" % raw.buf)
