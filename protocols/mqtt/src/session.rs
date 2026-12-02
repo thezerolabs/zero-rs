@@ -624,13 +624,15 @@ impl Sessions {
     /// back, and without the table's keys nothing can be found that gives
     /// it.
     fn digest(&self, lanes: [u8; 2], parts: impl Fn(&mut DefaultHasher)) -> Caller {
-        let mut caller = [0; CALLER_BYTES];
-        for (half, lane) in caller.chunks_exact_mut(8).zip(lanes) {
+        let half = |lane: u8| {
             let mut hasher = self.shared.keys.build_hasher();
             hasher.write_u8(lane);
             parts(&mut hasher);
-            half.copy_from_slice(&hasher.finish().to_be_bytes());
-        }
+            hasher.finish().to_be_bytes()
+        };
+        let mut caller = [0; CALLER_BYTES];
+        caller[..8].copy_from_slice(&half(lanes[0]));
+        caller[8..].copy_from_slice(&half(lanes[1]));
         caller
     }
 
