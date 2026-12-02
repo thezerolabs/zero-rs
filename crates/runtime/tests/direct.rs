@@ -177,6 +177,22 @@ fn a_runtime_in_the_latency_profile_names_direct_io_in_its_health_on_a_file_syst
 }
 
 #[test]
+fn a_runtime_in_the_latency_profile_writes_each_batch_past_the_page_cache_from_where_it_was_built()
+{
+    let Some(core) = last_processor() else {
+        return;
+    };
+    let root = fresh(Path::new(env!("CARGO_TARGET_TMPDIR")), "in-place");
+    let ran = run(Profile::Latency, core, &root, |_| {});
+    if let Some(why) = ran.direct_refused() {
+        println!("skipped: direct_io was refused: {why}");
+        return;
+    }
+    assert!(ran.stats.direct_writes > 0, "{:?}", ran.stats);
+    assert_eq!(ran.stats.direct_staged, 0, "copied first: {:?}", ran.stats);
+}
+
+#[test]
 fn a_runtime_in_the_latency_profile_with_direct_io_off_writes_its_log_through_the_page_cache() {
     let Some(core) = last_processor() else {
         return;

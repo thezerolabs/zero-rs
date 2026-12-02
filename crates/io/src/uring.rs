@@ -646,6 +646,7 @@ impl UringFile {
             unreachable!("staged, with an operation in flight");
         };
         staging.as_mut_slice()[..len].copy_from_slice(&op.buf);
+        self.counters.direct_staged.fetch_add(1, Relaxed);
         let ptr = staging.as_ptr();
         let len32 = len as u32;
         let entry = match (self.fixed_buf, self.fixed_file) {
