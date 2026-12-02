@@ -65,6 +65,13 @@ impl<D: Dispatch> Dispatch for Sharing<'_, D> {
     fn budget(&self) -> &Budget {
         self.share
     }
+
+    fn judge_caller(
+        &mut self,
+        message: Message,
+    ) -> Result<Option<zr_gateway::carrier::Judged>, Refusal> {
+        self.gate.judge_caller(message)
+    }
 }
 
 #[cfg(test)]
