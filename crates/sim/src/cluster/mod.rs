@@ -1266,6 +1266,21 @@ impl ClusterWorld {
         self.nodes[i].restart_at = Some(self.now + after);
     }
 
+    /// Hands replica `to` a message now, as if the sender it names had
+    /// sent it, whatever the links are: for frames that no replica of the
+    /// group would send.
+    pub fn hand(&mut self, to: usize, message: &Message) {
+        let mut bytes = Vec::new();
+        message.encode(&mut bytes);
+        self.note(|| {
+            format!(
+                "replica {to}: handed {:?} of view {} as from {}",
+                message.body, message.view, message.from
+            )
+        });
+        self.deliver(self.now, message.from, to as u16, Bytes::from(bytes));
+    }
+
     /// Damages chunks of snapshots on their way to a peer with chance
     /// `chance`, `(0, 1)` for none: a bit flips, and in half the cases the
     /// chunk's CRC-32C is made to match, so that only the check of the

@@ -19,7 +19,7 @@ use zero_rs_sim::{
     BATCH_AT, ClusterConfig, ClusterFailure, ClusterPlan, ClusterReport, ClusterRule, ClusterWorld,
     NetFaults, run_cluster,
 };
-use zr_cluster::{QueryMode, Role};
+use zr_cluster::{Body, Message, QueryMode, Role};
 use zr_core::{Lsn, Nanos};
 use zr_io::Faults;
 
@@ -960,5 +960,188 @@ fn a_cluster_whose_primary_hears_no_quorum_has_a_new_primary_without_a_link_rest
     });
     each(soak_seeds(45_000_000, SEEDS_OF_FIVE), |seed| {
         primary_without_a_quorum(seed, 5)
+    });
+}
+
+/// One frame of each kind that can move a replica to another view, or
+/// answers one that asked for it.
+fn frames_about_views(log_view: u64) -> [Body; 7] {
+    [
+        Body::StartViewChange,
+        Body::DoViewChange {
+            log_view,
+            commit: 0,
+            head: 0,
+            head_hash: 0,
+        },
+        Body::StartView { commit: 0, head: 0 },
+        Body::Commit {
+            commit: 0,
+            head: 0,
+            round: 1,
+        },
+        Body::PreVote { nonce: 1 },
+        Body::PreVoteAnswer {
+            nonce: 1,
+            yes: true,
+        },
+        Body::RecoveryResponse {
+            nonce: 1,
+            commit: 0,
+            head: 0,
+        },
+    ]
+}
+
+/// A calm group, its primary, and the view of each replica. Every other
+/// seed runs under leases.
+fn calm_with_views(seed: u64, replicas: u16) -> (ClusterWorld, usize, Vec<Option<u64>>) {
+    let mut world = if seed.is_multiple_of(2) {
+        calm(seed, replicas)
+    } else {
+        calm_under_leases(seed, replicas, 0)
+    };
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    let views = (0..replicas as usize)
+        .map(|i| world.replica(i).map(|r| r.view()))
+        .collect();
+    (world, p, views)
+}
+
+/// Every replica of a calm group is handed, as from each of its peers,
+/// frames that carry the one view no replica could ever leave. None takes
+/// it, the group goes on with the primary it had, and no disk holds that
+/// view: after a crash of all of them every replica starts in the view it
+/// had, or as the primary it was in the next. Each frame refused is counted
+/// as something the protocol rules out, and no other rule breaks.
+fn frames_of_the_view_that_cannot_be_raised(seed: u64, replicas: u16) {
+    let n = replicas as usize;
+    let (mut world, p, views) = calm_with_views(seed, replicas);
+    let about = world.config().replica(0);
+    for round in 0..2 + seed % 3 {
+        for to in 0..n {
+            for from in (0..n).filter(|&from| from != to) {
+                for body in frames_about_views(round) {
+                    let message = Message {
+                        cluster_id: about.cluster_id,
+                        partition: about.partition,
+                        from: from as u16,
+                        view: u64::MAX,
+                        body,
+                    };
+                    world.hand(to, &message);
+                    assert_eq!(
+                        world.replica(to).map(|r| r.view()),
+                        views[to],
+                        "seed {seed}: replica {to} took a view from {message:?}\n{}",
+                        world.tail(40)
+                    );
+                }
+            }
+        }
+        for _ in 0..30 {
+            world.advance(MS);
+        }
+        assert_eq!(
+            world.primary(),
+            Some(p),
+            "seed {seed}: the group lost its primary\n{}",
+            world.tail(40)
+        );
+        commit_writes(&mut world, p, 1);
+    }
+    world.crash_all();
+    for (i, old) in views.iter().enumerate() {
+        let found = world.replica(i).map(|r| r.view());
+        assert!(
+            found.zip(*old).is_some_and(|(v, old)| v <= old + 1),
+            "seed {seed}: replica {i} was in view {old:?} and started in view {found:?}"
+        );
+    }
+    settle(&mut world);
+    match world.check() {
+        Ok(_) => panic!("seed {seed}: the frames refused were not counted"),
+        Err(failure) => assert!(
+            failure
+                .violations
+                .iter()
+                .all(|v| v.rule == ClusterRule::Anomaly),
+            "{failure}"
+        ),
+    }
+}
+
+#[test]
+fn a_cluster_refuses_every_frame_of_the_view_that_cannot_be_raised_and_writes_it_nowhere() {
+    each(soak_seeds(53_000_000, SEEDS_OF_THREE), |seed| {
+        frames_of_the_view_that_cannot_be_raised(seed, 3)
+    });
+    each(soak_seeds(55_000_000, SEEDS_OF_FIVE), |seed| {
+        frames_of_the_view_that_cannot_be_raised(seed, 5)
+    });
+}
+
+/// Every replica of a calm group is handed frames of later views that name
+/// a sender outside the group, or the replica itself. None moves, nothing
+/// is counted against a peer, and every rule holds.
+fn frames_from_outside_the_group(seed: u64, replicas: u16) {
+    let n = replicas as usize;
+    let (mut world, p, views) = calm_with_views(seed, replicas);
+    let about = world.config().replica(0);
+    for to in 0..n {
+        for from in [
+            replicas,
+            replicas + 1 + (seed % 9) as u16,
+            u16::MAX,
+            to as u16,
+        ] {
+            let later = views[to].unwrap_or(0) + 1 + seed % 3;
+            for body in frames_about_views(later) {
+                let message = Message {
+                    cluster_id: about.cluster_id,
+                    partition: about.partition,
+                    from,
+                    view: later,
+                    body,
+                };
+                world.hand(to, &message);
+                assert_eq!(
+                    world.replica(to).map(|r| r.view()),
+                    views[to],
+                    "seed {seed}: replica {to} took a view from {message:?}\n{}",
+                    world.tail(40)
+                );
+            }
+        }
+    }
+    for _ in 0..300 {
+        world.advance(MS);
+    }
+    assert_eq!(
+        world.primary(),
+        Some(p),
+        "seed {seed}: the group lost its primary\n{}",
+        world.tail(40)
+    );
+    for (i, old) in views.iter().enumerate() {
+        assert_eq!(
+            world.replica(i).map(|r| r.view()),
+            *old,
+            "seed {seed}: replica {i} changed its view"
+        );
+    }
+    commit_writes(&mut world, p, 2);
+    settle(&mut world);
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_cluster_takes_no_frame_that_changes_the_view_from_outside_its_members() {
+    each(soak_seeds(63_000_000, SEEDS_OF_THREE), |seed| {
+        frames_from_outside_the_group(seed, 3)
+    });
+    each(soak_seeds(65_000_000, SEEDS_OF_FIVE), |seed| {
+        frames_from_outside_the_group(seed, 5)
     });
 }
