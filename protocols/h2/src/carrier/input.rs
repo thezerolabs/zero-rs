@@ -549,6 +549,12 @@ impl<H: HttpHandler> H2Carrier<H> {
             return false;
         }
         let delta = i64::from(value) - i64::from(self.peer_window);
+        #[cfg(test)]
+        {
+            // The check that follows looks at every stream, unless it finds
+            // one whose window would overflow.
+            self.walked += self.streams.len() as u64;
+        }
         if self
             .streams
             .values()
@@ -564,6 +570,10 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.peer_window = value;
         let sent = self.data_sent;
         for (&id, stream) in self.streams.iter_mut() {
+            #[cfg(test)]
+            {
+                self.walked += 1;
+            }
             let shut = stream.send_window <= 0;
             stream.send_window += delta;
             if shut && stream.send_window > 0 {
@@ -698,5 +708,154 @@ impl<H: HttpHandler> H2Carrier<H> {
             stream.turn = Turn::Ready;
             self.ready.push_back(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zr_core::Nanos;
+    use zr_gateway::testing::{MemConn, Recorder};
+    use zr_gateway::{Carrier as _, Dispatch, Outbound, StreamId};
+    use zr_http::{HttpHandler, HttpOut, HttpRequest};
+
+    use crate::frame::{self, PREFACE, flag, kind, setting};
+    use crate::{H2Carrier, H2Config, hpack};
+
+    /// A handler that is never asked for anything: every request of the
+    /// test keeps its body back.
+    struct Waits;
+
+    impl HttpHandler for Waits {
+        fn body_limit(&self, _head: &HttpRequest) -> usize {
+            1 << 20
+        }
+
+        fn request(
+            &mut self,
+            _stream: u64,
+            _request: HttpRequest,
+            _gateway: &mut dyn Dispatch,
+            _out: &mut Vec<HttpOut>,
+        ) {
+        }
+
+        fn tunnel_data(
+            &mut self,
+            _stream: u64,
+            _data: &[u8],
+            _gateway: &mut dyn Dispatch,
+            _out: &mut Vec<HttpOut>,
+        ) {
+        }
+
+        fn stream_closed(&mut self, _stream: u64, _gateway: &mut dyn Dispatch) {}
+
+        fn outbound(
+            &mut self,
+            _outbound: Outbound,
+            _gateway: &mut dyn Dispatch,
+            _out: &mut Vec<HttpOut>,
+        ) {
+        }
+
+        fn tick(&mut self, _now: Nanos, _gateway: &mut dyn Dispatch, _out: &mut Vec<HttpOut>) {}
+
+        fn next_timeout(&self) -> Option<Nanos> {
+            None
+        }
+    }
+
+    /// The time of the test, which stands still.
+    const NOW: Nanos = 1_000_000_000;
+
+    /// As many SETTINGS_INITIAL_WINDOW_SIZE as one frame can hold.
+    const ENTRIES: u32 = 2_730;
+
+    /// Gives the carrier `bytes` from the client and lets it work.
+    fn feed<H: HttpHandler>(
+        carrier: &mut H2Carrier<H>,
+        client: &mut MemConn,
+        server: &mut MemConn,
+        gateway: &mut Recorder,
+        bytes: &[u8],
+    ) {
+        client.write_all(StreamId::SINGLE, bytes);
+        for _ in 0..8 {
+            carrier.drive(server, gateway, NOW);
+        }
+    }
+
+    /// A SETTINGS frame of `ENTRIES` window sizes, made by `value` from the
+    /// place of each.
+    fn window_sizes(value: impl Fn(u32) -> u32) -> Vec<u8> {
+        let values: Vec<(u16, u32)> = (0..ENTRIES)
+            .map(|n| (setting::INITIAL_WINDOW_SIZE, value(n)))
+            .collect();
+        let mut bytes = Vec::new();
+        frame::put_settings(&mut bytes, &values);
+        assert_eq!(bytes.len(), 9 + 6 * ENTRIES as usize);
+        bytes
+    }
+
+    #[test]
+    fn a_settings_frame_walks_the_streams_once_at_most_and_not_at_all_for_the_value_in_force() {
+        let (mut client, mut server) = MemConn::pair_single();
+        let mut gateway = Recorder::new();
+        let mut carrier = H2Carrier::new(Waits, H2Config::default());
+
+        // The start of a connection, and as many streams as may be open at
+        // once: 128 requests whose bodies are still to come.
+        let mut bytes = PREFACE.to_vec();
+        frame::put_settings(&mut bytes, &[]);
+        let mut encoder = hpack::Encoder::new();
+        for n in 0..128u32 {
+            let mut block = Vec::new();
+            encoder.encode(
+                [
+                    (&b":method"[..], &b"POST"[..]),
+                    (&b":scheme"[..], &b"https"[..]),
+                    (&b":authority"[..], &b"example.com"[..]),
+                    (&b":path"[..], &b"/"[..]),
+                ],
+                &mut block,
+            );
+            bytes.extend_from_slice(&(block.len() as u32).to_be_bytes()[1..]);
+            bytes.push(kind::HEADERS);
+            bytes.push(flag::END_HEADERS);
+            bytes.extend_from_slice(&(1 + 2 * n).to_be_bytes());
+            bytes.extend_from_slice(&block);
+        }
+        feed(&mut carrier, &mut client, &mut server, &mut gateway, &bytes);
+        assert_eq!(carrier.streams.len(), 128);
+        assert_eq!(carrier.walked, 0);
+
+        // One frame full of window sizes, each different from the one before
+        // it and from the one in force. The last of them is 80,000.
+        let frame = window_sizes(|n| 70_000 + n % 2 * 10_000);
+        feed(&mut carrier, &mut client, &mut server, &mut gateway, &frame);
+        assert_eq!(carrier.peer_window, 80_000);
+        assert!(
+            carrier
+                .streams
+                .values()
+                .all(|stream| stream.send_window == 80_000)
+        );
+        assert!(
+            carrier.walked <= 128,
+            "{} visits of a stream for one SETTINGS frame with 128 streams open",
+            carrier.walked
+        );
+
+        // A frame that says what is in force already, as many times over.
+        let before = carrier.walked;
+        let frame = window_sizes(|_| 80_000);
+        feed(&mut carrier, &mut client, &mut server, &mut gateway, &frame);
+        assert_eq!(carrier.peer_window, 80_000);
+        assert_eq!(
+            carrier.walked - before,
+            0,
+            "visits of a stream for a SETTINGS frame that changes nothing"
+        );
+        assert_eq!(carrier.streams.len(), 128);
     }
 }

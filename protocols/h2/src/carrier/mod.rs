@@ -386,6 +386,10 @@ pub struct H2Carrier<H: HttpHandler> {
     /// Stream resets counted since `resets_since`.
     resets: u32,
     resets_since: Nanos,
+    /// How many times a stream has been visited by a walk that a SETTINGS
+    /// frame set off, for the test that counts them.
+    #[cfg(test)]
+    walked: u64,
     /// Frames with nothing in them since the last one with something.
     empty_frames: u32,
     /// When the preface and the first SETTINGS must have arrived.
@@ -464,6 +468,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             settings_acked: false,
             resets: 0,
             resets_since: 0,
+            #[cfg(test)]
+            walked: 0,
             empty_frames: 0,
             handshake_deadline: None,
             idle_deadline: None,

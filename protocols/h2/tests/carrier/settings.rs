@@ -3,9 +3,9 @@
 use zero_rs_h2::H2Config;
 use zr_http::{HttpOut, HttpResponse};
 
-use crate::script::Script;
-use crate::session::Session;
-use crate::wire::{self, Event, flag, kind, setting};
+use crate::script::{Answer, Script};
+use crate::session::{SECOND, Session};
+use crate::wire::{self, Event, code, flag, kind, setting};
 
 #[test]
 fn every_settings_frame_is_acknowledged_in_its_place() {
@@ -148,4 +148,59 @@ fn a_larger_frame_size_from_the_client_is_not_taken_up() {
     assert_eq!(got.data_frames, [16_384, 16_384, 16_384, 10_848]);
     assert_eq!(got.head_frames, [3]);
     assert!(s.wire.kinds.iter().all(|frame| frame.3 <= 16_384));
+}
+
+#[test]
+fn a_flood_of_settings_frames_closes_the_connection() {
+    let config = H2Config {
+        max_resets: 10,
+        ..H2Config::default()
+    };
+    // The two SETTINGS frames that the start of a connection asks of a
+    // client are behind it: its own, and its acknowledgement of the
+    // server's. Ten more are taken and answered.
+    let mut s = Session::open(config.clone());
+    for _ in 0..10 {
+        s.settings(&[(setting::ENABLE_PUSH, 0)]);
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    s.expect_alive();
+    // One more in the same half minute is one too many, as it is for
+    // resets.
+    s.send(&wire::settings(&[(setting::ENABLE_PUSH, 0)]));
+    let (last, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(last, 0);
+    assert_eq!(why, "too many SETTINGS frames");
+
+    // An acknowledgement that answers nothing is a SETTINGS frame like any
+    // other, and the count starts again when its time is up.
+    let mut s = Session::open(config.clone());
+    for _ in 0..6 {
+        s.settings(&[]);
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    for _ in 0..4 {
+        s.send(&wire::settings_ack());
+    }
+    assert!(s.events.is_empty());
+    s.expect_alive();
+    s.advance(30 * SECOND);
+    for _ in 0..10 {
+        s.send(&wire::settings_ack());
+    }
+    s.expect_alive();
+    s.send(&wire::settings_ack());
+    let (_, why) = s.expect_goaway(code::ENHANCE_YOUR_CALM);
+    assert_eq!(why, "too many SETTINGS frames");
+
+    // The count is the SETTINGS frames' own. Resets are counted apart, so
+    // as many of each as are allowed are taken together.
+    let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
+    for n in 0..10 {
+        s.get(1 + 2 * n, "/");
+        s.send(&wire::rst_stream(1 + 2 * n, code::CANCEL));
+        s.settings(&[]);
+        assert_eq!(s.next(), Event::SettingsAck);
+    }
+    s.expect_alive();
 }

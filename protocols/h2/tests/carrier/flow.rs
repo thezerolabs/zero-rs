@@ -352,6 +352,75 @@ fn settings_may_not_push_a_stream_window_beyond_the_largest_there_is() {
 }
 
 #[test]
+fn a_window_size_that_overflows_a_stream_window_is_an_error_whatever_else_its_frame_holds() {
+    // The window of stream 1 is made the largest there is, so one byte more
+    // for every stream takes it past. A value later in the same frame that
+    // would not does not undo that, and neither does one before it.
+    let over = (setting::INITIAL_WINDOW_SIZE, 65_536);
+    let fine = (setting::INITIAL_WINDOW_SIZE, 100);
+    for values in [
+        &[over, fine][..],
+        &[fine, over][..],
+        &[fine, over, fine][..],
+    ] {
+        let mut s = Session::open_held();
+        s.get(1, "/");
+        s.send(&wire::window_update(1, 0x7fff_ffff - 65_535));
+        s.send(&wire::settings(values));
+        let (last, why) = s.expect_goaway(code::FLOW_CONTROL_ERROR);
+        assert_eq!(last, 1);
+        assert_eq!(
+            why,
+            "SETTINGS_INITIAL_WINDOW_SIZE overflows a stream window"
+        );
+        assert_eq!(s.script().closed, [1]);
+    }
+
+    // What is wrong first in a frame is what is answered.
+    let push = (setting::ENABLE_PUSH, 2);
+    for (values, want) in [
+        (&[over, push][..], code::FLOW_CONTROL_ERROR),
+        (&[push, over][..], code::PROTOCOL_ERROR),
+    ] {
+        let mut s = Session::open_held();
+        s.get(1, "/");
+        s.send(&wire::window_update(1, 0x7fff_ffff - 65_535));
+        s.send(&wire::settings(values));
+        s.expect_goaway(want);
+    }
+}
+
+#[test]
+fn the_last_window_size_of_a_settings_frame_is_the_one_in_force() {
+    let whole = |stream| HttpOut::Response {
+        stream,
+        response: HttpResponse::new(200).body(Bytes::from(vec![b'x'; 100])),
+    };
+    let settings = [(setting::INITIAL_WINDOW_SIZE, 0)];
+    let mut s = Session::open_with(H2Config::default(), Script::new(Answer::Hold), &settings);
+    s.get(1, "/");
+    s.reply(vec![whole(1)]);
+    let head = s.exchange(1);
+    assert_eq!(head.status(), 200);
+    assert!(head.body.is_empty());
+
+    // Room for five bytes, for none, and for three: three it is.
+    s.settings(&[
+        (setting::INITIAL_WINDOW_SIZE, 5),
+        (setting::INITIAL_WINDOW_SIZE, 0),
+        (setting::INITIAL_WINDOW_SIZE, 3),
+    ]);
+    assert_eq!(s.next(), Event::SettingsAck);
+    assert_eq!(s.exchange(1).body.len(), 3);
+
+    // A stream that is opened after it starts with the same.
+    s.get(3, "/");
+    s.reply(vec![whole(3)]);
+    assert_eq!(s.exchange(3).body.len(), 3);
+    s.expect_alive();
+}
+
+#[test]
 fn a_window_update_has_four_bytes_and_a_stream_that_exists() {
     for (bytes, code) in [
         (
