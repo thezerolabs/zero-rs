@@ -141,7 +141,16 @@ impl<T> Sender<T> {
         self.queue.mask + 1
     }
 
-    /// Roughly how many values are waiting.
+    /// Roughly how many values are waiting, for statistics only.
+    ///
+    /// It reads the producers' position and then the receiver's, each with no
+    /// ordering against the other, so while other threads push or pop it can
+    /// report any number from 0 to the capacity: the receiver's position may
+    /// be newer than the producers' one that was read, and then a queue that
+    /// is empty, or nearly so, is reported as full. It is exact only when no
+    /// other thread pushes or pops during the call. Do not use it to decide
+    /// whether a push will succeed or a pop will find a value: `push` and
+    /// `pop` say that themselves.
     pub fn len(&self) -> usize {
         let tail = self.queue.tail.load(Ordering::Relaxed) & !CLOSED;
         let head = self.queue.head.load(Ordering::Relaxed);
@@ -226,6 +235,31 @@ impl<T> Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    // No test on one thread can show that `len` is off while other threads
+    // work, because it is only off when a pop lands between its two loads.
+    // This one stands in: it pins that `len` is exact when nothing else runs.
+    #[test]
+    fn len_is_exact_when_no_other_thread_is_at_work() {
+        let (tx, mut rx) = channel::<u32>(4);
+        assert_eq!(tx.len(), 0);
+        for i in 0..4 {
+            tx.push(i).unwrap();
+            assert_eq!(tx.len(), i as usize + 1);
+        }
+        assert_eq!(tx.push(9), Err(9));
+        assert_eq!(tx.len(), 4, "a refused push adds nothing");
+        for i in 0..4 {
+            assert_eq!(rx.pop(), Some(i));
+            assert_eq!(tx.len(), 3 - i as usize);
+        }
+        for i in 0..10 {
+            tx.push(i).unwrap();
+            assert_eq!(tx.len(), 1);
+            assert_eq!(rx.pop(), Some(i));
+            assert_eq!(tx.len(), 0);
+        }
+    }
 
     #[test]
     fn fills_and_drains_in_order() {
