@@ -75,7 +75,10 @@ impl<A: App> PartShared<A> {
             queued: self.tx.len(),
             queue_capacity: self.tx.capacity(),
             queue_refused: self.queue_refused.load(Ordering::Relaxed),
-            group: self.group.get().map(|inbox| Box::new(inbox.stats())),
+            group: self.group.get().map(|inbox| {
+                let sleeps = self.sleeps.parked.load(Ordering::Relaxed);
+                Box::new(inbox.stats(sleeps))
+            }),
         }
     }
 
@@ -103,6 +106,21 @@ impl<A: App> PartShared<A> {
         // that at least one of the two sees the other.
         fence(Ordering::SeqCst);
         self.wake_if_sleeping();
+    }
+
+    /// [`wake`](Self::wake) for a caller that counts its wake-ups: calls
+    /// `found` first if the thread says that it sleeps where an unpark
+    /// wakes it, and returns whether it did. The thread says so before it
+    /// looks whether anything waits for it, so some that are found asleep
+    /// never slept. The waking itself is `wake`'s.
+    pub(crate) fn wake_noting(&self, found: impl FnOnce()) -> bool {
+        fence(Ordering::SeqCst);
+        let asleep = self.sleeping.load(Ordering::Relaxed) == PARKED;
+        if asleep {
+            found();
+        }
+        self.wake_if_sleeping();
+        asleep
     }
 
     /// Wakes the partition if it says it sleeps. Only for a sender that has

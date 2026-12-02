@@ -7,15 +7,19 @@
 //! is, and whether or not the partition is still running.
 //!
 //! A partition that is a replica of a group also counts the work of its
-//! disk thread ([`GroupStats`]). Each of those counters is written by one
-//! thread only, which adds to it with a load and a store, and is read from
-//! where it is counted: nothing is locked and nothing is copied to publish
-//! it (DX22002).
+//! disk thread, and what its threads hand each other ([`GroupStats`]).
+//! Each of those counters is written by one thread only, which adds to it
+//! with a load and a store, and is read from where it is counted: nothing
+//! is locked and nothing is copied to publish it (DX22002). The two that
+//! several threads may write at once are written only by a thread that has
+//! just found another asleep and is about to wake it.
 
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
+use zr_base::CachePadded;
 use zr_core::Lsn;
 use zr_engine::EngineStats;
 
@@ -553,12 +557,16 @@ impl AtomicDiskStats {
 pub struct GroupStats {
     /// The work of the replica's disk thread.
     pub disk: DiskStats,
+    /// What the replica's threads handed each other, and the wake-ups that
+    /// took.
+    pub hand: HandOffs,
 }
 
 impl GroupStats {
     /// Adds what another replica counted.
     pub fn add(&mut self, other: &GroupStats) {
         self.disk.add(&other.disk);
+        self.hand.add(&other.hand);
     }
 
     /// What was counted since `earlier`, an earlier reading of the same
@@ -566,25 +574,232 @@ impl GroupStats {
     pub fn since(&self, earlier: &GroupStats) -> GroupStats {
         GroupStats {
             disk: self.disk.since(&earlier.disk),
+            hand: self.hand.since(&earlier.hand),
         }
     }
 }
 
-/// [`GroupStats`] as they are counted.
+/// What the threads of a replica handed each other, and the wake-ups that
+/// took: the partition's thread, its disk thread, and the threads of the
+/// links that send to its peers and read from them (DX22013).
+///
+/// A hand-off wakes the thread it is for: each message delivered and each
+/// report handed back is one wake-up of the partition's thread, and each
+/// operation given is one of the disk thread. Most find their thread
+/// awake. Those that found it asleep are counted beside them, where that
+/// can be told (DX22015): the partition's thread says that it sleeps
+/// before it looks once more at what waits for it, so a few that find it
+/// asleep find a thread that never slept, and there can be more of them
+/// than [`sleeps`](Self::sleeps).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandOffs {
+    /// Rounds the replica committed as the primary of its partition: the
+    /// times its commit point moved while it was. One move can cover
+    /// several batches (DX22014).
+    pub rounds: u64,
+    /// Messages for peers that the partition handed to its links, for a
+    /// sender thread to write.
+    pub sent: u64,
+    /// Messages for peers that the links did not take, as when a queue to
+    /// a peer is full.
+    pub unsent: u64,
+    /// Messages from peers that a reader thread delivered and the
+    /// partition has taken.
+    pub delivered: u64,
+    /// Messages from peers dropped because the partition's inbox was full.
+    pub undelivered: u64,
+    /// The messages delivered that found the partition's thread asleep,
+    /// and woke it.
+    pub woken_by_readers: u64,
+    /// Operations the partition gave its disk thread.
+    pub disk_given: u64,
+    /// The operations given that found the disk thread waiting for one.
+    pub disk_woken: u64,
+    /// Reports of the disk thread that the partition has taken.
+    pub disk_done: u64,
+    /// The reports handed back that found the partition's thread asleep,
+    /// and woke it.
+    pub woken_by_disk: u64,
+    /// The times the partition's thread went to sleep, whoever woke it:
+    /// a reader thread, its disk thread, a caller, its follower or a timer.
+    pub sleeps: u64,
+    /// How long an operation waited for the disk thread to take it.
+    pub disk_queue: Times,
+    /// The same, for the operations that found the disk thread waiting:
+    /// how long it took to wake.
+    pub disk_wake: Times,
+    /// How long a report of the disk thread waited for the partition's
+    /// thread to take it.
+    pub done_wait: Times,
+    /// How long the partition's thread took to run again once a reader
+    /// thread or its disk thread had found it asleep.
+    pub wake: Times,
+}
+
+impl HandOffs {
+    fn add(&mut self, other: &HandOffs) {
+        self.rounds += other.rounds;
+        self.sent += other.sent;
+        self.unsent += other.unsent;
+        self.delivered += other.delivered;
+        self.undelivered += other.undelivered;
+        self.woken_by_readers += other.woken_by_readers;
+        self.disk_given += other.disk_given;
+        self.disk_woken += other.disk_woken;
+        self.disk_done += other.disk_done;
+        self.woken_by_disk += other.woken_by_disk;
+        self.sleeps += other.sleeps;
+        self.disk_queue.add(&other.disk_queue);
+        self.disk_wake.add(&other.disk_wake);
+        self.done_wait.add(&other.done_wait);
+        self.wake.add(&other.wake);
+    }
+
+    fn since(&self, earlier: &HandOffs) -> HandOffs {
+        let less = |now: u64, then: u64| now.saturating_sub(then);
+        HandOffs {
+            rounds: less(self.rounds, earlier.rounds),
+            sent: less(self.sent, earlier.sent),
+            unsent: less(self.unsent, earlier.unsent),
+            delivered: less(self.delivered, earlier.delivered),
+            undelivered: less(self.undelivered, earlier.undelivered),
+            woken_by_readers: less(self.woken_by_readers, earlier.woken_by_readers),
+            disk_given: less(self.disk_given, earlier.disk_given),
+            disk_woken: less(self.disk_woken, earlier.disk_woken),
+            disk_done: less(self.disk_done, earlier.disk_done),
+            woken_by_disk: less(self.woken_by_disk, earlier.woken_by_disk),
+            sleeps: less(self.sleeps, earlier.sleeps),
+            disk_queue: self.disk_queue.since(&earlier.disk_queue),
+            disk_wake: self.disk_wake.since(&earlier.disk_wake),
+            done_wait: self.done_wait.since(&earlier.done_wait),
+            wake: self.wake.since(&earlier.wake),
+        }
+    }
+}
+
+/// What the partition's thread counts of its hand-offs. Only it writes
+/// them.
+#[derive(Default)]
+pub(crate) struct PartCounts {
+    pub(crate) rounds: AtomicU64,
+    pub(crate) sent: AtomicU64,
+    pub(crate) unsent: AtomicU64,
+    /// As the inbox counted them when the partition last took from it.
+    pub(crate) delivered: AtomicU64,
+    pub(crate) undelivered: AtomicU64,
+    pub(crate) disk_given: AtomicU64,
+    pub(crate) disk_woken: AtomicU64,
+    pub(crate) disk_done: AtomicU64,
+    pub(crate) done_wait: AtomicTimes,
+    pub(crate) wake: AtomicTimes,
+}
+
+/// What the disk thread counts beside the calls of its store. Only it
+/// writes them.
+#[derive(Default)]
+pub(crate) struct DiskSide {
+    /// Reports that found the partition's thread asleep.
+    pub(crate) woke: AtomicU64,
+    pub(crate) queue: AtomicTimes,
+    pub(crate) wake: AtomicTimes,
+}
+
+/// What whoever wakes the partition's thread writes once it has found the
+/// thread asleep, which several threads may at once.
+#[derive(Default)]
+pub(crate) struct Wakers {
+    /// Messages delivered that found the partition's thread asleep.
+    pub(crate) readers_woke: AtomicU64,
+    /// When the first of them found it asleep, in nanoseconds since the
+    /// counters were made; 0 once the partition's thread has read it.
+    woken_at: AtomicU64,
+}
+
+/// [`GroupStats`] as they are counted. The counters of each thread keep
+/// off the lines of the others'.
 pub(crate) struct AtomicGroupStats {
     /// Shared with the directories the store was given, which count into
     /// it.
     pub(crate) disk: Arc<AtomicDiskStats>,
+    pub(crate) part: CachePadded<PartCounts>,
+    pub(crate) disk_side: CachePadded<DiskSide>,
+    pub(crate) wakers: CachePadded<Wakers>,
+    /// What the times of the wake-ups are counted from.
+    epoch: Instant,
 }
 
 impl AtomicGroupStats {
     pub(crate) fn new(disk: Arc<AtomicDiskStats>) -> AtomicGroupStats {
-        AtomicGroupStats { disk }
+        AtomicGroupStats {
+            disk,
+            part: CachePadded::default(),
+            disk_side: CachePadded::default(),
+            wakers: CachePadded::default(),
+            epoch: Instant::now(),
+        }
     }
 
-    pub(crate) fn load(&self) -> GroupStats {
+    /// Nanoseconds since the counters were made, never 0.
+    fn now(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    /// The partition's thread is about to say that it sleeps: whoever
+    /// finds it asleep from here on notes when.
+    pub(crate) fn before_sleep(&self) {
+        self.wakers.woken_at.store(0, Ordering::Relaxed);
+    }
+
+    /// A reader thread or the disk thread found the partition's thread
+    /// asleep and is about to wake it. The first to say so is kept. The
+    /// clock is read here, for a thread that is woken, and nowhere else on
+    /// the way of a message or a report.
+    pub(crate) fn found_asleep(&self) {
+        let relaxed = Ordering::Relaxed;
+        if self.wakers.woken_at.load(relaxed) == 0 {
+            let now = self.now();
+            let _ = self
+                .wakers
+                .woken_at
+                .compare_exchange(0, now, relaxed, relaxed);
+        }
+    }
+
+    /// The partition's thread runs again after a sleep: if a reader thread
+    /// or the disk thread woke it, how long that took is kept.
+    pub(crate) fn after_sleep(&self) {
+        let at = self.wakers.woken_at.swap(0, Ordering::Relaxed);
+        if at != 0 {
+            self.part.wake.record(self.now().saturating_sub(at));
+        }
+    }
+
+    /// The counters as they are, with `sleeps`, which the partition keeps
+    /// with its other sleeps.
+    pub(crate) fn load(&self, sleeps: u64) -> GroupStats {
+        let relaxed = Ordering::Relaxed;
+        let part = &self.part;
         GroupStats {
             disk: self.disk.load(),
+            hand: HandOffs {
+                rounds: part.rounds.load(relaxed),
+                sent: part.sent.load(relaxed),
+                unsent: part.unsent.load(relaxed),
+                delivered: part.delivered.load(relaxed),
+                undelivered: part.undelivered.load(relaxed),
+                woken_by_readers: self.wakers.readers_woke.load(relaxed),
+                disk_given: part.disk_given.load(relaxed),
+                disk_woken: part.disk_woken.load(relaxed),
+                disk_done: part.disk_done.load(relaxed),
+                woken_by_disk: self.disk_side.woke.load(relaxed),
+                sleeps,
+                disk_queue: self.disk_side.queue.load(),
+                disk_wake: self.disk_side.wake.load(),
+                done_wait: part.done_wait.load(),
+                wake: part.wake.load(),
+            },
         }
     }
 }
@@ -904,9 +1119,13 @@ mod tests {
         b.call(DiskCall::Write, 1_000);
         b.call(DiskCall::DirSync, 2_000);
         b.end(3_000);
-        let before = GroupStats { disk: a.load() };
+        let of = |disk: DiskStats| GroupStats {
+            disk,
+            hand: HandOffs::default(),
+        };
+        let before = of(a.load());
         let mut sum = before.clone();
-        sum.add(&GroupStats { disk: b.load() });
+        sum.add(&of(b.load()));
         assert_eq!(sum.disk.appends, 2);
         assert_eq!(sum.disk.append.nanos(), 3_300);
         assert_eq!(
@@ -928,5 +1147,79 @@ mod tests {
                 (DiskCall::DirSync, 1, 1, 2_000),
             ]
         );
+    }
+
+    #[test]
+    fn the_hand_offs_each_thread_counted_read_back_add_up_and_come_off() {
+        let counts = AtomicGroupStats::new(Arc::new(AtomicDiskStats::default()));
+        assert_eq!(counts.load(0), GroupStats::default());
+        // The partition's thread.
+        bump(&counts.part.rounds, 1);
+        bump(&counts.part.sent, 2);
+        bump(&counts.part.unsent, 3);
+        counts.part.delivered.store(4, Ordering::Relaxed);
+        counts.part.undelivered.store(5, Ordering::Relaxed);
+        bump(&counts.part.disk_given, 6);
+        bump(&counts.part.disk_woken, 7);
+        bump(&counts.part.disk_done, 8);
+        counts.part.done_wait.record(1_000);
+        // The disk thread.
+        bump(&counts.disk_side.woke, 9);
+        counts.disk_side.queue.record(2_000);
+        counts.disk_side.wake.record(3_000);
+        // A reader thread.
+        counts.wakers.readers_woke.fetch_add(10, Ordering::Relaxed);
+
+        let one = counts.load(11);
+        let hand = &one.hand;
+        assert_eq!((hand.rounds, hand.sent, hand.unsent), (1, 2, 3));
+        assert_eq!((hand.delivered, hand.undelivered), (4, 5));
+        assert_eq!(
+            (hand.disk_given, hand.disk_woken, hand.disk_done),
+            (6, 7, 8)
+        );
+        assert_eq!((hand.woken_by_disk, hand.woken_by_readers), (9, 10));
+        assert_eq!(hand.sleeps, 11);
+        assert_eq!(hand.done_wait.nanos(), 1_000);
+        assert_eq!(hand.disk_queue.nanos(), 2_000);
+        assert_eq!(hand.disk_wake.nanos(), 3_000);
+        assert_eq!(hand.wake.count(), 0);
+
+        let mut two = one.clone();
+        two.add(&one);
+        assert_eq!((two.hand.rounds, two.hand.sleeps), (2, 22));
+        assert_eq!(two.hand.disk_queue.count(), 2);
+        assert_eq!(two.since(&one), one);
+        assert_eq!(two.since(&two), GroupStats::default());
+    }
+
+    #[test]
+    fn a_wake_up_is_timed_from_the_first_that_found_the_thread_asleep_and_only_once() {
+        let counts = AtomicGroupStats::new(Arc::new(AtomicDiskStats::default()));
+        // A sleep nobody of these cut short is not timed.
+        counts.before_sleep();
+        counts.after_sleep();
+        assert_eq!(counts.load(0).hand.wake.count(), 0);
+
+        counts.before_sleep();
+        counts.found_asleep();
+        let first = counts.wakers.woken_at.load(Ordering::Relaxed);
+        assert!(first > 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // A second that finds it asleep leaves the first's time.
+        counts.found_asleep();
+        assert_eq!(counts.wakers.woken_at.load(Ordering::Relaxed), first);
+        counts.after_sleep();
+        let woken = counts.load(0).hand.wake;
+        assert_eq!(woken.count(), 1);
+        assert!(woken.nanos() >= 2_000_000, "{woken:?}");
+        // Read once: the next sleep starts with none.
+        counts.after_sleep();
+        assert_eq!(counts.load(0).hand.wake.count(), 1);
+        // What a late waker leaves is cleared before the next sleep.
+        counts.found_asleep();
+        counts.before_sleep();
+        counts.after_sleep();
+        assert_eq!(counts.load(0).hand.wake.count(), 1);
     }
 }

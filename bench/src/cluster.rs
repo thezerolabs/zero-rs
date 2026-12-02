@@ -5,8 +5,11 @@
 //! it starts and after it ends, outside the time it measures, and the
 //! group keeps the difference: the lines of [`LocalGroup::breakdown`],
 //! which [`LocalGroup::shutdown`] prints at the end of a run (DX22009).
+//! They say what an appended batch took of its replica's disk, and what the
+//! replicas' threads handed each other for each round (DX22019).
 //! The counters are read while the replicas' threads go on, so an append
-//! under way when a loop starts or ends is counted partly with each side.
+//! or a round under way when a loop starts or ends is counted partly with
+//! each side.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -266,13 +269,17 @@ impl LocalGroup {
 
     /// What the replicas' own work cost during each [`group_loop`] run
     /// against the group so far, as lines to print: for each loop, what an
-    /// appended batch took of its replica's disk, and how long each step of
-    /// an append took. Nothing for a group that no loop ran against.
+    /// appended batch took of its replica's disk and how long each step of
+    /// an append took, then what the replicas' threads handed each other
+    /// for each round and the wake-ups that took. Nothing for a group that
+    /// no loop ran against.
     pub fn breakdown(&self) -> Vec<String> {
         let loops = lock(&self.loops);
         let lines = loops.iter().enumerate().flat_map(|(at, looped)| {
             let name = format!("loop {} ({})", at + 1, looped.name);
-            counted_lines(&name, &looped.counted, looped.journal)
+            let mut lines = counted_lines(&name, &looped.counted, looped.journal);
+            lines.extend(handed_lines(&name, &looped.counted));
+            lines
         });
         lines.collect()
     }
@@ -304,14 +311,6 @@ fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> 
     let calls = &disk.append_calls;
     let appends = disk.appends.max(1) as f64;
     let each = |n: u64| n as f64 / appends;
-    let timed = |what: &str, mean: f64, p50: u64, p99: u64, count: u64| {
-        format!(
-            "  {what} µs: mean {:.1}  p50 {:.1}  p99 {:.1}  samples {count}",
-            mean / 1000.0,
-            micros(p50),
-            micros(p99),
-        )
-    };
     // What today's store never does is said only once a store does it.
     let mut beside = format!(
         "{:.2} writes, {:.2} waits for the device",
@@ -390,6 +389,84 @@ fn counted_lines(name: &str, counted: &PartitionStats, journal: Option<u64>) -> 
             "  the journals under the nodes' directories committed {commits} transactions, \
              {:.2} for each batch appended",
             each(commits)
+        ));
+    }
+    lines
+}
+
+/// One line of times, in µs: `mean` and the two quantiles are in
+/// nanoseconds.
+fn timed(what: &str, mean: f64, p50: u64, p99: u64, count: u64) -> String {
+    format!(
+        "  {what} µs: mean {:.1}  p50 {:.1}  p99 {:.1}  samples {count}",
+        mean / 1000.0,
+        micros(p50),
+        micros(p99),
+    )
+}
+
+/// The lines that say what the threads of the replicas handed each other
+/// during one loop, and the wake-ups that took, for each round: a round is
+/// one move of a primary's commit point, which under load can cover several
+/// batches (DX22014). The sum over the replicas is in `counted.group`.
+fn handed_lines(name: &str, counted: &PartitionStats) -> Vec<String> {
+    let Some(group) = counted.group.as_deref() else {
+        return Vec::new();
+    };
+    let hand = &group.hand;
+    let rounds = hand.rounds.max(1) as f64;
+    let each = |n: u64| n as f64 / rounds;
+    let mut lines = vec![format!(
+        "replicas' hand-offs in {name}: {} rounds committed (moves of a primary's commit point); \
+         for each, on the {REPLICAS} nodes together, {:.2} messages handed to sender threads, \
+         {:.2} delivered by reader threads, {:.2} operations given to disk threads, {:.2} reports \
+         handed back by them",
+        hand.rounds,
+        each(hand.sent),
+        each(hand.delivered),
+        each(hand.disk_given),
+        each(hand.disk_done),
+    )];
+    // Each message delivered and each report handed back is one wake-up of
+    // a partition's thread, and each operation given is one of a disk
+    // thread; most find their thread awake.
+    lines.push(format!(
+        "  wake-ups of partition threads for each round: {:.2} by reader threads, {:.2} of them \
+         found the thread asleep; {:.2} by disk threads, {:.2} of them found it asleep; the \
+         threads went to sleep {:.2} times",
+        each(hand.delivered),
+        each(hand.woken_by_readers),
+        each(hand.disk_done),
+        each(hand.woken_by_disk),
+        each(hand.sleeps),
+    ));
+    lines.push(format!(
+        "  wake-ups of disk threads for each round: {:.2}, {:.2} of them found the thread waiting",
+        each(hand.disk_given),
+        each(hand.disk_woken),
+    ));
+    if hand.unsent > 0 || hand.undelivered > 0 {
+        lines.push(format!(
+            "  messages lost on the way: {} that the links did not take, {} that found the \
+             partition's inbox full",
+            hand.unsent, hand.undelivered
+        ));
+    }
+    for (what, times) in [
+        ("an operation waiting for its disk thread", &hand.disk_queue),
+        ("  those that found the thread waiting", &hand.disk_wake),
+        ("a report waiting for its partition thread", &hand.done_wait),
+        (
+            "a partition thread found asleep, until it ran again",
+            &hand.wake,
+        ),
+    ] {
+        lines.push(timed(
+            what,
+            times.mean(),
+            times.quantile(0.5),
+            times.quantile(0.99),
+            times.count(),
         ));
     }
     lines

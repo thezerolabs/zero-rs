@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use zero_rs_runtime::{
-    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PeerLinks, QueryMode,
-    ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
+    Call, DirStorage, GroupConfig, Inbound, LinkConfig, Outcome, PartitionStats, PeerLinks,
+    QueryMode, ReplicaConfig, Runtime, RuntimeConfig, RuntimeError, TcpLinks,
 };
 use zr_core::{
     App, ApplyCtx, CodecError, Committed, DecideCtx, IdemKey, Lsn, PartitionId, QueryCtx,
@@ -1145,4 +1145,197 @@ fn a_replica_that_stopped_with_its_log_nearly_full_lets_it_go_once_started_again
         let state = superblock(disk);
         assert!(state.base.0 > 28, "{state:?}");
     }
+}
+
+/// What a replica counted of its hand-offs that does not depend on which
+/// of its threads ran first: the rounds it committed as the primary, the
+/// messages it handed on and those its links did not take, the messages
+/// delivered to it and those dropped, the operations it gave its disk
+/// thread and the reports it took back, and the batches it appended.
+fn figures(counted: &PartitionStats) -> [u64; 8] {
+    let group = counted.group.as_deref().expect("a replica of a group");
+    let hand = &group.hand;
+    [
+        hand.rounds,
+        hand.sent,
+        hand.unsent,
+        hand.delivered,
+        hand.undelivered,
+        hand.disk_given,
+        hand.disk_done,
+        group.disk.appends,
+    ]
+}
+
+/// Waits until a group whose clock stands still is at rest, and returns
+/// what each node had counted by then: every report of a disk thread is
+/// taken, every partition thread has gone to sleep since the figures were
+/// read, and none of them has changed meanwhile. The links here hand a
+/// message over before `send` returns, so nothing is on a wire either.
+fn at_rest(nodes: &[Option<Runtime<Ledger>>]) -> Vec<PartitionStats> {
+    let read = || -> Vec<PartitionStats> {
+        let nodes = nodes.iter().flatten();
+        nodes
+            .map(|node| node.handle().stats_snapshot(0).expect("the partition"))
+            .collect()
+    };
+    let sleeps = |counted: &PartitionStats| counted.group.as_deref().map_or(0, |g| g.hand.sleeps);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "the group did not come to rest");
+        let before = read();
+        std::thread::sleep(Duration::from_millis(10));
+        let after = read();
+        let rested = before.iter().zip(&after).all(|(before, after)| {
+            let (was, is) = (figures(before), figures(after));
+            was == is && is[5] == is[6] && sleeps(after) > sleeps(before)
+        });
+        if rested {
+            return after;
+        }
+    }
+}
+
+/// Starts a new group of three whose clock stands still, lets it come to
+/// rest, has it commit `rounds` rounds one after another, and returns what
+/// each replica counted from rest to rest. No replica's tick falls due, so
+/// nothing is sent or written but for the rounds; and no replica writes
+/// its superblock for a commit point that moved, which each does every
+/// sixteenth time otherwise.
+fn rounds_counted(rounds: u64) -> Vec<PartitionStats> {
+    fn never(c: &mut ReplicaConfig) {
+        c.commit_every = u64::MAX;
+    }
+    let clock = SimClock::new(1_000_000_000);
+    let net = Net::new(3);
+    let nodes: Vec<Option<Runtime<Ledger>>> = (0..3u16)
+        .map(|me| {
+            let mut cfg = GroupConfig::new(7, me, 3);
+            cfg.new_group = true;
+            cfg.tune = never;
+            let runtime = Runtime::builder(Ledger)
+                .partitions(1)
+                .configure(|c| {
+                    // A thread with nothing to do goes to sleep at once,
+                    // and looks again soon.
+                    c.spin = 1;
+                    c.max_sleep = Duration::from_millis(2);
+                })
+                .clock(Arc::new(clock.clone()))
+                .storage(DirStorage::new(disk().dir("node")))
+                .group(cfg, net.links(me))
+                .start()
+                .unwrap();
+            Some(runtime)
+        })
+        .collect();
+    // The group forms and commits its first rounds, which are not counted.
+    for i in 1..=4u64 {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    let before = at_rest(&nodes);
+    for i in 5..5 + rounds {
+        assert_eq!(deposit(&nodes, "erin", u128::from(i), 1).1, i);
+    }
+    let after = at_rest(&nodes);
+    // At rest, nothing more is counted.
+    for (after, later) in after.iter().zip(&at_rest(&nodes)) {
+        assert_eq!(figures(after), figures(later));
+    }
+    assert_eq!(clock.now(), 0, "the clock never moved");
+    for node in nodes.into_iter().flatten() {
+        node.shutdown();
+    }
+    let since = after.iter().zip(&before).map(|(after, before)| {
+        let (after, before) = (after.group.as_deref(), before.group.as_deref());
+        let group = after.zip(before).map(|(a, b)| Box::new(a.since(b)));
+        PartitionStats {
+            group,
+            ..PartitionStats::default()
+        }
+    });
+    since.collect()
+}
+
+#[test]
+fn a_committed_round_of_a_group_of_three_counts_the_same_hand_offs_and_wake_ups_on_each_run() {
+    const ROUNDS: u64 = 25;
+    let mut runs = Vec::new();
+    for run in 0..2 {
+        let nodes = rounds_counted(ROUNDS);
+        let mut sum = PartitionStats::default();
+        let mut led = 0;
+        for node in &nodes {
+            let [
+                rounds,
+                sent,
+                unsent,
+                delivered,
+                undelivered,
+                given,
+                done,
+                appends,
+            ] = figures(node);
+            // Each replica appends the batch of a round, and asks nothing
+            // else of its disk.
+            assert_eq!((given, done, appends), (ROUNDS, ROUNDS, ROUNDS), "{node:?}");
+            assert_eq!((unsent, undelivered), (0, 0), "{node:?}");
+            if rounds > 0 {
+                // The primary hands on the batch for each backup, and each
+                // backup's answer is delivered to it.
+                assert_eq!((rounds, sent, delivered), (ROUNDS, 2 * ROUNDS, 2 * ROUNDS));
+                led += 1;
+            } else {
+                // A backup is delivered the batch, and hands on its answer.
+                assert_eq!((sent, delivered), (ROUNDS, ROUNDS), "{node:?}");
+            }
+            let counted = node.group.as_deref().expect("a replica of a group");
+            sum.group.get_or_insert_default().add(counted);
+        }
+        assert_eq!(led, 1, "one replica led every round");
+        // On the three nodes together a round is 4 messages handed on and
+        // 4 delivered, 3 operations given to disk threads and 3 reports
+        // handed back: 7 wake-ups of partition threads by those who
+        // deliver and by disk threads, and 3 of disk threads.
+        let all = [
+            ROUNDS,
+            4 * ROUNDS,
+            0,
+            4 * ROUNDS,
+            0,
+            3 * ROUNDS,
+            3 * ROUNDS,
+            3 * ROUNDS,
+        ];
+        assert_eq!(figures(&sum), all);
+        // How many of the wake-ups found their thread asleep depends on
+        // which thread ran first: they are bounded, not the same each run.
+        let hand = &sum.group.as_deref().expect("the sum").hand;
+        assert!(hand.woken_by_readers <= hand.delivered, "{hand:?}");
+        assert!(hand.woken_by_disk <= hand.disk_done, "{hand:?}");
+        assert!(hand.disk_woken <= hand.disk_given, "{hand:?}");
+        let asleep = hand.woken_by_readers + hand.woken_by_disk;
+        assert!(asleep > 0, "no thread was ever found asleep: {hand:?}");
+        // Every operation is timed on its way to the disk thread and every
+        // report on its way back; a sleep cut short is timed at most once.
+        assert_eq!(hand.disk_queue.count(), hand.disk_given);
+        assert_eq!(hand.disk_wake.count(), hand.disk_woken);
+        assert_eq!(hand.done_wait.count(), hand.disk_done);
+        assert!(hand.wake.count() <= asleep, "{hand:?}");
+        println!(
+            "run {run}: {ROUNDS} rounds; of {} wake-ups by those who deliver {} found the thread \
+             asleep, of {} by disk threads {}, of {} of disk threads {} found it waiting; {} \
+             sleeps of partition threads, {} of them timed from being found asleep",
+            hand.delivered,
+            hand.woken_by_readers,
+            hand.disk_done,
+            hand.woken_by_disk,
+            hand.disk_given,
+            hand.disk_woken,
+            hand.sleeps,
+            hand.wake.count(),
+        );
+        runs.push(figures(&sum));
+    }
+    assert_eq!(runs[0], runs[1], "the same on each run");
 }

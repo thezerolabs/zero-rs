@@ -1,6 +1,8 @@
 //! The cluster run says what its replicas' own work cost: for each loop,
 //! what an appended batch took of its replica's disk and how long each step
-//! of an append took, on lines added after those it printed before.
+//! of an append took, then what the replicas' threads handed each other
+//! for each round and the wake-ups that took, on lines added after those
+//! it printed before.
 
 use std::process::Command;
 use std::time::Duration;
@@ -65,6 +67,85 @@ fn check_loop(lines: &[String], name: &str) -> usize {
     at + 1
 }
 
+/// The times of the hand-offs, in the order they are printed, and whether
+/// each must have been taken at least once in a loop that committed
+/// anything: every operation waits for its disk thread and every report
+/// for its partition's thread, however briefly, but a loop may find no
+/// thread waiting or asleep.
+const HOPS: [(&str, bool); 4] = [
+    ("an operation waiting for its disk thread", true),
+    ("those that found the thread waiting", false),
+    ("a report waiting for its partition thread", true),
+    ("a partition thread found asleep, until it ran again", false),
+];
+
+/// Checks the lines of one loop's hand-offs, the first of `lines`: what
+/// the replicas' threads handed each other for each round, the wake-ups
+/// that took, and how long the hand-offs that are timed waited. Returns
+/// how many lines it read.
+fn check_handed(lines: &[String], name: &str) -> usize {
+    let text = lines.join("\n");
+    let head = format!("replicas' hand-offs in {name}");
+    assert!(lines[0].starts_with(&head), "{head}: {text}");
+    for figure in [
+        " rounds committed (moves of a primary's commit point); for each, on the 3 nodes together, ",
+        " messages handed to sender threads, ",
+        " delivered by reader threads, ",
+        " operations given to disk threads, ",
+        " reports handed back by them",
+    ] {
+        assert!(lines[0].contains(figure), "{figure}: {text}");
+    }
+    // The loop committed something: the figures are for each of its rounds.
+    let rounds = lines[0]
+        .split(": ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|n| n.parse::<u64>().ok());
+    assert!(rounds.is_some_and(|n| n > 0), "{text}");
+    let woken = lines[1].trim_start();
+    assert!(
+        woken.starts_with("wake-ups of partition threads for each round: "),
+        "{text}"
+    );
+    for figure in [
+        " by reader threads, ",
+        " by disk threads, ",
+        " of them found the thread asleep; ",
+        " of them found it asleep; ",
+        " the threads went to sleep ",
+    ] {
+        assert!(woken.contains(figure), "{figure}: {text}");
+    }
+    let woken = lines[2].trim_start();
+    assert!(
+        woken.starts_with("wake-ups of disk threads for each round: "),
+        "{text}"
+    );
+    assert!(
+        woken.ends_with(" of them found the thread waiting"),
+        "{text}"
+    );
+    let mut at = 3;
+    // Messages that were lost are told of only when there were any.
+    if lines[at]
+        .trim_start()
+        .starts_with("messages lost on the way: ")
+    {
+        at += 1;
+    }
+    for (hop, always) in HOPS {
+        let line = lines[at].trim_start();
+        let timed = format!("{hop} µs: mean ");
+        assert!(line.starts_with(&timed), "{timed}: {text}");
+        assert!(line.contains("  p50 ") && line.contains("  p99 "), "{text}");
+        let samples = line.rsplit(' ').next().and_then(|n| n.parse::<u64>().ok());
+        assert!(samples.is_some_and(|n| n > 0 || !always), "{hop}: {text}");
+        at += 1;
+    }
+    at
+}
+
 #[test]
 fn each_loop_against_a_group_adds_the_lines_of_its_replicas_disk_work() {
     let group = LocalGroup::start(1, &[]).expect("the group did not start");
@@ -75,8 +156,11 @@ fn each_loop_against_a_group_adds_the_lines_of_its_replicas_disk_work() {
     let report = group_loop(&group, 1, 1, &load, Duration::from_millis(200));
     assert!(report.ops > report.failed, "{report}");
     let one = group.breakdown();
-    let read = check_loop(&one, "loop 1 (1 threads x 1 on their way, ");
-    // In memory there is no journal to count, so that is all.
+    let name = "loop 1 (1 threads x 1 on their way, ";
+    let disk = check_loop(&one, name);
+    // In memory there is no journal to count, so the hand-offs follow, and
+    // that is all.
+    let read = disk + check_handed(&one[disk..], name);
     assert_eq!(read, one.len(), "{}", one.join("\n"));
 
     // A second loop adds its lines, and leaves those of the first.
@@ -84,7 +168,9 @@ fn each_loop_against_a_group_adds_the_lines_of_its_replicas_disk_work() {
     assert!(report.ops > report.failed, "{report}");
     let two = group.breakdown();
     assert_eq!(two[..read], one[..]);
-    let more = check_loop(&two[read..], "loop 2 (2 threads x 4 on their way, ");
+    let name = "loop 2 (2 threads x 4 on their way, ";
+    let disk = check_loop(&two[read..], name);
+    let more = disk + check_handed(&two[read + disk..], name);
     assert_eq!(read + more, two.len(), "{}", two.join("\n"));
     group.shutdown();
 }
@@ -112,11 +198,14 @@ fn check_printed(text: &str, run: &str) {
     let mut loops = 0;
     while at < lines.len() && lines[at].starts_with("replicas' disk work in ") {
         loops += 1;
-        at += check_loop(&lines[at..], &format!("loop {loops} ("));
+        let name = format!("loop {loops} (");
+        at += check_loop(&lines[at..], &name);
         // On a disk whose journal the system shows, its commits follow.
         if at < lines.len() && lines[at].trim_start().starts_with("the journals under ") {
             at += 1;
         }
+        // Then what the replicas' threads handed each other in that loop.
+        at += check_handed(&lines[at..], &name);
     }
     assert!(loops > reports, "{run}: {text}");
     assert_eq!(at, lines.len(), "{run}: {text}");

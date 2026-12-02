@@ -40,6 +40,14 @@
 //! the store is handed directories that count and time each creation,
 //! write and sync on their way through (DX22001). A store that keeps its
 //! batches another way fills the same counters.
+//!
+//! What the replica's threads hand each other is counted here too, where
+//! the partition hands something on or takes something: the messages it
+//! gives the links and those delivered to it, the operations it gives its
+//! disk thread and the reports it takes back, and the wake-ups that takes
+//! (DX22013). Nothing of it locks or allocates, and the clock is read for
+//! a disk operation or a thread found asleep, never for a message
+//! (DX22016).
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -76,7 +84,7 @@ use crate::partition::guarded;
 use crate::request::{Request, Token};
 use crate::runtime::{MakeSink, MakeView, Runtime, reaches};
 use crate::shared::{AWAKE, PARKED, PartShared, Shared, shutting_down};
-use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats};
+use crate::stats::{AtomicDiskStats, AtomicGroupStats, DiskCall, GroupStats, bump};
 use crate::storage::Storage;
 use crate::stream::Offer;
 
@@ -177,7 +185,8 @@ struct Copying<A: App> {
 /// and what the partition tells its follower thread about the standby.
 pub(crate) struct GroupInbox<A: App> {
     peer: Mutex<PeerQueue>,
-    disk: Mutex<VecDeque<DiskDone>>,
+    /// The reports of the disk thread, each with when it was ready.
+    disk: Mutex<VecDeque<(DiskDone, Instant)>>,
     copying: Mutex<Copying<A>>,
     /// The position of the newest snapshot the standby saved, durable.
     newest: AtomicU64,
@@ -204,6 +213,11 @@ pub(crate) struct GroupInbox<A: App> {
 struct PeerQueue {
     messages: VecDeque<Message>,
     bytes: usize,
+    /// How many messages were taken in so far, and how many were dropped
+    /// for want of room. Counted under the lock a message takes anyway; the
+    /// partition publishes them when it takes what waits.
+    delivered: u64,
+    refused: u64,
 }
 
 impl PeerQueue {
@@ -235,9 +249,11 @@ impl<A: App> GroupInbox<A> {
         }
     }
 
-    /// What the replica has counted of its work so far.
-    pub(crate) fn stats(&self) -> GroupStats {
-        self.counts.load()
+    /// What the replica has counted of its work so far. `sleeps` is how
+    /// often its thread has gone to sleep, which the partition counts with
+    /// its other sleeps.
+    pub(crate) fn stats(&self, sleeps: u64) -> GroupStats {
+        self.counts.load(sleeps)
     }
 
     /// Takes a message from a peer, `len` bytes on the wire. Returns false
@@ -247,10 +263,12 @@ impl<A: App> GroupInbox<A> {
         let full = peer.messages.len() >= self.cap
             || (!peer.messages.is_empty() && peer.bytes.saturating_add(len) > self.cap_bytes);
         if full {
+            peer.refused += 1;
             return false;
         }
         peer.messages.push_back(message);
         peer.bytes = peer.bytes.saturating_add(len);
+        peer.delivered += 1;
         true
     }
 
@@ -391,12 +409,24 @@ struct DiskQueue {
 
 #[derive(Default)]
 struct DiskOps {
-    queue: VecDeque<DiskOp>,
+    queue: VecDeque<Given>,
     /// An operation found the queue full. Once those before it are done it
     /// fails, and nothing after it is run.
     overflow: bool,
     /// The partition has left: the thread ends once the queue is empty.
     stop: bool,
+    /// The disk thread waits for an operation. The first one given takes
+    /// the mark with it, so that one wait is counted once.
+    waiting: bool,
+}
+
+/// An operation on its way to the disk thread.
+struct Given {
+    op: DiskOp,
+    /// When the partition gave it.
+    at: Instant,
+    /// Whether it found the disk thread waiting for one.
+    woke: bool,
 }
 
 impl DiskQueue {
@@ -408,18 +438,26 @@ impl DiskQueue {
         }
     }
 
-    fn give(&self, op: DiskOp) {
+    /// Gives the disk thread an operation. Returns whether it found the
+    /// thread waiting for one, or `None` if it was not queued. The clock is
+    /// read once, for the time the operation waits to be taken (DX22016).
+    fn give(&self, op: DiskOp) -> Option<bool> {
+        let at = Instant::now();
         let mut ops = lock(&self.ops);
         if ops.overflow || ops.stop {
-            return;
+            return None;
         }
+        let mut given = None;
         if ops.queue.len() >= self.cap {
             ops.overflow = true;
         } else {
-            ops.queue.push_back(op);
+            let woke = std::mem::take(&mut ops.waiting);
+            ops.queue.push_back(Given { op, at, woke });
+            given = Some(woke);
         }
         drop(ops);
         self.ready.notify_one();
+        given
     }
 
     /// Lets the disk thread end once it has run what it was given.
@@ -430,11 +468,11 @@ impl DiskQueue {
 
     /// The next operation to run, `Some(None)` for one that fails because
     /// the queue was full, or `None` once the thread is to end.
-    fn next(&self, workers_stop: &AtomicBool) -> Option<Option<DiskOp>> {
+    fn next(&self, workers_stop: &AtomicBool) -> Option<Option<Given>> {
         let mut ops = lock(&self.ops);
         loop {
-            if let Some(op) = ops.queue.pop_front() {
-                return Some(Some(op));
+            if let Some(given) = ops.queue.pop_front() {
+                return Some(Some(given));
             }
             if ops.overflow {
                 ops.overflow = false;
@@ -444,17 +482,24 @@ impl DiskQueue {
             if ops.stop || workers_stop.load(Ordering::SeqCst) {
                 return None;
             }
+            ops.waiting = true;
             ops = match self.ready.wait_timeout(ops, DISK_POLL) {
                 Ok((ops, _)) => ops,
                 Err(poisoned) => poisoned.into_inner().0,
             };
+            ops.waiting = false;
         }
     }
 }
 
+/// How long it was from `from` to `to`, in nanoseconds.
+fn nanos_between(from: Instant, to: Instant) -> u64 {
+    u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// How long it has been since `began`, in nanoseconds.
 fn nanos_since(began: Instant) -> u64 {
-    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    nanos_between(began, Instant::now())
 }
 
 /// A directory of a replica's store that counts and times the creations and
@@ -641,15 +686,22 @@ impl Pending for CountedPending {
     }
 }
 
-/// Runs one operation on a replica's store, and counts it and how long it
-/// took. The clock is read here and at the store's calls of its files, once
+/// Runs one operation on a replica's store, which the disk thread took at
+/// `began`, and counts it and how long it took. Returns when it ended
+/// beside its report. The clock is read as the thread takes an operation,
+/// here as the operation ends, and at the store's calls of its files, once
 /// before and once after each: never for a command.
-fn run_op(store: &mut BatchStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
+fn run_from(
+    store: &mut BatchStore,
+    tally: &AtomicDiskStats,
+    op: DiskOp,
+    began: Instant,
+) -> (DiskDone, Instant) {
     tally.begin(matches!(op, DiskOp::Append { .. }));
-    let began = Instant::now();
     let done = store.run(op);
-    tally.end(nanos_since(began));
-    done
+    let ended = Instant::now();
+    tally.end(nanos_between(began, ended));
+    (done, ended)
 }
 
 /// The body of a partition's disk thread: runs the operations in the
@@ -664,13 +716,26 @@ fn disk_run<A: App>(
     queue: Arc<DiskQueue>,
 ) {
     let part = &shared.parts[partition as usize];
+    let counts = &inbox.counts;
     while let Some(next) = queue.next(&shared.workers_stop) {
-        let done = match next {
-            Some(op) => run_op(&mut store, &inbox.counts.disk, op),
-            None => DiskDone::Failed,
+        // The two readings of the clock around the operation also say how
+        // long it waited to be taken, and when its report was ready.
+        let began = Instant::now();
+        let report = match next {
+            Some(given) => {
+                let waited = nanos_between(given.at, began);
+                counts.disk_side.queue.record(waited);
+                if given.woke {
+                    counts.disk_side.wake.record(waited);
+                }
+                run_from(&mut store, &counts.disk, given.op, began)
+            }
+            None => (DiskDone::Failed, began),
         };
-        lock(&inbox.disk).push_back(done);
-        part.wake();
+        lock(&inbox.disk).push_back(report);
+        if part.wake_noting(|| counts.found_asleep()) {
+            bump(&counts.disk_side.woke, 1);
+        }
     }
 }
 
@@ -701,8 +766,13 @@ impl<A: App> Inbound for GroupInbound<A> {
         let Some(inbox) = part.group.get() else {
             return;
         };
-        if inbox.push_peer(message, bytes.len()) {
-            part.wake();
+        // Whichever thread reads from a peer runs this, and there is one
+        // for each peer: what they count together is added as one step, and
+        // only once a thread was found asleep, where an unpark follows.
+        if inbox.push_peer(message, bytes.len()) && part.wake_noting(|| inbox.counts.found_asleep())
+        {
+            let woke = &inbox.counts.wakers.readers_woke;
+            woke.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -744,7 +814,7 @@ struct GroupPart<A: App, H: Hooks<A>> {
     /// When an engine that could not be built is asked for again.
     retry_at: Option<Instant>,
     peers: VecDeque<Message>,
-    dones: VecDeque<DiskDone>,
+    dones: VecDeque<(DiskDone, Instant)>,
     /// Edges that were given something this turn and must be woken.
     touched: Vec<u32>,
     /// The edge request being decided, so that it still gets an answer if
@@ -825,6 +895,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             #[cfg(test)]
             crate::trip::at(&self.shared, self.id, crate::trip::Place::Sleep);
             let wait = self.until_due().min(shared.cfg.max_sleep);
+            self.inbox.counts.before_sleep();
             me.sleeping.store(PARKED, Ordering::SeqCst);
             // Pairs with the fence in `PartShared::wake`: either this thread
             // sees what was handed to it, or whoever handed it sees that it
@@ -834,6 +905,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
             if !waiting && !shared.shutdown.load(Ordering::SeqCst) && !wait.is_zero() {
                 me.sleeps.parked.fetch_add(1, Ordering::Relaxed);
                 std::thread::park_timeout(wait);
+                self.inbox.counts.after_sleep();
             }
             me.sleeping.store(AWAKE, Ordering::SeqCst);
         }
@@ -905,13 +977,18 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     /// One round of work. Returns whether there was any.
     fn turn(&mut self) -> bool {
         std::mem::swap(&mut *lock(&self.inbox.disk), &mut self.dones);
-        lock(&self.inbox.peer).take_into(&mut self.peers);
+        let (delivered, refused) = {
+            let mut peer = lock(&self.inbox.peer);
+            peer.take_into(&mut self.peers);
+            (peer.delivered, peer.refused)
+        };
         // Read once what arrived is taken: under leases, a backup's promise
         // runs from a time after every message it answers arrived (D382).
         let now = self.now();
         self.member.set_time(self.shared.clock.wall());
+        self.count_taken(delivered, refused);
         let mut worked = false;
-        while let Some(done) = self.dones.pop_front() {
+        while let Some((done, _)) = self.dones.pop_front() {
             self.replica.disk_done(now, done, &mut self.out);
             self.after();
             worked = true;
@@ -969,6 +1046,28 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
         worked
     }
 
+    /// Counts what this turn took from the inbox: the messages, as the inbox
+    /// counted them when they were taken, and the reports of the disk
+    /// thread, with how long each waited. The clock is read once, and only
+    /// in a turn that took a report.
+    fn count_taken(&self, delivered: u64, refused: u64) {
+        let part = &self.inbox.counts.part;
+        if !self.peers.is_empty() {
+            // A message is dropped only while others wait, so a turn that
+            // took none has no drop to tell of either.
+            part.delivered.store(delivered, Ordering::Relaxed);
+            part.undelivered.store(refused, Ordering::Relaxed);
+        }
+        if self.dones.is_empty() {
+            return;
+        }
+        let taken = Instant::now();
+        for (_, ready) in &self.dones {
+            part.done_wait.record(nanos_between(*ready, taken));
+        }
+        bump(&part.disk_done, self.dones.len() as u64);
+    }
+
     /// Has the log released behind the standby's snapshots: the replica
     /// learns of the newest, durable, which it can send a peer, and releases
     /// what the one before it, the views and the sinks no longer need, as
@@ -988,6 +1087,7 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
     fn after(&mut self) {
         self.member
             .after(&mut self.replica, &mut self.out, &mut |_, _| {});
+        let counts = &self.inbox.counts.part;
         for output in self.out.drain(..) {
             match output {
                 Output::Send { to, message } => {
@@ -995,9 +1095,18 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                     message.encode(&mut bytes);
                     // A message the links drop is lost as on a network: the
                     // protocol sends again what matters.
-                    let _ = self.links.send(to, Bytes::from(bytes));
+                    if self.links.send(to, Bytes::from(bytes)) {
+                        bump(&counts.sent, 1);
+                    } else {
+                        bump(&counts.unsent, 1);
+                    }
                 }
-                Output::Disk(op) => self.disk.give(op),
+                Output::Disk(op) => {
+                    if let Some(woke) = self.disk.give(op) {
+                        bump(&counts.disk_given, 1);
+                        bump(&counts.disk_woken, u64::from(woke));
+                    }
+                }
                 Output::Installed { lsn } => {
                     // The log may now start past the standby: it starts
                     // again from the snapshot, on its own thread (D379).
@@ -1007,10 +1116,14 @@ impl<A: App, H: Hooks<A>> GroupPart<A, H> {
                         follower.unpark();
                     }
                 }
-                Output::Committed { .. }
-                | Output::ReadReady { .. }
-                | Output::ReadFailed { .. }
-                | Output::Role { .. } => {}
+                Output::Committed { .. } => {
+                    // A round: the commit point moved on the replica that
+                    // leads. One move can cover several batches (DX22014).
+                    if self.replica.role() == Role::Primary {
+                        bump(&counts.rounds, 1);
+                    }
+                }
+                Output::ReadReady { .. } | Output::ReadFailed { .. } | Output::Role { .. } => {}
             }
         }
         if self.member.engine().is_none() {
@@ -1878,6 +1991,11 @@ mod tests {
         let mut out = Vec::new();
         let hash = encode_batch(&mut out, Lsn(first), 1, parent, &records);
         (Bytes::from(out), hash)
+    }
+
+    /// Runs one operation as the disk thread does one it has just taken.
+    fn run_op(store: &mut BatchStore, tally: &AtomicDiskStats, op: DiskOp) -> DiskDone {
+        run_from(store, tally, op, Instant::now()).0
     }
 
     /// The steps of an append that took a place, as (call, which of its
