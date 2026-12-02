@@ -93,8 +93,8 @@ it is refused, where 0.2 opens it short.
 
 ## What an open refuses, and what to do
 
-Three refusals of this version come from files that a person or an earlier
-build can leave. Each leaves the directory as it is, and the open refuses
+Three refusals of this version come from files that a person, an earlier
+build or a later one can leave. Each leaves the directory as it is, and the open refuses
 again until the files change.
 
 - **"segment N+1 is missing below segment N+2, which is prepared and holds
