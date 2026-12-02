@@ -108,9 +108,14 @@ mod pinned {
     }
 
     /// The first of the last two processors in a row that this process may
-    /// run on.
+    /// run on, where it may run on one more besides them: the latency
+    /// profile leaves a processor for the threads that are not pinned, and
+    /// refuses to start where it cannot. `None` where it may not.
     fn two_processors() -> Option<usize> {
         let allowed = zr_io::thread::allowed_cores()?;
+        if allowed.len() < 3 {
+            return None;
+        }
         allowed
             .iter()
             .filter(|core| allowed.contains(core + 1))
@@ -128,11 +133,17 @@ mod pinned {
 
     /// Starts a runtime of two partitions in the latency profile, sends it
     /// commands, leaves it without load, sends it more, and returns how
-    /// often each partition slept.
-    fn latency_run(kept: Kept) -> Vec<Sleeps> {
+    /// often each partition slept. `None`, said on the output, where this
+    /// process may not run on two processors in a row and one more.
+    fn latency_run(kept: Kept) -> Option<Vec<Sleeps>> {
         let _one = one_at_a_time();
         let Some(first) = two_processors() else {
-            panic!("this needs two processors in a row");
+            println!(
+                "skipped: this needs two processors in a row and one more, and the process may \
+                 run on {:?}",
+                zr_io::thread::allowed_cores()
+            );
+            return None;
         };
         let builder = Runtime::builder(Ledger)
             .profile(Profile::Latency)
@@ -162,25 +173,28 @@ mod pinned {
         let slept = sleeps(&runtime);
         runtime.shutdown();
         let _ = std::fs::remove_dir_all(&root);
-        slept
+        Some(slept)
     }
 
     #[test]
     fn a_partition_in_the_latency_profile_never_sleeps_in_memory() {
-        let slept = latency_run(Kept::Memory);
-        assert_eq!(slept, vec![Sleeps::default(); 2]);
+        if let Some(slept) = latency_run(Kept::Memory) {
+            assert_eq!(slept, vec![Sleeps::default(); 2]);
+        }
     }
 
     #[test]
     fn a_partition_in_the_latency_profile_never_sleeps_on_a_log_written_through_io_uring() {
-        let slept = latency_run(Kept::Dir { uring: true });
-        assert_eq!(slept, vec![Sleeps::default(); 2]);
+        if let Some(slept) = latency_run(Kept::Dir { uring: true }) {
+            assert_eq!(slept, vec![Sleeps::default(); 2]);
+        }
     }
 
     #[test]
     fn a_partition_in_the_latency_profile_never_sleeps_on_a_log_written_by_a_helper_thread() {
-        let slept = latency_run(Kept::Dir { uring: false });
-        assert_eq!(slept, vec![Sleeps::default(); 2]);
+        if let Some(slept) = latency_run(Kept::Dir { uring: false }) {
+            assert_eq!(slept, vec![Sleeps::default(); 2]);
+        }
     }
 
     #[test]
