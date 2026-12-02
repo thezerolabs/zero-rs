@@ -8,7 +8,7 @@
 mod support;
 
 use support::{CLUSTER, Group};
-use zero_rs_cluster::{Body, Message, Role};
+use zero_rs_cluster::{Body, Message};
 use zr_core::Lsn;
 use zr_wal::batch::check_batch;
 
