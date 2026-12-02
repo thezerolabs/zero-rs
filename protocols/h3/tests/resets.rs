@@ -9,7 +9,7 @@ mod support;
 use support::*;
 use zero_rs_h3::error::*;
 use zr_core::Nanos;
-use zr_gateway::{Budget, Carrier, Charge, Connection, StreamId};
+use zr_gateway::{Budget, Charge, Connection, StreamId};
 
 /// The resets allowed by default within [`WINDOW`].
 const LIMIT: usize = 1_000;
@@ -140,7 +140,7 @@ fn requests_the_client_gets_wrong_count_against_the_limit_on_resets() {
         match n % 3 {
             // No method.
             0 => {
-                let stream = h.send(&headers(&[
+                let stream = h.begin(&headers(&[
                     (":scheme", "https"),
                     (":authority", "example.com"),
                     (":path", "/hello"),
@@ -241,7 +241,7 @@ fn streams_refused_for_want_of_room_count_against_the_limit_on_resets() {
     times(&mut h, 128, |h| {
         h.send(&get("/later"));
     });
-    let refused = h.send(&get("/later"));
+    let refused = h.begin(&get("/later"));
     expect_too_many(&mut h);
     assert!(h.resets(refused).is_empty());
 }
@@ -253,7 +253,7 @@ fn streams_refused_after_a_goaway_do_not_count() {
     h.carrier.shutdown();
     h.drive();
     times(&mut h, LIMIT + 1, |h| {
-        let stream = h.send(&get("/hello"));
+        let stream = h.begin(&get("/hello"));
         assert_eq!(h.resets(stream), [H3_REQUEST_REJECTED]);
     });
     h.expect_open();
