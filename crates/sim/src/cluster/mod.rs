@@ -99,8 +99,10 @@ pub struct ClusterConfig {
     /// tells where a batch starts only by its header. The store a group
     /// runs today names each batch's file by its first position and reports
     /// each by itself, so this is off unless a scenario turns it on. The
-    /// last batch of the log and the one that follows the superblock's
-    /// commit point are reported by themselves either way.
+    /// last batch of the log is reported by itself either way; a run may go
+    /// on past the superblock's commit point. With it set, damage to a
+    /// batch's header in a run with faults takes both copies of the header,
+    /// and often those of the batches after it too.
     pub runs_as_one: bool,
 }
 
@@ -355,6 +357,16 @@ pub struct ClusterReport {
     pub recoveries: u64,
     /// Faulty batches repaired from a peer.
     pub repaired: u64,
+    /// Faulty batches without a header split where a batch ends inside.
+    pub splits: u64,
+    /// Runs without headers whose batches' ends a replica that followed no
+    /// log learned from a peer.
+    pub probed: u64,
+    /// Batches reported at a start as part of a run, not by themselves.
+    pub runs_joined: u64,
+    /// Runs reported at a start that went on past the superblock's commit
+    /// point.
+    pub runs_across_commit: u64,
     /// Batches truncated.
     pub truncated: u64,
     /// Batches found damaged while running.
@@ -491,6 +503,7 @@ fn add(sum: &mut Counters, c: &Counters) {
     sum.truncated += c.truncated;
     sum.repaired += c.repaired;
     sum.splits += c.splits;
+    sum.probed += c.probed;
     sum.found_faulty += c.found_faulty;
     sum.scrub_passes += c.scrub_passes;
     sum.anomalies += c.anomalies;
@@ -687,6 +700,8 @@ impl ClusterWorld {
         r.views_started = c.views_started;
         r.recoveries = c.recoveries;
         r.repaired = c.repaired;
+        r.splits = c.splits;
+        r.probed = c.probed;
         r.truncated = c.truncated;
         r.found_faulty = c.found_faulty;
         r.released = c.released;
@@ -1154,7 +1169,10 @@ impl ClusterWorld {
             }
             Ok((store, mut boot, stats)) => {
                 if self.cfg.runs_as_one {
+                    let found = boot.batches.len();
                     store::runs_as_one(&mut boot);
+                    self.report.runs_joined += (found - boot.batches.len()) as u64;
+                    self.report.runs_across_commit += store::across_commit(&boot);
                 }
                 self.report.faulty_at_start += stats.faulty;
                 self.report.dropped_at_start += stats.dropped;
@@ -1379,6 +1397,21 @@ impl ClusterWorld {
             self.note(|| format!("replica {i}: byte {offset} of batch {first} flipped"));
         }
         hit
+    }
+
+    /// Under the model of a store that tells where a batch starts only by
+    /// its header: damage to the header of the batch at `first` on replica
+    /// `i` takes both copies of it, the store's and the frame's, and in two
+    /// cases of three those of the one or two batches after it as well, so
+    /// that the store's report holds runs (DX15135).
+    fn lose_headers(&mut self, i: usize, files: &[u64], first: u64) {
+        let more = self.rng.below(3) as usize;
+        let at = files.iter().position(|&f| f == first).unwrap_or(0);
+        for &f in files.iter().skip(at).take(1 + more) {
+            let mask = 1u8 << self.rng.below(8);
+            self.corrupt_batch(i, f, 10, mask);
+            self.corrupt_batch(i, f, BATCH_AT + 10, mask);
+        }
     }
 
     /// Flips the bits of `mask` in byte `offset` of replica `i`'s
@@ -2040,13 +2073,17 @@ impl ClusterWorld {
                     .read_file(CLUSTER_LOG_DIR, &batch_file(first))
                     .map_or(0, |b| b.len() as u64);
                 if len > BATCH_AT {
-                    let offset = if self.rng.chance(1, 5) {
+                    let header = self.rng.chance(1, 5);
+                    let offset = if header {
                         self.rng.below(48)
                     } else {
                         self.rng.range(BATCH_AT, len - 1)
                     };
                     let mask = 1u8 << self.rng.below(8);
                     self.corrupt_batch(i, first, offset, mask);
+                    if header && self.cfg.runs_as_one {
+                        self.lose_headers(i, &files, first);
+                    }
                 }
             }
         }

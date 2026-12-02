@@ -80,11 +80,16 @@ fn cfg(seed: u64, replicas: u16) -> ClusterConfig {
             ..NetFaults::default()
         };
     }
+    // A quarter of the seeds, drawn by a hash of the seed apart from the
+    // choices above, run on the model of a store that tells where a batch
+    // starts only by its header: what their stores report at a start holds
+    // runs of batches without headers (DX15135).
+    cfg.runs_as_one = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 62 == 0;
     cfg
 }
 
 /// What a chaos run counts, by name.
-const COUNTS: [&str; 36] = [
+const COUNTS: [&str; 40] = [
     "writes asked for",
     "writes taken",
     "writes acknowledged",
@@ -106,6 +111,10 @@ const COUNTS: [&str; 36] = [
     "batches faulty at a start",
     "appends dropped at a start",
     "batches repaired",
+    "batches split",
+    "runs learned by a replica that followed no log",
+    "batches reported as part of a run",
+    "runs reported across the commit point",
     "batches truncated",
     "batches released",
     "released files left by a crash",
@@ -123,7 +132,7 @@ const COUNTS: [&str; 36] = [
     "views given up by a primary that heard no quorum",
 ];
 
-fn counts(r: &ClusterReport) -> [u64; 36] {
+fn counts(r: &ClusterReport) -> [u64; 40] {
     [
         r.writes[0],
         r.writes[1],
@@ -146,6 +155,10 @@ fn counts(r: &ClusterReport) -> [u64; 36] {
         r.faulty_at_start,
         r.dropped_at_start,
         r.repaired,
+        r.splits,
+        r.probed,
+        r.runs_joined,
+        r.runs_across_commit,
         r.truncated,
         r.released,
         r.leftovers,
@@ -208,7 +221,10 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
             || name.contains("truncated")
             || name.contains("left by a crash")
             || name.contains("refused at their install")
-            || name.contains("restarted");
+            || name.contains("restarted")
+            || name.contains("split")
+            || name.starts_with("runs ")
+            || name.ends_with("part of a run");
         if name.contains("under a lease") {
             assert_eq!(n > 0, mode == QueryMode::Lease, "{name}: {n}");
             continue;

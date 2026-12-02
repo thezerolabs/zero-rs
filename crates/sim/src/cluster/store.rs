@@ -146,20 +146,31 @@ impl ReplicaStore {
 /// Makes `boot` the report of a store that tells where a batch starts only
 /// by the batch's header. Such a store cannot tell two neighbouring batches
 /// apart once both headers are lost, so a run of them becomes one batch
-/// without a header. Two batches stay by themselves: the last of the log,
-/// since a report has no way to say where a run at the end of the log ends,
-/// and the one that follows the superblock's commit point, since a replica
-/// refuses to start from a log in which no batch ends there.
+/// without a header, which may go on past the superblock's commit point.
+/// The last batch of the log stays by itself, since a report has no way to
+/// say where a run at the end of the log ends.
 pub(crate) fn runs_as_one(boot: &mut Boot) {
     let last = boot.batches.last().map(|b| b.first);
-    let commit = boot.superblock.map(|sb| sb.commit_lsn.0);
     let mut after_lost = false;
     boot.batches.retain(|b| {
-        let alone = Some(b.first) == last || commit.is_some_and(|c| c + 1 == b.first);
-        let joins = after_lost && b.header.is_none() && !alone;
+        let joins = after_lost && b.header.is_none() && Some(b.first) != last;
         after_lost = b.header.is_none();
         !joins
     });
+}
+
+/// How many batches without a header in `boot` go on past the superblock's
+/// commit point. A batch ends there in every log, so each is a run.
+pub(crate) fn across_commit(boot: &Boot) -> u64 {
+    let Some(c) = boot.superblock.map(|sb| sb.commit_lsn.0) else {
+        return 0;
+    };
+    let across = boot
+        .batches
+        .windows(2)
+        .filter(|w| w[0].header.is_none() && w[0].first <= c && w[1].first > c + 1)
+        .count();
+    across as u64
 }
 
 #[cfg(test)]
@@ -341,11 +352,15 @@ mod tests {
         assert_eq!(firsts(&boot), [1, 2, 5, 6, 7]);
         assert!(boot.batches[1].header.is_none() && !boot.batches[1].intact);
 
-        // A batch ends at the commit point.
+        assert_eq!(across_commit(&boot), 0);
+
+        // A run goes on past the commit point.
         let mut boot = found.clone();
         boot.superblock.as_mut().unwrap().commit_lsn = Lsn(3);
+        assert_eq!(across_commit(&boot), 0);
         runs_as_one(&mut boot);
-        assert_eq!(firsts(&boot), [1, 2, 4, 5, 6, 7]);
+        assert_eq!(firsts(&boot), [1, 2, 5, 6, 7]);
+        assert_eq!(across_commit(&boot), 1);
     }
 
     #[test]
