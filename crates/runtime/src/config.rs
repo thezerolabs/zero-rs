@@ -140,6 +140,14 @@ pub struct RuntimeConfig {
     /// On a machine of several memory nodes, the partition's memory is then
     /// on its processor's node. Needs [`pin_from`](RuntimeConfig::pin_from).
     /// Off by default; on in the latency profile.
+    ///
+    /// The partition's hooks are made before the thread moves, and its
+    /// views, sinks and the readers of its followers after it is back, so
+    /// that a thread the application starts from them is not left on the
+    /// partition's processor. Its storage is opened there: a
+    /// [`Storage`](crate::Storage) of the application's own that starts a
+    /// thread with std's spawn while it opens a partition leaves that
+    /// thread on the partition's processor alone.
     pub local_memory: bool,
     /// Take a snapshot of a partition every this many records. Zero turns
     /// snapshots off; then the log is never shortened. A replica of a group

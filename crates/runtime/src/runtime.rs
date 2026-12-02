@@ -351,10 +351,16 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         let mut view_stores: Vec<(String, Vec<SharedView>)> =
             views.iter().map(|_| (String::new(), Vec::new())).collect();
         for partition in 0..cfg.partitions {
-            // With `local_memory`, on the partition's processor until the
-            // partition is open.
-            let placing = Placing::start(&cfg, partition, &mut notes);
             let failed = |error| RuntimeError::Partition { partition, error };
+            // The application's hooks are made before the starting thread
+            // moves, and its views and sinks after it is back: a thread
+            // they start with std's spawn takes the processors of the
+            // thread that starts it, and would be left on the partition's
+            // alone (DX12204).
+            let partition_hooks = hooks(partition);
+            // With `local_memory`, on the partition's processor while its
+            // log, its engine and its queue are made.
+            let placing = Placing::start(&cfg, partition, &mut notes);
             let log = storage.log(partition)?;
             // Views and sinks have to start from where the log still
             // reaches back to.
@@ -370,7 +376,7 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             };
             let mut engine: Engine<A, Token<A>, H> = Engine::open(
                 app.clone(),
-                hooks(partition),
+                partition_hooks,
                 log,
                 snapshot.as_ref().map(|(lsn, bytes)| (*lsn, &bytes[..])),
                 engine_cfg,
@@ -380,6 +386,11 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             if let Some(pins) = &pins {
                 pins.publish(partition, engine.assigned().next(), engine.now());
             }
+            let (tx, rx) = mpsc::channel(cfg.request_queue);
+            placing.finish(&cfg, &mut notes);
+            // What the followers use is made where the starting thread
+            // runs: they run on the follower threads, off the partition's
+            // processor.
             let reader = || engine.reader().map_err(|e| failed(e.into()));
 
             // Subscriptions that catch up share a few readers of their own,
@@ -459,10 +470,8 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             }
             engines.push(engine);
             followers.push(part);
-            let (tx, rx) = mpsc::channel(cfg.request_queue);
             senders.push(tx);
             queues.push(rx);
-            placing.finish(&cfg, &mut notes);
         }
 
         let parts: Vec<PartShared<A>> = senders.into_iter().map(PartShared::new).collect();

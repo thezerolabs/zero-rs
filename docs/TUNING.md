@@ -75,7 +75,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::huge_pages` | off | on | Offers huge pages to each region of the process's private writable memory that spans 2 MiB or more, at the end of the start, before it is touched. | Transparent huge pages missing or `never`; any system but Linux. | No |
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
 | `RuntimeConfig::lock_memory` | off | on | Locks all of the process's memory, now and as it grows. | A finite limit on locked memory without `CAP_IPC_LOCK`; any system but Linux. | No |
-| `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. | No `pin_from`; a replica of a group; any system but Linux. | No |
+| `RuntimeConfig::local_memory` | off | on | Opens each partition (its storage, state and queue) with the starting thread on that partition's processor, and touches there the memory the partition took. The application's hooks are made before the thread moves, and its views and sinks after it is back, so that a thread they start is not left on that processor (DX12204). | No `pin_from`; a replica of a group; any system but Linux. | No |
 
 Each refused setting is named, with why, in `Health::refused`, and the
 runtime starts and serves; a refusal does not make `Health::is_ok` false.
