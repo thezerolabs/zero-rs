@@ -263,6 +263,19 @@ pub struct RuntimeConfig {
     /// serves its views, sinks and snapshots too, so this bounds how long
     /// they wait for a step. 1 MiB by default.
     pub scrub_step: u64,
+    /// The most of one tenant's requests that one edge port may have in one
+    /// partition's queue at once: the tenant's part of the port's share
+    /// ([`edge_share`](Self::edge_share)), so that one tenant on a port
+    /// cannot keep the port's other tenants out of a partition. A request
+    /// past it is refused as overloaded, while the port's other requests
+    /// still enter up to its share. The tenant is the one the gateway's
+    /// checks gave the request; requests that name none are not counted.
+    ///
+    /// `None`, the default, gives a tenant half the port's share, at least
+    /// one: 3,584 of the 7,168 places one port has with the default queue.
+    /// A part at or above the share sets none, and the share alone bounds a
+    /// tenant.
+    pub tenant_share: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for RuntimeConfig {
@@ -302,6 +315,7 @@ impl Default for RuntimeConfig {
             scrub_interval: Duration::from_secs(3600),
             scrub_rate: 32 << 20,
             scrub_step: 1 << 20,
+            tenant_share: None,
         }
     }
 }

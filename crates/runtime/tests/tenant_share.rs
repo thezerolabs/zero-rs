@@ -1,6 +1,7 @@
 //! The part of an edge port's share of a partition's queue that one tenant
 //! may hold, so that one tenant on an edge cannot keep the others out.
 
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use zero_rs_runtime::{EdgeEvent, EdgePort, Origin, Outcome, Runtime, RuntimeError, Storage};
@@ -173,6 +174,52 @@ fn one_tenant_on_an_edge_leaves_another_tenant_its_part_of_the_edges_share() {
         .unwrap();
     }
     accepted_at(&mut port, part);
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
+fn a_tenants_part_set_at_the_share_leaves_the_share_alone_to_bound_it() {
+    let log = MemLog::new();
+    let runtime = Runtime::builder(Ledger)
+        .storage(HeldLog(log.clone()))
+        .configure(|cfg| {
+            cfg.request_queue = 64;
+            cfg.engine.max_waiting = 4;
+            cfg.tenant_share = NonZeroUsize::new(28);
+        })
+        .start()
+        .unwrap();
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!((port.share(), port.tenant_share()), (28, None));
+
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    let mut sent = 0;
+    let refusal = loop {
+        assert!(sent <= 28, "the tenant was never turned away");
+        match port.command(
+            1,
+            sent as u64 + 1,
+            of("a", "alice"),
+            None,
+            Command::Deposit(1),
+        ) {
+            Ok(()) => sent += 1,
+            Err(refusal) => break refusal,
+        }
+    };
+    port.flush();
+    let counted = (port.tenant_refused(), port.share_refused());
+    log.hold(false);
+
+    assert_eq!(sent, 28, "the tenant has the edge's whole share");
+    assert_eq!(
+        refusal.detail,
+        "this edge has its whole share of the partition's queue in use"
+    );
+    assert_eq!(counted, (0, 1));
+    accepted_at(&mut port, 4 + sent);
     drop(port);
     runtime.shutdown();
 }
