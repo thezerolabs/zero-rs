@@ -94,6 +94,14 @@ pub struct ClusterConfig {
     /// Changes each replica's configuration after the simulator's timings
     /// are set.
     pub tune: fn(&mut Config),
+    /// Whether each store reports a run of neighbouring batches whose
+    /// headers are lost as one batch without a header, as a store does that
+    /// tells where a batch starts only by its header. The store a group
+    /// runs today names each batch's file by its first position and reports
+    /// each by itself, so this is off unless a scenario turns it on. The
+    /// last batch of the log and the one that follows the superblock's
+    /// commit point are reported by themselves either way.
+    pub runs_as_one: bool,
 }
 
 fn as_is(_: &mut Config) {}
@@ -123,6 +131,7 @@ impl ClusterConfig {
             snapshot_every: rng.range(16, 100),
             snapshot_pad: rng.below(1500) as usize,
             tune: as_is,
+            runs_as_one: false,
         }
     }
 
@@ -1132,7 +1141,10 @@ impl ClusterWorld {
                 node.restart_at = Some(self.now + 5 * MS);
                 self.note(|| format!("replica {i}: start failed: {e}"));
             }
-            Ok((store, boot, stats)) => {
+            Ok((store, mut boot, stats)) => {
+                if self.cfg.runs_as_one {
+                    store::runs_as_one(&mut boot);
+                }
                 self.report.faulty_at_start += stats.faulty;
                 self.report.dropped_at_start += stats.dropped;
                 self.report.untrusted += stats.untrusted;

@@ -1145,3 +1145,74 @@ fn a_cluster_takes_no_frame_that_changes_the_view_from_outside_its_members() {
         frames_from_outside_the_group(seed, 5)
     });
 }
+
+/// A group whose stores report a run of batches without headers as one
+/// batch. One replica, the primary in a third of the seeds, loses the
+/// headers of two or three neighbouring batches, both the header and the
+/// copy its store keeps, and is started again: at the start of its log, in
+/// the middle, before its last batch, or with its last batch. Every batch
+/// of the run is committed and the replica's superblock says so, so none
+/// may be cut off: the replica has to learn from the log it follows where
+/// each batch ends, and have each written again in its place.
+fn run_of_lost_headers(seed: u64, replicas: u16) {
+    let mut cfg = calm_config(seed, replicas);
+    cfg.runs_as_one = true;
+    cfg.tune = |c| c.commit_every = 1;
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 14);
+    let before = settle(&mut world);
+    for _ in 0..100 {
+        world.advance(MS);
+    }
+    let i = (p + (seed % 3) as usize) % replicas as usize;
+    let files = world.batch_files(i);
+    assert_eq!(files.len(), before.len(), "seed {seed}: {files:?}");
+    assert!(files.len() >= 14, "seed {seed}: {files:?}");
+    let len = 2 + (seed / 3 % 2) as usize;
+    let at = match seed / 6 % 4 {
+        0 => 0,
+        1 => 5,
+        2 => files.len() - len - 1,
+        _ => files.len() - len,
+    };
+    world.crash(i);
+    for &first in &files[at..at + len] {
+        assert!(world.corrupt_batch(i, first, 10, 0x01));
+        assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+    }
+    world.restart(i);
+    let end = before[at + len - 1].0;
+    assert!(
+        world.replica(i).is_some_and(|r| r.commit() >= end),
+        "seed {seed}: replica {i} started with its commit point before {end}\n{}",
+        world.tail(20)
+    );
+    assert_eq!(
+        settle(&mut world),
+        before,
+        "seed {seed}: the log after the repair"
+    );
+    let counts = world.counters(i);
+    assert!(
+        counts.repaired >= len as u64,
+        "seed {seed}: replica {i} had {} batches written again, of {len}",
+        counts.repaired
+    );
+    assert_eq!(
+        world.report().truncated,
+        0,
+        "seed {seed}: batches were cut off"
+    );
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_cluster_replica_that_lost_the_headers_of_neighbouring_batches_has_each_written_again() {
+    each(soak_seeds(73_000_000, SEEDS_OF_THREE), |seed| {
+        run_of_lost_headers(seed, 3)
+    });
+    each(soak_seeds(75_000_000, SEEDS_OF_FIVE), |seed| {
+        run_of_lost_headers(seed, 5)
+    });
+}

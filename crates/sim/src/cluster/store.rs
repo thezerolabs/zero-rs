@@ -143,6 +143,25 @@ impl ReplicaStore {
     }
 }
 
+/// Makes `boot` the report of a store that tells where a batch starts only
+/// by the batch's header. Such a store cannot tell two neighbouring batches
+/// apart once both headers are lost, so a run of them becomes one batch
+/// without a header. Two batches stay by themselves: the last of the log,
+/// since a report has no way to say where a run at the end of the log ends,
+/// and the one that follows the superblock's commit point, since a replica
+/// refuses to start from a log in which no batch ends there.
+pub(crate) fn runs_as_one(boot: &mut Boot) {
+    let last = boot.batches.last().map(|b| b.first);
+    let commit = boot.superblock.map(|sb| sb.commit_lsn.0);
+    let mut after_lost = false;
+    boot.batches.retain(|b| {
+        let alone = Some(b.first) == last || commit.is_some_and(|c| c + 1 == b.first);
+        let joins = after_lost && b.header.is_none() && !alone;
+        after_lost = b.header.is_none();
+        !joins
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +303,49 @@ mod tests {
         store.give(DiskOp::Read { first: 1 }, 0);
         assert_eq!(finish(&mut store), vec![DiskDone::Failed]);
         assert!(store.stopped());
+    }
+
+    #[test]
+    fn a_run_of_batches_whose_headers_are_lost_can_be_reported_as_one_batch() {
+        let disk = disk();
+        let (mut store, _, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        let mut parent = 0;
+        for first in 1..=7 {
+            let (f, h) = frame(first, parent, &[b"x"]);
+            parent = h;
+            store.give(DiskOp::Append { first, frame: f }, 0);
+        }
+        assert_eq!(finish(&mut store).len(), 7);
+        drop(store);
+        // The copy of its header that the store keeps beside each batch,
+        // and the header itself.
+        for first in [2, 3, 4, 6, 7] {
+            assert!(disk.corrupt(CLUSTER_LOG_DIR, &batch_file(first), 10, 0x01));
+            assert!(disk.corrupt(CLUSTER_LOG_DIR, &batch_file(first), BATCH_AT + 10, 0x01));
+        }
+        let firsts = |boot: &Boot| boot.batches.iter().map(|b| b.first).collect::<Vec<u64>>();
+        let (_, found, _) = ReplicaStore::boot(&disk, 1, (10, 100)).unwrap();
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5, 6, 7]);
+        let lost: Vec<u64> = found
+            .batches
+            .iter()
+            .filter(|b| b.header.is_none())
+            .map(|b| b.first)
+            .collect();
+        assert_eq!(lost, [2, 3, 4, 6, 7], "its files tell each batch apart");
+        assert!(found.batches.iter().all(|b| b.intact == b.header.is_some()));
+
+        // Batches 2 to 4 are one run; batch 7 is the last of the log.
+        let mut boot = found.clone();
+        runs_as_one(&mut boot);
+        assert_eq!(firsts(&boot), [1, 2, 5, 6, 7]);
+        assert!(boot.batches[1].header.is_none() && !boot.batches[1].intact);
+
+        // A batch ends at the commit point.
+        let mut boot = found.clone();
+        boot.superblock.as_mut().unwrap().commit_lsn = Lsn(3);
+        runs_as_one(&mut boot);
+        assert_eq!(firsts(&boot), [1, 2, 4, 5, 6, 7]);
     }
 
     #[test]

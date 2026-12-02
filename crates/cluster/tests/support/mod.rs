@@ -49,12 +49,20 @@ pub struct Store {
     /// Refuse the next snapshot installed, as a store whose check of it
     /// failed would.
     pub refuse_install: bool,
+    /// Report a run of neighbouring batches whose headers cannot be read as
+    /// one batch, as a store does that keeps no record of where a batch
+    /// starts but its header. Two batches are always reported by
+    /// themselves: the last of the log, since a report has no way to say
+    /// where a run at the end of the log ends, and the one that follows the
+    /// superblock's commit point, since a replica refuses to start from a
+    /// log in which no batch ends there.
+    pub runs_as_one: bool,
 }
 
 impl Store {
     /// What a replica finds when it starts.
     pub fn boot(&self) -> Boot {
-        let batches = self
+        let mut batches: Vec<Found> = self
             .batches
             .iter()
             .map(|(&first, bytes)| match check_batch(bytes) {
@@ -70,6 +78,17 @@ impl Store {
                 },
             })
             .collect();
+        if self.runs_as_one {
+            let last = batches.last().map(|b| b.first);
+            let commit = self.superblock.map(|sb| sb.commit_lsn.0);
+            let mut after_lost = false;
+            batches.retain(|b| {
+                let alone = Some(b.first) == last || commit.is_some_and(|c| c + 1 == b.first);
+                let joins = after_lost && b.header.is_none() && !alone;
+                after_lost = b.header.is_none();
+                !joins
+            });
+        }
         Boot {
             superblock: self.superblock,
             batches,
