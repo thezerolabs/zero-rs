@@ -132,7 +132,7 @@ fn a_log_on_its_own_refuses_a_segment_of_a_replicas_format_that_holds_anything()
 }
 
 #[test]
-fn a_log_on_its_own_refuses_a_header_of_a_replicas_format_alone_unless_it_ends_in_zero() {
+fn a_log_on_its_own_refuses_a_header_of_a_replicas_format_alone_whatever_it_ends_in() {
     let disk = disk_with_segment(&header_ending_in_zero(false), b"");
     let said = refusal(&disk);
     assert!(
