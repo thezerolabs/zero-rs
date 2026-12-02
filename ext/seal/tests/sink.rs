@@ -157,6 +157,35 @@ fn facts_sealed_under_an_older_key_still_in_the_ring_are_opened() {
 }
 
 #[test]
+fn a_fact_that_never_opens_is_refused_each_time_with_its_position_and_a_count() {
+    let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_A).unwrap();
+    let sealed = encoded(&Sealed::new(Ledger::new(), keys, SEED));
+    // The key was rotated out of the ring the sink was given: the first
+    // fact never opens, and the follower gives the sink the same batch
+    // again and again.
+    let other = KeyRing::new(2, Algorithm::Aes256Gcm, &KEY_B).unwrap();
+    let mut sink = OpeningSink::new(Recording::default(), other);
+    for time in 1..=3u64 {
+        // What the runtime's health shows for the sink after each try.
+        let error = sink.deliver(&batch(&sealed)).unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("fact 0 of the record at position 10 of partition 3"),
+            "{error}"
+        );
+        assert!(
+            error.0.contains(&format!("batches refused so far: {time}")),
+            "{error}"
+        );
+        // Never skipped: nothing is handed on, and the sink's position
+        // stays before the fact.
+        assert!(sink.inner().records.is_empty());
+        assert_eq!(sink.position(3).unwrap(), Lsn(0));
+    }
+}
+
+#[test]
 fn a_fact_that_does_not_open_stops_the_batch_and_nothing_is_exported() {
     let keys = KeyRing::new(1, Algorithm::Aes256Gcm, &KEY_A).unwrap();
     let sealed = encoded(&Sealed::new(Ledger::new(), keys.clone(), SEED));
