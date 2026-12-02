@@ -422,6 +422,7 @@ fn a_session_that_cannot_catch_up_is_ended() {
     let config = MqttConfig::default();
     let (mut h, request) = subscribed_at(&config, "h", "room", 10);
     h.deliver(request, pushed("room", 11, "a"));
+    h.deliver(request, pushed("room", 12, "b"));
     h.packets();
     h.send(&Packet::Puback { packet_id: 1 });
     cut_off(&mut h);
@@ -443,6 +444,139 @@ fn a_session_that_cannot_catch_up_is_ended() {
     let (h, answer) = join(&config, keeping("h"));
     assert_eq!(answer, connack(false));
     assert!(h.gateway.messages.is_empty());
+}
+
+#[test]
+fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
+    let config = MqttConfig::default();
+    let (mut h, request) = subscribed_at(&config, "n", "room", 10);
+    h.deliver(request, pushed("room", 11, "a"));
+    h.deliver(request, pushed("room", 12, "b"));
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+
+    // As the engine answers when the log no longer holds what came after
+    // the position: the subscription is made, and at once lags at the first
+    // position the log holds.
+    let (mut h, answer) = join(&config, keeping("n"));
+    assert_eq!(answer, connack(true));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(11)));
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(11) });
+    h.deliver(
+        resumed[0].request,
+        Reply::Lagged {
+            topic: text("room"),
+            position: at(500),
+        },
+    );
+    h.assert_closed("session cannot catch up");
+    let (h, answer) = join(&config, keeping("n"));
+    assert_eq!(answer, connack(false));
+    assert!(h.gateway.messages.is_empty());
+
+    // One that lags once it has caught up on something keeps its session.
+    let (mut h, request) = subscribed_at(&config, "p", "room", 10);
+    h.deliver(request, pushed("room", 11, "a"));
+    h.deliver(request, pushed("room", 12, "b"));
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("p"));
+    let resumed = h.gateway.take();
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(12) });
+    h.deliver(resumed[0].request, pushed("room", 12, "b"));
+    assert_eq!(h.packets(), [publish1("t/room", 1, "b")]);
+    h.deliver(
+        resumed[0].request,
+        Reply::Lagged {
+            topic: text("room"),
+            position: at(40),
+        },
+    );
+    h.assert_closed("subscription lagged");
+    let (mut h, answer) = join(&config, keeping("p"));
+    assert_eq!(answer, connack(true));
+    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+}
+
+#[test]
+fn a_subscription_of_a_session_unsubscribed_before_it_is_made_again_ends_quietly() {
+    let config = MqttConfig::default();
+    let lagged = Reply::Lagged {
+        topic: text("room"),
+        position: at(500),
+    };
+    let replies = [
+        lagged,
+        refused(RefusalCode::Overloaded),
+        refused(RefusalCode::NotLeader),
+    ];
+    for (n, reply) in replies.into_iter().enumerate() {
+        let id = format!("q{n}");
+        let (mut h, _) = subscribed_at(&config, &id, "room", 10);
+        cut_off(&mut h);
+        let (mut h, answer) = join(&config, keeping(&id));
+        assert_eq!(answer, connack(true));
+        let resumed = h.gateway.take();
+        assert_eq!(resumed.len(), 1);
+        h.send(&unsubscribe(2, &["t/room"]));
+        assert_eq!(h.packets(), [Packet::Unsuback { packet_id: 2 }]);
+        // The client no longer has the subscription, so how it ends is
+        // nothing to it.
+        h.deliver(resumed[0].request, reply.clone());
+        h.send(&Packet::Pingreq);
+        assert_eq!(h.packets(), [Packet::Pingresp], "{reply:?}");
+        assert!(!h.carrier.is_done(), "{reply:?}");
+        h.send(&Packet::Disconnect);
+        // The session is kept, without the subscription.
+        let (h, answer) = join(&config, keeping(&id));
+        assert_eq!(answer, connack(true), "{reply:?}");
+        assert!(h.gateway.messages.is_empty(), "{reply:?}");
+    }
+}
+
+#[test]
+fn a_session_resumes_before_a_record_whose_items_it_may_not_all_have() {
+    let config = MqttConfig::default();
+    // A record that publishes two items gives both its position. Resuming
+    // after that position would skip the second.
+    let (mut h, request) = subscribed_at(&config, "r", "room", 10);
+    h.deliver(request, pushed("room", 11, "a1"));
+    h.deliver(request, pushed("room", 11, "a2"));
+    assert_eq!(
+        h.packets(),
+        [publish1("t/room", 1, "a1"), publish1("t/room", 2, "a2")]
+    );
+    h.send(&Packet::Puback { packet_id: 1 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("r"));
+    assert_eq!(h.gateway.take()[0].after, Some(at(10)));
+    cut_off(&mut h);
+
+    // Every item sent has its PUBACK, but more of the record may not have
+    // been sent: only a push from a later record shows that it was whole.
+    let (mut h, request) = subscribed_at(&config, "s", "room", 10);
+    h.deliver(request, pushed("room", 11, "a1"));
+    h.deliver(request, pushed("room", 11, "a2"));
+    h.packets();
+    h.send(&Packet::Puback { packet_id: 1 });
+    h.send(&Packet::Puback { packet_id: 2 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("s"));
+    let resumed = h.gateway.take();
+    assert_eq!(resumed[0].after, Some(at(10)));
+    h.deliver(resumed[0].request, Reply::Subscribed { position: at(20) });
+    for (lsn, body) in [(11, "a1"), (11, "a2"), (12, "b")] {
+        h.deliver(resumed[0].request, pushed("room", lsn, body));
+    }
+    assert_eq!(h.packets().len(), 3);
+    h.send(&Packet::Puback { packet_id: 1 });
+    h.send(&Packet::Puback { packet_id: 2 });
+    cut_off(&mut h);
+    let (mut h, _) = join(&config, keeping("s"));
+    assert_eq!(h.gateway.take()[0].after, Some(at(11)));
 }
 
 #[test]
@@ -628,6 +762,8 @@ fn packet_identifiers_of_pushes_pass_over_zero_and_those_in_use() {
     assert_eq!(h.packets(), [publish1("t/hall", 2, "after")]);
     // The PUBACK of the first, so long after, still counts.
     h.send(&Packet::Puback { packet_id: 1 });
+    h.deliver(room, pushed("room", 70_001, "second"));
+    assert_eq!(h.packets(), [publish1("t/room", 3, "second")]);
     cut_off(&mut h);
     let (mut h, _) = join(&config, keeping("k"));
     let resumed = h.gateway.take();
@@ -733,10 +869,10 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
     // What the client was sent, in order, as the index of each in `log`.
     let mut seen: Vec<usize> = Vec::new();
     for round in 0..1000 {
-        // Some items are published while the client is away.
+        // Some records are published while the client is away.
         for _ in 0..rng.below(3) {
             if round > 0 {
-                publish_one(&mut log, &mut head);
+                publish_record(&mut log, &mut head, &mut rng);
             }
         }
         let (mut h, answer) = join(&config, keeping("watcher"));
@@ -762,8 +898,9 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
         };
         // More is published while it is connected.
         for _ in 0..rng.below(4) {
-            let (lsn, body) = publish_one(&mut log, &mut head);
-            h.deliver(request, pushed("feed", lsn, &body));
+            for (lsn, body) in publish_record(&mut log, &mut head, &mut rng) {
+                h.deliver(request, pushed("feed", lsn, &body));
+            }
         }
         // The client reads what it was sent, acknowledges the start of it
         // in order, and is cut off.
@@ -808,12 +945,19 @@ fn a_subscriber_that_keeps_its_session_misses_nothing_however_often_it_is_cut_of
     assert!(log.len() > 1000);
 }
 
-/// Publishes one item to `log` at a position past `head`, which it moves
-/// on. The positions are not all one apart. Returns the position and the
-/// item.
-fn publish_one(log: &mut Vec<(u64, String)>, head: &mut u64) -> (u64, String) {
+/// Publishes a record of one to three items to `log`, at a position past
+/// `head`, which it moves on. The positions are not all one apart, and every
+/// item of a record has the record's position. Returns the items with their
+/// position.
+fn publish_record(
+    log: &mut Vec<(u64, String)>,
+    head: &mut u64,
+    rng: &mut Rng,
+) -> Vec<(u64, String)> {
     *head += 1 + (*head * 7) % 3;
-    let body = format!("item-{head}");
-    log.push((*head, body.clone()));
-    (*head, body)
+    let items: Vec<(u64, String)> = (0..=rng.below(3))
+        .map(|n| (*head, format!("item-{head}-{n}")))
+        .collect();
+    log.extend(items.iter().cloned());
+    items
 }
