@@ -5,10 +5,11 @@
 //! idempotency table and timers on replay. The log holds facts, not commands.
 //!
 //! ```text
-//! u8   version (1)
+//! u8   version (1 or 2)
 //! u8   flags: bit 0 idempotency key present, bit 1 timer id present
 //! u64  timestamp, nanoseconds since the Unix epoch
 //! u128 idempotency key            (if flag bit 0)
+//! var  scope length, scope bytes  (version 2 only)
 //! u64  id of the timer that fired (if flag bit 1)
 //! var  key length, key bytes
 //! var  reply length, reply bytes
@@ -21,11 +22,22 @@
 //! continuation bit, so that the writer can fill it in after what it counts;
 //! every record of this format has its fact count and fact lengths in that
 //! form, and no other form of them is read.
+//!
+//! The scope of an idempotency key says whose command it was: the engine
+//! writes there the tenant and the principal of the caller, and a repeat of
+//! the command is answered from memory only for a caller of the same scope.
+//! A record of version 2 is one with an idempotency key and its scope, and
+//! always has flag bit 0. Every other record is of version 1, as every
+//! record was before keys had scopes; the command of a record of version 1
+//! with an idempotency key answers a repeat from any caller.
 
 use crate::error::CodecError;
 use crate::ids::{IdemKey, Timestamp};
 
+/// The version of a record with no scope.
 const VERSION: u8 = 1;
+/// The version of a record with an idempotency key and its scope.
+const SCOPED: u8 = 2;
 const HAS_IDEM: u8 = 1;
 const HAS_TIMER: u8 = 2;
 
@@ -89,11 +101,43 @@ pub struct RecordWriter<'a> {
 }
 
 impl<'a> RecordWriter<'a> {
-    /// Starts a record at the end of `out`.
+    /// Starts a record at the end of `out`. It is of version 1: a command
+    /// rebuilt from it with an idempotency key answers a repeat from any
+    /// caller.
     pub fn begin(
         out: &'a mut Vec<u8>,
         at: Timestamp,
         idem: Option<IdemKey>,
+        timer: Option<u64>,
+        key: &[u8],
+        reply: &[u8],
+    ) -> RecordWriter<'a> {
+        RecordWriter::start(out, at, idem.map(|k| (k, None)), timer, key, reply)
+    }
+
+    /// Starts a record at the end of `out` whose idempotency key, if it has
+    /// one, is remembered for its scope alone: the key and its scope are
+    /// written into a record of version 2. Without an idempotency key the
+    /// record is of version 1, the same bytes as [`RecordWriter::begin`]
+    /// writes.
+    pub fn begin_scoped(
+        out: &'a mut Vec<u8>,
+        at: Timestamp,
+        idem: Option<(IdemKey, &[u8])>,
+        timer: Option<u64>,
+        key: &[u8],
+        reply: &[u8],
+    ) -> RecordWriter<'a> {
+        let idem = idem.map(|(k, scope)| (k, Some(scope)));
+        RecordWriter::start(out, at, idem, timer, key, reply)
+    }
+
+    /// Starts a record of version 2 if there is an idempotency key with a
+    /// scope, and of version 1 otherwise.
+    fn start(
+        out: &'a mut Vec<u8>,
+        at: Timestamp,
+        idem: Option<(IdemKey, Option<&[u8]>)>,
         timer: Option<u64>,
         key: &[u8],
         reply: &[u8],
@@ -105,11 +149,16 @@ impl<'a> RecordWriter<'a> {
         if timer.is_some() {
             flags |= HAS_TIMER;
         }
-        out.push(VERSION);
+        let scoped = matches!(idem, Some((_, Some(_))));
+        out.push(if scoped { SCOPED } else { VERSION });
         out.push(flags);
         out.extend_from_slice(&at.0.to_le_bytes());
-        if let Some(k) = idem {
+        if let Some((k, scope)) = idem {
             out.extend_from_slice(&k.0.to_le_bytes());
+            if let Some(scope) = scope {
+                put_var(out, scope.len() as u64);
+                out.extend_from_slice(scope);
+            }
         }
         if let Some(t) = timer {
             out.extend_from_slice(&t.to_le_bytes());
@@ -192,6 +241,10 @@ pub struct RecordView<'a> {
     pub at: Timestamp,
     /// The idempotency key of the command, if it had one.
     pub idem: Option<IdemKey>,
+    /// The scope of the idempotency key: who sent the command, as the
+    /// engine wrote it. `None` in a record of version 1, written without a
+    /// scope, whose command answers a repeat from any caller.
+    pub scope: Option<&'a [u8]>,
     /// The timer whose firing caused the command, if any.
     pub timer: Option<u64>,
     /// The routing key.
@@ -203,29 +256,41 @@ pub struct RecordView<'a> {
 }
 
 impl<'a> RecordView<'a> {
-    /// Parses a record payload.
+    /// Parses a record payload of either version.
     pub fn parse(payload: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
         if payload.len() < 10 {
             return Err(truncated());
         }
-        if payload[0] != VERSION {
-            return Err(CodecError::new(format!(
-                "unknown record version {}",
-                payload[0]
-            )));
-        }
+        let scoped = match payload[0] {
+            VERSION => false,
+            SCOPED => true,
+            version => {
+                return Err(CodecError::new(format!("unknown record version {version}")));
+            }
+        };
         let flags = payload[1];
         let at = Timestamp(u64::from_le_bytes(payload[2..10].try_into().unwrap()));
         let mut p = &payload[10..];
-        let idem = if flags & HAS_IDEM != 0 {
+        let (idem, scope) = if flags & HAS_IDEM != 0 {
             if p.len() < 16 {
                 return Err(truncated());
             }
             let k = u128::from_le_bytes(p[..16].try_into().unwrap());
             p = &p[16..];
-            Some(IdemKey(k))
+            let scope = if scoped {
+                Some(take_bytes(&mut p)?)
+            } else {
+                None
+            };
+            (Some(IdemKey(k)), scope)
+        } else if scoped {
+            // The same record without a scope is of version 1, and a record
+            // has one form.
+            return Err(CodecError::new(
+                "a record of version 2 without an idempotency key",
+            ));
         } else {
-            None
+            (None, None)
         };
         let timer = if flags & HAS_TIMER != 0 {
             if p.len() < 8 {
@@ -252,6 +317,7 @@ impl<'a> RecordView<'a> {
         Ok(RecordView {
             at,
             idem,
+            scope,
             timer,
             key,
             reply,
