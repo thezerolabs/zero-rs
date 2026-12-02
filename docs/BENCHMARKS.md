@@ -639,6 +639,111 @@ target/release/zr-bench cluster --partitions 4 --threads 8 --depth 512 --dir DIR
 
 Give each run a new, empty directory on the disk being measured.
 
+## A group on separate machines
+
+**Not yet run on real machines.** Nothing in this section has been
+measured. It has been run with three processes on one machine, at sizes of
+a fraction of a second, to see that it works, and no figure of it is in any
+table of this document. The commands are written out so that the first run
+on real machines has nothing left to work out.
+
+`cluster` runs its three replicas in one process. `node` is one of those
+replicas as a process of its own, so that a group can be put on three
+machines with a network between them. No node takes an order about the
+benchmark from another machine: someone starts each node on its machine,
+and it runs until it is killed or for `--stop-after` seconds from its
+start. A node that stops after its set time prints what its storage and
+its links did; a node that is killed prints nothing more.
+
+The nodes can be started in any order. Each listens for the others at
+once, and starts its replicas only when all of them listen, so that the
+group forms as the group of `cluster` does.
+
+In the commands below `A`, `B` and `C` stand for the addresses of the
+three machines on the network the replicas are to use, `7100` for the port
+of their links and `7200` for the port of the native protocol. `DIR` is a
+new, empty directory on the disk being measured, on each machine; leave
+out `--dir DIR --sync full` for logs in memory. The options of a node can
+also be put in a file, one to a line, and given with `--config FILE`. For
+links over TLS, give each node `--tls-names NAME,NAME,NAME --tls-ca FILE
+--tls-cert FILE --tls-key FILE`: the name of every replica, the group's
+certificate authority, and the node's own certificate and key.
+
+Each run of `cluster` starts a new group. For figures to set beside its
+table, start the three nodes anew, with new directories, for each case.
+
+### Callers on another machine, over the native protocol
+
+On machine A, and on B and C with `--id 1` and `--id 2` and their own
+address after `--listen`:
+
+```text
+target/release/zr-bench node --id 0 --peers A:7100,B:7100,C:7100 --listen A:7200 --partitions 4 --dir DIR --sync full --stop-after 600
+```
+
+Then on the machine of the callers, one of these for each case:
+
+```text
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 4 --depth 64
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 4 --depth 256
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 8 --depth 512
+target/release/zr-bench drive --nodes A:7200,B:7200,C:7200 --partitions 4 --threads 16 --depth 1024
+```
+
+`drive` asks the nodes which of them is the primary of each partition and
+prints it, then prints the case, and then one caller with one command at a
+time, in the lines of `cluster`. Each caller has a connection of its own to
+the primary, and `--partitions` must be what the nodes were given. A
+node's server reads its connections on one thread unless the node is given
+`--edges N`. What the storage and the links of each node did is printed by
+that node when its `--stop-after` is over, so give the nodes time enough
+for the run.
+
+### Callers in the primary's process
+
+On machine A, and on B and C with `--id 1` and `--id 2`, with the same
+case on all three:
+
+```text
+target/release/zr-bench node --id 0 --peers A:7100,B:7100,C:7100 --partitions 4 --dir DIR --sync full --stop-after 600 --callers on --threads 4 --depth 64
+```
+
+No machine can be told beforehand that it will be the primary, so every
+node is given the case. When the group has formed, the node that is the
+primary of every partition runs the case on its own runtime, as the
+callers of `cluster` run in the process of its group: it prints the case,
+then one caller with one command at a time, then what its storage and its
+links did, and stops. The other two print which node the primaries are on,
+and print their storage and their links when their set time is over. Where
+the primaries have come to be on more than one node, no node runs the
+case: every node says so, and the three are to be killed and started
+again.
+
+### What the links take
+
+Two ends of a link with no runtime behind them, on two of the machines:
+
+```text
+target/release/zr-bench link --id 1 --peers A:7100,B:7100 --stop-after 120
+target/release/zr-bench link --id 0 --peers A:7100,B:7100 --seconds 5
+```
+
+The first, on B, sends back what it is asked to. The second, on A, sends
+B one message at a time and prints how long each took to come back. The
+message has 15 bytes, the smallest a link carries over TLS. With the four
+options of TLS the round trip goes over TLS.
+
+### What is measured where
+
+Every latency is measured in the process that waits for the answer, from
+just before it hands the command or the message over to just after it has
+the answer, on that machine's clock alone. No figure is the difference
+between the clocks of two machines.
+
+These commands do not measure how long a group takes to answer again after
+the machine of a primary fails, nor how the latency of one durable command
+divides between the disk, the link and the engine.
+
 ## Output
 
 ### The Mac

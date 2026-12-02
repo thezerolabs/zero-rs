@@ -275,7 +275,7 @@ impl NodeLinks {
     }
 
     /// The links as a runtime takes them.
-    fn shared(&self) -> Arc<dyn PeerLinks> {
+    pub(crate) fn shared(&self) -> Arc<dyn PeerLinks> {
         match &self.kind {
             Kind::Plain(links) => links.clone(),
             Kind::Tls(links) => links.clone(),

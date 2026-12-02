@@ -1060,6 +1060,7 @@ dependencies = [
 name = "zero-rs-bench"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "rcgen",
  "zero-rs-base",
  "zero-rs-blob",

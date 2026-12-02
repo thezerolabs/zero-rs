@@ -21,6 +21,9 @@
 //! zr-bench drive --nodes ADDR,ADDR,ADDR [--partitions 4] [--threads 4]
 //!          [--depth 64] [--seconds 5] [--keys 10000] [--payload BYTES]
 //!          [--idem on|off]
+//! zr-bench link --id N --peers ADDR,ADDR [--seconds S [--to N]]
+//!          [--stop-after SECONDS]
+//!          [--tls-names NAME,NAME --tls-ca FILE --tls-cert FILE --tls-key FILE]
 //! ```
 //!
 //! `--duration` is another name for `--seconds`. A run or an option that
@@ -160,6 +163,17 @@
 //! through the native protocol only: it has no subscribers, and what the
 //! engines, the storage and the links did is not its to print (DX24009).
 //!
+//! `link` is run only when it is asked for, and reads options of its own.
+//! It is one end of the links of a group with no runtime behind them,
+//! plain or over TLS as the links of a `node` are, and with the same
+//! `--id` and `--peers`. Every end sends back the messages it is asked to.
+//! An end given `--seconds` sends one message at a time to node `--to`,
+//! which is the node after it unless given, times each from just before it
+//! hands the message to its link to just after the message is back, prints
+//! the round trips, and stops; the other ends run until they are killed or
+//! for `--stop-after` seconds. The message is the smallest a link carries
+//! over TLS: fifteen bytes (DX24011).
+//!
 //! `allocs` counts the heap allocations made per command, on every thread,
 //! while one caller keeps 64 commands on their way. It counts once the
 //! runtime is warm for that load, on the same thread and at the same depth:
@@ -177,6 +191,7 @@ use zero_rs_bench::compare::{self, Level, Shape};
 use zero_rs_bench::drive::{
     CASE_OPTIONS, Cases, DRIVE_OPTIONS, DriveOptions, RemoteGroup, drive_loop,
 };
+use zero_rs_bench::link::{self, LINK_OPTIONS, LinkEnd};
 use zero_rs_bench::node::{NODE_OPTIONS, Node, NodeLinks, NodeOptions, wait_for_peers};
 use zero_rs_bench::{
     Args, Caller, Counted, Listeners, Load, LocalGroup, Options, REPLICAS, closed_loop, group_loop,
@@ -230,6 +245,10 @@ fn main() {
     }
     if args.words.first().is_some_and(|what| what == "drive") {
         run_drive(&args);
+        return;
+    }
+    if args.words.first().is_some_and(|what| what == "link") {
+        run_link(&args);
         return;
     }
     let options = Options::from_args(&args);
@@ -696,6 +715,63 @@ fn run_drive(args: &Args) {
         drive_loop(&group, cases.threads, cases.depth, &load, cases.duration)
     );
     println!("{}", drive_loop(&group, 1, 1, &load, cases.duration));
+}
+
+/// Runs one end of the links of a group with no runtime behind them: it
+/// sends back the messages it is asked to, and with `--seconds` it times
+/// the round trips of its own messages to another end.
+fn run_link(args: &Args) {
+    args.only(LINK_OPTIONS);
+    let options = NodeOptions::from_args(args);
+    let me = options.id;
+    let nodes = options.peers.len();
+    let started = Instant::now();
+    let end = LinkEnd::start(&options).unwrap_or_else(|e| panic!("{e}"));
+    println!(
+        "zero-rs {}: node {me} of {nodes} at the ends of {} links, at {}, with no runtime behind them: sends back the messages of {} bytes that it is asked to",
+        env!("CARGO_PKG_VERSION"),
+        options.links(),
+        end.at(),
+        link::MESSAGE
+    );
+    match args.get("seconds") {
+        Some(_) => {
+            let seconds: f64 = args.num("seconds", 5.0);
+            let next = (usize::from(me) + 1) % nodes;
+            let to: usize = args.num("to", next);
+            assert!(
+                to != usize::from(me) && to < nodes,
+                "--to {to}: the number of another node of --peers"
+            );
+            let to = u16::try_from(to).expect("the number of a node");
+            let trips = end
+                .round_trips(
+                    to,
+                    Duration::from_secs_f64(seconds),
+                    Duration::from_secs(30),
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+            println!("{trips}");
+        }
+        None => {
+            assert!(
+                args.get("to").is_none(),
+                "--to: says where the messages of --seconds go, and there is no --seconds"
+            );
+            match options.stop_after {
+                Some(time) => std::thread::sleep(time.saturating_sub(started.elapsed())),
+                None => loop {
+                    std::thread::park();
+                },
+            }
+        }
+    }
+    let s = end.stats();
+    println!(
+        "links of node {me}: {} messages sent, {} received, {} dropped; {} connections made, {} refused",
+        s.sent, s.received, s.dropped, s.connects, s.refused
+    );
+    end.stop();
 }
 
 /// Runs the zero-rs driver of the load shape that `bench/compare/README.md`

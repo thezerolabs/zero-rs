@@ -4,7 +4,9 @@
 //! before it starts its replicas, and a node stops after its set time.
 //! `zr-bench drive` runs the cases of `cluster` against such a group, with
 //! its logs in memory and on disk, and with `--callers on` the node that is
-//! the primary runs them with callers of its own.
+//! the primary runs them with callers of its own. `zr-bench link` times a
+//! message that goes round between two such processes with no runtime
+//! behind their links.
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpListener};
@@ -692,5 +694,78 @@ fn three_node_processes_whose_links_go_over_tls_commit_a_command() {
     deposit(&mut client, "alice");
     assert_eq!(balance(&mut client, "alice"), 2);
     drop(group);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Runs two `zr-bench link` processes on the loopback interface, one that
+/// sends back and one that times its round trips to it for a fifth of a
+/// second, and returns what the second printed.
+fn round_trips_between_two_processes(tls: Option<&Path>) -> String {
+    for _ in 0..5 {
+        let peers: Vec<String> = free_addresses(2)
+            .iter()
+            .map(SocketAddr::to_string)
+            .collect();
+        let end = |node: usize, more: &[&str]| {
+            let mut args = strings(&["link", "--id", &node.to_string()]);
+            args.extend(strings(&["--peers", &peers.join(",")]));
+            if let Some(dir) = tls {
+                args.extend(strings(&[
+                    "--tls-names",
+                    &NAMES[..2].join(","),
+                    "--tls-ca",
+                    text(&dir.join("ca.pem")),
+                    "--tls-cert",
+                    text(&dir.join(format!("node{node}.pem"))),
+                    "--tls-key",
+                    text(&dir.join(format!("node{node}-key.pem"))),
+                ]));
+            }
+            args.extend(strings(more));
+            args
+        };
+        let mut other = NodeProcess::start(&end(1, &["--stop-after", BACKSTOP]));
+        match other.line_with("sends back the messages of 15 bytes") {
+            Ok(_) => {}
+            Err(why) if lost_its_port(&why) => continue,
+            Err(why) => panic!("the end that sends back did not start: {why}"),
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+            .args(end(0, &["--seconds", "0.2"]))
+            .output()
+            .expect("the end that measures ran");
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        if lost_its_port(&errors) {
+            continue;
+        }
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{said}{errors}");
+        return said;
+    }
+    panic!("no two free ports in five tries");
+}
+
+#[test]
+fn a_message_goes_round_between_two_link_processes_over_plain_links_and_over_tls() {
+    let root = scratch("link");
+    write_certificates(&root);
+    for (links, tls) in [("plain", None), ("TLS", Some(root.as_path()))] {
+        let said = round_trips_between_two_processes(tls);
+        for what in [
+            format!("node 0 of 2 at the ends of {links} links, at 127.0.0.1:").as_str(),
+            "link: a message of 15 bytes from node 0 to node 1 and back, one at a time",
+            "  round trip µs: min ",
+            "links of node 0: ",
+        ] {
+            assert!(said.contains(what), "{links}: no {what:?} in {said}");
+        }
+        let trips: u64 = said
+            .lines()
+            .find(|line| line.contains(" round trips in "))
+            .and_then(|line| line.split_whitespace().next())
+            .and_then(|trips| trips.parse().ok())
+            .unwrap_or_else(|| panic!("{links}: no count of round trips in {said}"));
+        assert!(trips > 0, "{links}: {said}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

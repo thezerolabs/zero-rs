@@ -19,7 +19,9 @@
 //! A group whose replicas are separate processes, on one machine or on
 //! several, is made of [`node`]s that an operator starts. The cases of
 //! `cluster` are run against such a group by callers that reach it over
-//! the native protocol ([`drive`]).
+//! the native protocol ([`drive`]), or by callers in the process of the
+//! node that is the primary. What the links between two nodes take of a
+//! latency, with no runtime behind them, is measured by [`link`].
 //!
 //! Beside these, [`compare`] is the zero-rs driver of one load shape that
 //! is written out for any system, so that their figures can be set side by
@@ -45,6 +47,7 @@ mod cluster;
 pub mod compare;
 pub mod drive;
 mod h3;
+pub mod link;
 mod load;
 pub mod node;
 mod options;
