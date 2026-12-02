@@ -719,11 +719,15 @@ fn connections_that_say_nothing_hold_the_inbound_slots_only_until_their_setup_ti
     let mut group = Group::new();
     let (la, _ca) = group.node(0, ours.peer(0), cfg);
     let (lb, cb) = group.node(1, ours.peer(1), cfg);
+    // The clock starts before the connections exist, so before the node
+    // starts the setup clock of either: the node may take a connection in
+    // and start its clock before `connect` has returned here, and on a busy
+    // machine this thread may wait long after that to run again.
+    let began = Instant::now();
     // Two connections that never begin a handshake take both slots...
     let mut silent: Vec<TcpStream> = (0..2)
         .map(|_| TcpStream::connect(lb.local_addr()).unwrap())
         .collect();
-    let began = Instant::now();
     // ...so a third is closed at once.
     let mut third = TcpStream::connect(lb.local_addr()).unwrap();
     wait_for(|| lb.stats().refused == 1);
