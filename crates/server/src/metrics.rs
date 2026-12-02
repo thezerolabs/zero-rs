@@ -324,7 +324,7 @@ pub(crate) fn render(
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.udp_read_errors);
     }
     let name = "zr_edge_closed_at_limit_total";
-    let help = "TCP connections closed as soon as they were taken in, with nothing sent, because the edge held as many connections as each edge may.";
+    let help = "TCP connections closed as soon as they were taken in, with nothing sent, because the edge held as many connections as each edge may or its table had no free slot.";
     header(&mut out, name, COUNTER, help);
     for (i, edge) in edges.iter().enumerate() {
         let _ = writeln!(out, "{name}{{edge=\"{i}\"}} {}", edge.closed_at_limit);

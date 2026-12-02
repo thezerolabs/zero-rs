@@ -306,8 +306,10 @@ pub struct EdgeStats {
     pub protocols: Vec<ProtocolStats>,
     /// TCP connections the edge closed as soon as it had taken them in,
     /// with nothing sent, because it held as many connections as
-    /// [`ServerConfig::max_connections`] allows each edge, since the server
-    /// started.
+    /// [`ServerConfig::max_connections`] allows each edge or its table had
+    /// no free slot, since the server started. HTTP/3 connections refused
+    /// at the limit are not counted here: the edge's QUIC endpoint refuses
+    /// them itself.
     ///
     /// [`ServerConfig::max_connections`]: crate::ServerConfig::max_connections
     pub closed_at_limit: u64,
