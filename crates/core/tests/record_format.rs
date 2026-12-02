@@ -198,6 +198,83 @@ fn a_fact_count_or_length_in_any_form_but_the_four_bytes_the_writer_writes_is_re
     }
 }
 
+#[test]
+fn a_length_in_another_form_is_refused_for_its_form_and_a_record_cut_short_as_truncated() {
+    let one: &[u8] = &[0x81, 0x80, 0x80, 0x00];
+    let three: &[u8] = &[0x83, 0x80, 0x80, 0x00];
+    fn why(bytes: &[u8]) -> String {
+        RecordView::parse(bytes)
+            .expect_err("the record is refused")
+            .to_string()
+    }
+    let overlong = why(&by_hand(&[0x81, 0x00], one, &[(three, b"abc")]));
+    assert!(overlong.contains("shortest form"), "{overlong}");
+    let mut wide = vec![0x80; 9];
+    wide.push(0x02);
+    let wide = why(&by_hand(&wide, one, &[(three, b"abc")]));
+    assert!(wide.contains("past 64 bits"), "{wide}");
+    for record in [
+        by_hand(&[1], &[1], &[(three, b"abc")]),
+        by_hand(&[1], one, &[(&[0x83, 0x80, 0x80, 0x80, 0x00], b"abc")]),
+        by_hand(&[1], one, &[(&[3, 0x80, 0x80, 0x00], b"abc")]),
+    ] {
+        let not_four = why(&record);
+        assert!(not_four.contains("four-byte form"), "{not_four}");
+    }
+    let good = by_hand(&[1], one, &[(three, b"abc")]);
+    assert!(RecordView::parse(&good).is_ok());
+    for end in 0..good.len() {
+        let cut = why(&good[..end]);
+        assert!(cut.contains("truncated"), "cut at {end}: {cut}");
+    }
+}
+
+#[test]
+fn a_fact_written_by_taking_away_bytes_written_before_it_never_panics_and_is_never_read() {
+    // Where the second fact begins.
+    let start = {
+        let mut out = Vec::new();
+        let mut writer = RecordWriter::begin(
+            &mut out,
+            Timestamp(1),
+            Some(IdemKey(3)),
+            None,
+            b"key",
+            b"reply",
+        );
+        writer.fact(|b| b.extend_from_slice(b"first"));
+        writer.fact(|b| b.extend_from_slice(b"second"));
+        writer.finish();
+        out.len() - b"second".len()
+    };
+    // What the fill writes after it has cut the record short.
+    let tails: [&[u8]; 3] = [b"", b"\x00", b"\x81\x80"];
+    for keep in 0..start {
+        for and_then in tails {
+            let mut out = Vec::new();
+            let mut writer = RecordWriter::begin(
+                &mut out,
+                Timestamp(1),
+                Some(IdemKey(3)),
+                None,
+                b"key",
+                b"reply",
+            );
+            writer.fact(|b| b.extend_from_slice(b"first"));
+            writer.fact(|b| {
+                b.truncate(keep);
+                b.extend_from_slice(&and_then[..and_then.len().min(start - 1 - keep)]);
+            });
+            writer.fact(|b| b.extend_from_slice(b"after"));
+            assert_eq!(writer.finish(), 3);
+            assert!(
+                RecordView::parse(&out).is_err(),
+                "a record whose second fact cut it to {keep} bytes parses"
+            );
+        }
+    }
+}
+
 /// The most bytes the engine lets a record take with its frame: what four
 /// bytes of seven bits each can count.
 const LARGEST: usize = (1 << 28) - 1;
