@@ -852,6 +852,14 @@ impl SegmentStore {
             }
             scans.push(scan);
         }
+        // A release empties each segment before it removes it. One whose
+        // removal failed is left empty, and one whose removal a failed sync
+        // of the directory left in doubt can come back at a crash, empty,
+        // below a gap that a later release left: the empty files before
+        // the first that holds anything go first, and the log is what
+        // follows them.
+        let empty = scans.iter().take_while(|s| s.units == 0).count();
+        let passed: Vec<u64> = scans.drain(..empty).map(|s| s.seq).collect();
         let classed = class_log(layout, n, &scans).map_err(unsound)?;
 
         let mut disk = Disk {
@@ -866,7 +874,10 @@ impl SegmentStore {
             in_flight: None,
         };
         // What the rule asks for, as steps.
-        let mut ios = Vec::new();
+        let mut ios: Vec<Io> = passed
+            .iter()
+            .map(|&seq| Io::Unlink { seq, spare: false })
+            .collect();
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
         for step in &classed.steps {
@@ -1505,9 +1516,10 @@ impl SegmentStore {
     }
 
     /// A release (DX15230): the batches that start at `upto` or before it
-    /// are hidden, and the segments that hold nothing later are removed,
-    /// lowest first, each removal durable before the next, so that
-    /// whatever a crash leaves is a whole log that starts later. When no
+    /// are hidden, and the segments that hold nothing later are emptied
+    /// and removed, lowest first, each removal durable before the next, so
+    /// that whatever a crash leaves is a whole log that starts later, and
+    /// empty files before it that a start passes over. When no
     /// batch above the position released is left, every segment goes and
     /// the next append starts the log anew, at any position. The file
     /// prepared ahead stays.
@@ -1547,11 +1559,24 @@ impl SegmentStore {
             gone -= 1;
         }
         let removed: Vec<Seg> = self.segs.drain(..gone).collect();
+        // Each is emptied before it goes, as a cut empties what it
+        // removes: a removal that a failed sync of the directory leaves in
+        // doubt can come back at a crash after later syncs succeeded, and
+        // what comes back then holds nothing a start could take.
         let ios = removed
             .iter()
-            .map(|seg| Io::Unlink {
-                seq: seg.seq,
-                spare: false,
+            .flat_map(|seg| {
+                [
+                    Io::SetLen {
+                        seq: seg.seq,
+                        units: 0,
+                        spare: false,
+                    },
+                    Io::Unlink {
+                        seq: seg.seq,
+                        spare: false,
+                    },
+                ]
             })
             .collect();
         let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
