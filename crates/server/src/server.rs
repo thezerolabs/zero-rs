@@ -376,6 +376,25 @@ impl<'r, A: App> ServerBuilder<'r, A> {
             threads: Vec::new(),
             addrs,
         };
+        // Every edge's checks are made and asked before any edge takes its
+        // port or starts, so a server refused here leaves nothing running.
+        // A listener with TLS carries the server name a client asks for.
+        let named = shared.config.listeners.iter().enumerate().find(|(_, l)| {
+            l.protocol.needs_tls() || (l.protocol == Protocol::Smtp && shared.config.tls.is_some())
+        });
+        let mut edge_checks = Vec::with_capacity(edges);
+        for index in 0..edges {
+            let checks = (self.checks)(index);
+            if let Some(why) = checks.misconfigured()
+                && let Some((at, listener)) = named
+            {
+                return Err(ServerError::Config(format!(
+                    "listener {at} ({:?} on {}) carries the server name a client asks for, and {why}",
+                    listener.protocol, listener.addr
+                )));
+            }
+            edge_checks.push(checks);
+        }
         for (index, poll) in polls.into_iter().enumerate() {
             let waker = wakers[index].clone();
             let wake = waker.clone();
@@ -439,7 +458,7 @@ impl<'r, A: App> ServerBuilder<'r, A> {
                 index,
                 poll,
                 port,
-                checks: (self.checks)(index),
+                checks: std::mem::take(&mut edge_checks[index]),
                 listeners,
                 quic,
                 steer: steers[index].take(),
