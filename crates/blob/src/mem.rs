@@ -642,4 +642,55 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn what_tenants_add_is_counted_only_under_a_limit_and_for_at_most_so_many_tenants() {
+        let keyed = |limit| BlobConfig {
+            scope: crate::BlobScope::TenantKeyed {
+                secret: crate::BlobSecret::new([3u8; 32]),
+            },
+            max_added_bytes_per_tenant: limit,
+            ..BlobConfig::default()
+        };
+        let keep = |store: &mut MemBlobStore, tenant: &[u8], content: &[u8]| {
+            let id = store.begin_for(tenant).unwrap();
+            store.write(id, content).unwrap();
+            store.finish(id)
+        };
+        let mut store = MemBlobStore::with_config(keyed(None)).unwrap();
+        keep(&mut store, b"a", b"not counted").unwrap();
+        assert!(
+            store.lock().added.is_empty(),
+            "nothing is counted with no limit"
+        );
+
+        let mut store = MemBlobStore::with_config(keyed(Some(10))).unwrap();
+        // A tenant refused for its own limit is not counted.
+        let refused = keep(&mut store, b"c", b"past the limit");
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("may add 10")),
+            "{refused:?}"
+        );
+        assert!(store.lock().added.is_empty());
+        keep(&mut store, b"a", b"counted").unwrap();
+        // Other tenants add bytes until the store counts as many tenants as
+        // it may.
+        {
+            let mut state = store.lock();
+            for n in 0..65_535u64 {
+                let mut key = [0xffu8; 32];
+                key[..8].copy_from_slice(&n.to_le_bytes());
+                state.added.insert(key, 1);
+            }
+        }
+        // A tenant counted already goes on; a new one is refused, and told
+        // why, and is not counted.
+        keep(&mut store, b"a", b"more").unwrap();
+        let refused = keep(&mut store, b"b", b"new");
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("65536 tenants")),
+            "{refused:?}"
+        );
+        assert_eq!(store.lock().added.len(), 65_536);
+    }
 }

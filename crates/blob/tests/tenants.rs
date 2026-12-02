@@ -114,6 +114,8 @@ fn a_tenants_staged_bytes_are_bounded_and_come_back_when_its_blobs_are_pinned_or
     let config = keyed(|config| {
         config.max_staged_bytes = 1_000;
         config.max_staged_bytes_per_tenant = Some(100);
+        // So that the bytes a tenant adds are counted too.
+        config.max_added_bytes_per_tenant = Some(1_000);
     });
     let sixty = [6u8; 60];
     let fifty = [5u8; 50];
@@ -159,15 +161,17 @@ fn a_tenants_staged_bytes_are_bounded_and_come_back_when_its_blobs_are_pinned_or
 }
 
 #[test]
-fn a_tenant_past_the_bytes_it_may_add_is_refused_full_and_another_tenant_is_not() {
+fn a_tenant_past_the_bytes_it_may_add_is_refused_as_invalid_and_another_tenant_is_not() {
     let config = keyed(|config| config.max_added_bytes_per_tenant = Some(100));
     let sixty = [6u8; 60];
     for (kind, mut store) in stores(3, &config) {
         let store = &mut *store;
         let first = keep(store, b"a", &sixty).expect("kept");
+        // Not `Full`, which says that trying again later may succeed: the
+        // count starts again only when the store is opened again.
         let refused = keep(store, b"a", &[7u8; 60]);
         assert!(
-            matches!(&refused, Err(StoreError::Full(why)) if why.contains("may add 100")),
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("may add 100")),
             "{kind}: {refused:?}"
         );
         // The same content again adds nothing, so it is not refused.
@@ -177,6 +181,18 @@ fn a_tenant_past_the_bytes_it_may_add_is_refused_full_and_another_tenant_is_not(
         // Another tenant's bytes are its own.
         keep(store, b"b", &sixty).expect("b keeps");
         assert_eq!(store.usage(b"b"), usage(0, 0, 60), "{kind}");
+    }
+}
+
+#[test]
+fn with_no_limit_on_the_bytes_a_tenant_adds_they_are_not_counted() {
+    let config = keyed(|_| {});
+    for (kind, mut store) in stores(7, &config) {
+        let store = &mut *store;
+        for tenant in [b"a", b"b", b"c"] {
+            keep(store, tenant, &[tenant[0]; 60]).expect("kept");
+            assert_eq!(store.usage(tenant), TenantUse::default(), "{kind}");
+        }
     }
 }
 

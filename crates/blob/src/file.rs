@@ -5083,4 +5083,112 @@ mod tests {
             }
         }
     }
+
+    /// A file whose thread dies in its sync, as a finish completes it.
+    struct DiesInSync;
+
+    impl File for DiesInSync {
+        fn len(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+
+        fn write_at(&mut self, _offset: u64, _data: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            // Without the message a panic prints.
+            std::panic::resume_unwind(Box::new("the thread died in the sync"))
+        }
+
+        fn set_len(&mut self, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn begin_write_sync(&mut self, _offset: u64, _buf: zr_io::IoBuf) -> io::Result<()> {
+            Err(io::Error::other("not used"))
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(zr_io::IoBuf, io::Result<()>)> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_finish_that_dies_before_its_name_is_given_gives_back_what_it_counted_for_its_tenant() {
+        let disk = disk();
+        let mut config = keyed(3);
+        config.max_added_bytes_per_tenant = Some(100);
+        let store = FileBlobStore::open(disk.dir("b"), config).unwrap();
+        let namer = store.shared.config.scope.namer(b"a");
+        let tenant = namer.key().unwrap();
+        let content = content_ref(&[1u8; 60]);
+        let name = namer.name(&content);
+        let mut dying = store.handle().unwrap();
+        let died = std::thread::spawn(move || {
+            let kept = Written::new(false);
+            dying.publish_for(&tenant, &name, &content, 1, &mut DiesInSync, &kept)
+        })
+        .join();
+        assert!(died.is_err(), "the thread of the finish died");
+        assert!(
+            !store.is_failed(),
+            "no name was given, so the store goes on"
+        );
+        // Through another handle, the tenant may still add up to its limit.
+        let mut other = store.handle().unwrap();
+        let id = other.begin_for(b"a").unwrap();
+        other.write(id, &[2u8; 100]).unwrap();
+        let kept = other.finish(id);
+        assert!(kept.is_ok(), "{kept:?}");
+        assert_eq!(store.tenant_use(b"a").added_bytes, 100);
+    }
+
+    #[test]
+    fn what_tenants_add_is_counted_only_under_a_limit_and_for_at_most_so_many_tenants() {
+        let disk = disk();
+        let mut store = FileBlobStore::open(disk.dir("free"), keyed(3)).unwrap();
+        put_for(&mut store, b"a", b"not counted");
+        assert!(
+            store.shared.added().is_empty(),
+            "nothing is counted with no limit"
+        );
+
+        let mut config = keyed(3);
+        config.max_added_bytes_per_tenant = Some(100);
+        let mut store = FileBlobStore::open(disk.dir("limited"), config).unwrap();
+        put_for(&mut store, b"a", b"counted");
+        // Other tenants add bytes until the store counts as many tenants as
+        // it may.
+        {
+            let mut added = store.shared.added();
+            for n in 0..65_535u64 {
+                let mut key = [0xffu8; 32];
+                key[..8].copy_from_slice(&n.to_le_bytes());
+                added.insert(
+                    key,
+                    Added {
+                        bytes: 1,
+                        pending: 0,
+                    },
+                );
+            }
+        }
+        // A tenant counted already goes on; a new one is refused, and told
+        // why, and is not counted.
+        put_for(&mut store, b"a", b"counted again");
+        let id = store.begin_for(b"b").unwrap();
+        store.write(id, b"new").unwrap();
+        let refused = store.finish(id);
+        assert!(
+            matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("65536 tenants")),
+            "{refused:?}"
+        );
+        assert_eq!(store.shared.added().len(), 65_536);
+        assert!(!store.is_failed());
+    }
 }

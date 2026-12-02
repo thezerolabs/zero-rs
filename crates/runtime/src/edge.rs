@@ -1321,8 +1321,8 @@ mod tests {
     use bytes::Bytes;
     use zr_base::SmallBytes;
     use zr_core::{
-        App, ApplyCtx, CodecError, DecideCtx, Log, PartitionId, QueryCtx, Refusal, RefusalCode,
-        SnapshotStore, StoreError,
+        App, ApplyCtx, BlobRef, CodecError, DecideCtx, Log, PartitionId, QueryCtx, Refusal,
+        RefusalCode, SnapshotStore, StoreError,
     };
     use zr_engine::Outcome;
     use zr_io::{Faults, SimClock, SimDisk};
@@ -2082,5 +2082,60 @@ mod tests {
                 took.as_nanos() / u128::from(rounds)
             );
         }
+    }
+
+    /// Stores `data` for `tenant` through `port` and waits for the answer.
+    fn store_for(
+        port: &mut EdgePort<Held>,
+        request: u64,
+        tenant: &'static [u8],
+        data: Vec<u8>,
+    ) -> Result<BlobRef, Refusal> {
+        port.store_blob_for(1, request, Bytes::from_static(tenant), Bytes::from(data))
+            .unwrap();
+        let deadline = Instant::now() + LONG;
+        loop {
+            match port.poll() {
+                Some(EdgeEvent::BlobStored {
+                    request: answered,
+                    result,
+                    ..
+                }) if answered == request => return result,
+                Some(_) => panic!("no other answer was asked for"),
+                None => {
+                    assert!(Instant::now() < deadline, "the blob was never stored");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tenant_past_the_bytes_it_may_add_is_told_its_limit_and_not_to_try_again() {
+        let config = zr_blob::BlobConfig {
+            scope: zr_blob::BlobScope::TenantKeyed {
+                secret: zr_blob::BlobSecret::new([3u8; 32]),
+            },
+            max_added_bytes_per_tenant: Some(100),
+            ..zr_blob::BlobConfig::default()
+        };
+        let runtime = Runtime::builder(Held {
+            gate: Arc::new(Gate::default()),
+        })
+        .memory()
+        .blobs(zr_blob::MemBlobStore::with_config(config).unwrap())
+        .start()
+        .unwrap();
+        let mut port = runtime.edge(|| {}).unwrap();
+        store_for(&mut port, 1, b"a", vec![1; 60]).expect("within the limit");
+        let refusal = store_for(&mut port, 2, b"a", vec![2; 60]).unwrap_err();
+        // The count starts again only when the store is opened again, so
+        // trying again would be refused again.
+        assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
+        assert_eq!(refusal.retry_after_ms, 0, "{refusal:?}");
+        assert!(refusal.detail.contains("may add 100"), "{refusal:?}");
+        // A smaller blob still fits, and another tenant's bytes are its own.
+        store_for(&mut port, 3, b"a", vec![3; 40]).expect("up to the limit");
+        store_for(&mut port, 4, b"b", vec![4; 60]).expect("another tenant");
     }
 }
