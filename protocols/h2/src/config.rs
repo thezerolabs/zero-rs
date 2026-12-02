@@ -103,7 +103,9 @@ pub struct H2Config {
     /// their block. One more closes the connection with ENHANCE_YOUR_CALM.
     pub max_empty_frames: u32,
     /// How long a client may take to send the connection preface and its
-    /// first SETTINGS frame.
+    /// first SETTINGS frame. It is also how long a shutdown waits for the
+    /// answer to the PING behind its first GOAWAY before it sends the
+    /// second.
     pub handshake_timeout: Nanos,
     /// How long a connection may stay open with no stream on it. After that
     /// it is shut down with GOAWAY.

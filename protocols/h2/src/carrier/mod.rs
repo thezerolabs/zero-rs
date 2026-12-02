@@ -51,6 +51,14 @@ const ABANDONED: u64 = 1;
 /// connections hold has no room for its body.
 const SHORT_OF_MEMORY: &str = "the server is short of memory";
 
+/// The highest stream id there can be, which the first GOAWAY of a shutdown
+/// names.
+const LAST_STREAM_ID: u32 = 0x7fff_ffff;
+
+/// The payload of the PING sent behind the first GOAWAY of a shutdown. Its
+/// answer says that the client has seen that GOAWAY.
+const DRAIN_PING: [u8; 8] = *b"shutdown";
+
 /// What the carrier is doing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Phase {
@@ -61,8 +69,14 @@ enum Phase {
     Settings,
     /// Serving requests.
     Open,
-    /// GOAWAY has been sent. The streams that are open are finished and new
-    /// ones are discarded.
+    /// The server is stopping with streams open. A GOAWAY that names the
+    /// highest stream id there can be has been sent, with a PING behind it.
+    /// Requests the client sent before it heard are still taken on. The
+    /// GOAWAY that names the last of them follows the answer to the PING, a
+    /// GOAWAY from the client, or `drain_deadline`.
+    Announced,
+    /// The GOAWAY that names the last stream taken on has been sent. The
+    /// streams that are open are finished and new ones are discarded.
     Draining,
     /// Nothing more is read. The connection ends once the output is written.
     Closing,
@@ -402,6 +416,9 @@ pub struct H2Carrier<H: HttpHandler> {
     handshake_deadline: Option<Nanos>,
     /// When a connection without streams is shut down.
     idle_deadline: Option<Nanos>,
+    /// When the GOAWAY that names the last stream taken on is sent, if the
+    /// client has not answered the PING of a shutdown by then.
+    drain_deadline: Option<Nanos>,
     /// The wait for the connection to take the output that is in frames,
     /// and when it is given up on. Only bytes that the connection takes
     /// move it, at the minimum rate.
@@ -479,6 +496,7 @@ impl<H: HttpHandler> H2Carrier<H> {
             empty_frames: 0,
             handshake_deadline: None,
             idle_deadline: None,
+            drain_deadline: None,
             stall: None,
             scan_at: None,
             scratch: Vec::new(),
@@ -500,6 +518,15 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// took on, finishes the streams that are open, and then reports
     /// [`Carrier::is_done`]. Streams the client opens from then on are not
     /// served, and the client is free to send them again elsewhere.
+    ///
+    /// With streams open, the client is told in two steps (RFC 9113 section
+    /// 6.8): first a GOAWAY that names the highest stream id there can be,
+    /// with a PING behind it, and then, once the client has answered the
+    /// PING, or after [`H2Config::handshake_timeout`] if it does not, or at
+    /// once if it sends a GOAWAY of its own, the GOAWAY that names the last
+    /// stream taken on. Requests the client sent before it heard the first
+    /// are served. The connection ends when the second has been sent and the
+    /// streams are finished.
     ///
     /// Nothing is sent by this call itself. `next_timeout` asks for `drive`
     /// to be called at once, and `drive` does the rest.
@@ -546,7 +573,7 @@ impl<H: HttpHandler> H2Carrier<H> {
     fn reading(&self) -> bool {
         matches!(
             self.phase,
-            Phase::Preface | Phase::Settings | Phase::Open | Phase::Draining
+            Phase::Preface | Phase::Settings | Phase::Open | Phase::Announced | Phase::Draining
         )
     }
 
@@ -694,13 +721,38 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.close_after_output();
     }
 
-    /// Starts an orderly end: GOAWAY, then the streams that are open are
-    /// finished.
-    fn begin_shutdown(&mut self) {
+    /// Starts the orderly end the server asked for. With streams open the
+    /// client is told first that the connection is going, with a GOAWAY that
+    /// names the highest stream id there can be and a PING, so that what it
+    /// sent before it heard is still taken on; the GOAWAY that names the
+    /// last stream taken on follows (section 6.8). With none, that GOAWAY
+    /// goes at once.
+    fn announce_shutdown(&mut self) {
         self.stopping = false;
-        if !matches!(self.phase, Phase::Preface | Phase::Settings | Phase::Open) {
+        if self.phase != Phase::Open || self.streams.is_empty() {
+            self.begin_shutdown();
             return;
         }
+        frame::put_goaway(&mut self.out, LAST_STREAM_ID, error::NO_ERROR, b"");
+        frame::put_ping(&mut self.out, &DRAIN_PING);
+        self.phase = Phase::Announced;
+        self.handshake_deadline = None;
+        self.idle_deadline = None;
+        self.drain_deadline = Some(self.now.saturating_add(self.config.handshake_timeout));
+    }
+
+    /// Starts an orderly end, or takes the one announced to its second
+    /// step: GOAWAY naming the last stream taken on, then the streams that
+    /// are open are finished.
+    fn begin_shutdown(&mut self) {
+        self.stopping = false;
+        if !matches!(
+            self.phase,
+            Phase::Preface | Phase::Settings | Phase::Open | Phase::Announced
+        ) {
+            return;
+        }
+        self.drain_deadline = None;
         frame::put_goaway(&mut self.out, self.last_handled, error::NO_ERROR, b"");
         self.goaway = Some(self.last_handled);
         if self.streams.is_empty() {
@@ -719,6 +771,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.block = None;
         self.handshake_deadline = None;
         self.idle_deadline = None;
+        self.drain_deadline = None;
         self.scan_at = None;
     }
 
@@ -768,6 +821,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.closed = VecDeque::new();
         self.handshake_deadline = None;
         self.idle_deadline = None;
+        self.drain_deadline = None;
         self.stall = None;
         self.scan_at = None;
     }
@@ -871,7 +925,7 @@ impl<H: HttpHandler> Carrier for H2Carrier<H> {
             }
         }
         if self.stopping {
-            self.begin_shutdown();
+            self.announce_shutdown();
         }
         // A second round only if handling what arrived made the handler want
         // a tick at once.
@@ -922,6 +976,7 @@ impl<H: HttpHandler> Carrier for H2Carrier<H> {
         [
             self.handshake_deadline,
             self.idle_deadline,
+            self.drain_deadline,
             self.stall.map(|pace| pace.deadline()),
             self.scan_at,
             self.block.as_ref().map(|block| block.deadline),
@@ -936,8 +991,8 @@ impl<H: HttpHandler> Carrier for H2Carrier<H> {
         self.phase == Phase::Done
     }
 
-    /// Sends GOAWAY now, carries the open streams through and then ends the
-    /// connection; see [`H2Carrier::shutdown`].
+    /// Sends the first GOAWAY now, carries the open streams through and then
+    /// ends the connection; see [`H2Carrier::shutdown`].
     fn shutdown(
         &mut self,
         conn: &mut dyn Connection,

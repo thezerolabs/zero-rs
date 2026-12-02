@@ -39,18 +39,42 @@ fn stop(s: &mut Session) -> bool {
     zr_gateway::Carrier::shutdown(&mut s.carrier, &mut s.server, &mut s.gateway, s.now)
 }
 
+/// The highest stream id there can be, which the first GOAWAY of a shutdown
+/// with streams open names.
+const ALL: u32 = 0x7fff_ffff;
+
+/// Takes the first GOAWAY of a shutdown with streams open, and the PING
+/// behind it, from what was read, and returns the PING's payload.
+fn announced(s: &mut Session) -> [u8; 8] {
+    assert_eq!(s.next(), goodbye(ALL));
+    let Event::Ping(payload) = s.next() else {
+        panic!("no PING after the first GOAWAY");
+    };
+    payload
+}
+
+/// The client's answer to a PING.
+fn ack(payload: [u8; 8]) -> Vec<u8> {
+    wire::frame(wire::kind::PING, wire::flag::ACK, 0, &payload)
+}
+
 #[test]
 fn a_shutdown_through_the_trait_says_goaway_at_once_and_finishes_what_is_open() {
     let mut s = Session::open_held();
     s.get(1, "/first");
     s.get(3, "/second");
     assert!(stop(&mut s));
-    // The call wrote the GOAWAY itself: it is there to be read without the
-    // carrier being driven again. It names the last stream taken on.
+    // The call wrote the first GOAWAY itself: it is there to be read without
+    // the carrier being driven again. The second, which the answer to the
+    // PING brings, names the last stream taken on.
     assert!(s.read() > 0);
-    assert_eq!(s.next(), goodbye(3));
+    let ping = announced(&mut s);
     assert!(s.events.is_empty());
     assert!(!s.finished);
+    assert!(!s.is_done());
+    s.send(&ack(ping));
+    assert_eq!(s.next(), goodbye(3));
+    assert!(s.events.is_empty());
     assert!(!s.is_done());
 
     // The streams that were open get their responses as if nothing had
@@ -84,9 +108,12 @@ fn a_ping_while_the_connection_drains_is_answered() {
     s.get(1, "/first");
     assert!(stop(&mut s));
     assert!(s.read() > 0);
-    assert_eq!(s.next(), goodbye(1));
+    let ping = announced(&mut s);
     // A client may measure the connection after the GOAWAY, while what it
     // asked for is still being answered.
+    s.expect_alive();
+    s.send(&ack(ping));
+    assert_eq!(s.next(), goodbye(1));
     s.expect_alive();
     s.reply(vec![respond(1)]);
     let got = s.exchange(1);
@@ -125,16 +152,18 @@ fn the_carriers_own_shutdown_asks_to_be_driven_and_goes_the_same_way() {
     assert_eq!(s.next_timeout(), Some(0));
     assert!(!s.is_done());
     s.pump();
-    assert_eq!(s.next(), goodbye(1));
+    let ping = announced(&mut s);
     assert!(s.events.is_empty());
     assert!(!s.is_done());
 
-    // Once is enough: a second call sends no second GOAWAY.
+    // Once is enough: a second call starts nothing again.
     s.carrier.shutdown();
     assert_ne!(s.next_timeout(), Some(0));
     s.pump();
     assert!(s.events.is_empty());
 
+    s.send(&ack(ping));
+    assert_eq!(s.next(), goodbye(1));
     s.reply(vec![respond(1)]);
     assert_eq!(s.exchange(1).status(), 200);
     assert!(s.finished);
@@ -173,10 +202,13 @@ fn streams_opened_after_the_goaway_are_not_served() {
     s.get(1, "/");
     assert!(stop(&mut s));
     s.read();
+    let ping = announced(&mut s);
+    s.send(&ack(ping));
     assert_eq!(s.next(), goodbye(1));
 
-    // The client may have sent these before it heard. They are dropped
-    // without a word, and it is free to send them again elsewhere.
+    // The client may have sent these before it heard the second GOAWAY.
+    // They are dropped without a word, and it is free to send them again
+    // elsewhere.
     s.get(3, "/late");
     s.post(5, "/late", b"with a body");
     s.send(&wire::window_update(5, 100));
@@ -221,6 +253,8 @@ fn the_goaway_names_the_last_stream_that_was_taken_on() {
     s.expect_reset(3, code::REFUSED_STREAM);
     assert!(stop(&mut s));
     s.read();
+    let ping = announced(&mut s);
+    s.send(&ack(ping));
     assert_eq!(s.next(), goodbye(1));
 
     // Nor was a request that was malformed.
@@ -253,7 +287,7 @@ fn a_mistake_during_the_shutdown_still_ends_the_connection_with_its_error() {
     s.get(3, "/");
     assert!(stop(&mut s));
     s.read();
-    assert_eq!(s.next(), goodbye(3));
+    announced(&mut s);
     s.send(&wire::frame(wire::kind::PING, 0, 0, b"short"));
     let (last, why) = s.expect_goaway(code::FRAME_SIZE_ERROR);
     assert_eq!(last, 3);

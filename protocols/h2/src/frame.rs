@@ -136,6 +136,12 @@ pub(crate) fn put_ping_ack(out: &mut Vec<u8>, payload: &[u8; 8]) {
     out.extend_from_slice(payload);
 }
 
+/// Appends a PING frame that asks for an answer.
+pub(crate) fn put_ping(out: &mut Vec<u8>, payload: &[u8; 8]) {
+    put_header(out, 8, kind::PING, 0, 0);
+    out.extend_from_slice(payload);
+}
+
 /// Appends a RST_STREAM frame.
 pub(crate) fn put_rst_stream(out: &mut Vec<u8>, stream: u32, code: u32) {
     put_header(out, 4, kind::RST_STREAM, 0, stream);

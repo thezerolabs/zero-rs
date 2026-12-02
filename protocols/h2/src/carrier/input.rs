@@ -5,7 +5,7 @@
 use zr_gateway::Dispatch;
 use zr_http::HttpHandler;
 
-use super::{Action, Block, Closed, H2Carrier, Phase, Recv, Turn};
+use super::{Action, Block, Closed, DRAIN_PING, H2Carrier, Phase, Recv, Turn};
 use crate::frame::{
     self, FrameHeader, HEADER_LEN, MAX_FRAME_SIZE, MAX_WINDOW, PREFACE, error, flag, kind, setting,
 };
@@ -633,9 +633,16 @@ impl<H: HttpHandler> H2Carrier<H> {
             );
             return;
         };
-        // No PING is sent from this side, so an acknowledgement answers
-        // nothing and is ignored.
-        if !header.has(flag::ACK) {
+        if header.has(flag::ACK) {
+            // The one PING sent from this side follows the first GOAWAY of a
+            // shutdown. Its answer says that the client has seen the GOAWAY,
+            // so every stream it opened before then has arrived, and the
+            // GOAWAY that names the last of them can go. Any other answer
+            // answers nothing and is ignored.
+            if self.phase == Phase::Announced && *payload == DRAIN_PING {
+                self.begin_shutdown();
+            }
+        } else {
             frame::put_ping_ack(&mut self.out, payload);
             self.note_ack(true);
         }
@@ -652,7 +659,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             return;
         }
         // The client is leaving. What is open is finished and nothing new
-        // is started.
+        // is started. In a shutdown that was announced, the client opens
+        // nothing more, so the GOAWAY that names the last stream goes now.
         self.begin_shutdown();
     }
 

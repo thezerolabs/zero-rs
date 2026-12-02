@@ -78,8 +78,17 @@
 //!   all end the connection in order: GOAWAY names the last stream that was
 //!   taken on, the streams that are open are finished, later ones are
 //!   ignored, and then the stream is finished and `is_done()` is true. The
-//!   `shutdown` of the `Carrier` trait does the same and writes the GOAWAY
-//!   before it returns.
+//!   `shutdown` of the `Carrier` trait does the same and writes the first
+//!   GOAWAY before it returns.
+//! * A shutdown of the server's with streams open sends two GOAWAY frames
+//!   (RFC 9113 section 6.8). The first names the highest stream id there
+//!   can be and has a PING behind it; requests the client sent before it
+//!   heard are still served. The second names the last stream taken on,
+//!   and goes when the client answers the PING, when it sends a GOAWAY of
+//!   its own, or [`H2Config::handshake_timeout`] after the first if it does
+//!   neither. The connection ends once the second has gone and the streams
+//!   are finished. With nothing open, one GOAWAY is sent and the connection
+//!   ends.
 //!
 //! # What the connection has to provide
 //!
@@ -136,9 +145,9 @@
 //!   and the stream is finished. The carrier does not linger to read what a
 //!   client is still sending after a GOAWAY; that is for the side that owns
 //!   the socket.
-//! * An orderly shutdown sends one GOAWAY and has no time limit of its own.
-//!   A stream that a handler holds open, such as a tunnel, keeps a draining
-//!   connection open until the owner drops it.
+//! * An orderly shutdown has no time limit of its own, beyond the wait for
+//!   the answer to its PING. A stream that a handler holds open, such as a
+//!   tunnel, keeps a draining connection open until the owner drops it.
 //! * The bound on pending output is looked at after an attempt to send, so a
 //!   piece larger than the bound is fine if the client's windows take enough
 //!   of it at once.

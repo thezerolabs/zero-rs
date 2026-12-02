@@ -56,6 +56,11 @@ impl<H: HttpHandler> H2Carrier<H> {
                 self.begin_shutdown();
             }
         }
+        if self.drain_deadline.is_some_and(|at| at <= now) {
+            // The client has not answered the PING of the shutdown, and has
+            // had the time to. What it sent before it heard has arrived.
+            self.begin_shutdown();
+        }
         if self.scan_at.is_some_and(|at| at <= now) {
             self.scan(gateway);
         }
