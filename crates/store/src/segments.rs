@@ -2600,6 +2600,111 @@ mod tests {
         assert!(!SegmentStore::formatted(&*disk.dir(META)).unwrap());
     }
 
+    #[test]
+    fn a_format_refuses_a_directory_that_holds_segments_and_changes_nothing() {
+        let disk = formatted(4);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, b"kept");
+        drop(store);
+        // The superblock is lost and the segments are not. A format makes
+        // a new replica, whose log is empty: over these files it would
+        // make them its log.
+        let meta = disk.dir(META);
+        meta.remove(SUPERBLOCK_NAME).unwrap();
+        meta.sync().unwrap();
+        let before = disk.dir(LOG).list().unwrap();
+        assert!(!before.is_empty());
+        let refused = SegmentStore::format(&*disk.dir(LOG), disk.dir(META), 9, 0).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(disk.dir(LOG).list().unwrap(), before);
+        assert!(!SegmentStore::formatted(&*disk.dir(META)).unwrap());
+    }
+
+    /// The first position of each batch a start reports.
+    fn firsts(found: &Boot) -> Vec<u64> {
+        found.batches.iter().map(|b| b.first).collect()
+    }
+
+    #[test]
+    fn a_segment_whose_removal_a_failed_directory_sync_left_in_doubt_never_stops_a_start() {
+        let mut back = 0;
+        for seed in 0..64 {
+            let disk = formatted(300 + seed);
+            // Three batches to a segment.
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 9, b"released");
+            let header = |k: usize| check_batch(&frames[k]).unwrap();
+            // The first segment goes and the sync of the directory fails:
+            // whether the removal lasts is settled then, and no later sync
+            // says anything of it.
+            let state = released(&header(2));
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Failed);
+            drop(store);
+            // The process starts again on the machine's cache, and the
+            // second segment goes for good.
+            disk.crash_process();
+            let (mut store, found, _) = boot_n(&disk, 12);
+            assert_eq!(firsts(&found), (4..=9).collect::<Vec<_>>(), "seed {seed}");
+            let state = released(&header(5));
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 6 }), DiskDone::Done);
+            drop(store);
+            disk.crash();
+            if disk.dir(LOG).exists(&segment_file(1)).unwrap() {
+                back += 1;
+            }
+            // Whether its superblock can be trusted or not, the replica
+            // starts, and takes nothing of what it released.
+            if seed % 2 == 1 {
+                let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+                sb.write_at(100, &[0xa5; 8]).unwrap();
+                sb.sync().unwrap();
+            }
+            let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
+            let (_, found, _) = started.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(found.superblock.is_some(), seed % 2 == 0, "seed {seed}");
+            assert_eq!(firsts(&found), vec![7, 8, 9], "seed {seed}");
+        }
+        assert!(back > 0, "no crash brought a removed segment back");
+    }
+
+    #[test]
+    fn a_segment_whose_removal_failed_holds_nothing_a_start_takes_whether_the_superblock_is_trusted_or_not()
+     {
+        for trusted in [true, false] {
+            let disk = formatted(400 + u64::from(trusted));
+            // Three batches to a segment.
+            let (mut store, _, _) = boot_n(&disk, 12);
+            let frames = append(&mut store, 9, b"released");
+            let header = |k: usize| check_batch(&frames[k]).unwrap();
+            let state = released(&header(2));
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            assert_eq!(store.run(DiskOp::Release { upto: 3 }), DiskDone::Done);
+            // The second segment's removal fails: the release stops there,
+            // and its file stays.
+            let state = released(&header(5));
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            disk.fail_next_removes_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Release { upto: 6 }), DiskDone::Failed);
+            drop(store);
+            disk.crash();
+            assert!(disk.dir(LOG).exists(&segment_file(2)).unwrap());
+            if !trusted {
+                let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+                sb.write_at(100, &[0xa5; 8]).unwrap();
+                sb.sync().unwrap();
+            }
+            // A start that cannot trust its superblock knows nothing of the
+            // release, and still takes nothing of the segment it removed.
+            let started = SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12));
+            let (_, found, _) = started.unwrap_or_else(|e| panic!("trusted {trusted}: {e}"));
+            assert_eq!(found.superblock.is_some(), trusted);
+            assert_eq!(firsts(&found), vec![7, 8, 9], "trusted {trusted}");
+        }
+    }
+
     /// The bytes of a segment's file outside the units `at..at + units`.
     fn outside(disk: &SimDisk, seq: u64, at: u32, units: u32) -> Vec<u8> {
         let mut file = disk.read_file(LOG, &segment_file(seq)).unwrap();
