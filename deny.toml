@@ -1,0 +1,73 @@
+# The configuration of cargo-deny: the licences, the advisories, the duplicate versions and the
+# sources of the dependencies.
+#
+#   cargo deny check
+#   cargo deny --manifest-path fuzz/Cargo.toml check
+#
+# The fuzz workspace has a lock file of its own and is not published, but this one file serves it
+# too: the only licence it brings that the root workspace does not is the one excepted below.
+# This file was written for the second version of the configuration format that recent releases
+# of cargo-deny read, from what `cargo metadata` reports for both workspaces. cargo-deny has not
+# been run on it, so a key that the installed release does not know is to be corrected.
+#
+# `cargo deny check advisories` downloads the advisory database (RustSec) when it runs, so it
+# needs the network; the other checks do not. The gate does not run any of this yet.
+
+[advisories]
+version = 2
+# A version that has been yanked from crates.io is refused. A vulnerability, an unsound crate or an
+# unmaintained one is reported by its advisory, and each advisory that is accepted for a reason is
+# listed here with the reason, where there is none today.
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Every licence the dependencies declare, and nothing else. A dependency that declares an
+# expression with `OR` passes if one of its choices is here; an expression with `AND` needs all of
+# them. Who brings what, in the root workspace:
+#   MIT, Apache-2.0   most of them, as "MIT OR Apache-2.0"; the workspace's own crates are MIT
+#   ISC               rustls-webpki and untrusted; ring is "Apache-2.0 AND ISC"
+#   BSD-3-Clause      subtle
+#   Unicode-3.0       unicode-ident, as "(MIT OR Apache-2.0) AND Unicode-3.0"
+# `Unlicense`, `Zlib`, `LGPL-2.1-or-later` and `Apache-2.0 WITH LLVM-exception` appear only as one
+# choice of an `OR`, next to MIT or Apache-2.0, and are not allowed here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+]
+# libfuzzer-sys, which the fuzz workspace uses, declares "(MIT OR Apache-2.0) AND NCSA", the
+# licence of the libFuzzer sources it builds. It is not in the root workspace, where this
+# exception goes unused.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
+
+[bans]
+# The same crate in two versions: warned, not refused. The root workspace has five, each brought
+# in by its dependencies and not by zero-rs:
+#   cpufeatures   0.2 (sha1, sha2) and 0.3 (chacha20, through rand)
+#   getrandom     0.2 (ring) and 0.4 (quinn-proto, rand)
+#   syn           2 (windows-implement, windows-interface) and 3 (serde_derive, thiserror-impl,
+#                 wasm-bindgen-macro-support)
+#   windows-link  0.2 (windows-sys) and 0.100 (windows-core, windows-result, windows-strings)
+#   windows-sys   0.52 (ring) and 0.61 (generator, mio, nu-ansi-term, quinn-udp, socket2)
+# None is skipped, so each shows up in a run. The fuzz workspace has none.
+multiple-versions = "warn"
+# A dependency that accepts any version is refused; a path dependency is not one.
+wildcards = "deny"
+allow-wildcard-paths = true
+# No async runtime, in any crate of the workspace.
+deny = [
+    { crate = "tokio" },
+    { crate = "async-std" },
+    { crate = "smol" },
+]
+
+[sources]
+# Crates come from crates.io or from this workspace, from no other registry and from no git.
+unknown-registry = "deny"
+unknown-git = "deny"
