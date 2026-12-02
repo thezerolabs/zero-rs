@@ -1214,7 +1214,9 @@ fn run_of_lost_headers(seed: u64, replicas: u16, store: LogStore) -> u64 {
                 assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
             }
         }
-        LogStore::Segments(_) => lose_headers(&mut world, i, run, 0x01, seed),
+        LogStore::Segments(_) => {
+            lose_headers(&mut world, i, run, 0x01, seed);
+        }
     }
     world.restart(i);
     let end = before[at + len - 1].0;
@@ -1270,8 +1272,15 @@ fn tells_header_of(kind: PartKind, first: u64) -> bool {
 /// `firsts`: each frame's own header and each copy a mark holds. The parts
 /// are all found before any is damaged, so that a frame found only by a
 /// header damaged first is not missed. Each batch must have had its own
-/// header found, and none may be told of after.
-fn lose_headers(world: &mut ClusterWorld, i: usize, firsts: &[u64], mask: u8, seed: u64) {
+/// header found, and none may be told of after. Returns the parts it
+/// damaged, each with the sequence number of its segment.
+fn lose_headers(
+    world: &mut ClusterWorld,
+    i: usize,
+    firsts: &[u64],
+    mask: u8,
+    seed: u64,
+) -> Vec<(u64, Part)> {
     let aimed: Vec<(u64, Part)> = world
         .segment_parts(i)
         .into_iter()
@@ -1307,6 +1316,7 @@ fn lose_headers(world: &mut ClusterWorld, i: usize, firsts: &[u64], mask: u8, se
         told.is_empty(),
         "seed {seed}: replica {i} still tells headers of {firsts:?}: {told:?}"
     );
+    aimed
 }
 
 #[test]
@@ -1833,6 +1843,72 @@ fn a_replica_whose_last_batch_is_damaged_after_it_was_committed_marks_it_faulty_
             last_batch_damaged(seed, replicas, LogStore::Batches);
             last_batch_damaged(seed, replicas, LogStore::segments(seed));
         }
+    }
+}
+
+/// A group of three on segments. A backup is down while its last batch,
+/// committed and known to be by its superblock, loses its header and the
+/// copy of it that the mark covering it holds: its start keeps the batch
+/// without a header, and nothing says where the log ends, so nothing can
+/// be appended after it. The core learns the header from a peer and writes
+/// the batch again in its place: nothing is cut, and appends go on.
+fn open_end_repaired(seed: u64) {
+    let mut cfg = calm_on_segments(seed, 3, 16);
+    cfg.tune = |c| c.commit_every = 1;
+    let mut world = started(cfg);
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 6);
+    let before = settle(&mut world);
+    for _ in 0..100 {
+        world.advance(MS);
+    }
+    let b = (p + 1) % 3;
+    let last = *world.batch_files(b).last().expect("a replica holds a log");
+    let (at_start, repaired) = (world.report().faulty_at_start, world.counters(b).repaired);
+    world.crash(b);
+    let aimed = lose_headers(&mut world, b, &[last], 0x10, seed);
+    assert!(
+        aimed
+            .iter()
+            .any(|(_, part)| matches!(part.kind, PartKind::HeaderCopy { .. })),
+        "seed {seed}: no mark of replica {b} holds a copy of the header of the batch at {last}: {aimed:?}"
+    );
+    world.restart(b);
+    let end = before.last().expect("a settled group holds a log").0;
+    assert!(
+        world.replica(b).is_some_and(|r| r.commit() >= end),
+        "seed {seed}: replica {b} started with its commit point before {end}\n{}",
+        world.tail(20)
+    );
+    assert_eq!(
+        settle(&mut world),
+        before,
+        "seed {seed}: the log after replica {b} lost the header of its last batch"
+    );
+    assert!(
+        world.report().faulty_at_start > at_start && world.counters(b).repaired > repaired,
+        "seed {seed}: replica {b} kept its last batch without a header and did not repair it"
+    );
+    let p = world.primary().expect("a settled group has a primary");
+    let head = commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    assert!(
+        world.replica(b).is_some_and(|r| r.held() >= head),
+        "seed {seed}: replica {b} appended nothing after the batch it repaired"
+    );
+    assert_eq!(
+        world.report().truncated,
+        0,
+        "seed {seed}: batches were cut off"
+    );
+    rules_kept(&mut world);
+}
+
+#[test]
+fn a_backup_whose_log_ends_in_a_batch_that_lost_its_header_and_its_end_has_it_repaired_and_appends_go_on()
+ {
+    for seed in 0..4 {
+        open_end_repaired(88_500 + seed);
     }
 }
 
