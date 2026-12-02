@@ -1736,4 +1736,39 @@ mod tests {
         assert!(made.is_dir());
         fs::remove_dir_all(&root).unwrap();
     }
+
+    /// A new directory for a test, holding a file, so that a walk up from a
+    /// path in it ends there.
+    fn root_with_a_file(tag: &str) -> PathBuf {
+        let root = temp_dir(tag);
+        fs::create_dir_all(&root).unwrap();
+        drop(fs::File::create(root.join("held")).unwrap());
+        root
+    }
+
+    /// The directories an opening of `path` syncs, in order.
+    fn syncs_of_opening(path: &Path) -> Vec<PathBuf> {
+        let mut synced = Vec::new();
+        StdDir::open_syncing(path, opts(), |dir| {
+            synced.push(dir.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        synced
+    }
+
+    #[test]
+    fn directories_left_by_an_opening_that_died_before_its_syncs_are_synced_by_the_next() {
+        let root = root_with_a_file("left");
+        // An opening made these and its process died before it synced
+        // anything: they are there, and empty.
+        let path = root.join("a").join("b").join("c");
+        fs::create_dir_all(&path).unwrap();
+        assert_eq!(
+            syncs_of_opening(&path),
+            vec![root.join("a").join("b"), root.join("a"), root.clone()],
+            "each level is synced in the directory it is in, lowest first"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
