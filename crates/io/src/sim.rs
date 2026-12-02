@@ -1240,21 +1240,18 @@ impl Disk {
     }
 
     /// Counts the sectors of file `id` whose durable data a write of `data`
-    /// at `offset` puts at risk, and keeps where they are for a test that
-    /// asked.
-    fn count_rewrites(&mut self, id: u64, offset: u64, data: &[u8]) {
-        let Some((held, span)) = self.at_risk(id, offset, data) else {
-            return;
-        };
+    /// at `offset` puts at risk, and gives where they are.
+    fn count_rewrites(&mut self, id: u64, offset: u64, data: &[u8]) -> Option<Range<u64>> {
+        let (held, span) = self.at_risk(id, offset, data)?;
         self.stats.rewritten_sectors += held;
         if let Some(d) = self.dir_of(id) {
             d.stats.rewritten_sectors += held;
         }
-        self.note_rewrite(id, span);
+        Some(span)
     }
 
-    /// Keeps where a write to file `id` went over durable data, the bytes
-    /// `span`, if a test asked for it.
+    /// Keeps where a write to file `id` that was made went over durable
+    /// data, the bytes `span`, if a test asked for it.
     fn note_rewrite(&mut self, id: u64, span: Range<u64>) {
         if self.rewrites.is_none() {
             return;
@@ -2133,8 +2130,9 @@ impl SimDisk {
     /// Starts keeping where writes go over durable data, for a test that
     /// must tell one such write from another: from now on, every write
     /// that leaves out or changes a byte that is not zero in a sector
-    /// already durable is kept with its place. A plain write is kept as
-    /// well as a write-and-sync. Nothing else changes: the disk makes no
+    /// already durable is kept with its place, once it is made; a write
+    /// that fails is not kept. A plain write is kept as well as a
+    /// write-and-sync. Nothing else changes: the disk makes no
     /// random choice for it, and [`SimStats::rewritten_sectors`] counts
     /// what it counted.
     pub fn record_rewrites(&self) {
@@ -2455,14 +2453,17 @@ impl File for SimFile {
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let mut d = self.live()?;
         d.stall();
-        // Only the place is kept, and only for a test that asked: the count
-        // of sectors is of asynchronous writes, as it was.
+        // Only the place is kept, only for a test that asked, and only once
+        // the write is made: the count of sectors is of asynchronous writes,
+        // as it was. A write leaves what is durable as it was.
+        d.write(self.id, offset, data)
+            .map_err(WriteError::into_io)?;
         if d.rewrites.is_some()
             && let Some((_, span)) = d.at_risk(self.id, offset, data)
         {
             d.note_rewrite(self.id, span);
         }
-        d.write(self.id, offset, data).map_err(WriteError::into_io)
+        Ok(())
     }
 
     fn sync(&mut self) -> io::Result<()> {
@@ -2517,8 +2518,13 @@ impl File for SimFile {
             ticket: d.flush.failed,
             stage: Stage::Syncing,
         });
-        d.count_rewrites(self.id, offset, &buf);
+        let risked = d.count_rewrites(self.id, offset, &buf);
         let written = d.write(self.id, offset, &buf);
+        if written.is_ok()
+            && let Some(span) = risked
+        {
+            d.note_rewrite(self.id, span);
+        }
         let sync_fails = written.is_ok() && d.roll_sync_failure(self.id);
         let (lo, hi) = d.faults.latency;
         let due = d.clock.now() + d.rng.range(lo.min(hi), hi.max(lo));
