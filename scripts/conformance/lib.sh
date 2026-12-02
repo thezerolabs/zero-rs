@@ -17,7 +17,7 @@
 #
 # Where the listeners are comes from the runner, in CONF_HOST, CONF_HTTP_PORT, CONF_HTTPS_PORT
 # (TCP for HTTPS, and UDP for HTTP/3 on the same number), CONF_MQTT_PORT, CONF_SMTP_PORT and
-# CONF_SMTPS_PORT. How long one run of a tool may take is CONFORMANCE_TOOL_SECONDS (default 900).
+# CONF_SMTPS_PORT. CONFORMANCE_REQUIRE makes a missing tool a failure (see run.sh). How long one run of a tool may take is CONFORMANCE_TOOL_SECONDS (default 900).
 # A script exits 0 when it passed or was skipped, 1 when a case failed, and 2 for its own error.
 
 conf_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -46,6 +46,11 @@ conf_begin() {
 # conf_run <command>...: runs a tool under a time limit. Status 124 is a run that hit it.
 conf_run() {
   timeout -k 10 "$conf_limit" "$@"
+}
+
+# conf_probe <command>...: runs the short run of a tool that tells its version, under a time limit.
+conf_probe() {
+  timeout -k 5 30 "$@" 2>&1
 }
 
 # conf_case <pass|fail|expected> <name> [<detail>]: records one case. An `expected` case is one that
@@ -86,11 +91,33 @@ conf_write() {
   } > "$conf_results/$conf_protocol.txt"
 }
 
-# conf_skip <what is missing>: the tool is not there. Prints the skipped line, records it and exits.
+# conf_required: whether a missing tool is a failure for this protocol, as CONFORMANCE_REQUIRE says:
+# `all`, or the protocols' names separated by spaces or commas.
+conf_required() {
+  for r in $(echo "${CONFORMANCE_REQUIRE:-}" | tr ',' ' '); do
+    if [ "$r" = all ] || [ "$r" = "$conf_protocol" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# conf_skip <what is missing>: the tool is not there. Prints the skipped line, records it and exits
+# 0; with the protocol in CONFORMANCE_REQUIRE it is a failure instead, and exits 1.
 conf_skip() {
+  if conf_required; then
+    echo "conformance: $conf_protocol: failed: $1 missing, and CONFORMANCE_REQUIRE asks for this protocol"
+    conf_write "failed: $1 missing, and CONFORMANCE_REQUIRE asks for this protocol" ""
+    exit 1
+  fi
   echo "conformance: $conf_protocol: skipped: $1 missing"
   conf_write "skipped: $1 missing" ""
   exit 0
+}
+
+# conf_append <file>: adds the case lines a reader of a tool's output printed.
+conf_append() {
+  cat "$1" >> "$conf_cases"
 }
 
 # conf_end <tool and version> [<note>...]: counts the cases, records them, prints the line, and

@@ -3,6 +3,7 @@
 # project.
 #
 #   scripts/conformance/run.sh [<protocol>...]
+#   scripts/conformance/run.sh selftest
 #       Builds zr-ledger in release, starts it on loopback ports that are free, waits for its
 #       listeners, runs the script of each protocol named (all of them by default, in the order
 #       of PROTOCOLS below), stops the server, and prints one line for each protocol:
@@ -13,8 +14,13 @@
 #       A case that failed is printed after its protocol's line. The result of each protocol is
 #       also written to scripts/conformance/results/<protocol>.txt (date, commit, tool and
 #       version, counts, and each case that failed), and the files are printed at the end, so a
-#       log of a run holds them. Nothing here commits them. Exit status: 0 if no case failed
+#       log of a run holds them. Nothing here commits them. The files of the run (the server's
+#       output, each tool's report, each script's standard error) are kept in a folder of
+#       CONFORMANCE_LOGS that is printed, and removed only when everything passed. Exit status: 0 if no case failed
 #       in any protocol, else 1; 2 if the server could not be built or started.
+#
+# `selftest` tries the readers of the tools' output on the hand-written files in samples/ and starts
+# no server (selftest.sh).
 #
 # The tools are not part of this repository and are never installed by it: a script finds its tool
 # with `command -v` and prints the skipped line if it is not there. A tool that is there and
@@ -33,6 +39,12 @@
 #                              is stopped as soon as the scripts are done, and ends by itself if
 #                              this script is killed
 #   CONFORMANCE_TOOL_SECONDS   the limit of one run of a tool, in seconds (default 900)
+#   CONFORMANCE_REQUIRE        makes a missing tool a failure: `all`, or the protocols' names, separated
+#                              by spaces or commas. For a machine where every tool is installed, so that
+#                              a tool that goes away turns the run red instead of a quiet "skipped". The
+#                              nightly step leaves it off.
+#   CONFORMANCE_LOGS           where each run keeps its files: the output of the server, of every tool,
+#                              its reports and each script's standard error (default target/conformance)
 #   CONFORMANCE_COMMIT         the commit named in the results (default: that of the clone)
 #   CONFORMANCE_RESULTS        where the results go (default: scripts/conformance/results)
 set -u
@@ -41,6 +53,9 @@ here="$root/scripts/conformance"
 PROTOCOLS="http2 http3 websocket mqtt smtp"
 host=127.0.0.1
 
+if [ "${1:-}" = selftest ]; then
+  exec sh "$here/selftest.sh"
+fi
 if [ "$#" -eq 0 ]; then
   set -- $PROTOCOLS
 fi
@@ -54,7 +69,10 @@ for p in "$@"; do
   esac
 done
 
-work="$(mktemp -d)"
+logs="${CONFORMANCE_LOGS:-$root/target/conformance}"
+mkdir -p "$logs"
+work="$(mktemp -d "$logs/run.XXXXXX")"
+keep=yes
 server=""
 stop_server() {
   if [ -n "$server" ] && kill -0 "$server" 2> /dev/null; then
@@ -64,14 +82,20 @@ stop_server() {
       sleep 0.2
       n=$((n + 1))
     done
-    kill -9 "$server" 2> /dev/null
+    if kill -0 "$server" 2> /dev/null; then
+      kill -9 "$server" 2> /dev/null
+    fi
     wait "$server" 2> /dev/null
   fi
   server=""
 }
 finish() {
   stop_server
-  rm -rf "$work"
+  if [ "$keep" = no ]; then
+    rm -rf "$work"
+  else
+    echo "conformance: the files of this run (server output, tool reports, each script's standard error) are in $work"
+  fi
 }
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
@@ -143,11 +167,19 @@ for p in "$@"; do
   sh "$here/$p.sh" > "$work/run-$p.stdout" 2> "$work/run-$p.stderr"
   code=$?
   cat "$work/run-$p.stdout"
-  if [ "$code" -ne 0 ] && ! grep -q "^conformance: $p: passed" "$work/run-$p.stdout"; then
-    echo "conformance: $p: failed: its script exited with $code; the end of what it said: $(tail -n 5 "$work/run-$p.stderr" | tr '\n' ' ')"
+  if ! grep -q "^conformance: $p: " "$work/run-$p.stdout"; then
+    echo "conformance: $p: failed: its script printed no line of its own (exit $code); the end of what it said: $(tail -n 5 "$work/run-$p.stderr" | tr '\n' ' ')"
+    status=1
   fi
   [ "$code" -eq 0 ] || status=1
 done
+
+# A server that died under a tool fails the run, whatever the scripts said.
+if ! kill -0 "$server" 2> /dev/null; then
+  echo "conformance: the sample server is no longer running; the end of its output:"
+  tail -n 20 "$work/server.log"
+  status=1
+fi
 
 stop_server
 for p in "$@"; do
@@ -156,4 +188,5 @@ for p in "$@"; do
     cat "$CONFORMANCE_RESULTS/$p.txt"
   fi
 done
+[ "$status" -ne 0 ] || keep=no
 exit "$status"
