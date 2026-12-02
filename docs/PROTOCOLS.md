@@ -24,8 +24,8 @@ that follow a routing key. It is not a general broker.
 | Topic layout | PUBLISH to `c/<name>/<key>` is a command, to `c/<name>/<key>/<idem>` a command with an idempotency key, to `s/<name>/<key>` a signal. SUBSCRIBE to `t/<key>` follows the routing key. | `protocols/mqtt/tests/carrier.rs` |
 | QoS 0 and QoS 1 publishes | A QoS 1 PUBLISH gets its PUBACK once the gateway has handled it: accepted, or rejected by the application (3.1.1 cannot say rejected). A repeat of a publish still in flight is answered by the one PUBACK. | `carrier.rs`, `sessions.rs` |
 | QoS 0 and QoS 1 pushes | A subscription asked for at QoS 0 is pushed at QoS 0; one asked for at 1 or 2 is granted 1 and pushed at QoS 1, each push waiting for its PUBACK. Subscribing again to a filter changes its QoS. | `sessions.rs`, `carrier.rs` |
-| Sessions (CleanSession 0) | The client's subscriptions are kept under its client identifier and password, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. | `sessions.rs` |
-| Takeover | A CONNECT with the client identifier and password of an open connection takes the session over; the older connection is closed. | `sessions.rs` |
+| Sessions (CleanSession 0) | The client's subscriptions are kept under its caller and its client identifier, each with the position up to which the client has had everything: that of the last record whose pushes it acknowledged, once a push from a later record shows the record was whole. The caller is the password, as the gateway's checks judge it; the table holds a keyed digest of it, never the password. A session is kept, ended or taken over only for a client whose CONNECT the checks have judged and accepted. CONNACK says truthfully whether a session was present. On reconnect each subscription is made again without a SUBSCRIBE, and a QoS 1 one is sent what the log holds after that position. A kept session counts against the server's memory budget from the moment it is kept, and against the bounds of `SessionLimits`: 65,536 sessions and 64 MiB in all, and 1,024 sessions and 4 MiB for one caller. One no connection holds is ended after `max_idle`, a day. | `sessions.rs` |
+| Takeover | A CONNECT with the client identifier of an open connection, from the same caller, takes the session over once the checks accept it. The older connection is closed at its next turn: when its client next sends something, when the gateway next answers or pushes to it, or at its deadline for silence, one and a half keep-alives after it last heard from its client, or `idle_timeout` (65,535 × 1.5 s) if the client asked for no keep-alive. Until then nothing more is read from it and nothing is pushed to it; what it had queued and not sent is dropped, though bytes it had already written may still reach its client, and it can no longer change the session. A publish it had already handed to the gateway is still carried out, but not acknowledged: the client sends it again on the new connection. | `sessions.rs` |
 | Keep-alive, PINGREQ, DISCONNECT | Silence for one and a half keep-alives closes the connection. | `carrier.rs`, `pace.rs` |
 | Credential | The password is the credential of every message, judged by the gateway's checks; with `require_credential` it is judged at CONNECT too. | `connect.rs` |
 
@@ -34,10 +34,11 @@ that follow a routing key. It is not a general broker.
 | What | Answer |
 |---|---|
 | Another protocol level | CONNACK return code 1 |
-| An empty client identifier with CleanSession 0 | CONNACK return code 2 |
+| With CleanSession 0, an empty client identifier, or one longer than `max_client_id` (128 bytes; the specification has servers take 1 to 23) | CONNACK return code 2 |
 | A will | CONNACK return code 5 |
-| A session asked for when every kept session is held, or one whose subscriptions cannot be made again for now | CONNACK return code 3; the session is kept |
-| A credential the checks refuse | CONNACK return code 4, 5 or 3, as the refusal is bad, lasting or passing |
+| A new session asked for when the table, the caller's share of it or the memory budget has no room for it | CONNACK return code 3; no other session is ended to make room |
+| A session whose subscriptions cannot be made again for now | CONNACK return code 3; the session is kept |
+| A credential the checks refuse, at a CONNECT that would keep, end or take over a session, or at any CONNECT with `require_credential` | CONNACK return code 4, 5 or 3, as the refusal is bad, lasting or passing; nothing is kept and no session is ended |
 | A wildcard or any filter other than `t/<key>`; a subscription the gateway refuses; one the session has no room for | SUBACK failure code 0x80 |
 | A QoS 2 PUBLISH, PUBREC, PUBREL or PUBCOMP; a PUBLISH to a topic outside the layout | the connection is closed |
 | A publish refused for good (unauthorized, forbidden, too large, bad message, unsupported, not found) | the connection is closed, at QoS 0 as well |
@@ -63,6 +64,8 @@ that follow a routing key. It is not a general broker.
   QoS 1 it would have to be sent again with no connection left to do it.
 - **Durable sessions.** Sessions are held in memory, per server: a server
   that restarts, or another node, has none, and says session present = 0.
+- **Sessions kept for ever.** A session no connection holds for
+  `max_idle` (a day) is ended; 3.1.1 leaves this to the server.
 - **Signals in a session.** Signals are not in the log, so a session does
   not catch up on them.
 - **Original packet identifiers on resume.** Pushes sent again after a
@@ -73,6 +76,17 @@ that follow a routing key. It is not a general broker.
 - Connect with CleanSession 0 and a client identifier to have publishes and
   pushes survive a lost connection. With CleanSession 1 the specification
   has the client drop what it had not had acknowledged.
+- Connect again with the same password: a session belongs to the caller
+  and the client identifier together, and a client that comes back with
+  another password finds none.
+- Where clients connect without a password, or the checks know callers only
+  by their connection, every client is the same caller. Sessions are then
+  told apart by client identifier alone, as the specification has it: a
+  client that names another's identifier takes that session over, or ends
+  it with CleanSession 1. The caller's share bounds all clients together,
+  so a flood of kept sessions makes later ones wait, answered CONNACK
+  return code 3, until those sessions end after `max_idle`; it ends none.
+  Such a client picks an identifier no other client uses.
 - Send again, when it reconnects, every QoS 1 PUBLISH that has no PUBACK.
   The server closes the connection after a publish it could not take for
   now, so that this happens.
@@ -154,20 +168,21 @@ application's.
 
 | What | How | Checked by |
 |---|---|---|
-| The Session resource | `GET /.well-known/jmap` and `/jmap/session`. The same for everyone by default; with `session_per_caller`, served only with a bearer token, with the caller's accounts from the application | `protocols/jmap/tests/binding.rs`, `caller.rs` |
+| The Session resource | `GET /.well-known/jmap` and `/jmap/session`. Each request for it is judged by the gateway's checks, with its bearer token if it has one, and the application is then asked for the caller's accounts (the query `jmap.session`). Where the application does not describe its callers (it answers the query as unsupported), every caller the checks let through gets the Session made from the settings. A server whose checks judge no credential lets every request through, and the application's answer decides. With `session_per_caller` off, the Session made from the settings is served to anyone without asking: for a server with no authentication | `protocols/jmap/tests/binding.rs`, `caller.rs` |
 | The API endpoint | `POST /jmap/api`. A request is checked as a whole before any call is made; calls are made in order, with result references | `binding.rs`, `robustness.rs` |
 | Core/echo | Answered by the binding | `binding.rs` |
-| Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store | `blobs.rs` |
-| A request sent again | With an `Idempotency-Key` header field, each command gets a key from the id and its place in the request, and is carried out once | `repeat.rs` |
+| Upload and download | `POST /jmap/upload/{accountId}/` and `GET /jmap/download/{accountId}/{blobId}/{name}`, through the gateway's blob store. An upload may have any content type, which becomes the blob's type | `blobs.rs` |
+| A request sent again | With an `Idempotency-Key` header field, each command gets a key from the caller's bearer token, the id and its place in the request, and is carried out once. Another caller that sends the same id gets keys of its own; callers without a token share one set | `repeat.rs` |
 
 ### Refused, and how the client is told
 
 | What | Answer |
 |---|---|
-| A request too large, not JSON, not a Request, with an unknown capability, or with too many calls | 400 with a problem of the type `limit`, `notJSON`, `notRequest` or `unknownCapability`; no call is made |
-| A body over `maxSizeRequest` or `maxSizeUpload` | 413 from the HTTP layer |
+| A request to the API that does not say it is JSON: no content type, or one other than `application/json` (parameters such as a charset are allowed, and case does not matter) | 400 with a problem of the type `notJSON`; no call is made |
+| A request that is not I-JSON, not a Request, with an unknown capability, or with more than `maxCallsInRequest` calls | 400 with a problem of the type `notJSON`, `notRequest`, `unknownCapability` or `limit`; no call is made |
+| A body over `maxSizeRequest` or `maxSizeUpload` | 413 from the HTTP layer, before the binding sees it |
 | A request in TLS early data | 425 as a whole; no call is made |
-| The Session without a token where one is required | 401 with `www-authenticate: Bearer` |
+| The Session for a caller the checks refuse as unauthorized, such as one with no token where the checks need one | 401 with `www-authenticate: Bearer`; other refusals get their own status (403, 429, 503, …) |
 | A call the gateway refuses | an `error` response in its place: `serverUnavailable`, `forbidden`, `requestTooLarge`, `unknownMethod`, `invalidArguments` or `serverFail`; the calls after it go on |
 | The event source | 501 |
 
@@ -188,6 +203,7 @@ application's.
   id after a lost connection. A request without it may be carried out
   twice.
 - Send a request answered 425 again after the handshake.
+- Send API requests with `content-type: application/json`.
 - Find what changed with the `/changes` methods: there is no event source.
 - Fetch the Session again when `sessionState` in a response differs from
   the one it holds.
