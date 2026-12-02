@@ -51,11 +51,10 @@ pub struct Store {
     pub refuse_install: bool,
     /// Report a run of neighbouring batches whose headers cannot be read as
     /// one batch, as a store does that keeps no record of where a batch
-    /// starts but its header. Two batches are always reported by
-    /// themselves: the last of the log, since a report has no way to say
-    /// where a run at the end of the log ends, and the one that follows the
-    /// superblock's commit point, since a replica refuses to start from a
-    /// log in which no batch ends there.
+    /// starts but its header. Such a run may go on past the superblock's
+    /// commit point. The last batch of the log is always reported by
+    /// itself, since a report has no way to say where a run at the end of
+    /// the log ends.
     pub runs_as_one: bool,
 }
 
@@ -80,11 +79,9 @@ impl Store {
             .collect();
         if self.runs_as_one {
             let last = batches.last().map(|b| b.first);
-            let commit = self.superblock.map(|sb| sb.commit_lsn.0);
             let mut after_lost = false;
             batches.retain(|b| {
-                let alone = Some(b.first) == last || commit.is_some_and(|c| c + 1 == b.first);
-                let joins = after_lost && b.header.is_none() && !alone;
+                let joins = after_lost && b.header.is_none() && Some(b.first) != last;
                 after_lost = b.header.is_none();
                 !joins
             });

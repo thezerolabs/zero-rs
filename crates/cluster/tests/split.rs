@@ -7,8 +7,10 @@
 
 mod support;
 
-use support::Group;
+use support::{CLUSTER, Group};
+use zero_rs_cluster::{Body, Message, Role};
 use zr_core::Lsn;
+use zr_wal::batch::check_batch;
 
 /// A settled group of three with a batch committed for each of `sizes`,
 /// of that many records. Returns the first and last position of each.
@@ -200,4 +202,199 @@ fn a_single_batch_without_a_header_is_repaired_as_one_batch() {
     assert_whole(&g, b, p, &batches);
     assert_eq!(g.replica(b).counters().repaired, 1);
     assert_eq!(g.replica(b).counters().splits, 0);
+}
+
+/// A settled group of three whose log holds batches at 1 to 3, 4 to 6, 7 to
+/// 9 and 10 to 12, all committed. The backup that leads the next view
+/// starts again with the batches at 4 to 9 reported as one, the primary
+/// stops, and the backup takes the next view with its own log: both logs it
+/// is chosen from are of the same view and head, and a tie keeps its own.
+/// It follows no log, so no header is shown to it. Returns the group, the
+/// stopped primary, the new one, the other backup and the batches.
+fn primary_with_a_run(seed: u64) -> (Group, usize, usize, usize, Vec<(u64, u64)>) {
+    let (mut g, batches) = group_with_batches(seed, &[3, 3, 3, 3]);
+    assert_eq!(batches, [(1, 3), (4, 6), (7, 9), (10, 12)]);
+    let old = g.primary().unwrap();
+    let view = g.replica(old).view();
+    let (b, c) = ((old + 1) % 3, (old + 2) % 3);
+    lose_headers(&mut g, b, &[batches[1], batches[2]]);
+    g.crash(old);
+    g.start(b);
+    assert_eq!(known(&g, b)[1], (4, 9, true, false));
+    g.recording = true;
+    assert!(
+        g.run_until(10_000, |g| g.primary() == Some(b)),
+        "it leads the next view"
+    );
+    assert_eq!(g.replica(b).view(), view + 1);
+    assert_eq!(known(&g, b)[1], (4, 9, true, false), "the run is one batch");
+    (g, old, b, c, batches)
+}
+
+#[test]
+fn a_primary_that_took_its_view_with_its_own_log_learns_where_the_batches_of_its_run_end_from_a_peer()
+ {
+    let (mut g, old, b, c, batches) = primary_with_a_run(86);
+    g.recording = false;
+
+    // With the old primary still down a write needs the new primary's own
+    // copy: it learns from the backup where the batches of the run end,
+    // splits it there and has both parts written again.
+    let last = g
+        .submit(b, &[b"after the run".as_slice()])
+        .expect("the primary takes it");
+    assert!(
+        g.run_until(5_000, |g| g.replica(b).commit() >= last),
+        "the write is committed with one backup down: {:?}",
+        known(&g, b)
+    );
+    let mut all = batches.clone();
+    all.push((last.0, last.0));
+    assert!(g.run_until(2_000, |g| g.replica(c).commit() >= last));
+    assert_whole(&g, b, c, &all);
+    assert_eq!(g.replica(b).counters().repaired, 2);
+    assert_eq!(g.replica(b).counters().splits, 1);
+
+    // The old primary comes back and the group settles.
+    g.start(old);
+    assert!(g.run_until(10_000, |g| g.settled()), "the group settles");
+    assert_whole(&g, old, b, &all);
+}
+
+#[test]
+fn a_primary_takes_no_headers_for_its_run_that_do_not_lead_to_the_chain_hash_it_knows_at_its_end() {
+    let (mut g, _, b, c, batches) = primary_with_a_run(87);
+    // Wait for its request for the headers that follow the batch before
+    // the run.
+    let asked = |g: &Group| {
+        g.sent.iter().find_map(|(from, to, m, _)| match m.body {
+            Body::HeadersRequest { after } if *from as usize == b && after == 3 => Some(*to),
+            _ => None,
+        })
+    };
+    assert!(g.run_until(2_000, |g| asked(g).is_some()), "it asks a peer");
+    let peer = asked(&g).unwrap() as usize;
+    g.recording = false;
+
+    // The peer's headers for the run, the second changed: it follows the
+    // first, but its chain hash is not the one the batch after the run
+    // names.
+    let header = |first: u64| check_batch(&g.nodes[c].store.batches[&first]).unwrap();
+    let (h1, mut h2, h3) = (header(4), header(7), header(10));
+    h2.body_crc ^= 1;
+    assert_eq!(h2.parent, h1.hash());
+    assert_ne!(h2.hash(), h3.parent);
+    let view = g.replica(b).view();
+    let body = Body::Headers {
+        normal: true,
+        log_view: view,
+        head: 12,
+        head_hash: h3.hash(),
+        after: 3,
+        after_hash: g.replica(b).hash_at(Lsn(3)).unwrap(),
+        base: 0,
+        base_hash: 0,
+        headers: vec![h1, h2],
+    };
+    g.call(b, |r, now, out| {
+        let message = Message {
+            cluster_id: CLUSTER,
+            partition: 0,
+            from: peer as u16,
+            view,
+            body,
+        };
+        r.receive(now, message, out)
+    });
+    assert_eq!(known(&g, b)[1], (4, 9, true, false), "nothing was taken");
+    assert_eq!(g.replica(b).counters().splits, 0);
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+
+    // The peer's own answer is taken, and the group settles once the old
+    // primary is back.
+    assert!(
+        g.run_until(5_000, |g| g.replica(b).faulty() == 0),
+        "the run is repaired: {:?}",
+        known(&g, b)
+    );
+    assert_eq!(g.replica(b).counters().splits, 1);
+    assert_whole(&g, b, c, &batches);
+}
+
+#[test]
+fn a_run_across_the_commit_point_of_the_superblock_is_cut_there_and_what_lies_above_is_not_kept() {
+    let (mut g, batches) = group_with_batches(88, &[2, 2]);
+    assert_eq!(batches, [(1, 2), (3, 4)]);
+    let p = g.primary().unwrap();
+    let hash = |g: &Group, i: usize, lsn: u64| g.replica(i).hash_at(Lsn(lsn));
+    let committed = [hash(&g, p, 2), hash(&g, p, 4)];
+
+    // The primary takes two batches that reach no one, its store writes
+    // them, and it stops: its superblock's commit point is 4.
+    g.isolate(p, true);
+    g.submit(p, &[b"x one".as_slice(), b"x two".as_slice()])
+        .unwrap();
+    g.submit(p, &[b"x three".as_slice()]).unwrap();
+    g.exchange();
+    g.crash(p);
+    assert_eq!(g.nodes[p].store.superblock.unwrap().commit_lsn, Lsn(4));
+    assert_eq!(g.nodes[p].store.batches.len(), 4);
+
+    // The others go on without it and commit other batches over the same
+    // positions.
+    let others: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    assert!(g.run_until(10_000, |g| g.settled_among(&others)));
+    let q = g.primary().unwrap();
+    let y = g
+        .submit(
+            q,
+            &[
+                b"y one".as_slice(),
+                b"y two".as_slice(),
+                b"y three".as_slice(),
+            ],
+        )
+        .unwrap();
+    assert!(g.run_until(2_000, |g| g.settled_among(&others)));
+    assert_eq!(y, Lsn(7));
+
+    // The batch that ends at the commit point and the one after it lose
+    // their headers, and the store reports the two as one batch over 3 to
+    // 6, across the commit point; the batch at 7 is the last.
+    g.nodes[p].store.damage_header(3);
+    g.nodes[p].store.damage_header(5);
+    g.nodes[p].store.runs_as_one = true;
+    let found = g.nodes[p].store.boot().batches;
+    let firsts: Vec<u64> = found.iter().map(|f| f.first).collect();
+    assert_eq!(firsts, [1, 3, 7]);
+
+    // It starts: the part up to the commit point is committed, and takes
+    // the superblock's chain hash; the part above is not known to be.
+    g.isolate(p, false);
+    g.start(p);
+    assert_eq!(
+        known(&g, p),
+        [
+            (1, 2, true, true),
+            (3, 4, true, false),
+            (5, 6, true, false),
+            (7, 7, true, true)
+        ]
+    );
+    assert_eq!(hash(&g, p, 4), committed[1]);
+
+    // It follows the view the group chose: the part above the commit point
+    // goes with what follows it, and the part below is written again.
+    assert!(
+        g.run_until(10_000, |g| g.settled()),
+        "the group settles: {:?}",
+        known(&g, p)
+    );
+    assert_eq!(known(&g, p), known(&g, q));
+    assert_eq!([hash(&g, p, 2), hash(&g, p, 4)], committed);
+    assert_eq!(hash(&g, p, 7), hash(&g, q, 7));
+    assert_eq!(hash(&g, p, 6), None, "nothing of the batches it took alone");
+    assert_eq!(g.nodes[p].store.truncated, [4]);
+    assert_eq!(g.replica(p).counters().anomalies, 0);
+    assert_eq!(g.nodes[p].store.batches, g.nodes[q].store.batches);
 }
