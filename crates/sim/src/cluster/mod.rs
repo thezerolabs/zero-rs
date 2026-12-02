@@ -32,17 +32,17 @@ mod keeper;
 mod served;
 mod store;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io;
 
 use bytes::Bytes;
 use zr_base::Rng;
 use zr_base::crc::{crc32c, crc32c_append};
-use zr_cluster::{Body, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role};
+use zr_cluster::{Body, Boot, Config, Counters, DiskDone, DiskOp, Message, Output, Replica, Role};
 use zr_core::{Lsn, Nanos, Records, Refusal, RefusalCode};
 use zr_io::{Faults, SimClock, SimDisk};
-use zr_store::segments::SegmentCounters;
+use zr_store::segments::{Part, PartKind, SegmentCounters, Shape, segment_file};
 use zr_wal::batch::{batch_records, check_batch};
 
 use crate::net::{NetFaults, NetStats, SimNet};
@@ -52,6 +52,7 @@ pub use history::{ClusterRule, ClusterViolation};
 use keeper::{Keeper, Stop};
 use served::Served;
 pub use served::ServedCounts;
+use store::Step;
 pub use store::{
     BATCH_AT, BootStats, CLUSTER_LOG_DIR, CLUSTER_META_DIR, CLUSTER_SNAP_DIR, LogStore,
     ReplicaStore, StoreStats, batch_file, batch_of,
@@ -376,13 +377,19 @@ pub struct ClusterReport {
     /// Runs without headers whose batches' ends a replica learned from a
     /// peer's headers where no sync showed them.
     pub probed: u64,
-    /// Batches reported at a start as part of a run, not by themselves.
+    /// Batches reported at a start joined to the batch before them, in a
+    /// run of batches without headers reported as one: k - 1 for a run of
+    /// k.
     pub runs_joined: u64,
     /// Runs reported at a start that went on past the superblock's commit
     /// point.
     pub runs_across_commit: u64,
     /// Batches truncated.
     pub truncated: u64,
+    /// Starts checked against a cut: of a replica whose store had answered
+    /// a cut of batches that no write has put back since, none of which
+    /// the start may find ([`ClusterRule::Cut`]).
+    pub starts_after_cut: u64,
     /// Batches found damaged while running.
     pub found_faulty: u64,
     /// Batches found faulty at a start.
@@ -510,11 +517,41 @@ struct Node {
     stored: SegmentCounters,
     /// Whether a start has found files on its disk that no crash leaves.
     boot_broke: bool,
+    /// The first positions of the batches its disk may hold: those its
+    /// last start found, and those whose writes began since.
+    on_disk: BTreeSet<u64>,
+    /// The first positions of the batches that a cut its store answered
+    /// removed, and that no write has put back since: no start may find
+    /// one ([`ClusterRule::Cut`]).
+    cut_off: BTreeSet<u64>,
     starts: u64,
     /// The snapshots on its disk.
     files: SnapshotFiles,
     /// Its keeper, while it runs, in a group that serves no application.
     keeper: Option<Keeper>,
+}
+
+impl Node {
+    /// Follows the batches its store began to write and the cuts it
+    /// answered since they were last followed, into `on_disk` and
+    /// `cut_off`.
+    fn follow_steps(&mut self) {
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        for step in store.take_steps() {
+            match step {
+                Step::Writes { first, last } => {
+                    self.on_disk.insert(first);
+                    self.cut_off.retain(|&at| at < first || at > last);
+                }
+                Step::Cut { after } => {
+                    let gone = self.on_disk.split_off(&after.saturating_add(1));
+                    self.cut_off.extend(gone);
+                }
+            }
+        }
+    }
 }
 
 fn add(sum: &mut Counters, c: &Counters) {
@@ -615,6 +652,8 @@ impl ClusterWorld {
                     counted: Counters::default(),
                     stored: SegmentCounters::default(),
                     boot_broke: false,
+                    on_disk: BTreeSet::new(),
+                    cut_off: BTreeSet::new(),
                     starts: 0,
                     files: SnapshotFiles::new(disk.clone(), CLUSTER_SNAP_DIR.to_string()),
                     keeper: None,
@@ -1126,12 +1165,15 @@ impl ClusterWorld {
     }
 
     /// Hands what replica `i`'s store made durable, or stopped holding, to
-    /// the engine side of a group that serves an application.
+    /// the engine side of a group that serves an application, and follows
+    /// the batches its store began to write and the cuts it answered.
     fn held(&mut self, i: usize) {
-        let Some(store) = self.nodes[i].store.as_mut() else {
+        let node = &mut self.nodes[i];
+        let Some(store) = node.store.as_mut() else {
             return;
         };
         let held = store.take_held();
+        node.follow_steps();
         if let Some(s) = self.served.as_mut() {
             for h in held {
                 s.held(i, h);
@@ -1223,6 +1265,7 @@ impl ClusterWorld {
                 self.note(|| format!("replica {i}: start failed: {e}"));
             }
             Ok((store, mut boot, stats)) => {
+                self.check_cut(i, &boot);
                 match self.cfg.store {
                     LogStore::Batches if self.cfg.runs_as_one => {
                         let found = boot.batches.len();
@@ -1302,6 +1345,30 @@ impl ClusterWorld {
         }
     }
 
+    /// Checks what replica `i`'s store found at a start against the cuts
+    /// it answered ([`ClusterRule::Cut`]), unless its disk has lied: a
+    /// write lost or misdirected after its sync can bring back what a cut
+    /// removed, and is out of what the rule asks of a store.
+    fn check_cut(&mut self, i: usize, boot: &Boot) {
+        let node = &mut self.nodes[i];
+        let stats = node.disk.stats();
+        if !node.cut_off.is_empty() && stats.lost_writes + stats.misdirected_writes == 0 {
+            self.report.starts_after_cut += 1;
+            let back = boot
+                .batches
+                .iter()
+                .find(|b| node.cut_off.contains(&b.first));
+            if let Some(b) = back {
+                let detail = format!(
+                    "replica {i}'s store found the batch at {} after a cut it answered had removed it, and no write there began since",
+                    b.first
+                );
+                self.history.broke(ClusterRule::Cut, detail);
+            }
+        }
+        node.on_disk = boot.batches.iter().map(|b| b.first).collect();
+    }
+
     /// Takes replica `i` down: what it held in memory is gone, and what
     /// its clients waited for has an unknown outcome.
     fn take_down(&mut self, i: usize) {
@@ -1309,6 +1376,9 @@ impl ClusterWorld {
         if let Some(r) = node.replica.take() {
             add(&mut node.counted, r.counters());
         }
+        // The batches its store began to write and the cuts it answered
+        // since they were last followed are on the disk the replica leaves.
+        node.follow_steps();
         if let Some(s) = node.store.take() {
             add_stored(&mut node.stored, &s.counters());
         }
@@ -1355,6 +1425,8 @@ impl ClusterWorld {
                 let _ = dir.sync();
             }
         });
+        self.nodes[i].on_disk.clear();
+        self.nodes[i].cut_off.clear();
         if let Some(s) = self.served.as_mut() {
             s.lost_disk(i);
         }
@@ -1493,6 +1565,58 @@ impl ClusterWorld {
         }
     }
 
+    /// Damages one byte of replica `i`'s log of segments, as the seed
+    /// draws: in one case of four a part that is not a frame's header or
+    /// body (a segment header, a mark, a frame's padding, zeroed space); of
+    /// the rest, in one case of five a frame's header or the copy of it in
+    /// a mark, and otherwise a frame's body. Under the model of runs
+    /// (`runs_as_one`), damage to a header takes its copy too, and often
+    /// those of the frames after it.
+    fn damage_segments(&mut self, i: usize, shape: Shape) {
+        let aim: fn(PartKind) -> bool = if self.rng.chance(1, 4) {
+            |k| {
+                matches!(
+                    k,
+                    PartKind::SegmentHeader
+                        | PartKind::Mark
+                        | PartKind::Padding { .. }
+                        | PartKind::Free
+                )
+            }
+        } else if self.rng.chance(1, 5) {
+            |k| {
+                matches!(
+                    k,
+                    PartKind::FrameHeader { .. } | PartKind::HeaderCopy { .. }
+                )
+            }
+        } else {
+            |k| matches!(k, PartKind::Body { .. })
+        };
+        let hits: Vec<(u64, Part)> = store::parts_on(&self.nodes[i].disk, shape)
+            .into_iter()
+            .flat_map(|(seq, parts)| {
+                parts
+                    .into_iter()
+                    .filter(|p| aim(p.kind))
+                    .map(move |p| (seq, p))
+            })
+            .collect();
+        if hits.is_empty() {
+            return;
+        }
+        let (seq, part) = hits[self.rng.below(hits.len() as u64) as usize];
+        let offset = part.at + self.rng.below(part.len);
+        let mask = 1u8 << self.rng.below(8);
+        self.corrupt_segment(i, seq, offset, mask);
+        if let PartKind::FrameHeader { first } | PartKind::HeaderCopy { first } = part.kind
+            && self.cfg.runs_as_one
+        {
+            let files = self.batch_files(i);
+            self.lose_headers(i, &files, first);
+        }
+    }
+
     /// Flips the bits of `mask` in byte `offset` of replica `i`'s
     /// superblock.
     pub fn corrupt_superblock(&mut self, i: usize, offset: u64, mask: u8) -> bool {
@@ -1525,6 +1649,31 @@ impl ClusterWorld {
     /// by its own header or a copy of it.
     pub fn batch_files(&self, i: usize) -> Vec<u64> {
         store::firsts_on(&self.nodes[i].disk, self.cfg.store)
+    }
+
+    /// Where the parts of replica `i`'s log of segments lie, as a start
+    /// would read the files now: each file's sequence number and its
+    /// parts. Nothing on the batch store.
+    pub fn segment_parts(&self, i: usize) -> Vec<(u64, Vec<Part>)> {
+        match self.cfg.store {
+            LogStore::Batches => Vec::new(),
+            LogStore::Segments(shape) => store::parts_on(&self.nodes[i].disk, shape),
+        }
+    }
+
+    /// Flips the bits of `mask` in byte `offset` of the file of segment
+    /// `seq` on replica `i`'s disk. Returns whether the byte exists.
+    pub fn corrupt_segment(&mut self, i: usize, seq: u64, offset: u64, mask: u8) -> bool {
+        let name = segment_file(seq);
+        let hit = self.nodes[i]
+            .disk
+            .corrupt(CLUSTER_LOG_DIR, &name, offset, mask);
+        if hit {
+            self.report.corruptions += 1;
+            self.mix(0x5e9 ^ (seq << 24) ^ (offset << 8) ^ i as u64);
+            self.note(|| format!("replica {i}: byte {offset} of segment {seq} flipped"));
+        }
+        hit
     }
 
     // ----- Clients -----
@@ -2138,20 +2287,24 @@ impl ClusterWorld {
         if self.rng.chance(plan.corrupt.0, plan.corrupt.1)
             && let Some(i) = self.pick(&damaged)
         {
-            let files = self.batch_files(i);
-            if let Some(first) = self.pick_u64(&files) {
-                let len = store::file_len(&self.nodes[i].disk, self.cfg.store, first);
-                if len > BATCH_AT {
-                    let header = self.rng.chance(1, 5);
-                    let offset = if header {
-                        self.rng.below(48)
-                    } else {
-                        self.rng.range(BATCH_AT, len - 1)
-                    };
-                    let mask = 1u8 << self.rng.below(8);
-                    self.corrupt_batch(i, first, offset, mask);
-                    if header && self.cfg.runs_as_one {
-                        self.lose_headers(i, &files, first);
+            if let LogStore::Segments(shape) = self.cfg.store {
+                self.damage_segments(i, shape);
+            } else {
+                let files = self.batch_files(i);
+                if let Some(first) = self.pick_u64(&files) {
+                    let len = store::file_len(&self.nodes[i].disk, self.cfg.store, first);
+                    if len > BATCH_AT {
+                        let header = self.rng.chance(1, 5);
+                        let offset = if header {
+                            self.rng.below(48)
+                        } else {
+                            self.rng.range(BATCH_AT, len - 1)
+                        };
+                        let mask = 1u8 << self.rng.below(8);
+                        self.corrupt_batch(i, first, offset, mask);
+                        if header && self.cfg.runs_as_one {
+                            self.lose_headers(i, &files, first);
+                        }
                     }
                 }
             }
