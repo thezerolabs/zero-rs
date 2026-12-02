@@ -6,8 +6,8 @@
 mod support;
 
 use support::{
-    Harness, PASSING, Rng, Tail, accepted, connect, publish, publish_parts, publish1, refusal,
-    refused, suback, subscribe, subscribed, text, unsubscribe,
+    Harness, LASTING, PASSING, Rng, Tail, accepted, connect, publish, publish_parts, publish1,
+    refusal, refused, suback, subscribe, subscribed, text, unsubscribe,
 };
 use zero_rs_mqtt::codec::{Connack, Connect, Packet, Publish, ReturnCode};
 use zero_rs_mqtt::{MqttConfig, Sessions};
@@ -499,6 +499,47 @@ fn a_session_that_cannot_catch_up_is_ended_though_its_subscription_was_made() {
     let (mut h, answer) = join(&config, keeping("p"));
     assert_eq!(answer, connack(true));
     assert_eq!(h.gateway.take()[0].after, Some(at(11)));
+}
+
+#[test]
+fn a_session_whose_subscription_is_refused_for_good_is_ended() {
+    let config = MqttConfig::default();
+    for (n, code) in LASTING.into_iter().enumerate() {
+        // Refused as it is handed over: the client is told to come back.
+        let id = format!("u{n}");
+        let (mut h, _) = subscribed_at(&config, &id, "room", 10);
+        cut_off(&mut h);
+        let mut h = Harness::new(config.clone());
+        h.gateway.refuse.push_back(refusal(code));
+        h.send(&Packet::Connect(keeping(&id)));
+        assert_eq!(
+            h.packets(),
+            [Packet::Connack(Connack {
+                session_present: false,
+                code: ReturnCode::ServerUnavailable,
+            })],
+            "{code:?}"
+        );
+        assert_eq!(h.tail(), Tail::Ended, "{code:?}");
+        // When it does, it is told no session is present, and subscribes
+        // afresh: making the session again would be refused again.
+        let (h, answer) = join(&config, keeping(&id));
+        assert_eq!(answer, connack(false), "{code:?}");
+        assert!(h.gateway.messages.is_empty(), "{code:?}");
+
+        // Refused as the reply.
+        let id = format!("v{n}");
+        let (mut h, _) = subscribed_at(&config, &id, "room", 10);
+        cut_off(&mut h);
+        let (mut h, answer) = join(&config, keeping(&id));
+        assert_eq!(answer, connack(true), "{code:?}");
+        let resumed = h.gateway.take();
+        h.deliver(resumed[0].request, refused(code));
+        h.assert_closed("session cannot be made again");
+        let (h, answer) = join(&config, keeping(&id));
+        assert_eq!(answer, connack(false), "{code:?}");
+        assert!(h.gateway.messages.is_empty(), "{code:?}");
+    }
 }
 
 #[test]
