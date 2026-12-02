@@ -46,6 +46,35 @@ fn ada() -> Value {
 }
 
 #[test]
+fn by_default_each_caller_is_judged_before_it_is_served_the_session() {
+    let binding = binding();
+    for request in [
+        request("GET", SESSION_PATH),
+        request("HEAD", WELL_KNOWN_PATH),
+        with_token("GET", SESSION_PATH, "t0ken"),
+    ] {
+        let outcome = exchange(&binding, request, |_| {
+            refused(RefusalCode::Unauthorized, "who are you?")
+        });
+        assert_eq!(outcome.messages.len(), 1);
+        assert_eq!(outcome.messages[0].name_str(), SESSION_QUERY);
+        let response = &outcome.response;
+        assert_eq!(response.status, 401);
+        assert_eq!(response.headers.get_str("www-authenticate"), Some("Bearer"));
+    }
+    // A caller the gateway lets through, of an application that does not
+    // describe each caller's accounts, is served the Session that is the
+    // same for everyone.
+    let outcome = exchange(&binding, request("GET", SESSION_PATH), |_| {
+        refused(RefusalCode::Unsupported, "no such query")
+    });
+    assert_eq!(outcome.messages.len(), 1);
+    assert!(outcome.messages[0].credential.is_empty());
+    assert_eq!(outcome.response.status, 200);
+    assert!(outcome.json()["apiUrl"].is_string());
+}
+
+#[test]
 fn by_default_the_session_is_served_to_anyone() {
     let response = respond(&binding(), request("GET", SESSION_PATH));
     assert_eq!(response.status, 200);
