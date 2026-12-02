@@ -689,7 +689,7 @@ mod tests {
         }
         // A tenant counted already goes on; a new one is refused, and told
         // why, and is not counted.
-        keep(&mut store, b"a", b"more").unwrap();
+        keep(&mut store, b"a", b"up").unwrap();
         let refused = keep(&mut store, b"b", b"new");
         assert!(
             matches!(&refused, Err(StoreError::Invalid(why)) if why.contains("65536 tenants")),
