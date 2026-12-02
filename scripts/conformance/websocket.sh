@@ -30,6 +30,12 @@
 # 10, and 12 and 13 (the extension is not offered). The list was chosen by reading the suite's case
 # descriptions from memory and is unverified until a first run with the tool.
 #
+# FIRST RUN, to check (from the second review): how the suite reports a handshake that failed (a case
+# where the connection was never made: it must show as a failed case, not be dropped); whether groups
+# 6.10 and 6.17-6.21 belong in the list (they are invalid UTF-8 or close-code cases that need no echo,
+# which the list leaves out); and that each pattern of the list matches a case of the run (a pattern
+# that matches none fails the run by name, since the suite drops it without a word).
+#
 # A case passes when the suite gives it OK, NON-STRICT or INFORMATIONAL, for its behaviour and for its
 # close. FAILED is a failure. UNIMPLEMENTED counts as neither passed nor failed. A report that cannot
 # be read is a failure (autobahn_report.py). The report and the output of wstest are kept in the folder
@@ -69,7 +75,7 @@ code=$?
 if [ "$code" -ne 0 ]; then
   conf_case fail "wstest ran to its end" "exit $code: $(tail -n 3 "$out/wstest.out" | tr '\n' ' ')"
 else
-  python3 -I "$conf_dir/autobahn_report.py" "$out/report/index.json" > "$out/cases.txt" 2> "$out/cases.err" ||
+  python3 -I "$conf_dir/autobahn_report.py" "$out/report/index.json" "$cases" > "$out/cases.txt" 2> "$out/cases.err" ||
     conf_case fail "the report was read" "the reader failed: $(tail -n 2 "$out/cases.err" | tr '\n' ' ')"
   conf_append "$out/cases.txt"
 fi

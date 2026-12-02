@@ -20,7 +20,7 @@
 # that one and says so in its line: `(one client of two)`, the specification asking for two.
 #
 # The command lines of aioquic and quiche are written from memory and are on the list for the first run
-# (comments beside each). All three clients are given 127.0.0.1, the address the server listens on:
+# (comments beside each; aioquic's has two forms to try). All three clients are given 127.0.0.1, the address the server listens on:
 # `localhost` may resolve to ::1 first. The certificate is self-signed and is not checked.
 . "$(dirname "$0")/lib.sh"
 conf_begin http3
@@ -84,10 +84,14 @@ if command -v curl > /dev/null 2>&1 && conf_probe curl --version | grep -q 'HTTP
 fi
 
 # --- aioquic
-# From memory of its example: options -k/--insecure and -i/--include; the body of a response goes to
-# standard output unless --output-dir is given, after the headers when --include is; a request with
-# --data is a POST. The way the headers are printed (the status on a line with `status` in it, a blank
-# line before the body) is a guess: if it is wrong the cases fail with "could not read".
+# From memory of its example: options -k/--insecure, -i/--include and --output-dir; with --output-dir
+# the response is written to a file in that folder named after the last part of the path (healthz,
+# deposit, balance), headers first when --include is given, a blank line, then the body; without
+# it the body goes to standard output (or the reviewer recalls it does not, so this reads the file).
+# A request with --data is a POST. The way the headers are printed (the status on a line with `status`
+# in it) is a guess: where the file is not there, or holds no status, the case fails with "could not
+# read". FIRST RUN: try both forms (this one, and standard output without --output-dir) and keep
+# the one that works.
 if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}" ] &&
   [ -f "$CONFORMANCE_AIOQUIC_CLIENT" ] && python3 -I -c 'import aioquic' > /dev/null 2>&1; then
   v="$(python3 -I -c 'import importlib.metadata as m; print(m.version("aioquic"))' 2> /dev/null)"
@@ -95,7 +99,17 @@ if command -v python3 > /dev/null 2>&1 && [ -n "${CONFORMANCE_AIOQUIC_CLIENT:-}"
   versions="$versions aioquic ${v:-unknown}"
   key="conformance-aioquic-$$"
   base="https://$host:$port"
-  q() { conf_run python3 "$CONFORMANCE_AIOQUIC_CLIENT" --insecure --include "$@" > "$w/aioquic.out" 2> "$w/aioquic.err"; }
+  q() {
+    rm -rf "$w/aioquic-dir"
+    mkdir -p "$w/aioquic-dir"
+    : > "$w/aioquic.out"
+    conf_run python3 "$CONFORMANCE_AIOQUIC_CLIENT" --insecure --include --output-dir "$w/aioquic-dir" "$@" > "$w/aioquic.stdout" 2> "$w/aioquic.err"
+    # The file is named after the path: the last argument is the URL.
+    for url in "$@"; do :; done
+    file="$w/aioquic-dir/$(basename "${url%%\?*}")"
+    [ -f "$file" ] && cat "$file" > "$w/aioquic.out"
+    return 0
+  }
   for step in healthz command query; do
     case "$step" in
       healthz) q "$base/healthz" ;;

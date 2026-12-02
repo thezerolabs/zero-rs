@@ -19,6 +19,12 @@
 # The result is read by unittest_report.py from the verbose output of the unittest runner. `-v` after the
 # port, and the `--hostname` and `--port` options, are from memory of the suite and are on the list for
 # the first run. The output goes to the folder the runner prints.
+#
+# FIRST RUN, to check (from the second review): that Paho's standard output and unittest's standard error
+# are what they are assumed to be here (the report on standard error: if the suite prints its report on
+# standard output the reader finds no `Ran N tests` and fails with "could not read"); that `-v` and the
+# options are accepted; and that the name `test_retained_message` on the list is right (the reviewer
+# recalls `test_retained_messages`; a name that matches no case fails the run by name).
 . "$(dirname "$0")/lib.sh"
 conf_begin mqtt
 suite="${CONFORMANCE_PAHO_TESTING:-}"
@@ -31,9 +37,12 @@ host="${CONF_HOST:-127.0.0.1}"
 revision="$(git -C "$suite" rev-parse --short HEAD 2> /dev/null || echo unknown)"
 pyversion="$(python3 --version 2>&1 | sed 's/^Python //')"
 label="MQTT 3.1.1"
-out="$conf_work/paho-mqtt-3.1.1.out"
+# -B: nothing is written into the owner's checkout. Paho's own output and the runner's are kept apart
+# in two files; the runner of unittest writes its report (the case lines, the summary) to standard
+# error, and that is what the reader is given.
+out="$conf_work/paho-mqtt-3.1.1.err"
 (cd "$suite/interoperability" &&
-  conf_run python3 client_test.py --hostname "$host" --port "$CONF_MQTT_PORT" -v) > "$out" 2>&1
+  conf_run python3 -B client_test.py --hostname "$host" --port "$CONF_MQTT_PORT" -v) > "$conf_work/paho-mqtt-3.1.1.out" 2> "$out"
 code=$?
 if [ "$code" -eq 124 ] || [ "$code" -eq 137 ]; then
   conf_case fail "$label: the suite finished" "it hit the limit of $conf_limit seconds"

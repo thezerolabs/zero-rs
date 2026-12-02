@@ -9,6 +9,11 @@
 #   cleartext    the plain HTTP listener (CONF_HTTP_PORT), HTTP/2 with prior knowledge. Recorded:
 #                144 passed, 1 skipped and 1 failed, the case 3.5/2.
 #
+# FIRST RUN, to check (from the second review): which attributes of the JUnit report h2spec 2.6.0 puts the
+# group and the description in (`package` of the suite or case, `classname`, `name`): junit_report.py takes
+# the group from `package` when there is one, else `classname`, and the description from `name`. If the
+# expected failure never shows up under http2/3.5 the run fails by name, which is how a wrong guess shows.
+#
 # The failure of 3.5/2 over cleartext is known and stays. The plain listener tells HTTP/2 from
 # HTTP/1.1 by the first four bytes, `PRI `; what does not begin with them is HTTP/1.1, so the
 # invalid preface of 3.5/2 is answered as a bad HTTP/1.1 request (a 400 and a close), which h2spec

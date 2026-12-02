@@ -6,6 +6,9 @@
 # THE SUITE, WITHOUT THE TOOL. The names of the tests and what each does are not checked. Correct it
 # on the first real run: remove what passes, add what fails for a reason the carrier documents.
 #
+# DOUBT: `test_retained_message` below may be `test_retained_messages` in the suite. A name here that
+# matches no case of the run fails the run by name, so a wrong one shows on the first run.
+#
 # What the carrier does with what the suite sends (plain binding):
 #   - PUBLISH to a topic that is not c/<name>/<key> or s/<name>/<key> closes the connection; the
 #     suite publishes to topics such as TopicA and TopicA/B.
