@@ -17,7 +17,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use zr_core::{Log, LogError, LogReader, Records};
+use zr_core::{Log, LogError, Records};
 use zr_io::{Dir, SimClock, SimDisk};
 use zr_wal::{Wal, WalConfig};
 
