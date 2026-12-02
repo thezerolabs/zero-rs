@@ -54,7 +54,11 @@
 //!   the client leaves waiting for [`H2Config::stream_timeout`] is reset,
 //!   output the connection does not take for [`H2Config::write_timeout`]
 //!   closes it, and a connection with no stream for
-//!   [`H2Config::idle_timeout`] is shut down.
+//!   [`H2Config::idle_timeout`] is shut down. A client that takes a
+//!   response, or the connection's output, more slowly than
+//!   [`H2Config::min_rate`] is treated as one that takes none of it: bytes
+//!   that move push a deadline on only by the time they are worth at that
+//!   rate, and a frame that carries none of the response pushes on none.
 //! * What a stream holds for the client is charged to the server's budget
 //!   that [`Dispatch`](zr_gateway::Dispatch) gives: the part of a request
 //!   body that has arrived and tunnel data the handler has not taken, as

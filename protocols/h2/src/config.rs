@@ -69,15 +69,48 @@ pub struct H2Config {
     /// it is shut down with GOAWAY.
     pub idle_timeout: Nanos,
     /// How long a stream may wait for the client: for the next part of a
-    /// request that is still arriving, or for flow-control window when a
-    /// response is ready to go. A request that stalls is answered 408; a
-    /// response that stalls is reset. A header block that is not completed
-    /// within this time closes the connection, since nothing else can be
-    /// read until it is.
+    /// request that is still arriving, or to take a response that is ready
+    /// to go. A request that stalls is answered 408; a response that stalls
+    /// is reset. The time for a response starts when the stream first holds
+    /// output, and what the client takes buys more of it only at
+    /// [`min_rate`](H2Config::min_rate), never more than this long from when
+    /// it was taken. A header block that is not completed within this time
+    /// closes the connection, since nothing else can be read until it is.
     pub stream_timeout: Nanos,
-    /// How long output may wait without the connection taking any of it
-    /// before the connection is closed.
+    /// How long output may wait for the connection to take it before the
+    /// connection is closed. What the connection takes buys more of this
+    /// time only at [`min_rate`](H2Config::min_rate), never more than this
+    /// long from when it was taken.
     pub write_timeout: Nanos,
+    /// The slowest a client may be at taking what is held for it, in bytes
+    /// a second, once it has used up the time it starts with:
+    /// [`stream_timeout`](H2Config::stream_timeout) for the response on a
+    /// stream, a whole one, a streamed one and a tunnel alike, and
+    /// [`write_timeout`](H2Config::write_timeout) for the frames that wait
+    /// for the connection. Bytes that move push a deadline on by the time
+    /// they are worth at this rate, so a client that keeps to it is never
+    /// cut off, and one that takes a byte now and then is cut off about as
+    /// soon as one that takes none (DX11850).
+    ///
+    /// For a stream it is the content of DATA frames that counts, and what
+    /// any stream of the connection sends counts for every stream that was
+    /// free to send then: the streams share the window of the connection by
+    /// turns, so a client that takes many responses at once owes the rate
+    /// once, not once for each. What goes while a stream's own flow-control
+    /// window is shut does not count for that stream, so a response whose
+    /// window stays shut is cut off whatever the others do. The rate is
+    /// therefore owed by the connection: a client that takes this much data
+    /// in all can keep the output of its other streams waiting, by opening
+    /// their windows only as its turn comes, as far as the limit on streams
+    /// and the connection's share of the server's budget allow. While a
+    /// stream waits for the connection to take frames that are already
+    /// made, the time for those frames is the one that runs. A
+    /// WINDOW_UPDATE, a PING or a SETTINGS frame moves no deadline: only
+    /// the bytes it lets through do.
+    ///
+    /// Zero asks for no rate, and then any byte that moves starts the time
+    /// again, as it did before there was a rate.
+    pub min_rate: u32,
     /// If set, sent as an `alt-svc` header field with every response, which
     /// is how clients learn that HTTP/3 is available. For example
     /// `h3=":443"; ma=86400`.
@@ -91,7 +124,8 @@ impl Default for H2Config {
     /// stream, 1,000 resets in 30 seconds, 128 queued PING and 32 queued
     /// SETTINGS acknowledgements, 16 empty frames in a row, 10 seconds for
     /// the handshake, 60 seconds idle, 30 seconds for a stalled stream, 30
-    /// seconds for stalled output and no `alt-svc`.
+    /// seconds for stalled output, a minimum rate of 1,024 bytes a second
+    /// and no `alt-svc`.
     fn default() -> H2Config {
         H2Config {
             max_concurrent_streams: 128,
@@ -110,6 +144,7 @@ impl Default for H2Config {
             idle_timeout: 60 * SECOND,
             stream_timeout: 30 * SECOND,
             write_timeout: 30 * SECOND,
+            min_rate: 1024,
             alt_svc: None,
         }
     }

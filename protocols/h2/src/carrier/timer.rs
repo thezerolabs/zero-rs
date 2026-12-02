@@ -1,7 +1,7 @@
 //! Deadlines. The carrier reads no clock: every call that drives it says
 //! what time it is, and `next_timeout` says when it wants the next one.
 
-use zr_gateway::{Connection, Dispatch};
+use zr_gateway::{Connection, Dispatch, Pace};
 use zr_http::HttpHandler;
 
 use super::{H2Carrier, Phase, Recv, Turn};
@@ -27,9 +27,9 @@ impl<H: HttpHandler> H2Carrier<H> {
             return;
         }
         let now = self.now;
-        if self.stall.is_some_and(|at| at <= now) {
-            // The connection has taken nothing for too long. What is queued
-            // will not reach the client, a GOAWAY included.
+        if self.stall.is_some_and(|pace| pace.expired(now)) {
+            // The connection has taken too little for too long. What is
+            // queued will not reach the client, a GOAWAY included.
             self.give_up(conn, gateway, b"write timed out");
             return;
         }
@@ -67,7 +67,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         let due: Vec<u32> = self
             .streams
             .iter()
-            .filter(|(_, stream)| stream.deadline.is_some_and(|at| at <= now))
+            .filter(|(_, stream)| stream.pace.is_some_and(|pace| pace.expired(now)))
             .map(|(&id, _)| id)
             .collect();
         for id in due {
@@ -76,7 +76,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         self.scan_at = self
             .streams
             .values()
-            .filter_map(|stream| stream.deadline)
+            .filter_map(|stream| stream.pace.map(|pace| pace.deadline()))
             .min();
     }
 
@@ -88,41 +88,52 @@ impl<H: HttpHandler> H2Carrier<H> {
         if stream.recv == Recv::Body {
             // The rest of the request did not come. The answer says so, and
             // gets a wait of its own.
-            stream.deadline = None;
             self.reject(id, 408, "request timed out", gateway);
-        } else if stream.turn == Turn::Ready {
-            // It waits for a turn to send, behind output that the
-            // connection has not taken. That wait has its own limit.
-            self.progress(id);
-        } else {
-            // The client has left no room for the response for too long.
-            self.reset_stream(id, error::CANCEL, gateway);
+            return;
         }
+        if stream.turn == Turn::Ready
+            && !stream.waits_for_its_window()
+            && let Some(stall) = self.stall
+        {
+            // It waits for a turn to send, behind frames that the
+            // connection has not taken. What the client owes is on the
+            // connection, and the wait for that is the one that counts: it
+            // has not run out, or the connection would be closed by now.
+            // The stream is looked at again when it would.
+            stream.pace = Some(stall);
+            return;
+        }
+        // The client has left too little room for the response for too
+        // long: on the stream, or on the connection for all that wait for
+        // it.
+        self.reset_stream(id, error::CANCEL, gateway);
     }
 
-    /// Starts the wait for the client on a stream afresh, because the stream
-    /// has just moved, or ends the wait if the stream is not waiting for the
-    /// client any more.
+    /// Starts the wait for the client on a stream afresh, or ends the wait
+    /// if the stream is not waiting for the client any more.
     pub(super) fn progress(&mut self, id: u32) {
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
         if stream.waiting() {
-            let deadline = self.now.saturating_add(self.config.stream_timeout);
-            stream.deadline = Some(deadline);
+            let pace = Pace::start(self.now, self.config.stream_timeout);
+            stream.pace = Some(pace);
+            stream.mark = self.data_sent;
+            let deadline = pace.deadline();
             self.scan_at = Some(self.scan_at.map_or(deadline, |at| at.min(deadline)));
         } else {
-            stream.deadline = None;
+            stream.pace = None;
         }
     }
 
     /// Starts the wait for the client on a stream if the stream has begun to
-    /// wait, and leaves a wait that is already running as it is.
+    /// wait, and leaves a wait that is already running as it is: output
+    /// that is added to what a stream holds buys the client no time.
     pub(super) fn watch(&mut self, id: u32) {
         let Some(stream) = self.streams.get(&id) else {
             return;
         };
-        if stream.deadline.is_none() || !stream.waiting() {
+        if stream.pace.is_none() || !stream.waiting() {
             self.progress(id);
         }
     }

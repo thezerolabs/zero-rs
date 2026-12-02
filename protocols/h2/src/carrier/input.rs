@@ -562,8 +562,15 @@ impl<H: HttpHandler> H2Carrier<H> {
             return false;
         }
         self.peer_window = value;
+        let sent = self.data_sent;
         for (&id, stream) in self.streams.iter_mut() {
+            let shut = stream.send_window <= 0;
             stream.send_window += delta;
+            if shut && stream.send_window > 0 {
+                // As for a WINDOW_UPDATE on the stream: what went while its
+                // own window was shut does not count for it.
+                stream.mark = sent;
+            }
             if stream.send_window > 0 && stream.turn == Turn::None && stream.has_output() {
                 stream.turn = Turn::Ready;
                 self.ready.push_back(id);
@@ -641,15 +648,13 @@ impl<H: HttpHandler> H2Carrier<H> {
             }
             self.send_window += increment;
             if self.send_window > 0 {
-                // Every stream that waited for this gets a turn, and its
-                // wait for the client starts again: the client has just
-                // shown that it is still taking the connection's data.
-                let deadline = self.now.saturating_add(self.config.stream_timeout);
+                // Every stream that waited for this gets a turn. Its wait
+                // for the client is not started again: the frame carries
+                // none of a response, and only the data it lets through
+                // moves the wait, when a stream's turn comes.
                 for id in self.stalled.drain(..) {
                     if let Some(stream) = self.streams.get_mut(&id) {
                         stream.turn = Turn::Ready;
-                        stream.deadline = Some(deadline);
-                        self.scan_at = Some(self.scan_at.map_or(deadline, |at| at.min(deadline)));
                         self.ready.push_back(id);
                     }
                 }
@@ -681,7 +686,14 @@ impl<H: HttpHandler> H2Carrier<H> {
             self.stream_error(id, error::FLOW_CONTROL_ERROR, gateway);
             return;
         }
+        let shut = stream.send_window <= 0;
         stream.send_window += increment;
+        if shut && stream.send_window > 0 {
+            // What the connection sent while the stream's own window was
+            // shut was not held back by the stream, and does not count for
+            // it.
+            stream.mark = self.data_sent;
+        }
         if stream.send_window > 0 && stream.turn == Turn::None && stream.has_output() {
             stream.turn = Turn::Ready;
             self.ready.push_back(id);

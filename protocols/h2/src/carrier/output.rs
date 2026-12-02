@@ -3,7 +3,7 @@
 //! (RFC 9113 sections 6.9 and 8.1).
 
 use bytes::Bytes;
-use zr_gateway::{Connection, Dispatch, StreamId};
+use zr_gateway::{Connection, Dispatch, Pace, StreamId};
 use zr_http::{Headers, HttpHandler, HttpOut, HttpResponse};
 
 use super::{Closed, H2Carrier, OUT_HIGH_WATER, PendingHead, Recv, Sending, Turn};
@@ -440,10 +440,13 @@ impl<H: HttpHandler> H2Carrier<H> {
                     self.settings_acks -= 1;
                 }
             }
-            if taken > 0 {
-                // The connection is moving. The wait starts again below if
-                // anything is left.
-                self.stall = None;
+            if let Some(pace) = &mut self.stall
+                && !pace.expired(self.now)
+            {
+                // What the connection took buys the time it is worth at the
+                // minimum rate, and nothing once the time has run out.
+                let grace = self.config.write_timeout;
+                pace.moved(self.now, taken, self.config.min_rate, grace);
             }
             if self.out_pos == self.out.len() {
                 self.out.clear();
@@ -460,7 +463,7 @@ impl<H: HttpHandler> H2Carrier<H> {
         }
         if self.backlog() > 0 {
             if self.stall.is_none() {
-                self.stall = Some(self.now.saturating_add(self.config.write_timeout));
+                self.stall = Some(Pace::start(self.now, self.config.write_timeout));
             }
         } else {
             self.stall = None;
@@ -524,7 +527,9 @@ impl<H: HttpHandler> H2Carrier<H> {
     /// Makes a frame of the next thing a stream has to send, and gives the
     /// stream another turn if it has more.
     fn send_frame(&mut self, id: u32) {
-        let deadline = self.now.saturating_add(self.config.stream_timeout);
+        let now = self.now;
+        let grace = self.config.stream_timeout;
+        let min_rate = self.config.min_rate;
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -546,10 +551,15 @@ impl<H: HttpHandler> H2Carrier<H> {
             if stream.send_window <= 0 {
                 // It waits for its own window. A WINDOW_UPDATE for the
                 // stream, or a larger SETTINGS_INITIAL_WINDOW_SIZE, gives
-                // it its next turn.
+                // it its next turn. What other streams send meanwhile does
+                // not count for it.
                 return;
             }
             if self.send_window <= 0 {
+                // It waits for the window of the connection, as every
+                // stream with data does now, and what the connection has
+                // sent since its last turn was its share of that window.
+                stream.credit(self.data_sent, self.data_at, now, min_rate, grace);
                 stream.turn = Turn::Stalled;
                 self.stalled.push(id);
                 return;
@@ -566,6 +576,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             stream.charge.shrink(stream.holds());
             stream.send_window -= chunk.len() as i64;
             self.send_window -= chunk.len() as i64;
+            self.data_sent += chunk.len() as u64;
+            self.data_at = now;
             ended = stream.end && stream.queue.is_empty();
             frame::put_data(&mut self.out, id, &chunk, ended);
         } else if stream.end {
@@ -583,12 +595,21 @@ impl<H: HttpHandler> H2Carrier<H> {
             stream.turn = Turn::Ready;
             self.ready.push_back(id);
         }
-        // Something was sent, so the wait for the client starts again.
-        if stream.waiting() {
-            stream.deadline = Some(deadline);
+        if stream.recv == Recv::Body {
+            // The client has just been told that the body is wanted, so the
+            // wait for it starts again.
+            let pace = Pace::start(now, grace);
+            stream.pace = Some(pace);
+            let deadline = pace.deadline();
             self.scan_at = Some(self.scan_at.map_or(deadline, |at| at.min(deadline)));
+        } else if stream.has_output() {
+            // The wait for the client to take the rest goes on, moved by
+            // the data that has gone since the stream's last turn: its own,
+            // and what other streams sent while it waited for the
+            // connection. A response head moves nothing.
+            stream.credit(self.data_sent, self.data_at, now, min_rate, grace);
         } else {
-            stream.deadline = None;
+            stream.pace = None;
         }
     }
 

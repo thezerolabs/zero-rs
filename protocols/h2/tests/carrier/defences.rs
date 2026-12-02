@@ -560,7 +560,17 @@ fn a_response_the_client_leaves_no_room_for_is_given_up() {
     s.expect_reset(3, code::CANCEL);
     assert_eq!(s.script().closed, [1]);
 
-    // Room, however little, gives the response its time again.
+    // Where no minimum rate is asked for, room, however little, gives the
+    // response its time again. With a rate it does not: the tests of the
+    // rate show that.
+    let mut s = Session::open_with(
+        H2Config {
+            min_rate: 0,
+            ..H2Config::default()
+        },
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 0)],
+    );
     s.get(5, "/");
     s.reply(vec![respond(5)]);
     assert_eq!(s.exchange(5).status(), 200);
@@ -653,8 +663,13 @@ fn a_connection_that_takes_nothing_is_given_up() {
     assert!(!s.finished);
     assert_eq!(s.closed, gone);
 
-    // A connection that takes a little now and then is kept, for as long
-    // as it does.
+    // Where no minimum rate is asked for, a connection that takes a little
+    // now and then is kept, for as long as it does. With a rate it is not:
+    // the tests of the rate show that.
+    let config = H2Config {
+        min_rate: 0,
+        ..config
+    };
     let mut s = Session::open_with(config, Script::new(Answer::Hold), &[]);
     s.get(1, "/");
     s.client.set_window(10);

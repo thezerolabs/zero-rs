@@ -10,7 +10,7 @@ use zr_http::{HttpOut, HttpResponse};
 
 use crate::script::{Answer, Script};
 use crate::session::{SECOND, Session};
-use crate::wire::{Event, code, setting};
+use crate::wire::{self, Event, code, setting};
 
 /// The time a stalled stream, and stalled output, is given by default.
 const GRACE: Nanos = 30 * SECOND;
@@ -208,6 +208,227 @@ fn a_byte_of_room_on_the_connection_now_and_then_does_not_keep_the_streams_that_
     }
     assert!(trickled <= 2, "{trickled} bytes");
     assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_client_that_takes_a_response_at_the_minimum_rate_is_not_cut_off() {
+    let (mut s, budget) = no_room();
+    let before = budget.used();
+    s.grant(0, 1 << 20);
+    s.get(1, "/");
+    s.reply(vec![whole(1, 200_000)]);
+    assert_eq!(s.exchange(1).status(), 200);
+
+    // Room for 1,024 bytes a second, for five times the time a stalled
+    // stream is given.
+    for _ in 0..150 {
+        s.grant(1, 1_024);
+        s.advance(SECOND);
+    }
+    let got = s.exchange(1);
+    assert_eq!(got.reset, None);
+    assert_eq!(got.body.len(), 150 * 1_024);
+
+    // And then for the rest.
+    s.grant(1, 200_000);
+    let got = s.exchange(1);
+    assert_eq!(got.body.len(), 200_000 - 150 * 1_024);
+    assert!(got.ended);
+    assert_eq!(got.reset, None);
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_client_that_takes_a_response_at_half_the_minimum_rate_is_reset_within_twice_the_time_for_a_stalled_stream()
+ {
+    let (mut s, budget) = no_room();
+    let before = budget.used();
+    s.grant(0, 1 << 20);
+    s.get(1, "/");
+    s.reply(vec![whole(1, 200_000)]);
+    assert_eq!(s.exchange(1).status(), 200);
+
+    // Room for 512 bytes a second. Each second of it buys half a second.
+    let start = s.now;
+    while !all_reset(&s, &[1]) {
+        assert!(
+            s.now < start + 2 * GRACE,
+            "the stream is still open after twice the time for a stalled stream"
+        );
+        s.grant(1, 512);
+        s.advance(SECOND);
+    }
+    let got = s.exchange(1);
+    assert_eq!(got.reset, Some(code::CANCEL));
+    assert!(!got.ended);
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn streams_that_wait_for_the_window_of_the_connection_owe_the_minimum_rate_once_between_them() {
+    let budget = Budget::new(1 << 20);
+    let mut s = Session::open_with(
+        H2Config::default(),
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+    );
+    s.gateway.budget = budget.clone();
+    let before = budget.used();
+    let streams = [1, 3, 5, 7];
+    for stream in streams {
+        s.get(stream, "/");
+    }
+    s.reply(streams.iter().map(|&id| whole(id, 150_000)).collect());
+
+    // Room on the connection for 2,048 bytes a second, which the four take
+    // by turns: twice the rate for the connection, and half of it for each
+    // stream. Four times the time a stalled stream is given passes.
+    for _ in 0..120 {
+        s.advance(SECOND);
+        s.grant(0, 2_048);
+    }
+    let mut sent = 0;
+    for stream in streams {
+        let got = s.exchange(stream);
+        assert_eq!((got.status(), got.reset), (200, None), "stream {stream}");
+        // Each had its turns.
+        assert!(got.body.len() > 60_000, "stream {stream}");
+        sent += got.body.len();
+    }
+    assert_eq!(sent, 65_535 + 120 * 2_048);
+
+    // With room for the rest, every one of them is finished.
+    s.grant(0, 1 << 20);
+    for stream in streams {
+        let got = s.exchange(stream);
+        assert!(got.ended, "stream {stream}");
+        assert_eq!(got.reset, None, "stream {stream}");
+        sent += got.body.len();
+    }
+    assert_eq!(sent, 4 * 150_000);
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_response_whose_own_window_stays_shut_is_not_kept_by_what_other_streams_send() {
+    let (mut s, budget) = no_room();
+    let before = budget.used();
+    s.grant(0, 1 << 20);
+    s.get(1, "/");
+    s.get(3, "/");
+    s.reply(vec![whole(1, 10_000), whole(3, 200_000)]);
+    assert_eq!(s.exchange(1).status(), 200);
+
+    // The client takes the second response at twice the rate, and none of
+    // the first.
+    for _ in 0..29 {
+        s.grant(3, 2_048);
+        s.advance(SECOND);
+    }
+    assert!(!all_reset(&s, &[1]));
+    s.grant(3, 2_048);
+    s.advance(SECOND);
+    s.expect_reset(1, code::CANCEL);
+    let got = s.exchange(3);
+    assert_eq!((got.status(), got.reset), (200, None));
+    assert_eq!(got.body.len(), 30 * 2_048);
+    assert_eq!(budget.used(), before + 200_000 - 30 * 2_048);
+    s.expect_alive();
+}
+
+#[test]
+fn a_frame_that_carries_none_of_a_response_buys_it_no_time() {
+    let (mut s, budget) = no_room();
+    let before = budget.used();
+    s.get(1, "/");
+    s.reply(vec![whole(1, 10_000)]);
+    assert_eq!(s.exchange(1).status(), 200);
+    let due = s.now + GRACE;
+    assert_eq!(s.next_timeout(), Some(due));
+
+    // A PING, room on the connection that the stream cannot use, and a
+    // SETTINGS frame that changes no window.
+    s.advance(10 * SECOND);
+    s.send(&wire::ping(*b"anybody?"));
+    assert_eq!(s.next_timeout(), Some(due));
+    s.advance(10 * SECOND);
+    s.grant(0, 1_000);
+    s.settings(&[(setting::ENABLE_PUSH, 0)]);
+    assert_eq!(s.next_timeout(), Some(due));
+    s.now = due - 1;
+    s.pump();
+    assert!(!all_reset(&s, &[1]));
+    s.advance(1);
+    s.expect_reset(1, code::CANCEL);
+    assert_eq!(budget.used(), before);
+
+    // A SETTINGS frame that opens the window by a byte lets that byte
+    // through, and the byte buys the thousandth of a second it is worth.
+    s.get(3, "/");
+    s.reply(vec![whole(3, 10_000)]);
+    assert_eq!(s.exchange(3).status(), 200);
+    let due = s.now + GRACE;
+    s.advance(10 * SECOND);
+    s.settings(&[(setting::INITIAL_WINDOW_SIZE, 1)]);
+    s.now = due;
+    s.pump();
+    assert!(!all_reset(&s, &[3]));
+    s.advance(SECOND / 500);
+    let got = s.exchange(3);
+    assert_eq!(got.body.len(), 1);
+    assert_eq!(got.reset, Some(code::CANCEL));
+    assert_eq!(budget.used(), before);
+    s.expect_alive();
+}
+
+#[test]
+fn a_connection_that_takes_its_output_at_the_minimum_rate_is_kept_and_so_are_the_streams_that_wait_for_it()
+ {
+    let mut s = Session::open_with(
+        H2Config::default(),
+        Script::new(Answer::Hold),
+        &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+    );
+    let streams = [1, 3, 5];
+    for stream in streams {
+        s.get(stream, "/");
+    }
+    s.grant(0, 1 << 20);
+    // The client leaves all the room the responses could want, and reads
+    // 1,024 bytes a second from the connection. Each stream waits more than
+    // the time a stalled stream is given for each of its turns to send,
+    // behind frames that the connection has not taken.
+    s.client.set_window(1_024);
+    s.deliver(streams.iter().map(|&id| whole(id, 100_000)).collect());
+    for _ in 0..150 {
+        s.now += SECOND;
+        assert_eq!(s.read_up_to(1_024), 1_024);
+        s.drive();
+        assert!(!s.is_done());
+    }
+    assert!(
+        !s.events
+            .iter()
+            .any(|event| matches!(event, Event::Reset { .. })),
+        "{:?}",
+        s.events
+    );
+
+    // When it reads all there is, every response is whole.
+    s.client.set_window(64 * 1024);
+    s.pump();
+    for stream in streams {
+        let got = s.exchange(stream);
+        assert_eq!(
+            (got.status(), got.body.len(), got.ended, got.reset),
+            (200, 100_000, true, None),
+            "stream {stream}"
+        );
+    }
     s.expect_alive();
 }
 

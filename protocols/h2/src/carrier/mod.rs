@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 use zr_core::Nanos;
-use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, StreamId};
+use zr_gateway::{Carrier, Charge, ConnEvent, Connection, Dispatch, Outbound, Pace, StreamId};
 use zr_http::{HttpHandler, HttpOut, HttpRequest};
 
 use crate::config::H2Config;
@@ -168,8 +168,16 @@ struct Stream {
     /// The stream ends after what is queued.
     end: bool,
     turn: Turn,
-    /// When the wait for the client runs out.
-    deadline: Option<Nanos>,
+    /// The wait for the client, and when it runs out: for more of a request
+    /// that is arriving, or for the client to take the output the stream
+    /// holds. The wait for output starts when the stream first holds some
+    /// and is not started again while it holds any: only the content of
+    /// DATA frames moves it, at the minimum rate (DX11850).
+    pace: Option<Pace>,
+    /// How much DATA the connection had sent in all when the stream was
+    /// last looked at. What it has sent since counts for a stream that
+    /// waits for the connection and not for a window of its own.
+    mark: u64,
     /// What is taken from the server's budget for what the stream holds.
     charge: Charge,
 }
@@ -192,7 +200,8 @@ impl Stream {
             queued: 0,
             end: false,
             turn: Turn::None,
-            deadline: None,
+            pace: None,
+            mark: 0,
             charge: Charge::new(),
         }
     }
@@ -217,6 +226,36 @@ impl Stream {
     /// or for room to send.
     fn waiting(&self) -> bool {
         self.recv == Recv::Body || self.has_output()
+    }
+
+    /// Whether the next thing the stream has to send is data that its own
+    /// flow-control window has no room for. A response head and the end of
+    /// a stream need no window.
+    fn waits_for_its_window(&self) -> bool {
+        self.head.is_none() && !self.queue.is_empty() && self.send_window <= 0
+    }
+
+    /// Counts for the stream the DATA that the connection has sent since
+    /// the stream was last looked at, `sent` being all it has sent and `at`
+    /// when it last sent any. The stream's own is part of it. The wait for
+    /// the client moves on by what those bytes are worth at `min_rate`, and
+    /// not at all once it has run out.
+    fn credit(&mut self, sent: u64, at: Nanos, now: Nanos, min_rate: u32, grace: Nanos) {
+        let moved = usize::try_from(sent - self.mark).unwrap_or(usize::MAX);
+        self.mark = sent;
+        if let Some(pace) = &mut self.pace
+            && !pace.expired(now)
+        {
+            let kept = *pace;
+            pace.moved(at, moved, min_rate, grace);
+            if pace.deadline() < kept.deadline() {
+                // The wait was the connection's, taken over while the
+                // stream waited behind frames the connection had not taken,
+                // and it ends later than these bytes would have it end.
+                // Bytes never bring the end of a wait nearer.
+                *pace = kept;
+            }
+        }
     }
 
     /// Stops taking what the client sends on the stream: from here on it is
@@ -330,6 +369,11 @@ pub struct H2Carrier<H: HttpHandler> {
     peer_window: u32,
     /// How much may still be sent on the connection.
     send_window: i64,
+    /// How many bytes of DATA have been sent on the connection in all, and
+    /// when the last of them were. Streams that wait for the connection
+    /// measure by it what the client has taken meanwhile.
+    data_sent: u64,
+    data_at: Nanos,
     /// How much the client may still send on the connection.
     recv_window: i64,
     /// Bytes received whose room has not been given back yet.
@@ -348,8 +392,10 @@ pub struct H2Carrier<H: HttpHandler> {
     handshake_deadline: Option<Nanos>,
     /// When a connection without streams is shut down.
     idle_deadline: Option<Nanos>,
-    /// When unsent output is given up on.
-    stall: Option<Nanos>,
+    /// The wait for the connection to take the output that is in frames,
+    /// and when it is given up on. Only bytes that the connection takes
+    /// move it, at the minimum rate.
+    stall: Option<Pace>,
     /// No stream's deadline is earlier than this.
     scan_at: Option<Nanos>,
 
@@ -410,6 +456,8 @@ impl<H: HttpHandler> H2Carrier<H> {
             goaway: None,
             peer_window: DEFAULT_WINDOW,
             send_window: i64::from(DEFAULT_WINDOW),
+            data_sent: 0,
+            data_at: 0,
             recv_window: i64::from(DEFAULT_WINDOW),
             recv_credit: 0,
             local_window: DEFAULT_WINDOW,
@@ -830,7 +878,7 @@ impl<H: HttpHandler> Carrier for H2Carrier<H> {
         [
             self.handshake_deadline,
             self.idle_deadline,
-            self.stall,
+            self.stall.map(|pace| pace.deadline()),
             self.scan_at,
             self.block.as_ref().map(|block| block.deadline),
             self.handler.next_timeout(),

@@ -388,6 +388,11 @@ impl<H: HttpHandler> H2Carrier<H> {
         let mut body = Vec::with_capacity(detail.len() + 1);
         body.extend_from_slice(detail.as_bytes());
         body.push(b'\n');
+        if let Some(stream) = self.streams.get_mut(&id) {
+            // The wait for the request is over. The answer gets a wait of
+            // its own, which starts when it is queued.
+            stream.pace = None;
+        }
         self.queue_response(id, HttpResponse::text(status, body), gateway);
     }
 }
