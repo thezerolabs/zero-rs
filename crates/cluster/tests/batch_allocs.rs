@@ -18,8 +18,9 @@ use zr_core::Records;
 #[global_allocator]
 static ALLOCATOR: Counting = Counting::new();
 
-/// The most allocations the two replicas may make for [`BATCHES`] batches.
-const LIMIT: u64 = 20_000;
+/// The most allocations the two replicas may make for [`BATCHES`] batches:
+/// what they made when the count was first taken.
+const LIMIT: u64 = 4_404;
 /// The batches counted.
 const BATCHES: u64 = 1_000;
 /// The batches that go through before the count starts.

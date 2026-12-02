@@ -464,6 +464,16 @@ pub struct Replica {
     commit: u64,
     /// How far the log may be read from the store (D339).
     readable: u64,
+    /// How far the store is known to hold the log: the end of the longest
+    /// run of batches from the start of the log that are whole, whose chain
+    /// hash is known, and whose last write the store has answered. A backup
+    /// acknowledges no further, and a primary counts its own copy no
+    /// further, wherever the commit point stands.
+    held: u64,
+    /// The last store operation given when the log's start last moved: once
+    /// the store has answered it, no write of a batch at or below the start
+    /// is still in its hands, and the held point may stand there.
+    base_after: u64,
     // As primary.
     acks: Vec<u64>,
     rounds: Vec<u64>,
@@ -578,6 +588,8 @@ impl Replica {
             log,
             commit: base,
             readable: base,
+            held: base,
+            base_after: 0,
             acks: vec![0; n],
             rounds: vec![0; n],
             round: 0,
@@ -960,6 +972,7 @@ impl Replica {
             self.issue(DiskOp::Release { upto }, Pending::Release, out);
             self.releasing = true;
         }
+        self.base_after = self.next_seq - 1;
     }
 
     /// Tells the replica that its standby holds a durable snapshot taken at
@@ -1343,6 +1356,7 @@ impl Replica {
         };
         let seq = self.issue(op, Pending::Write, out);
         self.log.rewritten(i, h, seq);
+        self.held = self.held.min(first - 1);
         if i > 0 && self.log.get(i - 1).hash.is_none() {
             self.log.learn(i - 1, h.parent, None);
         } else if i == 0 {
@@ -1366,6 +1380,7 @@ impl Replica {
             return;
         }
         let removed = self.log.truncate_after(after);
+        self.held = self.held.min(self.log.head());
         self.counters.truncated += removed as u64;
         self.issue(DiskOp::Truncate { after }, Pending::Truncate, out);
         self.fetch
@@ -1415,18 +1430,37 @@ impl Replica {
         now >= since + self.cfg.election_timeout
     }
 
-    /// The highest position up to `upto` below which every batch above the
-    /// commit point is durable and intact.
-    fn durable_point(&self, upto: u64) -> u64 {
-        let mut p = self.commit.min(upto);
-        for i in self.log.index_after(self.commit)..self.log.len() {
+    /// Moves the held point over each batch after it that is whole, whose
+    /// chain hash is known and whose last write the store has answered. It
+    /// is pulled back where a batch is found damaged, written again or
+    /// removed, so it never stands on a write the store still has in hand.
+    ///
+    /// A group of one has no peer to hold a batch for it or to give it one
+    /// again: what it has committed counts as held, as it always did, or
+    /// one damaged batch would stop it for good.
+    fn advance_held(&mut self) {
+        if self.cfg.replicas == 1 {
+            self.held = self.held.max(self.commit);
+        }
+        let base = self.log.base();
+        if self.held < base {
+            // The log starts later than it did: what is below is held by a
+            // snapshot, and counts once the store has answered every write
+            // it was given before the start moved.
+            if self.done_seq < self.base_after {
+                return;
+            }
+            self.held = base;
+        }
+        let mut i = self.log.index_after(self.held);
+        while i < self.log.len() {
             let e = self.log.get(i);
-            if e.last > upto || !e.intact || e.written > self.done_seq || e.hash.is_none() {
+            if !e.intact || e.written > self.done_seq || e.hash.is_none() {
                 break;
             }
-            p = e.last;
+            self.held = e.last;
+            i += 1;
         }
-        p
     }
 
     /// Whether the log may be offered in a view change (D315): no write
@@ -1483,6 +1517,7 @@ impl Replica {
 
     /// Does whatever the state now allows.
     fn progress(&mut self, now: Nanos, out: &mut Vec<Output>) {
+        self.advance_held();
         match self.status {
             Status::Stopped => return,
             Status::Recovering => {}
@@ -1558,7 +1593,7 @@ impl Replica {
     }
 
     fn try_commit(&mut self, now: Nanos, out: &mut Vec<Output>) {
-        let own = self.durable_point(self.log.head());
+        let own = self.held;
         let me = self.cfg.replica as usize;
         let mut points: Vec<u64> = (0..self.acks.len())
             .map(|j| if j == me { own } else { self.acks[j] })
@@ -1822,11 +1857,7 @@ impl Replica {
             return;
         };
         let ready = self.sb_durable.view == self.view && self.sb_durable.voted_view == self.view;
-        let point = if ready {
-            self.durable_point(s.matched)
-        } else {
-            0
-        };
+        let point = if ready { self.held.min(s.matched) } else { 0 };
         if point > self.sent_ack || self.echo {
             let hash = self.log.hash_at(point).unwrap_or(0);
             let lease = match self.cfg.query_mode {
@@ -2798,6 +2829,7 @@ impl Replica {
                     .is_some_and(|(h, _)| e.hash == Some(h.hash()) && e.last == h.last().0);
                 if !good {
                     self.log.mark_faulty(i);
+                    self.held = self.held.min(first - 1);
                     self.counters.found_faulty += 1;
                 }
             }
@@ -3152,6 +3184,9 @@ impl Replica {
             return;
         }
         let gone = self.log.rebase(id.base, id.base_hash);
+        if !follows {
+            self.held = self.held.min(id.base);
+        }
         self.counters.released += gone as u64;
         self.counters.installed += 1;
         self.forget_released();
@@ -3194,6 +3229,7 @@ impl Replica {
             self.issue(DiskOp::Release { upto }, Pending::Release, out);
             self.releasing = true;
         }
+        self.base_after = self.next_seq - 1;
         out.push(Output::Installed { lsn: Lsn(id.lsn) });
     }
 }

@@ -62,8 +62,11 @@ fn a_backup_acknowledges_a_batch_only_once_its_own_write_of_it_has_completed() {
 
     // Once its store answers, it acknowledges the batch.
     g.nodes[slow].store.paused = false;
-    assert!(g.run_until(1_000, |g| g.settled()));
-    assert_eq!(acknowledged(&g, slow).iter().max(), Some(&last));
+    assert!(
+        g.run_until(1_000, |g| acknowledged(g, slow).iter().max() == Some(&last)),
+        "it acknowledged up to {:?} once its store had answered",
+        acknowledged(&g, slow).iter().max()
+    );
 }
 
 #[test]
@@ -110,6 +113,9 @@ fn a_backup_does_not_acknowledge_a_damaged_batch_until_it_has_written_it_again()
 
     // Once the repair is on its disk, it acknowledges the whole log.
     g.nodes[b].store.paused = false;
-    assert!(g.run_until(2_000, |g| g.settled()));
-    assert_eq!(acknowledged(&g, b).iter().max(), Some(&head));
+    assert!(
+        g.run_until(2_000, |g| acknowledged(g, b).iter().max() == Some(&head)),
+        "it acknowledged up to {:?} once its repair was on its disk",
+        acknowledged(&g, b).iter().max()
+    );
 }
