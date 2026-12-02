@@ -134,14 +134,27 @@ impl<'a> RecordWriter<'a> {
     /// hold. It is written all the same, with a length that no reader takes,
     /// so the record never reads back with a length cut short; such a record
     /// is longer than any the engine stores, and the engine refuses it.
+    ///
+    /// `fill` is to append the fact. One that takes away bytes written
+    /// before the fact does not panic the writer either: what it cut is lost,
+    /// the record is made up with zeros to where the fact began, and the
+    /// fact gets a length that no reader takes. The writer cannot tell its
+    /// caller; a caller that hands `out` to code it does not trust compares
+    /// the length of `out` before and after the fact.
     pub fn fact(&mut self, fill: impl FnOnce(&mut Vec<u8>)) {
         // Reserve a fixed four-byte length, then patch it.
         let len_at = self.out.len();
         self.out.extend_from_slice(&[0x80, 0x80, 0x80, 0x00]);
         let start = self.out.len();
         fill(self.out);
-        let len = self.out.len() - start;
-        patch_var4(&mut self.out[len_at..len_at + 4], len);
+        let len = match self.out.len().checked_sub(start) {
+            Some(len) => len,
+            None => {
+                self.out.resize(start, 0);
+                usize::MAX
+            }
+        };
+        patch_var4(&mut self.out[len_at..start], len);
         self.facts += 1;
     }
 
@@ -189,9 +202,8 @@ pub struct RecordView<'a> {
 impl<'a> RecordView<'a> {
     /// Parses a record payload.
     pub fn parse(payload: &'a [u8]) -> Result<RecordView<'a>, CodecError> {
-        let bad = || CodecError::new("truncated record");
         if payload.len() < 10 {
-            return Err(bad());
+            return Err(truncated());
         }
         if payload[0] != VERSION {
             return Err(CodecError::new(format!(
@@ -204,7 +216,7 @@ impl<'a> RecordView<'a> {
         let mut p = &payload[10..];
         let idem = if flags & HAS_IDEM != 0 {
             if p.len() < 16 {
-                return Err(bad());
+                return Err(truncated());
             }
             let k = u128::from_le_bytes(p[..16].try_into().unwrap());
             p = &p[16..];
@@ -214,7 +226,7 @@ impl<'a> RecordView<'a> {
         };
         let timer = if flags & HAS_TIMER != 0 {
             if p.len() < 8 {
-                return Err(bad());
+                return Err(truncated());
             }
             let t = u64::from_le_bytes(p[..8].try_into().unwrap());
             p = &p[8..];
@@ -222,14 +234,14 @@ impl<'a> RecordView<'a> {
         } else {
             None
         };
-        let key = take_bytes(&mut p).ok_or_else(bad)?;
-        let reply = take_bytes(&mut p).ok_or_else(bad)?;
-        let count = get_var4(p).ok_or_else(bad)?;
+        let key = take_bytes(&mut p)?;
+        let reply = take_bytes(&mut p)?;
+        let count = get_var4(p).ok_or_else(|| var4_refused(p))?;
         let facts = &p[4..];
         // Check the facts are all there, so iteration cannot fail later.
         let mut q = facts;
         for _ in 0..count {
-            take_fact(&mut q).ok_or_else(bad)?;
+            take_fact(&mut q)?;
         }
         if !q.is_empty() {
             return Err(CodecError::new("trailing bytes in record"));
@@ -258,23 +270,58 @@ impl<'a> RecordView<'a> {
 }
 
 /// Takes from the front of `p` a length as a `var` and that many bytes.
-fn take_bytes<'a>(p: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (len, used) = get_var(p)?;
-    take(p, used, usize::try_from(len).ok()?)
+fn take_bytes<'a>(p: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
+    let (len, used) = get_var(p).ok_or_else(|| var_refused(p))?;
+    take(p, used, len)
 }
 
 /// Takes from the front of `p` a fact: its length as a `var4` and that many
 /// bytes.
-fn take_fact<'a>(p: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let len = get_var4(p)?;
-    take(p, 4, usize::try_from(len).ok()?)
+fn take_fact<'a>(p: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
+    let len = get_var4(p).ok_or_else(|| var4_refused(p))?;
+    take(p, 4, u64::from(len))
 }
 
 /// Takes `len` bytes from `p` after the first `used`.
-fn take<'a>(p: &mut &'a [u8], used: usize, len: usize) -> Option<&'a [u8]> {
-    let (head, tail) = p.get(used..)?.split_at_checked(len)?;
+fn take<'a>(p: &mut &'a [u8], used: usize, len: u64) -> Result<&'a [u8], CodecError> {
+    let whole: &'a [u8] = *p;
+    let rest = whole.get(used..).ok_or_else(truncated)?;
+    let len = usize::try_from(len).map_err(|_| truncated())?;
+    let (head, tail) = rest.split_at_checked(len).ok_or_else(truncated)?;
     *p = tail;
-    Some(head)
+    Ok(head)
+}
+
+/// The error for a record that ends before what it says it holds.
+fn truncated() -> CodecError {
+    CodecError::new("truncated record")
+}
+
+/// Why [`get_var`] refused the front of `input`: it ends first, or the
+/// length there is in a longer form than its shortest, or it is past 64
+/// bits.
+fn var_refused(input: &[u8]) -> CodecError {
+    match input.iter().take(10).position(|b| b & 0x80 == 0) {
+        None if input.len() < 10 => truncated(),
+        // A last byte of zero after the first.
+        Some(i) if i < 9 || input[9] == 0 => {
+            CodecError::new("a length in the record not in its shortest form")
+        }
+        // A tenth byte above one.
+        _ => CodecError::new("a length in the record past 64 bits"),
+    }
+}
+
+/// Why [`get_var4`] refused the front of `input`: it ends first, or the
+/// fact count or length there is in another form than its four bytes.
+fn var4_refused(input: &[u8]) -> CodecError {
+    let four = &input[..input.len().min(4)];
+    let continued = four.iter().take(3).all(|b| b & 0x80 != 0);
+    if continued && four.len() < 4 {
+        truncated()
+    } else {
+        CodecError::new("a fact count or length in the record not in its four-byte form")
+    }
 }
 
 #[cfg(test)]
