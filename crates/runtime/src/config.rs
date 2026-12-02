@@ -178,6 +178,20 @@ impl RuntimeConfig {
         }
         Ok(None)
     }
+
+    /// The processors of `allowed` that no partition is pinned to: where
+    /// the threads that are not pinned are kept. `None` when the partitions
+    /// are not pinned, or where the system does not say which processors
+    /// the starting thread may run on. Call it after
+    /// [`check_pins`](RuntimeConfig::check_pins).
+    pub(crate) fn unpinned_cores(&self, allowed: Option<&CoreSet>) -> Option<CoreSet> {
+        let first = self.pin_from?;
+        let mut rest = *allowed?;
+        for partition in 0..self.partitions as usize {
+            rest.remove(first.saturating_add(partition));
+        }
+        Some(rest)
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +267,21 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_threads_that_are_not_pinned_keep_to_the_processors_no_partition_has() {
+        let allowed: CoreSet = (0..8).collect();
+        assert_eq!(pinned(2, None).unpinned_cores(Some(&allowed)), None);
+        assert_eq!(pinned(2, Some(0)).unpinned_cores(None), None);
+        assert_eq!(
+            pinned(3, Some(2)).unpinned_cores(Some(&allowed)),
+            Some([0, 1, 5, 6, 7].into_iter().collect())
+        );
+        assert_eq!(
+            pinned(8, Some(0)).unpinned_cores(Some(&allowed)),
+            Some(CoreSet::new())
+        );
     }
 
     #[test]

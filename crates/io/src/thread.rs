@@ -1,8 +1,10 @@
 //! Threads: naming them, and pinning them to processors in a way that is
 //! checked.
 
+use std::cell::Cell;
 use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 use std::thread::JoinHandle;
 
 /// The most processors a [`CoreSet`] can name, and so the highest-numbered
@@ -217,17 +219,34 @@ pub fn pin_error(error: &io::Error) -> Option<&PinError> {
 /// never run, and the error carries a [`PinError`]: the result of the pin.
 /// The thread has ended when this returns (where panics abort the process,
 /// it is left asleep instead).
+///
+/// A thread started with no processor while the calling thread keeps the
+/// threads it starts to some processors ([`keep_unpinned_on`]) is kept to
+/// them. Either way the new thread keeps the threads it starts where the
+/// calling thread does.
 pub fn spawn<T: Send + 'static>(
     name: &str,
     core: Option<usize>,
     body: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<JoinHandle<T>> {
     let builder = std::thread::Builder::new().name(name.to_string());
+    let kept = KEPT_ON.get();
     let Some(core) = core else {
-        return builder.spawn(body);
+        return builder.spawn(move || {
+            KEPT_ON.set(kept);
+            if let Some(cores) = kept {
+                // Where the set cannot be had, the thread runs where its
+                // starter may: being kept off the partitions' processors
+                // makes them faster, and a thread that did not start could
+                // stop one.
+                let _ = set_affinity(&cores);
+            }
+            body()
+        });
     };
     let (told, hear) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     let thread = builder.spawn(move || {
+        KEPT_ON.set(kept);
         let pinned = within_inherited(core).and_then(|()| pin(core));
         let failed = pinned.is_err();
         let _ = told.send(pinned);
@@ -259,6 +278,48 @@ pub fn spawn<T: Send + 'static>(
             reason: failure,
         },
     ))
+}
+
+thread_local! {
+    /// The processors that the threads this thread starts with no
+    /// processor are kept to, if they are.
+    static KEPT_ON: Cell<Option<CoreSet>> = const { Cell::new(None) };
+}
+
+/// Keeps every thread that the calling thread starts with [`spawn`] and no
+/// processor to `cores`, until the guard this returns is dropped; `None`
+/// lets them run wherever the calling thread may, as they do without it.
+///
+/// The threads [`spawn`] starts keep the threads they start in turn to the
+/// same set, pinned or not, for as long as they run. A runtime with pinned
+/// partitions sets it while it starts, to the processors no partition is
+/// pinned to: the threads that write and sync a partition's log, which its
+/// thread starts later, then keep off every partition's processor.
+pub fn keep_unpinned_on(cores: Option<CoreSet>) -> KeptOn {
+    KeptOn {
+        before: KEPT_ON.replace(cores),
+        here: PhantomData,
+    }
+}
+
+/// The processors the calling thread keeps the threads it starts with no
+/// processor to, if it does: see [`keep_unpinned_on`].
+pub fn unpinned_kept_on() -> Option<CoreSet> {
+    KEPT_ON.get()
+}
+
+/// Puts back, when dropped, the set that [`keep_unpinned_on`] replaced. It
+/// stays on the thread that made it.
+#[must_use = "the set is put back when this is dropped"]
+pub struct KeptOn {
+    before: Option<CoreSet>,
+    here: PhantomData<*const ()>,
+}
+
+impl Drop for KeptOn {
+    fn drop(&mut self) {
+        KEPT_ON.set(self.before);
+    }
 }
 
 /// Whether `core` is one of the processors the calling thread may run on,
@@ -479,6 +540,50 @@ mod tests {
         let pin = pin_error(&error).unwrap();
         assert_eq!(pin.core, other);
         assert!(pin.reason.contains(&mine.to_string()), "{}", pin.reason);
+    }
+
+    #[test]
+    fn threads_started_unpinned_while_some_processors_are_kept_run_there_and_keep_theirs_there() {
+        let Some(allowed) = allowed_cores() else {
+            return;
+        };
+        let (Some(first), Some(last)) = (allowed.iter().next(), allowed.iter().last()) else {
+            return;
+        };
+        if first == last {
+            return;
+        }
+        let kept = CoreSet::one(last);
+        let seen = std::thread::spawn(move || {
+            let guard = keep_unpinned_on(Some(kept));
+            let unpinned = spawn("zr-kept", None, || {
+                let theirs = spawn("zr-kept", None, allowed_cores).unwrap();
+                (allowed_cores(), theirs.join().unwrap())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+            let pinned = spawn("zr-pin", Some(first), || {
+                let theirs = spawn("zr-kept", None, allowed_cores).unwrap();
+                (allowed_cores(), theirs.join().unwrap())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+            drop(guard);
+            let after = spawn("zr-free", None, allowed_cores)
+                .unwrap()
+                .join()
+                .unwrap();
+            (unpinned, pinned, after, unpinned_kept_on())
+        })
+        .join()
+        .unwrap();
+        let (unpinned, pinned, after, left) = seen;
+        assert_eq!(unpinned, (Some(kept), Some(kept)));
+        assert_eq!(pinned, (Some(CoreSet::one(first)), Some(kept)));
+        assert_eq!(after, Some(allowed));
+        assert_eq!(left, None);
     }
 
     #[test]

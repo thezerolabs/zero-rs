@@ -244,6 +244,9 @@ pub struct StdDir {
     /// The thread that prepares files, started by the first prepare and
     /// ended when the directory is dropped (D202).
     preparer: Mutex<Option<Preparer>>,
+    /// The thread that does its files' asynchronous write-and-syncs where
+    /// io_uring is not used.
+    syncer: Arc<Syncer>,
 }
 
 /// The thread that prepares a directory's files, one after another.
@@ -293,6 +296,7 @@ impl StdDir {
             counters,
             flush,
             preparer: Mutex::new(None),
+            syncer: Arc::default(),
         }
     }
 
@@ -337,14 +341,14 @@ impl StdDir {
         let dir = self.path.clone();
         let mode = self.opts.sync;
         let flush = self.flush.clone();
-        let thread = std::thread::Builder::new()
-            .name("zr-prepare".into())
-            .spawn(move || {
-                for job in queue {
-                    let prepared = prepare(&job.path, &dir, job.len, mode, flush.as_deref());
-                    let _ = job.done.send(prepared);
-                }
-            })?;
+        // Kept where the starting thread keeps the threads it starts, off
+        // the processors partitions are pinned to.
+        let thread = crate::thread::spawn("zr-prepare", None, move || {
+            for job in queue {
+                let prepared = prepare(&job.path, &dir, job.len, mode, flush.as_deref());
+                let _ = job.done.send(prepared);
+            }
+        })?;
         let sent = jobs.send(job);
         *slot = Some(Preparer { jobs, thread });
         sent.map_err(|_| preparer_died())
@@ -385,6 +389,7 @@ impl StdDir {
             self.opts.sync,
             self.counters.clone(),
             self.flush.clone(),
+            self.syncer.clone(),
         )))
     }
 }
@@ -672,23 +677,147 @@ impl Drop for StdDir {
     }
 }
 
+/// A write-and-sync for a directory's helper thread.
 struct Job {
+    file: Arc<fs::File>,
     offset: u64,
     buf: IoBuf,
+    /// The thread to unpark when it is done.
     owner: Thread,
+    /// Where the outcome goes: the file's own channel, whose one sender
+    /// travels with the write and comes back with its outcome. While it is
+    /// away the file holds none, so a helper that dies with the write
+    /// leaves the channel with no sender, and the file sees that.
+    reply: mpsc::SyncSender<Done>,
 }
 
+/// The outcome of a [`Job`], with the buffer and the sender it took.
+struct Done {
+    buf: IoBuf,
+    result: io::Result<()>,
+    reply: mpsc::SyncSender<Done>,
+}
+
+/// How many write-and-syncs may wait for a directory's helper thread. Each
+/// file has one on its way at most, so a send waits only when this many of
+/// the directory's files write at once.
+const SYNC_QUEUE: usize = 64;
+
+/// The thread that does the asynchronous write-and-syncs of a directory's
+/// files where io_uring is not used, one after another (D27). One for the
+/// directory, shared by its files, so that a log that rolls on to a new
+/// file starts no thread. It is started by the first such write, so a
+/// directory whose files are only read or written directly costs none, and
+/// it ends once the directory and every file that used it are gone.
+#[derive(Debug, Default)]
+pub(crate) struct Syncer {
+    running: Mutex<Option<SyncThread>>,
+}
+
+#[derive(Debug)]
+struct SyncThread {
+    jobs: mpsc::SyncSender<Job>,
+    thread: JoinHandle<()>,
+}
+
+impl Syncer {
+    /// Where a file of the directory sends its write-and-syncs, starting
+    /// the thread if there is none or if the last one is gone. Taken once
+    /// by each file, at its first; not on the way of a write after that.
+    fn jobs(
+        &self,
+        mode: SyncMode,
+        counters: &Arc<Counters>,
+        flush: &Option<Arc<DeviceFlush>>,
+    ) -> io::Result<mpsc::SyncSender<Job>> {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sync) = running.as_ref()
+            && !sync.thread.is_finished()
+        {
+            return Ok(sync.jobs.clone());
+        }
+        if let Some(gone) = running.take() {
+            drop(gone.jobs);
+            let _ = gone.thread.join();
+        }
+        // Bounded, a channel makes its slots once; unbounded, it took a new
+        // block every 31 messages (D489).
+        let (jobs, queue) = mpsc::sync_channel::<Job>(SYNC_QUEUE);
+        let counters = counters.clone();
+        let flush = flush.clone();
+        // Kept where the starting thread keeps the threads it starts: a
+        // partition's thread, pinned, keeps them off every partition's
+        // processor.
+        let thread = crate::thread::spawn("zr-sync", None, move || {
+            for job in queue {
+                let Job {
+                    file,
+                    offset,
+                    buf,
+                    owner,
+                    reply,
+                } = job;
+                let result = match &flush {
+                    Some(device) => write_and_share(&file, offset, &buf, device, &counters),
+                    None => file
+                        .write_all_at(&buf, offset)
+                        .and_then(|()| sync_file(&file, mode)),
+                };
+                let back = reply.clone();
+                // The file waits for its write before it goes, so it is
+                // there to be told.
+                if reply
+                    .send(Done {
+                        buf,
+                        result,
+                        reply: back,
+                    })
+                    .is_ok()
+                {
+                    owner.unpark();
+                }
+            }
+        })?;
+        *running = Some(SyncThread {
+            jobs: jobs.clone(),
+            thread,
+        });
+        Ok(jobs)
+    }
+}
+
+impl Drop for Syncer {
+    fn drop(&mut self) {
+        // The last file that used the thread is gone, and so are the
+        // senders of every file: once this one is dropped the thread
+        // finishes what it was given and ends.
+        let running = self
+            .running
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(SyncThread { jobs, thread }) = running {
+            drop(jobs);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A file's way to its directory's helper thread, once it has written
+/// through it.
 struct Worker {
     jobs: mpsc::SyncSender<Job>,
-    done: mpsc::Receiver<(IoBuf, io::Result<()>)>,
-    handle: Option<JoinHandle<()>>,
+    /// The sender of `done`, here while no write is on its way.
+    reply: Option<mpsc::SyncSender<Done>>,
+    done: mpsc::Receiver<Done>,
 }
 
-/// A file whose asynchronous write-and-sync runs on a helper thread.
-///
-/// The helper is started on the first asynchronous write, so a file that is
-/// only read or written directly costs no thread. When the helper finishes it
-/// unparks the thread that started the write.
+/// A file whose asynchronous write-and-sync runs on its directory's helper
+/// thread, which unparks the thread that started the write when it is
+/// done.
 pub(crate) struct StdFile {
     file: Arc<fs::File>,
     mode: SyncMode,
@@ -697,6 +826,9 @@ pub(crate) struct StdFile {
     counters: Arc<Counters>,
     /// The full flushes the file's write-and-syncs share, if they do.
     flush: Option<Arc<DeviceFlush>>,
+    /// The directory's helper thread. After `worker`, so that the file's
+    /// senders are gone when the last handle onto it is.
+    syncer: Arc<Syncer>,
 }
 
 impl StdFile {
@@ -705,6 +837,7 @@ impl StdFile {
         mode: SyncMode,
         counters: Arc<Counters>,
         flush: Option<Arc<DeviceFlush>>,
+        syncer: Arc<Syncer>,
     ) -> StdFile {
         StdFile {
             file: Arc::new(file),
@@ -713,46 +846,30 @@ impl StdFile {
             in_flight: false,
             counters,
             flush,
+            syncer,
         }
     }
 
-    fn worker(&mut self) -> io::Result<&Worker> {
-        if self.worker.is_none() {
-            // A file has one write on its way at most, so each channel holds
-            // one message at most and no send waits. Bounded, a channel makes
-            // its slot once; unbounded, it took a new block every 31
-            // messages (D489).
-            let (jobs, job_rx) = mpsc::sync_channel::<Job>(1);
-            let (done_tx, done) = mpsc::sync_channel(1);
-            let file = self.file.clone();
-            let mode = self.mode;
-            let flush = self.flush.clone();
-            let counters = self.counters.clone();
-            let handle = std::thread::Builder::new()
-                .name("zr-sync".into())
-                .spawn(move || {
-                    while let Ok(job) = job_rx.recv() {
-                        let result = match &flush {
-                            Some(device) => {
-                                write_and_share(&file, job.offset, &job.buf, device, &counters)
-                            }
-                            None => file
-                                .write_all_at(&job.buf, job.offset)
-                                .and_then(|()| sync_file(&file, mode)),
-                        };
-                        if done_tx.send((job.buf, result)).is_err() {
-                            break;
-                        }
-                        job.owner.unpark();
-                    }
-                })?;
+    /// The file's way to the helper thread, made at its first write, and
+    /// made again after a helper died with a write of the file's on it.
+    fn worker(&mut self) -> io::Result<&mut Worker> {
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.reply.is_none())
+        {
+            self.worker = None;
+            let jobs = self.syncer.jobs(self.mode, &self.counters, &self.flush)?;
+            // A file has one write on its way at most, so its channel holds
+            // one outcome at most and no send waits.
+            let (reply, done) = mpsc::sync_channel(1);
             self.worker = Some(Worker {
                 jobs,
+                reply: Some(reply),
                 done,
-                handle: Some(handle),
             });
         }
-        Ok(self.worker.as_ref().expect("just set"))
+        Ok(self.worker.as_mut().expect("just set"))
     }
 }
 
@@ -821,15 +938,24 @@ impl File for StdFile {
         if self.in_flight {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let file = self.file.clone();
+        let worker = self.worker()?;
         let job = Job {
+            file,
             offset,
             buf,
             owner: std::thread::current(),
+            reply: worker
+                .reply
+                .take()
+                .expect("a file with no write on its way has its sender"),
         };
-        self.worker()?
-            .jobs
-            .send(job)
-            .map_err(|_| io::Error::other("the sync thread died"))?;
+        if let Err(mpsc::SendError(job)) = worker.jobs.send(job) {
+            // The next write starts the helper again.
+            drop(job);
+            self.worker = None;
+            return Err(io::Error::other("the sync thread died"));
+        }
         self.in_flight = true;
         self.counters.thread_writes.fetch_add(1, Relaxed);
         Ok(())
@@ -839,14 +965,17 @@ impl File for StdFile {
         if !self.in_flight {
             return None;
         }
-        let worker = self.worker.as_ref()?;
+        let worker = self.worker.as_mut()?;
         match worker.done.try_recv() {
-            Ok(done) => {
+            Ok(Done { buf, result, reply }) => {
+                worker.reply = Some(reply);
                 self.in_flight = false;
-                Some(done)
+                Some((buf, result))
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
+                // The helper died with the write; the next one starts it
+                // again.
                 self.in_flight = false;
                 Some((IoBuf::new(), Err(io::Error::other("the sync thread died"))))
             }
@@ -856,13 +985,12 @@ impl File for StdFile {
 
 impl Drop for StdFile {
     fn drop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            let handle = worker.handle.take();
-            // Dropping the sender ends the helper's loop once the write in
-            // flight, if any, has finished.
-            drop(worker);
-            if let Some(handle) = handle {
-                let _ = handle.join();
+        if let Some(worker) = self.worker.take() {
+            // Nothing the helper writes outlives the file: a write on its
+            // way is waited for. The helper itself goes on for the
+            // directory's other files.
+            if self.in_flight {
+                let _ = worker.done.recv();
             }
         }
     }
@@ -1016,6 +1144,73 @@ mod tests {
         assert_eq!(f.read_at(19 * 3000, &mut buf).unwrap(), 3000);
         assert!(buf.iter().all(|b| *b == 19));
         drop(f);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The directory's helper thread, if it has one running.
+    fn helper(dir: &StdDir) -> Option<std::thread::ThreadId> {
+        let running = dir.syncer.running.lock().unwrap();
+        running
+            .as_ref()
+            .filter(|sync| !sync.thread.is_finished())
+            .map(|sync| sync.thread.thread().id())
+    }
+
+    #[test]
+    fn the_files_of_a_directory_share_one_helper_thread_and_each_is_told_of_its_own_writes() {
+        let root = temp_dir("one-helper");
+        let options = StdOptions {
+            sync: SyncMode::Os,
+            uring: false,
+            ..StdOptions::default()
+        };
+        let dir = StdDir::open(&root, options).unwrap();
+        let mut files: Vec<_> = (0..3u8)
+            .map(|i| dir.create(&format!("f{i}")).unwrap())
+            .collect();
+        assert_eq!(helper(&dir), None, "no thread before the first write");
+        for round in 0..10u8 {
+            // A write on its way in every file at once.
+            for (i, file) in files.iter_mut().enumerate() {
+                let data = vec![round * 3 + i as u8; 1000];
+                file.begin_write_sync(round as u64 * 1000, data).unwrap();
+            }
+            for (i, file) in files.iter_mut().enumerate() {
+                let (buf, result) = wait(&mut **file);
+                result.unwrap();
+                assert_eq!(
+                    buf,
+                    vec![round * 3 + i as u8; 1000],
+                    "file {i}'s own buffer"
+                );
+                assert!(file.poll_write_sync().is_none());
+            }
+        }
+        let first = helper(&dir).expect("a helper once a file has written through it");
+        // A file dropped with a write on its way waits for it.
+        let mut last = files.pop().unwrap();
+        last.begin_write_sync(10_000, vec![9; 1000]).unwrap();
+        drop(last);
+        let mut buf = vec![0u8; 1000];
+        let back = dir.open("f2").unwrap();
+        assert_eq!(back.read_at(10_000, &mut buf).unwrap(), 1000);
+        assert!(buf.iter().all(|b| *b == 9));
+        // A new file, as when a log rolls on, starts no thread.
+        let mut next = dir.create("f3").unwrap();
+        next.begin_write_sync(0, vec![3; 1000]).unwrap();
+        wait(&mut *next).1.unwrap();
+        assert_eq!(helper(&dir), Some(first));
+        for file in &files {
+            let mut buf = vec![0u8; 1000];
+            assert_eq!(file.read_at(9_000, &mut buf).unwrap(), 1000);
+        }
+        // The thread ends once the directory and its files are gone.
+        let syncer = dir.syncer.clone();
+        drop((files, next, back, dir));
+        assert_eq!(Arc::strong_count(&syncer), 1);
+        let thread = syncer.running.lock().unwrap().take().unwrap();
+        drop(thread.jobs);
+        thread.thread.join().unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

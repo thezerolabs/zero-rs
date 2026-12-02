@@ -242,13 +242,29 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
         // cannot run refuses the start. Where nothing can be pinned, the
         // partitions run unpinned and health says so.
         let allowed = zr_io::thread::allowed_cores();
-        let unpinned = cfg.check_pins(zr_io::thread::can_pin(), allowed.as_ref())?;
-        if unpinned.is_some() {
+        let mut notes = Vec::new();
+        if let Some(why) = cfg.check_pins(zr_io::thread::can_pin(), allowed.as_ref())? {
             cfg.pin_from = None;
+            notes.push(("pin_from", why));
         }
+        // The threads started from here on that are not pinned, and the
+        // threads those and the partitions' threads start in turn (the
+        // ones that write and sync a log where io_uring is not used, and
+        // prepare its files), keep off every partition's processor.
+        let mut kept = cfg.unpinned_cores(allowed.as_ref());
+        if kept.is_some_and(|cores| cores.is_empty()) {
+            kept = None;
+            notes.push((
+                "pin_from",
+                "every processor the runtime may run on has a partition pinned to it, so its \
+                 other threads share them"
+                    .to_string(),
+            ));
+        }
+        let _kept = zr_io::thread::keep_unpinned_on(kept);
         let refused = |runtime: &Runtime<A>| {
-            if let Some(why) = unpinned.clone() {
-                runtime.shared.parts[0].note_refused("pin_from", why);
+            for (setting, why) in &notes {
+                runtime.shared.parts[0].note_refused(setting, why.clone());
             }
         };
         let Some(storage) = storage else {
