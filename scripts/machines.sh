@@ -335,6 +335,7 @@ mkdir "$STATE" || die "$STATE: cannot be made"
 
 cleanup() {
   [ -d "$STATE" ] || return 0
+  set +f
   for pf in "$STATE"/*.pid; do
     [ -f "$pf" ] || continue
     p=$(cat "$pf" 2>/dev/null)
