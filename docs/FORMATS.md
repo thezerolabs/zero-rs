@@ -21,8 +21,8 @@ the code named in its row; this page does not repeat it.
 | Snapshot mark | `snap-<P>.unsynced`, empty | none | none | writes, reads | `crates/store/src/snapshot.rs` |
 | A partition's snapshot | the payload of a snapshot file | 2: `ZRSNAP\0` and 2 | writes, reads | writes, reads | `crates/engine/src/part.rs` |
 | Record | the payload of a log record | 1, its first byte | writes, reads | writes, reads | `crates/core/src/record.rs` |
-| View journal | `view-<G>.journal` | 1: `ZRVJ`, records `ZRVR` | writes, reads | writes, reads | `crates/store/src/view.rs` |
-| View base | `view-<G>.base` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
+| View journal | `view-<G>.journal`, `view-<G>.journal.tmp` | 1: `ZRVJ`, records `ZRVR` | writes, reads | writes, reads | `crates/store/src/view.rs` |
+| View base | `view-<G>.base`, `view-<G>.base.tmp` | 1 and 2: `ZRVB` | writes and reads 1, refuses 2 | writes, reads both | `crates/store/src/view.rs` |
 | Blob file | `<name>-<length>.blob` in `00` to `ff`; `write-<id>.tmp`, `incoming.tmp` | 1: `ZRBL` | writes, reads | writes, reads | `crates/blob/src/file.rs` |
 | Staged blob | `staged-<expires>-<name>-<length>.blob` | a blob file, 1 | none | writes, reads | `crates/blob/src/file.rs` |
 | Pin mark | `pinned-<partition>.lsn`, `pinned-<partition>.tmp` | 1: `ZRPN` | none | writes, reads | `crates/blob/src/file.rs` |
@@ -83,8 +83,40 @@ opened with. The largest batch is what a segment of that size holds, and
 segments of different sizes live in one log.
 
 The close record `closed` is written by a close in order and removed by the
-next open, before its first append. Its layout is the same in 0.2 and in
-this version, whatever the format of the segments (D201, D295).
+next open, before its first append. This version empties the record and
+syncs it before it removes it, so that a removal a failed sync of the
+directory loses brings back no record. Its layout is the same in 0.2 and in
+this version, whatever the format of the segments (D201, D295). In this
+version it also marks how far the log reached: everything up to its last
+position was durable when it was written, so a log whose segments end below
+it is refused, where 0.2 opens it short.
+
+## What an open refuses, and what to do
+
+Three refusals of this version come from files that a person or an earlier
+build can leave. Each leaves the directory as it is, and the open refuses
+again until the files change.
+
+- **"segment N+1 is missing below segment N+2, which is prepared and holds
+  no record: either a written segment was lost, or a build before this one
+  was stopped while it removed prepared segments".** The files cannot tell
+  the two apart. 0.2 prepares segment N+2 before it writes into N+1, and
+  after a crash there its next open removes both, the lower first; stopped
+  between the two removals, it leaves N+2 above a gap, with no record lost.
+  This version never leaves that shape. When the node last ran an earlier
+  build and was stopped while it opened the log, remove the file of segment
+  N+2: the log then opens with every record, and the next append starts
+  segment N+1 afresh. If that is not known, segment N+1 may have held
+  records: in a replication group, rebuild the node from its peers instead.
+- **"the log ends at position E and was closed in order at position C".**
+  The segments end below the record of a close in order, which no crash
+  does: a segment was damaged, or older segment files were put back beside
+  a newer record. Restore segments together with the `closed` file of the
+  same copy, or remove `closed` if the copy holds none; the log then opens
+  as the copy has it.
+- **"segment N is of format F, and this build reads formats 1, 2 and 3".**
+  A later build wrote the segment. Open the log with a build that reads that
+  format.
 
 ## A replica
 
