@@ -124,6 +124,11 @@
 //! [`BlobConfig::max_staged_bytes`]); a blob that does not fit is refused
 //! with [`StoreError::Full`] before its bytes are read back.
 //!
+//! Under tenant keying the staged blobs of one tenant can be bounded too
+//! ([`BlobConfig::max_staged_per_tenant`],
+//! [`BlobConfig::max_staged_bytes_per_tenant`]), so that one tenant that
+//! fills its part does not keep the others out. See Tenants below.
+//!
 //! [`BlobStore::pin`] keeps staged blobs for good. It links each one into
 //! its subdirectory under its final name, syncs each subdirectory once, and
 //! then removes the staged names. A blob kept for good already is left as
@@ -142,6 +147,30 @@
 //!
 //! While one handle changes a staged blob, the others wait to read it or
 //! to change it.
+//!
+//! # Tenants
+//!
+//! Under [tenant keying](crate::scope) the store counts, for each tenant,
+//! the blobs staged for it and the bytes of new blobs it has kept for good
+//! by `finish`; [`FileBlobStore::tenant_use`] reads them. A tenant stands in
+//! the counts for its key, not its name. Under shared naming a blob is no
+//! tenant's: the same content stored by two tenants is one blob, and
+//! nothing is counted for any tenant.
+//!
+//! A staged blob counts for the tenant that staged it, until it is pinned,
+//! swept or kept for good instead. A blob found staged when the store is
+//! opened counts for no tenant, since its name does not say whose it is;
+//! it counts towards the limits for every tenant together until it
+//! expires.
+//!
+//! [`BlobConfig::max_added_bytes_per_tenant`] bounds the bytes a tenant
+//! adds by `finish`: the bytes of blobs the store did not hold before. It
+//! is meant for a store that does not stage, where every upload is kept
+//! for good and blobs are never removed. The count is kept in memory and
+//! starts again from nothing each time the store is opened, since a name
+//! does not say whose blob it is: the limit bounds what a tenant adds while
+//! the store is open, not what it holds. Blobs pinned from staging do not
+//! count.
 //!
 //! # Opening
 //!
@@ -331,8 +360,64 @@ impl BlobConfig {
         if self.max_staged == 0 {
             return Err(StoreError::Invalid("max_staged must be at least 1".into()));
         }
+        if self.max_staged_per_tenant == Some(0) {
+            return Err(StoreError::Invalid(
+                "max_staged_per_tenant must be at least 1 when it is set".into(),
+            ));
+        }
         self.scope.check().map_err(StoreError::Invalid)
     }
+}
+
+/// What a blob store counts for one tenant, under tenant keying. See
+/// Tenants in [`crate::file`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TenantUse {
+    /// The tenant's blobs staged now, not counting those found staged when
+    /// the store was opened.
+    pub staged: usize,
+    /// The length of the content of those blobs, added up.
+    pub staged_bytes: u64,
+    /// The bytes of new blobs the tenant has kept for good by `finish`
+    /// since the store was opened.
+    pub added_bytes: u64,
+}
+
+/// Why a blob of `len` bytes cannot be staged within `limits`, if it
+/// cannot, when `staged` blobs of their length added up are staged, and
+/// `tenant` of them for its tenant under tenant keying.
+pub(crate) fn no_room(
+    limits: &BlobConfig,
+    staged: (usize, u64),
+    tenant: Option<(usize, u64)>,
+    len: u64,
+) -> Option<String> {
+    let (count, bytes) = staged;
+    let room = limits.max_staged_bytes - bytes.min(limits.max_staged_bytes);
+    if count >= limits.max_staged || len > room {
+        return Some(format!(
+            "{count} blobs of {bytes} bytes are staged, and the limits are {} blobs and {} bytes",
+            limits.max_staged, limits.max_staged_bytes
+        ));
+    }
+    let (count, bytes) = tenant?;
+    let past_count = limits.max_staged_per_tenant.is_some_and(|max| count >= max);
+    let past_bytes = limits
+        .max_staged_bytes_per_tenant
+        .is_some_and(|max| len > max - bytes.min(max));
+    (past_count || past_bytes).then(|| {
+        format!(
+            "{count} blobs of {bytes} bytes are staged for the tenant, and the limits for one \
+             tenant are {} blobs and {} bytes",
+            shown(limits.max_staged_per_tenant),
+            shown(limits.max_staged_bytes_per_tenant)
+        )
+    })
+}
+
+/// A limit as a refusal shows it.
+fn shown<T: std::fmt::Display>(limit: Option<T>) -> String {
+    limit.map_or_else(|| "no limit".to_string(), |limit| limit.to_string())
 }
 
 fn stopped() -> StoreError {
@@ -675,6 +760,9 @@ struct StagedBlob {
     /// A handle is changing the blob's files: staging, renaming, pinning
     /// or removing it. The others wait for it before they touch them.
     busy: bool,
+    /// The key of the tenant it counts for, under tenant keying. A blob
+    /// found staged when the store was opened counts for none.
+    tenant: Option<[u8; 32]>,
 }
 
 /// The staged blobs, by name.
@@ -683,12 +771,57 @@ struct Staged {
     blobs: HashMap<BlobRef, StagedBlob>,
     /// The length of the content of every blob in `blobs`, added up.
     bytes: u64,
+    /// For each tenant with a blob in `blobs` that counts for it, by the
+    /// tenant's key: how many, and their length added up.
+    tenants: HashMap<[u8; 32], (usize, u64)>,
 }
 
 impl Staged {
     fn remove(&mut self, blob: &BlobRef) {
-        if self.blobs.remove(blob).is_some() {
-            self.bytes -= blob.len;
+        let Some(staged) = self.blobs.remove(blob) else {
+            return;
+        };
+        self.bytes -= blob.len;
+        if let Some(key) = staged.tenant
+            && let Entry::Occupied(mut entry) = self.tenants.entry(key)
+        {
+            let (count, bytes) = entry.get_mut();
+            *count -= 1;
+            *bytes -= blob.len;
+            if *count == 0 {
+                entry.remove();
+            }
+        }
+    }
+
+    /// Why the blob `name` cannot be staged for the tenant of key `tenant`
+    /// within `limits`, if it cannot.
+    fn no_room(
+        &self,
+        name: &BlobRef,
+        tenant: Option<&[u8; 32]>,
+        limits: &BlobConfig,
+    ) -> Option<String> {
+        let counted = tenant.map(|key| self.tenants.get(key).copied().unwrap_or_default());
+        no_room(limits, (self.blobs.len(), self.bytes), counted, name.len)
+    }
+
+    /// Enters the blob `name` as staged until `expires`, busy, for the
+    /// tenant of key `tenant`.
+    fn add(&mut self, name: &BlobRef, expires: Timestamp, tenant: Option<&[u8; 32]>) {
+        self.blobs.insert(
+            *name,
+            StagedBlob {
+                expires,
+                busy: true,
+                tenant: tenant.copied(),
+            },
+        );
+        self.bytes += name.len;
+        if let Some(key) = tenant {
+            let (count, bytes) = self.tenants.entry(*key).or_default();
+            *count += 1;
+            *bytes += name.len;
         }
     }
 
@@ -807,6 +940,19 @@ struct Shared {
     settled: Condvar,
     /// The time recorded in `swept.time`. Held while it is replaced.
     swept: Mutex<u64>,
+    /// Under tenant keying, the bytes each tenant has added by `finish`
+    /// since the store was opened, by the tenant's key.
+    added: Mutex<HashMap<[u8; 32], Added>>,
+}
+
+/// The bytes one tenant has added by `finish` since the store was opened.
+#[derive(Default)]
+struct Added {
+    /// Of blobs put in place.
+    bytes: u64,
+    /// Of blobs being put in place now, which may turn out to be there
+    /// already.
+    pending: u64,
 }
 
 impl Shared {
@@ -893,6 +1039,10 @@ impl Shared {
 
     fn staged(&self) -> MutexGuard<'_, Staged> {
         self.staged.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn added(&self) -> MutexGuard<'_, HashMap<[u8; 32], Added>> {
+        self.added.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn writing(&self) -> MutexGuard<'_, BTreeSet<u64>> {
@@ -1069,9 +1219,12 @@ impl FileBlobStore {
                         "the staged blobs add up to more bytes than can be counted".to_string(),
                     )
                 })?;
+                // Its name does not say whose it is, so it counts for no
+                // tenant until it expires.
                 entry.insert(StagedBlob {
                     expires,
                     busy: false,
+                    tenant: None,
                 });
             } else {
                 remove_if_present(&*dir, name)?;
@@ -1108,6 +1261,7 @@ impl FileBlobStore {
             staged: Mutex::new(staged),
             settled: Condvar::new(),
             swept: Mutex::new(swept),
+            added: Mutex::new(HashMap::new()),
         })))
     }
 
@@ -1164,6 +1318,28 @@ impl FileBlobStore {
             .iter()
             .map(|(blob, staged)| (*blob, staged.expires))
             .collect()
+    }
+
+    /// What the store counts for `tenant` under tenant keying: see
+    /// [`TenantUse`]. Under shared naming a blob is no tenant's, and every
+    /// count is 0.
+    pub fn tenant_use(&self, tenant: &[u8]) -> TenantUse {
+        let Some(key) = self.shared.config.scope.namer(tenant).key() else {
+            return TenantUse::default();
+        };
+        let (staged, staged_bytes) = self
+            .shared
+            .staged()
+            .tenants
+            .get(&key)
+            .copied()
+            .unwrap_or_default();
+        let added_bytes = self.shared.added().get(&key).map_or(0, |added| added.bytes);
+        TenantUse {
+            staged,
+            staged_bytes,
+            added_bytes,
+        }
     }
 
     /// Whether `file` holds `blob`, checked from the first byte to the last:
@@ -1288,7 +1464,8 @@ impl FileBlobStore {
 
     /// Gives the complete file `from` the final name `name` of the content
     /// `content`, durably, over what `found` says is there when the
-    /// subdirectory's count was `given`.
+    /// subdirectory's count was `given`. Returns whether the name was given
+    /// where nothing was before: whether the store holds more bytes.
     fn place(
         &mut self,
         name: &BlobRef,
@@ -1296,7 +1473,7 @@ impl FileBlobStore {
         from: &str,
         mut found: Found,
         mut given: u64,
-    ) -> Result<(), PublishError> {
+    ) -> Result<bool, PublishError> {
         let shared = self.shared.clone();
         let index = name.hash[0] as usize;
         loop {
@@ -1324,13 +1501,14 @@ impl FileBlobStore {
                 drop(names);
                 // The subdirectory is synced with its names free for
                 // others to look up and to give (DX20004).
-                return unsynced.sync(upto);
+                let added = matches!(found, Found::Nothing);
+                return unsynced.sync(upto).map(|()| added);
             }
             drop(names);
             // Another finish has given a name there, perhaps this one.
             (found, given) = self.look(name, content)?;
             if let Found::Whole = found {
-                return Ok(());
+                return Ok(false);
             }
         }
     }
@@ -1338,6 +1516,8 @@ impl FileBlobStore {
     /// Completes the file `written` of the content `content`, written by
     /// write `id`, and puts it in place under its final name `name`,
     /// durably. `kept` is what was kept of the content written to it.
+    /// Returns whether the store holds more bytes for it: `false` when the
+    /// blob was there already, whole or damaged.
     fn publish(
         &mut self,
         name: &BlobRef,
@@ -1345,27 +1525,73 @@ impl FileBlobStore {
         id: u64,
         written: &mut dyn File,
         kept: &Written,
-    ) -> Result<(), PublishError> {
+    ) -> Result<bool, PublishError> {
         let (found, given) = self.look(name, content)?;
         if let Found::Whole = found {
-            return Ok(());
+            return Ok(false);
         }
         self.complete(content, written, kept)?;
-        self.place(name, content, &write_name(id), found, given)?;
+        let added = self.place(name, content, &write_name(id), found, given)?;
         if self.shared.staged().blobs.contains_key(name) {
             // A handle may hold the staged copy open, and it may be damaged:
             // the new copy is the one to read from now on (D477).
             self.shared.replaced.fetch_add(1, Ordering::SeqCst);
         }
-        Ok(())
+        Ok(added)
+    }
+
+    /// Puts the blob in place as [`FileBlobStore::publish`] does, for the
+    /// tenant of key `tenant`, and counts the bytes it adds for the tenant.
+    /// A blob that would take what the tenant has added past
+    /// [`BlobConfig::max_added_bytes_per_tenant`] is dropped with
+    /// [`PublishError::Full`], unless it is there already. The bytes are
+    /// counted as pending before the file is completed, so that two
+    /// finishes for one tenant at once cannot both pass the limit.
+    fn publish_for(
+        &mut self,
+        tenant: &[u8; 32],
+        name: &BlobRef,
+        content: &BlobRef,
+        id: u64,
+        written: &mut dyn File,
+        kept: &Written,
+    ) -> Result<(), PublishError> {
+        let shared = self.shared.clone();
+        let max = shared.config.max_added_bytes_per_tenant.unwrap_or(u64::MAX);
+        let mut added = shared.added();
+        let counted = added.entry(*tenant).or_default();
+        let taken = counted.bytes.saturating_add(counted.pending);
+        if name.len > max - taken.min(max) {
+            let full = format!(
+                "the tenant has added {} bytes since the store was opened, and may add {max}",
+                counted.bytes
+            );
+            drop(added);
+            // A blob that is there already adds nothing.
+            if shared.in_place(name)? {
+                return self.publish(name, content, id, written, kept).map(|_| ());
+            }
+            return Err(PublishError::Full(full));
+        }
+        counted.pending += name.len;
+        drop(added);
+        let published = self.publish(name, content, id, written, kept);
+        let mut added = shared.added();
+        let counted = added.entry(*tenant).or_default();
+        counted.pending -= name.len;
+        if let Ok(true) = published {
+            counted.bytes += name.len;
+        }
+        published.map(|_| ())
     }
 
     /// Completes the file `written` as [`FileBlobStore::publish`] does, and
-    /// stages it under `name` until `expires`, durably. A blob kept for good
-    /// already stays so; one staged already keeps the later expiry.
+    /// stages it under `name` until `expires`, durably, for the tenant of
+    /// key `tenant`. A blob kept for good already stays so; one staged
+    /// already keeps the later expiry, and the tenant it counts for.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the parts of one finished write, as publish takes them, and its expiry"
+        reason = "the parts of one finished write, as publish takes them, its expiry and its tenant"
     )]
     fn stage(
         &mut self,
@@ -1375,6 +1601,7 @@ impl FileBlobStore {
         written: &mut dyn File,
         kept: &Written,
         expires: Timestamp,
+        tenant: Option<&[u8; 32]>,
     ) -> Result<(), PublishError> {
         let shared = self.shared.clone();
         let mut staged = shared.staged();
@@ -1392,31 +1619,15 @@ impl FileBlobStore {
             }
         };
         if before.is_none() {
-            let limits = &shared.config;
-            let room = limits.max_staged_bytes - staged.bytes.min(limits.max_staged_bytes);
-            if staged.blobs.len() >= limits.max_staged || name.len > room {
-                let full = format!(
-                    "{} blobs of {} bytes are staged, and the limits are {} blobs and {} bytes",
-                    staged.blobs.len(),
-                    staged.bytes,
-                    limits.max_staged,
-                    limits.max_staged_bytes
-                );
+            if let Some(full) = staged.no_room(name, tenant, &shared.config) {
                 drop(staged);
                 // A blob kept for good already needs no room.
                 if shared.in_place(name)? {
-                    return self.publish(name, content, id, written, kept);
+                    return self.publish(name, content, id, written, kept).map(|_| ());
                 }
                 return Err(PublishError::Full(full));
             }
-            staged.blobs.insert(
-                *name,
-                StagedBlob {
-                    expires,
-                    busy: true,
-                },
-            );
-            staged.bytes += name.len;
+            staged.add(name, expires, tenant);
         }
         drop(staged);
         let outcome = match before {
@@ -1858,7 +2069,10 @@ impl BlobStore for FileBlobStore {
     /// An id that is not in progress on this handle is
     /// [`StoreError::Invalid`]. If the written bytes do not read back as
     /// they were written, the blob is dropped with [`StoreError::Corrupt`]
-    /// and the store carries on.
+    /// and the store carries on. Under tenant keying, a blob that would
+    /// take what its tenant has added past
+    /// [`BlobConfig::max_added_bytes_per_tenant`] is dropped with
+    /// [`StoreError::Full`], unless the store holds it already.
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
         if self.shared.failed() {
             return Err(stopped());
@@ -1871,7 +2085,13 @@ impl BlobStore for FileBlobStore {
             len: writing.len,
         };
         let name = writing.namer.name(&content);
-        let published = self.publish(&name, &content, id.0, &mut *writing.file, &writing.given);
+        let file = &mut *writing.file;
+        let published = match writing.namer.key() {
+            Some(tenant) => self.publish_for(&tenant, &name, &content, id.0, file, &writing.given),
+            None => self
+                .publish(&name, &content, id.0, file, &writing.given)
+                .map(|_| ()),
+        };
         drop(writing.file);
         // The file of the write is closed, so its place is free.
         self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);
@@ -2015,9 +2235,11 @@ impl BlobStore for FileBlobStore {
     /// As for `finish`, an id that is not in progress on this handle is
     /// [`StoreError::Invalid`], and bytes that did not read back as written
     /// are [`StoreError::Corrupt`]. A blob that would take the staged blobs
-    /// past [`BlobConfig::max_staged`] or [`BlobConfig::max_staged_bytes`]
-    /// is dropped with [`StoreError::Full`], unless it is kept for good
-    /// already.
+    /// past [`BlobConfig::max_staged`] or [`BlobConfig::max_staged_bytes`],
+    /// or under tenant keying would take its tenant's staged blobs past
+    /// [`BlobConfig::max_staged_per_tenant`] or
+    /// [`BlobConfig::max_staged_bytes_per_tenant`], is dropped with
+    /// [`StoreError::Full`], unless it is kept for good already.
     fn finish_staged(
         &mut self,
         id: BlobWriteId,
@@ -2034,6 +2256,7 @@ impl BlobStore for FileBlobStore {
             len: writing.len,
         };
         let name = writing.namer.name(&content);
+        let tenant = writing.namer.key();
         let staged = self.stage(
             &name,
             &content,
@@ -2041,6 +2264,7 @@ impl BlobStore for FileBlobStore {
             &mut *writing.file,
             &writing.given,
             expires,
+            tenant.as_ref(),
         );
         drop(writing.file);
         self.shared.open_writes.fetch_sub(1, Ordering::SeqCst);

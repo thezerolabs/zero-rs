@@ -144,6 +144,16 @@ impl Namer {
         }
     }
 
+    /// The tenant's key, which stands for the tenant in the counts a store
+    /// keeps for each tenant; `None` under shared naming, where a blob is
+    /// no tenant's.
+    pub(crate) fn key(&self) -> Option<[u8; 32]> {
+        match self {
+            Namer::Shared => None,
+            Namer::Keyed(key) => Some(*key),
+        }
+    }
+
     /// Whether `name` can be a name this namer gives, judged from the name
     /// alone, in a time that does not depend on it.
     pub(crate) fn admits(&self, name: &BlobRef) -> bool {

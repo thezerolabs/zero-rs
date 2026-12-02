@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sha2::{Digest, Sha256};
 use zr_core::{BlobPin, BlobRef, BlobStore, BlobWriteId, Lsn, PartitionId, StoreError, Timestamp};
 
-use crate::file::{BlobConfig, MAX_BLOB_BYTES};
+use crate::file::{BlobConfig, MAX_BLOB_BYTES, TenantUse, no_room};
 use crate::scope::Namer;
 
 /// A blob being written.
@@ -24,12 +24,30 @@ struct Blobs {
     staged: HashMap<BlobRef, (Vec<u8>, Timestamp)>,
     /// The length of every staged blob, added up.
     staged_bytes: u64,
+    /// Under tenant keying, the key of the tenant each staged blob counts
+    /// for.
+    staged_for: HashMap<BlobRef, [u8; 32]>,
+    /// For each tenant with a staged blob, by its key: how many, and their
+    /// length added up.
+    tenants: HashMap<[u8; 32], (usize, u64)>,
+    /// For each tenant, by its key, the bytes of new blobs it has kept for
+    /// good by `finish`.
+    added: HashMap<[u8; 32], u64>,
     writes: BTreeMap<u64, Writing>,
     next_id: u64,
     /// How far each partition's blobs have been pinned.
     pinned: HashMap<PartitionId, Lsn>,
     /// The latest time blobs were swept before.
     swept: Timestamp,
+}
+
+/// A write taken to be finished.
+struct Taken {
+    /// The name of its content.
+    name: BlobRef,
+    content: Vec<u8>,
+    /// The key of its tenant under tenant keying.
+    tenant: Option<[u8; 32]>,
 }
 
 impl Blobs {
@@ -40,8 +58,8 @@ impl Blobs {
             .or_else(|| self.staged.get(name).map(|(content, _)| content))
     }
 
-    /// Takes write `id`, with the name of its content.
-    fn take(&mut self, id: BlobWriteId) -> Result<(BlobRef, Vec<u8>), StoreError> {
+    /// Takes write `id`.
+    fn take(&mut self, id: BlobWriteId) -> Result<Taken, StoreError> {
         let Some(writing) = self.writes.remove(&id.0) else {
             return Err(unknown(id));
         };
@@ -49,7 +67,28 @@ impl Blobs {
             hash: Sha256::digest(&writing.content).into(),
             len: writing.content.len() as u64,
         };
-        Ok((writing.namer.name(&content), writing.content))
+        Ok(Taken {
+            name: writing.namer.name(&content),
+            tenant: writing.namer.key(),
+            content: writing.content,
+        })
+    }
+
+    /// Takes the staged blob `blob` out of the staged blobs, and its count
+    /// out of its tenant's.
+    fn unstage(&mut self, blob: &BlobRef) -> Option<Vec<u8>> {
+        let (content, _) = self.staged.remove(blob)?;
+        self.staged_bytes -= blob.len;
+        if let Some(key) = self.staged_for.remove(blob)
+            && let Some((count, bytes)) = self.tenants.get_mut(&key)
+        {
+            *count -= 1;
+            *bytes -= blob.len;
+            if *count == 0 {
+                self.tenants.remove(&key);
+            }
+        }
+        Some(content)
     }
 }
 
@@ -97,6 +136,9 @@ impl MemBlobStore {
                 stored: HashMap::new(),
                 staged: HashMap::new(),
                 staged_bytes: 0,
+                staged_for: HashMap::new(),
+                tenants: HashMap::new(),
+                added: HashMap::new(),
                 writes: BTreeMap::new(),
                 next_id: 1,
                 pinned: HashMap::new(),
@@ -142,6 +184,22 @@ impl MemBlobStore {
             .collect()
     }
 
+    /// What the store counts for `tenant` under tenant keying, as
+    /// [`FileBlobStore::tenant_use`](crate::FileBlobStore::tenant_use)
+    /// does.
+    pub fn tenant_use(&self, tenant: &[u8]) -> TenantUse {
+        let state = self.lock();
+        let Some(key) = state.config.scope.namer(tenant).key() else {
+            return TenantUse::default();
+        };
+        let (staged, staged_bytes) = state.tenants.get(&key).copied().unwrap_or_default();
+        TenantUse {
+            staged,
+            staged_bytes,
+            added_bytes: state.added.get(&key).copied().unwrap_or(0),
+        }
+    }
+
     /// The number of writes begun and neither finished nor aborted.
     pub fn open_writes(&self) -> usize {
         self.lock().writes.len()
@@ -179,8 +237,26 @@ impl BlobStore for MemBlobStore {
 
     fn finish(&mut self, id: BlobWriteId) -> Result<BlobRef, StoreError> {
         let mut state = self.lock();
-        let (name, content) = state.take(id)?;
-        state.stored.entry(name).or_insert(content);
+        let Taken {
+            name,
+            content,
+            tenant,
+        } = state.take(id)?;
+        if state.stored.contains_key(&name) {
+            return Ok(name);
+        }
+        if let Some(key) = tenant {
+            let max = state.config.max_added_bytes_per_tenant.unwrap_or(u64::MAX);
+            let added = state.added.entry(key).or_default();
+            if name.len > max - (*added).min(max) {
+                return Err(StoreError::Full(format!(
+                    "the tenant has added {added} bytes since the store was opened, and may add \
+                     {max}"
+                )));
+            }
+            *added += name.len;
+        }
+        state.stored.insert(name, content);
         Ok(name)
     }
 
@@ -266,7 +342,11 @@ impl BlobStore for MemBlobStore {
         expires: Timestamp,
     ) -> Result<BlobRef, StoreError> {
         let mut state = self.lock();
-        let (name, content) = state.take(id)?;
+        let Taken {
+            name,
+            content,
+            tenant,
+        } = state.take(id)?;
         if state.stored.contains_key(&name) {
             return Ok(name);
         }
@@ -274,27 +354,26 @@ impl BlobStore for MemBlobStore {
             *until = (*until).max(expires);
             return Ok(name);
         }
-        let limits = &state.config;
-        let room = limits.max_staged_bytes - state.staged_bytes.min(limits.max_staged_bytes);
-        if state.staged.len() >= limits.max_staged || name.len > room {
-            return Err(StoreError::Full(format!(
-                "{} blobs of {} bytes are staged, and the limits are {} blobs and {} bytes",
-                state.staged.len(),
-                state.staged_bytes,
-                limits.max_staged,
-                limits.max_staged_bytes
-            )));
+        let counted = tenant.map(|key| state.tenants.get(&key).copied().unwrap_or_default());
+        let staged = (state.staged.len(), state.staged_bytes);
+        if let Some(full) = no_room(&state.config, staged, counted, name.len) {
+            return Err(StoreError::Full(full));
         }
         state.staged_bytes += name.len;
         state.staged.insert(name, (content, expires));
+        if let Some(key) = tenant {
+            state.staged_for.insert(name, key);
+            let (count, bytes) = state.tenants.entry(key).or_default();
+            *count += 1;
+            *bytes += name.len;
+        }
         Ok(name)
     }
 
     fn pin(&mut self, blobs: &[BlobRef], out: &mut Vec<BlobPin>) -> Result<(), StoreError> {
         let mut state = self.lock();
         for blob in blobs {
-            let found = if let Some((content, _)) = state.staged.remove(blob) {
-                state.staged_bytes -= blob.len;
+            let found = if let Some(content) = state.unstage(blob) {
                 state.stored.entry(*blob).or_insert(content);
                 BlobPin::Pinned
             } else if state.stored.contains_key(blob) {
@@ -311,6 +390,8 @@ impl BlobStore for MemBlobStore {
         let mut state = self.lock();
         let staged = std::mem::take(&mut state.staged);
         state.staged_bytes = 0;
+        state.staged_for.clear();
+        state.tenants.clear();
         let kept = staged.len();
         for (blob, (content, _)) in staged {
             state.stored.entry(blob).or_insert(content);
@@ -334,8 +415,7 @@ impl BlobStore for MemBlobStore {
             state.swept = state.swept.max(before);
         }
         for (blob, _) in &expired {
-            state.staged.remove(blob);
-            state.staged_bytes -= blob.len;
+            state.unstage(blob);
         }
         Ok(expired.len())
     }
