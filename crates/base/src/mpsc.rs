@@ -443,4 +443,111 @@ mod tests {
         }
         assert_eq!(rx.pop(), None);
     }
+
+    /// Positions a few values below each count at which a position of 32
+    /// bits would wrap or reach a flag in its top bit, and below the count a
+    /// lap of the ring after that: a queue started there crosses them all.
+    fn starts_below_the_counts_of_32_bits(capacity: u64) -> [u64; 3] {
+        [(1 << 31) - 3, (1 << 32) - 3, (1 << 32) + capacity - 3]
+    }
+
+    #[test]
+    fn a_queue_fills_drains_and_keeps_its_order_across_2_to_the_31_and_2_to_the_32() {
+        for start in starts_below_the_counts_of_32_bits(4) {
+            let (tx, mut rx) = channel_starting_at::<u64>(4, start);
+            assert_eq!((tx.pushed(), tx.taken()), (start as usize, start as usize));
+            let mut next = 0;
+            // Full, refused and drained, four laps around the ring.
+            for _ in 0..4 {
+                for i in 0..4 {
+                    tx.push(next + i).unwrap();
+                }
+                assert_eq!(tx.push(99), Err(99), "start {start:#x}");
+                assert!(!tx.is_closed(), "start {start:#x}");
+                assert_eq!(tx.len(), 4, "start {start:#x}");
+                for i in 0..4 {
+                    assert_eq!(rx.pop(), Some(next + i), "start {start:#x}");
+                }
+                assert_eq!(rx.pop(), None);
+                assert!(rx.is_empty() && tx.is_empty(), "start {start:#x}");
+                next += 4;
+            }
+            // Then one at a time.
+            for i in 0..8 {
+                tx.push(next + i).unwrap();
+                assert_eq!(tx.len(), 1, "start {start:#x}");
+                assert_eq!(rx.pop(), Some(next + i), "start {start:#x}");
+            }
+            let at = (start + next + 8) as usize;
+            assert_eq!((tx.pushed(), tx.taken()), (at, at), "start {start:#x}");
+        }
+    }
+
+    #[test]
+    fn a_queue_closed_across_2_to_the_31_and_2_to_the_32_hands_over_what_it_holds_and_ends() {
+        for start in starts_below_the_counts_of_32_bits(8) {
+            let (tx, mut rx) = channel_starting_at::<u64>(8, start);
+            for i in 0..6 {
+                tx.push(i).unwrap();
+            }
+            assert_eq!(rx.pop(), Some(0));
+            assert!(!tx.is_closed(), "start {start:#x}");
+            let mut rest = Vec::new();
+            rx.close(|v| rest.push(v));
+            assert_eq!(rest, [1, 2, 3, 4, 5], "start {start:#x}");
+            assert!(tx.is_closed(), "start {start:#x}");
+            assert_eq!(tx.push(9), Err(9));
+            assert_eq!(tx.len(), 0, "start {start:#x}");
+            assert_eq!(rx.pop(), None);
+            let at = (start + 6) as usize;
+            assert_eq!((tx.pushed(), tx.taken()), (at, at), "start {start:#x}");
+        }
+        // Closed empty with its positions at the count itself: where a close
+        // of positions of 32 bits waited for good.
+        for start in [1 << 31, 1 << 32] {
+            let (tx, mut rx) = channel_starting_at::<u64>(2, start);
+            assert!(!tx.is_closed(), "start {start:#x}");
+            tx.push(7).unwrap();
+            assert_eq!(rx.pop(), Some(7));
+            rx.close(|v| panic!("{v} was taken already"));
+            assert!(tx.is_closed(), "start {start:#x}");
+            assert_eq!(tx.push(8), Err(8));
+        }
+    }
+
+    #[test]
+    fn a_queue_dropped_across_2_to_the_32_drops_what_was_never_read() {
+        for start in starts_below_the_counts_of_32_bits(8) {
+            let marker = Arc::new(());
+            let (tx, mut rx) = channel_starting_at::<Arc<()>>(8, start);
+            for _ in 0..6 {
+                tx.push(marker.clone()).unwrap();
+            }
+            drop(rx.pop());
+            assert_eq!(Arc::strong_count(&marker), 6, "start {start:#x}");
+            drop(tx);
+            drop(rx);
+            assert_eq!(Arc::strong_count(&marker), 1, "start {start:#x}");
+        }
+    }
+
+    // No target whose `usize` is 32 bits wide is installed here, so this
+    // does on the host the arithmetic such a target did when the positions
+    // were a `usize` and the closed flag was its top bit.
+    #[test]
+    fn positions_of_32_bits_looked_closed_after_2_to_the_31_pushes_and_their_close_never_ended() {
+        let closed = 1u32 << 31;
+        // Both positions after 2^31 values were pushed and popped.
+        let (tail, head) = (1u32 << 31, 1u32 << 31);
+        assert_ne!(tail & closed, 0, "every push was refused as if closed");
+        let end = (tail | closed) & !closed;
+        assert_eq!(end, 0);
+        assert_ne!(head, end, "the close waited for a position never reached");
+        // Positions of 64 bits keep the same counts clear of the flag.
+        assert_eq!(CLOSED, 1 << 63);
+        for pos in [1u64 << 31, 1 << 32, (1 << 32) + 8, u64::from(u32::MAX)] {
+            assert_eq!(pos & CLOSED, 0);
+            assert_eq!((pos | CLOSED) & !CLOSED, pos);
+        }
+    }
 }
