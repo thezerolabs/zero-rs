@@ -478,6 +478,18 @@ impl<T> Call<T> {
     }
 }
 
+#[cfg(test)]
+impl<T: Send + 'static> Call<T> {
+    /// Tells, from any thread, whether the caller sleeps on this call or is
+    /// about to: a waiter is registered with the slot, and no value has
+    /// come. A value given only once this is true wakes that waiter, however
+    /// slow the machine is.
+    pub(crate) fn sleeping(&self) -> impl Fn() -> bool + Send + 'static {
+        let slot = Arc::clone(self.slot.as_ref().expect(OVER));
+        move || slot.cell.has_waiter()
+    }
+}
+
 impl<T> Future for Call<T> {
     type Output = T;
 

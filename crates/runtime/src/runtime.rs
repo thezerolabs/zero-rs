@@ -1320,7 +1320,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use zr_core::{
@@ -1331,8 +1331,8 @@ mod tests {
     use crate::slot::WAKES;
     use crate::{Call, Outcome, RuntimeError, Storage};
 
-    /// How long a slow question takes to be answered: far longer than a
-    /// caller that does not spin takes to go to sleep.
+    /// How long an answer is held for a caller that spins, so that it most
+    /// likely comes while the caller looks for it.
     const SLOW: Duration = Duration::from_millis(200);
     /// The time to spin of a runtime whose callers spin: far longer than
     /// [`SLOW`].
@@ -1342,8 +1342,9 @@ mod tests {
 
     /// The questions [`Asked`] answers, each on its partition's thread.
     enum Ask {
-        /// Answered after [`SLOW`].
-        Slow,
+        /// Answered with 0 once the flag is set, or with 1 if it is not set
+        /// in [`LONG`].
+        Held(Arc<AtomicBool>),
         /// How many waiters the partition's thread has woken so far.
         Wakes,
     }
@@ -1377,8 +1378,14 @@ mod tests {
 
         fn query(&self, _state: &(), query: &Ask, _ctx: &QueryCtx<'_>) -> u64 {
             match query {
-                Ask::Slow => {
-                    std::thread::sleep(SLOW);
+                Ask::Held(go) => {
+                    let deadline = Instant::now() + LONG;
+                    while !go.load(Ordering::Acquire) {
+                        if Instant::now() >= deadline {
+                            return 1;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     0
                 }
                 Ask::Wakes => WAKES.with(|wakes| wakes.get()),
@@ -1416,22 +1423,11 @@ mod tests {
         answer(call.wait())
     }
 
-    /// How many waiters the partition's thread woke for one slow question
+    /// How many waiters the partition's thread woke for one held question
     /// that its caller waited for with [`Call::wait`], in a runtime whose
     /// time to spin is `spin`.
     fn woken_for_a_slow_answer(spin: Duration) -> u64 {
-        let runtime = Runtime::builder(Asked)
-            .memory()
-            .configure(|cfg| cfg.call_spin = spin)
-            .start()
-            .unwrap();
-        let handle = runtime.handle();
-        let before = polled(handle.query("k", Ask::Wakes));
-        let slow = answer(handle.query("k", Ask::Slow).wait());
-        let after = polled(handle.query("k", Ask::Wakes));
-        runtime.shutdown();
-        assert_eq!(slow, 0);
-        after - before
+        woken_for_a_late_wait(spin, Duration::ZERO)
     }
 
     #[test]
@@ -1446,6 +1442,14 @@ mod tests {
 
     /// As [`woken_for_a_slow_answer`], with the caller `late` to wait, as on
     /// a machine too busy to run it at once.
+    ///
+    /// Where the caller does not spin, the answer is held until the caller
+    /// is seen asleep on it ([`Call::sleeping`]), not for a time: it is
+    /// woken once however slow the machine is. Where it spins, the answer is
+    /// let go after [`SLOW`], when the caller most likely looks for it; if
+    /// the caller has not begun to look by then, the answer is there before
+    /// it does and nobody is woken either, so a slow machine makes that case
+    /// prove less, never fail.
     fn woken_for_a_late_wait(spin: Duration, late: Duration) -> u64 {
         let runtime = Runtime::builder(Asked)
             .memory()
@@ -1454,12 +1458,30 @@ mod tests {
             .unwrap();
         let handle = runtime.handle();
         let before = polled(handle.query("k", Ask::Wakes));
-        let call = handle.query("k", Ask::Slow);
+        let go = Arc::new(AtomicBool::new(false));
+        let call = handle.query("k", Ask::Held(Arc::clone(&go)));
+        let sleeping = call.sleeping();
+        let giver = std::thread::spawn(move || {
+            if spin.is_zero() {
+                let deadline = Instant::now() + LONG;
+                while !sleeping() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the caller was not seen asleep in {LONG:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                std::thread::sleep(SLOW);
+            }
+            go.store(true, Ordering::Release);
+        });
         std::thread::sleep(late);
-        let slow = answer(call.wait());
+        let held = answer(call.wait());
+        giver.join().unwrap();
         let after = polled(handle.query("k", Ask::Wakes));
         runtime.shutdown();
-        assert_eq!(slow, 0);
+        assert_eq!(held, 0, "the answer was not let go in {LONG:?}");
         after - before
     }
 
