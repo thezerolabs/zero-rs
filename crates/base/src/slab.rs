@@ -317,4 +317,36 @@ mod tests {
         assert_eq!(slab.key_at(slot(old)), None);
         assert_eq!(slab.remove(old), None);
     }
+
+    #[test]
+    fn a_retired_slot_leaves_the_free_list_and_the_counts_right() {
+        let mut slab = Slab::new(4);
+        let keys: Vec<Key> = (0..3).map(|i| slab.insert(i).unwrap()).collect();
+        // Slot 1 is about to end its generations; slots 0 and 2 are freed first,
+        // so the free list holds other slots when it is retired.
+        match &mut slab.entries[slot(keys[1]) as usize] {
+            Entry::Full { generation, .. } => *generation = u32::MAX,
+            _ => unreachable!(),
+        }
+        let doomed = slab.key_at(slot(keys[1])).unwrap();
+        slab.remove(keys[0]);
+        slab.remove(keys[2]);
+        assert_eq!(slab.remove(doomed), Some(1));
+        assert_eq!(slab.len(), 0);
+        assert!(!slab.is_full());
+        // Three slots are free or retired in a table of four: the retired one
+        // is never handed out, so three inserts fill what is left.
+        let mut slots = Vec::new();
+        for i in 0..3 {
+            slots.push(slot(slab.insert(i).unwrap()));
+        }
+        slots.sort_unstable();
+        assert_eq!(slots, vec![0, 2, 3]);
+        assert!(slab.is_full());
+        assert_eq!(slab.len(), 3);
+        assert_eq!(slab.insert(9), Err(9));
+        assert_eq!(slab.vacant_key(), None);
+        assert_eq!(slab.keys().len(), 3);
+        assert_eq!(slab.get(doomed), None);
+    }
 }

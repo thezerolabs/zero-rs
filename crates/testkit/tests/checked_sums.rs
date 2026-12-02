@@ -37,6 +37,18 @@ fn an_inbox_snapshot_with_a_name_length_that_overflows_an_offset_is_refused() {
 }
 
 #[test]
+fn an_inbox_snapshot_with_a_name_length_just_past_the_end_is_refused() {
+    // The name is 4 bytes and 8 more follow it: 12 bytes after the offset 16.
+    for len in [13, 14, 100] {
+        let bytes = inbox_bytes_with_name_length(len);
+        assert!(
+            Inbox.restore(0, &bytes).is_err(),
+            "a name length of {len} was taken"
+        );
+    }
+}
+
+#[test]
 fn an_inbox_snapshot_that_is_whole_is_still_taken() {
     let bytes = inbox_bytes_with_name_length(4);
     assert!(Inbox.restore(0, &bytes).is_ok());
