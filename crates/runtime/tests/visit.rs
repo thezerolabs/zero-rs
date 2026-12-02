@@ -186,6 +186,9 @@ fn left_on_a_partitions_processor(uring: bool) -> Option<(Vec<Thread>, Vec<Threa
         .find(|(setting, why)| *setting == "local_memory" && why.contains("not all touched"));
     if let Some((_, why)) = untouched {
         println!("skipped: {why}");
+        runtime.shutdown();
+        started.end();
+        let _ = std::fs::remove_dir_all(&root);
         return None;
     }
     assert!(

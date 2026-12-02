@@ -196,8 +196,10 @@ pub struct ServerConfig {
     /// takes a whole processor while it runs. Each edge must then be pinned
     /// with [`ServerConfig::pin_from`], on a system that can pin, to a
     /// processor no partition of the runtime is pinned to and that the
-    /// runtime keeps its other threads off ([`RuntimeConfig::keep_off`]);
-    /// otherwise the server refuses to start.
+    /// runtime keeps its other threads off ([`RuntimeConfig::keep_off`]),
+    /// which it can only where a processor is left for them (where none is,
+    /// the runtime's [`Health::refused`](zr_runtime::Health::refused) names
+    /// `keep_off`); otherwise the server refuses to start.
     pub profile: Option<Profile>,
     /// What the server does when one of its edge threads dies: by a panic
     /// in what the edge runs, the application's checks and bindings among

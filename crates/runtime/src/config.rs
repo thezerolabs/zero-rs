@@ -25,9 +25,12 @@ pub enum Profile {
     /// a pause and is never woken by a system call, and it takes a whole
     /// processor while it runs, loaded or not. So each partition must be
     /// pinned ([`pin_from`](RuntimeConfig::pin_from)), on a system that can
-    /// pin: otherwise the runtime refuses to start. A server's edges follow
-    /// the profile of the runtime they serve unless their own configuration
-    /// says otherwise; in this one they never sleep either.
+    /// pin, with at least one processor the runtime may run on left over,
+    /// besides the partitions' and those
+    /// [`keep_off`](RuntimeConfig::keep_off) names, for its threads that
+    /// are not pinned: otherwise the runtime refuses to start. A server's
+    /// edges follow the profile of the runtime they serve unless their own
+    /// configuration says otherwise; in this one they never sleep either.
     ///
     /// A replica of a group cannot use it yet.
     Latency,
@@ -156,9 +159,10 @@ pub struct RuntimeConfig {
     /// The partition's hooks are made before the thread moves, and its
     /// views, sinks and the readers of its followers after it is back, so
     /// that a thread the application starts from them is not left on the
-    /// partition's processor. (Where the thread does not move, the hooks
-    /// are made once the partition's log and snapshots are open, so that a
-    /// partition that does not open makes none.) Its storage is opened
+    /// partition's processor. (With `local_memory` off, or without
+    /// `pin_from`, the hooks are made once the partition's log and
+    /// snapshots are open, so that a partition that does not open makes
+    /// none.) Its storage is opened
     /// there: a
     /// [`Storage`](crate::Storage) of the application's own that starts a
     /// thread with std's spawn while it opens a partition leaves that

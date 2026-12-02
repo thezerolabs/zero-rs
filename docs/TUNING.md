@@ -85,7 +85,7 @@ and names `pin_from` in `Health::refused` (DX12105).
 | `RuntimeConfig::profile` | `Frugal` | `Latency` | Whether partitions sleep. | | |
 | `RuntimeConfig::pin_from` | not set | must be set | Pins partition `i` to processor `pin_from + i`. | A processor the process may not run on; any system but Linux. | Yes |
 | `ServerConfig::pin_from` | not set | must be set | Pins edge `i` to processor `pin_from + i`. | As above. | Yes |
-| `RuntimeConfig::keep_off` | empty | must hold the edges' processors | Processors the runtime's threads that are not pinned keep off, as they keep off the partitions'. `ServerConfig::edge_cores` gives the edges'. | | Yes, for a latency edge (a `ServerError::Config`) |
+| `RuntimeConfig::keep_off` | empty | must hold the edges' processors | Processors the runtime's threads that are not pinned keep off, as they keep off the partitions'. `ServerConfig::edge_cores` gives the edges'. | | Yes: for a latency edge it does not name, or over a runtime that could not keep to it (a `ServerError::Config`), and where it and the partitions leave no processor for the threads that are not pinned (a `RuntimeError::Config`) |
 | `RuntimeConfig::call_spin` | 0 | 50 µs | How long a caller waiting for an answer looks for it before it sleeps. Every call a `Handle` gives out carries it, and `Call::wait` spends it on the caller's processor; an answer that comes meanwhile wakes nobody (DX12114, revisited). Only `Call::wait` spends it: `Call::wait_timeout`, `.await`, and a subscription's `recv` and `recv_timeout` do not. | | |
 | `RuntimeConfig::huge_pages` | off | on | Offers huge pages to each region of the process's private writable memory that spans 2 MiB or more, at the end of the start, before it is touched. | Transparent huge pages missing or `never`; any system but Linux. | No |
 | `RuntimeConfig::prefault` | off | on | Touches every page of the process's private writable memory at the end of the start (queues, slabs, staging buffers, the threads' stacks, the heap), what an edge port adds when it is opened, and, on each edge's thread as it starts, the whole regions that hold its read buffers and its stack. | Linux before 5.14; any system but Linux. | No |
@@ -95,8 +95,10 @@ and names `pin_from` in `Health::refused` (DX12105).
 Each refused setting is named, with why, in `Health::refused`, and the
 runtime starts and serves; a refusal does not make `Health::is_ok` false.
 `zr-bench` prints each one at the start (`refused lock_memory: ...`). Only
-pinning stops a latency start: spinning without a processor of its own does
-harm, which none of the memory refusals does (DX12121).
+pinning, and a processor left for the threads that are not pinned, stop a
+latency start: spinning without a processor of its own, or beside threads
+that take turns with it, does harm, which none of the memory refusals does
+(DX12121, DX12209).
 
 A server's edge, which starts after the runtime, looks on its own thread,
 where `huge_pages` or `prefault` is on, for the regions of memory that hold
@@ -116,9 +118,10 @@ With `pin_from` set, in either profile, the threads the runtime starts
 without a processor of their own (those that write and sync a log where
 io_uring is not used, those that prepare a log's next file, the followers
 and the blob workers) are kept off the partitions' processors and share the
-rest. Where every processor the process may run on has a partition, they
-share all of them, and `Health::refused` names `pin_from` (DX12109,
-DX12110, DX12123).
+rest. Where every processor the process may run on has a partition, the
+frugal profile starts, they share all of them, and `Health::refused` names
+`pin_from` (DX12109, DX12110, DX12123); the latency profile refuses that
+start (DX12209).
 
 The runtime is started before the server, so it is told the edges'
 processors at its start: `RuntimeConfig::keep_off`, which
