@@ -2898,38 +2898,105 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_cannot_be_made_for_a_segment_is_made_once_more_and_then_stops_the_store() {
-        // The file of the first segment fails once: the append makes it
-        // again and goes on.
-        let disk = formatted(19);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        disk.fail_next_creates_in(LOG, 1);
-        let mut frames = Vec::new();
-        extend(&mut store, &mut frames, 3, b"once");
-        assert_eq!(store.counters().retried, 1);
-        assert_eq!(store.counters().waited_for_segment, 1);
-        // The file made ahead fails: the append that needs it finds that
-        // out, and makes it again.
-        disk.fail_next_creates_in(LOG, 1);
-        extend(&mut store, &mut frames, 4, b"ahead");
-        assert_eq!(store.counters().retried, 2);
-        assert_eq!(store.counters().waited_for_segment, 2);
-        assert_eq!(place(&store, 7), (3, 2, 1));
-        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames));
-
-        // Twice in a row: the store stops, and nothing is left behind.
-        let disk = formatted(20);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        disk.fail_next_creates_in(LOG, 2);
+    fn a_file_that_cannot_be_made_for_a_segment_stops_the_store_and_is_not_made_again() {
+        // The file of the first segment fails: the append that needs it
+        // fails, the store stops, and nothing is left behind.
+        let stage = Stage::new(19, 12, false);
+        let (mut store, _, _) = stage.boot();
+        stage.disk.fail_next_creates_in(LOG, 1);
         let (f, _) = frame(1, 0, b"never");
-        assert_eq!(
-            store.run(DiskOp::Append { first: 1, frame: f }),
-            DiskDone::Failed
-        );
+        let op = || DiskOp::Append {
+            first: 1,
+            frame: f.clone(),
+        };
+        assert_eq!(store.run(op()), DiskDone::Failed);
         assert!(store.stopped());
-        assert_eq!(store.counters().retried, 1);
         assert_eq!(store.stats().failed, 1);
-        assert!(disk.dir(LOG).list().unwrap().is_empty());
+        assert_eq!(stage.prepared(1), 1);
+        assert!(stage.disk.dir(LOG).list().unwrap().is_empty());
+        // A new start is the second try.
+        drop(store);
+        let (mut store, found, _) = stage.boot();
+        assert!(found.batches.is_empty());
+        assert_eq!(store.run(op()), DiskDone::Done);
+        assert_eq!(stage.prepared(1), 2);
+    }
+
+    #[test]
+    fn a_file_made_ahead_whose_preparation_failed_stops_the_store_at_the_append_that_needs_it() {
+        // The append that starts the second segment asks for the file of
+        // the third. The sync of the directory that makes it fails once,
+        // and would not fail again: on a directory that makes the file at
+        // once it fails on the way of that append, on one that makes it in
+        // the background while the append that needs it waits.
+        for slow in [false, true] {
+            let stage = Stage::new(51 + u64::from(slow), 12, slow);
+            let (mut store, _, _) = stage.boot();
+            let mut frames = append(&mut store, 3, b"made");
+            if !slow {
+                stage.disk.fail_next_dir_syncs_in(LOG, 1);
+            }
+            extend(&mut store, &mut frames, 1, b"ahead");
+            if slow {
+                stage.disk.fail_next_dir_syncs_in(LOG, 1);
+            }
+            // Appends that do not need the file do not look at it.
+            extend(&mut store, &mut frames, 2, b"ahead");
+            assert_eq!(place(&store, 6), (2, 8, 1), "slow {slow}");
+            let end = check_batch(&frames[5]).unwrap();
+            let (seventh, _) = frame(7, end.hash(), b"seven");
+            let op = || DiskOp::Append {
+                first: 7,
+                frame: seventh.clone(),
+            };
+            assert_eq!(store.run(op()), DiskDone::Failed, "slow {slow}");
+            assert!(store.stopped());
+            assert_eq!(store.stats().failed, 1);
+            let quiet = stage.disk.stats_in(LOG);
+            assert_eq!(quiet.failed_dir_syncs, 1, "slow {slow}");
+            // The file was asked for once, and is not made again: what
+            // follows fails, and none of it reaches the disk.
+            assert_eq!(stage.prepared(3), 1, "slow {slow}");
+            assert_eq!(store.run(op()), DiskDone::Failed);
+            assert_eq!(stage.disk.stats_in(LOG), quiet, "slow {slow}");
+            assert_eq!(stage.prepared(3), 1, "slow {slow}");
+            // A new start, the only second try, finds every batch that was
+            // answered, and the log goes on.
+            drop(store);
+            let (mut store, found, _) = stage.boot();
+            assert_eq!(report(&found), want(&frames), "slow {slow}");
+            assert!(found.batches.iter().all(|b| b.intact));
+            assert_eq!(store.run(op()), DiskDone::Done, "slow {slow}");
+            frames.push(seventh.clone());
+            assert_eq!(report(&agrees(&stage.disk, 12, &store)), want(&frames));
+        }
+    }
+
+    #[test]
+    fn a_cut_that_takes_away_a_file_whose_preparation_failed_stops_the_store_and_changes_nothing() {
+        // The file of the third segment, asked for on the way of the
+        // append that starts the second, fails at the sync of the
+        // directory. A cut back into the first segment looks at it before
+        // it takes it away.
+        let stage = Stage::new(53, 12, false);
+        let (mut store, _, _) = stage.boot();
+        let mut frames = append(&mut store, 3, b"made");
+        stage.disk.fail_next_dir_syncs_in(LOG, 1);
+        extend(&mut store, &mut frames, 1, b"ahead");
+        assert_eq!(place(&store, 4), (2, 2, 1));
+        let quiet = stage.disk.stats_in(LOG);
+        assert_eq!(quiet.failed_dir_syncs, 1);
+        assert_eq!(store.run(DiskOp::Truncate { after: 2 }), DiskDone::Failed);
+        assert!(store.stopped());
+        assert_eq!(store.stats().failed, 1);
+        // Nothing of the cut reached the disk, and nothing was made again.
+        assert_eq!(stage.disk.stats_in(LOG), quiet);
+        assert_eq!(stage.prepared(3), 1);
+        // A new start finds every batch that was answered.
+        drop(store);
+        let (_, found, _) = stage.boot();
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
     }
 
     #[test]
@@ -2943,7 +3010,8 @@ mod tests {
         // Writing into a file made ahead needs none.
         extend(&mut store, &mut frames, 3, b"none");
         assert_eq!(place(&store, 6), (2, 8, 1));
-        // The file of the third segment could not be made, nor made again.
+        // The file of the third segment could not be made, and the append
+        // that needs it stops the store without trying again.
         let end = check_batch(&frames[5]).unwrap();
         let (seventh, _) = frame(7, end.hash(), b"seven");
         let op = || DiskOp::Append {
@@ -2952,7 +3020,7 @@ mod tests {
         };
         assert_eq!(store.run(op()), DiskDone::Failed);
         assert!(store.stopped());
-        assert_eq!(store.counters().retried, 1);
+        assert_eq!(disk.stats_in(LOG).no_room, 1);
         // With room again, a new start finds the log whole, and it goes on.
         drop(store);
         disk.set_room(None);
@@ -3041,6 +3109,8 @@ mod tests {
         lists: AtomicU64,
         /// Writes and changes of length that are not whole units.
         ragged: AtomicU64,
+        /// The files the store asked to be made ahead, by name, in order.
+        prepared: Mutex<Vec<String>>,
     }
 
     /// The directory of the log as these tests hand it to a store. It
@@ -3097,6 +3167,7 @@ mod tests {
         }
 
         fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.seen.prepared.lock().unwrap().push(name.to_string());
             if !self.slow {
                 return self.inner.begin_prepare(name, len);
             }
@@ -3208,6 +3279,7 @@ mod tests {
                 reads: AtomicU64::new(0),
                 lists: AtomicU64::new(0),
                 ragged: AtomicU64::new(0),
+                prepared: Mutex::new(Vec::new()),
             });
             Stage {
                 disk,
@@ -3243,6 +3315,14 @@ mod tests {
 
         fn reads(&self) -> u64 {
             self.seen.reads.load(Ordering::Relaxed)
+        }
+
+        /// How many times the store asked for the file of segment `seq`
+        /// to be made ahead.
+        fn prepared(&self, seq: u64) -> usize {
+            let name = segment_file(seq);
+            let asked = self.seen.prepared.lock().unwrap();
+            asked.iter().filter(|asked| **asked == name).count()
         }
 
         /// The writes that went over durable data in the directory of the
