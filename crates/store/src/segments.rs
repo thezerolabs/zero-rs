@@ -13,7 +13,7 @@
 //! module is the store that writes them.
 //!
 //! Every operation is a list of steps, and each step is made durable before
-//! the next is issued (DX15227): one write and a sync of its file, a change
+//! the next is issued: one write and a sync of its file, a change
 //! of length and a sync, a removal and a sync of the directory.
 //! [`SegmentStore::begin`] issues the first step and each
 //! [`SegmentStore::step`] makes the one issued durable and issues the next,
@@ -48,7 +48,7 @@
 //!
 //! A reader finds a batch through an index the store keeps in memory, for
 //! each segment its first position and the place of each frame, and never
-//! lists the directory ([`SegmentReader`], DX15024).
+//! lists the directory ([`SegmentReader`]).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,8 +75,7 @@ use crate::util::{parse_number, read_full, remove_if_present};
 use crate::{DEFAULT_MAX_SNAPSHOT_BYTES, FileSnapshotStore};
 
 /// The most units a segment may have: where a frame starts in its segment,
-/// and how long it is, are kept in 16 bits each of the index readers use
-/// (DX15024).
+/// and how long it is, are kept in 16 bits each of the index readers use.
 pub const MAX_SEGMENT_UNITS: u32 = u16::MAX as u32;
 
 /// How many bytes of zeros one write of a zero-fill carries at most.
@@ -94,7 +93,7 @@ pub fn segment_of(name: &str) -> Option<u64> {
 }
 
 /// What every segment of one replica's log shares, given by the caller
-/// when the store starts and the same at every start (DX15226): the size
+/// when the store starts and the same at every start: the size
 /// of a unit, how many units a segment has, the secret the log's frames and
 /// marks are sealed under, and the number of the cluster.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -152,8 +151,7 @@ impl Shape {
     }
 }
 
-/// What only the store knows of its own work, for the report of a run
-/// (DX15235).
+/// What only the store knows of its own work, for the report of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SegmentCounters {
     /// Writes that carried frames.
@@ -198,7 +196,7 @@ struct Slot {
     units: u32,
 }
 
-/// The index of one segment that readers share (DX15233): the first
+/// The index of one segment that readers share: the first
 /// position of each frame as a distance from the segment's, the unit it
 /// starts at and the units it takes, 8 bytes for each. The store adds an
 /// entry and then publishes the count; nothing in it is changed in place.
@@ -297,7 +295,7 @@ enum Spare {
     /// It is there: a whole segment of zeros, durable with its name.
     Ready(u64),
     /// It could not be made, and is not made again: the next look at it
-    /// stops the store (DX15237).
+    /// stops the store.
     Failed { seq: u64 },
 }
 
@@ -312,7 +310,7 @@ impl Spare {
 }
 
 /// One change to the files of the log. Each is made durable before the
-/// next is issued (DX15227).
+/// next is issued.
 enum Io {
     /// One write, then a sync of the file.
     Write { seq: u64, at: u32, bytes: Vec<u8> },
@@ -320,7 +318,7 @@ enum Io {
     /// ahead (`spare`) may be missing.
     SetLen { seq: u64, units: u32, spare: bool },
     /// The file made a whole segment long and zeros written from unit
-    /// `from` to its end, then a sync (DX15021).
+    /// `from` to its end, then a sync.
     Fill { seq: u64, from: u32 },
     /// A removal, then a sync of the directory.
     Unlink { seq: u64, spare: bool },
@@ -672,7 +670,7 @@ pub struct SegmentStore {
     /// The file of the snapshot last read for a peer, checked whole when
     /// it was opened and kept open: a transfer then outlives the pruning
     /// of its snapshot, since a file removed stays readable through a
-    /// handle opened before (D372).
+    /// handle opened before.
     sending: Option<(u64, Box<dyn File>)>,
     superblock: Superblock,
     stopped: bool,
@@ -691,8 +689,7 @@ pub struct SegmentStore {
     /// The chain hash at `last`, if it is known.
     hash: Option<u64>,
     /// Whether the last batch has lost its header and nothing says where
-    /// it ends: nothing can be appended until it is written again
-    /// (DX15214).
+    /// it ends: nothing can be appended until it is written again.
     open: bool,
     /// The unit of the last segment the next write goes to. `None` when
     /// the next write starts a segment.
@@ -704,8 +701,8 @@ pub struct SegmentStore {
 
 impl SegmentStore {
     /// Formats the superblock of a new replica: view 0 of the cluster and
-    /// partition given, written once so that both copies are whole
-    /// (D310). `log` is the directory of its segments and `meta` that of
+    /// partition given, written once so that both copies are whole.
+    /// `log` is the directory of its segments and `meta` that of
     /// its superblock. No segment is made: the first append makes one.
     ///
     /// A directory that holds a segment is refused, with nothing changed:
@@ -746,11 +743,11 @@ impl SegmentStore {
     /// each step durable before the next. Then the segments that hold
     /// nothing above the base of a superblock that can be trusted are
     /// removed. Everything reported is durable when this returns, and the
-    /// batches reported are those above that base (DX15234).
+    /// batches reported are those above that base.
     ///
     /// The body of a batch is read and checked only above the commit
     /// point of a superblock that can be trusted: one damaged below it is
-    /// reported whole and found when it is read (DX15050).
+    /// reported whole and found when it is read.
     ///
     /// A start is refused, with nothing changed, by files that no crash
     /// leaves behind, such as a gap in the sequence numbers, and by a
@@ -821,7 +818,7 @@ impl SegmentStore {
             let mut file = log.open(&segment_file(seq))?;
             file.sync()?;
             let len = file.len()?;
-            // Nothing is read of a file longer than a segment (DX15238).
+            // Nothing is read of a file longer than a segment.
             if len > shape.segment_bytes() {
                 return Err(unsound("a file is longer than a segment"));
             }
@@ -1282,7 +1279,7 @@ impl SegmentStore {
         Ok(Job::Steps { ios, at: 0, after })
     }
 
-    /// An append (DX15228): the mark that ends the segment if the frame
+    /// An append: the mark that ends the segment if the frame
     /// does not fit the rest of it; the file of the next segment, waited
     /// for if it is not ready; one write of the mark at its head and the
     /// frame, with the segment's header before them in a new segment; then
@@ -1393,7 +1390,7 @@ impl SegmentStore {
         Ok((ios, after))
     }
 
-    /// A cut (DX15229): the batches that start after `after` go. The file
+    /// A cut: the batches that start after `after` go. The file
     /// prepared ahead goes first unless it is still the next, then the
     /// segments that keep nothing, highest first, each emptied before it
     /// is removed; the segment that keeps a batch is shortened to where
@@ -1515,7 +1512,7 @@ impl SegmentStore {
         ios
     }
 
-    /// A release (DX15230): the batches that start at `upto` or before it
+    /// A release: the batches that start at `upto` or before it
     /// are hidden, and the segments that hold nothing later are emptied
     /// and removed, lowest first, each removal durable before the next, so
     /// that whatever a crash leaves is a whole log that starts later, and
@@ -1589,12 +1586,12 @@ impl SegmentStore {
         (ios, hidden, leftovers)
     }
 
-    /// A repair (DX15231): one write of the frame in the units the batch
+    /// A repair: one write of the frame in the units the batch
     /// was found in. For a batch whose header is known the frame must be
     /// that batch. For one whose header is lost it must fit the units and
     /// the positions the batch was found to take; if it ends before those
     /// positions do, what is left of the units is a batch without a header
-    /// that starts after it (DX15030), and a repair of the open end of the
+    /// that starts after it, and a repair of the open end of the
     /// log closes it.
     fn plan_repair(&mut self, first: u64, frame: &[u8]) -> io::Result<(Vec<Io>, After)> {
         let layout = self.disk.shape.layout;
@@ -1902,7 +1899,7 @@ impl SegmentStore {
         }
     }
 
-    /// A read (DX15232): one read of the frame's units. A whole frame is
+    /// A read: one read of the frame's units. A whole frame is
     /// given back as the batch it was made from. One that fails its checks
     /// is given back as it lies, which no check of a batch passes, and one
     /// whose units are not known as nothing at all.
@@ -1943,7 +1940,7 @@ enum Got {
 /// A reader of the log a [`SegmentStore`] keeps, read as it is on disk
 /// now.
 ///
-/// It finds a batch through the index the store keeps (DX15024): the
+/// It finds a batch through the index the store keeps: the
 /// segment by its first position, the frame by its entry, and the frame
 /// with one read. It lists no directory, and takes the lock on the list of
 /// segments only when it moves to another segment or finds nothing where
