@@ -151,6 +151,12 @@ pub fn private_regions() -> io::Result<Vec<Region>> {
 /// find it a page. Regions that are no longer there, or no longer memory of
 /// that kind, are passed over. Returns how many bytes were touched.
 ///
+/// A region the process may no longer write is passed over as well, and
+/// counts nothing; since Linux refuses such a region with the same answer as
+/// a request it does not know, the two are told apart by asking once per
+/// process for a page made for the purpose, which only a system that cannot
+/// touch memory on request refuses.
+///
 /// Fails where the system cannot do it: anywhere but Linux, and on Linux
 /// before 5.14.
 pub fn populate(regions: &[Region]) -> io::Result<usize> {
@@ -189,6 +195,7 @@ pub fn unlock_all() -> io::Result<()> {
 #[cfg(target_os = "linux")]
 mod os {
     use std::io;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::{CAP_IPC_LOCK, HUGE_PAGE, Region, holds_capability, huge_page_mode, regions_in};
 
@@ -196,10 +203,17 @@ mod os {
         Ok(regions_in(&std::fs::read_to_string("/proc/self/maps")?))
     }
 
-    /// Gives `advice` for each of `regions`. Returns the bytes it was taken
-    /// for, or the error of the first region if the system took it for none
-    /// and refused the advice itself.
-    fn advise(regions: &[Region], advice: libc::c_int) -> io::Result<usize> {
+    /// Gives `advice` for each of `regions`. A region the system refuses is
+    /// passed over where it is no longer there or no longer mapped so, and
+    /// where `passed_over` says so of the refusal; an error from
+    /// `passed_over` ends the call with it. Returns the bytes the advice was
+    /// taken for, or the error of the first region if the system took it for
+    /// none and refused the advice itself.
+    fn advise(
+        regions: &[Region],
+        advice: libc::c_int,
+        mut passed_over: impl FnMut(&io::Error) -> io::Result<bool>,
+    ) -> io::Result<usize> {
         let mut done = 0;
         let mut first_error = None;
         for region in regions.iter().filter(|region| !region.is_empty()) {
@@ -219,6 +233,7 @@ mod os {
                 // Unmapped since it was listed, or mapped otherwise, or a
                 // page that could not be had: passed over.
                 Some(libc::ENOMEM | libc::EFAULT | libc::EAGAIN | libc::EINTR | libc::EPERM) => {}
+                _ if passed_over(&error)? => {}
                 _ => {
                     if first_error.is_none() {
                         first_error = Some(error);
@@ -232,13 +247,77 @@ mod os {
         }
     }
 
+    /// What this process knows of whether the system knows the advice to
+    /// touch memory for writing: not yet asked, it does, it does not.
+    static POPULATE_KNOWN: AtomicU8 = AtomicU8::new(NOT_ASKED);
+    const NOT_ASKED: u8 = 0;
+    const KNOWN: u8 = 1;
+    const NOT_KNOWN: u8 = 2;
+
+    /// Whether the system knows the advice to touch memory for writing
+    /// (`MADV_POPULATE_WRITE`, Linux 5.14). It refuses that advice with the
+    /// same answer (`EINVAL`) for a region the process may not write as for
+    /// advice it does not know, so it is asked of a page made for the
+    /// purpose, which the process may write: there, only advice it does not
+    /// know is refused so. The answer is kept for the process; any other
+    /// answer is not kept, and its error is returned. Two threads that need
+    /// it first at the same moment may both ask, which costs a page each.
+    fn knows_populate() -> io::Result<bool> {
+        match POPULATE_KNOWN.load(Ordering::Relaxed) {
+            KNOWN => return Ok(true),
+            NOT_KNOWN => return Ok(false),
+            _ => {}
+        }
+        // SAFETY: asks for a number and touches no memory.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page).map_err(|_| io::Error::last_os_error())?;
+        // SAFETY: maps a new page where the system finds room, and changes
+        // no memory that is mapped already.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the page is this function's own and holds nothing; the
+        // advice finds it a page and changes nothing it holds.
+        let refused = unsafe { libc::madvise(address, page, libc::MADV_POPULATE_WRITE) } != 0;
+        let refusal = refused.then(io::Error::last_os_error);
+        // SAFETY: the page is this function's own, and nothing refers to it.
+        if unsafe { libc::munmap(address, page) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let known = match refusal {
+            None => true,
+            Some(error) if error.raw_os_error() == Some(libc::EINVAL) => false,
+            Some(error) => return Err(error),
+        };
+        POPULATE_KNOWN.store(if known { KNOWN } else { NOT_KNOWN }, Ordering::Relaxed);
+        Ok(known)
+    }
+
     pub(super) fn populate(regions: &[Region]) -> io::Result<usize> {
-        advise(regions, libc::MADV_POPULATE_WRITE).map_err(|error| match error.raw_os_error() {
-            Some(libc::EINVAL) => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this system does not touch memory on request (Linux does from 5.14)",
-            ),
-            _ => error,
+        advise(regions, libc::MADV_POPULATE_WRITE, |error| {
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Ok(false);
+            }
+            // A region the process may no longer write, passed over, or
+            // advice the system does not know, which it cannot do at all.
+            if knows_populate()? {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system does not touch memory on request (Linux does from 5.14)",
+                ))
+            }
         })
     }
 
@@ -261,12 +340,14 @@ mod os {
             .copied()
             .filter(|region| region.len() >= HUGE_PAGE)
             .collect();
-        advise(&large, libc::MADV_HUGEPAGE).map_err(|error| match error.raw_os_error() {
-            Some(libc::EINVAL) => io::Error::new(
-                io::ErrorKind::Unsupported,
-                "this system does not give huge pages on request",
-            ),
-            _ => error,
+        advise(&large, libc::MADV_HUGEPAGE, |_| Ok(false)).map_err(|error| {
+            match error.raw_os_error() {
+                Some(libc::EINVAL) => io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "this system does not give huge pages on request",
+                ),
+                _ => error,
+            }
         })
     }
 
