@@ -155,6 +155,13 @@ pub struct Boot {
     pub superblock: Option<SuperblockState>,
     /// Every batch of the log, in order of position.
     pub batches: Vec<Found>,
+    /// Whether the store can repair a log in the middle, as a replica must
+    /// whose log shows a write lost or put in another place, and as one
+    /// that lost its log does while it follows its peers again: take out
+    /// the batches over a range of positions, write a batch before batches
+    /// that follow it, and tell a position where no batch starts from one
+    /// it cannot tell of. A replica does not start on a store that cannot.
+    pub repairs: bool,
 }
 
 /// Why a replica could not start from what its store found.

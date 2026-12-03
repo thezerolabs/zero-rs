@@ -95,6 +95,7 @@ impl Store {
         Boot {
             superblock: self.superblock,
             batches,
+            repairs: true,
         }
     }
 

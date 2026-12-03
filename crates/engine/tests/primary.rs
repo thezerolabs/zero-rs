@@ -310,6 +310,7 @@ impl Alone {
         let boot = Boot {
             superblock: Some(superblock),
             batches: Vec::<Found>::new(),
+            repairs: true,
         };
         let mut out = Vec::new();
         let replica = Replica::new(Config::new(9, 0, 0, 1, 5), boot, 0, &mut out).unwrap();

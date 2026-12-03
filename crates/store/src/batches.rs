@@ -431,6 +431,7 @@ impl BatchStore {
         let boot = Boot {
             superblock: trusted.then(|| *superblock.state()),
             batches,
+            repairs: true,
         };
         let store = BatchStore {
             log,

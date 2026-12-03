@@ -1025,6 +1025,7 @@ impl SegmentStore {
         let boot = Boot {
             superblock: trusted.then_some(state),
             batches,
+            repairs: false,
         };
         Ok(Some((store, boot, stats)))
     }

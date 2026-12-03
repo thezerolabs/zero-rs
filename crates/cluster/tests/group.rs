@@ -475,6 +475,7 @@ fn a_log_that_ends_before_its_superblocks_commit_point_is_not_trusted_and_a_repl
     let boot = Boot {
         superblock: Some(superblock(5, 99)),
         batches: Vec::new(),
+        repairs: true,
     };
     // In a group, the replica recovers from its peers, and the first thing
     // it writes says so.
@@ -513,6 +514,7 @@ fn a_log_with_a_gap_or_another_clusters_superblock_is_refused() {
                 intact: false,
             },
         ],
+        repairs: true,
     };
     let mut out = Vec::new();
     assert!(Replica::new(Config::new(CLUSTER, 0, 1, 3, 1), gap, 0, &mut out).is_err());
@@ -522,6 +524,7 @@ fn a_log_with_a_gap_or_another_clusters_superblock_is_refused() {
             ..superblock(0, 0)
         }),
         batches: Vec::new(),
+        repairs: true,
     };
     assert!(Replica::new(Config::new(CLUSTER, 0, 1, 3, 1), other, 0, &mut out).is_err());
 }
