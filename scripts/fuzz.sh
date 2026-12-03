@@ -43,7 +43,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${FUZZ_WORK:-$root/target/fuzz}"
 all="fuzz_wire_frame fuzz_gateway_codec fuzz_record_wal fuzz_h1 fuzz_h2 fuzz_hcodec fuzz_h3
   fuzz_ws fuzz_mqtt fuzz_smtp fuzz_jmap fuzz_snapshot_blob fuzz_replica_segment fuzz_h1_diff
-  fuzz_hcodec_diff"
+  fuzz_hcodec_diff fuzz_cluster_message fuzz_quic_group fuzz_auth_token fuzz_seal_envelope"
 
 # limits <target>: the longest input in bytes, the seconds after which libFuzzer takes an input
 # for a hang (each target's own time limit, which grows with the input, is far less: D462), the
@@ -56,6 +56,9 @@ limits() {
     fuzz_replica_segment) echo 32768 60 2048 512 ;;
     fuzz_h1_diff) echo 16384 60 2048 512 ;;
     fuzz_hcodec_diff) echo 4096 30 2048 256 ;;
+    fuzz_cluster_message | fuzz_seal_envelope) echo 65536 30 2048 256 ;;
+    fuzz_quic_group) echo 2048 30 2048 128 ;;
+    fuzz_auth_token) echo 1024 30 2048 128 ;;
     *) echo 32768 60 2048 512 ;;
   esac
 }

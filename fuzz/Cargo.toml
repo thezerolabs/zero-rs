@@ -29,6 +29,8 @@ zr-wal = { package = "zero-rs-wal", path = "../crates/wal", features = ["fuzzing
 zr-store = { package = "zero-rs-store", path = "../crates/store" }
 zr-blob = { package = "zero-rs-blob", path = "../crates/blob" }
 zr-engine = { package = "zero-rs-engine", path = "../crates/engine" }
+zr-cluster = { package = "zero-rs-cluster", path = "../crates/cluster" }
+zr-transport = { package = "zero-rs-transport", path = "../crates/transport" }
 zr-gateway = { package = "zero-rs-gateway", path = "../crates/gateway" }
 zr-wire = { package = "zero-rs-wire", path = "../crates/wire" }
 zr-testkit = { package = "zero-rs-testkit", path = "../crates/testkit" }
@@ -41,6 +43,8 @@ zr-web = { package = "zero-rs-web", path = "../protocols/web" }
 zr-mqtt = { package = "zero-rs-mqtt", path = "../protocols/mqtt" }
 zr-smtp = { package = "zero-rs-smtp", path = "../protocols/smtp" }
 zr-jmap = { package = "zero-rs-jmap", path = "../protocols/jmap" }
+zr-auth = { package = "zero-rs-auth", path = "../ext/auth" }
+zr-seal = { package = "zero-rs-seal", path = "../ext/seal" }
 
 [profile.release]
 debug = 1
@@ -150,6 +154,34 @@ bench = false
 [[bin]]
 name = "fuzz_hcodec_diff"
 path = "fuzz_targets/fuzz_hcodec_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cluster_message"
+path = "fuzz_targets/fuzz_cluster_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_quic_group"
+path = "fuzz_targets/fuzz_quic_group.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_auth_token"
+path = "fuzz_targets/fuzz_auth_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_seal_envelope"
+path = "fuzz_targets/fuzz_seal_envelope.rs"
 test = false
 doc = false
 bench = false
