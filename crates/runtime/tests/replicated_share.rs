@@ -226,7 +226,7 @@ fn a_replicated_partition_holds_the_embedding_program_to_its_share_and_gives_pla
         }
         assert_eq!(handle.queued(0), share - 1, "round {round}");
         // One more is refused for the share, and the queue holds no more.
-        let refused = handle.share_refused(0);
+        let refused = handle.share_refused();
         let past = deposit(&handle);
         assert!(
             past.is_ready(),
@@ -242,7 +242,7 @@ fn a_replicated_partition_holds_the_embedding_program_to_its_share_and_gives_pla
             }
             other => panic!("round {round}: the deposit past the share was answered {other:?}"),
         }
-        assert_eq!(handle.share_refused(0), refused + 1, "round {round}");
+        assert_eq!(handle.share_refused(), refused + 1, "round {round}");
         assert_eq!(handle.queued(0), share - 1, "round {round}");
         hold.set(false);
         for call in calls {

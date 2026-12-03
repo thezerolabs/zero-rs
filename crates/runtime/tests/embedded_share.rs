@@ -193,7 +193,7 @@ fn eight_threads_that_flood_a_partition_through_the_handle_stay_within_the_share
         stats.queued
     );
     assert_eq!(stats.queued, calls.len() - 4, "the engine holds four");
-    assert!(handle.share_refused(0) > 0);
+    assert!(handle.share_refused() > 0);
     assert_eq!(stats.queue_refused, 0, "the queue was never full");
     log.hold(false);
     all_accepted(calls);

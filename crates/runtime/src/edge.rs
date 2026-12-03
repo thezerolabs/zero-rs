@@ -3155,12 +3155,12 @@ mod tests {
             "the share counts what was sent once the port was made"
         );
         assert_eq!(embedded.counts(), (0, 3));
-        assert_eq!(handle.share_refused(0), 1);
+        assert_eq!(handle.share_refused(), 1);
         // A drop past the share waits, outside the count, and is not
         // refused.
         drop(subscription);
         assert_eq!(embedded.counts(), (1, 3));
-        assert_eq!(handle.share_refused(0), 1);
+        assert_eq!(handle.share_refused(), 1);
         log.hold(false);
         wait_for("the drop to go and every place to come back", || {
             embedded.counts() == (0, 0)
