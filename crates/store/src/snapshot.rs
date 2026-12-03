@@ -647,6 +647,90 @@ impl SnapshotStore for FileSnapshotStore {
     /// returns may let the log go behind it. If that writing fails, the
     /// store stops as after a failed save.
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        self.latest_reaching(None)
+    }
+
+    /// What [`SnapshotStore::latest`] returns, or [`StoreError::Corrupt`]
+    /// when the snapshots it passed over as damaged leave records before
+    /// `first` in no whole snapshot (see [`SnapshotStore::latest_for`]).
+    /// Then nothing is changed: the damaged files stay where they are, so
+    /// that the next start finds the same damage and says the same.
+    fn latest_for(&mut self, first: Lsn) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        self.latest_reaching(Some(first))
+    }
+
+    /// Reads the snapshot held at `lsn` back, a piece at a time, and says
+    /// whether it is whole.
+    ///
+    /// One that is whole counts toward the number kept from then on.
+    ///
+    /// One that is damaged or gone is no longer held from then on: it does
+    /// not count among the snapshots kept, so the next save does not remove
+    /// the one before it to make room, and `latest` does not try it. Its
+    /// file is removed, as far as that succeeds, so that a store opened
+    /// later does not list it either. A position at which no snapshot is
+    /// held, one whose name is in doubt among them, gets `Ok(false)`, and
+    /// nothing is read or removed.
+    ///
+    /// The two things `latest` reports and does not take for damage, a
+    /// version this code does not know and a payload over the size limit,
+    /// are [`StoreError::Corrupt`] here too, and the snapshot stays held. If
+    /// the file cannot be read, the store stops as after a failed save.
+    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
+        if self.failed {
+            return Err(stopped("snapshot"));
+        }
+        if !self.held.contains(&lsn.0) {
+            return Ok(false);
+        }
+        match self.read_back(lsn.0) {
+            // Told from the header alone, and the same at every asking.
+            Err(e @ StoreError::Corrupt(_)) => Err(e),
+            Err(e) => {
+                // Whoever asked asks again each time it tries to save. A
+                // store that went on would read the file again each time.
+                self.failed = true;
+                Err(e)
+            }
+            whole => whole,
+        }
+    }
+}
+
+/// What records a start lacks when the snapshots that reached them were
+/// found damaged: `None` unless `damaged` (positions, newest first) holds
+/// one that reached the record before `first` and `found` does not. The
+/// text names every damaged snapshot and the records lacking.
+fn lacking(first: Lsn, found: Option<Lsn>, damaged: &[u64]) -> Option<String> {
+    let reached = found.map_or(0, |lsn| lsn.0);
+    let needed = first.0.saturating_sub(1);
+    if reached >= needed || !damaged.iter().any(|&lsn| lsn >= needed) {
+        return None;
+    }
+    let named: Vec<String> = damaged
+        .iter()
+        .rev()
+        .map(|lsn| format!("the snapshot at {lsn}"))
+        .collect();
+    let older = match found {
+        Some(lsn) => format!(", and the newest that does is at {lsn}"),
+        None => ", and none does".to_string(),
+    };
+    Some(format!(
+        "records {} to {} are in no snapshot that reads back whole and no longer in the log, which begins at record {first}: {} {} not read back whole{older}",
+        reached + 1,
+        needed,
+        named.join(" and "),
+        if named.len() == 1 { "does" } else { "do" },
+    ))
+}
+
+impl FileSnapshotStore {
+    /// What `latest` returns, and, with `first`, what `latest_for` returns.
+    fn latest_reaching(
+        &mut self,
+        first: Option<Lsn>,
+    ) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
         if self.failed {
             return Err(stopped("snapshot"));
         }
@@ -659,6 +743,11 @@ impl SnapshotStore for FileSnapshotStore {
                 break;
             }
             damaged.push(lsn);
+        }
+        if let Some(first) = first
+            && let Some(why) = lacking(first, found.as_ref().map(|(lsn, _)| *lsn), &damaged)
+        {
+            return Err(StoreError::Corrupt(why));
         }
         // Each damaged file, with whether it had its mark.
         let mut gone = Vec::new();
@@ -699,43 +788,6 @@ impl SnapshotStore for FileSnapshotStore {
             }
         }
         Ok(found)
-    }
-
-    /// Reads the snapshot held at `lsn` back, a piece at a time, and says
-    /// whether it is whole.
-    ///
-    /// One that is whole counts toward the number kept from then on.
-    ///
-    /// One that is damaged or gone is no longer held from then on: it does
-    /// not count among the snapshots kept, so the next save does not remove
-    /// the one before it to make room, and `latest` does not try it. Its
-    /// file is removed, as far as that succeeds, so that a store opened
-    /// later does not list it either. A position at which no snapshot is
-    /// held, one whose name is in doubt among them, gets `Ok(false)`, and
-    /// nothing is read or removed.
-    ///
-    /// The two things `latest` reports and does not take for damage, a
-    /// version this code does not know and a payload over the size limit,
-    /// are [`StoreError::Corrupt`] here too, and the snapshot stays held. If
-    /// the file cannot be read, the store stops as after a failed save.
-    fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {
-        if self.failed {
-            return Err(stopped("snapshot"));
-        }
-        if !self.held.contains(&lsn.0) {
-            return Ok(false);
-        }
-        match self.read_back(lsn.0) {
-            // Told from the header alone, and the same at every asking.
-            Err(e @ StoreError::Corrupt(_)) => Err(e),
-            Err(e) => {
-                // Whoever asked asks again each time it tries to save. A
-                // store that went on would read the file again each time.
-                self.failed = true;
-                Err(e)
-            }
-            whole => whole,
-        }
     }
 }
 

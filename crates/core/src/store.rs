@@ -21,6 +21,28 @@ pub trait SnapshotStore: Send + 'static {
     /// The newest snapshot that reads back intact, if any.
     fn latest(&mut self) -> Result<Option<(Lsn, Vec<u8>)>, StoreError>;
 
+    /// The snapshot to start from with a log whose first record is at
+    /// `first`: what [`SnapshotStore::latest`] returns, unless the disk has
+    /// damaged what the start needs.
+    ///
+    /// When the store passed over snapshots that do not read back whole,
+    /// one of them would have reached the record before `first`, and what
+    /// it found instead (an older snapshot, or none) does not, the records
+    /// in between are in no whole snapshot and no longer in the log. It
+    /// then fails with [`StoreError::Corrupt`], naming the snapshots it
+    /// found damaged and the records that are lacking, and changes nothing:
+    /// a start can go no further, and the disk did it.
+    ///
+    /// Without such damage it answers as `latest` does, and a start that
+    /// finds the log beginning past the snapshot reports the gap itself:
+    /// that gap is a release made past every whole snapshot, not damage.
+    /// The default is `latest`, which suits a store whose snapshots cannot
+    /// decay. A store that wraps another must pass the call on.
+    fn latest_for(&mut self, first: Lsn) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        let _ = first;
+        self.latest()
+    }
+
     /// Reads the snapshot taken at `lsn` again and says whether it is still
     /// whole.
     ///

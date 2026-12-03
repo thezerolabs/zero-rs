@@ -815,3 +815,78 @@ fn snapshots_read_back_in_short_pieces_are_whole_and_the_newest_stays_the_newest
     }
     assert!(cut > 200, "only {cut} reads were cut short");
 }
+
+/// A store over the snapshots at 10 and 20, with the bit at the middle of
+/// each file named in `damaged` flipped.
+fn two_snapshots(damaged: &[u64]) -> (SimDisk, FileSnapshotStore, Vec<u8>, Vec<u8>) {
+    let older = pattern(500, 21);
+    let newer = pattern(800, 22);
+    let disk = disk(4);
+    let dir = disk.dir(DIR);
+    plant(&*dir, &name_of(10), &file_of(10, &older));
+    plant(&*dir, &name_of(20), &file_of(20, &newer));
+    for &lsn in damaged {
+        let len = disk.read_file(DIR, &name_of(lsn)).expect("the file").len() as u64;
+        assert!(disk.corrupt(DIR, &name_of(lsn), len / 2, 0x04));
+    }
+    let store = FileSnapshotStore::open(dir, 2).expect("open");
+    (disk, store, older, newer)
+}
+
+#[test]
+fn a_start_whose_lacking_records_were_in_damaged_snapshots_is_told_which_and_nothing_is_removed() {
+    // Both damaged, and the log begins after the older one: records 1 to
+    // 14 are in neither.
+    let (disk, mut store, _, _) = two_snapshots(&[10, 20]);
+    for _ in 0..2 {
+        let Err(StoreError::Corrupt(why)) = store.latest_for(Lsn(15)) else {
+            panic!("the start was not told of the damage");
+        };
+        assert!(why.contains("records 1 to 14"), "{why}");
+        assert!(
+            why.contains("the snapshot at 10 and the snapshot at 20"),
+            "{why}"
+        );
+        let names = disk.durable_names(DIR);
+        assert!(
+            names.contains(&name_of(10)) && names.contains(&name_of(20)),
+            "{names:?}"
+        );
+    }
+
+    // The newer one damaged, the older whole, and the log begins after the
+    // older one: records 11 to 14 are in neither.
+    let (_, mut store, _, _) = two_snapshots(&[20]);
+    let Err(StoreError::Corrupt(why)) = store.latest_for(Lsn(15)) else {
+        panic!("the start was not told of the damage");
+    };
+    assert!(why.contains("records 11 to 14"), "{why}");
+    assert!(why.contains("the snapshot at 20 does not"), "{why}");
+    assert!(why.contains("the newest that does is at 10"), "{why}");
+}
+
+#[test]
+fn a_start_that_damage_cost_nothing_goes_on_as_latest_says() {
+    // The newer one damaged, and the log still holds what follows the older.
+    let (disk, mut store, older, _) = two_snapshots(&[20]);
+    let found = store.latest_for(Lsn(11)).expect("latest_for");
+    assert!(found == Some((Lsn(10), older)));
+    assert!(!disk.durable_names(DIR).contains(&name_of(20)));
+
+    // The older one damaged and the newer one whole: nothing lacks.
+    let (_, mut store, _, newer) = two_snapshots(&[10]);
+    let found = store.latest_for(Lsn(21)).expect("latest_for");
+    assert!(found == Some((Lsn(20), newer)));
+
+    // Nothing damaged and the log begins past the newest: no damage to name,
+    // and the start finds the gap itself.
+    let (_, mut store, _, newer) = two_snapshots(&[]);
+    let found = store.latest_for(Lsn(40)).expect("latest_for");
+    assert!(found == Some((Lsn(20), newer)));
+
+    // A damaged snapshot that would not have reached the log either: the
+    // start finds the gap itself, and it is not the disk's doing.
+    let (_, mut store, older, _) = two_snapshots(&[20]);
+    let found = store.latest_for(Lsn(40)).expect("latest_for");
+    assert!(found == Some((Lsn(10), older)));
+}

@@ -140,6 +140,12 @@ impl SnapshotStore for Counted {
         self.store.latest()
     }
 
+    // Passed on, so that a start names the snapshots the disk damaged when
+    // they leave records in neither a snapshot nor the log.
+    fn latest_for(&mut self, first: Lsn) -> Result<Option<(Lsn, Vec<u8>)>, StoreError> {
+        self.store.latest_for(first)
+    }
+
     // Passed on, so that a world's replica has a snapshot read back before
     // the log is released up to it, as it does in production.
     fn check(&mut self, lsn: Lsn) -> Result<bool, StoreError> {

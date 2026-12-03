@@ -386,8 +386,10 @@ impl<A: App, H: Hooks<A>> Builder<A, H> {
             // reaches back to.
             let first = log.first();
             let mut snapshots = storage.snapshots(partition)?;
+            // A start that lacks records because the disk damaged the
+            // snapshots that held them is told so here, as damage.
             let snapshot = match &mut snapshots {
-                Some(store) => store.latest()?,
+                Some(store) => store.latest_for(first)?,
                 None => None,
             };
             let partition_hooks = early_hooks.unwrap_or_else(|| hooks(partition));
