@@ -1129,6 +1129,7 @@ dependencies = [
  "zero-rs-cluster",
  "zero-rs-core",
  "zero-rs-io",
+ "zero-rs-state",
  "zero-rs-store",
  "zero-rs-testkit",
  "zero-rs-wal",
@@ -1333,6 +1334,7 @@ version = "0.2.0"
 dependencies = [
  "sha2",
  "zero-rs-base",
+ "zero-rs-core",
  "zero-rs-io",
 ]
 
