@@ -1,0 +1,723 @@
+//! The engine's two points: what its log's appends completed (the settled
+//! point) and what the log has made durable (the durable point), and what
+//! each answer waits for and promises when it is released.
+//!
+//! Most tests run on a log of two points held in memory, whose appends
+//! complete when the test lets them and whose durable point moves only when
+//! the test moves it, as the log of a replication group does once its
+//! appends complete in the memory of enough replicas.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bytes::Bytes;
+use zr_cluster::{
+    Boot, Config, DiskDone, DiskOp, Feed, Found, OpenReader, Output, ReadPoint, Replica, Role,
+    replicated,
+};
+use zr_core::{
+    Hooks, Log, LogError, LogReader, Lsn, Position, Promise, Records, RefusalCode, Release,
+};
+use zr_testkit::MemLog;
+use zr_testkit::ledger::{Answer, Balance, Command, Fact, Ledger, Query};
+use zr_wal::SuperblockState;
+use zr_wal::batch::{batch_records, check_batch, decode_batch_header};
+
+use zero_rs_engine::{Caller, Engine, EngineConfig, Outcome};
+
+type Out = Outcome<Ledger>;
+type E = Engine<Ledger, u64>;
+
+// ---- a log with two points
+
+#[derive(Default)]
+struct Points {
+    /// The records whose appends completed, the first at position 1.
+    records: Vec<Vec<u8>>,
+    /// The batch in flight.
+    flying: Option<Vec<Vec<u8>>>,
+    /// While on, the batch in flight does not complete.
+    hold: bool,
+    durable: u64,
+    appends: u64,
+}
+
+/// A log whose appends complete at the next poll unless held, and whose
+/// durable point moves only by [`TwoPoints::make_durable`]. It may be moved
+/// past the appends completed, as a durable point read before the
+/// completion is collected can be.
+#[derive(Clone, Default)]
+struct TwoPoints(Arc<Mutex<Points>>);
+
+impl TwoPoints {
+    fn lock(&self) -> MutexGuard<'_, Points> {
+        self.0.lock().unwrap()
+    }
+
+    fn hold(&self, on: bool) {
+        self.lock().hold = on;
+    }
+
+    fn make_durable(&self, lsn: u64) {
+        let mut p = self.lock();
+        p.durable = p.durable.max(lsn);
+    }
+
+    /// The appends begun.
+    fn appends(&self) -> u64 {
+        self.lock().appends
+    }
+}
+
+fn read_to(
+    p: &Points,
+    from: Lsn,
+    max: usize,
+    visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+) -> Result<Lsn, LogError> {
+    let upto = p.durable.min(p.records.len() as u64);
+    let mut at = from.0.max(1);
+    let mut seen = 0;
+    while at <= upto && seen < max {
+        visit(Lsn(at), &p.records[(at - 1) as usize])?;
+        at += 1;
+        seen += 1;
+    }
+    Ok(Lsn(at))
+}
+
+impl Log for TwoPoints {
+    fn last(&self) -> Lsn {
+        Lsn(self.lock().records.len() as u64)
+    }
+
+    fn durable(&self) -> Lsn {
+        Lsn(self.lock().durable)
+    }
+
+    fn first(&self) -> Lsn {
+        Lsn(1)
+    }
+
+    fn begin_append(&mut self, records: &Records) -> Result<(), LogError> {
+        let mut p = self.lock();
+        if p.flying.is_some() {
+            return Err(LogError::Busy);
+        }
+        p.flying = Some(records.iter().map(<[u8]>::to_vec).collect());
+        p.appends += 1;
+        Ok(())
+    }
+
+    fn poll_append(&mut self) -> Option<Result<Lsn, LogError>> {
+        let mut p = self.lock();
+        if p.hold {
+            return None;
+        }
+        let batch = p.flying.take()?;
+        p.records.extend(batch);
+        Some(Ok(Lsn(p.records.len() as u64)))
+    }
+
+    fn replay(
+        &mut self,
+        from: Lsn,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<(), LogError> {
+        read_to(&self.lock(), from, usize::MAX, visit).map(|_| ())
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+
+    fn reader(&self) -> Result<Box<dyn LogReader>, LogError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl LogReader for TwoPoints {
+    fn last(&self) -> Lsn {
+        let p = self.lock();
+        Lsn(p.durable.min(p.records.len() as u64))
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        read_to(&self.lock(), from, max, visit)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+// ---- helpers
+
+fn open_with(log: &TwoPoints, cfg: EngineConfig) -> E {
+    Engine::open(Arc::new(Ledger), (), Box::new(log.clone()), None, cfg).unwrap()
+}
+
+fn open(log: &TwoPoints) -> E {
+    open_with(log, EngineConfig::default())
+}
+
+fn pos(lsn: u64) -> Position {
+    Position {
+        partition: 0,
+        lsn: Lsn(lsn),
+    }
+}
+
+fn accepted(lsn: u64, balance: u64) -> Out {
+    Outcome::Accepted {
+        position: pos(lsn),
+        reply: Balance(balance),
+        duplicate: false,
+    }
+}
+
+fn durable(through: u64) -> Release {
+    Release {
+        promise: Promise::Durable,
+        durable_through: Lsn(through),
+    }
+}
+
+/// Everything that may come out now, with what each release promised.
+fn released<H: Hooks<Ledger>>(e: &mut Engine<Ledger, u64, H>) -> Vec<(u64, Out, Release)> {
+    let mut out = Vec::new();
+    while let Some(o) = e.next_released() {
+        out.push(o);
+    }
+    out
+}
+
+/// Ticks until nothing more happens.
+fn run<H: Hooks<Ledger>>(e: &mut Engine<Ledger, u64, H>) {
+    for _ in 0..100 {
+        if !e.tick() {
+            return;
+        }
+    }
+    panic!("the engine never stopped making progress");
+}
+
+fn deposit(e: &mut E, token: u64, key: &[u8], amount: u64) {
+    e.command(token, &Caller::key(key), None, Command::Deposit(amount));
+}
+
+fn refused(outcome: &Out, code: RefusalCode) -> bool {
+    outcome.refusal().is_some_and(|r| r.code == code)
+}
+
+// ---- the two points
+
+#[test]
+fn the_engine_reports_the_settled_and_durable_points_apart() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(1), "the append completed");
+    assert_eq!(e.durable(), Lsn::ZERO, "the log has made nothing durable");
+    assert_eq!(e.stats().durable, Lsn::ZERO);
+    assert!(
+        !e.is_idle(),
+        "an engine with records completed but not durable is not idle"
+    );
+
+    log.make_durable(1);
+    assert!(e.tick(), "the durable point moving is progress");
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn(1)));
+    assert_eq!(e.stats().durable, Lsn(1));
+    assert!(e.is_idle());
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), durable(1))]);
+
+    // On a log of one point the two are the same number.
+    let mem = MemLog::new();
+    let mut e: E = Engine::open(
+        Arc::new(Ledger),
+        (),
+        Box::new(mem.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn(1)));
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), durable(1))]);
+}
+
+#[test]
+fn a_durable_answer_waits_for_the_durable_point_when_the_memory_point_is_past_it() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    e.command_with(
+        2,
+        &Caller::key(b"b"),
+        None,
+        Command::Deposit(7),
+        Promise::Durable,
+    );
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(2));
+    assert!(
+        released(&mut e).is_empty(),
+        "the memory point releases no Durable answer"
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    assert_eq!(released(&mut e), vec![(1, accepted(1, 5), durable(1))]);
+    log.make_durable(2);
+    run(&mut e);
+    assert_eq!(released(&mut e), vec![(2, accepted(2, 7), durable(2))]);
+}
+
+#[test]
+fn at_a_step_down_a_durable_answer_that_only_memory_holds_is_refused_not_released() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    log.make_durable(1);
+    run(&mut e);
+    assert_eq!(released(&mut e).len(), 1);
+
+    deposit(&mut e, 2, b"a", 7);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(2), Lsn(1)));
+    assert!(released(&mut e).is_empty());
+    e.step_down(Some(2));
+    let out = released(&mut e);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, 2);
+    assert!(
+        out[0]
+            .1
+            .refusal()
+            .is_some_and(|r| r.code == RefusalCode::NotLeader && r.leader == Some(2)),
+        "{out:?}"
+    );
+    assert_eq!(out[0].2, durable(1), "a refusal promises nothing more");
+}
+
+#[test]
+fn at_a_halt_a_durable_answer_that_only_memory_holds_is_refused_not_released() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    assert_eq!((e.settled(), e.durable()), (Lsn(1), Lsn::ZERO));
+    assert!(released(&mut e).is_empty());
+    e.halt("stopped by the test");
+    let out = released(&mut e);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, 1);
+    assert!(refused(&out[0].1, RefusalCode::Stopped), "{out:?}");
+    assert_eq!(out[0].2.promise, Promise::Durable);
+}
+
+#[derive(Default)]
+struct Audit {
+    seen: Vec<Lsn>,
+}
+
+impl Hooks<Ledger> for Audit {
+    const AFTER_COMMIT: bool = true;
+
+    fn after_commit(&mut self, lsn: Lsn, _key: &[u8], _facts: &[Fact]) {
+        self.seen.push(lsn);
+    }
+}
+
+#[test]
+fn no_after_commit_hook_runs_above_the_durable_point() {
+    let log = TwoPoints::default();
+    let mut e: Engine<Ledger, u64, Audit> = Engine::open(
+        Arc::new(Ledger),
+        Audit::default(),
+        Box::new(log.clone()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+    e.command_with(
+        2,
+        &Caller::key(b"b"),
+        None,
+        Command::Deposit(7),
+        Promise::Replicated,
+    );
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(2));
+    assert!(
+        e.hooks().seen.is_empty(),
+        "no hook runs for a record memory alone holds: {:?}",
+        e.hooks().seen
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    assert_eq!(e.hooks().seen, vec![Lsn(1)]);
+    log.make_durable(2);
+    run(&mut e);
+    assert_eq!(e.hooks().seen, vec![Lsn(1), Lsn(2)]);
+}
+
+#[test]
+fn a_default_query_is_released_only_at_the_durable_point() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    let a = Caller::key(b"a");
+    e.query(2, &a, None, &Query::Balance);
+    e.query_with(3, &a, None, &Query::Balance, Promise::Durable);
+    assert!(
+        released(&mut e).is_empty(),
+        "a default query reads the state at the last position given, which only memory holds"
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    let answer = |token| {
+        (
+            token,
+            Outcome::Answer {
+                position: pos(1),
+                answer: Answer(5),
+            },
+            durable(1),
+        )
+    };
+    assert_eq!(
+        released(&mut e),
+        vec![(1, accepted(1, 5), durable(1)), answer(2), answer(3)]
+    );
+}
+
+#[test]
+fn a_default_subscribers_pushes_notices_and_catch_up_wait_for_the_durable_point() {
+    let log = TwoPoints::default();
+    let mut e = open_with(
+        &log,
+        EngineConfig {
+            max_pushes: 1,
+            ..EngineConfig::default()
+        },
+    );
+    e.subscribe(50, b"a");
+    e.subscribe(51, b"a");
+    assert_eq!(released(&mut e).len(), 2);
+
+    // One push has room and one subscriber is told it lagged; then a
+    // subscriber catches up from the start.
+    deposit(&mut e, 1, b"a", 5);
+    e.subscribe_after(52, b"a", Lsn::ZERO);
+    run(&mut e);
+    assert_eq!(e.settled(), Lsn(1));
+    assert!(
+        released(&mut e).is_empty(),
+        "no item for a default subscriber leaves before the durable point"
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    let out = released(&mut e);
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert_eq!(out[0], (1, accepted(1, 5), durable(1)));
+    assert!(
+        matches!(&out[1], (50, Outcome::Push { position, .. }, r) if *position == pos(1) && *r == durable(1)),
+        "{out:?}"
+    );
+    assert!(
+        matches!(&out[2], (51, Outcome::Lagged { .. }, r) if *r == durable(1)),
+        "{out:?}"
+    );
+    assert!(
+        matches!(&out[3], (52, Outcome::Subscribed { position }, r) if *position == pos(0) && *r == durable(1)),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_held_refusal_and_a_rejection_wait_for_the_durable_point_whatever_the_promise() {
+    let log = TwoPoints::default();
+    let mut e = open(&log);
+    deposit(&mut e, 1, b"a", 5);
+    run(&mut e);
+    let a = Caller::key(b"a");
+    for (token, promise) in [(2, Promise::Durable), (3, Promise::Replicated)] {
+        e.command_with(token, &a, None, Command::Withdraw(100), promise);
+    }
+    for (token, promise) in [(4, Promise::Durable), (5, Promise::Replicated)] {
+        // A position the partition has not reached.
+        e.query_with(token, &a, Some(Lsn(9)), &Query::Balance, promise);
+    }
+    run(&mut e);
+    assert!(
+        released(&mut e).is_empty(),
+        "they rest on a state only memory holds"
+    );
+
+    log.make_durable(1);
+    run(&mut e);
+    let out = released(&mut e);
+    let tokens: Vec<u64> = out.iter().map(|o| o.0).collect();
+    assert_eq!(tokens, vec![1, 2, 3, 4, 5], "{out:?}");
+    for (token, outcome, release) in &out[1..] {
+        match token {
+            2 | 3 => assert!(matches!(outcome, Outcome::Rejected(_)), "{outcome:?}"),
+            _ => assert!(refused(outcome, RefusalCode::NoSuchPosition), "{outcome:?}"),
+        }
+        assert_eq!(*release, durable(1), "{token}");
+    }
+}
+
+// ---- the replicated log
+
+/// Batches kept in memory, by first position, as one replica's store.
+type Batches = Arc<Mutex<BTreeMap<u64, Bytes>>>;
+
+/// Reads the batches of a store as far as they are written.
+struct StoreReader(Batches);
+
+impl LogReader for StoreReader {
+    fn last(&self) -> Lsn {
+        let batches = self.0.lock().unwrap();
+        batches
+            .values()
+            .next_back()
+            .and_then(|b| decode_batch_header(b).ok())
+            .map_or(Lsn::ZERO, |h| h.last())
+    }
+
+    fn read(
+        &mut self,
+        from: Lsn,
+        max: usize,
+        visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
+    ) -> Result<Lsn, LogError> {
+        let batches = self.0.lock().unwrap().clone();
+        let mut at = from;
+        let mut count = 0;
+        while count < max {
+            let Some((&first, bytes)) = batches.range(..=at.0).next_back() else {
+                break;
+            };
+            let h = check_batch(bytes).map_err(|e| LogError::Corrupt {
+                lsn: Lsn(first),
+                detail: e.to_string(),
+            })?;
+            if h.last() < at {
+                break;
+            }
+            for (k, record) in batch_records(bytes).enumerate() {
+                let lsn = Lsn(first + k as u64);
+                if lsn < at {
+                    continue;
+                }
+                if count == max {
+                    return Ok(at);
+                }
+                visit(lsn, record)?;
+                at = lsn.next();
+                count += 1;
+            }
+        }
+        Ok(at)
+    }
+
+    fn release_before(&mut self, _lsn: Lsn) -> Result<(), LogError> {
+        Ok(())
+    }
+}
+
+/// One replica that is a group on its own, its store in memory, driven by
+/// hand: its writes are carried out only when the test steps it.
+struct Alone {
+    replica: Replica,
+    batches: Batches,
+    pending: VecDeque<DiskOp>,
+    now: u64,
+    point: ReadPoint,
+}
+
+impl Alone {
+    fn new() -> Alone {
+        let superblock = SuperblockState {
+            cluster_id: 9,
+            ..SuperblockState::default()
+        };
+        let boot = Boot {
+            superblock: Some(superblock),
+            batches: Vec::<Found>::new(),
+        };
+        let mut out = Vec::new();
+        let replica = Replica::new(Config::new(9, 0, 0, 1, 5), boot, 0, &mut out).unwrap();
+        let mut g = Alone {
+            replica,
+            batches: Arc::default(),
+            pending: VecDeque::new(),
+            now: 0,
+            point: ReadPoint::new(),
+        };
+        g.carry_out(out);
+        g
+    }
+
+    fn open(&self) -> OpenReader {
+        let batches = self.batches.clone();
+        Arc::new(move || Ok(Box::new(StoreReader(batches.clone())) as Box<dyn LogReader>))
+    }
+
+    fn carry_out(&mut self, out: Vec<Output>) {
+        for o in out {
+            match o {
+                Output::Disk(op) => self.pending.push_back(op),
+                Output::Send { .. } => panic!("a replica alone sends to no one"),
+                _ => {}
+            }
+        }
+    }
+
+    fn disk(&mut self, op: DiskOp) -> DiskDone {
+        let mut batches = self.batches.lock().unwrap();
+        match op {
+            DiskOp::Append { first, frame } | DiskOp::Replace { first, frame } => {
+                batches.insert(first, frame);
+                DiskDone::Done
+            }
+            DiskOp::Truncate { after } => {
+                let _ = batches.split_off(&(after + 1));
+                DiskDone::Done
+            }
+            DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),
+            DiskOp::Superblock(_) => DiskDone::Done,
+            DiskOp::Release { upto } => {
+                *batches = batches.split_off(&(upto + 1));
+                DiskDone::Done
+            }
+            DiskOp::SnapRead { .. } => DiskDone::Chunk {
+                total: 0,
+                bytes: Bytes::new(),
+            },
+            DiskOp::SnapWrite { .. } | DiskOp::SnapInstall { .. } => DiskDone::Refused,
+        }
+    }
+
+    /// Carries out the writes asked for so far, lets a millisecond pass,
+    /// and moves the read point to where the replica says.
+    fn step(&mut self) {
+        for _ in 0..self.pending.len() {
+            let Some(op) = self.pending.pop_front() else {
+                break;
+            };
+            let done = self.disk(op);
+            let mut out = Vec::new();
+            self.replica.disk_done(self.now, done, &mut out);
+            self.carry_out(out);
+        }
+        self.now += 1_000_000;
+        let mut out = Vec::new();
+        self.replica.tick(self.now, &mut out);
+        self.carry_out(out);
+        self.point.set_first(self.replica.base().next());
+        self.point.set(self.replica.readable());
+    }
+
+    /// Steps until the replica is the primary with its whole log committed
+    /// and readable.
+    fn ready(&mut self) {
+        for _ in 0..100 {
+            let head = self.replica.head();
+            if self.replica.role() == Role::Primary
+                && self.replica.commit() == head
+                && self.replica.readable() == head
+            {
+                return;
+            }
+            self.step();
+        }
+        panic!("the replica never became a primary ready for an engine");
+    }
+
+    /// Appends `payloads` through `log` and gives the batch to the replica,
+    /// whose write of it waits for the next step. Returns its last position.
+    fn append(&mut self, log: &mut dyn Log, feed: &Feed, payloads: &[&[u8]]) -> Lsn {
+        let mut records = Records::new();
+        for p in payloads {
+            records.push(p);
+        }
+        log.begin_append(&records).unwrap();
+        let mut out = Vec::new();
+        assert!(feed.submit(&mut self.replica, &mut out, &mut |_, _| {}));
+        self.carry_out(out);
+        self.replica.head()
+    }
+}
+
+fn replayed(log: &mut dyn Log, from: Lsn) -> (Result<(), LogError>, Vec<(Lsn, Vec<u8>)>) {
+    let mut seen = Vec::new();
+    let result = log.replay(from, &mut |lsn, payload| {
+        seen.push((lsn, payload.to_vec()));
+        Ok(())
+    });
+    (result, seen)
+}
+
+#[test]
+fn replay_reads_only_to_the_durable_point() {
+    let mut g = Alone::new();
+    g.ready();
+    let start = g.replica.head();
+    let (mut log, feed) = replicated(start, g.point.clone(), g.open(), 1 << 20);
+    assert_eq!((log.last(), log.durable()), (start, start));
+
+    // A batch the group commits.
+    let first = g.append(&mut log, &feed, &[b"one"]);
+    g.step();
+    assert_eq!(g.replica.commit(), first);
+    assert!(feed.settle(&g.replica));
+    assert!(matches!(log.poll_append(), Some(Ok(lsn)) if lsn == first));
+    assert_eq!((log.last(), log.durable()), (first, first));
+
+    // A batch completed at a point past the commit point, as an append that
+    // settles at the memory point is, while the replica's write of it waits.
+    let second = g.append(&mut log, &feed, &[b"two", b"three"]);
+    assert!(g.replica.commit() < second);
+    assert!(feed.settle_at(&g.replica, second));
+    assert!(matches!(log.poll_append(), Some(Ok(lsn)) if lsn == second));
+    assert_eq!(log.last(), second);
+
+    // Replay reads what is durable and stops there, without calling the
+    // rest damaged.
+    let (result, seen) = replayed(&mut log, start.next());
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(seen, vec![(first, b"one".to_vec())]);
+    assert_eq!(
+        log.durable(),
+        first,
+        "the group has not committed the batch"
+    );
+
+    // Once the group commits it, the durable point follows at the next
+    // settle, with nothing in flight.
+    g.step();
+    assert_eq!(g.replica.commit(), second);
+    assert!(!feed.settle(&g.replica));
+    assert_eq!(log.durable(), second);
+    let (result, seen) = replayed(&mut log, start.next());
+    assert!(result.is_ok(), "{result:?}");
+    let lsns: Vec<Lsn> = seen.iter().map(|(lsn, _)| *lsn).collect();
+    assert_eq!(lsns, vec![first, Lsn(first.0 + 1), second]);
+}
