@@ -1480,6 +1480,56 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_cut_short_by_a_crash_at_any_step_leaves_a_log_without_a_gap_or_an_empty_file() {
+        let cut = |seed: u64| {
+            let disk = formatted(1200 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 6, b"cut");
+            let pending = store.begin(DiskOp::Truncate { after: 2 });
+            (disk, store, pending)
+        };
+        for machine in [false, true] {
+            for seed in 0..16 {
+                // The steps of the whole cut, counted on a disk of its own.
+                let (_, mut store, mut pending) = cut(seed);
+                let mut steps = 0;
+                while store.step(&mut pending).is_none() {
+                    steps += 1;
+                }
+                for stop in 0..=steps {
+                    let told = format!("machine {machine}, seed {seed}, step {stop}");
+                    let (disk, mut store, mut pending) = cut(seed);
+                    for _ in 0..stop {
+                        assert_eq!(store.step(&mut pending), None, "{told}");
+                    }
+                    drop(pending);
+                    drop(store);
+                    if machine {
+                        disk.crash();
+                    } else {
+                        disk.crash_process();
+                    }
+                    let (_, found, _) = boot(&disk);
+                    let got = firsts(&found);
+                    assert!(got.len() >= 2, "{told}: {got:?}");
+                    assert!(
+                        got.iter().copied().eq(1..=got.len() as u64),
+                        "{told}: {got:?}"
+                    );
+                    assert!(found.batches.iter().all(|b| b.intact), "{told}");
+                    let log = disk.dir(LOG);
+                    for name in log.list().unwrap() {
+                        if batch_of(&name).is_some() {
+                            let len = log.open(&name).unwrap().len().unwrap();
+                            assert!(len > 0, "{told}: {name} is empty");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_write_stops_the_store_and_what_follows_fails() {
         let disk = formatted(4);
         let (mut store, _, _) = boot(&disk);
