@@ -231,6 +231,11 @@ enum Pending {
         first: u64,
         serve: Option<(u16, u64)>,
     },
+    /// A read asking whether a batch starts at `first`, the position after
+    /// the base of a snapshot given to the store to install next.
+    Starts {
+        first: u64,
+    },
     Superblock(SuperblockState),
     /// The removal of released batches.
     Release,
@@ -706,6 +711,10 @@ pub struct Replica {
     sending: Option<(u64, Nanos)>,
     /// The snapshot being received.
     transfer: Option<Transfer>,
+    /// The position after the base of the snapshot last given to the store
+    /// to install, where the store said a batch starts: asked only where
+    /// that base lies inside a batch without a header (DX16918).
+    starts: Option<u64>,
     counters: Counters,
 }
 
@@ -812,6 +821,7 @@ impl Replica {
             releasing: false,
             sending: None,
             transfer: None,
+            starts: None,
             counters: Counters::default(),
             cfg: config,
         };
@@ -1178,6 +1188,11 @@ impl Replica {
                     _ => None,
                 };
                 self.read_done(seq, first, serve, bytes, out);
+            }
+            Pending::Starts { first } => {
+                if matches!(done, DiskDone::Read(Some(_))) {
+                    self.starts = Some(first);
+                }
             }
             Pending::Release => self.releasing = false,
             Pending::SnapRead { to, lsn, offset } => {
@@ -4030,6 +4045,14 @@ impl Replica {
             self.issue(op, Pending::SnapWrite, out);
         }
         if let Some(id) = install {
+            // Where the base lies inside a batch without a header, only the
+            // store can tell whether a batch of it ends there: it is asked
+            // first, and answers before it installs (DX16918).
+            self.starts = None;
+            if self.across(id.base).is_some() {
+                let first = id.base + 1;
+                self.issue(DiskOp::Read { first }, Pending::Starts { first }, out);
+            }
             let op = DiskOp::SnapInstall {
                 lsn: id.lsn,
                 len: id.total,
@@ -4228,12 +4251,74 @@ impl Replica {
         self.send(to, body, out);
     }
 
+    /// The batch of this log without a header that holds position `base`
+    /// and goes on past it, where `base` is not released and the commit
+    /// point is at or below it, as a snapshot taken at `base` is installed.
+    /// It is one batch across `base`, which is then shown to differ from
+    /// the committed log, where a batch ends at `base`; or several that the
+    /// store reports as one, a batch of which may end there. Only the store
+    /// can tell which (DX16918).
+    fn across(&self, base: u64) -> Option<usize> {
+        if base <= self.log.base() || self.commit > base {
+            return None;
+        }
+        let i = self.log.index_holding(base)?;
+        let e = self.log.get(i);
+        (e.header.is_none() && !e.intact && e.last > base).then_some(i)
+    }
+
+    /// Where a snapshot taken at `base`, whose chain hash there is `hash`,
+    /// is installed over batches after `base` and this log does not know
+    /// its chain hash at `base`, keeps those batches if nothing shows that
+    /// they differ from the committed log (D316, DX16907): a batch without
+    /// a header ends at `base`, and the batch after it has none either or
+    /// follows `hash`; or `base` lies inside a batch without a header and
+    /// the store said a batch starts right after `base` (`starts`), so that
+    /// the batch is several, and is cut there. The batch that ends at
+    /// `base` takes `hash`. A batch kept without a header stays faulty, and
+    /// is judged as it is when a replica starts beside it: it is not
+    /// acknowledged, committed, read or served until a catch-up shows what
+    /// it is. Returns whether the batches are kept.
+    fn keep_after(&mut self, base: u64, hash: u64, starts: Option<u64>) -> bool {
+        if base <= self.log.base()
+            || base >= self.log.head()
+            || self.commit > base
+            || self.log.hash_at(base).is_some()
+        {
+            return false;
+        }
+        if let Some(i) = self.across(base) {
+            if starts != Some(base + 1) {
+                return false;
+            }
+            self.log.cut(i, base);
+            self.log.learn(i, hash, None);
+            return true;
+        }
+        let Some(i) = self.log.index_holding(base) else {
+            return false;
+        };
+        let e = self.log.get(i);
+        if e.last != base || e.header.is_some() || e.intact {
+            return false;
+        }
+        if let Some(h) = self.log.entries().get(i + 1).and_then(|n| n.header)
+            && h.parent != hash
+        {
+            return false;
+        }
+        self.log.learn(i, hash, None);
+        true
+    }
+
     /// The store installed a snapshot received from a peer: the log now
     /// starts after the base the peer named, keeping what follows it, if
-    /// anything does; everything up to there is committed (D368).
+    /// anything does and nothing shows it to differ; everything up to there
+    /// is committed (D368).
     fn installed(&mut self, id: SnapId, out: &mut Vec<Output>) {
         self.transfer = None;
         self.snapshot = self.snapshot.max(id.lsn);
+        let starts = self.starts.take();
         if id.base <= self.log.base() {
             // Released this far since: the log needs nothing of it, and
             // the standby is already past it.
@@ -4247,6 +4332,9 @@ impl Replica {
             self.counters.anomalies += 1;
             return;
         }
+        // Batches after the base that nothing shows to differ stay, and
+        // then follow it.
+        let follows = follows || self.keep_after(id.base, id.base_hash, starts);
         let gone = self.log.rebase(id.base, id.base_hash);
         if !follows {
             self.held = self.held.min(id.base);
