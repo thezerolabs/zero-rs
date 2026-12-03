@@ -443,13 +443,15 @@ impl DiskViewStore {
     /// and no record is written to the journal.
     ///
     /// A step also writes and syncs the header of the journal's next
-    /// segment, made ahead once the current one is half full, which a
-    /// commit never does while a step comes first. The owner is to step
-    /// at least once while each segment fills its second half, under load
-    /// as well as when no commit comes: that keeps every commit to one
-    /// write and one sync. Where no step came, the commit that goes on to
-    /// a new segment writes and syncs its header first, and, if the
-    /// segment's file is not made yet, waits for it.
+    /// segment, whose file is made ahead, off this thread, once the current
+    /// segment is half full; a commit never does while a step comes first.
+    /// The first step after that file is made writes the header, so the
+    /// owner is to step on a timer while each segment fills its second
+    /// half, under load as well as when no commit comes, and often enough
+    /// that a step falls after the file is made: that keeps every commit
+    /// to one write and one sync. Where no step came after it was made, the
+    /// commit that goes on to the new segment writes and syncs its header
+    /// first, and, if the file is not made yet, waits for it.
     ///
     /// A failed write or sync is returned and stops the store, as it does
     /// after a commit. Damage the store behind finds is recorded before
