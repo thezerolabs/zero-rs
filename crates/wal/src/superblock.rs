@@ -37,8 +37,11 @@ pub const GROUP_AREA_MAX: usize = COPY - AREA_AT;
 const AREA_LEN_AT: usize = 80;
 /// Where the incarnation lies: a field placed, with no code in this build.
 const INCARNATION_AT: usize = 84;
+/// Where the time the incarnation was decided lies, in milliseconds since
+/// the Unix epoch: a field placed, with no code in this build.
+const INCARNATION_TIME_AT: usize = 88;
 /// The area for later fields that a build must understand to start.
-const UNDERSTOOD_AT: usize = 88;
+const UNDERSTOOD_AT: usize = 96;
 /// The area for later fields that a build carries without understanding
 /// them, up to the checksum.
 const CARRIED_AT: usize = 2048;
@@ -219,6 +222,10 @@ fn not_understood(b: &[u8], area: bool) -> Option<String> {
     if incarnation != 0 {
         return Some(format!("its incarnation is {incarnation}"));
     }
+    let decided = u64_at(b, INCARNATION_TIME_AT);
+    if decided != 0 {
+        return Some(format!("its incarnation_at is {decided}"));
+    }
     if let Some(at) = (UNDERSTOOD_AT..CARRIED_AT).find(|at| b[*at] != 0) {
         return Some(format!(
             "its byte {at}, in the area that must be understood, is set"
@@ -383,7 +390,8 @@ enum Step {
     Write(usize, Vec<u8>),
     /// Sync the file of a copy.
     Sync(usize),
-    /// Sync the directory, after a file was created.
+    /// Sync the directory: after a file was created, and first of the
+    /// writes of an open.
     SyncDir,
 }
 
@@ -450,7 +458,8 @@ enum Opening {
 /// | 72..80 | the chain hash at that position (0 when nothing was released) |
 /// | 80..84 | L, the length of the group area, 0 to 8,192 |
 /// | 84..88 | `incarnation` |
-/// | 88..2048 | for later fields that a build must understand: zero when absent |
+/// | 88..96 | `incarnation_at`: when the incarnation was decided, in milliseconds since the Unix epoch |
+/// | 96..2048 | for later fields that a build must understand: zero when absent |
 /// | 2048..4092 | for later fields that a build carries unchanged: zero when absent |
 /// | 4092..4096 | CRC-32C of every other byte of the copy: 0..4092, then 4096..12,288 |
 /// | 4096..4096+L | the group area, which the wal does not read |
@@ -462,7 +471,8 @@ enum Opening {
 /// understand, in either file, stops the open with [`LogError::Io`] of kind
 /// [`io::ErrorKind::Unsupported`] before anything is written: a store's
 /// byte above 1, a state bit other than bit 0, bytes 30 and 31, the
-/// incarnation, a byte of 88..2048, a group area longer than 8,192 bytes or
+/// incarnation, `incarnation_at`, a byte of 96..2048, a group area longer
+/// than 8,192 bytes or
 /// a byte past it, and, under [`Superblock::open`], any group area. So
 /// does a file of formats 1 to 3, a `superblock` of 1,024 bytes, and a copy
 /// of a later version: one whose magic says a version above 4 and whose
@@ -507,8 +517,12 @@ impl Superblock {
     /// once it is durable, so that a crash leaves it at generation 0 or not
     /// there at all.
     ///
-    /// Above generation 0, the copy taken, of generation `t`, is written to
-    /// both copies before this returns, each write synced before the next:
+    /// Above generation 0, the open first syncs the directory: a write that
+    /// stopped may have made a file of a copy and not synced the directory,
+    /// and the name of a copy must not be forgotten at a crash once the other
+    /// copy is written over. Then the copy taken, of generation `t`, is
+    /// written to both copies before this returns, each write synced before
+    /// the next:
     /// - when the other copy is whole, the copy taken again in its place,
     ///   as it was read, and then its state at `t + 1` over the other;
     /// - when the other is not, its state at `t + 1` in the other's place
@@ -661,7 +675,10 @@ impl Superblock {
         if t == 0 {
             return Ok(sb);
         }
-        let mut steps = VecDeque::new();
+        // A write that stopped may have made a file and not yet synced the
+        // directory: the name of the copy taken, or of the other, could then
+        // be forgotten at a crash after this writes over one of them.
+        let mut steps = VecDeque::from([Step::SyncDir]);
         let last = if other_whole {
             let Some(next) = t.checked_add(1) else {
                 return Ok(sb);
