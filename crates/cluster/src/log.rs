@@ -516,4 +516,43 @@ mod tests {
         assert_eq!(log.release_to(6), Some(1));
         assert_eq!((log.base(), log.base_hash()), (6, Some(60)));
     }
+
+    /// The cost of one release step at a full log of the default size:
+    /// the time to release its first quarter, printed and not judged.
+    /// Each entry is one an append leaves: whole, with its header and its
+    /// chain hash. Run it in release mode with `--nocapture` to read it.
+    #[test]
+    fn releasing_the_first_quarter_of_a_full_log_prints_how_long_it_took() {
+        let max = crate::Config::new(1, 0, 0, 3, 0).max_batches;
+        let mut log = Log::default();
+        let mut parent = 0;
+        for first in 1..=max as u64 {
+            let h = header(first, 1, parent);
+            parent = h.hash();
+            log.push(Entry {
+                first,
+                last: first,
+                hash: Some(parent),
+                header: Some(h),
+                intact: true,
+                written: first,
+            });
+        }
+        let quarter = max as u64 / 4;
+        let started = std::time::Instant::now();
+        let gone = std::hint::black_box(&mut log).release_to(quarter);
+        let took = started.elapsed();
+        assert_eq!(std::hint::black_box(gone), Some(quarter as usize));
+        assert_eq!((log.base(), log.len()), (quarter, max - quarter as usize));
+        assert_eq!(
+            log.hash_at(quarter),
+            Some(log.get(0).header.unwrap().parent)
+        );
+        println!(
+            "release of the first quarter: {} ns ({quarter} of {max} entries of {} bytes, room for {})",
+            took.as_nanos(),
+            size_of::<Entry>(),
+            log.entries.capacity(),
+        );
+    }
 }
