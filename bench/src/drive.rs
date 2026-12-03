@@ -538,4 +538,20 @@ mod tests {
             report.name
         );
     }
+
+    #[test]
+    fn each_caller_of_a_drive_loop_sends_however_late_it_first_runs() {
+        // As in a group loop: a caller's clock starts when its thread first
+        // runs, and its first command goes out at that instant, so even a
+        // loop of a nanosecond sends from each of its 2 callers. Nothing
+        // listens at the node's address, so each caller ends at its first
+        // command, which counts as unanswered.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let group = RemoteGroup::new(vec![free], 1);
+        let report = drive_loop(&group, 2, 4, &Load::deposits(5), Duration::from_nanos(1));
+        assert_eq!((report.ops, report.failed), (0, 2), "{report}");
+        assert_eq!(report.refused.get("unanswered"), Some(&2), "{report}");
+    }
 }
