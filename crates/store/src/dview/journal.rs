@@ -31,6 +31,14 @@
 //! therefore never anything written before, and a unit that reads as zero
 //! was never written.
 //!
+//! Opening writes too, when the last record has no mark after it that
+//! vouches for it. Such a record may be one whose sync failed, or never
+//! ran: it reads whole from the cache and may still be lost. Before
+//! anything is acknowledged on top of it, opening writes it a second time,
+//! after everything the journal holds, syncs, and then writes a mark that
+//! vouches for it. It writes nothing over the record itself: a crash while
+//! opening can harm the copy and nothing else.
+//!
 //! # Reading
 //!
 //! Opening reads every segment and walks what lies on its units in order.
@@ -301,6 +309,9 @@ struct Walk {
     /// where damage is reported, once something later shows that it was
     /// not a write cut short.
     suspect: Option<Damage>,
+    /// Whether a mark after the last record kept vouches for it: the record
+    /// had been written and synced when that mark was written.
+    vouched: bool,
 }
 
 impl Walk {
@@ -352,6 +363,9 @@ impl Walk {
                 });
                 if past || other {
                     return self.broken(file, item.at);
+                }
+                if !mark.open && self.pos() == Some(mark.through) && mark.hash == self.hash {
+                    self.vouched = true;
                 }
                 Ok(false)
             }
@@ -407,6 +421,7 @@ impl Walk {
             self.kept = Some(*header);
             self.hash = header.hash();
             self.suspect = None;
+            self.vouched = false;
         }
         Ok(keep)
     }
@@ -430,6 +445,8 @@ struct Reading<'a> {
     walk: Walk,
     /// The frame in hand.
     frame: Vec<u8>,
+    /// The frame of the last record kept that the journal answers for.
+    last: Vec<u8>,
 }
 
 impl Journal {
@@ -474,8 +491,10 @@ impl Journal {
                 kept: None,
                 hash: 0,
                 suspect: None,
+                vouched: false,
             },
             frame: Vec::new(),
+            last: Vec::new(),
         };
         let mut holding: Vec<Segment> = Vec::new();
         let mut spare: Vec<u64> = Vec::new();
@@ -536,6 +555,9 @@ impl Journal {
         journal.release(after)?;
         if !spare.is_empty() || journal.behind.len() < held {
             journal.dir.sync()?;
+        }
+        if pos > after && !walk.vouched {
+            journal.restate(&reading.last)?;
         }
         journal.tend()?;
         Ok(journal)
@@ -688,6 +710,51 @@ impl Journal {
         self.written += u64::from(units);
         self.last = seq;
         self.hash = hash;
+        Ok(())
+    }
+
+    /// Writes the last record a second time, `frame` being its frame as it
+    /// was read, and then a mark that vouches for it; each is synced before
+    /// this returns.
+    ///
+    /// The record was read whole, which does not say that it is durable: a
+    /// sync that failed, or a crash of the process before the sync, leaves
+    /// a write in the cache that a crash of the machine can still take.
+    /// The copy goes after everything the journal holds, so nothing that
+    /// was ever acknowledged is written over, and a walk that no longer
+    /// finds the record where it was keeps the copy in its place.
+    fn restate(&mut self, frame: &[u8]) -> Result<(), BackError> {
+        let unit = self.layout.unit();
+        let units = (frame.len() / unit) as u32;
+        // Room for both before either is written: the mark is not to lie
+        // in another segment than the copy it speaks for.
+        self.room(units + 1).map_err(|e| match e {
+            AppendError::Refused(e) | AppendError::Failed(e) => BackError::Store(e),
+        })?;
+        let at = u64::from(self.current.tail) * unit as u64;
+        self.file.write_at(at, frame)?;
+        self.file.sync()?;
+        self.current.tail += units;
+        self.current.last = self.current.last.max(self.last);
+        self.written += u64::from(units);
+
+        // The mark only now: it says the sync above returned.
+        let at = u64::from(self.current.tail) * unit as u64;
+        self.out.clear();
+        let mark = Mark {
+            through: self.last,
+            hash: self.hash,
+            open: false,
+            seq: self.current.seq,
+            at,
+            end: at + unit as u64,
+            copies: Vec::new(),
+        };
+        mark.encode(self.layout, &mut self.out);
+        self.file.write_at(at, &self.out)?;
+        self.file.sync()?;
+        self.current.tail += 1;
+        self.written += 1;
         Ok(())
     }
 
@@ -891,6 +958,9 @@ impl Reading<'_> {
                     if !read {
                         return Err(BackError::Damage(damage_at(seq, item.at, 0, 0)));
                     }
+                    // The last record so far: its frame stays in hand, in
+                    // case opening has to write it again.
+                    mem::swap(&mut self.frame, &mut self.last);
                 }
             }
             if !matches!(item.kind, ItemKind::Zero) {
@@ -1095,10 +1165,19 @@ mod tests {
         );
         drop(journal);
 
+        let (journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
+        assert!(replayed == records(1, 30));
+        assert_eq!(journal.last(), 30);
+        // Record 30 had no mark after it: the open wrote it a second time
+        // and then a mark for it. It is the largest record there is, so
+        // the two take a segment of their own.
+        assert_eq!(journal.bytes(), held + settings.segment_bytes);
+        drop(journal);
+        // An open that finds nothing new writes nothing.
         let (mut journal, replayed) = open_after(&*disk.dir(VIEW), &settings, 0).expect("open");
         assert!(replayed == records(1, 30));
         assert_eq!(journal.last(), 30);
-        assert_eq!(journal.bytes(), held);
+        assert_eq!(journal.bytes(), held + settings.segment_bytes);
         journal.release(22).expect("release");
         assert!(
             journal.bytes() < held / 2,

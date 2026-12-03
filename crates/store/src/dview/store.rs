@@ -201,7 +201,11 @@ impl DiskViewStore {
     /// which the caller keeps for as long as the view is to last. Opening
     /// reads the journal, puts back into the table every commit `back`
     /// does not hold, and cuts nothing: what a crash left of a write that
-    /// was never acknowledged is passed over where it lies.
+    /// was never acknowledged is passed over where it lies. If nothing
+    /// written after the last record vouches for it, opening writes that
+    /// record a second time and syncs it before it returns, so that every
+    /// commit it gives back is durable before another is acknowledged on
+    /// top of it.
     ///
     /// Settings a store cannot be opened with, an identity or a secret
     /// other than the view's, and a journal written with another size of
