@@ -151,24 +151,28 @@ fn in_line(g: &Group, b: usize) -> bool {
 }
 
 /// A group of three under a steady load, with snapshots of `state` bytes.
-/// A backup is down while its peers take enough commands to release their
-/// logs past the end of its own, and comes back. Then `commands` commands
-/// are offered, one every `PERIOD` steps, the standbys saving snapshots as
-/// before if `saving`, and after the last the group is left to settle.
-/// Returns what was measured from when the backup was back.
+/// When `away`, a backup is down while its peers take enough commands to
+/// release their logs past the end of its own, and comes back; otherwise it
+/// stays up throughout. Then `commands` commands are offered, one every
+/// `PERIOD` steps, the standbys saving snapshots as before if `saving`, and
+/// after the last the group is left to settle. Returns what was measured
+/// from when the backup was back.
 fn under_load(
     seed: u64,
     tune: fn(&mut Config),
     state: usize,
     commands: usize,
     saving: bool,
+    away: bool,
 ) -> Run {
     let mut g = Group::tuned(3, seed, tune);
     assert!(g.run_until(5_000, |g| g.settled()));
     let p = g.primary().unwrap();
     let b = (p + 1) % 3;
     let end = g.replica(b).head();
-    g.crash(b);
+    if away {
+        g.crash(b);
+    }
     let mut before = Run::default();
     for k in 0..3 * EVERY as usize {
         turn(&mut g, state, true, k, &mut before);
@@ -178,7 +182,9 @@ fn under_load(
         g.up().all(|(_, r)| r.base() > end),
         "the logs were released past where the backup's ended"
     );
-    g.start(b);
+    if away {
+        g.start(b);
+    }
     let mut run = Run::default();
     for k in 0..commands {
         turn(&mut g, state, saving, k, &mut run);
@@ -220,7 +226,7 @@ fn a_backup_that_needs_a_snapshot_under_a_steady_load_catches_up_through_one_tra
     // The same load with no newer snapshot saved once the backup is back,
     // so that its primary releases nothing more: the backup fetches faster
     // than the load writes, and the commands offered are enough.
-    let quiet = under_load(61, slow_snapshot, STATE, COMMANDS, false);
+    let quiet = under_load(61, slow_snapshot, STATE, COMMANDS, false, true);
     eprintln!("measured with no newer snapshot: {quiet}");
     assert!(
         quiet.refused == 0 && quiet.in_line_at_the_end && quiet.installed == 1,
@@ -229,7 +235,7 @@ fn a_backup_that_needs_a_snapshot_under_a_steady_load_catches_up_through_one_tra
     // With snapshots saved as before. No log comes near the most it may
     // hold, so only its release can take from the backup what it has yet to
     // fetch.
-    let run = under_load(61, slow_snapshot, STATE, COMMANDS, true);
+    let run = under_load(61, slow_snapshot, STATE, COMMANDS, true, true);
     eprintln!("measured with a snapshot every {EVERY} positions: {run}");
     assert!(run.longest <= 1024, "{run}");
     assert_eq!(run.refused, 0, "{run}");
@@ -242,4 +248,39 @@ fn a_backup_that_needs_a_snapshot_under_a_steady_load_catches_up_through_one_tra
         (1, 0),
         "the backup was sent for a snapshot more than once: {run}"
     );
+}
+
+/// A log with room for 64 batches, four times what a standby lets pass
+/// between two snapshots, and a snapshot sent 8 bytes at a time. A snapshot
+/// of 4,000 bytes then takes the time of some 250 commands, several times
+/// what the log has room for.
+fn small_log(c: &mut Config) {
+    c.max_batches = 64;
+    c.pipeline = 4;
+    c.snapshot_chunk = 8;
+    c.snapshot_window = 1;
+}
+
+#[test]
+fn a_snapshot_that_takes_longer_to_send_than_the_log_has_room_for_has_no_command_refused() {
+    const STATE: usize = 4_000;
+    const COMMANDS: usize = 500;
+    // The same load with every replica in line: the log has room to spare.
+    let whole = under_load(71, small_log, STATE, COMMANDS, true, false);
+    eprintln!("measured with every replica in line: {whole}");
+    assert!(
+        whole.refused == 0 && whole.longest < 64,
+        "with every replica in line, {whole}"
+    );
+    let run = under_load(71, small_log, STATE, COMMANDS, true, true);
+    eprintln!("measured with a backup that needs a snapshot: {run}");
+    assert!(run.longest <= 64, "{run}");
+    assert_eq!(
+        run.refused, 0,
+        "the primary kept its log full for the snapshot it was sending: {run}"
+    );
+    // A backup that could not be brought in line under the load is counted,
+    // and is in line once the load stops.
+    assert!(run.in_line_at_the_end || run.restarted > 0, "{run}");
+    assert!(run.settled_after.is_some(), "{run}");
 }
