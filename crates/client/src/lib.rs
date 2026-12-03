@@ -896,10 +896,13 @@ impl Client {
     /// unless [`set_reconnect`](Client::set_reconnect) has the client
     /// connect again. Without a keepalive interval no ping falls due.
     ///
-    /// A server that is working on long requests and has stopped reading
-    /// because it holds as many as it takes at once does not answer a ping
-    /// until it has answered one of them. The wait should be longer than
-    /// the longest such request takes.
+    /// A server that holds as many requests as it takes at once still
+    /// answers a ping, unless a request it has not taken is ahead of it: a
+    /// client that keeps to the server's limit on requests in flight hears
+    /// from it while it works on them. One that sends more than that is not
+    /// answered until the server has answered enough of them to read on,
+    /// and the wait should then be longer than the longest such request
+    /// takes.
     pub fn set_pong_wait(&mut self, wait: Option<Duration>) -> io::Result<()> {
         self.pong_wait = nonzero(wait)?;
         if self.pong_wait.is_none() {
@@ -1153,11 +1156,14 @@ impl Client {
     /// most `max_in_flight` of them unanswered at a time, and never less
     /// than one. See [`Pipeline`].
     pub fn pipeline(&mut self, max_in_flight: usize) -> Pipeline<'_> {
+        let before = self.inbox.len();
         Pipeline {
             client: self,
             max: max_in_flight.max(1),
             open: HashMap::new(),
             in_flight: 0,
+            counted: HashMap::new(),
+            before,
         }
     }
 
@@ -1276,8 +1282,14 @@ impl Client {
     }
 
     /// Sends commands together, in one frame, and waits for the reply to
-    /// each: `Accepted`, `Rejected` or a refusal. The replies are returned in
-    /// the order of the commands, whatever order they came in.
+    /// each, unless it learns that the outcome of one cannot be known: it
+    /// then returns [`ClientError::OutcomeUnknown`] for that command at
+    /// once, and the replies to the others come through
+    /// [`recv`](Client::recv).
+    ///
+    /// Otherwise each reply is `Accepted`, `Rejected` or a refusal, and the
+    /// replies are returned in the order of the commands, whatever order
+    /// they came in.
     ///
     /// Replies to other requests and pushes that arrive in the meantime are
     /// kept for [`recv`](Client::recv). If the call fails while it waits, the
@@ -2507,10 +2519,11 @@ impl<'a> BatchCmd<'a> {
 /// made by [`Client::pipeline`].
 ///
 /// A request counts as in flight from when it is queued until its answer
-/// arrives: its final reply, or for a subscribe the first. When as many
-/// as allowed are in flight, [`send`](Pipeline::send) and
-/// [`send_batch`](Pipeline::send_batch) first wait for answers. What
-/// arrives while they wait is kept, in order, for
+/// arrives: its final reply, or for a subscribe the first. An answer that
+/// was read while a write failed, on a connection that is not made again,
+/// counts once it is received. When as many as allowed are in flight,
+/// [`send`](Pipeline::send) and [`send_batch`](Pipeline::send_batch) first
+/// wait for answers. What arrives while they wait is kept, in order, for
 /// [`recv`](Pipeline::recv), up to the client's limit on what may wait to
 /// be received: past that they fail with [`io::ErrorKind::WouldBlock`], as
 /// a call does, and go on once some replies have been received.
@@ -2554,6 +2567,15 @@ pub struct Pipeline<'a> {
     open: HashMap<RequestId, usize>,
     /// How many requests sent through the pipeline have not been answered.
     in_flight: usize,
+    /// The answers in the client's queue that were counted when they
+    /// arrived, while the pipeline waited for room, by id, each with how
+    /// many of them carry it. The rest are counted as they are received.
+    counted: HashMap<RequestId, usize>,
+    /// How many of the replies and pushes at the front of the client's
+    /// queue were there before the pipeline was made. They came before any
+    /// of its requests were sent, so they answer none of them, whatever
+    /// their ids.
+    before: usize,
 }
 
 impl Pipeline<'_> {
@@ -2598,9 +2620,16 @@ impl Pipeline<'_> {
     /// Returns the next reply or push, waiting for it if none has arrived,
     /// as [`Client::recv`] does.
     pub fn recv(&mut self) -> io::Result<Outbound> {
-        // An answer is counted when it arrives, and what waits in the queue
-        // has arrived already.
+        // An answer that waits in the queue is counted as it is taken from
+        // there, unless it was counted when it arrived or came before the
+        // pipeline. A write that fails on a connection that is not made
+        // again puts what it read there uncounted (DX11908).
         if let Some(outbound) = self.client.inbox.pop() {
+            if self.before > 0 {
+                self.before -= 1;
+            } else if answers(&outbound.reply) && !self.uncount(outbound.request) {
+                self.answered(outbound.request);
+            }
             return self.client.delivered(outbound);
         }
         // A request the client may not send again is answered too, by the
@@ -2630,6 +2659,7 @@ impl Pipeline<'_> {
             // with what came before it. There is room: a wait stops before
             // the queue is full.
             self.answered(outbound.request);
+            *self.counted.entry(outbound.request).or_insert(0) += 1;
             self.client.inbox.push(outbound);
         }
         Ok(())
@@ -2639,6 +2669,19 @@ impl Pipeline<'_> {
     fn opened(&mut self, request: RequestId) {
         *self.open.entry(request).or_insert(0) += 1;
         self.in_flight += 1;
+    }
+
+    /// Takes back one answer under `request` that was counted when it
+    /// arrived, and says whether there was one.
+    fn uncount(&mut self, request: RequestId) -> bool {
+        let Some(count) = self.counted.get_mut(&request) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.counted.remove(&request);
+        }
+        true
     }
 
     /// Counts the answer to a request, if one sent through the pipeline is

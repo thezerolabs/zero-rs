@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use zr_core::{Nanos, Refusal, RefusalCode};
 use zr_gateway::{
     Carrier, Charge, ConnEvent, Connection, Dispatch, Kind, Message, Outbound, Pace, Read, Reply,
@@ -81,6 +82,18 @@ struct Joinable {
     end: usize,
 }
 
+/// What the bytes a carrier has kept unread begin with, when it is held back
+/// by the requests in flight and takes only pings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Ahead {
+    /// A whole ping, of this many bytes.
+    Ping(usize),
+    /// This many bytes, of a ping or of a frame header, and not all of it.
+    Part(usize),
+    /// A frame that is not a ping, or not one that may be taken.
+    Other,
+}
+
 /// A subscription the carrier keeps count of.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Sub {
@@ -97,11 +110,13 @@ struct Sub {
 /// blob requests, and turns what the gateway delivers into frames. It does
 /// no I/O and reads no clock: the connection and the time are handed to it.
 ///
-/// What it holds is bounded. It reads no further than one frame ahead of
-/// what it has handed to the gateway, it stops reading while
-/// [`WireConfig::max_in_flight`] requests are unanswered or
-/// [`WireConfig::max_pending_output`] bytes are waiting to be sent, and it
-/// closes a connection whose client does not keep up with its subscriptions.
+/// What it holds is bounded. It reads no further than one frame, or one
+/// read of 16 KiB, ahead of what it has handed to the gateway. While
+/// [`WireConfig::max_in_flight`] requests are unanswered it takes no more of
+/// them and answers only the pings at the front of what it has not taken
+/// (DX11907). It stops reading while [`WireConfig::max_pending_output`]
+/// bytes are waiting to be sent, and it closes a connection whose client
+/// does not keep up with its subscriptions.
 /// What it holds when it returns, part of a frame that is arriving and
 /// output the client has not taken, is charged to the server's budget that
 /// [`Dispatch`] gives. When that has no room, the client is told
@@ -442,6 +457,13 @@ impl WireCarrier {
     /// the connection holds, read into `buf`, which is made if it is not
     /// there yet. Returns whether anything happened, in which case it is
     /// worth sending and trying again.
+    ///
+    /// Held back by the requests in flight alone, the carrier still answers
+    /// the pings at the front of what the client sent, so that a client
+    /// whose requests are all in flight hears from the server (DX11907). To
+    /// find them it reads ahead no further than one chunk of `READ_CHUNK`
+    /// bytes, which it keeps, and stops at the first frame that is not a
+    /// ping: a ping behind a request waits for it.
     fn take_input(
         &mut self,
         conn: &mut dyn Connection,
@@ -449,34 +471,53 @@ impl WireCarrier {
         now: Nanos,
         buf: &mut Option<[u8; READ_CHUNK]>,
     ) -> bool {
-        if self.peer_end || self.held() {
+        if self.peer_end {
             return false;
         }
+        let pings_only = self.held();
+        if pings_only && !self.takes_pings() {
+            return false;
+        }
+        // How much may be read: a chunk, less what is kept of a ping that
+        // has begun.
+        let mut room = READ_CHUNK;
         if self.kept_from < self.kept.len() {
-            let kept = std::mem::take(&mut self.kept);
-            let from = self.kept_from;
-            let used = self.ingest(&kept[from..], self.kept_early, conn, gateway, now);
-            if from + used < kept.len() && self.reading() {
-                self.kept = kept;
-                self.kept_from = from + used;
+            if pings_only {
+                match self.kept_ahead() {
+                    Ahead::Ping(len) => {
+                        self.take_kept_ping(len, gateway, now);
+                        return true;
+                    }
+                    Ahead::Other => return false,
+                    Ahead::Part(have) => room = READ_CHUNK - have,
+                }
             } else {
-                self.kept_from = 0;
+                let kept = std::mem::take(&mut self.kept);
+                let from = self.kept_from;
+                let used = self.ingest(&kept[from..], self.kept_early, conn, gateway, now);
+                if from + used < kept.len() && self.reading() {
+                    self.kept = kept;
+                    self.kept_from = from + used;
+                } else {
+                    self.kept_from = 0;
+                }
+                return true;
             }
-            return true;
         }
         if !self.readable {
             return false;
         }
         let buf = buf.get_or_insert_with(|| [0; READ_CHUNK]);
-        match conn.read(STREAM, buf) {
+        match conn.read(STREAM, &mut buf[..room]) {
             Ok(Read::Data(n)) if n > 0 => {
-                let n = n.min(buf.len());
+                let n = n.min(room);
                 let early = conn.in_early_data();
-                let used = self.ingest(&buf[..n], early, conn, gateway, now);
+                let used = match pings_only {
+                    true => 0,
+                    false => self.ingest(&buf[..n], early, conn, gateway, now),
+                };
                 if used < n && self.reading() {
-                    self.kept.extend_from_slice(&buf[used..n]);
-                    self.kept_from = 0;
-                    self.kept_early = early;
+                    self.keep(&buf[used..n], early);
                 }
                 true
             }
@@ -495,6 +536,64 @@ impl WireCarrier {
                 false
             }
         }
+    }
+
+    /// Whether the carrier, held back by the requests in flight, reads on to
+    /// answer pings: it does while the connection is open, the client takes
+    /// its output, and no frame has begun to arrive.
+    fn takes_pings(&self) -> bool {
+        self.phase == Phase::Open
+            && self.pending_output() < self.max_pending
+            && !self.decoder.is_mid_frame()
+    }
+
+    /// What the bytes kept unread begin with, for a carrier that takes only
+    /// pings.
+    fn kept_ahead(&self) -> Ahead {
+        let ahead = &self.kept[self.kept_from..];
+        let Some(&[a, b, c, d, kind]) = ahead.first_chunk::<{ frame::HEADER_LEN }>() else {
+            return Ahead::Part(ahead.len());
+        };
+        // The length field counts the type byte and the body.
+        let len = u32::from_le_bytes([a, b, c, d]) as usize;
+        if kind != frame::PING || len == 0 || len > 1 + frame::MAX_PING {
+            return Ahead::Other;
+        }
+        let whole = frame::HEADER_LEN - 1 + len;
+        match ahead.len() >= whole {
+            true => Ahead::Ping(whole),
+            false => Ahead::Part(ahead.len()),
+        }
+    }
+
+    /// Answers the ping of `len` bytes at the front of what is kept.
+    fn take_kept_ping(&mut self, len: usize, gateway: &mut dyn Dispatch, now: Nanos) {
+        let from = self.kept_from;
+        let ping = Frame {
+            kind: frame::PING,
+            body: Bytes::copy_from_slice(&self.kept[from + frame::HEADER_LEN..from + len]),
+        };
+        self.kept_from += len;
+        if self.kept_from == self.kept.len() {
+            self.kept.clear();
+            self.kept_from = 0;
+        }
+        self.on_frame(ping, self.kept_early, gateway, now);
+    }
+
+    /// Keeps bytes that were read and not taken, behind what is kept
+    /// already. `early` says whether they may be early data, and the bytes
+    /// kept are taken to be if any of them may be.
+    fn keep(&mut self, bytes: &[u8], early: bool) {
+        if self.kept_from < self.kept.len() {
+            self.kept.drain(..self.kept_from);
+            self.kept_early |= early;
+        } else {
+            self.kept.clear();
+            self.kept_early = early;
+        }
+        self.kept_from = 0;
+        self.kept.extend_from_slice(bytes);
     }
 
     /// Works through `data`, which was read while `early` said whether it
@@ -541,7 +640,7 @@ impl WireCarrier {
                                     len,
                                     max,
                                     head,
-                                } => self.on_oversize(kind, len, max, &head, now),
+                                } => self.on_oversize(kind, len, max, &head, gateway, now),
                             }
                         }
                         Ok(None) => self.note_arriving(offered - input.len(), now),
@@ -698,17 +797,15 @@ impl WireCarrier {
         match message {
             Ok(message) => self.take_message(message, early, shared, gateway),
             Err(request) => {
-                // As for any request: its id is noted, and one in use for a
-                // subscription is refused as such.
+                // As for any request, its id is noted. Under the id of a
+                // subscription it may be the unsubscribe, which the carrier
+                // cannot tell, and the refusal ends the subscription.
                 self.sent(request);
-                if self.refuse_id_in_use(request) {
-                    return;
-                }
                 let refusal = Refusal::new(
                     RefusalCode::BadMessage,
                     "the message is of a kind, or carries a flag, that this server does not know",
                 );
-                self.refuse(request, refusal);
+                self.refuse_ending(request, refusal, gateway);
             }
         }
     }
@@ -716,8 +813,17 @@ impl WireCarrier {
     /// Refuses a `MESSAGE` or a `STORE_BLOB` of `len` bytes, over its limit
     /// of `max`, that was discarded as it arrived. `head` is the start of
     /// its body. If its request id cannot be read from that, the connection
-    /// ends as it did before such frames were refused alone.
-    fn on_oversize(&mut self, kind: u8, len: usize, max: usize, head: &[u8], now: Nanos) {
+    /// ends as it did before such frames were refused alone. An unsubscribe
+    /// refused so ends its subscription.
+    fn on_oversize(
+        &mut self,
+        kind: u8,
+        len: usize,
+        max: usize,
+        head: &[u8],
+        gateway: &mut dyn Dispatch,
+        now: Nanos,
+    ) {
         self.idle_at = None;
         self.first_frame = false;
         let request = match kind {
@@ -735,11 +841,13 @@ impl WireCarrier {
             return;
         };
         self.sent(request);
-        if !unsubscribe && self.refuse_id_in_use(request) {
-            return;
-        }
         let detail = format!("the request is {len} bytes, over the limit of {max}");
-        self.refuse(request, Refusal::new(RefusalCode::TooLarge, detail));
+        let refusal = Refusal::new(RefusalCode::TooLarge, detail);
+        if unsubscribe {
+            self.refuse_ending(request, refusal, gateway);
+        } else if !self.refuse_id_in_use(request) {
+            self.refuse(request, refusal);
+        }
     }
 
     /// Hands one message to the gateway, with the shared credential of the
@@ -799,8 +907,25 @@ impl WireCarrier {
                     _ => {}
                 }
             }
+            Err(refusal) if kind == Kind::Unsubscribe => {
+                self.refuse_ending(request, refusal, gateway);
+            }
             Err(refusal) => self.refuse(request, refusal),
         }
+    }
+
+    /// Refuses a request, and ends the subscription under its id if the
+    /// carrier counts one. A client takes any refusal under the id of a
+    /// subscription to end it (WIRE.md section 7.3), and the carrier refuses
+    /// so here only what may be its unsubscribe: one the gateway refused at
+    /// once, one too large to take, and a message it cannot read. The
+    /// subscription ends here and in the gateway, which tells the backend,
+    /// so that the client and the server agree that it has ended (DX11906).
+    fn refuse_ending(&mut self, request: RequestId, refusal: Refusal, gateway: &mut dyn Dispatch) {
+        if self.subs.remove(&request).is_some() {
+            gateway.drop_subscription(request);
+        }
+        self.refuse(request, refusal);
     }
 
     /// Refuses a request sent under the id of a subscription the carrier
@@ -988,7 +1113,10 @@ impl WireCarrier {
         match self.phase {
             // The client left before it asked for anything.
             Phase::Preface => self.end(conn),
-            Phase::Open if self.decoder.is_mid_frame() => {
+            // What is kept unread then is part of a ping, or of a frame
+            // header, that a carrier held back by the requests in flight
+            // read to answer pings.
+            Phase::Open if self.decoder.is_mid_frame() || self.kept_from < self.kept.len() => {
                 self.begin_closing(
                     RefusalCode::BadMessage,
                     "the stream ended inside a frame",
@@ -1021,8 +1149,8 @@ impl WireCarrier {
         if self.in_flight > 0 || self.pending_output() > 0 {
             // The client is waiting for the server, not the other way
             // round, so this time is not held against it. It may also be
-            // the carrier that is not reading, with the client's frames,
-            // its pings among them, waiting unread.
+            // the carrier that takes no more requests, with the client's
+            // frames waiting unread behind the pings it has answered.
             self.idle_at = None;
         } else if self.peer_end {
             // The client has no more to ask and everything has been
