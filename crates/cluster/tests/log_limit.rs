@@ -164,6 +164,59 @@ fn a_group_that_releases_its_logs_behind_snapshots_runs_far_past_the_most_batche
     }
 }
 
+/// How many commands, each submitted once the one before is committed, a
+/// backup that comes back behind its peers' snapshots may take to catch
+/// up: the group's logs turn over four times meanwhile.
+const CATCH_UP_WITHIN: usize = 4 * MAX;
+
+#[test]
+fn a_backup_that_comes_back_behind_its_peers_snapshots_while_commands_keep_coming_catches_up_within_a_bound()
+ {
+    let mut g = Group::tuned(3, 93, small_log);
+    let mut newest = vec![0; 3];
+    assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
+    let mut committed = Vec::new();
+    for k in 0..2 * MAX {
+        committed.push(commit_one(&mut g, &mut newest, k));
+    }
+    // A backup goes away, and its peers release far past its log.
+    let b = (g.primary().unwrap() + 1) % 3;
+    g.crash(b);
+    for k in 2 * MAX..6 * MAX {
+        committed.push(commit_one(&mut g, &mut newest, k));
+    }
+    // It comes back while commands keep coming. Its peers hold the
+    // batches after the snapshot they send it only while their logs have
+    // room for them; past that they release them, and it takes a newer
+    // snapshot. It has caught up once it is a settled backup of the
+    // primary's view holding the command before the last.
+    g.start(b);
+    let mut caught_up = None;
+    for n in 0..CATCH_UP_WITHIN {
+        committed.push(commit_one(&mut g, &mut newest, 6 * MAX + n));
+        let before = committed[committed.len() - 2].0;
+        let p = g.primary().expect("a primary");
+        let (r, view) = (g.replica(b), g.replica(p).view());
+        if r.settled() && r.view() == view && r.head() >= before && r.faulty() == 0 {
+            caught_up = Some(n);
+            break;
+        }
+    }
+    assert!(
+        caught_up.is_some(),
+        "the backup did not catch up within {CATCH_UP_WITHIN} commands; it installed snapshots at {:?}",
+        g.nodes[b].installed
+    );
+    assert!(!g.nodes[b].installed.is_empty());
+    assert!(run_until(&mut g, &mut newest, 5_000, |g| g.settled()));
+    for (i, r) in g.up() {
+        for &(lsn, hash) in committed.iter().filter(|(lsn, _)| *lsn > r.base()) {
+            assert_eq!(r.hash_at(lsn), Some(hash), "replica {i} at {lsn:?}");
+        }
+        assert_eq!(r.counters().anomalies, 0);
+    }
+}
+
 #[test]
 fn a_group_whose_logs_are_not_released_refuses_commands_once_a_log_holds_the_most_batches_and_takes_them_again_once_released()
  {
