@@ -324,6 +324,9 @@ enum Io {
     Fill { seq: u64, from: u32 },
     /// A removal, then a sync of the directory.
     Unlink { seq: u64, spare: bool },
+    /// The removals of the files of segments `seqs`, then one sync of the
+    /// directory.
+    Remove { seqs: Vec<u64> },
     /// The file of segment `seq`, prepared: waited for if it is being
     /// made, asked for if it is not. A preparation that failed fails it.
     Prepare { seq: u64 },
@@ -463,6 +466,13 @@ impl Disk {
                     self.dir.remove(&name)
                 }
             }
+            Io::Remove { seqs } => {
+                for seq in seqs {
+                    self.files.remove(seq);
+                    self.dir.remove(&segment_file(*seq))?;
+                }
+                Ok(())
+            }
             Io::Prepare { seq } => {
                 self.poll_spare();
                 match self.spare {
@@ -507,7 +517,7 @@ impl Disk {
                 Err(e) if *spare && e.kind() == io::ErrorKind::NotFound => Ok(true),
                 Err(e) => Err(e),
             },
-            Io::Unlink { .. } => {
+            Io::Unlink { .. } | Io::Remove { .. } => {
                 self.dir.sync()?;
                 Ok(true)
             }
@@ -1517,10 +1527,11 @@ impl SegmentStore {
     }
 
     /// A release: the batches that start at `upto` or before it
-    /// are hidden, and the segments that hold nothing later are emptied
-    /// and removed, lowest first, each removal durable before the next, so
-    /// that whatever a crash leaves is a whole log that starts later, and
-    /// empty files before it that a start passes over. When no
+    /// are hidden, and the segments that hold nothing later are emptied,
+    /// lowest first, each with a sync of its own, and then all removed,
+    /// with one sync of the directory, so that whatever a crash leaves is
+    /// a whole log that starts later, and empty files before it that a
+    /// start passes over. When no
     /// batch above the position released is left, every segment goes and
     /// the next append starts the log anew, at any position. The file
     /// prepared ahead stays.
@@ -1560,26 +1571,25 @@ impl SegmentStore {
             gone -= 1;
         }
         let removed: Vec<Seg> = self.segs.drain(..gone).collect();
-        // Each is emptied before it goes, as a cut empties what it
+        // Each is emptied before any goes, as a cut empties what it
         // removes: a removal that a failed sync of the directory leaves in
         // doubt can come back at a crash after later syncs succeeded, and
-        // what comes back then holds nothing a start could take.
-        let ios = removed
+        // what comes back then holds nothing a start could take, before
+        // the first segment kept. So one sync of the directory after all
+        // the removals is enough.
+        let mut ios: Vec<Io> = removed
             .iter()
-            .flat_map(|seg| {
-                [
-                    Io::SetLen {
-                        seq: seg.seq,
-                        units: 0,
-                        spare: false,
-                    },
-                    Io::Unlink {
-                        seq: seg.seq,
-                        spare: false,
-                    },
-                ]
+            .map(|seg| Io::SetLen {
+                seq: seg.seq,
+                units: 0,
+                spare: false,
             })
             .collect();
+        if !removed.is_empty() {
+            ios.push(Io::Remove {
+                seqs: removed.iter().map(|seg| seg.seq).collect(),
+            });
+        }
         let leftovers = removed.iter().map(|seg| seg.batches.len() as u64).sum();
         if all {
             (self.last, self.hash, self.open, self.tail) = (None, None, false, None);
