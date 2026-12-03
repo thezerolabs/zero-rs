@@ -13,8 +13,9 @@ use zr_wal::batch::BATCH_HEADER;
 /// The view's directory on the simulated disk, and its journal's.
 const DIR: &str = "view";
 const JOURNAL: &str = "view/journal";
-/// The name of the journal's first segment.
+/// The names of the journal's first two segments.
 const SEGMENT_1: &str = "00000000000000000001.jseg";
+const SEGMENT_2: &str = "00000000000000000002.jseg";
 /// The name of the mark of damage in the view's directory.
 const MARK: &str = "DAMAGE";
 const UNIT: u64 = 4096;
@@ -217,6 +218,180 @@ fn a_commit_that_filled_its_segment_unsynced_is_durable_before_the_next_goes_to_
         assert_eq!(store.damage(), None, "{what}");
         assert_eq!(disk.take_rewrites(), [], "{what}");
     }
+}
+
+/// Settings under which the table is handed to the store behind at every
+/// commit, which holds it by the time the commit returns, with the journal
+/// in segments of 19 units as under [`journal_only`].
+fn handing_on() -> DiskViewConfig {
+    DiskViewConfig {
+        table_bytes: 1 << 10,
+        scan_page_bytes: 256,
+        ..journal_only()
+    }
+}
+
+/// How a commit that does not come back ends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Death {
+    /// The process dies between the commit's write and its sync.
+    BeforeTheSync,
+    /// The commit's sync fails.
+    FailedSync,
+    /// The commit's write fails part of the way through.
+    FailedWrite,
+}
+
+#[test]
+fn an_open_that_lets_go_of_a_segment_can_crash_at_any_step_and_the_view_is_not_damaged() {
+    // Nine commits of one unit each fill a segment of 19 units, and the
+    // store behind holds each of them when it returns.
+    const FILLS: u64 = 9;
+    let config = handing_on();
+    let after_header = |disk: &SimDisk| {
+        let second = disk.read_file(JOURNAL, SEGMENT_2).expect("segment 2");
+        second[UNIT as usize..].iter().any(|byte| *byte != 0)
+    };
+    // The steps the open and the nine commits take, from a disk of its
+    // own. The tenth commit is one write and one sync, in the second
+    // segment, which was made ahead.
+    let before = {
+        let disk = SimDisk::new(7, SimClock::new(0));
+        let back = MemBackDisk::new();
+        let steps = IoSteps::new();
+        let mut store =
+            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+        for n in 1..=FILLS {
+            store.commit(&entry(n), Lsn(n)).expect("commit");
+        }
+        assert_eq!(back.position(), Lsn(FILLS));
+        assert!(!after_header(&disk));
+        let before = steps.count();
+        store
+            .commit(&entry(FILLS + 1), Lsn(FILLS + 1))
+            .expect("commit");
+        assert_eq!(
+            steps.trace()[before as usize..before as usize + 2],
+            [StepKind::Write, StepKind::FileSync],
+            "the tenth commit is one write and one sync"
+        );
+        assert!(after_header(&disk));
+        before
+    };
+    // Nine commits, and a tenth that goes on to the second segment and
+    // does not come back. The process dies and the machine stays up: what
+    // the commit left of its record is in the cache, and the store behind
+    // holds every commit before it.
+    let build = |seed: u64, faults: &Faults, death: Death| {
+        let disk = SimDisk::new(seed, SimClock::new(0));
+        disk.set_faults(faults.clone());
+        disk.record_rewrites();
+        let back = MemBackDisk::new();
+        let hook = disk.clone();
+        let steps = match death {
+            Death::BeforeTheSync => IoSteps::crash_at(before + 2, move || hook.crash_process()),
+            Death::FailedSync => IoSteps::call_at(before + 2, move || hook.fail_next_syncs(1)),
+            Death::FailedWrite => IoSteps::call_at(before + 1, move || hook.fail_next_writes(1)),
+        };
+        let mut store =
+            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back).expect("open");
+        for n in 1..=FILLS {
+            store.commit(&entry(n), Lsn(n)).expect("commit");
+        }
+        assert!(store.commit(&entry(FILLS + 1), Lsn(FILLS + 1)).is_err());
+        assert_eq!(back.position(), Lsn(FILLS));
+        if death != Death::BeforeTheSync {
+            disk.crash_process();
+        }
+        drop(store);
+        (disk, back)
+    };
+    let mut parts = 0;
+    for (kind, (name, faults)) in crashes().into_iter().enumerate() {
+        for death in [Death::BeforeTheSync, Death::FailedSync, Death::FailedWrite] {
+            for seed in 0..3u64 {
+                let seed = 500 + kind as u64 * 100 + death as u64 * 10 + seed;
+                // The open that follows, from a disk of its own.
+                let total = {
+                    let what = format!("crashes {name}, seed {seed}, {death:?}");
+                    let (disk, back) = build(seed, &faults, death);
+                    let left = after_header(&disk);
+                    let steps = IoSteps::new();
+                    let store =
+                        DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back)
+                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(store.damage(), None, "{what}");
+                    let shown = store.checkpoint().0;
+                    if death == Death::FailedWrite {
+                        assert!(shown == FILLS || shown == FILLS + 1, "{what}: {shown}");
+                        parts += u32::from(left && shown == FILLS);
+                    } else {
+                        // The record is whole in the cache.
+                        assert_eq!(shown, FILLS + 1, "{what}");
+                    }
+                    // The store behind holds all that the first segment
+                    // holds: it goes, once the second holds anything.
+                    let files = disk.dir(JOURNAL).list().expect("list");
+                    assert_eq!(
+                        files.iter().any(|file| file.as_str() == SEGMENT_1),
+                        !left,
+                        "{what}: the journal holds {files:?}"
+                    );
+                    steps.count()
+                };
+                // A crash of the machine at each step of that open, and
+                // one after it.
+                for step in 1..=total + 1 {
+                    let what = format!(
+                        "crashes {name}, seed {seed}, {death:?}, a crash at step {step} of \
+                         {total} of the open"
+                    );
+                    let (disk, back) = build(seed, &faults, death);
+                    let shown = if step <= total {
+                        let crash = disk.clone();
+                        let steps = IoSteps::crash_at(step, move || crash.crash());
+                        let opened =
+                            DiskViewStore::open(steps.wrap(disk.dir(DIR)), config.clone(), &back);
+                        assert!(steps.crashed(), "{what}");
+                        opened.ok().map(|store| store.checkpoint())
+                    } else {
+                        let shown = open(&disk, &back, &config).checkpoint();
+                        disk.crash();
+                        Some(shown)
+                    };
+
+                    let mut store = open(&disk, &back, &config);
+                    assert_eq!(store.damage(), None, "{what}");
+                    // The tenth commit is there whole, or not at all.
+                    let last = store.checkpoint().0;
+                    assert!(last == FILLS || last == FILLS + 1, "{what}: {last}");
+                    holds_through(&store, last, &what);
+                    let tenth = store.get(&key(FILLS + 1));
+                    let tenth = tenth.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(tenth.is_some(), last == FILLS + 1, "{what}");
+                    if let Some(shown) = shown {
+                        assert!(
+                            Lsn(last) >= shown,
+                            "{what}: an open showed position {shown} and the view is now at {last}"
+                        );
+                    }
+
+                    // The store goes on, and what it acknowledges stays.
+                    store
+                        .commit(&entry(last + 1), Lsn(last + 1))
+                        .unwrap_or_else(|e| panic!("{what}: the commit after the crash: {e}"));
+                    drop(store);
+                    disk.crash();
+                    let store = open(&disk, &back, &config);
+                    assert_eq!(store.damage(), None, "{what}");
+                    assert_eq!(store.checkpoint(), Lsn(last + 1), "{what}");
+                    holds_through(&store, last + 1, &what);
+                    assert_eq!(disk.take_rewrites(), [], "{what}");
+                }
+            }
+        }
+    }
+    assert!(parts > 0, "no failed write left a part of its record");
 }
 
 #[test]
