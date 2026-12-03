@@ -758,14 +758,12 @@ fn a_step_lets_go_of_a_segment_only_once_the_one_that_stays_holds_something_dura
         table_bytes: 44 << 10,
         ..journal_only()
     };
-    // A crash takes everything that was not synced.
-    let (name, losing) = crashes().swap_remove(0);
-    assert_eq!(name, "losing");
+    // Each of the ways a crash of the runs treats what was not synced.
     let mut alone = 0;
-    for seed in 0..32u64 {
-        let what = format!("seed {seed}");
-        let disk = SimDisk::new(900 + seed, SimClock::new(0));
-        disk.set_faults(losing.clone());
+    for (pick, seed) in (0..6).flat_map(|pick| (0..32u64).map(move |seed| (pick, seed))) {
+        let what = format!("crashes of mix {pick}, seed {seed}");
+        let disk = SimDisk::new(900 + pick * 100 + seed, SimClock::new(0));
+        disk.set_faults(faults_of(pick));
         // A write that fails leaves whole units.
         disk.set_direct_align(UNIT as usize);
         disk.record_rewrites();
