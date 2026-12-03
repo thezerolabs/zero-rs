@@ -458,7 +458,7 @@ impl<A: App> EdgePort<A> {
             shared
                 .blobs
                 .as_ref()
-                .map(|blobs| (shared.cfg.blob_queue, blobs.may_wait())),
+                .map(|blobs| (shared.cfg.blob_queue, blobs.may_wait_tenants())),
         );
         (
             EdgePort {
@@ -551,8 +551,9 @@ impl<A: App> EdgePort<A> {
     /// requests that name none counted as one: because the tenant had its
     /// whole part of the port's share of a partition's queue in use
     /// ([`RuntimeConfig::tenant_share`](crate::RuntimeConfig::tenant_share)),
-    /// or of its share of the blob queue, or had as many requests waiting
-    /// as
+    /// or of its share of the blob queue, or its whole part of the bytes
+    /// that may wait in the blob queue, over every port, or had as many
+    /// requests waiting as
     /// [`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight)
     /// lets one port hold for one tenant.
     pub fn tenant_refused(&self) -> u64 {
@@ -1114,9 +1115,7 @@ impl<A: App> EdgePort<A> {
             conn,
             request,
         };
-        let queued = self.shared.blob(BlobJob::Store { to, tenant, data });
-        self.blob_queued(place, queued.is_ok());
-        queued.map_err(|(_, refusal)| refusal)?;
+        self.queue_blob(BlobJob::Store { to, tenant, data }, place)?;
         self.blob_sent((conn, request), counted);
         Ok(())
     }
@@ -1148,11 +1147,24 @@ impl<A: App> EdgePort<A> {
             conn,
             request,
         };
-        let queued = self.shared.blob(BlobJob::Load { to, tenant, blob });
-        self.blob_queued(place, queued.is_ok());
-        queued.map_err(|(_, refusal)| refusal)?;
+        self.queue_blob(BlobJob::Load { to, tenant, blob }, place)?;
         self.blob_sent((conn, request), counted);
         Ok(())
+    }
+
+    /// Queues `job`, let in by the port's places as `place` says, if the
+    /// blob queue takes it: refused past the bytes that may wait, or past
+    /// its tenant's part of them over every port, which counts as a refusal
+    /// at a tenant's part.
+    fn queue_blob(&mut self, job: BlobJob, place: Option<BlobPlace>) -> Result<(), Refusal> {
+        let queued = self.shared.port_blob(job, self.places.carries_tenants);
+        self.blob_queued(place, queued.is_ok());
+        queued.map_err(|(_, refusal, at_part)| {
+            if at_part {
+                self.places.tenant_refused += 1;
+            }
+            refusal
+        })
     }
 
     /// Refuses a blob of `len` bytes, to store or to load, that is larger

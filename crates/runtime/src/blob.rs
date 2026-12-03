@@ -8,6 +8,18 @@
 //! worker. A blob past either bound is refused at once as overloaded. A
 //! blob counts until a worker takes it (DX11657).
 //!
+//! The bytes of the edge ports' blobs that wait are also counted by tenant,
+//! over every port, the blobs that name no tenant under one more tenant of
+//! their own. Once a port has sent, or tried to send, a blob job of a
+//! tenant's, or from a port that carries tenants, a port's blob is held by
+//! the rule that holds a tenant in a partition's queue: its tenant may hold
+//! at most half of what the others leave of the bytes that may wait, so that
+//! one tenant, through one port or many, cannot keep another's blobs out.
+//! From then on at least two blobs of the largest size may wait, whatever
+//! the number of workers, so that a tenant can still have one wait. Until
+//! then, with no tenant in sight, a port's blobs are held by the bound alone,
+//! as the embedding program's always are.
+//!
 //! When uploads are staged, an upload is stored with an expiry, and the
 //! first worker also sweeps: every `sweep_every` it removes the staged
 //! blobs that expired before the pin followers' horizon, a bounded number
@@ -19,6 +31,7 @@
 //! workers go on with theirs. Once none is left, the workers refuse every
 //! job, so that no caller waits (DX11214).
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -77,6 +90,13 @@ impl BlobJob {
             BlobJob::Load { blob, .. } => blob.len,
         }
     }
+
+    /// The tenant it is for.
+    pub(crate) fn tenant(&self) -> &Bytes {
+        match self {
+            BlobJob::Store { tenant, .. } | BlobJob::Load { tenant, .. } => tenant,
+        }
+    }
 }
 
 /// The refusal of a blob larger than [`RuntimeConfig::max_blob`]: it is
@@ -113,12 +133,37 @@ pub(crate) struct BlobShared {
     /// The bytes of the blobs that wait in the queue to be stored. A blob
     /// counts from before it is queued until a worker takes it.
     waiting: AtomicU64,
-    /// The most bytes that may wait so: one blob of the largest size for
-    /// each worker (DX11657).
+    /// The most bytes that may wait so while the ports carry no tenant: one
+    /// blob of the largest size for each worker (DX11657).
     may_wait: u64,
+    /// The most once they do: one blob of the largest size for each worker,
+    /// and for at least two.
+    may_wait_tenants: u64,
+    /// Whether an edge port has sent, or tried to send, a blob job of a
+    /// tenant's or from a port that carries tenants. It is never unset.
+    carries_tenants: AtomicBool,
+    /// The bytes of the edge ports' blobs that wait, by tenant, those that
+    /// name none under the empty name. A tenant with none is taken off.
+    by_tenant: Mutex<HashMap<Bytes, u64>>,
     /// What the scrub of the store has done and found. The first worker
     /// writes it.
     pub(crate) scrub: ScrubCounts,
+}
+
+/// Why a blob job of an edge port's was not let into the queue.
+pub(crate) enum PastBytes {
+    /// The bytes that may wait.
+    Bound,
+    /// Its tenant's part of them, over every port.
+    Tenant,
+}
+
+/// Whether a blob of `bytes` passes a tenant's part of the bytes that may
+/// wait, `bound`, with `mine` of them its tenant's and `total` waiting in
+/// all: it does if the tenant would then hold more than half of what the
+/// others leave, 2 (mine + bytes) > bound - (total - mine).
+fn past_part(total: u64, mine: u64, bytes: u64, bound: u64) -> bool {
+    u128::from(mine) + u128::from(total) + 2 * u128::from(bytes) > u128::from(bound)
 }
 
 impl BlobShared {
@@ -138,40 +183,114 @@ impl BlobShared {
             waiting: AtomicU64::new(0),
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
             scrub: ScrubCounts::default(),
+            may_wait_tenants: max_blob.saturating_mul(workers.max(2) as u64),
+            carries_tenants: AtomicBool::new(false),
+            by_tenant: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The most bytes of blobs that may wait in the queue.
-    pub(crate) fn may_wait(&self) -> u64 {
-        self.may_wait
+    /// The most bytes of blobs that may wait in the queue once the ports
+    /// carry tenants, which a port's share of them is worked out from.
+    pub(crate) fn may_wait_tenants(&self) -> u64 {
+        self.may_wait_tenants
     }
 
-    /// Counts `bytes` as waiting in the queue, for a blob about to be
-    /// queued. Returns `false`, and counts nothing, if more bytes would
-    /// wait than may.
+    /// The most bytes of blobs that may wait in the queue now.
+    fn bound(&self) -> u64 {
+        if self.carries_tenants.load(Ordering::SeqCst) {
+            self.may_wait_tenants
+        } else {
+            self.may_wait
+        }
+    }
+
+    /// Counts `bytes` as waiting in the queue, for a blob of the embedding
+    /// program's about to be queued. Returns `false`, and counts nothing, if
+    /// more bytes would wait than may.
     pub(crate) fn admit(&self, bytes: u64) -> bool {
-        let within = |waiting: u64| {
-            waiting
-                .checked_add(bytes)
-                .filter(|total| *total <= self.may_wait)
-        };
+        self.admit_within(bytes, self.bound())
+    }
+
+    /// The same, with `bound` the most that may wait.
+    fn admit_within(&self, bytes: u64, bound: u64) -> bool {
+        let within = |waiting: u64| waiting.checked_add(bytes).filter(|total| *total <= bound);
         self.waiting
             .try_update(Ordering::SeqCst, Ordering::SeqCst, within)
             .is_ok()
     }
 
-    /// Takes `bytes` off the count of what waits: a worker has taken the
-    /// blob, or it was not queued after all.
-    pub(crate) fn release(&self, bytes: u64) {
+    /// Counts `bytes` as waiting in the queue, and as `tenant`'s, for a
+    /// blob of an edge port's about to be queued, `tenants` if the port
+    /// carries tenants; or says why it may not wait, counting nothing. Once
+    /// a port has carried a tenant, or this job names one, a blob that
+    /// would take its tenant past its part of the bytes that may wait is
+    /// refused ([`past_part`]).
+    pub(crate) fn admit_from_port(
+        &self,
+        tenant: &Bytes,
+        bytes: u64,
+        tenants: bool,
+    ) -> Result<(), PastBytes> {
+        let mut by_tenant = self.by_tenant.lock().unwrap_or_else(|e| e.into_inner());
+        if tenants || !tenant.is_empty() {
+            self.carries_tenants.store(true, Ordering::SeqCst);
+        }
+        let carries = self.carries_tenants.load(Ordering::SeqCst);
+        let bound = self.bound();
+        if carries && bytes > 0 {
+            let total = self.waiting.load(Ordering::SeqCst);
+            let mine = by_tenant.get(tenant).copied().unwrap_or(0);
+            if u128::from(total) + u128::from(bytes) > u128::from(bound) {
+                return Err(PastBytes::Bound);
+            }
+            if past_part(total, mine, bytes, bound) {
+                return Err(PastBytes::Tenant);
+            }
+        }
+        if !self.admit_within(bytes, bound) {
+            return Err(PastBytes::Bound);
+        }
+        if bytes > 0 {
+            *by_tenant.entry(tenant.clone()).or_insert(0) += bytes;
+        }
+        Ok(())
+    }
+
+    /// A job has left the queue, or was not queued after all: what it
+    /// counted for no longer waits, nor counts as its tenant's.
+    pub(crate) fn taken(&self, job: &BlobJob) {
+        let bytes = job.waits();
+        let BlobJob::Store {
+            to: StoreTo::Edge { .. },
+            tenant,
+            ..
+        } = job
+        else {
+            self.release(bytes);
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+        // Under the lock that a port's admission reads both counts under,
+        // so that it sees them alike.
+        let mut by_tenant = self.by_tenant.lock().unwrap_or_else(|e| e.into_inner());
+        self.release(bytes);
+        let left = by_tenant.get_mut(tenant).map(|mine| {
+            *mine = mine.saturating_sub(bytes);
+            *mine
+        });
+        if left == Some(0) {
+            by_tenant.remove(tenant);
+        }
+    }
+
+    /// Takes `bytes` off the count of what waits.
+    fn release(&self, bytes: u64) {
         let less = |waiting: u64| Some(waiting.saturating_sub(bytes));
         let _ = self
             .waiting
             .try_update(Ordering::SeqCst, Ordering::SeqCst, less);
-    }
-
-    /// A job has left the queue: what it counted for no longer waits.
-    fn taken(&self, job: &BlobJob) {
-        self.release(job.waits());
     }
 
     /// The workers whose store panicked, each with what the panic said, for
