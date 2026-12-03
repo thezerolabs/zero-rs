@@ -604,14 +604,6 @@ impl Hold {
 
     /// Enters a call: one more in flight, unless the mark is set.
     fn enter(&self) -> Entry {
-        let before = self.word.fetch_add(CALL, Ordering::Acquire);
-        if before & MARK != 0 {
-            self.exit();
-            return Entry::Revoked;
-        }
-        if before & MARK == 0 {
-            return Entry::In;
-        }
         let mut word = self.word.load(Ordering::Relaxed);
         loop {
             if word & MARK != 0 {
@@ -660,9 +652,6 @@ impl Hold {
                 Err(now) => word = now,
             }
         }
-        while calls(self.word.load(Ordering::Acquire)) != 0 {
-            std::hint::spin_loop();
-        }
         if calls(word) == 0 {
             self.hand_back();
         }
@@ -673,7 +662,9 @@ impl Hold {
     /// let go, so the version's memory goes back to the store unless the
     /// store or another hold still keeps it.
     fn hand_back(&self) {
+        let version = self.write_version(None);
         self.handed.fetch_add(1, Ordering::Relaxed);
+        drop(version);
         let before = self.word.fetch_or(GONE, Ordering::AcqRel);
         if views(before) == 0 {
             self.free();
@@ -899,7 +890,7 @@ impl Readers {
     /// revoked.
     pub fn housekeep(&self, now: Nanos) -> usize {
         let s = &*self.shared;
-        if false
+        if !s.dirty.load(Ordering::Relaxed)
             && now
                 < s.last_scan
                     .load(Ordering::Relaxed)
@@ -1077,7 +1068,11 @@ impl Reader {
                 let view = view_of(hold);
                 // The slot may have been freed and kept since `current` was
                 // read; the view added keeps it, so this is checked once.
-                return Ok(view);
+                if hold.generation.load(Ordering::Relaxed) == newest
+                    && hold.kind.load(Ordering::Relaxed) == kind as u8
+                {
+                    return Ok(view);
+                }
             }
         }
         self.make(kind)
