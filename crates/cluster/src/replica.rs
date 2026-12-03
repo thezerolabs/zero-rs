@@ -736,7 +736,8 @@ impl Replica {
     /// log that does not reach the commit point its superblock records with
     /// the chain hash recorded there. It may have acknowledged what it lost,
     /// and cannot vouch for its log. A group of one has no peer to
-    /// recover from, and does not start then.
+    /// recover from, and does not start then. Nor does a replica whose store
+    /// cannot repair a log in the middle ([`Boot::repairs`]).
     pub fn new(
         config: Config,
         boot: Boot,
@@ -744,6 +745,13 @@ impl Replica {
         out: &mut Vec<Output>,
     ) -> Result<Replica, BootError> {
         config.check().map_err(BootError)?;
+        // A replica that lost its log, or whose log shows a write lost or
+        // put in another place, repairs it in the middle; a store that
+        // cannot would stop at the first such step, or keep a log no peer's
+        // shows. So it does not start at all.
+        if !boot.repairs {
+            return Err(BootError("the store cannot repair a log in the middle"));
+        }
         let n = config.replicas as usize;
         // Beside a superblock it cannot trust, a log whose release a crash
         // cut short starts where what it kept of its files follows on; one
