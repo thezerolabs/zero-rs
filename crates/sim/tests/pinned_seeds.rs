@@ -1,0 +1,116 @@
+//! Seeds that once broke a rule, each kept with the world it broke it in.
+//!
+//! A sweep of many seeds finds a run that breaks a rule, and the run is
+//! kept here from then on. The world of a seed is built here in full and
+//! no variable of the environment changes it, so a seed stays the run it
+//! was whatever the faults of the sweeps become.
+
+use zero_rs_sim::{ClusterConfig, ClusterPlan, NetFaults, run_cluster};
+use zr_io::Faults;
+
+/// The steps of each seed.
+const STEPS: u64 = 3000;
+
+/// Whether the group of a seed keeps its logs whole: every other dozen of
+/// seeds saves no snapshot, so no log is released.
+fn keeps_its_logs(seed: u64) -> bool {
+    (seed / 12).is_multiple_of(2)
+}
+
+/// A group of three. On every disk a crash can leave torn sectors as
+/// noise, lose a new directory or keep the cache, and by the seed it
+/// keeps, loses or tears what was not synced. One seed in four has a
+/// network that loses, repeats and holds back messages.
+fn group_of_three(seed: u64) -> ClusterConfig {
+    let mut cfg = ClusterConfig::new(seed, 3);
+    if keeps_its_logs(seed) {
+        cfg.snapshot_every = u64::MAX;
+    }
+    let crash = match seed % 3 {
+        // Every write that was not synced is lost.
+        0 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (0, 1),
+            ..Faults::default()
+        },
+        // Every one is torn.
+        1 => Faults {
+            crash_keep: (0, 1),
+            crash_tear: (1, 1),
+            ..Faults::default()
+        },
+        _ => Faults::default(),
+    };
+    cfg.disk = Faults {
+        crash_scramble: (1, 2),
+        crash_tear_block: (0, 1),
+        crash_lose_dir: (1, 2),
+        crash_keep_cache: (1, 4),
+        ..crash
+    };
+    if (seed / 3).is_multiple_of(4) {
+        cfg.net = NetFaults {
+            drop: (1, 8),
+            duplicate: (1, 20),
+            hold: (1, 5),
+            ..NetFaults::default()
+        };
+    }
+    cfg
+}
+
+/// The disks of the replicas that may be damaged, at most f of them, on
+/// top of the group's: writes torn by blocks of 4 KiB, bits that rot where
+/// the logs are kept whole, and calls the disk refuses: resizes, creations,
+/// renamings, removals and reads, and a disk that fills up. A replica whose
+/// disk refuses a call stops and starts again.
+fn refusing_calls(seed: u64, base: Faults) -> Faults {
+    Faults {
+        crash_tear_block: (1, 4),
+        set_len_fail: (1, 20),
+        rot: if keeps_its_logs(seed) {
+            (1, 2000)
+        } else {
+            (0, 1)
+        },
+        lost_write: (0, 1),
+        misdirected_write: (0, 1),
+        create_fail: (1, 200),
+        rename_fail: (1, 100),
+        remove_fail: (1, 200),
+        read_fail: (1, 400),
+        full: (1, 2000),
+        dir_sync_fail: (0, 1),
+        ..base
+    }
+}
+
+/// Runs the group of three of `seed`, whose damaged disks refuse calls,
+/// through crashes, partitions, stalls and damage, and holds it to every
+/// rule.
+#[track_caller]
+fn a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(seed: u64) {
+    let cfg = group_of_three(seed);
+    let plan = ClusterPlan {
+        steps: STEPS,
+        damage_snapshot: (0, 1),
+        damaged_disk: Some(refusing_calls(seed, cfg.disk.clone())),
+        ..ClusterPlan::default()
+    };
+    if let Err(failure) = run_cluster(cfg, &plan) {
+        panic!("{failure}");
+    }
+}
+
+/// The run that found a committed position lost. A replica acknowledged a
+/// batch that was then committed, and a crash and flipped bytes left it
+/// the last batch of that replica's log, with neither its header nor its
+/// chain hash readable. A view change starts in which the replica follows
+/// the log that was chosen, and another starts before the batch is whole
+/// again. The replica must not offer a log without the batch then: a new
+/// primary that chose such a log would commit the position a second time,
+/// with another batch.
+#[test]
+fn a_committed_batch_one_replica_can_no_longer_read_is_still_in_the_log_after_two_view_changes() {
+    a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_065_078);
+}
