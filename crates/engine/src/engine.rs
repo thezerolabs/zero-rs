@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use zr_core::record::{RecordWriter, put_group_record, put_var};
+use zr_core::record::{GROUP_RECORD_MAX, RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
     Records, Refusal, RefusalCode, Timestamp,
@@ -117,6 +117,17 @@ pub struct EngineConfig {
     /// tenant and principal a token of `zr-auth` carries, 255 bytes each,
     /// after the tenant's length in two bytes.
     pub idem_scope_bytes: usize,
+    /// Whether the log is a replication group's, into which the engine
+    /// writes the changes of the group's members ([`Engine::change`]). On,
+    /// the engine refuses at open a log that takes fewer bytes in one
+    /// append than the longest group record with its frame,
+    /// [`GROUP_RECORD_MAX`](zr_core::record::GROUP_RECORD_MAX) + 4 = 6,052
+    /// (a replica's `max_batch_bytes`, which counts the batch's header of
+    /// 48 bytes besides, at least 6,100), so that every change can be
+    /// written. Off, the default, a change is written if it fits and
+    /// refused `TooLarge` if not. Every log, either way, must take a
+    /// timer's record with no facts and no key, 28 bytes with its frame.
+    pub group_log: bool,
 }
 
 impl Default for EngineConfig {
@@ -138,6 +149,7 @@ impl Default for EngineConfig {
             retry_after_ms: 1,
             idem_scope: true,
             idem_scope_bytes: 512,
+            group_log: false,
         }
     }
 }
@@ -419,7 +431,9 @@ pub struct EngineStats {
     pub lagged: u64,
     /// Timers fired.
     pub timers_fired: u64,
-    /// Timers whose command was dropped because its record could never fit.
+    /// Timers recorded as fired with nothing else, because the record of
+    /// their command is longer than the log takes in one append. Each is
+    /// counted once, when that record is written.
     pub timers_dropped: u64,
     /// Appends held back for more commands before they began, as a log
     /// whose appends wait for a shared full flush asks (D419).
@@ -450,6 +464,33 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
         text.clone()
     } else {
         "no message".to_string()
+    }
+}
+
+/// Why a log that takes `hard` bytes in one append is too small for the
+/// engine, if it is. Every log must take a timer's record with no facts and
+/// no key, the least a due timer can be written as, so that every timer is
+/// written once it leads a batch. A replication group's log must take the
+/// longest group record too, so that every change of the group's members
+/// can be written. Each is counted with its frame of four bytes, as
+/// [`Records::framed_len`](zr_core::Records::framed_len) counts it.
+fn floor(hard: usize, group_log: bool) -> Option<String> {
+    let mut bare = Vec::new();
+    RecordWriter::begin(&mut bare, Timestamp(0), None, Some(0), b"", b"").finish();
+    let timer = bare.len() + 4;
+    let group = GROUP_RECORD_MAX + 4;
+    if hard < timer {
+        Some(format!(
+            "the log takes at most {hard} bytes in one append, and a timer's record with no \
+             facts and no key takes {timer} with its frame"
+        ))
+    } else if group_log && hard < group {
+        Some(format!(
+            "the log takes at most {hard} bytes in one append, and the longest group record \
+             takes {group} with its frame"
+        ))
+    } else {
+        None
     }
 }
 
@@ -581,7 +622,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     ///
     /// Fails if the snapshot is ahead of the log, if the log no longer holds
     /// the records after the snapshot, or if a record cannot be read. None of
-    /// these is repaired by guessing.
+    /// these is repaired by guessing. Fails too, with
+    /// [`LogError::Io`] of the kind `InvalidInput` and the reason, if the log
+    /// takes fewer bytes in one append than the engine needs: a timer's
+    /// record with no facts and no key, 28 bytes with its frame, and, on a
+    /// replication group's log ([`EngineConfig::group_log`]), the longest
+    /// group record, 6,052.
     pub fn open(
         app: Arc<A>,
         hooks: H,
@@ -607,8 +653,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// example by duplicating the copy a follower keeps: replays the log from
     /// the position after the core's to the log's end.
     ///
-    /// Fails as [`Engine::open`] does when the core is ahead of the log or
-    /// the log no longer reaches back to it.
+    /// Fails as [`Engine::open`] does when the core is ahead of the log, the
+    /// log no longer reaches back to it, or the log takes fewer bytes in one
+    /// append than the engine needs.
     pub fn from_core(
         mut core: Core<A>,
         hooks: H,
@@ -621,6 +668,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 core.partition(),
                 cfg.partition
             )));
+        }
+        let hard = log.max_batch().min(FORMAT_LIMIT);
+        if let Some(refusal) = floor(hard, cfg.group_log) {
+            return Err(EngineError::Log(LogError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
+            ))));
         }
         let last = log.last();
         if core.applied > last {
@@ -655,7 +709,6 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             });
         }
 
-        let hard = log.max_batch().min(FORMAT_LIMIT);
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
@@ -1448,6 +1501,14 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// To the partition the record is one with no key, no reply and no
     /// facts: it takes its position and its time, and changes nothing else.
     ///
+    /// A timer that fires while the change is pending has its record after
+    /// the group record. The timers due when the change comes are fired here,
+    /// first into the batch begun after the group record, ahead of whatever
+    /// is decided after the change; those that fall due later go into that
+    /// batch too, or lead the one after it. If the application panics while
+    /// one fires, the engine is poisoned ([`Engine::is_poisoned`]), as in
+    /// [`Engine::tick`].
+    ///
     /// Refused, with nothing changed: when the engine has stopped; while an
     /// earlier change is not durable; when the log has no position left;
     /// when `body` is not the body of a group record, which has from 1 to
@@ -1509,6 +1570,12 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             record,
             at,
         });
+        // The timers due now lead the batch begun after the group record,
+        // ahead of anything decided from here on.
+        let poisoned = self.inside;
+        self.inside = true;
+        self.fire_timers(self.cfg.timer_burst);
+        self.inside = poisoned;
         Ok(at)
     }
 
@@ -1516,7 +1583,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Moves things along: collects the append in flight, fires due timers,
     /// and starts the next append unless the batch is held back for more
-    /// commands. Returns whether anything happened.
+    /// commands, then fires the due timers that found no room into the new
+    /// batch, ahead of anything else. Returns whether anything happened.
     ///
     /// Never blocks. Call it after offering messages, and keep calling while
     /// [`Engine::is_idle`] is false; while [`Engine::is_gathering`], only
@@ -1566,7 +1634,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
-        progress |= self.fire_timers();
+        let fired = self.fire_timers(self.cfg.timer_burst);
+        progress |= fired > 0;
         if self.flying.is_none()
             && let Some(change) = &mut self.change
         {
@@ -1601,6 +1670,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.gather.began(self.now, self.building.len());
                     self.building.clear();
                     progress = true;
+                    // The due timers that found no room lead the batch begun
+                    // now, which is empty: a timer waits for one append at
+                    // most, the one now in flight.
+                    self.fire_timers(self.cfg.timer_burst - fired);
                 }
                 Err(e) => {
                     self.failed(e);
@@ -2083,12 +2156,23 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
-    /// Fires the timers that are due, as far as the batch being built has
-    /// room. Each one writes a record, so that it does not fire again after a
-    /// restart.
-    fn fire_timers(&mut self) -> bool {
+    /// Fires up to `budget` of the timers that are due, as far as the batch
+    /// being built has room, and returns how many it fired. Each one writes a
+    /// record, so that it does not fire again after a restart.
+    ///
+    /// A tick fires due timers into the batch being built, and again into
+    /// the new batch begun as soon as that one goes to the log; a change of
+    /// the group's members fires them into the batch begun after its group
+    /// record. A new batch is empty, so a due timer's record always fits
+    /// there, as a record with no facts and no key if need be (the floor at
+    /// open sees to that): a due timer waits for one append at most, the one
+    /// in flight when it found the batch full. Beyond that it waits only
+    /// while more than `timer_burst` timers are due on one tick, while the
+    /// batch is held back for more commands (D419), or while a change of
+    /// members is pending, whose batch set aside and group record go first.
+    fn fire_timers(&mut self, budget: usize) -> usize {
         let mut fired = 0;
-        while fired < self.cfg.timer_burst && self.batch_has_room() {
+        while fired < budget && self.batch_has_room() {
             let Some(timer) = self.core.timers.peek_due(self.now).cloned() else {
                 break;
             };
@@ -2111,7 +2195,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.facts.clear();
                 }
             }
-            let lsn = match self.write_record(&timer.key, None, Some(timer.id)) {
+            // The key the record is written with, which the after-commit
+            // hook and the subscribers are shown.
+            let mut key = &timer.key[..];
+            let lsn = match self.write_record(key, None, Some(timer.id)) {
                 Ok(lsn) => lsn,
                 Err((Cause::Record, _)) => {
                     // What the timer led to can never be written, on this
@@ -2121,10 +2208,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     // record can never be written with it, and counted as
                     // dropped once that record is written. If there is no
                     // room for it, the loop stops and the timer is tried
-                    // again on a later tick, from the start.
+                    // again, from the start, in the next batch.
                     self.facts.clear();
-                    let bare = match self.write_record(&timer.key, None, Some(timer.id)) {
-                        Err((Cause::Record, _)) => self.write_record(b"", None, Some(timer.id)),
+                    let bare = match self.write_record(key, None, Some(timer.id)) {
+                        Err((Cause::Record, _)) => {
+                            key = b"";
+                            self.write_record(key, None, Some(timer.id))
+                        }
                         written => written,
                     };
                     match bare {
@@ -2135,7 +2225,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         Err(_) => break,
                     }
                 }
-                // No room in this batch, and it fires on a later tick, or no
+                // No room in this batch, and it leads the next, or no
                 // position left for any record.
                 Err((Cause::Room, _)) => break,
             };
@@ -2144,11 +2234,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 partition: self.cfg.partition,
                 lsn,
             };
-            self.publish(&timer.key, position);
-            self.keep_for_hooks(lsn, &timer.key);
+            self.publish(key, position);
+            self.keep_for_hooks(lsn, key);
             fired += 1;
         }
-        fired > 0
+        fired
     }
 
     /// Stops the engine after a storage error.
