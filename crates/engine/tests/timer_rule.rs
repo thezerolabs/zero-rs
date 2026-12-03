@@ -2,11 +2,14 @@
 //! append for every timer to be written.
 //!
 //! Due timers are written first into each new batch, right after the batch
-//! before it goes to the log, so a timer waits for one append at most. A
-//! group record goes to the log alone in a batch of its own, and the timers
-//! due when the change comes lead the first batch begun after it: a timer
-//! that fires while a change of members is pending has its record after the
-//! group record.
+//! before it goes to the log, so no command holds a due timer back beyond
+//! the append in flight; the due timers ahead of it can, by one append for
+//! each new batch they fill (the tests of `record_limit.rs`). A group record
+//! goes to the log alone in a batch of its own, and the timers due when the
+//! change comes lead the first batch begun after it: a timer that fires
+//! while a change of members is pending has its record after the group
+//! record. A change that fires a timer runs the application, and a panic of
+//! it there leaves a poisoned engine and nothing of the change in the log.
 //!
 //! A timer can always be written as a record with no facts and no key, 28
 //! bytes with its frame, so a log that takes fewer in one append is refused
@@ -462,6 +465,51 @@ fn an_application_that_panics_in_a_timer_fired_by_a_change_poisons_the_engine() 
     assert!(refusal.detail.contains(POISONED), "{refusal:?}");
 }
 
+/// What an unwind out of a change leaves behind: a poisoned engine. The group
+/// record had its position, and the command decided before the change was
+/// set aside to go first; neither ever goes to the log. The next call stops
+/// the engine and refuses what it held, and a later change is refused as the
+/// engine has stopped. The log, opened again, holds what it held before the
+/// change, and the timer is still due.
+#[test]
+fn an_unwind_out_of_a_change_leaves_a_poisoned_engine_and_nothing_of_the_change_in_the_log() {
+    let log = GroupLog::new();
+    let mut e = open(&log).unwrap();
+    e.command(1, &Caller::key(b"t"), None, ARM_BAD);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, ARM_BAD))]);
+    let wrote = log.wrote();
+
+    e.set_time(Timestamp(START + 20));
+    e.command(2, &Caller::key(b"a"), None, 7);
+    let changed = catch_unwind(AssertUnwindSafe(|| e.change(b"members")));
+    assert!(changed.is_err(), "the timer's panic came out of the change");
+    assert!(e.is_poisoned());
+    assert_eq!(e.assigned(), Lsn(3), "the group record had its position");
+
+    // The next call stops the engine: the command set aside is refused, and
+    // nothing more goes to the log.
+    assert!(!e.tick());
+    let out = drain(&mut e);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].0, 2);
+    let refusal = out[0]
+        .1
+        .refusal()
+        .expect("the command set aside is refused");
+    assert!(refusal.detail.contains(POISONED), "{refusal:?}");
+    assert!(e.is_stopped());
+    let again = e
+        .change(b"members")
+        .expect_err("a stopped engine takes no change");
+    assert!(again.detail.contains(POISONED), "{again:?}");
+    assert_eq!(log.wrote(), wrote, "nothing of the change went to the log");
+
+    let reopened = open(&log).unwrap();
+    assert_eq!(reopened.assigned(), Lsn(1));
+    assert_eq!(*reopened.state(), 0);
+    assert_eq!(reopened.next_timer(), Some(Timestamp(START + 10)));
+}
+
 /// The record of a timer with no facts and no key, with its frame.
 fn bare_timer() -> usize {
     let mut record = Vec::new();
@@ -476,8 +524,8 @@ fn a_log_that_takes_less_than_a_timers_record_with_no_facts_and_no_key_is_refuse
     log.set_max_batch(27);
     let why = match open(&log) {
         Ok(_) => panic!("a log of 27 bytes was opened"),
-        Err(EngineError::Log(LogError::Io(e))) => {
-            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        Err(e @ EngineError::LogTooSmall { takes, needs, .. }) => {
+            assert_eq!((takes, needs), (27, 28));
             e.to_string()
         }
         Err(other) => panic!("refused for another reason: {other}"),

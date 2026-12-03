@@ -250,7 +250,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Member<A, T, H> {
             self.open.clone(),
             replica.config().max_batch_bytes,
         );
-        let mut engine = Engine::from_core(core, hooks, Box::new(log), self.cfg.clone())?;
+        // The log is the group's, so it must take every group record.
+        let mut engine = Engine::from_core_in(core, hooks, Box::new(log), self.cfg.clone(), true)?;
         engine.set_time(self.now);
         self.seat = Some(Seat {
             engine,

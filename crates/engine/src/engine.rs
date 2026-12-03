@@ -24,6 +24,12 @@ use crate::subs::Subs;
 /// record's fact count are written in four bytes of seven bits each.
 const FORMAT_LIMIT: usize = (1 << 28) - 1;
 
+/// The most room the buffer each fact is encoded into keeps from one record
+/// to the next: 1 MiB. A fact larger than that is rare, and the buffer is let
+/// go after it, so one large fact does not hold its room twice, in this
+/// buffer and in the record's, until the engine stops.
+const ENCODED_KEEP: usize = 1 << 20;
+
 /// When an outcome is released to the caller.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Durability {
@@ -117,17 +123,6 @@ pub struct EngineConfig {
     /// tenant and principal a token of `zr-auth` carries, 255 bytes each,
     /// after the tenant's length in two bytes.
     pub idem_scope_bytes: usize,
-    /// Whether the log is a replication group's, into which the engine
-    /// writes the changes of the group's members ([`Engine::change`]). On,
-    /// the engine refuses at open a log that takes fewer bytes in one
-    /// append than the longest group record with its frame,
-    /// [`GROUP_RECORD_MAX`](zr_core::record::GROUP_RECORD_MAX) + 4 = 6,052
-    /// (a replica's `max_batch_bytes`, which counts the batch's header of
-    /// 48 bytes besides, at least 6,100), so that every change can be
-    /// written. Off, the default, a change is written if it fits and
-    /// refused `TooLarge` if not. Every log, either way, must take a
-    /// timer's record with no facts and no key, 28 bytes with its frame.
-    pub group_log: bool,
 }
 
 impl Default for EngineConfig {
@@ -149,7 +144,6 @@ impl Default for EngineConfig {
             retry_after_ms: 1,
             idem_scope: true,
             idem_scope_bytes: 512,
-            group_log: false,
         }
     }
 }
@@ -467,30 +461,35 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Why a log that takes `hard` bytes in one append is too small for the
-/// engine, if it is. Every log must take a timer's record with no facts and
-/// no key, the least a due timer can be written as, so that every timer is
-/// written once it leads a batch. A replication group's log must take the
-/// longest group record too, so that every change of the group's members
-/// can be written. Each is counted with its frame of four bytes, as
+/// What one append of `log` may hold, as the engine counts it, or the
+/// refusal [`EngineError::LogTooSmall`] if that is less than the engine
+/// needs. Every log must take a timer's record with no facts and no key, the
+/// least a due timer can be written as, so that every timer is written once
+/// it leads a batch: 28 bytes. A replication group's log (`group`) must take
+/// the longest group record too, so that every change of the group's members
+/// can be written: [`GROUP_RECORD_MAX`] + 4 = 6,052 bytes, which a replica's
+/// `max_batch_bytes` holds with the batch's header of 48 bytes from 6,100
+/// on. Each is counted with its frame of four bytes, as
 /// [`Records::framed_len`](zr_core::Records::framed_len) counts it.
-fn floor(hard: usize, group_log: bool) -> Option<String> {
+fn fits(log: &dyn Log, group: bool) -> Result<usize, EngineError> {
+    let takes = log.max_batch().min(FORMAT_LIMIT);
     let mut bare = Vec::new();
     RecordWriter::begin(&mut bare, Timestamp(0), None, Some(0), b"", b"").finish();
     let timer = bare.len() + 4;
-    let group = GROUP_RECORD_MAX + 4;
-    if hard < timer {
-        Some(format!(
-            "the log takes at most {hard} bytes in one append, and a timer's record with no \
-             facts and no key takes {timer} with its frame"
-        ))
-    } else if group_log && hard < group {
-        Some(format!(
-            "the log takes at most {hard} bytes in one append, and the longest group record \
-             takes {group} with its frame"
-        ))
+    let floor = if takes < timer {
+        Some((timer, "a timer's record with no facts and no key"))
+    } else if group && takes < GROUP_RECORD_MAX + 4 {
+        Some((GROUP_RECORD_MAX + 4, "the longest group record"))
     } else {
         None
+    };
+    match floor {
+        Some((needs, record)) => Err(EngineError::LogTooSmall {
+            takes,
+            needs,
+            record,
+        }),
+        None => Ok(takes),
     }
 }
 
@@ -644,7 +643,8 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     facts: Vec<A::Fact>,
     record: Vec<u8>,
     /// One fact as the application encodes it, into this buffer emptied
-    /// first, before it is appended to `record`.
+    /// first, before it is appended to `record`. It keeps at most
+    /// [`ENCODED_KEEP`] of room from one record to the next.
     encoded: Vec<u8>,
     reply: Vec<u8>,
     /// The scope of the command being decided, if it has an idempotency key
@@ -665,11 +665,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Fails if the snapshot is ahead of the log, if the log no longer holds
     /// the records after the snapshot, or if a record cannot be read. None of
     /// these is repaired by guessing. Fails too, with
-    /// [`LogError::Io`] of the kind `InvalidInput` and the reason, if the log
-    /// takes fewer bytes in one append than the engine needs: a timer's
-    /// record with no facts and no key, 28 bytes with its frame, and, on a
-    /// replication group's log ([`EngineConfig::group_log`]), the longest
-    /// group record, 6,052.
+    /// [`EngineError::LogTooSmall`], before the snapshot or the log is read,
+    /// if the log takes fewer bytes in one append than a timer's record with
+    /// no facts and no key, 28 bytes with its frame.
     pub fn open(
         app: Arc<A>,
         hooks: H,
@@ -677,6 +675,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         snapshot: Option<(Lsn, &[u8])>,
         cfg: EngineConfig,
     ) -> Result<Engine<A, T, H>, EngineError> {
+        fits(&*log, false)?;
         let core = match snapshot {
             Some((lsn, bytes)) => Core::restore(
                 app,
@@ -699,10 +698,25 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// log no longer reaches back to it, or the log takes fewer bytes in one
     /// append than the engine needs.
     pub fn from_core(
+        core: Core<A>,
+        hooks: H,
+        log: Box<dyn Log>,
+        cfg: EngineConfig,
+    ) -> Result<Engine<A, T, H>, EngineError> {
+        Engine::from_core_in(core, hooks, log, cfg, false)
+    }
+
+    /// [`Engine::from_core`], on a replication group's log when `group` is
+    /// on: such a log must take the longest group record too, 6,052 bytes
+    /// with its frame, so that every change of the group's members can be
+    /// written ([`Engine::change`]), and a smaller one is refused with
+    /// [`EngineError::LogTooSmall`] before anything is replayed.
+    pub(crate) fn from_core_in(
         mut core: Core<A>,
         hooks: H,
         mut log: Box<dyn Log>,
         cfg: EngineConfig,
+        group: bool,
     ) -> Result<Engine<A, T, H>, EngineError> {
         if core.partition() != cfg.partition {
             return Err(EngineError::Snapshot(format!(
@@ -711,13 +725,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 cfg.partition
             )));
         }
-        let hard = log.max_batch().min(FORMAT_LIMIT);
-        if let Some(refusal) = floor(hard, cfg.group_log) {
-            return Err(EngineError::Log(LogError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                refusal,
-            ))));
-        }
+        let hard = fits(&*log, group)?;
         let last = log.last();
         if core.applied > last {
             return Err(EngineError::Snapshot(format!(
@@ -1650,9 +1658,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// the group record. The timers due when the change comes are fired here,
     /// first into the batch begun after the group record, ahead of whatever
     /// is decided after the change; those that fall due later go into that
-    /// batch too, or lead the one after it. If the application panics while
-    /// one fires, the engine is poisoned ([`Engine::is_poisoned`]), as in
-    /// [`Engine::tick`].
+    /// batch too, or lead the one after it.
+    ///
+    /// So `change` runs the application: a panic of it while a timer fires
+    /// unwinds out of `change`, as out of [`Engine::tick`], and call it
+    /// where a panic of `tick` is caught. What it leaves behind is a
+    /// poisoned engine ([`Engine::is_poisoned`]): the group record has its
+    /// position, but neither it nor the batch set aside before it ever goes
+    /// to the log, and the next call stops the engine, refusing everything
+    /// held. The change is lost with the engine, and is made again on the
+    /// engine built after it.
     ///
     /// Refused, with nothing changed: when the engine has stopped; while an
     /// earlier change is not durable; when the log has no position left;
@@ -1826,8 +1841,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.building.clear();
                     progress = true;
                     // The due timers that found no room lead the batch begun
-                    // now, which is empty: a timer waits for one append at
-                    // most, the one now in flight.
+                    // now, which is empty: no command goes ahead of them.
+                    // Those that do not fit beside the ones ahead of them
+                    // lead the batch after this one.
                     self.fire_timers(self.cfg.timer_burst - fired);
                 }
                 Err(e) => {
@@ -2192,21 +2208,41 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // only then appended to the record. Whatever the encoder does to the
         // buffer it is handed, it reaches no byte of the record: an encoder
         // written as if its buffer were empty is right, and none can cut or
-        // overwrite the facts before its own or the record's head.
+        // overwrite the facts before its own or the record's head. A fact
+        // that would take the record past what one append holds is not
+        // appended at all, so a fact too large to write is held once, in
+        // `encoded`, and never copied.
+        let hard = self.hard;
+        let mut over = None;
         for fact in &self.facts {
             self.encoded.clear();
             self.core.app.encode_fact(fact, &mut self.encoded);
-            writer.fact(|out| out.extend_from_slice(&self.encoded));
+            let encoded = &self.encoded;
+            writer.fact(|out| {
+                // `out` holds the fact's length already, and finishing the
+                // record adds nothing to it.
+                let framed = out.len().saturating_add(encoded.len()).saturating_add(4);
+                if framed > hard {
+                    over = Some(framed);
+                } else {
+                    out.extend_from_slice(encoded);
+                }
+            });
+            if over.is_some() {
+                break;
+            }
         }
         writer.finish();
+        if self.encoded.capacity() > ENCODED_KEEP {
+            // The room of one rare large fact is not kept for every record
+            // after it.
+            self.encoded = Vec::new();
+        }
 
-        let framed = self.record.len() + 4;
+        let framed = over.unwrap_or(self.record.len() + 4);
         if framed > self.hard {
-            // Neither buffer keeps the room a record that is never written
-            // took.
-            if self.encoded.capacity() > self.hard {
-                self.encoded = Vec::new();
-            }
+            // The record buffer does not keep the room of a record that is
+            // never written.
             if self.record.capacity() > self.hard {
                 self.record = Vec::new();
             }
@@ -2215,7 +2251,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 Refusal::new(
                     RefusalCode::TooLarge,
                     format!(
-                        "the record would be {framed} bytes and the most is {}",
+                        "the record would be at least {framed} bytes and the most is {}",
                         self.hard
                     ),
                 ),
@@ -2473,11 +2509,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// the group's members fires them into the batch begun after its group
     /// record. A new batch is empty, so a due timer's record always fits
     /// there, as a record with no facts and no key if need be (the floor at
-    /// open sees to that): a due timer waits for one append at most, the one
-    /// in flight when it found the batch full. Beyond that it waits only
-    /// while more than `timer_burst` timers are due on one tick, while the
-    /// batch is held back for more commands (D419), or while a change of
-    /// members is pending, whose batch set aside and group record go first.
+    /// open sees to that). So commands never hold a due timer back beyond the
+    /// append in flight: it waits for that append, and for one more for each
+    /// new batch that the due timers ahead of it fill. Of a run of due timers
+    /// none of whose records fits beside the one before it, the k-th waits
+    /// at most k appends if one was in flight when they fell due, and at most
+    /// k - 1 if none was. Beyond that it waits only while more than
+    /// `timer_burst` timers are due on one tick, while the batch is held back
+    /// for more commands (D419), or while a change of members is pending,
+    /// whose batch set aside and group record go first.
     fn fire_timers(&mut self, budget: usize) -> usize {
         let mut fired = 0;
         while fired < budget && self.batch_has_room() {
@@ -2699,5 +2739,134 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.gather.end();
         self.commits.clear();
         self.stopped = Some(refusal);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zr_core::record::GROUP_BODY_MAX;
+    use zr_testkit::MemLog;
+    use zr_testkit::ledger::{Command, Ledger};
+
+    type E = Engine<Ledger, u64, ()>;
+
+    /// An engine on an empty log that takes `max` bytes in one append, on a
+    /// replication group's log if `group` is on.
+    fn engine(max: usize, group: bool) -> Result<E, EngineError> {
+        let cfg = EngineConfig::default();
+        let core = Core::new(Arc::new(Ledger), 0, cfg.idem_entries, cfg.idem_bytes);
+        Engine::from_core_in(core, (), Box::new(MemLog::with_max_batch(max)), cfg, group)
+    }
+
+    /// The bytes a log must take that an engine opened on it refuses, if it
+    /// refuses it, and the record that needs them.
+    fn refused(max: usize, group: bool) -> Option<(usize, usize, &'static str)> {
+        match engine(max, group) {
+            Ok(_) => None,
+            Err(EngineError::LogTooSmall {
+                takes,
+                needs,
+                record,
+            }) => Some((takes, needs, record)),
+            Err(other) => panic!("refused for another reason: {other}"),
+        }
+    }
+
+    #[test]
+    fn every_log_takes_a_timers_record_with_no_facts_and_no_key() {
+        let timer = "a timer's record with no facts and no key";
+        assert_eq!(refused(27, false), Some((27, 28, timer)));
+        assert_eq!(refused(28, false), None);
+        assert_eq!(refused(27, true), Some((27, 28, timer)));
+    }
+
+    #[test]
+    fn a_groups_log_takes_the_longest_group_record() {
+        assert_eq!(GROUP_RECORD_MAX + 4, 6_052);
+        let group = "the longest group record";
+        assert_eq!(refused(6_051, true), Some((6_051, 6_052, group)));
+        assert_eq!(
+            refused(6_051, false),
+            None,
+            "a log not a group's may take less"
+        );
+        let mut e = engine(6_052, true).expect("a group's log of 6,052 bytes opens");
+        assert_eq!(e.change(&[7; GROUP_BODY_MAX]), Ok(Lsn(1)));
+        let why = refused(6_051, true).map(|(takes, needs, record)| {
+            EngineError::LogTooSmall {
+                takes,
+                needs,
+                record,
+            }
+            .to_string()
+        });
+        assert_eq!(
+            why.as_deref(),
+            Some(
+                "the log takes at most 6051 bytes in one append, and the longest group record \
+                 takes 6052 with its frame"
+            )
+        );
+    }
+
+    /// Ticks until the engine is idle, and returns how many outcomes came out.
+    fn settle(e: &mut E) -> usize {
+        let mut out = 0;
+        for _ in 0..100 {
+            e.tick();
+            while e.next_outcome().is_some() {
+                out += 1;
+            }
+            if e.is_idle() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_fact_buffer_keeps_no_more_than_its_bound_after_a_large_fact() {
+        let mut e = engine(64 << 20, false).unwrap();
+        e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+        assert_eq!(settle(&mut e), 1);
+        let kept = e.encoded.capacity();
+        assert!(kept > 0 && kept <= ENCODED_KEEP, "{kept}");
+
+        // A fact over the bound is written, and the buffer lets its room go.
+        e.command(2, &Caller::key(b"a"), None, Command::Pad(ENCODED_KEEP + 1));
+        assert_eq!(settle(&mut e), 1);
+        assert_eq!(e.assigned(), Lsn(2), "the large fact was written");
+        assert!(e.encoded.capacity() <= ENCODED_KEEP);
+
+        // One at the bound keeps it.
+        e.command(3, &Caller::key(b"a"), None, Command::Pad(ENCODED_KEEP - 1));
+        assert_eq!(settle(&mut e), 1);
+        assert_eq!(e.assigned(), Lsn(3));
+        assert_eq!(e.encoded.capacity(), ENCODED_KEEP);
+    }
+
+    #[test]
+    fn a_fact_too_large_for_the_log_is_never_copied_into_the_record() {
+        let mut e = engine(1 << 20, false).unwrap();
+        e.command(1, &Caller::key(b"a"), None, Command::Deposit(5));
+        assert_eq!(settle(&mut e), 1);
+        let room = e.record.capacity();
+
+        // The fact is four times what one append takes. Had it been copied
+        // into the record, the record would have grown past what one append
+        // takes, and been let go after the refusal.
+        e.command(2, &Caller::key(b"a"), None, Command::Pad(4 << 20));
+        let (token, outcome) = e.next_outcome().expect("the command is answered at once");
+        assert_eq!(token, 2);
+        let refusal = outcome.refusal().expect("the command is refused");
+        assert_eq!(refusal.code, RefusalCode::TooLarge, "{refusal:?}");
+        assert_eq!(e.record.capacity(), room, "the record buffer did not grow");
+        assert!(e.encoded.capacity() <= ENCODED_KEEP);
+        assert_eq!(e.assigned(), Lsn(1));
+
+        e.command(3, &Caller::key(b"a"), None, Command::Deposit(5));
+        assert_eq!(settle(&mut e), 1);
+        assert_eq!(e.assigned(), Lsn(2));
     }
 }

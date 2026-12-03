@@ -3,7 +3,8 @@
 //! One longer than the log's format can hold is refused `TooLarge`, in a
 //! debug build as in a release build: writing it neither panics nor cuts a
 //! length short. The test of it holds about 512 MiB at once, the fact and the
-//! record it would go in.
+//! buffer it is encoded into: a fact too large for the log is never copied
+//! into the record.
 //!
 //! Each fact is encoded into a buffer of its own, emptied first, so an
 //! encoder that cuts or clears the buffer it is handed takes away nothing of
@@ -12,8 +13,11 @@
 //! else, under its key unless the key alone is too large. When that record
 //! does not fit beside what the batch being built holds, the timer keeps its
 //! key and leads the next batch, begun as soon as the batch being built goes
-//! to the log: a timer waits for one append at most. The after-commit hook
-//! is shown the key the record was written with.
+//! to the log: no command holds it back beyond the append in flight. The due
+//! timers ahead of it can, by one append for each new batch they fill: of a
+//! run of due timers none of whose records fits beside another's, the k-th
+//! waits k appends if one was in flight when they fell due, k - 1 if none
+//! was. The after-commit hook is shown the key the record was written with.
 
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +54,9 @@ const LONG: u64 = 1_000_005;
 const HUGE: u64 = 1_000_006;
 /// A command whose fact [`Cutter`] encodes as 2,000 bytes.
 const BIG: u64 = 1_000_007;
+/// A command whose fact [`Cutter`] applies by setting three timers under
+/// [`LONG_KEY`], due at 100, 200 and 250, each leading to [`BIG`].
+const LONG3: u64 = 1_000_008;
 
 /// The most framed bytes the log takes in one append, in the tests that
 /// fill a batch. The engine counts a batch as full from half of it.
@@ -105,6 +112,11 @@ impl App for Cutter {
             ARM => &[(1, 100, b"t", 1), (2, 200, b"t", 2)],
             LONG => &[(3, 100, &LONG_KEY, 3), (4, 200, &LONG_KEY, 3)],
             HUGE => &[(5, 100, b"t", 3), (6, 200, &HUGE_KEY, 2)],
+            LONG3 => &[
+                (7, 100, &LONG_KEY, 3),
+                (8, 200, &LONG_KEY, 3),
+                (9, 250, &LONG_KEY, 3),
+            ],
             _ => {
                 *state += fact;
                 return;
@@ -375,10 +387,12 @@ fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_leads_the_next
 
 /// The review's numbers: a log that takes 1,024 bytes at once, two due
 /// timers whose bare records are 729 bytes, and a command of 433 bytes
-/// offered before every tick. Each timer leads the batch begun after the one
-/// it found full, so it waits for one append at most, and is counted as
-/// dropped once. A command offered while a timer's record fills the batch is
-/// refused as overloaded, as any command is while the batch is full.
+/// offered before every tick, with no append in flight when the timers fall
+/// due. The first timer leads the batch begun after the command's, and the
+/// second the batch after the first's: so each waits for one append at most,
+/// and is counted as dropped once. A command offered while a timer's record
+/// fills the batch is refused as overloaded, as any command is while the
+/// batch is full.
 #[test]
 fn each_dropped_timer_is_counted_once_and_waits_for_one_append_at_most() {
     let log = MemLog::with_max_batch(SMALL);
@@ -432,6 +446,125 @@ fn each_dropped_timer_is_counted_once_and_waits_for_one_append_at_most() {
     assert_eq!((stats.timers_fired, stats.timers_dropped), (2, 2));
     assert_eq!(e.assigned(), Lsn(7));
     assert_eq!(e.next_timer(), None);
+}
+
+/// What a run of three due timers waits for, when none of their records fits
+/// beside another's: on a log that takes 1,024 bytes at once, each leads to a
+/// record too large and is written as its bare record of 729 bytes, under
+/// its key. With `in_flight`, they fall due while an append of one command is
+/// in flight and the batch being built is full of two more; without, while
+/// one command waits in the batch being built and nothing is in flight.
+///
+/// Returns, for each tick from the one at which they fell due, how many
+/// appends had ended since, how many of the timers had fired and how many
+/// records the log held; then which timer each record of the log is, in
+/// order. Each tick but the first ends the append in flight.
+fn due_behind_due_timers(in_flight: bool) -> (Vec<(u64, u64, usize)>, Vec<Option<u64>>) {
+    let log = MemLog::with_max_batch(SMALL);
+    let mut e = open(&log);
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, LONG3);
+    assert_eq!(settle(&mut e), vec![(1, accepted(1, LONG3))]);
+
+    log.hold(true);
+    e.command(2, &Caller::key(&WIDE), None, 3);
+    let commands = if in_flight {
+        // The first command's batch goes to the log and stays in flight;
+        // two more fill the batch being built.
+        e.tick();
+        e.command(3, &Caller::key(&WIDE), None, 3);
+        e.command(4, &Caller::key(&WIDE), None, 3);
+        3
+    } else {
+        1
+    };
+    let ended = log.appends();
+    let mut out = Vec::new();
+    let mut steps = Vec::new();
+    e.set_time(Timestamp(300));
+    for step in 0..6 {
+        log.hold(step == 0);
+        e.tick();
+        log.hold(true);
+        out.extend(std::iter::from_fn(|| e.next_outcome()));
+        let stats = e.stats();
+        steps.push((
+            log.appends() - ended,
+            stats.timers_fired,
+            log.payloads().len(),
+        ));
+    }
+    log.hold(false);
+    out.extend(settle(&mut e));
+    let answered: Vec<_> = (2..2 + commands)
+        .map(|token| (token, accepted(token, 3 * (token - 1))))
+        .collect();
+    assert_eq!(out, answered);
+    let stats = e.stats();
+    assert_eq!((stats.timers_fired, stats.timers_dropped), (3, 3));
+    assert_eq!(e.next_timer(), None);
+    let timers = log
+        .payloads()
+        .iter()
+        .map(|p| RecordView::parse(p).unwrap().timer)
+        .collect();
+    (steps, timers)
+}
+
+/// Three due timers fall due while an append is in flight and the batch
+/// being built is full of commands. The commands go first, as the next
+/// append; the first timer leads the batch begun after them, and each of the
+/// others the batch after the one before it, for its record does not fit
+/// beside that one's. So the k-th waits k appends: one for the append in
+/// flight and one for each batch the timers ahead of it fill.
+#[test]
+fn with_an_append_in_flight_the_kth_due_timer_waits_k_appends_when_the_ones_ahead_fill_their_batches()
+ {
+    let (steps, timers) = due_behind_due_timers(true);
+    assert_eq!(
+        steps,
+        [
+            // The append of command 2 is in flight; commands 3 and 4 fill
+            // the batch being built.
+            (0, 0, 1),
+            // Command 2's append ends: commands 3 and 4 go, and timer 7
+            // leads the batch after them.
+            (1, 1, 2),
+            // Theirs ends: timer 7 goes, and timer 8 leads the next.
+            (2, 2, 4),
+            // Timer 7's ends: timer 8 goes, and timer 9 leads the next.
+            (3, 3, 5),
+            (4, 3, 6),
+            (5, 3, 7),
+        ]
+    );
+    assert_eq!(timers, [None, None, None, None, Some(7), Some(8), Some(9)]);
+}
+
+/// The same three timers fall due while one command waits in the batch being
+/// built and nothing is in flight. The command's batch goes at once, and the
+/// first timer leads the batch begun after it; each of the others leads the
+/// batch after the one before it. So the k-th waits k - 1 appends.
+#[test]
+fn with_no_append_in_flight_the_kth_due_timer_waits_k_minus_one_appends_when_the_ones_ahead_fill_their_batches()
+ {
+    let (steps, timers) = due_behind_due_timers(false);
+    assert_eq!(
+        steps,
+        [
+            // Command 2's batch goes, and timer 7 leads the batch after it.
+            (0, 1, 1),
+            // Command 2's append ends: timer 7 goes, and timer 8 leads the
+            // next.
+            (1, 2, 2),
+            // Timer 7's ends: timer 8 goes, and timer 9 leads the next.
+            (2, 3, 3),
+            (3, 3, 4),
+            (4, 3, 5),
+            (4, 3, 5),
+        ]
+    );
+    assert_eq!(timers, [None, None, Some(7), Some(8), Some(9)]);
 }
 
 /// A timer whose record is too large is recorded with nothing else under its
