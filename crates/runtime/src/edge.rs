@@ -3749,6 +3749,38 @@ mod tests {
     }
 
     #[test]
+    fn marks_are_counted_from_the_queues_64_bit_positions_past_2_to_the_32_on_every_target() {
+        // A queue's positions are 64 bits wide on every target, and a port's
+        // marks are counted from them as they are: across 2^31, 2^32 and
+        // 2^33, and far past them, with the base of the marks set just below
+        // the first, and with it left at none, so that the first mark moves
+        // it.
+        let (t, none) = (SmallBytes::from("t"), SmallBytes::new());
+        for start in [1u64 << 31, 1 << 32, 1 << 33, 1 << 62].map(|top| top - 2) {
+            for base in [start, 0] {
+                let mut places = Places::new(1, 16, 1, Some(8), None);
+                places.in_queue[0].base = base;
+                // The partition takes each request four requests later.
+                for request in 0..16u64 {
+                    let tenant = if request % 2 == 0 { &t } else { &none };
+                    let taken = start + request.saturating_sub(4);
+                    let slot = places.admit(0, tenant, 1, 1, || taken).unwrap();
+                    places.queued_in(0, start + request + 1, slot);
+                    the_slots_add_up(&places, 0);
+                    assert!(
+                        places.in_queue(0, taken) <= 5,
+                        "from {start}, base {base}, request {request}"
+                    );
+                }
+                assert_eq!(places.in_queue(0, start + 12), 4);
+                places.let_go(0, start + 16);
+                assert_eq!(places.in_queue(0, start + 16), 0);
+                the_slots_add_up(&places, 0);
+            }
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "a queue of more than 2^30 places")]
     fn a_queue_of_more_places_than_marks_can_count_is_refused() {
         Places::new(1, (1 << 30) + 1, 1, None, None);
