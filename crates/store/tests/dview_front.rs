@@ -241,3 +241,33 @@ fn a_commit_waits_for_a_store_behind_that_does_not_finish_and_memory_and_journal
         .expect("scan");
     assert_eq!(seen, COMMITS);
 }
+
+#[test]
+fn a_view_whose_every_commit_the_store_behind_holds_hands_nothing_on_when_it_is_opened() {
+    let disk = SimDisk::new(48, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let mut batch = ViewBatch::new();
+    batch.put("a", "1");
+    // With these settings one commit fills the table: it is handed on, and
+    // the store behind holds it before the commit returns.
+    let mut store = open(&disk, &back, &small());
+    store.commit(&batch, Lsn(1)).expect("commit");
+    let stats = store.stats();
+    assert_eq!((stats.waits, stats.installs), (0, 1), "{stats:?}");
+    assert_eq!(back.position(), Lsn(1));
+    drop(store);
+
+    // Opened again, the journal still has that commit's record, and the
+    // store behind holds the commit: there is nothing to hand on, and the
+    // next commit waits for nothing.
+    let mut store = open(&disk, &back, &small());
+    store.commit(&batch, Lsn(2)).expect("commit");
+    let stats = store.stats();
+    assert_eq!(
+        (stats.waits, stats.installs),
+        (0, 1),
+        "the open handed a table with nothing in it to the store behind, and the first commit \
+         waited for it: {stats:?}"
+    );
+    assert_eq!(back.position(), Lsn(2));
+}
