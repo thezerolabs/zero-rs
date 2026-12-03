@@ -114,3 +114,14 @@ fn a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(seed: u64) {
 fn a_committed_batch_one_replica_can_no_longer_read_is_still_in_the_log_after_two_view_changes() {
     a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_065_078);
 }
+
+/// The run that found anomalies counted after a release. A replica starts
+/// again with a damaged batch whose header is lost and catches up with its
+/// primary from below that batch. While it does, it releases its log past
+/// the batch. The catch-up and the release must agree on where the log
+/// starts: headers the primary shows from below the new start name nothing
+/// this log holds, and the replica counts no anomaly for them.
+#[test]
+fn a_replica_that_releases_its_log_while_it_catches_up_counts_no_anomaly() {
+    a_group_whose_damaged_disks_refuse_calls_keeps_every_rule(33_056_392);
+}
