@@ -11,13 +11,15 @@
 //! timer that leads to a record too large is recorded as fired with nothing
 //! else, under its key unless the key alone is too large. When that record
 //! does not fit beside what the batch being built holds, the timer keeps its
-//! key and fires on a later tick.
+//! key and leads the next batch, begun as soon as the batch being built goes
+//! to the log: a timer waits for one append at most. The after-commit hook
+//! is shown the key the record was written with.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use zr_core::record::RecordView;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, IdemKey, Lsn, PartitionId, Position, QueryCtx,
+    App, ApplyCtx, CodecError, DecideCtx, Hooks, IdemKey, Lsn, PartitionId, Position, QueryCtx,
     RefusalCode, Timer, Timestamp,
 };
 use zr_testkit::MemLog;
@@ -319,23 +321,28 @@ fn a_timer_whose_fact_encoder_cuts_its_buffer_fires_with_its_fact_and_the_next_o
 
 /// A timer whose record can never be written is recorded with nothing else
 /// under its key. When that record does not fit beside what the batch being
-/// built holds, the timer waits for a later tick rather than lose its key.
+/// built holds, the timer keeps its key and leads the next batch, begun on
+/// the same tick as soon as the batch being built goes to the log.
 #[test]
-fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_fires_on_a_later_tick() {
+fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_leads_the_next_batch() {
     let log = MemLog::with_max_batch(SMALL);
     let mut e = open(&log);
     e.set_time(Timestamp(10));
     e.command(1, &Caller::key(b"t"), None, LONG);
     assert_eq!(settle(&mut e), vec![(1, accepted(1, LONG))]);
+    let appends = log.appends();
 
     e.set_time(Timestamp(150));
     e.command(2, &Caller::key(&WIDE), None, 3);
     e.tick();
     let stats = e.stats();
-    assert_eq!(stats.timers_fired, 0, "its record did not fit in the batch");
-    assert_eq!(stats.timers_dropped, 0);
-    assert_eq!(e.assigned(), Lsn(2));
-    assert_eq!(e.next_timer(), Some(Timestamp(100)), "it is still due");
+    assert_eq!(
+        stats.timers_fired, 1,
+        "it fired on the tick its record did not fit beside the command"
+    );
+    assert_eq!(stats.timers_dropped, 1);
+    assert_eq!(e.assigned(), Lsn(3));
+    assert_eq!(e.next_timer(), Some(Timestamp(200)));
 
     assert_eq!(settle(&mut e), vec![(2, accepted(2, 3))]);
     let stats = e.stats();
@@ -343,10 +350,16 @@ fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_fires_on_a_lat
     assert_eq!(stats.timers_dropped, 1);
     assert_eq!(e.assigned(), Lsn(3));
     assert_eq!(e.next_timer(), Some(Timestamp(200)));
+    assert_eq!(
+        log.appends(),
+        appends + 2,
+        "the command's batch, then the timer's"
+    );
 
     let payloads = log.payloads();
     assert_eq!(payloads.len(), 3);
     let (command, timer) = (payloads[1].len() + 4, payloads[2].len() + 4);
+    assert_eq!((command, timer), (433, 729));
     assert!(command < SMALL / 2, "the batch had room to try the timer");
     assert!(command + timer > SMALL, "but not for its record");
     let bare = RecordView::parse(&payloads[2]).expect("the bare record reads back");
@@ -360,39 +373,64 @@ fn a_timer_whose_bare_record_meets_a_full_batch_keeps_its_key_and_fires_on_a_lat
     assert_eq!(again.next_timer(), Some(Timestamp(200)));
 }
 
-/// A timer is counted as dropped once, when its record with nothing else is
-/// written, however many ticks it waits for room first.
+/// The review's numbers: a log that takes 1,024 bytes at once, two due
+/// timers whose bare records are 729 bytes, and a command of 433 bytes
+/// offered before every tick. Each timer leads the batch begun after the one
+/// it found full, so it waits for one append at most, and is counted as
+/// dropped once. A command offered while a timer's record fills the batch is
+/// refused as overloaded, as any command is while the batch is full.
 #[test]
-fn each_dropped_timer_is_counted_once_however_many_ticks_it_waits_for_room() {
+fn each_dropped_timer_is_counted_once_and_waits_for_one_append_at_most() {
     let log = MemLog::with_max_batch(SMALL);
     let mut e = open(&log);
     e.set_time(Timestamp(10));
     e.command(1, &Caller::key(b"t"), None, LONG);
     assert_eq!(settle(&mut e), vec![(1, accepted(1, LONG))]);
 
-    // Both timers are due. Before each is tried, a command fills the batch
-    // so far that the timer's record waits for the next tick.
+    // Both timers are due.
     e.set_time(Timestamp(300));
     let mut counts = Vec::new();
-    for token in [2, 3] {
+    let mut out = Vec::new();
+    for token in 2..8 {
         e.command(token, &Caller::key(&WIDE), None, 3);
-        for _ in 0..2 {
-            e.tick();
-            let stats = e.stats();
-            counts.push((stats.timers_fired, stats.timers_dropped));
-        }
+        e.tick();
+        out.extend(std::iter::from_fn(|| e.next_outcome()));
+        let stats = e.stats();
+        counts.push((stats.timers_fired, stats.timers_dropped));
     }
-    assert_eq!(counts, [(0, 0), (1, 1), (1, 1), (2, 2)]);
+    assert_eq!(counts, [(1, 1), (2, 2), (2, 2), (2, 2), (2, 2), (2, 2)]);
+    out.extend(settle(&mut e));
+    assert_eq!(out.len(), 6, "{out:?}");
+    assert_eq!(out[0], (2, accepted(2, 3)));
+    for (token, outcome) in &out[1..3] {
+        let refusal = outcome.refusal().expect("refused while the batch is full");
+        assert_eq!(
+            refusal.code,
+            RefusalCode::Overloaded,
+            "{token}: {refusal:?}"
+        );
+    }
     assert_eq!(
-        settle(&mut e),
-        vec![(2, accepted(2, 3)), (3, accepted(4, 6))]
+        out[3..],
+        [
+            (5, accepted(5, 6)),
+            (6, accepted(6, 9)),
+            (7, accepted(7, 12))
+        ]
     );
+
+    let payloads = log.payloads();
+    let timers: Vec<Option<u64>> = payloads
+        .iter()
+        .map(|p| RecordView::parse(p).unwrap().timer)
+        .collect();
+    assert_eq!(timers, [None, None, Some(3), Some(4), None, None, None]);
     for _ in 0..3 {
         e.tick();
     }
     let stats = e.stats();
     assert_eq!((stats.timers_fired, stats.timers_dropped), (2, 2));
-    assert_eq!(e.assigned(), Lsn(5));
+    assert_eq!(e.assigned(), Lsn(7));
     assert_eq!(e.next_timer(), None);
 }
 
@@ -428,6 +466,65 @@ fn a_too_large_timer_fires_bare_and_without_its_key_if_the_key_alone_is_too_larg
     let again = open(&log);
     assert_eq!(again.assigned(), Lsn(3));
     assert_eq!(again.next_timer(), None);
+}
+
+/// What the after-commit hook is shown: each record's position, key and
+/// number of facts.
+#[derive(Clone, Default)]
+struct Seen(Arc<Mutex<Vec<(u64, Vec<u8>, usize)>>>);
+
+impl Hooks<Cutter> for Seen {
+    const AFTER_COMMIT: bool = true;
+
+    fn after_commit(&mut self, lsn: Lsn, key: &[u8], facts: &[u64]) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((lsn.0, key.to_vec(), facts.len()));
+    }
+}
+
+/// A timer whose key alone is too large is recorded without it, and the
+/// after-commit hook is shown the record as it is written: with no key, as
+/// a follower and a replay see it.
+#[test]
+fn the_after_commit_hook_is_shown_the_key_a_timers_bare_record_was_written_with() {
+    let log = MemLog::with_max_batch(SMALL);
+    let seen = Seen::default();
+    let mut e: Engine<Cutter, u64, Seen> = Engine::open(
+        Arc::new(Cutter),
+        seen.clone(),
+        Box::new(log.reopen()),
+        None,
+        EngineConfig::default(),
+    )
+    .unwrap();
+    e.set_time(Timestamp(10));
+    e.command(1, &Caller::key(b"t"), None, HUGE);
+    e.set_time(Timestamp(300));
+    for _ in 0..100 {
+        e.tick();
+        while e.next_outcome().is_some() {}
+        if e.is_idle() {
+            break;
+        }
+    }
+    assert_eq!(e.stats().timers_dropped, 2);
+
+    let keys: Vec<Vec<u8>> = log
+        .payloads()
+        .iter()
+        .map(|p| RecordView::parse(p).unwrap().key.to_vec())
+        .collect();
+    assert_eq!(keys, [b"t".to_vec(), b"t".to_vec(), Vec::new()]);
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        [
+            (1, b"t".to_vec(), 1),
+            (2, b"t".to_vec(), 0),
+            (3, Vec::new(), 0)
+        ]
+    );
 }
 
 #[test]
