@@ -299,7 +299,8 @@ fn a_batch_of_commands_returns_at_the_first_outcome_unknown_and_the_other_replie
     let logs = logs();
     let live = Live::start(&logs);
     let proxy = Proxy::start(live.addr());
-    let mut client = plain(&proxy);
+    // Its keepalive tells it that the connection cut below is gone.
+    let mut client = client(&proxy);
     client.set_reconnect(Some(PATIENCE)).unwrap();
     // The answers are held, and a new connection waits until the server is
     // back.
