@@ -954,15 +954,18 @@ fn a_quiet_connection_is_closed_after_the_idle_timeout() {
 #[test]
 fn a_request_that_arrives_after_the_idle_goodbye_is_neither_taken_nor_answered() {
     let mut rig = Rig::open(WireConfig::default());
-    // The client takes the goodbye a few bytes at a time, so the connection
-    // is still closing when its request comes.
-    rig.client.set_window(4);
+    // The connection holds less than the goodbye, so it is still closing
+    // when a request and a ping come, and holds them whole.
+    rig.client.set_window(32);
     rig.now += 60 * SECOND;
     rig.drive();
     assert!(!rig.carrier.is_done());
     assert!(!rig.carrier.is_open());
-    rig.send(&message_frame(&command(1)));
-    rig.send(&ping_frame(b"there?"));
+    let request = message_frame(&command(1));
+    let ping = ping_frame(b"");
+    assert!(request.len() + ping.len() <= 32);
+    rig.send(&request);
+    rig.send(&ping);
     assert!(rig.gateway.messages.is_empty());
 
     rig.client.set_window(64 * 1024);
