@@ -191,17 +191,50 @@ fn under_leases(seed: u64, replicas: u16) -> ClusterConfig {
     cfg
 }
 
+/// The counts of a run of lost headers that a chaos scenario may leave at
+/// zero, and requires where its default seeds reach them ([`Reached`]).
+const SPLIT: &str = "batches split";
+const PROBED: &str = "runs learned from a peer where no sync showed them";
+const JOINED: &str = "batches reported joined to the batch before them";
+const ACROSS: &str = "runs reported across the commit point";
+
+/// Of the counts a run may leave at zero, those that the default seeds of
+/// a chaos scenario reach on each store, and that a run of it requires.
+struct Reached {
+    batches: &'static [&'static str],
+    segments: &'static [&'static str],
+}
+
 /// Runs the chaos scenario for groups of `replicas`, set up by `group`, says
 /// what it met over all its seeds, and checks that it met every kind of
-/// fault, and reads under a lease exactly when the group uses leases.
-fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterConfig) {
+/// fault, each rare count its default seeds reach on the store it runs on
+/// (`reached`), and reads under a lease exactly when the group uses leases.
+/// The rare counts are required only of a run that holds the default
+/// seeds, each taken at least as far: a run of other seeds, of fewer, or
+/// of shorter ones may miss them.
+fn chaos(
+    replicas: u16,
+    base: u64,
+    default_seeds: u64,
+    group: fn(u64, u16) -> ClusterConfig,
+    reached: Reached,
+) {
     let plan = ClusterPlan {
         steps: soak_steps(STEPS),
         ..ClusterPlan::default()
     };
-    let seeds = soak_seeds(base, seeds);
+    let seeds = soak_seeds(base, default_seeds);
     let count = seeds.len();
+    let holds_defaults =
+        seeds.first() == Some(&base) && count as u64 >= default_seeds && plan.steps >= STEPS;
     let mode = group(base, replicas).replica(0).query_mode;
+    let reached = match group(base, replicas).store {
+        LogStore::Batches => reached.batches,
+        LogStore::Segments(_) => reached.segments,
+    };
+    for name in reached {
+        assert!(COUNTS.contains(name), "{name} is not a count of the chaos");
+    }
     let runs = each(seeds, |seed| {
         counts(&held(run_cluster(group(seed, replicas), &plan)))
     });
@@ -220,7 +253,7 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
         return;
     }
     for (name, n) in COUNTS.iter().zip(sum) {
-        let rare = name.contains("superblock")
+        let rare = (name.contains("superblock")
             || name.contains("recoveries")
             || name.contains("dropped")
             || name.contains("truncated")
@@ -229,7 +262,8 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
             || name.contains("restarted")
             || name.contains("split")
             || name.starts_with("runs ")
-            || name.ends_with("joined to the batch before them");
+            || name.ends_with("joined to the batch before them"))
+            && !(holds_defaults && reached.contains(name));
         if name.contains("under a lease") {
             assert_eq!(n > 0, mode == QueryMode::Lease, "{name}: {n}");
             continue;
@@ -240,22 +274,58 @@ fn chaos(replicas: u16, base: u64, seeds: u64, group: fn(u64, u16) -> ClusterCon
 
 #[test]
 fn a_cluster_of_three_keeps_every_rule_through_crashes_partitions_and_damage() {
-    chaos(3, 3_000_000, SEEDS_OF_THREE, cfg);
+    chaos(
+        3,
+        3_000_000,
+        SEEDS_OF_THREE,
+        cfg,
+        Reached {
+            batches: &[SPLIT, JOINED, ACROSS],
+            segments: &[SPLIT, JOINED],
+        },
+    );
 }
 
 #[test]
 fn a_cluster_of_five_keeps_every_rule_through_crashes_partitions_and_damage() {
-    chaos(5, 5_000_000, SEEDS_OF_FIVE, cfg);
+    chaos(
+        5,
+        5_000_000,
+        SEEDS_OF_FIVE,
+        cfg,
+        Reached {
+            batches: &[JOINED],
+            segments: &[PROBED],
+        },
+    );
 }
 
 #[test]
 fn a_cluster_of_three_reading_under_leases_keeps_every_rule_while_clocks_drift_within_the_bound() {
-    chaos(3, 23_000_000, SEEDS_OF_THREE, under_leases);
+    chaos(
+        3,
+        23_000_000,
+        SEEDS_OF_THREE,
+        under_leases,
+        Reached {
+            batches: &[JOINED],
+            segments: &[],
+        },
+    );
 }
 
 #[test]
 fn a_cluster_of_five_reading_under_leases_keeps_every_rule_while_clocks_drift_within_the_bound() {
-    chaos(5, 25_000_000, SEEDS_OF_FIVE, under_leases);
+    chaos(
+        5,
+        25_000_000,
+        SEEDS_OF_FIVE,
+        under_leases,
+        Reached {
+            batches: &[],
+            segments: &[],
+        },
+    );
 }
 
 #[test]
