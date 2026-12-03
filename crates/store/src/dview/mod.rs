@@ -1,0 +1,31 @@
+//! A view store for a view larger than memory: its front.
+//!
+//! The front is what takes a commit: a journal on disk, a table in memory
+//! of bounded size, and the rules that keep both bounded whatever stands
+//! behind them. What stands behind is an ordered store of keys and values
+//! reached through one seam, which says nothing of files: the front hands
+//! it a full table, sorted, and lets go of the table and of the journal
+//! that covered it once that store holds the table durably.
+//!
+//! * A commit is one write to the journal and one sync, then a change of
+//!   the table in memory. Its size does not depend on the size of the view.
+//! * The journal keeps every commit the store behind does not hold. Opening
+//!   reads it and puts those commits back into the table; nothing is ever
+//!   cut from it.
+//! * There are two tables at most: one that takes commits and one that is
+//!   handed on.
+//!
+//! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
+//! test holds across a crash as a disk holds its files.
+
+mod back;
+mod config;
+mod journal;
+mod mem_back;
+mod reader;
+mod store;
+mod table;
+
+pub use config::DiskViewConfig;
+pub use mem_back::MemBackDisk;
+pub use store::{DiskViewStats, DiskViewStore};

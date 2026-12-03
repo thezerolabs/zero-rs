@@ -1,0 +1,354 @@
+//! What the store shows to whoever reads it, and how it is read.
+//!
+//! A key is looked for in the table that takes commits, then in the frozen
+//! table, then in the store behind them: the first that says anything of
+//! the key is right, a delete mark included. A scan merges the three in
+//! key order under the same rule.
+
+use std::cmp::Ordering;
+use std::iter::Peekable;
+use std::mem;
+use std::ops::Bound;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use zr_core::Lsn;
+
+use super::back::{BackError, BackVersion, Entry};
+use super::table::{Account, Change, Table, entry_size};
+
+/// What the store holds at one moment. It changes only under the write
+/// lock, and only by the store's own thread.
+pub(crate) struct State {
+    /// The table that takes commits.
+    pub active: Table,
+    /// The table handed to the store behind, until that store holds it.
+    pub frozen: Option<Arc<Table>>,
+    /// The store behind, as it was when it last took a table.
+    pub version: Arc<dyn BackVersion>,
+    /// The position of the last commit.
+    pub checkpoint: Lsn,
+}
+
+/// The part of a store its readers share with it.
+pub(crate) struct Shared {
+    state: RwLock<State>,
+    /// The bytes the tables hold.
+    pub account: Arc<Account>,
+    scan_page_bytes: usize,
+}
+
+/// What a scan is after.
+struct Query<'a> {
+    prefix: &'a [u8],
+    /// The first key past every key with the prefix, if there is one.
+    end: Option<Vec<u8>>,
+    /// The size a page is gathered up to.
+    limit: u64,
+}
+
+/// The first key that sorts after every key that starts with `prefix`:
+/// the prefix with its last byte that is not 255 made one larger and what
+/// follows it cut off. `None` if every byte is 255, or there is no byte.
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
+    let mut end = prefix[..=last].to_vec();
+    end[last] += 1;
+    Some(end)
+}
+
+/// Keys and what is held for each, in key order, in one buffer.
+#[derive(Default)]
+struct Gathered {
+    bytes: Vec<u8>,
+    /// The length of each key and of its value; no value is a delete mark.
+    lens: Vec<(usize, Option<usize>)>,
+    /// Where the last key begins in `bytes`.
+    last: usize,
+    /// The sum of the sizes of the entries.
+    size: u64,
+}
+
+impl Gathered {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.lens.clear();
+        self.last = 0;
+        self.size = 0;
+    }
+
+    fn push(&mut self, key: &[u8], value: Option<&[u8]>) {
+        self.last = self.bytes.len();
+        self.bytes.extend_from_slice(key);
+        self.bytes.extend_from_slice(value.unwrap_or_default());
+        self.lens.push((key.len(), value.map(<[u8]>::len)));
+        self.size += entry_size(key.len(), value.map_or(0, <[u8]>::len));
+    }
+
+    /// Whether it holds as much as a page may: at least one entry, and
+    /// `limit` bytes or more.
+    fn full(&self, limit: u64) -> bool {
+        !self.lens.is_empty() && self.size >= limit
+    }
+
+    fn last_key(&self) -> Option<&[u8]> {
+        let (key, _) = self.lens.last()?;
+        Some(&self.bytes[self.last..self.last + key])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Entry<'_>> {
+        let mut rest = &self.bytes[..];
+        self.lens.iter().map(move |&(key, value)| {
+            let (key, after) = rest.split_at(key);
+            let (held, after) = after.split_at(value.unwrap_or(0));
+            rest = after;
+            (key, value.map(|_| held))
+        })
+    }
+
+    /// Calls `visit` with each key and value. Returns false once `visit`
+    /// does.
+    fn visit(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> bool) -> bool {
+        for (key, value) in self.iter() {
+            if let Some(value) = value
+                && !visit(key, value)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The changes of the two tables in memory in key order, the newer table's
+/// change winning where both have one for a key.
+struct Tables<N: Iterator, O: Iterator> {
+    newer: Peekable<N>,
+    older: Peekable<O>,
+}
+
+impl<'a, N, O> Iterator for Tables<N, O>
+where
+    N: Iterator<Item = Entry<'a>>,
+    O: Iterator<Item = Entry<'a>>,
+{
+    type Item = Entry<'a>;
+
+    fn next(&mut self) -> Option<Entry<'a>> {
+        let order = match (self.newer.peek(), self.older.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some((newer, _)), Some((older, _))) => newer.cmp(older),
+        };
+        match order {
+            Ordering::Less => self.newer.next(),
+            Ordering::Greater => self.older.next(),
+            Ordering::Equal => {
+                self.older.next();
+                self.newer.next()
+            }
+        }
+    }
+}
+
+/// What one page of a scan is gathered from, beside the changes copied out
+/// of the table that takes commits: the frozen table and the store behind
+/// as they were at that moment.
+struct Stretch {
+    /// Whether the table that takes commits held more with the prefix
+    /// than was copied: the page then ends at the last key copied.
+    cut: bool,
+    frozen: Option<Arc<Table>>,
+    version: Arc<dyn BackVersion>,
+}
+
+impl Stretch {
+    /// Merges `copied`, the frozen table and the store behind from `from`
+    /// on into `page`, until the page is full or the stretch ends. Returns
+    /// whether there is more to scan, and leaves in `next` the key to go
+    /// on after.
+    fn gather(
+        &self,
+        query: &Query<'_>,
+        from: Bound<&[u8]>,
+        copied: &Gathered,
+        page: &mut Gathered,
+        next: &mut Vec<u8>,
+    ) -> Result<bool, BackError> {
+        // The tables behind are read as far as the changes copied reach.
+        let bound = if self.cut { copied.last_key() } else { None };
+        let to = match (bound, &query.end) {
+            (Some(key), _) => Bound::Included(key),
+            (None, Some(end)) => Bound::Excluded(&end[..]),
+            (None, None) => Bound::Unbounded,
+        };
+        let within =
+            |key: &[u8]| key.starts_with(query.prefix) && bound.is_none_or(|bound| key <= bound);
+        let frozen = self.frozen.as_deref().into_iter();
+        let older = frozen
+            .flat_map(|table| table.range(from))
+            .map(|(key, change)| (key, change.value()))
+            .take_while(|(key, _)| within(key));
+        let mut tables = Tables {
+            newer: copied.iter().peekable(),
+            older: older.peekable(),
+        }
+        .peekable();
+        let mut behind = self.version.range(from, to);
+        let mut back = behind.next()?;
+        loop {
+            let order = match (tables.peek(), back) {
+                (None, None) => break,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((ours, _)), Some((theirs, _))) => (*ours).cmp(theirs),
+            };
+            if page.full(query.limit) {
+                return Ok(true);
+            }
+            // A table in memory is newer than the store behind.
+            let entry = match order {
+                Ordering::Greater => back,
+                _ => tables.next(),
+            };
+            let Some((key, value)) = entry else { break };
+            next.clear();
+            next.extend_from_slice(key);
+            if let Some(value) = value {
+                page.push(key, Some(value));
+            }
+            if order != Ordering::Less {
+                back = behind.next()?;
+            }
+        }
+        match bound {
+            Some(bound) => {
+                next.clear();
+                next.extend_from_slice(bound);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+impl Shared {
+    /// The shared part of a store that holds `state`.
+    pub(crate) fn new(state: State, account: Arc<Account>, scan_page_bytes: usize) -> Shared {
+        Shared {
+            state: RwLock::new(state),
+            account,
+            scan_page_bytes,
+        }
+    }
+
+    /// The state, to read. A lock poisoned by a visitor that panicked is
+    /// taken all the same: the state changes only under the write lock,
+    /// which no visitor runs under.
+    pub(crate) fn read(&self) -> RwLockReadGuard<'_, State> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The state, to change.
+    pub(crate) fn write(&self) -> RwLockWriteGuard<'_, State> {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The position of the last commit.
+    pub(crate) fn checkpoint(&self) -> Lsn {
+        self.read().checkpoint
+    }
+
+    /// The value of `key`, if it has one.
+    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, BackError> {
+        let (frozen, version) = {
+            let state = self.read();
+            if let Some(change) = state.active.get(key) {
+                return Ok(change.value().map(<[u8]>::to_vec));
+            }
+            (state.frozen.clone(), Arc::clone(&state.version))
+        };
+        if let Some(change) = frozen.as_deref().and_then(|table| table.get(key)) {
+            return Ok(change.value().map(<[u8]>::to_vec));
+        }
+        Ok(version.get(key)?.and_then(Change::into_value))
+    }
+
+    /// Copies out of the table that takes commits its changes from `from`
+    /// on with the prefix, a page's worth, and takes the tables behind it
+    /// as they are at that moment.
+    fn stretch(&self, query: &Query<'_>, from: Bound<&[u8]>, copied: &mut Gathered) -> Stretch {
+        copied.clear();
+        let state = self.read();
+        let mut cut = false;
+        for (key, change) in state.active.range(from) {
+            if !key.starts_with(query.prefix) {
+                break;
+            }
+            if copied.full(query.limit) {
+                cut = true;
+                break;
+            }
+            copied.push(key, change.value());
+        }
+        Stretch {
+            cut,
+            frozen: state.frozen.clone(),
+            version: Arc::clone(&state.version),
+        }
+    }
+
+    /// Calls `visit` with every key that starts with `prefix` and its
+    /// value, in key order, until `visit` returns false.
+    ///
+    /// The entries are gathered a page at a time; `visit` is never called
+    /// under the store's lock. Each page shows the store as it was when
+    /// the page was gathered.
+    pub(crate) fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), BackError> {
+        let query = Query {
+            prefix,
+            end: prefix_end(prefix),
+            limit: self.scan_page_bytes as u64,
+        };
+        let mut copied = Gathered::default();
+        let mut page = Gathered::default();
+        // The key the next page begins after, once there has been a page.
+        let mut after: Option<Vec<u8>> = None;
+        let mut next = Vec::new();
+        loop {
+            let from = match &after {
+                Some(key) => Bound::Excluded(&key[..]),
+                None => Bound::Included(prefix),
+            };
+            let stretch = self.stretch(&query, from, &mut copied);
+            page.clear();
+            let more = stretch.gather(&query, from, &copied, &mut page, &mut next)?;
+            if !page.visit(visit) || !more {
+                return Ok(());
+            }
+            let before = after.replace(mem::take(&mut next));
+            next = before.unwrap_or_default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_end_of_a_prefix_is_the_first_key_past_every_key_with_it() {
+        assert_eq!(prefix_end(b""), None);
+        assert_eq!(prefix_end(b"a"), Some(b"b".to_vec()));
+        assert_eq!(prefix_end(b"ab\xff\xff"), Some(b"ac".to_vec()));
+        assert_eq!(prefix_end(b"\xff\xff"), None);
+    }
+}

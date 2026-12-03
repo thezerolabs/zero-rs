@@ -32,6 +32,7 @@
 #![warn(missing_docs)]
 
 pub mod batches;
+pub mod dview;
 pub mod mem;
 pub mod segments;
 pub mod snapshot;

@@ -1,0 +1,408 @@
+//! A back kept in memory, for the tests of the front.
+//!
+//! What it holds durably lives in a [`MemBackDisk`], which a test keeps
+//! while it drops the store and opens it again, as a disk keeps its files
+//! across a crash. A set of changes handed to the back lives in the back
+//! itself until its steps have made it durable, so a store dropped before
+//! that loses the set and keeps the journal that holds it.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Bound;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+use zr_base::crc32c;
+use zr_core::{Lsn, StoreError};
+use zr_io::Dir;
+
+use super::back::{
+    Back, BackError, BackSettings, BackStats, BackVersion, BackupInfo, ChangeIter, Entry, Identity,
+    JournalMark, LogAnchor, Owed,
+};
+use super::table::{Change, Table, entry_size};
+
+/// The name of the one file a backup of a back kept in memory is.
+const BACKUP_NAME: &str = "back";
+const BACKUP_MAGIC: [u8; 4] = *b"ZRVM";
+
+type Entries = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// What was recorded when the view was made.
+#[derive(Debug)]
+struct Made {
+    identity: Identity,
+    secret: u64,
+}
+
+#[derive(Debug)]
+struct Durable {
+    made: Option<Made>,
+    entries: Arc<Entries>,
+    /// The sum of the sizes of the entries.
+    bytes: u64,
+    position: Lsn,
+    epoch: u64,
+    seq: u64,
+    /// The calls of `step` an install takes to become durable.
+    steps: u32,
+    /// While set, steps do nothing.
+    held: bool,
+    /// The calls of `wait` that are blocked.
+    waiting: u32,
+}
+
+/// The durable half of a back kept in memory: what a store over it finds
+/// again when it is opened after a crash.
+///
+/// It stands in for the store on disk behind the journal while that store
+/// is not built, so that the front (the journal, the table in memory, the
+/// bounds, open and the readers) can be tested against crashes. A test
+/// makes one, opens a [`DiskViewStore`](super::DiskViewStore) over it, and
+/// keeps it while it crashes the disk and opens the store again. Changes
+/// that reached it before the crash are there; a set of changes that was
+/// handed over and not yet made durable is gone, as it would be on a disk.
+///
+/// Clones share the same memory.
+#[derive(Clone)]
+pub struct MemBackDisk {
+    inner: Arc<(Mutex<Durable>, Condvar)>,
+}
+
+impl fmt::Debug for MemBackDisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemBackDisk").finish_non_exhaustive()
+    }
+}
+
+impl Default for MemBackDisk {
+    fn default() -> MemBackDisk {
+        MemBackDisk::new()
+    }
+}
+
+impl MemBackDisk {
+    /// An empty one. A set of changes handed to a back over it becomes
+    /// durable at the first step after it.
+    pub fn new() -> MemBackDisk {
+        MemBackDisk::taking(1)
+    }
+
+    /// An empty one over which a set of changes becomes durable at the
+    /// `steps`-th step after it was handed over; at the first if `steps`
+    /// is 0.
+    pub fn taking(steps: u32) -> MemBackDisk {
+        let durable = Durable {
+            made: None,
+            entries: Arc::new(Entries::new()),
+            bytes: 0,
+            position: Lsn(0),
+            epoch: 0,
+            seq: 0,
+            steps: steps.max(1),
+            held: false,
+            waiting: 0,
+        };
+        MemBackDisk {
+            inner: Arc::new((Mutex::new(durable), Condvar::new())),
+        }
+    }
+
+    /// From now on no step makes anything durable, until
+    /// [`MemBackDisk::release`].
+    pub fn hold(&self) {
+        self.lock().held = true;
+    }
+
+    /// Ends [`MemBackDisk::hold`] and wakes whoever waits.
+    pub fn release(&self) {
+        self.lock().held = false;
+        self.inner.1.notify_all();
+    }
+
+    /// Whether a store is waiting for its back now.
+    pub fn waiting(&self) -> bool {
+        self.lock().waiting > 0
+    }
+
+    /// The position up to which the changes are held durably.
+    pub fn position(&self) -> Lsn {
+        self.lock().position
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Durable> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A set of changes handed over and not yet durable.
+struct Pending {
+    changes: Arc<Table>,
+    upto: Lsn,
+    mark: JournalMark,
+    steps_left: u32,
+}
+
+/// The back kept in memory.
+pub(crate) struct MemBack {
+    disk: MemBackDisk,
+    pending: Option<Pending>,
+    version: Arc<MemVersion>,
+    installs: u64,
+}
+
+impl MemBack {
+    /// What is durable, as readers see it.
+    fn durable_version(durable: &Durable) -> Arc<MemVersion> {
+        Arc::new(MemVersion {
+            entries: Arc::clone(&durable.entries),
+            position: durable.position,
+        })
+    }
+}
+
+impl Back for MemBack {
+    /// The directory is not used: the back is in `settings.memory`.
+    fn open(
+        _dir: Arc<dyn Dir>,
+        identity: &Identity,
+        settings: &BackSettings,
+    ) -> Result<MemBack, BackError> {
+        let disk = settings.memory.clone();
+        let version = {
+            let mut durable = disk.lock();
+            match &mut durable.made {
+                None => {
+                    durable.made = Some(Made {
+                        identity: identity.clone(),
+                        secret: settings.secret,
+                    });
+                    durable.epoch = 1;
+                }
+                Some(made) => {
+                    let was = &made.identity;
+                    let same = was.partition == identity.partition
+                        && was.projection == identity.projection
+                        && was.cluster == identity.cluster
+                        && (was.app_version.is_empty()
+                            || identity.app_version.is_empty()
+                            || was.app_version == identity.app_version);
+                    if !same {
+                        return Err(StoreError::Invalid(format!(
+                            "the view was made as {was:?} and is opened as {identity:?}"
+                        ))
+                        .into());
+                    }
+                    if made.secret != settings.secret {
+                        return Err(StoreError::Invalid(
+                            "the view was made with another journal secret".into(),
+                        )
+                        .into());
+                    }
+                    // The declaration may be made or withdrawn.
+                    made.identity.reads_only_through_step = identity.reads_only_through_step;
+                }
+            }
+            MemBack::durable_version(&durable)
+        };
+        Ok(MemBack {
+            disk,
+            pending: None,
+            version,
+            installs: 0,
+        })
+    }
+
+    fn position(&self) -> (Lsn, JournalMark) {
+        let durable = self.disk.lock();
+        let mark = JournalMark {
+            epoch: durable.epoch,
+            seq: durable.seq,
+        };
+        (durable.position, mark)
+    }
+
+    fn install(
+        &mut self,
+        changes: Arc<Table>,
+        upto: Lsn,
+        mark: JournalMark,
+    ) -> Result<(), BackError> {
+        if self.pending.is_some() {
+            return Err(StoreError::Invalid(
+                "the back was handed a set of changes while it owes the one before".into(),
+            )
+            .into());
+        }
+        let durable = self.disk.lock();
+        if mark.epoch != durable.epoch {
+            return Err(StoreError::Invalid(format!(
+                "the back was handed changes of epoch {} of the journal and is in epoch {}",
+                mark.epoch, durable.epoch
+            ))
+            .into());
+        }
+        self.pending = Some(Pending {
+            changes,
+            upto,
+            mark,
+            steps_left: durable.steps,
+        });
+        Ok(())
+    }
+
+    fn step(&mut self, _budget: u64) -> Result<Owed, BackError> {
+        let Some(pending) = &mut self.pending else {
+            return Ok(Owed::default());
+        };
+        let mut durable = self.disk.lock();
+        if !durable.held {
+            pending.steps_left = pending.steps_left.saturating_sub(1);
+        }
+        if durable.held || pending.steps_left > 0 {
+            return Ok(Owed {
+                bytes: pending.changes.bytes(),
+            });
+        }
+        // The one atomic step: the entries, the position and the mark
+        // change together.
+        let mut entries = Entries::clone(&durable.entries);
+        let mut bytes = durable.bytes;
+        for (key, change) in pending.changes.range(Bound::Unbounded) {
+            let old = match change {
+                Change::Put(value) => {
+                    bytes += entry_size(key.len(), value.len());
+                    entries.insert(key.to_vec(), value.clone())
+                }
+                Change::Delete => entries.remove(key),
+            };
+            if let Some(old) = old {
+                bytes -= entry_size(key.len(), old.len());
+            }
+        }
+        durable.entries = Arc::new(entries);
+        durable.bytes = bytes;
+        durable.position = pending.upto;
+        durable.seq = pending.mark.seq;
+        self.version = MemBack::durable_version(&durable);
+        drop(durable);
+        self.installs += 1;
+        self.pending = None;
+        Ok(Owed::default())
+    }
+
+    fn ready(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn version(&self) -> Arc<dyn BackVersion> {
+        Arc::clone(&self.version) as Arc<dyn BackVersion>
+    }
+
+    /// One file, `back`: the magic `ZRVM`, the position, the epoch and the
+    /// number of the journal record, the anchor (a byte that says whether
+    /// there is one, then its three fields), the number of entries, each
+    /// entry as the lengths of its key and value and then both, and the
+    /// CRC-32C of all of it.
+    fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
+        let (bytes, info) = {
+            let durable = self.disk.lock();
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&BACKUP_MAGIC);
+            bytes.extend_from_slice(&durable.position.0.to_le_bytes());
+            bytes.extend_from_slice(&durable.epoch.to_le_bytes());
+            bytes.extend_from_slice(&durable.seq.to_le_bytes());
+            let anchor = anchor.unwrap_or(LogAnchor {
+                first: Lsn(0),
+                count: 0,
+                chain_hash: 0,
+            });
+            bytes.extend_from_slice(&anchor.first.0.to_le_bytes());
+            bytes.extend_from_slice(&anchor.count.to_le_bytes());
+            bytes.extend_from_slice(&anchor.chain_hash.to_le_bytes());
+            bytes.extend_from_slice(&(durable.entries.len() as u64).to_le_bytes());
+            for (key, value) in durable.entries.iter() {
+                bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(key);
+                bytes.extend_from_slice(value);
+            }
+            let crc = crc32c(&bytes);
+            bytes.extend_from_slice(&crc.to_le_bytes());
+            let info = BackupInfo {
+                position: durable.position,
+                mark: JournalMark {
+                    epoch: durable.epoch,
+                    seq: durable.seq,
+                },
+            };
+            (bytes, info)
+        };
+        let mut file = to.create(BACKUP_NAME)?;
+        file.write_at(0, &bytes)?;
+        file.sync()?;
+        to.sync()?;
+        Ok(info)
+    }
+
+    fn stats(&self) -> BackStats {
+        let durable = self.disk.lock();
+        BackStats {
+            entries: durable.entries.len() as u64,
+            bytes: durable.bytes,
+            installs: self.installs,
+        }
+    }
+}
+
+/// What a back kept in memory held durably at one moment.
+struct MemVersion {
+    entries: Arc<Entries>,
+    position: Lsn,
+}
+
+impl BackVersion for MemVersion {
+    fn position(&self) -> Lsn {
+        self.position
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Change>, BackError> {
+        Ok(self
+            .entries
+            .get(key)
+            .map(|value| Change::Put(value.clone())))
+    }
+
+    fn range(&self, from: Bound<&[u8]>, to: Bound<&[u8]>) -> Box<dyn ChangeIter + '_> {
+        // A map refuses a range that ends before it begins.
+        let empty = match (from, to) {
+            (Bound::Included(a), Bound::Included(b)) => a > b,
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b))
+            | (Bound::Excluded(a), Bound::Included(b)) => a >= b,
+            _ => false,
+        };
+        let inner = (!empty).then(|| self.entries.range::<[u8], _>((from, to)));
+        Box::new(MemIter { inner })
+    }
+
+    fn parts(&self) -> usize {
+        1
+    }
+
+    fn check(&self, _part: usize) -> Result<(), BackError> {
+        Ok(())
+    }
+}
+
+struct MemIter<'a> {
+    inner: Option<std::collections::btree_map::Range<'a, Vec<u8>, Vec<u8>>>,
+}
+
+impl ChangeIter for MemIter<'_> {
+    fn next(&mut self) -> Result<Option<Entry<'_>>, BackError> {
+        let next = self.inner.as_mut().and_then(Iterator::next);
+        Ok(next.map(|(key, value)| (&key[..], Some(&value[..]))))
+    }
+}
