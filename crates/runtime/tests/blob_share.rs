@@ -1,6 +1,7 @@
-//! A tenant's part of the blob queue: the blob jobs one port queues for one
-//! tenant are held by the rule that holds its requests in a partition's
-//! queue, so that one tenant cannot fill the queue for every other.
+//! An edge port's share of the blob queue, and a tenant's part of it: the
+//! blob jobs of a port, and of one tenant on it, are held by the rule and
+//! the arithmetic that hold its requests in a partition's queue, so that one
+//! tenant cannot fill the queue for every other, through one port or more.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -103,7 +104,7 @@ fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> 
                 assert_eq!(refusal.code, RefusalCode::Overloaded);
                 assert_eq!(
                     refusal.detail,
-                    "the tenant has its whole part of the blob queue in use"
+                    "the tenant has its whole part of this edge's share of the blob queue in use"
                 );
                 return queued;
             }
@@ -111,44 +112,26 @@ fn flood(port: &mut EdgePort<Ledger>, tenant: &'static [u8], next: &mut u64) -> 
     }
 }
 
-#[test]
-fn one_tenant_that_floods_the_blob_queue_leaves_another_tenant_half_of_the_rest() {
-    let gate = Arc::new(Gate::default());
-    let runtime = Runtime::builder(Ledger)
-        .memory()
-        .blobs(Gated {
-            inner: Box::new(zr_blob::MemBlobStore::new()),
-            gate: gate.clone(),
-        })
-        .configure(|cfg| {
-            cfg.blob_workers = 1;
-            cfg.blob_queue = 16;
-        })
-        .start()
-        .unwrap();
-    let mut port = runtime.edge(|| {}).unwrap();
-    // The one worker takes the first job and waits at the gate with it, so
-    // the jobs that follow stay in the queue.
-    let mut next = 0;
+/// Holds the one worker at the gate with a job of `port`'s, so that the
+/// jobs that follow stay in the queue.
+fn hold_worker(port: &mut EdgePort<Ledger>, gate: &Gate, next: &mut u64) {
+    gate.close();
+    *next += 1;
     port.store_blob_for(
         1,
-        next,
-        Bytes::from_static(b"a"),
-        Bytes::from_static(b"first"),
+        *next,
+        Bytes::from_static(b"x"),
+        Bytes::from_static(b"held"),
     )
     .unwrap();
     gate.wait_held();
+}
 
-    // Tenant a, alone, may hold half the queue; tenant b then half of what
-    // a leaves.
-    assert_eq!(flood(&mut port, b"a", &mut next), 8);
-    assert_eq!(flood(&mut port, b"b", &mut next), 4);
-    assert_eq!(port.tenant_refused(), 2);
-
-    gate.open();
+/// Reads `count` answers from `port`, each a blob stored.
+fn stored(port: &mut EdgePort<Ledger>, count: usize) {
     let mut stored = 0;
     let deadline = Instant::now() + LONG;
-    while stored < 1 + 8 + 4 {
+    while stored < count {
         assert!(Instant::now() < deadline, "the blobs were never stored");
         match port.poll() {
             Some(EdgeEvent::BlobStored { result, .. }) => {
@@ -159,20 +142,46 @@ fn one_tenant_that_floods_the_blob_queue_leaves_another_tenant_half_of_the_rest(
             None => std::thread::sleep(Duration::from_millis(1)),
         }
     }
+}
+
+#[test]
+fn one_tenant_that_floods_the_blob_queue_through_two_ports_leaves_another_tenant_room() {
+    let gate = Arc::new(Gate::default());
+    let runtime = Runtime::builder(Ledger)
+        .memory()
+        .blobs(Gated {
+            inner: Box::new(zr_blob::MemBlobStore::new()),
+            gate: gate.clone(),
+        })
+        .configure(|cfg| {
+            cfg.blob_workers = 1;
+            cfg.blob_queue = 64;
+        })
+        .start()
+        .unwrap();
+    // With two ports each has (64 - 64 / 8) / 3 = 18 places of the blob
+    // queue, as of a partition's queue of 64, and a tenant alone half that.
+    let mut first = runtime.edge(|| {}).unwrap();
+    let mut second = runtime.edge(|| {}).unwrap();
+    let mut next = 0;
+    hold_worker(&mut first, &gate, &mut next);
+
+    // Tenant a takes its part on each port; tenant b then finds half of
+    // what a leaves of the first port's share.
+    assert_eq!(flood(&mut first, b"a", &mut next), 9);
+    assert_eq!(flood(&mut second, b"a", &mut next), 9);
+    assert_eq!(flood(&mut first, b"b", &mut next), 4);
+    assert_eq!((first.tenant_refused(), second.tenant_refused()), (2, 1));
+
+    gate.open();
+    stored(&mut first, 1 + 9 + 4);
+    stored(&mut second, 9);
 
     // Once the queue has drained, tenant a has its part again.
-    gate.close();
-    next += 1;
-    port.store_blob_for(
-        1,
-        next,
-        Bytes::from_static(b"a"),
-        Bytes::from_static(b"again"),
-    )
-    .unwrap();
-    gate.wait_held();
-    assert_eq!(flood(&mut port, b"a", &mut next), 8);
+    hold_worker(&mut first, &gate, &mut next);
+    assert_eq!(flood(&mut first, b"a", &mut next), 9);
     gate.open();
-    drop(port);
+    stored(&mut first, 1 + 9);
+    drop((first, second));
     runtime.shutdown();
 }
