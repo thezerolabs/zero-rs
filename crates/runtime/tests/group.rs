@@ -468,6 +468,45 @@ fn a_group_of_one_keeps_what_it_acknowledged_across_a_restart() {
     assert_eq!(balance(&nodes, "dan").1, 11);
 }
 
+/// How often the store of a node's one partition found no room at a start
+/// to copy the file of its last batch.
+fn uncopied(nodes: &[Option<Runtime<Ledger>>]) -> u64 {
+    let node = nodes[0].as_ref().expect("the node");
+    let counted = node.handle().stats_snapshot(0).expect("the partition");
+    counted
+        .group
+        .as_deref()
+        .expect("a replica of a group")
+        .disk
+        .uncopied
+}
+
+#[test]
+fn a_restart_on_a_full_disk_counts_the_copy_of_the_last_batch_it_had_no_room_for() {
+    let disk = disk();
+    let net = Net::new(1);
+    let mut cfg = GroupConfig::new(9, 0, 1);
+    cfg.new_group = true;
+    cfg.tune = quick;
+    let node = start(&disk, cfg.clone(), net.links(0), |_| {}).unwrap();
+    let nodes = vec![Some(node)];
+    assert_eq!(deposit(&nodes, "gus", 1, 3).1, 3);
+    assert_eq!(uncopied(&nodes), 0);
+    for node in nodes {
+        node.unwrap().shutdown();
+    }
+
+    // Started again on a disk with no room left: the first start of a log
+    // with batches in it has no spare file to copy the last batch into.
+    disk.set_room(Some(0));
+    let net = Net::new(1);
+    let node = start(&disk, cfg, net.links(0), |_| {});
+    disk.set_room(None);
+    let nodes = vec![Some(node.unwrap())];
+    assert_eq!(uncopied(&nodes), 1);
+    assert_eq!(deposit(&nodes, "gus", 2, 4).1, 7);
+}
+
 #[test]
 fn a_node_whose_superblock_is_gone_is_never_formatted_as_a_new_group() {
     let disk = disk();

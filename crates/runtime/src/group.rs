@@ -1800,11 +1800,12 @@ pub(crate) fn start<A: App, H: Hooks<A>>(s: Start<A, H>) -> Result<Runtime<A>, R
         // of what the readers do only their listings of the log are
         // counted.
         let tally = Arc::new(AtomicDiskStats::default());
-        let (mut store, boot, _) = BatchStore::boot(
+        let (mut store, boot, found) = BatchStore::boot(
             CountedDir::over(dirs.log.clone(), &tally),
             CountedDir::over(dirs.meta.clone(), &tally),
         )
         .map_err(io)?;
+        tally.started(&found);
         // Without a standby that takes snapshots, the replica keeps its
         // whole log, and has no snapshot to send or to start from.
         let snapshots = dirs.snapshots.filter(|_| cfg.snapshot_every > 0);

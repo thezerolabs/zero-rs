@@ -24,6 +24,7 @@ use std::time::Instant;
 use zr_base::CachePadded;
 use zr_core::Lsn;
 use zr_engine::EngineStats;
+use zr_store::batches::BootStats;
 
 /// One partition's counters, read without asking the partition.
 ///
@@ -416,6 +417,11 @@ pub struct DiskStats {
     /// on whichever thread reads: the standby, the engine, a subscription
     /// catching up. The store's own listings are with its calls (DX22021).
     pub reader_lists: u64,
+    /// Starts of the store that found no room on the disk to copy the file
+    /// of the last batch, and so left that file, and its name, as the
+    /// append that made it left them: what the store's start counts as
+    /// `uncopied`.
+    pub uncopied: u64,
 }
 
 impl DiskStats {
@@ -447,6 +453,7 @@ impl DiskStats {
         self.others += other.others;
         self.other_calls.add(&other.other_calls);
         self.other.add(&other.other);
+        self.uncopied += other.uncopied;
     }
 
     fn since(&self, earlier: &DiskStats) -> DiskStats {
@@ -466,6 +473,7 @@ impl DiskStats {
             other_calls: self.other_calls.since(&earlier.other_calls),
             other: self.other.since(&earlier.other),
             reader_lists: self.reader_lists.saturating_sub(earlier.reader_lists),
+            uncopied: self.uncopied.saturating_sub(earlier.uncopied),
         }
     }
 }
@@ -495,6 +503,7 @@ pub(crate) struct AtomicDiskStats {
     others: AtomicU64,
     other_calls: AtomicDiskCalls,
     other: AtomicTimes,
+    uncopied: AtomicU64,
 }
 
 impl AtomicDiskStats {
@@ -529,6 +538,12 @@ impl AtomicDiskStats {
             }
         }
         bump(&self.unplaced, 1);
+    }
+
+    /// What the store's start found and did, as far as these figures show
+    /// it.
+    pub(crate) fn started(&self, boot: &BootStats) {
+        bump(&self.uncopied, boot.uncopied);
     }
 
     /// A reader of the log listed its directory. Any thread may say so.
@@ -577,6 +592,7 @@ impl AtomicDiskStats {
             other_calls: self.other_calls.load(),
             other: self.other.load(),
             reader_lists: self.reader_lists.load(relaxed),
+            uncopied: self.uncopied.load(relaxed),
         }
     }
 }
