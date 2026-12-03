@@ -7,6 +7,13 @@
 //! it. When the replica leaves the view, the append in flight fails with
 //! [`LogError::SteppedDown`], and so does every later one.
 //!
+//! The log has two points. [`Log::last`] is where the last append completed:
+//! the point at which the replica's driver settled it ([`Feed::settle_at`]).
+//! [`Log::durable`] is how far the group has committed this log, and moves
+//! only on proof that the replica's log up to the settled point is still
+//! the one this log wrote. Today every append settles at the commit point,
+//! so the two meet at every completion.
+//!
 //! Everything that reads the log, the engine's replay and its followers,
 //! reads the replica's own store through a [`Bounded`] reader, which stops at
 //! the replica's [`ReadPoint`]: the log can hold batches past the commit
@@ -205,8 +212,11 @@ struct Cell {
     /// The last position and chain hash of the batch the replica has.
     flying: Option<(Lsn, u64)>,
     done: Option<Result<Lsn, LogError>>,
-    /// The last position the group has committed for this log.
-    durable: Lsn,
+    /// The last position of the last append completed.
+    settled: Lsn,
+    /// The replica's chain hash at `settled` when it was completed; `None`
+    /// while `settled` is where the log started, which is durable.
+    settled_hash: Option<u64>,
 }
 
 fn lock(cell: &Mutex<Cell>) -> MutexGuard<'_, Cell> {
@@ -217,6 +227,8 @@ fn lock(cell: &Mutex<Cell>) -> MutexGuard<'_, Cell> {
 /// one view.
 pub struct ReplicatedLog {
     cell: Arc<Mutex<Cell>>,
+    /// The durable point, moved under the cell's lock and read without it.
+    durable: Arc<AtomicU64>,
     point: ReadPoint,
     open: OpenReader,
     max_batch: usize,
@@ -226,6 +238,7 @@ pub struct ReplicatedLog {
 /// replica.
 pub struct Feed {
     cell: Arc<Mutex<Cell>>,
+    durable: Arc<AtomicU64>,
 }
 
 /// A log for an engine on a primary whose group has committed up to
@@ -244,21 +257,30 @@ pub fn replicated(
         has_pending: false,
         flying: None,
         done: None,
-        durable,
+        settled: durable,
+        settled_hash: None,
     }));
+    let durable = Arc::new(AtomicU64::new(durable.0));
     let log = ReplicatedLog {
         cell: cell.clone(),
+        durable: durable.clone(),
         point,
         open,
         max_batch: max_batch_bytes.saturating_sub(BATCH_HEADER),
     };
-    (log, Feed { cell })
+    (log, Feed { cell, durable })
 }
 
 impl Log for ReplicatedLog {
-    /// The last position the group has committed for this log.
+    /// The last position of the last append completed.
     fn last(&self) -> Lsn {
-        lock(&self.cell).durable
+        lock(&self.cell).settled
+    }
+
+    /// The last position the group has committed for this log, at or below
+    /// [`Log::last`].
+    fn durable(&self) -> Lsn {
+        Lsn(self.durable.load(Ordering::Acquire))
     }
 
     fn first(&self) -> Lsn {
@@ -311,7 +333,8 @@ impl Log for ReplicatedLog {
         from: Lsn,
         visit: &mut dyn FnMut(Lsn, &[u8]) -> Result<(), LogError>,
     ) -> Result<(), LogError> {
-        let last = self.last();
+        // What only memory may hold is not read back.
+        let last = self.durable();
         let mut reader = self.reader()?;
         let mut at = from;
         while at <= last {
@@ -407,8 +430,14 @@ impl Feed {
     /// Completes the append in flight once `point` covers it with the
     /// replica's own chain hash still in place. Returns whether it did, and
     /// the engine has a completion to collect.
+    ///
+    /// Every call also moves the durable point as far as the replica's
+    /// commit point and the last append completed, and the durable point is
+    /// moved before a completion is published, so the engine sees it no
+    /// later than the completion.
     pub fn settle_at(&self, replica: &Replica, point: Lsn) -> bool {
         let mut cell = lock(&self.cell);
+        self.make_durable(&mut cell, replica);
         let Some((last, hash)) = cell.flying else {
             return false;
         };
@@ -419,7 +448,9 @@ impl Feed {
         }
         cell.flying = None;
         if replica.hash_at(last) == Some(hash) {
-            cell.durable = last;
+            cell.settled = last;
+            cell.settled_hash = Some(hash);
+            self.make_durable(&mut cell, replica);
             cell.done = Some(Ok(last));
         } else {
             // Another batch was committed where this one was: this replica
@@ -434,6 +465,37 @@ impl Feed {
             }));
         }
         true
+    }
+
+    /// Moves the durable point to the replica's commit point, as far as the
+    /// last append completed, while the replica's chain hash there is still
+    /// the one it had when the append completed: proof that its log up to
+    /// there is the one this log wrote. A different hash there means another
+    /// primary's batches replaced it, and the log takes no more appends. A
+    /// position whose hash the replica no longer knows proves nothing, and
+    /// the point waits.
+    fn make_durable(&self, cell: &mut Cell, replica: &Replica) {
+        let to = replica.commit().min(cell.settled);
+        if to.0 <= self.durable.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(hash) = cell.settled_hash else {
+            return;
+        };
+        match replica.hash_at(cell.settled) {
+            Some(now) if now == hash => {
+                self.durable.fetch_max(to.0, Ordering::Release);
+            }
+            Some(_) => {
+                if cell.end.is_none() {
+                    cell.end = Some(End::SteppedDown {
+                        view: replica.view(),
+                        leader: replica.leader(),
+                    });
+                }
+            }
+            None => {}
+        }
     }
 
     /// The replica has left the view: what is in flight fails, and so does
