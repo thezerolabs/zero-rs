@@ -126,6 +126,76 @@ fn a_newest_snapshot_that_is_lost_or_damaged_is_passed_over_for_the_one_before()
     }
 }
 
+/// A world whose log is released behind its snapshots, run until the log
+/// no longer holds its first records and two snapshots are held. Returns
+/// the positions of the two, older first, and the log's first record.
+fn released(seed: u64) -> (World<Ledger>, Lsn, Lsn, Lsn) {
+    let mut world = world(SimConfig {
+        seed,
+        snapshot_every: 3,
+        segment_size: 4096,
+        release: true,
+        ..SimConfig::default()
+    });
+    for amount in 1..=120 {
+        world.command(b"alice", None, Command::Deposit(amount));
+        world.settle();
+    }
+    let first = world.first_held().unwrap_or_else(|e| fail(&world, e));
+    if first <= Lsn(1) {
+        fail(&world, "the log was not released");
+    }
+    let held = intact(&world);
+    let [(older, _), (newest, _)] = &held[..] else {
+        fail(&world, format!("{} snapshots are held", held.len()));
+    };
+    let (older, newest) = (*older, *newest);
+    if older.next() < first {
+        fail(
+            &world,
+            format!("the log starts at {first}, past the snapshot at {older}"),
+        );
+    }
+    (world, older, newest, first)
+}
+
+#[test]
+fn a_start_after_the_newest_snapshot_rotted_behind_a_released_log_takes_the_one_before_and_the_log()
+{
+    let (mut world, older, newest, _) = released(7);
+    assert_eq!(world.snapshots().damage_newest(), Some(newest));
+    let (recovery, _) = crash(&mut world);
+    assert_eq!(recovery.snapshot, Some(older));
+    assert_eq!(world.engine().state().balance(b"alice"), 7260);
+}
+
+#[test]
+fn a_start_with_no_whole_snapshot_behind_a_released_log_halts_and_names_the_damage_and_the_records()
+{
+    let (mut world, older, newest, first) = released(8);
+    assert_eq!(world.snapshots().damage_newest(), Some(newest));
+    assert_eq!(world.snapshots().damage_newest(), Some(older));
+    for _ in 0..2 {
+        let error = match world.crash() {
+            Ok(recovery) => fail(
+                &world,
+                format!("the start went on from {:?}", recovery.snapshot),
+            ),
+            Err(error) => error,
+        };
+        let text = error.to_string();
+        assert!(error.is_damage(), "{text}");
+        for lsn in [older, newest] {
+            assert!(
+                text.contains(&format!("snapshot at {lsn}")),
+                "{text} does not name the snapshot at {lsn}"
+            );
+        }
+        let lacking = format!("records 1 to {}", first.0 - 1);
+        assert!(text.contains(&lacking), "{text} does not say {lacking}");
+    }
+}
+
 #[test]
 fn a_failed_save_stops_the_store_until_the_next_recovery() {
     let mut world = world(SimConfig {
