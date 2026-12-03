@@ -769,8 +769,9 @@ fn a_reply_that_cannot_be_sealed_stops_the_caller() {
     spent().encode_reply(&Reply { balance: 1 }, &mut out);
 }
 
-/// An application that breaks the rule every encoder must keep: it writes
-/// from the start of the buffer instead of appending.
+/// An application written as if each buffer it is handed were empty: it
+/// clears or replaces the buffer before it writes. It has a snapshot only of
+/// a state that holds something.
 #[derive(Clone, Debug)]
 struct Overwrites;
 
@@ -821,7 +822,7 @@ impl App for Overwrites {
     fn snapshot(&self, state: &Vec<u8>, out: &mut Vec<u8>) -> bool {
         out.clear();
         out.extend_from_slice(state);
-        true
+        !state.is_empty()
     }
 }
 
@@ -829,25 +830,89 @@ fn overwrites() -> Sealed<Overwrites> {
     Sealed::new(Overwrites, ring(Algorithm::Aes256Gcm), SEED)
 }
 
+/// What a buffer that held `prefix` holds after an [`Overwrites`] item was
+/// sealed into it: `prefix` as it was, then one sealed item that opens as
+/// `kind` to `plain`, and the plaintext nowhere in the clear.
+fn sealed_after(app: &Sealed<Overwrites>, kind: Kind, prefix: &[u8], out: &[u8], plain: &[u8]) {
+    assert_eq!(&out[..prefix.len()], prefix, "what was there is left");
+    let item = &out[prefix.len()..];
+    assert_eq!(item.len(), plain.len() + OVERHEAD);
+    assert_eq!(app.open(kind, item).unwrap(), plain);
+    assert!(
+        !out.windows(8).any(|w| w == &plain[..8]),
+        "no plaintext in the clear"
+    );
+}
+
+/// The prefixes a buffer is handed with: none, as the engine hands every
+/// buffer, and some bytes already there.
+const PREFIXES: [&[u8]; 2] = [b"", b"prefix"];
+
 #[test]
-#[should_panic(expected = "a fact could not be sealed: the plaintext was not appended")]
-fn a_fact_encoder_that_does_not_append_is_caught() {
-    let mut out = Vec::new();
-    overwrites().encode_fact(&vec![7u8; 64], &mut out);
+fn a_fact_encoder_that_clears_its_buffer_is_sealed_as_it_wrote() {
+    let app = overwrites();
+    for prefix in PREFIXES {
+        let mut out = prefix.to_vec();
+        app.encode_fact(&vec![7u8; 64], &mut out);
+        sealed_after(&app, Kind::Fact, prefix, &out, &[7u8; 64]);
+        assert_eq!(
+            app.decode_fact(&out[prefix.len()..]).unwrap(),
+            vec![7u8; 64]
+        );
+    }
 }
 
 #[test]
-#[should_panic(expected = "a reply could not be sealed: the plaintext was not appended")]
-fn a_reply_encoder_that_does_not_append_is_caught() {
-    let mut out = b"prefix".to_vec();
-    overwrites().encode_reply(&vec![7u8; 64], &mut out);
+fn a_reply_encoder_that_replaces_its_buffer_is_sealed_as_it_wrote() {
+    let app = overwrites();
+    for prefix in PREFIXES {
+        let mut out = prefix.to_vec();
+        app.encode_reply(&vec![7u8; 64], &mut out);
+        sealed_after(&app, Kind::Reply, prefix, &out, &[7u8; 64]);
+        assert_eq!(
+            app.decode_reply(&out[prefix.len()..]).unwrap(),
+            vec![7u8; 64]
+        );
+    }
 }
 
 #[test]
-#[should_panic(expected = "a snapshot could not be sealed: the plaintext was not appended")]
-fn a_snapshot_that_does_not_append_is_caught() {
+fn a_snapshot_that_clears_its_buffer_is_sealed_as_it_wrote() {
+    let app = overwrites();
+    for prefix in PREFIXES {
+        let mut out = prefix.to_vec();
+        assert!(app.snapshot(&vec![7u8; 64], &mut out));
+        sealed_after(&app, Kind::Snapshot, prefix, &out, &[7u8; 64]);
+    }
+}
+
+#[test]
+fn a_snapshot_that_clears_its_buffer_and_has_none_leaves_the_buffer_as_it_was() {
+    let app = overwrites();
+    for prefix in PREFIXES {
+        let mut out = prefix.to_vec();
+        assert!(!app.snapshot(&Vec::new(), &mut out));
+        assert_eq!(out, prefix);
+    }
+}
+
+/// The engine encodes each fact into one buffer it empties and uses again.
+/// Sealed there, a fact takes no more room the second time than the first.
+#[test]
+fn sealing_into_a_buffer_used_again_takes_no_more_room_after_the_first_time() {
+    let app = sealed(Algorithm::Aes256Gcm);
+    let fact = deposit(5, b"for the roof fund");
     let mut out = Vec::new();
-    overwrites().snapshot(&vec![7u8; 64], &mut out);
+    app.encode_fact(&fact, &mut out);
+    let first = out.clone();
+    let room = out.capacity();
+    for _ in 0..100 {
+        out.clear();
+        app.encode_fact(&fact, &mut out);
+        assert_eq!(out.capacity(), room);
+        assert_eq!(out.len(), first.len());
+        assert_eq!(app.decode_fact(&out).unwrap(), fact);
+    }
 }
 
 #[test]
