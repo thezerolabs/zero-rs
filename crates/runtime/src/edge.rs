@@ -413,9 +413,13 @@ pub struct EdgePort<A: App> {
     held_in: Box<[usize]>,
     /// The tenant each subscription the port made under a tenant was made
     /// for, by connection and request id, until it ends, so that its drop
-    /// is counted under that tenant. Request ids are the client's choice,
-    /// so the map hashes them with a random key.
-    subscribed: HashMap<(u64, u64), SmallBytes>,
+    /// is counted under that tenant, and whether the partition has taken it
+    /// (answered `Subscribed`): a refusal for its ids ends it only before
+    /// then, when it is the subscribe's own; one after is of another
+    /// request with the same ids, such as an unsubscribe, which leaves the
+    /// subscription as it was. Request ids are the client's choice, so the
+    /// map hashes them with a random key.
+    subscribed: HashMap<(u64, u64), (SmallBytes, bool)>,
     /// The partitions sent to since the port was last flushed, each once.
     touched: Vec<PartitionId>,
     /// Whether each partition is in `touched`.
@@ -845,7 +849,7 @@ impl<A: App> EdgePort<A> {
         let message = Request::Subscribe { to, key, after };
         self.send((conn, request), partition, slot, waiting, message)?;
         if slot != NO_TENANT {
-            self.subscribed.insert((conn, request), tenant);
+            self.subscribed.insert((conn, request), (tenant, false));
         }
         Ok(())
     }
@@ -913,7 +917,8 @@ impl<A: App> EdgePort<A> {
         let tenant = if self.subscribed.is_empty() {
             SmallBytes::new()
         } else {
-            self.subscribed.remove(&(conn, request)).unwrap_or_default()
+            let made = self.subscribed.remove(&(conn, request));
+            made.map(|(tenant, _)| tenant).unwrap_or_default()
         };
         let to = self.token(conn, request);
         let key = key.into();
@@ -1271,16 +1276,34 @@ impl<A: App> EdgePort<A> {
             && let EdgeEvent::Outcome {
                 conn,
                 request,
-                outcome:
-                    Outcome::Unsubscribed
-                    | Outcome::Lagged { .. }
-                    | Outcome::Ended { .. }
-                    | Outcome::Refused(_),
+                outcome,
             } = &event
         {
-            self.subscribed.remove(&(*conn, *request));
+            self.subscription_answered((*conn, *request), outcome);
         }
         Some(event)
+    }
+
+    /// Notes what `outcome` says of the subscription made under a tenant
+    /// with the ids `ids`, if there is one: that the partition has taken
+    /// it, or that it has ended (see the port's `subscribed`).
+    fn subscription_answered(&mut self, ids: (u64, u64), outcome: &Outcome<A>) {
+        match outcome {
+            Outcome::Subscribed { .. } => {
+                if let Some((_, taken)) = self.subscribed.get_mut(&ids) {
+                    *taken = true;
+                }
+            }
+            Outcome::Refused(_) => {
+                if self.subscribed.get(&ids).is_some_and(|(_, taken)| !taken) {
+                    self.subscribed.remove(&ids);
+                }
+            }
+            Outcome::Unsubscribed | Outcome::Lagged { .. } | Outcome::Ended { .. } => {
+                self.subscribed.remove(&ids);
+            }
+            _ => {}
+        }
     }
 
     /// Says that the edge is about to sleep in its poller, after flushing
@@ -3265,6 +3288,39 @@ mod tests {
             port.command(1, request, of("a", "k"), None, 1).unwrap();
         }
         assert_eq!(drain(&mut port), 3);
+    }
+
+    #[test]
+    fn a_refusal_for_a_taken_subscriptions_ids_leaves_its_tenant_and_one_before_it_was_taken_ends_it()
+     {
+        let gate = Arc::new(Gate::default());
+        let runtime = held_with(&gate, 1, |cfg| cfg.request_queue = 64);
+        let mut port = runtime.edge(|| {}).unwrap();
+        let a = SmallBytes::from("a");
+        port.subscribe_for(1, 7, "a", "k", None).unwrap();
+        assert_eq!(drain(&mut port), 1);
+        assert_eq!(port.subscribed.get(&(1, 7)), Some(&(a.clone(), true)));
+        // A refusal for the same ids once the partition has taken the
+        // subscription is of another request, and leaves it.
+        let refused = |conn, request| EdgeEvent::Outcome {
+            conn,
+            request,
+            outcome: Outcome::Refused(Refusal::overloaded(1)),
+        };
+        port.me.answer(refused(1, 7));
+        assert!(port.poll().is_some_and(|event| event.target() == (1, 7)));
+        assert!(port.subscribed.contains_key(&(1, 7)));
+        // One before is the subscribe's own, and ends it.
+        port.subscribed.insert((1, 8), (a.clone(), false));
+        port.me.answer(refused(1, 8));
+        assert!(port.poll().is_some_and(|event| event.target() == (1, 8)));
+        assert!(!port.subscribed.contains_key(&(1, 8)));
+        // The answer to its unsubscribe ends the one taken.
+        port.unsubscribe_for(1, 7, "a", "k").unwrap();
+        assert_eq!(drain(&mut port), 1);
+        assert!(port.subscribed.is_empty());
+        drop(port);
+        runtime.shutdown();
     }
 
     #[test]
