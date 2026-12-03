@@ -210,25 +210,12 @@ impl<A: App, T> Park<A, T> {
         self.len == 0
     }
 
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
-    }
-
     pub(crate) fn slot(&self, at: u32) -> &Slot<A, T> {
         &self.slots[at as usize]
     }
 
     pub(crate) fn slot_mut(&mut self, at: u32) -> &mut Slot<A, T> {
         &mut self.slots[at as usize]
-    }
-
-    pub(crate) fn caller(&self, at: u32) -> Caller<'_> {
-        let s = &self.slots[at as usize];
-        Caller {
-            key: &s.bytes[..s.key],
-            principal: &s.bytes[s.key..s.principal],
-            tenant: &s.bytes[s.principal..],
-        }
     }
 
     pub(crate) fn key(&self, at: u32) -> &[u8] {
@@ -536,15 +523,6 @@ impl<A: App, T> Park<A, T> {
             .iter()
             .find(|&&(at, turn, _)| Park::waits(&self.slots[at as usize], turn))
             .map(|&(_, _, since)| since)
-    }
-
-    /// Every slot in use, first of its chain or not.
-    pub(crate) fn in_use(&self) -> impl Iterator<Item = u32> + '_ {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.used)
-            .map(|(i, _)| i as u32)
     }
 
     /// Takes every request set aside, in no particular order, and forgets

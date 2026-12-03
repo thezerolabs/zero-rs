@@ -325,20 +325,14 @@ impl Table {
     }
 
     /// Entries resident, partial counters included.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len() - self.free.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn pinned_bytes(&self) -> usize {
         self.pinned_bytes
-    }
-
-    pub(crate) fn operands(&self) -> usize {
-        self.ops.len
-    }
-
-    pub(crate) fn pinned_ranges(&self) -> usize {
-        self.ranges_len
     }
 
     fn kind(&self, table: TableId) -> usize {
@@ -665,7 +659,13 @@ impl Table {
 
     fn set_lanes(&mut self, id: u32, lanes: &[i128]) {
         self.resize(id, lanes.len() * 16);
-        for (chunk, lane) in self.value_mut(id).chunks_exact_mut(16).zip(lanes) {
+        for (chunk, lane) in self
+            .value_mut(id)
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(lanes)
+        {
             chunk.copy_from_slice(&lane.to_le_bytes());
         }
     }
@@ -1847,7 +1847,12 @@ mod tests {
                 match rng.below(100) {
                     0..30 => {
                         let mut m = history.last().cloned().unwrap_or_default();
-                        assert!(t.make_room(1), "room for one record");
+                        if !t.make_room(1) {
+                            // The engine waits for its standby's version
+                            // when what is pinned above R leaves no room.
+                            t.advance(p);
+                        }
+                        assert!(t.make_room(1), "room for one record: {:?}", t.short());
                         record(&mut rng, &mut t, &mut m, p.next());
                         history.push(m);
                     }

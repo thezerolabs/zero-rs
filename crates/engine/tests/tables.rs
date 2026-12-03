@@ -1322,8 +1322,15 @@ fn bounds_refuse_the_new_command() {
 /// loads, versions and evictions in an order the seed picks.
 #[test]
 fn order_per_key_kept() {
+    // Room for a dozen fills above the newest version: the table's bounds
+    // are other tests', and here every command is taken.
+    let cfg = EngineConfig {
+        state_table_bytes: 8 << 20,
+        pin_bytes: 16 << 20,
+        ..small()
+    };
     for seed in 0..8 {
-        let mut rig = Rig::new(small(), Mode::Mixed(seed));
+        let mut rig = Rig::new(cfg.clone(), Mode::Mixed(seed));
         let mut rng = Rng::new(seed);
         let keys: Vec<Vec<u8>> = (0..6).map(record).collect();
         let mut sent: Vec<Vec<(u64, u8)>> = vec![Vec::new(); keys.len()];
@@ -1365,7 +1372,15 @@ fn order_per_key_kept() {
                 .filter(|(t, _)| rig.accepted(*t))
                 .map(|&(_, tag)| tag)
                 .collect();
-            assert_eq!(want.len(), sent.len(), "seed {seed}: every one accepted");
+            let refused: Vec<_> = sent
+                .iter()
+                .filter(|(t, _)| !rig.accepted(*t))
+                .map(|(t, _)| rig.out.get(t))
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "seed {seed}: every one accepted: {refused:?}"
+            );
             assert_eq!(rig.value(R, key), Some(want), "seed {seed}");
         }
     }

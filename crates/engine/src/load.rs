@@ -77,14 +77,6 @@ pub struct LoadJob {
     pub(crate) high: bool,
 }
 
-fn bound(edge: Edge, key: &[u8]) -> Bound<&[u8]> {
-    match edge {
-        Edge::Open => Bound::Unbounded,
-        Edge::In => Bound::Included(key),
-        Edge::Out => Bound::Excluded(key),
-    }
-}
-
 /// The bound that leaves out an end already read.
 fn inner(edge: Edge, key: &[u8]) -> Bound<&[u8]> {
     match edge {
@@ -362,18 +354,6 @@ impl LoadJob {
     /// The key a key load asks for.
     pub(crate) fn key(&self) -> &[u8] {
         &self.start.1
-    }
-
-    /// The range a range load asks for.
-    pub(crate) fn range(&self) -> KeyRange<'_> {
-        let r = KeyRange::new(
-            bound(self.start.0, &self.start.1),
-            bound(self.end.0, &self.end.1),
-        );
-        match self.shape {
-            Shape::Range { reverse: true, .. } => r.rev(),
-            _ => r,
-        }
     }
 }
 
