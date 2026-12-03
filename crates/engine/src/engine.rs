@@ -467,9 +467,30 @@ enum Class {
     CatchUp(u64),
 }
 
+/// Which of the log's two points an outcome waits for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Point {
+    /// Where the log's appends complete, or the durable point once it is
+    /// past that: for an answer to a request made with
+    /// [`Promise::Replicated`], and every item of a subscription made so.
+    Settled,
+    /// The durable point: for everything else.
+    Durable,
+}
+
+impl Point {
+    fn of(promise: Promise) -> Point {
+        match promise {
+            Promise::Durable => Point::Durable,
+            Promise::Replicated => Point::Settled,
+        }
+    }
+}
+
 struct Held<A: App, T> {
-    /// Released once this position is durable.
+    /// Released once this position has reached the point `at` names.
     gate: Lsn,
+    at: Point,
     class: Class,
     token: T,
     outcome: Outcome<A>,
@@ -550,8 +571,14 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     pushes: usize,
     commits: VecDeque<Commit<A>>,
     subs: Subs<T>,
+    /// The subscriptions made at the settled point, whose every item waits
+    /// for that point. Kept apart from `subs`, which wait for the durable
+    /// point; a subscription keeps the point it was made at.
+    mem_subs: Subs<T>,
     /// Subscriptions catching up from the log.
     jobs: Jobs<T>,
+    /// The catch-ups in `jobs` made at the settled point.
+    mem_jobs: Vec<u64>,
     /// Catch-ups with a part to hand out, in the order they got it.
     starting: VecDeque<u64>,
     /// Catch-ups that could not park an item, while one is being parked.
@@ -684,7 +711,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             pushes: 0,
             commits: VecDeque::new(),
             subs: Subs::new(),
+            mem_subs: Subs::new(),
             jobs: Jobs::new(),
+            mem_jobs: Vec::new(),
             starting: VecDeque::new(),
             over: Vec::new(),
             stopped: None,
@@ -937,7 +966,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     pub fn stats(&self) -> EngineStats {
         let mut s = self.stats.clone();
         s.waiting = self.waiting;
-        s.subscriptions = self.subs.len() + self.jobs.len();
+        s.subscriptions = self.subscriptions();
         s.remembered = self.core.idem.len();
         s.timers = self.core.timers.len();
         s.assigned = self.assigned;
@@ -959,18 +988,6 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
     }
 
-    /// Decides a command, as [`Engine::command`] does, under `promise`.
-    pub fn command_with(
-        &mut self,
-        token: T,
-        caller: &Caller<'_>,
-        idem: Option<IdemKey>,
-        command: A::Command,
-        _promise: Promise,
-    ) {
-        self.command(token, caller, idem, command);
-    }
-
     /// Decides a command.
     ///
     /// The outcome is `Accepted`, `Rejected` or `Refused`, and comes out of
@@ -984,6 +1001,25 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         caller: &Caller<'_>,
         idem: Option<IdemKey>,
         command: A::Command,
+    ) {
+        self.command_with(token, caller, idem, command, Promise::Durable);
+    }
+
+    /// Decides a command, as [`Engine::command`] does, under `promise`.
+    ///
+    /// Under [`Promise::Replicated`] its `Accepted` is released once the
+    /// records it rests on are where the log's appends complete
+    /// ([`Engine::settled`]), and so is the reply to a repeat. A rejection
+    /// and a refusal that rests on the state wait for the durable point
+    /// whatever the promise: they say what records came to, and those may
+    /// still be lost.
+    pub fn command_with(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        idem: Option<IdemKey>,
+        command: A::Command,
+        promise: Promise,
     ) {
         self.check();
         // A poisoned engine is stopped by now, and stays poisoned: the
@@ -1017,7 +1053,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             );
             self.refuse(token, refusal);
         } else {
-            self.decide(token, caller, idem, command);
+            self.decide(token, caller, idem, command, Point::of(promise));
         }
         self.inside = poisoned;
     }
@@ -1028,6 +1064,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         caller: &Caller<'_>,
         idem: Option<IdemKey>,
         mut command: A::Command,
+        at: Point,
     ) {
         self.stats.commands += 1;
         if let Some(refusal) = self.no_room() {
@@ -1054,13 +1091,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 )),
             };
             self.stats.duplicates += 1;
-            // The reply rests on the first command alone. Once that is
-            // durable the reply reveals nothing that is not, so it waits for
-            // nothing (D161).
-            if lsn <= self.durable {
-                return self.ready_now(token, outcome);
+            // The reply rests on the first command alone. Once that has
+            // reached the point this request waits for, the reply reveals
+            // nothing that has not, so it waits for nothing (D161). A reply
+            // that cannot be decoded is a refusal, and waits for the durable
+            // point.
+            let (at, gate) = match &outcome {
+                Outcome::Refused(_) => (Point::Durable, Lsn::ZERO),
+                _ => (at, self.gate_at(lsn)),
+            };
+            if lsn <= self.point(at) {
+                return self.ready_at(gate, token, outcome);
             }
-            return self.hold(token, outcome);
+            return self.hold_at(at, token, outcome);
         }
 
         let ctx = DecideCtx {
@@ -1093,7 +1136,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // not durable yet, so it waits for them like any other.
             self.stats.accepted += 1;
             let position = self.position();
-            return self.hold(
+            return self.hold_at(
+                at,
                 token,
                 Outcome::Accepted {
                     position,
@@ -1122,7 +1166,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             partition: self.cfg.partition,
             lsn,
         };
-        self.hold(
+        self.hold_at(
+            at,
             token,
             Outcome::Accepted {
                 position,
@@ -1151,14 +1196,16 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Answers a query, as [`Engine::query`] does, read at the point
-    /// `promise` names.
+    /// `promise` names: under [`Promise::Replicated`] the answer is released
+    /// once every record it reflects is where the log's appends complete
+    /// ([`Engine::settled`]). A refusal waits for the durable point.
     pub fn query_with(
         &mut self,
         token: T,
         caller: &Caller<'_>,
         after: Option<Lsn>,
         query: &A::Query,
-        _promise: Promise,
+        promise: Promise,
     ) {
         self.check();
         if let Some(refusal) = self.no_room() {
@@ -1194,7 +1241,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         };
         self.stats.queries += 1;
         let position = self.position();
-        self.hold(token, Outcome::Answer { position, answer });
+        self.hold_at(
+            Point::of(promise),
+            token,
+            Outcome::Answer { position, answer },
+        );
     }
 
     /// Passes `payload` on to the subscribers of `key`, in order with that
@@ -1217,21 +1268,31 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Subscribes, as [`Engine::subscribe`] does, read at the point
-    /// `promise` names.
-    pub fn subscribe_with(&mut self, token: T, key: &[u8], _promise: Promise) {
+    /// `promise` names: under [`Promise::Replicated`] its `Subscribed` and
+    /// every item and notice for it are released once the records they
+    /// rest on are where the log's appends complete ([`Engine::settled`]).
+    ///
+    /// A subscription keeps the point it was made at: a token subscribed
+    /// to the key already is answered `Subscribed` at that point.
+    pub fn subscribe_with(&mut self, token: T, key: &[u8], promise: Promise) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
-        let already = self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some();
-        if !already {
-            if self.subs.len() + self.jobs.len() >= self.cfg.max_subscriptions {
-                return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+        let at = match self.point_of_subscription(&token, key) {
+            Some(at) => at,
+            None => {
+                if self.subscriptions() >= self.cfg.max_subscriptions {
+                    return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
+                }
+                let at = Point::of(promise);
+                let gate = self.gate();
+                self.subs_at(at).add(key, token.clone(), gate);
+                at
             }
-            self.subs.add(key, token.clone(), self.gate());
-        }
+        };
         let position = self.position();
-        self.hold(token, Outcome::Subscribed { position });
+        self.hold_at(at, token, Outcome::Subscribed { position });
     }
 
     /// Subscribes `token` to what is published for `key` after `after`, a
@@ -1260,8 +1321,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// Subscribes after a position, as [`Engine::subscribe_after`] does,
-    /// read at the point `promise` names.
-    pub fn subscribe_after_with(&mut self, token: T, key: &[u8], after: Lsn, _promise: Promise) {
+    /// read at the point `promise` names, as [`Engine::subscribe_with`]
+    /// says. The history is read from the log as far as it is durable.
+    pub fn subscribe_after_with(&mut self, token: T, key: &[u8], after: Lsn, promise: Promise) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
@@ -1272,7 +1334,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return self.refuse_held(token, Refusal::no_such_position());
         }
         if after == self.assigned {
-            return self.subscribe_with(token, key, Promise::Durable);
+            return self.subscribe_with(token, key, promise);
         }
         if self.is_subscribed(&token, key) || self.jobs.find(&token, key).is_some() {
             return self.refuse(
@@ -1285,27 +1347,29 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             partition,
             lsn: after,
         };
+        let at = Point::of(promise);
         let gate = self.gate();
         let first = self.log.first();
         if after.next() < first {
             // The records after it are gone (D48).
-            self.hold(token.clone(), Outcome::Subscribed { position });
+            self.hold_at(at, token.clone(), Outcome::Subscribed { position });
             self.stats.lagged += 1;
-            self.held.push_back(Held {
+            self.push_held(
+                at,
                 gate,
-                class: Class::Notice,
+                Class::Notice,
                 token,
-                outcome: Outcome::Lagged {
+                Outcome::Lagged {
                     key: Bytes::copy_from_slice(key),
                     position: Position {
                         partition,
                         lsn: first,
                     },
                 },
-            });
+            );
             return;
         }
-        if self.subs.len() + self.jobs.len() >= self.cfg.max_subscriptions
+        if self.subscriptions() >= self.cfg.max_subscriptions
             || self.jobs.len() >= self.cfg.max_catching_up
         {
             return self.refuse(token, Refusal::overloaded(self.cfg.retry_after_ms));
@@ -1314,14 +1378,18 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let id = self
             .jobs
             .add(Job::new(token.clone(), key, after, self.assigned, gate));
+        if at == Point::Settled {
+            self.mem_jobs.push(id);
+        }
         self.waiting += 1;
         self.taken += 1;
-        self.held.push_back(Held {
+        self.push_held(
+            at,
             gate,
-            class: Class::CatchUp(id),
+            Class::CatchUp(id),
             token,
-            outcome: Outcome::Subscribed { position },
-        });
+            Outcome::Subscribed { position },
+        );
     }
 
     /// Ends the subscription of `token` to `key`. The token must equal the
@@ -1336,6 +1404,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             let refusal = refusal.clone();
             return self.refuse(token, refusal);
         }
+        // Answered at the subscription's point, after its last item.
+        let mut at = Point::Durable;
         if let Some(id) = self.jobs.find(&token, key) {
             if let Some(job) = self.jobs.get_mut(id)
                 && job.running
@@ -1347,10 +1417,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 self.taken += 1;
                 return;
             }
-            self.jobs.remove(id);
+            at = self.point_of_job(id);
+            self.remove_job(id);
         }
-        self.subs.remove(key, &token);
-        self.hold(token, Outcome::Unsubscribed);
+        if self.mem_subs.remove(key, &token) {
+            at = Point::Settled;
+        } else {
+            self.subs.remove(key, &token);
+        }
+        self.hold_at(at, token, Outcome::Unsubscribed);
     }
 
     /// Removes the subscription of `token` to `key` without saying anything
@@ -1368,11 +1443,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 job.dropped = true;
                 job.halt();
             } else {
-                self.jobs.remove(id);
+                self.remove_job(id);
             }
             return true;
         }
-        self.subs.remove(key, token)
+        self.subs.remove(key, token) || self.mem_subs.remove(key, token)
     }
 
     /// The next part of a catch-up to hand to a
@@ -1468,7 +1543,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// ordinary end of a subscription is a drop.
     pub fn cut_subscription(&mut self, token: &T, key: &[u8]) -> bool {
         self.check();
-        let found = self.subs.remove(key, token);
+        let found = self.subs.remove(key, token) || self.mem_subs.remove(key, token);
         if self.pushes > 0 {
             let before = self.held.len();
             self.held.retain(|h| {
@@ -1687,43 +1762,51 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     pub fn end_subscriptions(&mut self, refusal: Refusal) {
         self.check();
         let gate = self.gate();
-        for (key, token, _) in self.subs.drain() {
-            self.held.push_back(Held {
-                gate,
-                class: Class::Notice,
-                token,
-                outcome: Outcome::Ended {
-                    key,
-                    refusal: refusal.clone(),
-                },
-            });
+        // Each notice waits at its subscription's point, those made at the
+        // settled point first.
+        for at in [Point::Settled, Point::Durable] {
+            for (key, token, _) in self.subs_at(at).drain() {
+                self.push_held(
+                    at,
+                    gate,
+                    Class::Notice,
+                    token,
+                    Outcome::Ended {
+                        key,
+                        refusal: refusal.clone(),
+                    },
+                );
+            }
         }
         for id in self.jobs.ids() {
-            let Some(job) = self.jobs.remove(id) else {
+            let at = self.point_of_job(id);
+            let Some(job) = self.remove_job(id) else {
                 continue;
             };
             job.halt();
             // Counted in `waiting` when they came.
             for _ in 0..job.unsubscribes {
-                self.held.push_back(Held {
+                self.push_held(
+                    at,
                     gate,
-                    class: Class::Request,
-                    token: job.token.clone(),
-                    outcome: Outcome::Unsubscribed,
-                });
+                    Class::Request,
+                    job.token.clone(),
+                    Outcome::Unsubscribed,
+                );
             }
             if job.dropped || job.unsubscribes > 0 {
                 continue;
             }
-            self.held.push_back(Held {
+            self.push_held(
+                at,
                 gate,
-                class: Class::Notice,
-                token: job.token,
-                outcome: Outcome::Ended {
+                Class::Notice,
+                job.token,
+                Outcome::Ended {
                     key: job.key,
                     refusal: refusal.clone(),
                 },
-            });
+            );
         }
         self.starting.clear();
     }
@@ -1735,7 +1818,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// durable command, which reveals only durable facts, come out at once,
     /// ahead of whatever waits for the log. Everything else comes out in the
     /// order it was produced; under [`Durability::Strict`], none of it before
-    /// every record decided before it is durable. That includes a refusal
+    /// every record decided before it is durable, or, for an answer to a
+    /// request made with [`Promise::Replicated`] and for every item of a
+    /// subscription made so, where the log's appends complete
+    /// ([`Engine::settled`]). That includes a refusal
     /// that rests on the state: of a command the application accepted whose
     /// record cannot be written, of a read after a position the partition
     /// has not reached, and of a query the application panicked while
@@ -1746,14 +1832,18 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     }
 
     /// The next outcome that may be released, as [`Engine::next_outcome`]
-    /// gives it, with what its release promised.
+    /// gives it, with what its release promised: `Replicated` when the
+    /// records it rests on are not all durable yet, which only an answer to
+    /// a request made with [`Promise::Replicated`] or an item of a
+    /// subscription made so can be, and otherwise `Durable`; and the
+    /// durable point then.
     pub fn next_released(&mut self) -> Option<(T, Outcome<A>, Release)> {
         self.check();
         let held = match self.ready.pop_front() {
             Some(ready) => ready,
             None => {
                 let front = self.held.front()?;
-                if self.stopped.is_none() && front.gate > self.durable {
+                if self.stopped.is_none() && front.gate > self.point(front.at) {
                     return None;
                 }
                 self.held.pop_front()?
@@ -1771,8 +1861,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
+        let promise = if held.gate > self.durable {
+            Promise::Replicated
+        } else {
+            Promise::Durable
+        };
         let release = Release {
-            promise: Promise::Durable,
+            promise,
             durable_through: self.durable,
         };
         Some((held.token, held.outcome, release))
@@ -1802,10 +1897,68 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// The position that must be durable before something produced now may
     /// be released.
     fn gate(&self) -> Lsn {
+        self.gate_at(self.assigned)
+    }
+
+    /// The gate of something that rests on the records up to `lsn`.
+    fn gate_at(&self, lsn: Lsn) -> Lsn {
         match self.cfg.durability {
-            Durability::Strict => self.assigned,
+            Durability::Strict => lsn,
             Durability::Relaxed => Lsn::ZERO,
         }
+    }
+
+    /// How far the records are that what waits at `at` may rest on.
+    fn point(&self, at: Point) -> Lsn {
+        match at {
+            Point::Settled => self.settled.max(self.durable),
+            Point::Durable => self.durable,
+        }
+    }
+
+    /// Every subscription, in place or catching up.
+    fn subscriptions(&self) -> usize {
+        self.subs.len() + self.mem_subs.len() + self.jobs.len()
+    }
+
+    /// The subscriptions whose items wait at `at`.
+    fn subs_at(&mut self, at: Point) -> &mut Subs<T> {
+        match at {
+            Point::Settled => &mut self.mem_subs,
+            Point::Durable => &mut self.subs,
+        }
+    }
+
+    /// The point the subscription of `token` to `key` was made at, if there
+    /// is one, in place or catching up.
+    fn point_of_subscription(&self, token: &T, key: &[u8]) -> Option<Point> {
+        let has = |subs: &Subs<T>| {
+            subs.get(key)
+                .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| t == token))
+        };
+        if has(&self.subs) {
+            Some(Point::Durable)
+        } else if has(&self.mem_subs) {
+            Some(Point::Settled)
+        } else {
+            self.jobs.find(token, key).map(|id| self.point_of_job(id))
+        }
+    }
+
+    /// The point the catch-up `id` was made at.
+    fn point_of_job(&self, id: u64) -> Point {
+        if self.mem_jobs.contains(&id) {
+            Point::Settled
+        } else {
+            Point::Durable
+        }
+    }
+
+    fn remove_job(&mut self, id: u64) -> Option<Job<T>> {
+        if let Some(at) = self.mem_jobs.iter().position(|&j| j == id) {
+            self.mem_jobs.swap_remove(at);
+        }
+        self.jobs.remove(id)
     }
 
     fn no_room(&self) -> Option<Refusal> {
@@ -1818,13 +1971,26 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         None
     }
 
+    /// Holds the outcome of a request until the durable point covers every
+    /// record decided so far.
     fn hold(&mut self, token: T, outcome: Outcome<A>) {
+        self.hold_at(Point::Durable, token, outcome);
+    }
+
+    /// Holds the outcome of a request until the point `at` names covers
+    /// every record decided so far.
+    fn hold_at(&mut self, at: Point, token: T, outcome: Outcome<A>) {
         let gate = self.gate();
         self.waiting += 1;
         self.taken += 1;
+        self.push_held(at, gate, Class::Request, token, outcome);
+    }
+
+    fn push_held(&mut self, at: Point, gate: Lsn, class: Class, token: T, outcome: Outcome<A>) {
         self.held.push_back(Held {
             gate,
-            class: Class::Request,
+            at,
+            class,
             token,
             outcome,
         });
@@ -1846,10 +2012,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Queues the outcome of a request that reveals nothing that is not
     /// durable, to come out ahead of whatever waits for the log.
     fn ready_now(&mut self, token: T, outcome: Outcome<A>) {
+        self.ready_at(Lsn::ZERO, token, outcome);
+    }
+
+    /// Queues the outcome of a request that reveals nothing past the point
+    /// it waits for, which has reached `gate` already: it comes out ahead of
+    /// whatever waits for the log, and its release says whether `gate` is
+    /// durable.
+    fn ready_at(&mut self, gate: Lsn, token: T, outcome: Outcome<A>) {
         self.waiting += 1;
         self.taken += 1;
         self.ready.push_back(Held {
-            gate: Lsn::ZERO,
+            gate,
+            at: Point::Durable,
             class: Class::Request,
             token,
             outcome,
@@ -1961,7 +2136,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// Queues, for each subscriber of `key`, what the application publishes
     /// for the facts just recorded.
     fn publish(&mut self, key: &[u8], position: Position) {
-        if self.subs.get(key).is_none() && !self.jobs.has_key(key) {
+        if self.subs.get(key).is_none()
+            && self.mem_subs.get(key).is_none()
+            && !self.jobs.has_key(key)
+        {
             return;
         }
         let facts = std::mem::take(&mut self.facts);
@@ -1997,48 +2175,55 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
             self.over = over;
         }
-        let Some(sub) = self.subs.get(key) else {
-            return;
-        };
-        let topic = sub.key.clone();
-        for (token, _) in &sub.tokens {
-            if self.pushes >= self.cfg.max_pushes {
-                self.lagging.push(token.clone());
+        // Each subscription's items wait at the point it was made at.
+        for at in [Point::Durable, Point::Settled] {
+            let subs = match at {
+                Point::Durable => &self.subs,
+                Point::Settled => &self.mem_subs,
+            };
+            let Some(sub) = subs.get(key) else {
                 continue;
-            }
-            self.pushes += 1;
-            self.stats.pushes += 1;
-            self.held.push_back(Held {
-                gate,
-                class: Class::Push,
-                token: token.clone(),
-                outcome: Outcome::Push {
-                    key: topic.clone(),
-                    position,
-                    body: body.clone(),
-                },
-            });
-        }
-        while let Some(token) = self.lagging.pop() {
-            if self.subs.remove(key, &token) {
-                self.stats.lagged += 1;
+            };
+            let topic = sub.key.clone();
+            for (token, _) in &sub.tokens {
+                if self.pushes >= self.cfg.max_pushes {
+                    self.lagging.push(token.clone());
+                    continue;
+                }
+                self.pushes += 1;
+                self.stats.pushes += 1;
                 self.held.push_back(Held {
                     gate,
-                    class: Class::Notice,
-                    token,
-                    outcome: Outcome::Lagged {
+                    at,
+                    class: Class::Push,
+                    token: token.clone(),
+                    outcome: Outcome::Push {
                         key: topic.clone(),
                         position,
+                        body: body.clone(),
                     },
                 });
+            }
+            while let Some(token) = self.lagging.pop() {
+                if self.subs_at(at).remove(key, &token) {
+                    self.stats.lagged += 1;
+                    self.push_held(
+                        at,
+                        gate,
+                        Class::Notice,
+                        token,
+                        Outcome::Lagged {
+                            key: topic.clone(),
+                            position,
+                        },
+                    );
+                }
             }
         }
     }
 
     fn is_subscribed(&self, token: &T, key: &[u8]) -> bool {
-        self.subs
-            .get(key)
-            .is_some_and(|sub| sub.tokens.iter().any(|(t, _)| t == token))
+        self.point_of_subscription(token, key).is_some()
     }
 
     /// A catch-up that more was published for than could be parked lags:
@@ -2060,7 +2245,8 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// behind or its history is gone, and `Unsubscribed` for each
     /// unsubscribe that waited (D276, D277).
     fn end_catch_up(&mut self, id: u64, how: CaughtUp) {
-        let Some(job) = self.jobs.remove(id) else {
+        let at = self.point_of_job(id);
+        let Some(job) = self.remove_job(id) else {
             return;
         };
         let gate = self.gate();
@@ -2074,27 +2260,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 job.sent
             };
             self.stats.lagged += 1;
-            self.held.push_back(Held {
+            let partition = self.cfg.partition;
+            self.push_held(
+                at,
                 gate,
-                class: Class::Notice,
-                token: job.token.clone(),
-                outcome: Outcome::Lagged {
+                Class::Notice,
+                job.token.clone(),
+                Outcome::Lagged {
                     key: job.key.clone(),
-                    position: Position {
-                        partition: self.cfg.partition,
-                        lsn,
-                    },
+                    position: Position { partition, lsn },
                 },
-            });
+            );
         }
         // Counted in `waiting` when they came.
         for _ in 0..job.unsubscribes {
-            self.held.push_back(Held {
+            self.push_held(
+                at,
                 gate,
-                class: Class::Request,
-                token: job.token.clone(),
-                outcome: Outcome::Unsubscribed,
-            });
+                Class::Request,
+                job.token.clone(),
+                Outcome::Unsubscribed,
+            );
         }
     }
 
@@ -2103,40 +2289,44 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// subscriber like any other. With no room for what was parked, it
     /// lags instead.
     fn splice(&mut self, id: u64) {
-        let Some(job) = self.jobs.remove(id) else {
+        let at = self.point_of_job(id);
+        let Some(job) = self.remove_job(id) else {
             return;
         };
         if self.pushes + job.parked.len() > self.cfg.max_pushes {
             self.stats.lagged += 1;
-            self.held.push_back(Held {
-                gate: self.gate(),
-                class: Class::Notice,
-                token: job.token,
-                outcome: Outcome::Lagged {
+            let (gate, partition) = (self.gate(), self.cfg.partition);
+            self.push_held(
+                at,
+                gate,
+                Class::Notice,
+                job.token,
+                Outcome::Lagged {
                     key: job.key,
                     position: Position {
-                        partition: self.cfg.partition,
+                        partition,
                         lsn: job.sent,
                     },
                 },
-            });
+            );
             return;
         }
         for parked in job.parked {
             self.pushes += 1;
             self.stats.pushes += 1;
-            self.held.push_back(Held {
-                gate: parked.gate,
-                class: Class::Push,
-                token: job.token.clone(),
-                outcome: Outcome::Push {
+            self.push_held(
+                at,
+                parked.gate,
+                Class::Push,
+                job.token.clone(),
+                Outcome::Push {
                     key: job.key.clone(),
                     position: parked.position,
                     body: parked.body,
                 },
-            });
+            );
         }
-        self.subs.add(&job.key, job.token, job.gate);
+        self.subs_at(at).add(&job.key, job.token, job.gate);
     }
 
     fn keep_for_hooks(&mut self, lsn: Lsn, key: &[u8]) {
@@ -2261,7 +2451,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let mut unplaced: Option<(T, Lsn)> = None;
         for mut h in held {
             let before = unplaced.take();
-            if h.gate > self.durable {
+            // What waits at the settled point and has reached it is
+            // released as it is: the records it rests on are in memory,
+            // and its release says so.
+            if h.gate > self.point(h.at) {
+                let gate = h.gate;
+                // A refusal promises nothing about records.
+                h.gate = Lsn::ZERO;
                 h.outcome = match h.outcome {
                     // An item that rests on facts that may be lost is not
                     // sent. Its subscriber is told below that it is over.
@@ -2273,7 +2469,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     Outcome::Lagged { .. }
                         if before
                             .as_ref()
-                            .is_some_and(|(token, gate)| *token == h.token && *gate == h.gate) =>
+                            .is_some_and(|(token, g)| *token == h.token && *g == gate) =>
                     {
                         continue;
                     }
@@ -2284,7 +2480,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                         refusal: stopped(),
                     },
                     Outcome::Subscribed { .. } => {
-                        unplaced = Some((h.token.clone(), h.gate));
+                        unplaced = Some((h.token.clone(), gate));
                         Outcome::Refused(stopped())
                     }
                     // Every request still gets its one answer. A refusal
@@ -2302,50 +2498,56 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         // A subscription whose `Subscribed` was just turned into a refusal
         // was never in place as far as its subscriber knows, so it gets no
-        // notice. Every other subscriber is told once.
-        let durable = self.durable;
-        for (key, token, gate) in self.subs.drain() {
-            if gate > durable {
-                continue;
+        // notice. Every other subscriber is told once, at its own point.
+        for at in [Point::Settled, Point::Durable] {
+            let point = self.point(at);
+            for (key, token, gate) in self.subs_at(at).drain() {
+                if gate > point {
+                    continue;
+                }
+                self.push_held(
+                    at,
+                    Lsn::ZERO,
+                    Class::Notice,
+                    token,
+                    Outcome::Ended {
+                        key,
+                        refusal: stopped(),
+                    },
+                );
             }
-            self.held.push_back(Held {
-                gate: Lsn::ZERO,
-                class: Class::Notice,
-                token,
-                outcome: Outcome::Ended {
-                    key,
-                    refusal: stopped(),
-                },
-            });
         }
         // So is every subscriber catching up, unless it has asked to
         // unsubscribe, which is answered instead.
         for id in self.jobs.ids() {
-            let Some(job) = self.jobs.remove(id) else {
+            let at = self.point_of_job(id);
+            let Some(job) = self.remove_job(id) else {
                 continue;
             };
             job.halt();
             for _ in 0..job.unsubscribes {
                 self.waiting += 1;
-                self.held.push_back(Held {
-                    gate: Lsn::ZERO,
-                    class: Class::Request,
-                    token: job.token.clone(),
-                    outcome: Outcome::Unsubscribed,
-                });
+                self.push_held(
+                    at,
+                    Lsn::ZERO,
+                    Class::Request,
+                    job.token.clone(),
+                    Outcome::Unsubscribed,
+                );
             }
-            if job.dropped || job.unsubscribes > 0 || (!job.started && job.gate > durable) {
+            if job.dropped || job.unsubscribes > 0 || (!job.started && job.gate > self.point(at)) {
                 continue;
             }
-            self.held.push_back(Held {
-                gate: Lsn::ZERO,
-                class: Class::Notice,
-                token: job.token,
-                outcome: Outcome::Ended {
+            self.push_held(
+                at,
+                Lsn::ZERO,
+                Class::Notice,
+                job.token,
+                Outcome::Ended {
                     key: job.key,
                     refusal: stopped(),
                 },
-            });
+            );
         }
         self.starting.clear();
         self.building.clear();
