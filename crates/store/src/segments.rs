@@ -3382,6 +3382,27 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_fails_while_it_clears_after_an_open_end_leaves_that_end_to_the_next_start() {
+        let disk = formatted(20);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        append(&mut store, 2, b"open");
+        assert_eq!(place(&store, 2), (1, 5, 1));
+        drop(store);
+        for unit in [5, 6] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        // The start clears what follows the frame and writes the mark of an
+        // open end; the write of the mark fails, and the machine crashes.
+        disk.fail_next_writes_in(LOG, 1);
+        assert!(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12)).is_err());
+        disk.crash();
+        // The batch was answered: the next start reports it, faulty, as the
+        // first start did.
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_made_for_a_segment_stops_the_store_and_is_not_made_again() {
         // The file of the first segment fails: the append that needs it
         // fails, the store stops, and nothing is left behind.
