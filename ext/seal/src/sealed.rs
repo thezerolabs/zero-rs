@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use zr_core::{App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, Timer};
+use zr_core::{
+    App, ApplyCtx, BlobRef, CodecError, DecideCtx, PartitionId, QueryCtx, ReadSet, TableSpec, Timer,
+};
 
 use crate::envelope::{self, Kind, OpenError, SealError};
 use crate::keys::KeyRing;
@@ -235,6 +237,22 @@ impl<A: App, N: NonceSource> App for Sealed<A, N> {
 
     fn blob_refs(&self, fact: &Self::Fact, out: &mut Vec<BlobRef>) {
         self.inner.blob_refs(fact, out)
+    }
+
+    fn tables(&self) -> &[TableSpec] {
+        self.inner.tables()
+    }
+
+    fn prefetch(&self, command: &Self::Command, key: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch(command, key, reads)
+    }
+
+    fn prefetch_query(&self, query: &Self::Query, key: &[u8], reads: &mut ReadSet) {
+        self.inner.prefetch_query(query, key, reads)
+    }
+
+    fn apply_reads(&self, fact: &Self::Fact, reads: &mut ReadSet) {
+        self.inner.apply_reads(fact, reads)
     }
 
     fn encode_fact(&self, fact: &Self::Fact, out: &mut Vec<u8>) {
