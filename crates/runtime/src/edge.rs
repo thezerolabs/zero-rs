@@ -115,8 +115,9 @@
 //! far, and a tenant a part of that share by the same rule, so that neither
 //! one port nor one tenant, through one port or more, can fill it for every
 //! other. The bytes of the blobs that wait are held by the same rule: the
-//! port has a share of the bytes that may wait in the queue (a blob of
-//! [`RuntimeConfig::max_blob`] bytes for each blob worker), worked out as
+//! port has a share of the bytes that may wait in the queue once the ports
+//! carry tenants (a blob of [`RuntimeConfig::max_blob`] bytes for each blob
+//! worker, and for at least three), worked out as
 //! its share of the places is, and a tenant at most half of what the port's
 //! other jobs leave of it, the requests that name no tenant counted as one
 //! more tenant once the port carries tenants. A blob larger than half the

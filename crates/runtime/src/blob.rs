@@ -15,8 +15,9 @@
 //! the rule that holds a tenant in a partition's queue: its tenant may hold
 //! at most half of what the others leave of the bytes that may wait, so that
 //! one tenant, through one port or many, cannot keep another's blobs out.
-//! From then on at least two blobs of the largest size may wait, whatever
-//! the number of workers, so that a tenant can still have one wait. Until
+//! From then on at least three blobs of the largest size may wait, whatever
+//! the number of workers, so that a tenant can have one wait and leave
+//! another tenant room for one of its own beside it. Until
 //! then, with no tenant in sight, a port's blobs are held by the bound alone,
 //! as the embedding program's always are.
 //!
@@ -143,7 +144,9 @@ pub(crate) struct BlobShared {
     /// blob of the largest size for each worker (DX11657).
     may_wait: u64,
     /// The most once they do: one blob of the largest size for each worker,
-    /// and for at least two.
+    /// and for at least three, so that a tenant's blob of the largest size
+    /// that waits leaves another tenant, which may hold half of what the
+    /// others leave, room for one of its own.
     may_wait_tenants: u64,
     /// Whether an edge port has sent, or tried to send, a blob job of a
     /// tenant's or from a port that carries tenants. It is never unset.
@@ -193,12 +196,12 @@ impl BlobShared {
             waiting: AtomicU64::new(0),
             untenanted: AtomicU64::new(0),
             may_wait: max_blob.saturating_mul(workers.max(1) as u64),
-            scrub: ScrubCounts::default(),
-            may_wait_tenants: max_blob.saturating_mul(workers.max(2) as u64),
+            may_wait_tenants: max_blob.saturating_mul(workers.max(3) as u64),
             carries_tenants: AtomicBool::new(false),
             by_tenant: Mutex::new(HashMap::new()),
             #[cfg(test)]
             locks: AtomicUsize::new(0),
+            scrub: ScrubCounts::default(),
         }
     }
 
