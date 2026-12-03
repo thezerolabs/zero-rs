@@ -3506,6 +3506,51 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_log_that_lost_every_mark_and_the_header_of_its_first_frame_keeps_what_its_commit_point_covers()
+     {
+        let disk = formatted(32);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 3, b"committed");
+        let last = check_batch(&frames[2]).unwrap();
+        let state = SuperblockState {
+            cluster_id: 9,
+            view: 1,
+            voted_view: 1,
+            commit_lsn: last.last(),
+            commit_chain_hash: last.hash(),
+            ..SuperblockState::default()
+        };
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        assert_eq!(place(&store, 1), (1, 2, 1));
+        assert_eq!(place(&store, 3), (1, 8, 1));
+        drop(store);
+        // Every mark of the segment, and the header of the first frame:
+        // the frames of 2 and 3 are whole, and the superblock says the log
+        // reached 3 and was committed there.
+        for unit in [1, 2, 3, 4, 6, 7, 9] {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        let commit = found.superblock.as_ref().map(|sb| sb.commit_lsn);
+        assert_eq!(commit, Some(last.last()));
+        assert_eq!(
+            found_as(&found),
+            vec![(1, false, false), (2, true, true), (3, true, true)],
+            "the start dropped batches its superblock's commit point covers"
+        );
+        let op = DiskOp::Replace {
+            first: 1,
+            frame: frames[0].clone(),
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     }
 
     #[test]
