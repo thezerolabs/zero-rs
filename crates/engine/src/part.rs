@@ -173,13 +173,7 @@ impl<A: App> Core<A> {
             self.timers.remove(id);
         }
         for fact in facts {
-            let mut ctx = ApplyCtx {
-                lsn,
-                at,
-                key,
-                replay,
-                timers: &mut self.timers,
-            };
+            let mut ctx = ApplyCtx::new(lsn, at, key, replay, &mut self.timers);
             self.app.apply(&mut self.state, fact, &mut ctx);
         }
         if let Some((place, scope)) = idem {

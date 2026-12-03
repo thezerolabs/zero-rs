@@ -1320,16 +1320,13 @@ impl Hooks<Ledger> for Audit {
 
     fn before_decide(
         &mut self,
-        command: &mut Command,
+        command: &Command,
         _ctx: &zr_core::DecideCtx<'_>,
-    ) -> Result<(), Rejection> {
+    ) -> Result<Option<Command>, Rejection> {
         match command {
             Command::Deposit(13) => Err(Rejection::Refused("unlucky".into())),
-            Command::Deposit(amount) if *amount == 7 => {
-                *amount = 70;
-                Ok(())
-            }
-            _ => Ok(()),
+            Command::Deposit(7) => Ok(Some(Command::Deposit(70))),
+            _ => Ok(None),
         }
     }
 

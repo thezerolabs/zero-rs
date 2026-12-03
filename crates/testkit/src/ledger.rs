@@ -493,14 +493,7 @@ mod tests {
     }
 
     fn ctx(key: &[u8]) -> DecideCtx<'_> {
-        DecideCtx {
-            now: Timestamp(1000),
-            partition: 0,
-            lsn: Lsn(1),
-            key,
-            principal: b"",
-            tenant: b"",
-        }
+        DecideCtx::new(Timestamp(1000), 0, Lsn(1), key, b"", b"")
     }
 
     #[test]
@@ -546,13 +539,7 @@ mod tests {
         );
         let mut timers = NoTimers;
         for fact in facts.drain(..) {
-            let mut actx = ApplyCtx {
-                lsn: Lsn(1),
-                at: Timestamp(1000),
-                key: b"a",
-                replay: false,
-                timers: &mut timers,
-            };
+            let mut actx = ApplyCtx::new(Lsn(1), Timestamp(1000), b"a", false, &mut timers);
             Ledger.apply(&mut state, &fact, &mut actx);
         }
         assert_eq!(state.balance(b"a"), 10);
@@ -605,13 +592,7 @@ mod tests {
             (b"c", Fact::Withdrawn(0)),
         ];
         for (key, fact) in &facts {
-            let mut actx = ApplyCtx {
-                lsn: Lsn(1),
-                at: Timestamp(1000),
-                key,
-                replay: false,
-                timers: &mut timers,
-            };
+            let mut actx = ApplyCtx::new(Lsn(1), Timestamp(1000), key, false, &mut timers);
             Ledger.apply(&mut state, fact, &mut actx);
         }
         assert_eq!(state.balance(b"a"), 12);
@@ -645,13 +626,7 @@ mod tests {
         assert_eq!(published, [b"deposited 1".to_vec()]);
         let mut timers = NoTimers;
         for fact in facts.drain(..) {
-            let mut actx = ApplyCtx {
-                lsn: Lsn(1),
-                at: Timestamp(1000),
-                key: b"a",
-                replay: false,
-                timers: &mut timers,
-            };
+            let mut actx = ApplyCtx::new(Lsn(1), Timestamp(1000), b"a", false, &mut timers);
             Ledger.apply(&mut state, &fact, &mut actx);
         }
         assert_eq!((state.balance(b"a"), state.padded), (1, 3));
