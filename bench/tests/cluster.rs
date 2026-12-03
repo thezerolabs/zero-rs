@@ -117,3 +117,84 @@ fn the_benchmark_runs_a_group_at_tiny_sizes_in_memory_and_on_disk() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The options of a tiny run of `cluster`.
+const TINY: [&str; 11] = [
+    "cluster",
+    "--partitions",
+    "2",
+    "--seconds",
+    "0.1",
+    "--keys",
+    "5",
+    "--threads",
+    "2",
+    "--depth",
+    "4",
+];
+
+/// Runs `zr-bench` with `args` and returns what it printed, whether it
+/// ended well, and what it wrote of errors.
+fn bench(args: &[&str]) -> (String, bool, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_zr-bench"))
+        .args(args)
+        .output()
+        .expect("the benchmark ran");
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// A directory of this test's own, which is not there yet.
+fn fresh_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("zr-bench-cluster-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn the_head_of_a_group_run_names_only_the_storage_its_replicas_honour() {
+    let dir = fresh_dir("head");
+    let path = dir.to_str().expect("a path in UTF-8");
+    let (text, ok, errors) = bench(&[&TINY[..], &["--dir", path, "--sync", "os"][..]].concat());
+    assert!(ok, "{text}\n{errors}");
+    let head = text
+        .lines()
+        .find(|line| line.contains(": a group of 3 on the loopback interface, 2 partitions"))
+        .unwrap_or_else(|| panic!("no head line in {text}"));
+    assert!(head.contains("sync Os"), "{head}");
+    // The replicas' logs make plain writes and syncs only, which none of
+    // these change.
+    for unused in ["io_uring", " ring ", "direct I/O", "shared full flushes"] {
+        assert!(!head.contains(unused), "{unused:?} in {head}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_group_run_is_refused_the_options_of_writes_its_replicas_do_not_make() {
+    let dir = fresh_dir("refused");
+    let path = dir.to_str().expect("a path in UTF-8");
+    let options = [
+        ["--uring", "off"],
+        ["--ring", "plain"],
+        ["--direct-io", "on"],
+        ["--shared-flush", "on"],
+    ];
+    // Every option is tried, and those taken are named together.
+    let taken: Vec<String> = options
+        .iter()
+        .filter_map(|option| {
+            let args = [&TINY[..], &["--dir", path][..], &option[..]].concat();
+            let (text, ok, errors) = bench(&args);
+            let refused =
+                !ok && errors.contains(&format!("{}: ", option[0])) && errors.contains("cluster");
+            (!refused).then(|| format!("{option:?}: {errors}{text}"))
+        })
+        .collect();
+    assert!(taken.is_empty(), "{taken:#?}");
+    // Nothing was started, so nothing was written.
+    assert!(!dir.exists());
+}
