@@ -581,6 +581,11 @@ impl BatchStore {
                     left: left.into_iter().map(|(_, name)| name).collect(),
                 }
             }
+            DiskOp::Remove { .. } => {
+                return Err(refuse(
+                    "a removal of batches the store does not carry out yet",
+                ));
+            }
             DiskOp::Read { first } => Job::Read { first },
             DiskOp::Superblock(state) => Job::Superblock(state),
             DiskOp::Release { upto } => {

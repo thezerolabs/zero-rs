@@ -373,6 +373,10 @@ impl Alone {
                 let _ = batches.split_off(&(after + 1));
                 DiskDone::Done
             }
+            DiskOp::Remove { first, last } => {
+                batches.retain(|at, _| !(first..=last).contains(at));
+                DiskDone::Done
+            }
             DiskOp::Read { first } => DiskDone::Read(batches.get(&first).cloned()),
             DiskOp::Superblock(state) => {
                 self.superblock = Some(state);

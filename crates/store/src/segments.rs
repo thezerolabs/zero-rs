@@ -1214,6 +1214,14 @@ impl SegmentStore {
                 self.held.push(Held::Above { after });
                 (self.plan_cut(after), After::Nothing)
             }
+            // The store keeps its log in a run of segments and drops
+            // batches only from its end or its start: a range in the middle
+            // cannot be taken out. Nothing is touched, and the store stops.
+            DiskOp::Remove { .. } => {
+                return Err(refuse(
+                    "a removal of batches in the middle of the log, which the store cannot carry out",
+                ));
+            }
             DiskOp::Release { upto } => {
                 self.held.push(Held::Below { upto });
                 let (ios, hidden, _) = self.release(upto);

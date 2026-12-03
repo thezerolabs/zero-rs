@@ -65,6 +65,21 @@ pub enum DiskOp {
         /// The last position kept.
         after: u64,
     },
+    /// Remove every batch that starts at a position from `first` to
+    /// `last`, each one the store holds there, whether it reported it as a
+    /// batch of its own or not, and nothing else: a batch that starts
+    /// before `first` stays, even where it holds positions of the range.
+    /// Nothing there, it completes.
+    ///
+    /// Until it completes, a start finds each of those batches whole or
+    /// not at all, never another batch at its position. Once a start has
+    /// not found one, no later start does.
+    Remove {
+        /// The first position of the range.
+        first: u64,
+        /// The last position of the range.
+        last: u64,
+    },
     /// Read the batch that starts at `first`, as it is on disk.
     Read {
         /// The batch's first position.
