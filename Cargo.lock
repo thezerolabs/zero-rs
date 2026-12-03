@@ -1333,6 +1333,7 @@ dependencies = [
 name = "zero-rs-state"
 version = "0.2.0"
 dependencies = [
+ "loom",
  "sha2",
  "zero-rs-base",
  "zero-rs-core",

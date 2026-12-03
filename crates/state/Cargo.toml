@@ -12,3 +12,11 @@ zr-core.workspace = true
 zr-base.workspace = true
 zr-io.workspace = true
 sha2.workspace = true
+
+# The models of the readers' holds (src/model.rs) are built and run only with
+# RUSTFLAGS="--cfg loom". No other build asks for this crate.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

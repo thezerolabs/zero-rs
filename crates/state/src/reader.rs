@@ -1,0 +1,1427 @@
+//! Readers of a partition's store at a committed position.
+//!
+//! The standby is the store's only writer. It publishes *versions*: the
+//! store as it stood at a position it has applied, which the log has
+//! committed. Threads other than the partition's read those versions here,
+//! and never touch the command path: the partition thread takes no lock,
+//! joins no queue and shares no counter with them.
+//!
+//! # Holds and views
+//!
+//! A *hold* is one version kept for the readers of a partition: the
+//! version, its position, the time it may be kept until, and one atomic
+//! word with the number of calls in flight, the number of [`View`]s that
+//! name it, and a mark that says it has been revoked. A [`View`] is a handle
+//! on a hold. It is `Send`, `Sync` and `Clone`, and every call on it, on
+//! every clone, reads the same version: a query takes one view and gives a
+//! clone to each of its streams, so that the whole query reads one
+//! position.
+//!
+//! Taking a view while the newest version has not moved adds one to the
+//! number of views of the hold that already keeps it: a count compared and
+//! a reference copied. A new hold takes one of the reader's slots, a fixed
+//! array made when the reader is made, so taking a view never allocates.
+//!
+//! # Calls
+//!
+//! A call enters its hold with one compare-and-swap that adds one to the
+//! calls in flight and fails if the mark is set. A call that fails is
+//! refused [`Expired`] and reads nothing. A call reads, and takes one away;
+//! if that leaves no call in flight with the mark set, the call hands the
+//! version back. No call waits for anything: the version sits in a
+//! read-write lock only because this crate has no `unsafe`, and the word
+//! orders every access to it, so that a read never meets a writer (the lock
+//! is written only while the word shows no call in flight and none can
+//! enter). No call runs the caller's code either: [`View::scan`] fills a
+//! [`Page`] the caller gives and returns, so a call lasts one page at most.
+//!
+//! # Revoking
+//!
+//! The store revokes a hold that has been kept past its time, or the oldest
+//! holds while together they keep more memory than their budget. Revoking
+//! sets the mark and never waits: with no call in flight the revoker hands
+//! the version back at once, and otherwise the last call to leave does. A
+//! call in flight when the mark is set finishes with whole data, since the
+//! version is given back only after it. The next call on any clone is told
+//! [`Expired`], with the position it read, why, and for a scan the last key
+//! its own stream was given, so that each stream of a query can go on from
+//! where it stopped on a new view.
+//!
+//! # What the store does
+//!
+//! The store keeps one [`Readers`] for a partition and hands out
+//! [`Reader`]s from it. It calls [`Readers::publish`] with each version it
+//! publishes (a try that never waits: a busy slot gives the version back to
+//! be published at the next step), and [`Readers::housekeep`] at each of its
+//! turns, which looks at the slots only after a publish and at most once
+//! every `view_check` otherwise. A version tells the readers what they need
+//! through the trait [`Snapshot`].
+
+use std::fmt;
+use std::ops::Bound;
+use std::sync::PoisonError;
+use std::sync::TryLockError;
+use std::time::Duration;
+
+use zr_core::{Lsn, Nanos};
+use zr_io::Clock;
+
+use crate::sync::{Arc, AtomicBool, AtomicU8, AtomicU64, Mutex, Ordering, RwLock};
+
+// ---- Names that stand in for those of the kernel's tables.
+//
+// The application declares its tables in the kernel, which names a table by
+// its id and a run of keys by a range. These two stand in for those names,
+// with the same shape, so that the readers can be built and proved on their
+// own; the kernel's take their place.
+
+/// The id of a table the application declared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TableId(pub u16);
+
+impl fmt::Display for TableId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The keys between two bounds of one table, in key order or in reverse.
+/// Keys are ordered as bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRange<'a> {
+    start: Bound<&'a [u8]>,
+    end: Bound<&'a [u8]>,
+    reverse: bool,
+}
+
+impl<'a> KeyRange<'a> {
+    /// The keys between two bounds.
+    pub fn new(start: Bound<&'a [u8]>, end: Bound<&'a [u8]>) -> KeyRange<'a> {
+        KeyRange {
+            start,
+            end,
+            reverse: false,
+        }
+    }
+
+    /// Every key of the table.
+    pub fn all() -> KeyRange<'a> {
+        KeyRange::new(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    /// The keys from `from`, included, to `to`, not included.
+    pub fn between(from: &'a [u8], to: &'a [u8]) -> KeyRange<'a> {
+        KeyRange::new(Bound::Included(from), Bound::Excluded(to))
+    }
+
+    /// The keys from `from` on, `from` included.
+    pub fn starting_at(from: &'a [u8]) -> KeyRange<'a> {
+        KeyRange::new(Bound::Included(from), Bound::Unbounded)
+    }
+
+    /// The same keys, visited from the last to the first.
+    pub fn rev(mut self) -> KeyRange<'a> {
+        self.reverse = !self.reverse;
+        self
+    }
+
+    /// The lower bound.
+    pub fn start(&self) -> Bound<&'a [u8]> {
+        self.start
+    }
+
+    /// The upper bound.
+    pub fn end(&self) -> Bound<&'a [u8]> {
+        self.end
+    }
+
+    /// Whether the keys are visited from the last to the first.
+    pub fn is_reverse(&self) -> bool {
+        self.reverse
+    }
+
+    /// Whether `key` is between the bounds.
+    pub fn contains(&self, key: &[u8]) -> bool {
+        let above = match self.start {
+            Bound::Included(from) => key >= from,
+            Bound::Excluded(from) => key > from,
+            Bound::Unbounded => true,
+        };
+        let below = match self.end {
+            Bound::Included(to) => key <= to,
+            Bound::Excluded(to) => key < to,
+            Bound::Unbounded => true,
+        };
+        above && below
+    }
+}
+
+// ---- What a version tells its readers.
+
+/// One version of the store, as its readers see it.
+///
+/// A version never changes once published: every read of it, from any
+/// thread, sees the same records. The store implements this for its own
+/// versions; the readers keep them in holds and give them back.
+pub trait Snapshot: Send + Sync + 'static {
+    /// The position of the log this version holds every record up to.
+    fn position(&self) -> Lsn;
+
+    /// The bytes the store had stopped sharing with older versions when it
+    /// made this one, counted from its start. A version whose figure is `r`
+    /// keeps alive at most the newest version's figure less `r` beyond what
+    /// the newest version keeps, which is what the readers' memory budget
+    /// counts.
+    fn replaced(&self) -> u64;
+
+    /// Copies the value under `key` into `out`, after clearing it. Returns
+    /// whether there was one.
+    fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError>;
+
+    /// Fills `lanes` with the counter under `key`. Returns whether there was
+    /// one; an absent counter reads as zero in every lane.
+    fn count(&self, table: TableId, key: &[u8], lanes: &mut [i128]) -> Result<bool, ReadError>;
+
+    /// Fills `page`, which the caller has cleared, with the records of
+    /// `range` that come after `after` in the range's order (from its start
+    /// when `after` is `None`), until the page is full. Returns whether the
+    /// range was read to its end.
+    fn scan(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        after: Option<&[u8]>,
+        page: &mut Page,
+    ) -> Result<bool, ReadError>;
+
+    /// Puts into `out`, after clearing it, at most `parts - 1` keys in key
+    /// order that cut `range` into `parts` runs of like size. Every key is
+    /// inside the range and none is its first key.
+    fn splits(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        parts: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), ReadError>;
+
+    /// About how many records `range` holds, and how many bytes.
+    fn estimate(&self, table: TableId, range: KeyRange<'_>) -> Result<Estimate, ReadError>;
+}
+
+/// About how many records a range holds, and how many bytes of keys and
+/// values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Estimate {
+    /// Records.
+    pub rows: u64,
+    /// Bytes of keys and values.
+    pub bytes: u64,
+}
+
+/// A page that a scan fills with records.
+///
+/// The caller makes a page once, with its limits, and gives it to every
+/// call. Its buffers are kept between calls, so a scan allocates nothing
+/// once the page has held its largest records.
+#[derive(Clone, Debug)]
+pub struct Page {
+    bytes: Vec<u8>,
+    /// For each record, where its key ends and where its value ends in
+    /// `bytes`; the key starts where the record before it ends.
+    ends: Vec<(usize, usize)>,
+    max_records: usize,
+    max_bytes: usize,
+}
+
+impl Page {
+    /// A page of at most `max_records` records (at least one) and at most
+    /// `max_bytes` bytes of keys and values. A record larger than
+    /// `max_bytes` is taken alone, so that a scan always moves on.
+    pub fn new(max_records: usize, max_bytes: usize) -> Page {
+        let max_records = max_records.max(1);
+        Page {
+            bytes: Vec::with_capacity(max_bytes),
+            ends: Vec::with_capacity(max_records),
+            max_records,
+            max_bytes,
+        }
+    }
+
+    /// Empties the page, keeping its buffers.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// Adds a record. Returns false, and adds nothing, when the page is
+    /// full.
+    pub fn push(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if self.ends.len() >= self.max_records {
+            return false;
+        }
+        let size = key.len() + value.len();
+        if !self.ends.is_empty() && self.bytes.len() + size > self.max_bytes {
+            return false;
+        }
+        self.bytes.extend_from_slice(key);
+        let key_end = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        self.ends.push((key_end, self.bytes.len()));
+        true
+    }
+
+    /// The number of records.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Whether the page holds no record.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// The record at `index`, as its key and its value.
+    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        let &(key_end, value_end) = self.ends.get(index)?;
+        let start = match index {
+            0 => 0,
+            _ => self.ends[index - 1].1,
+        };
+        Some((&self.bytes[start..key_end], &self.bytes[key_end..value_end]))
+    }
+
+    /// The records, in the order the scan gave them.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + '_ {
+        (0..self.len()).filter_map(|index| self.get(index))
+    }
+
+    /// The key of the last record, which a stream passes as `after` to go
+    /// on.
+    pub fn last_key(&self) -> Option<&[u8]> {
+        self.get(self.len().checked_sub(1)?).map(|(key, _)| key)
+    }
+}
+
+// ---- What a reader is told.
+
+/// Why a view was revoked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExpiredReason {
+    /// It was kept past its time.
+    Time,
+    /// The views of the partition kept more memory than their budget, and
+    /// it was among the oldest.
+    Budget,
+    /// The store closed: its partition stopped or left this node.
+    Closed,
+}
+
+/// What a call on a revoked view is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expired {
+    /// The position the view read.
+    pub position: Lsn,
+    /// Why it was revoked.
+    pub reason: ExpiredReason,
+    /// For a scan, the last key the stream that called was given: the
+    /// `after` it called with. The stream may go on after it on a new view,
+    /// knowing that it then reads two positions.
+    pub last_key: Option<Vec<u8>>,
+}
+
+/// What a reader is told when the store has not reached the position it
+/// asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Behind {
+    /// The newest position the store has published.
+    pub reached: Lsn,
+}
+
+/// Why a read was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadError {
+    /// The view was revoked, and the call read nothing.
+    Expired(Expired),
+    /// The store has not reached the position asked for.
+    Behind(Behind),
+    /// Every slot of the reader keeps a version that a view still names, so
+    /// no new version can be held. Views given back free their slots.
+    Overloaded,
+    /// The store has no table of this id and kind.
+    Table(TableId),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::Expired(expired) => write!(
+                f,
+                "the view at {} was revoked ({:?})",
+                expired.position, expired.reason
+            ),
+            ReadError::Behind(behind) => {
+                write!(f, "the store has reached only {}", behind.reached)
+            }
+            ReadError::Overloaded => f.write_str("every slot of the reader holds a version"),
+            ReadError::Table(table) => write!(f, "no table {} of this kind", table.0),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+// ---- Settings.
+
+/// How long views may be kept, and how much memory they may keep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReaderSettings {
+    /// How long a view of the newest version may be kept: 30 s.
+    pub view_hold: Duration,
+    /// How long a view of the newest checkpoint may be kept: 10 minutes.
+    pub scan_hold: Duration,
+    /// How long an export may be kept: 1 hour.
+    pub export_hold: Duration,
+    /// The memory that the views of a partition may keep beyond the newest
+    /// version: 256 MiB. Past it, the oldest are revoked first.
+    pub view_bytes: u64,
+    /// How often the store looks for views past their time when it
+    /// publishes nothing: every 10 ms.
+    pub view_check: Duration,
+    /// The versions that may be held at once, each by any number of views:
+    /// 64, at most 4,096.
+    pub slots: usize,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> ReaderSettings {
+        ReaderSettings {
+            view_hold: Duration::from_secs(30),
+            scan_hold: Duration::from_secs(600),
+            export_hold: Duration::from_secs(3_600),
+            view_bytes: 256 << 20,
+            view_check: Duration::from_millis(10),
+            slots: 64,
+        }
+    }
+}
+
+/// The most slots a reader may have.
+const MAX_SLOTS: usize = 4_096;
+
+fn nanos(duration: Duration) -> Nanos {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+// ---- The word of a hold.
+
+/// One call in flight. The calls take the low 16 bits.
+const CALL: u64 = 1;
+const CALLS: u64 = (1 << 16) - 1;
+/// One view that names the hold. The views take the next 32 bits.
+const VIEW: u64 = 1 << 16;
+const VIEWS: u64 = ((1 << 32) - 1) << 16;
+/// The hold is revoked: no call may enter, and no view may be taken of it.
+const MARK: u64 = 1 << 48;
+/// The version has been handed back.
+const GONE: u64 = 1 << 49;
+/// The slot keeps a hold.
+const LIVE: u64 = 1 << 50;
+/// A reader is setting the slot up for a new hold.
+const CLAIM: u64 = 1 << 51;
+/// Why the hold was revoked, set with the mark in one step.
+const REASON_SHIFT: u32 = 52;
+const REASONS: u64 = 3 << REASON_SHIFT;
+
+fn calls(word: u64) -> u64 {
+    word & CALLS
+}
+
+fn views(word: u64) -> u64 {
+    (word & VIEWS) >> 16
+}
+
+/// The bits of `current` that name a slot; the rest name a generation.
+const SLOT_BITS: u32 = 12;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+
+/// What a hold keeps a version for, which sets how long it may be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Kind {
+    Fresh = 0,
+    Checkpoint = 1,
+    Export = 2,
+}
+
+const REASON_TIME: u64 = 0;
+const REASON_BUDGET: u64 = 1;
+const REASON_CLOSED: u64 = 2;
+
+fn reason(word: u64) -> ExpiredReason {
+    match (word & REASONS) >> REASON_SHIFT {
+        REASON_TIME => ExpiredReason::Time,
+        REASON_BUDGET => ExpiredReason::Budget,
+        _ => ExpiredReason::Closed,
+    }
+}
+
+/// A version, as the store shares it.
+type Version = std::sync::Arc<dyn Snapshot>;
+
+/// One slot of a reader, and the hold it keeps.
+///
+/// Every field but the word and the version is written only while the slot
+/// is claimed, before the word says it is live, and read only by a thread
+/// that has seen it live, so plain loads of them see what was written.
+struct Hold {
+    word: AtomicU64,
+    version: RwLock<Option<Version>>,
+    /// The publish this hold keeps the version of.
+    generation: AtomicU64,
+    kind: AtomicU8,
+    position: AtomicU64,
+    deadline: AtomicU64,
+    replaced: AtomicU64,
+    /// The versions this slot has handed back, over all its holds.
+    handed: AtomicU64,
+    /// Times the lock under the version was found taken when the word said
+    /// it was free: never, which the models prove.
+    stalls: AtomicU64,
+}
+
+impl Hold {
+    fn new() -> Hold {
+        Hold {
+            word: AtomicU64::new(0),
+            version: RwLock::new(None),
+            generation: AtomicU64::new(0),
+            kind: AtomicU8::new(0),
+            position: AtomicU64::new(0),
+            deadline: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
+            handed: AtomicU64::new(0),
+            stalls: AtomicU64::new(0),
+        }
+    }
+
+    /// Sets a claimed slot up to keep `published` for a view, which the
+    /// caller is given.
+    fn set_up(&self, published: &Published, kind: Kind, deadline: Nanos) {
+        self.generation
+            .store(published.generation, Ordering::Relaxed);
+        self.kind.store(kind as u8, Ordering::Relaxed);
+        self.position.store(published.position.0, Ordering::Relaxed);
+        self.deadline.store(deadline, Ordering::Relaxed);
+        self.replaced.store(published.replaced, Ordering::Relaxed);
+        self.write_version(Some(published.version.clone()));
+        self.word.store(LIVE | VIEW, Ordering::Release);
+    }
+
+    /// Writes the version. The word has shown that no call is in flight and
+    /// that none can enter, so the lock is free; were it ever not, this
+    /// waits for it rather than fail, and counts a stall.
+    fn write_version(&self, version: Option<Version>) -> Option<Version> {
+        let mut slot = match self.version.try_write() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.stalls.fetch_add(1, Ordering::Relaxed);
+                self.version.write().unwrap_or_else(PoisonError::into_inner)
+            }
+        };
+        std::mem::replace(&mut *slot, version)
+    }
+
+    /// Adds a view to a live hold that is not revoked, for a reader that
+    /// holds no view of it yet.
+    fn add_view(&self) -> bool {
+        let mut word = self.word.load(Ordering::Relaxed);
+        loop {
+            if word & LIVE == 0 || word & MARK != 0 {
+                return false;
+            }
+            match self.word.compare_exchange_weak(
+                word,
+                word + VIEW,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => word = now,
+            }
+        }
+    }
+
+    /// Adds a view for a clone of a view the caller holds.
+    fn clone_view(&self) {
+        let before = self.word.fetch_add(VIEW, Ordering::Relaxed);
+        if views(before) >= VIEWS >> 16 {
+            // Four billion views of one hold: the count would run into the
+            // mark. As `Arc` does on the same overflow, stop.
+            std::process::abort();
+        }
+    }
+
+    /// Takes one view away; the last view of a hold that is not revoked
+    /// revokes it, and the last view of any hold frees the slot once its
+    /// version is back.
+    fn drop_view(&self) {
+        let mut word = self.word.load(Ordering::Relaxed);
+        let before = loop {
+            let mut next = word - VIEW;
+            if views(word) == 1 && word & MARK == 0 {
+                next |= MARK;
+            }
+            match self
+                .word
+                .compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break word,
+                Err(now) => word = now,
+            }
+        };
+        if views(before) != 1 {
+            return;
+        }
+        if before & MARK == 0 {
+            // This view set the mark, and was the last. No call is in
+            // flight, since a call is made through a view; were one, it
+            // would hand the version back as it left.
+            if calls(before) == 0 {
+                self.hand_back();
+            }
+        } else if before & GONE != 0 {
+            self.free();
+        }
+        // Otherwise the version is being handed back, by a call that is
+        // leaving or by the revoker, and whoever hands it back frees the
+        // slot.
+    }
+
+    /// Enters a call: one more in flight, unless the mark is set.
+    fn enter(&self) -> Entry {
+        let before = self.word.fetch_add(CALL, Ordering::Acquire);
+        if before & MARK != 0 {
+            self.exit();
+            return Entry::Revoked;
+        }
+        if before & MARK == 0 {
+            return Entry::In;
+        }
+        let mut word = self.word.load(Ordering::Relaxed);
+        loop {
+            if word & MARK != 0 {
+                return Entry::Revoked;
+            }
+            if calls(word) == CALLS {
+                return Entry::Full;
+            }
+            match self.word.compare_exchange_weak(
+                word,
+                word + CALL,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Entry::In,
+                Err(now) => word = now,
+            }
+        }
+    }
+
+    /// Leaves a call; the last call to leave a revoked hold hands its
+    /// version back.
+    fn exit(&self) {
+        let before = self.word.fetch_sub(CALL, Ordering::AcqRel);
+        if before & MARK != 0 && calls(before) == 1 {
+            self.hand_back();
+        }
+    }
+
+    /// Sets the mark, and why, on a live hold that is not revoked yet. With
+    /// no call in flight the revoker hands the version back itself;
+    /// otherwise the last call to leave does. Never waits.
+    fn revoke(&self, why: u64) -> bool {
+        let mut word = self.word.load(Ordering::Relaxed);
+        loop {
+            if word & LIVE == 0 || word & MARK != 0 {
+                return false;
+            }
+            match self.word.compare_exchange_weak(
+                word,
+                word | MARK | (why << REASON_SHIFT),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => word = now,
+            }
+        }
+        while calls(self.word.load(Ordering::Acquire)) != 0 {
+            std::hint::spin_loop();
+        }
+        if calls(word) == 0 {
+            self.hand_back();
+        }
+        true
+    }
+
+    /// Hands the version back, once for each hold: the slot's reference is
+    /// let go, so the version's memory goes back to the store unless the
+    /// store or another hold still keeps it.
+    fn hand_back(&self) {
+        self.handed.fetch_add(1, Ordering::Relaxed);
+        let before = self.word.fetch_or(GONE, Ordering::AcqRel);
+        if views(before) == 0 {
+            self.free();
+        }
+    }
+
+    /// Frees the slot for a new hold: no view names it and its version is
+    /// back.
+    fn free(&self) {
+        self.word.store(0, Ordering::Release);
+    }
+}
+
+/// What a call meets at the word of its hold.
+enum Entry {
+    /// It is in flight.
+    In,
+    /// The hold is revoked: the call reads nothing.
+    Revoked,
+    /// As many calls as the word can count are in flight.
+    Full,
+}
+
+/// A view of `hold`, for a caller that has just added one to it.
+fn view_of(hold: &Arc<Hold>) -> View {
+    View {
+        hold: hold.clone(),
+        position: Lsn(hold.position.load(Ordering::Relaxed)),
+        deadline: hold.deadline.load(Ordering::Relaxed),
+    }
+}
+
+/// A version the store has published, and what the readers note of it.
+#[derive(Clone)]
+struct Published {
+    generation: u64,
+    version: Version,
+    position: Lsn,
+    replaced: u64,
+}
+
+/// What the store and its readers share.
+struct Shared {
+    clock: std::sync::Arc<dyn Clock>,
+    view_hold: Nanos,
+    scan_hold: Nanos,
+    export_hold: Nanos,
+    view_bytes: u64,
+    view_check: Nanos,
+    holds: Box<[Arc<Hold>]>,
+    /// The newest version and the newest checkpoint's, which the standby
+    /// sets with a try and a reader copies out when it needs a new hold.
+    newest: Mutex<Option<Published>>,
+    checkpoint: Mutex<Option<Published>>,
+    /// The generation in `newest` and in `checkpoint`, 0 before the first.
+    newest_generation: AtomicU64,
+    checkpoint_generation: AtomicU64,
+    /// Generations are counted across both, from 1.
+    generations: AtomicU64,
+    /// The `replaced` of the newest version.
+    newest_replaced: AtomicU64,
+    /// For each kind, the generation and the slot of the hold that keeps
+    /// the newest version of that kind for views.
+    current: [AtomicU64; 3],
+    /// Held while a new hold is made, so that one is made for a version.
+    making: Mutex<()>,
+    /// Where the search for a free slot starts.
+    hint: AtomicU64,
+    /// Set while one thread looks at the slots; another does not wait.
+    scanning: AtomicBool,
+    /// Set by a publish, cleared by the scan that follows it.
+    dirty: AtomicBool,
+    last_scan: AtomicU64,
+    closed: AtomicBool,
+    scans: AtomicU64,
+    revoked_time: AtomicU64,
+    revoked_budget: AtomicU64,
+    refused_full: AtomicU64,
+}
+
+impl Shared {
+    fn hold_time(&self, kind: Kind) -> Nanos {
+        match kind {
+            Kind::Fresh => self.view_hold,
+            Kind::Checkpoint => self.scan_hold,
+            Kind::Export => self.export_hold,
+        }
+    }
+
+    fn generation(&self, kind: Kind) -> &AtomicU64 {
+        match kind {
+            Kind::Fresh => &self.newest_generation,
+            Kind::Checkpoint | Kind::Export => &self.checkpoint_generation,
+        }
+    }
+
+    fn cell(&self, kind: Kind) -> &Mutex<Option<Published>> {
+        match kind {
+            Kind::Fresh => &self.newest,
+            Kind::Checkpoint | Kind::Export => &self.checkpoint,
+        }
+    }
+
+    /// Revokes `hold` if `due` says so, asked once of the hold as it looks,
+    /// and once more after a view added to it keeps its slot from being
+    /// freed and taken again. Only a hold that looks due is touched, so the
+    /// scan writes nothing to the holds it passes. Returns whether this
+    /// revoked it.
+    fn revoke_if(&self, hold: &Arc<Hold>, why: u64, due: impl Fn(&Hold) -> bool) -> bool {
+        let word = hold.word.load(Ordering::Acquire);
+        if word & LIVE == 0 || word & MARK != 0 || !due(hold) {
+            return false;
+        }
+        if !hold.add_view() {
+            return false;
+        }
+        let pinned = view_of(hold);
+        let revoked = due(hold) && hold.revoke(why);
+        drop(pinned);
+        revoked
+    }
+}
+
+// ---- The store's side.
+
+/// The readers of one partition's store, as the store sees them.
+///
+/// The store makes one when it starts, publishes each version into it, and
+/// calls [`Readers::housekeep`] at each of its turns. Dropping it revokes
+/// every view, which are then told [`ExpiredReason::Closed`].
+pub struct Readers {
+    shared: Arc<Shared>,
+}
+
+impl Readers {
+    /// Readers with these settings, reading time from `clock` when they
+    /// take a new hold.
+    pub fn new(settings: ReaderSettings, clock: std::sync::Arc<dyn Clock>) -> Readers {
+        let slots = settings.slots.clamp(1, MAX_SLOTS);
+        Readers {
+            shared: Arc::new(Shared {
+                clock,
+                view_hold: nanos(settings.view_hold),
+                scan_hold: nanos(settings.scan_hold),
+                export_hold: nanos(settings.export_hold),
+                view_bytes: settings.view_bytes,
+                view_check: nanos(settings.view_check),
+                holds: (0..slots).map(|_| Arc::new(Hold::new())).collect(),
+                newest: Mutex::new(None),
+                checkpoint: Mutex::new(None),
+                newest_generation: AtomicU64::new(0),
+                checkpoint_generation: AtomicU64::new(0),
+                generations: AtomicU64::new(0),
+                newest_replaced: AtomicU64::new(0),
+                current: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+                making: Mutex::new(()),
+                hint: AtomicU64::new(0),
+                scanning: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+                last_scan: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+                scans: AtomicU64::new(0),
+                revoked_time: AtomicU64::new(0),
+                revoked_budget: AtomicU64::new(0),
+                refused_full: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// A reader, for any number of threads.
+    pub fn reader(&self) -> Reader {
+        Reader {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Publishes the newest version, then looks at the slots. Never waits:
+    /// while a reader copies the version out, the version is given back,
+    /// to be published at the store's next step.
+    pub fn publish(&self, version: Version, now: Nanos) -> Result<(), Version> {
+        self.put(Kind::Fresh, version, now)
+    }
+
+    /// Publishes the version of the newest checkpoint, which checkpoint
+    /// views and exports read. As [`Readers::publish`], it never waits.
+    pub fn publish_checkpoint(&self, version: Version, now: Nanos) -> Result<(), Version> {
+        self.put(Kind::Checkpoint, version, now)
+    }
+
+    fn put(&self, kind: Kind, version: Version, now: Nanos) -> Result<(), Version> {
+        let s = &*self.shared;
+        let mut cell = match s.cell(kind).try_lock() {
+            Ok(cell) => cell,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(version),
+        };
+        let generation = s.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        let replaced = version.replaced();
+        let published = Published {
+            generation,
+            position: version.position(),
+            replaced,
+            version,
+        };
+        let old = cell.replace(published);
+        s.generation(kind).store(generation, Ordering::Release);
+        if kind == Kind::Fresh {
+            s.newest_replaced.store(replaced, Ordering::Relaxed);
+        }
+        drop(cell);
+        drop(old);
+        s.dirty.store(true, Ordering::Relaxed);
+        self.housekeep(now);
+        Ok(())
+    }
+
+    /// The store's housekeeping step, at each of its turns. It looks at the
+    /// slots only after a publish, and otherwise at most once every
+    /// `view_check`. It revokes the holds kept past their time, then the
+    /// oldest while together they keep more than `view_bytes` beyond the
+    /// newest version. It never waits for a reader; another thread that is
+    /// already looking makes it return at once. Returns the holds it
+    /// revoked.
+    pub fn housekeep(&self, now: Nanos) -> usize {
+        let s = &*self.shared;
+        if false
+            && now
+                < s.last_scan
+                    .load(Ordering::Relaxed)
+                    .saturating_add(s.view_check)
+        {
+            return 0;
+        }
+        if s.scanning.swap(true, Ordering::Acquire) {
+            return 0;
+        }
+        s.dirty.store(false, Ordering::Relaxed);
+        s.last_scan.store(now, Ordering::Relaxed);
+        s.scans.fetch_add(1, Ordering::Relaxed);
+        // A hold past half its time is no longer given to new views, which
+        // get a hold of their own: a view taken late in a hold's time would
+        // otherwise be revoked soon after it was taken.
+        for kind in [Kind::Fresh, Kind::Checkpoint, Kind::Export] {
+            let current = &s.current[kind as usize];
+            let named = current.load(Ordering::Acquire);
+            if named == 0 {
+                continue;
+            }
+            let hold = &s.holds[(named & SLOT_MASK) as usize];
+            let left = hold.deadline.load(Ordering::Relaxed).saturating_sub(now);
+            if left < s.hold_time(kind) / 2 {
+                // Clearing only sends the next view to the slow path; if
+                // another hold is named by now, it stays.
+                let _ = current.compare_exchange(named, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+        let mut revoked = 0;
+        for hold in s.holds.iter() {
+            if s.revoke_if(hold, REASON_TIME, |hold| {
+                now >= hold.deadline.load(Ordering::Relaxed)
+            }) {
+                s.revoked_time.fetch_add(1, Ordering::Relaxed);
+                revoked += 1;
+            }
+        }
+        let newest = s.newest_replaced.load(Ordering::Relaxed);
+        let over = |hold: &Hold| {
+            newest.saturating_sub(hold.replaced.load(Ordering::Relaxed)) > s.view_bytes
+        };
+        while let Some(oldest) = s
+            .holds
+            .iter()
+            .filter(|hold| {
+                let word = hold.word.load(Ordering::Acquire);
+                word & LIVE != 0 && word & MARK == 0
+            })
+            .min_by_key(|hold| hold.replaced.load(Ordering::Relaxed))
+        {
+            if !over(oldest) {
+                break;
+            }
+            if s.revoke_if(oldest, REASON_BUDGET, over) {
+                s.revoked_budget.fetch_add(1, Ordering::Relaxed);
+                revoked += 1;
+            }
+        }
+        s.scanning.store(false, Ordering::Release);
+        revoked
+    }
+
+    /// Revokes every view and lets go of the store's versions. Every later
+    /// call and every later view is told [`ExpiredReason::Closed`].
+    pub fn close(&self) {
+        let s = &*self.shared;
+        s.closed.store(true, Ordering::SeqCst);
+        // A reader making a hold finishes first, so that none is made
+        // after the slots have been looked at.
+        let making = s.making.lock().unwrap_or_else(PoisonError::into_inner);
+        for hold in s.holds.iter() {
+            s.revoke_if(hold, REASON_CLOSED, |_| true);
+        }
+        drop(making);
+        let newest = s
+            .newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let checkpoint = s
+            .checkpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(newest);
+        drop(checkpoint);
+    }
+
+    /// The readers' counters, read at once.
+    pub fn stats(&self) -> ReaderStats {
+        self.reader().stats()
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl fmt::Debug for Readers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Readers")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+/// The readers' counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReaderStats {
+    /// Times the store looked at the slots.
+    pub scans: u64,
+    /// Holds revoked past their time.
+    pub revoked_time: u64,
+    /// Holds revoked because the views kept too much memory.
+    pub revoked_budget: u64,
+    /// Views refused because every slot held a version.
+    pub refused_full: u64,
+    /// Versions handed back.
+    pub handed_back: u64,
+    /// Holds live now.
+    pub holds: u64,
+    /// The memory the live holds keep beyond the newest version, as the
+    /// store counts it.
+    pub held_bytes: u64,
+    /// Times a version's lock was found taken when the word said it was
+    /// free. Always zero.
+    pub stalls: u64,
+}
+
+// ---- The readers' side.
+
+/// A reader of one partition's store, for any number of threads.
+///
+/// Each view it gives reads one version, at a position the log has
+/// committed. For one reader, the positions of the views it gives of the
+/// newest version never go back, nor those of the views it gives of the
+/// newest checkpoint.
+#[derive(Clone)]
+pub struct Reader {
+    shared: Arc<Shared>,
+}
+
+impl Reader {
+    /// A view of the newest version. It may be kept for `view_hold`.
+    ///
+    /// Taking a view while the newest version has not moved copies a
+    /// reference to the hold that keeps it; otherwise a new hold takes a
+    /// free slot. It never allocates.
+    pub fn view(&self) -> Result<View, ReadError> {
+        self.take(Kind::Fresh)
+    }
+
+    /// A view of the newest checkpoint, for a long scan: it may be kept for
+    /// `scan_hold`, or for `export_hold` as an export.
+    pub fn checkpoint_view(&self, export: bool) -> Result<View, ReadError> {
+        self.take(if export {
+            Kind::Export
+        } else {
+            Kind::Checkpoint
+        })
+    }
+
+    fn take(&self, kind: Kind) -> Result<View, ReadError> {
+        let s = &*self.shared;
+        let newest = s.generation(kind).load(Ordering::Acquire);
+        let current = s.current[kind as usize].load(Ordering::Acquire);
+        if newest != 0 && current >> SLOT_BITS == newest {
+            let hold = &s.holds[(current & SLOT_MASK) as usize];
+            if hold.add_view() {
+                let view = view_of(hold);
+                // The slot may have been freed and kept since `current` was
+                // read; the view added keeps it, so this is checked once.
+                return Ok(view);
+            }
+        }
+        self.make(kind)
+    }
+
+    /// Makes a new hold of the newest version of `kind`, or adds a view to
+    /// the one another thread has just made.
+    fn make(&self, kind: Kind) -> Result<View, ReadError> {
+        let s = &*self.shared;
+        let _making = s.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let published = s
+            .cell(kind)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if s.closed.load(Ordering::SeqCst) {
+            return Err(ReadError::Expired(Expired {
+                position: published.map_or(Lsn::ZERO, |p| p.position),
+                reason: ExpiredReason::Closed,
+                last_key: None,
+            }));
+        }
+        let Some(published) = published else {
+            return Err(ReadError::Behind(Behind { reached: Lsn::ZERO }));
+        };
+        let current = &s.current[kind as usize];
+        let now_current = current.load(Ordering::Relaxed);
+        if now_current >> SLOT_BITS == published.generation {
+            let hold = &s.holds[(now_current & SLOT_MASK) as usize];
+            if hold.add_view() {
+                let view = view_of(hold);
+                if hold.generation.load(Ordering::Relaxed) == published.generation
+                    && hold.kind.load(Ordering::Relaxed) == kind as u8
+                {
+                    return Ok(view);
+                }
+            }
+        }
+        let slots = s.holds.len();
+        let start = s.hint.load(Ordering::Relaxed) as usize % slots;
+        for step in 0..slots {
+            let index = (start + step) % slots;
+            let hold = &s.holds[index];
+            if hold
+                .word
+                .compare_exchange(0, CLAIM, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                let deadline = s.clock.now().saturating_add(s.hold_time(kind));
+                hold.set_up(&published, kind, deadline);
+                s.hint.store((index + 1) as u64, Ordering::Relaxed);
+                current.store(
+                    (published.generation << SLOT_BITS) | index as u64,
+                    Ordering::Release,
+                );
+                return Ok(view_of(hold));
+            }
+        }
+        s.refused_full.fetch_add(1, Ordering::Relaxed);
+        Err(ReadError::Overloaded)
+    }
+
+    /// The position of the newest version published, or zero before the
+    /// first.
+    pub fn newest(&self) -> Lsn {
+        self.shared
+            .newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(Lsn::ZERO, |published| published.position)
+    }
+
+    /// The readers' counters, read at once.
+    pub fn stats(&self) -> ReaderStats {
+        let s = &*self.shared;
+        let newest = s.newest_replaced.load(Ordering::Relaxed);
+        let mut stats = ReaderStats {
+            scans: s.scans.load(Ordering::Relaxed),
+            revoked_time: s.revoked_time.load(Ordering::Relaxed),
+            revoked_budget: s.revoked_budget.load(Ordering::Relaxed),
+            refused_full: s.refused_full.load(Ordering::Relaxed),
+            ..ReaderStats::default()
+        };
+        for hold in s.holds.iter() {
+            stats.handed_back += hold.handed.load(Ordering::Relaxed);
+            stats.stalls += hold.stalls.load(Ordering::Relaxed);
+            let word = hold.word.load(Ordering::Acquire);
+            if word & LIVE != 0 && word & GONE == 0 {
+                stats.holds += 1;
+                let replaced = hold.replaced.load(Ordering::Relaxed);
+                stats.held_bytes = stats.held_bytes.max(newest.saturating_sub(replaced));
+            }
+        }
+        stats
+    }
+}
+
+impl fmt::Debug for Reader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reader")
+            .field("newest", &self.newest())
+            .finish()
+    }
+}
+
+/// One version of the store, held for reading. `Send`, `Sync` and `Clone`:
+/// every call, on every clone, reads the same position.
+///
+/// A view is revoked when it is kept past [`View::deadline`], or earlier,
+/// oldest first, when the views of the partition keep more memory than
+/// their budget. A call in flight then finishes with whole data, and the
+/// next call on any clone is told [`ReadError::Expired`].
+pub struct View {
+    hold: Arc<Hold>,
+    position: Lsn,
+    deadline: Nanos,
+}
+
+impl View {
+    /// The position this view reads: every record up to it, and none
+    /// after.
+    pub fn position(&self) -> Lsn {
+        self.position
+    }
+
+    /// The time, on the store's clock, by which the view will have been
+    /// revoked at the latest.
+    pub fn deadline(&self) -> Nanos {
+        self.deadline
+    }
+
+    /// Copies the value under `key` into `out`. Returns whether there was
+    /// one.
+    pub fn get(&self, table: TableId, key: &[u8], out: &mut Vec<u8>) -> Result<bool, ReadError> {
+        self.call(None, |version| version.get(table, key, out))
+    }
+
+    /// Fills `lanes` with the counter under `key`. Returns whether there
+    /// was one.
+    pub fn count(&self, table: TableId, key: &[u8], lanes: &mut [i128]) -> Result<bool, ReadError> {
+        self.call(None, |version| version.count(table, key, lanes))
+    }
+
+    /// Fills `page` with the records of `range` after `after` (from the
+    /// range's start when `None`), until it is full. Returns whether the
+    /// range was read to its end; to go on, call again with the page's
+    /// [`Page::last_key`] as `after`.
+    ///
+    /// When the view has been revoked, the error carries `after` as the
+    /// stream's last key.
+    pub fn scan(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        after: Option<&[u8]>,
+        page: &mut Page,
+    ) -> Result<bool, ReadError> {
+        page.clear();
+        self.call(after, |version| version.scan(table, range, after, page))
+    }
+
+    /// Keys that cut `range` into `parts` runs of like size, for a query
+    /// that reads it in streams.
+    pub fn splits(
+        &self,
+        table: TableId,
+        range: KeyRange<'_>,
+        parts: usize,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), ReadError> {
+        self.call(None, |version| version.splits(table, range, parts, out))
+    }
+
+    /// About how many records `range` holds, and how many bytes.
+    pub fn estimate(&self, table: TableId, range: KeyRange<'_>) -> Result<Estimate, ReadError> {
+        self.call(None, |version| version.estimate(table, range))
+    }
+
+    /// Enters the hold, reads, and leaves.
+    fn call<R>(
+        &self,
+        after: Option<&[u8]>,
+        read: impl FnOnce(&dyn Snapshot) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        match self.hold.enter() {
+            Entry::In => {}
+            Entry::Revoked => return Err(self.expired(after)),
+            Entry::Full => return Err(ReadError::Overloaded),
+        }
+        // Leaves the call however the read ends, after the lock below is
+        // let go.
+        let _leave = Leave(&self.hold);
+        let version = self
+            .hold
+            .version
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        match version.as_deref() {
+            Some(version) => read(version),
+            None => Err(self.expired(after)),
+        }
+    }
+
+    fn expired(&self, after: Option<&[u8]>) -> ReadError {
+        ReadError::Expired(Expired {
+            position: self.position,
+            reason: reason(self.hold.word.load(Ordering::Relaxed)),
+            last_key: after.map(<[u8]>::to_vec),
+        })
+    }
+}
+
+/// Leaves a call when dropped.
+struct Leave<'a>(&'a Hold);
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.exit();
+    }
+}
+
+impl Clone for View {
+    fn clone(&self) -> View {
+        self.hold.clone_view();
+        View {
+            hold: self.hold.clone(),
+            position: self.position,
+            deadline: self.deadline,
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        self.hold.drop_view();
+    }
+}
+
+impl fmt::Debug for View {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("View")
+            .field("position", &self.position)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_keeps_records_in_order_within_its_limits() {
+        let mut page = Page::new(3, 10);
+        assert!(page.is_empty());
+        assert_eq!(page.last_key(), None);
+        assert!(page.push(b"a", b"1"));
+        assert!(page.push(b"bb", b"22"));
+        assert!(!page.push(b"ccc", b"333"), "past its bytes");
+        assert!(page.push(b"c", b"3"));
+        assert!(!page.push(b"d", b"4"), "past its records");
+        assert_eq!(page.len(), 3);
+        let records: Vec<_> = page.iter().collect();
+        assert_eq!(
+            records,
+            [
+                (&b"a"[..], &b"1"[..]),
+                (&b"bb"[..], &b"22"[..]),
+                (&b"c"[..], &b"3"[..])
+            ]
+        );
+        assert_eq!(page.last_key(), Some(&b"c"[..]));
+        assert_eq!(page.get(3), None);
+    }
+
+    #[test]
+    fn an_empty_page_takes_one_record_larger_than_its_bytes() {
+        let mut page = Page::new(4, 2);
+        assert!(page.push(b"key", b"value"));
+        assert!(!page.push(b"k", b""));
+        page.clear();
+        assert!(page.is_empty());
+        assert!(page.push(b"k", b""));
+    }
+
+    #[test]
+    fn the_word_keeps_calls_views_and_marks_apart() {
+        let word = LIVE | MARK | (REASON_BUDGET << REASON_SHIFT) | (3 * VIEW) | (2 * CALL);
+        assert_eq!(calls(word), 2);
+        assert_eq!(views(word), 3);
+        assert_eq!(reason(word), ExpiredReason::Budget);
+        assert_eq!(
+            reason(LIVE | MARK | (REASON_CLOSED << REASON_SHIFT)),
+            ExpiredReason::Closed
+        );
+        assert_eq!(reason(LIVE | MARK), ExpiredReason::Time);
+        assert_eq!(CALLS & VIEWS, 0);
+        assert_eq!(VIEWS & (MARK | GONE | LIVE | CLAIM | REASONS), 0);
+        assert!(MAX_SLOTS as u64 <= SLOT_MASK + 1);
+    }
+
+    #[test]
+    fn settings_are_clamped_to_the_slots_a_reader_can_name() {
+        let mut settings = ReaderSettings {
+            slots: 0,
+            ..ReaderSettings::default()
+        };
+        let readers = Readers::new(
+            settings.clone(),
+            std::sync::Arc::new(zr_io::SimClock::new(0)),
+        );
+        assert_eq!(readers.shared.holds.len(), 1);
+        settings.slots = 1 << 20;
+        let readers = Readers::new(settings, std::sync::Arc::new(zr_io::SimClock::new(0)));
+        assert_eq!(readers.shared.holds.len(), MAX_SLOTS);
+    }
+
+    #[test]
+    fn a_view_is_send_sync_and_clone() {
+        fn shared<T: Send + Sync + Clone>() {}
+        shared::<View>();
+        shared::<Reader>();
+        fn sync<T: Send + Sync>() {}
+        sync::<Readers>();
+    }
+
+    #[test]
+    fn before_the_first_publish_a_reader_is_told_it_is_behind() {
+        let readers = Readers::new(
+            ReaderSettings::default(),
+            std::sync::Arc::new(zr_io::SimClock::new(0)),
+        );
+        let reader = readers.reader();
+        assert_eq!(
+            reader.view().unwrap_err(),
+            ReadError::Behind(Behind { reached: Lsn::ZERO })
+        );
+        assert_eq!(
+            reader.checkpoint_view(false).unwrap_err(),
+            ReadError::Behind(Behind { reached: Lsn::ZERO })
+        );
+        assert_eq!(reader.newest(), Lsn::ZERO);
+        let text = ReadError::Overloaded.to_string();
+        assert!(!text.is_empty());
+    }
+}

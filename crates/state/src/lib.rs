@@ -18,6 +18,11 @@
 //! deletions, a filter for each table cut into parts ([`filter`]), an index
 //! ([`index`]) and a footer ([`footer`]) that names every block's checksum,
 //! with the settings fixed when the store was formatted ([`format`](mod@format)).
+//!
+//! Threads other than the partition's read the store through a
+//! [`Reader`]: each read sees one version that the store published, at a
+//! position the log has committed, and none of them touches the command
+//! path.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -29,14 +34,22 @@ pub mod format;
 pub mod index;
 pub mod listing;
 pub mod parity;
+pub mod reader;
 pub mod run;
 
 mod mem;
+#[cfg(all(test, loom))]
+mod model;
+mod sync;
 mod tree;
 mod version;
 
 pub use format::{FORMAT_VERSION, FileId, FormatError, Parity, Settings, TableSettings};
 pub use mem::{
     DEVICE_RATE_ASSUMED, LOG_ROOM_FACTOR, MemStore, Watch, check_log_room, checkpoint_bound,
+};
+pub use reader::{
+    Behind, Estimate, Expired, ExpiredReason, KeyRange, Page, ReadError, Reader, ReaderSettings,
+    ReaderStats, Readers, Snapshot, TableId, View,
 };
 pub use version::Version;
