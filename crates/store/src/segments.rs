@@ -3703,6 +3703,49 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    #[test]
+    fn a_start_that_reports_no_batch_takes_the_first_batch_after_its_base() {
+        let disk = formatted(39);
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 2, b"empty");
+        assert_eq!(store.run(DiskOp::Truncate { after: 1 }), DiskDone::Done);
+        drop(store);
+        // The header of the first segment, and the whole write of 1: only
+        // the marks of the cut, which say the log ends at 1, are whole.
+        assert!(disk.corrupt(LOG, &segment_file(1), 2000, 0x01));
+        for unit in 1..=3 {
+            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
+        }
+        let (mut store, found, _) = boot_n(&disk, 12);
+        let base = found.superblock.as_ref().map_or(0, |sb| sb.base.0);
+        assert_eq!(base, 0);
+        if found.batches.is_empty() {
+            // A log reported empty is one whose next batch is the first
+            // after the base.
+            let op = DiskOp::Append {
+                first: 1,
+                frame: frames[0].clone(),
+            };
+            assert_eq!(
+                store.run(op),
+                DiskDone::Done,
+                "the start reported no batch and refused the first one"
+            );
+        } else {
+            assert_eq!(found_as(&found), vec![(1, false, false)]);
+            let op = DiskOp::Replace {
+                first: 1,
+                frame: frames[0].clone(),
+            };
+            assert_eq!(store.run(op), DiskDone::Done);
+        }
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames[..1]));
+        assert!(found.batches.iter().all(|b| b.intact));
+    }
+
     }
 
     #[test]
