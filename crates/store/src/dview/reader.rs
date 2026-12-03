@@ -4,6 +4,10 @@
 //! table, then in the store behind them: the first that says anything of
 //! the key is right, a delete mark included. A scan merges the three in
 //! key order under the same rule.
+//!
+//! Every read asks first whether the view is known to be damaged, and is
+//! then refused by the damage's name. A read that finds damage records it
+//! before it returns its error.
 
 use std::cmp::Ordering;
 use std::iter::Peekable;
@@ -11,9 +15,10 @@ use std::mem;
 use std::ops::Bound;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use zr_core::Lsn;
+use zr_core::{Lsn, StoreError, ViewReader};
 
-use super::back::{BackError, BackVersion, Entry};
+use super::back::{BackError, BackVersion, ChangeIter, Entry};
+use super::mark::Health;
 use super::table::{Account, Change, Table, entry_size};
 
 /// What the store holds at one moment. It changes only under the write
@@ -29,11 +34,68 @@ pub(crate) struct State {
     pub checkpoint: Lsn,
 }
 
+impl State {
+    /// The state of a store opened over a view that was found damaged
+    /// while it was opened: nothing of the view is held, and `checkpoint`
+    /// is the last that is known of it.
+    pub(crate) fn unread(checkpoint: Lsn) -> State {
+        State {
+            active: Table::default(),
+            frozen: None,
+            version: Arc::new(Unread),
+            checkpoint,
+        }
+    }
+}
+
+/// Stands where the store behind would in a store that reads nothing of
+/// its view. Every call of such a store is refused before it comes here,
+/// and this refuses as well.
+struct Unread;
+
+impl Unread {
+    fn refusal() -> BackError {
+        BackError::Store(StoreError::Corrupt(
+            "the view is damaged and nothing of it is read".into(),
+        ))
+    }
+}
+
+impl BackVersion for Unread {
+    fn position(&self) -> Lsn {
+        Lsn(0)
+    }
+
+    fn get(&self, _key: &[u8]) -> Result<Option<Change>, BackError> {
+        Err(Unread::refusal())
+    }
+
+    fn range(&self, _from: Bound<&[u8]>, _to: Bound<&[u8]>) -> Box<dyn ChangeIter + '_> {
+        Box::new(Unread)
+    }
+
+    fn parts(&self) -> usize {
+        0
+    }
+
+    fn check(&self, _part: usize) -> Result<(), BackError> {
+        Err(Unread::refusal())
+    }
+}
+
+impl ChangeIter for Unread {
+    fn next(&mut self) -> Result<Option<Entry<'_>>, BackError> {
+        Err(Unread::refusal())
+    }
+}
+
 /// The part of a store its readers share with it.
 pub(crate) struct Shared {
     state: RwLock<State>,
     /// The bytes the tables hold.
     pub account: Arc<Account>,
+    /// What is known of damage to the view.
+    pub health: Health,
     scan_page_bytes: usize,
 }
 
@@ -234,11 +296,27 @@ impl Stretch {
 
 impl Shared {
     /// The shared part of a store that holds `state`.
-    pub(crate) fn new(state: State, account: Arc<Account>, scan_page_bytes: usize) -> Shared {
+    pub(crate) fn new(
+        state: State,
+        account: Arc<Account>,
+        health: Health,
+        scan_page_bytes: usize,
+    ) -> Shared {
         Shared {
             state: RwLock::new(state),
             account,
+            health,
             scan_page_bytes,
+        }
+    }
+
+    /// The error a caller is given for what the store behind reported.
+    /// Damage is recorded before this returns, on the caller's thread and
+    /// under no lock of the tables.
+    pub(crate) fn tell(&self, e: BackError) -> StoreError {
+        match e {
+            BackError::Store(e) => e,
+            BackError::Damage(damage) => self.health.record(damage, self.checkpoint()),
         }
     }
 
@@ -264,7 +342,14 @@ impl Shared {
     }
 
     /// The value of `key`, if it has one.
-    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, BackError> {
+    pub(crate) fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.health.refuse()?;
+        self.lookup(key).map_err(|e| self.tell(e))
+    }
+
+    /// Looks `key` up in the table that takes commits, then in the one
+    /// handed on, then in the store behind.
+    fn lookup(&self, key: &[u8]) -> Result<Option<Vec<u8>>, BackError> {
         let (frozen, version) = {
             let state = self.read();
             if let Some(change) = state.active.get(key) {
@@ -312,6 +397,14 @@ impl Shared {
         &self,
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.pages(prefix, visit).map_err(|e| self.tell(e))
+    }
+
+    fn pages(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), BackError> {
         let query = Query {
             prefix,
@@ -324,6 +417,9 @@ impl Shared {
         let mut after: Option<Vec<u8>> = None;
         let mut next = Vec::new();
         loop {
+            // Asked before every page: a scan does not go on over a view
+            // another thread has found damaged.
+            self.health.refuse()?;
             let from = match &after {
                 Some(key) => Bound::Excluded(&key[..]),
                 None => Bound::Included(prefix),
@@ -337,6 +433,29 @@ impl Shared {
             let before = after.replace(mem::take(&mut next));
             next = before.unwrap_or_default();
         }
+    }
+}
+
+/// Reads a store from other threads.
+pub(crate) struct Reader {
+    pub shared: Arc<Shared>,
+}
+
+impl ViewReader for Reader {
+    fn checkpoint(&self) -> Lsn {
+        self.shared.checkpoint()
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.shared.get(key)
+    }
+
+    fn scan(
+        &self,
+        prefix: &[u8],
+        visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<(), StoreError> {
+        self.shared.scan(prefix, visit)
     }
 }
 

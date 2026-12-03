@@ -16,6 +16,8 @@
 //! * Memory is bounded by the settings: one table that takes commits and at
 //!   most one that is handed on. A commit that would need a third waits for
 //!   the store behind, and the wait is counted.
+//! * Damage is told by name. Once it is found, every call is refused with
+//!   one text that says where it is.
 //!
 //! Here the store behind is one kept in memory ([`MemBackDisk`]), which a
 //! test holds across a crash as a disk holds its files.
@@ -23,6 +25,7 @@
 mod back;
 mod config;
 mod journal;
+mod mark;
 mod mem_back;
 mod reader;
 mod store;

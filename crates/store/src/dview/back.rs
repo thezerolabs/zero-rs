@@ -9,7 +9,9 @@
 //! ([`Back::step`]); once [`Back::position`] names the set, the front lets
 //! go of the frozen table and of the journal behind it. Nothing in the seam
 //! speaks of files, pages or runs: runs of sorted blocks, a tree of pages
-//! and a map kept in memory stand behind it alike.
+//! and a map kept in memory stand behind it alike. Nor does it speak of
+//! views: a back is an ordered store of keys and values that belongs to a
+//! partition and has a name.
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -17,7 +19,6 @@ use std::sync::Arc;
 use zr_core::{Lsn, PartitionId, StoreError};
 use zr_io::Dir;
 
-use super::mem_back::MemBackDisk;
 use super::table::{Change, Table};
 
 /// A place in the journal: a record of one life of the view.
@@ -31,31 +32,21 @@ pub(crate) struct JournalMark {
     pub seq: u64,
 }
 
-/// What a view is, which the back records when the view is made and checks
-/// at every open.
+/// What a store is, which the back records when the store is made and
+/// checks at every open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// The partition the view belongs to.
+    /// The partition the store belongs to.
     pub partition: PartitionId,
-    /// The name of the projection that fills it.
-    pub projection: String,
-    /// The application's version of the projection; empty is not compared.
+    /// Its name: for a view, the name of the projection that fills it.
+    pub name: String,
+    /// The application's version of what fills it; empty is not compared.
     pub app_version: String,
-    /// The cluster the view belongs to, 0 outside a replica group.
+    /// The cluster the store belongs to, 0 outside a replica group.
     pub cluster: u64,
-    /// The declaration that the projection reads the view only through its
-    /// step. Recorded, and not compared at open.
-    pub reads_only_through_step: bool,
-}
-
-/// What the back needs of the store's settings.
-#[derive(Clone, Debug)]
-pub(crate) struct BackSettings {
-    /// The secret of the view, which the back keeps from the moment the
-    /// view is made.
-    pub secret: u64,
-    /// For a back kept in memory: where its durable half lives.
-    pub memory: MemBackDisk,
+    /// What the owner declares of itself, a bit each. Recorded, and never
+    /// compared: an open records the value it is given.
+    pub declared: u8,
 }
 
 /// The work a back still owes after a step.
@@ -102,6 +93,16 @@ pub(crate) struct BackupInfo {
 pub(crate) enum FoundBy {
     /// The journal, read at open.
     Journal,
+    /// The back, at its own open.
+    Open,
+    /// A lookup of a key.
+    Lookup,
+    /// A scan.
+    Scan,
+    /// The back's own work: making a set of changes its own, a merge.
+    Step,
+    /// A check of everything the back holds.
+    Check,
 }
 
 impl FoundBy {
@@ -109,6 +110,11 @@ impl FoundBy {
     pub(crate) fn words(self) -> &'static str {
         match self {
             FoundBy::Journal => "the reading of the journal",
+            FoundBy::Open => "the opening of the store behind the journal",
+            FoundBy::Lookup => "a lookup",
+            FoundBy::Scan => "a scan",
+            FoundBy::Step => "the work of the store behind the journal",
+            FoundBy::Check => "a check",
         }
     }
 }
@@ -126,28 +132,14 @@ pub(crate) struct Damage {
     pub unit: u64,
     /// The first position of the changes the file holds, where it is known.
     pub first: Lsn,
-    /// The last position of the changes the file holds, where it is known.
+    /// The last position of the changes the file holds; 0 where the two
+    /// are not known.
     pub last: Lsn,
     /// The checksum that was expected, where one was compared.
     pub expected: u32,
-    /// The checksum that was found, where one was compared.
+    /// The checksum that was found; equal to the one expected where none
+    /// was compared.
     pub found: u32,
-}
-
-impl Damage {
-    /// The text of the error for this damage.
-    pub(crate) fn text(&self) -> String {
-        format!(
-            "the view is damaged: {} found it in file {} at unit {} (changes from position {} to {}; checksum {:08x} expected, {:08x} found); repair is the operator's",
-            self.found_by.words(),
-            self.file,
-            self.unit,
-            self.first,
-            self.last,
-            self.expected,
-            self.found,
-        )
-    }
 }
 
 /// An error of the back or of the journal.
@@ -185,13 +177,19 @@ pub(crate) trait ChangeIter {
 /// What stands behind the journal and the table: an ordered store of keys
 /// and values.
 pub(crate) trait Back: Send {
+    /// What a back of this kind needs to be opened, beside the directory
+    /// and the identity.
+    type Settings
+    where
+        Self: Sized;
+
     /// Opens the back kept in `dir`, making it if it is not there. Checks
-    /// what it recorded when the view was made against `identity` and the
-    /// secret, and reads no data.
+    /// what it recorded when it was made against `identity`, and reads no
+    /// data.
     fn open(
         dir: Arc<dyn Dir>,
         identity: &Identity,
-        settings: &BackSettings,
+        settings: &Self::Settings,
     ) -> Result<Self, BackError>
     where
         Self: Sized;
@@ -214,6 +212,11 @@ pub(crate) trait Back: Send {
 
     /// Does at most `budget` bytes of the work that is owed and says what
     /// is still owed. Never waits for a sync of its own.
+    ///
+    /// A write or a sync of the back's own that fails is returned from the
+    /// call that saw it and never tried again: the back has stopped, it
+    /// refuses every later `install`, `step` and `wait`, and its position
+    /// stays the last one it made durable before.
     fn step(&mut self, budget: u64) -> Result<Owed, BackError>;
 
     /// Whether [`Back::install`] would take a set now: false while an

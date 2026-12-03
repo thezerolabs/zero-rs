@@ -5,14 +5,15 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
-use zr_core::{Lsn, StoreError, ViewBatch, ViewStore};
-use zr_io::Dir;
+use zr_core::{Lsn, StoreError, ViewBatch, ViewReader, ViewStore};
+use zr_io::{Clock, Dir, SystemClock};
 
-use super::back::{Back, BackError, BackSettings, Identity, JournalMark};
+use super::back::{Back, BackError, Identity, JournalMark};
 use super::config::DiskViewConfig;
 use super::journal::{AppendError, Journal, JournalSettings};
-use super::mem_back::{MemBack, MemBackDisk};
-use super::reader::{Shared, State};
+use super::mark::Health;
+use super::mem_back::{MemBack, MemBackDisk, MemBackSettings};
+use super::reader::{Reader, Shared, State};
 use super::table::{Account, Table, growth};
 use crate::util::{le_u32, le_u64, stopped};
 
@@ -79,15 +80,6 @@ fn replay(record: &[u8], table: &mut Table) -> Option<Lsn> {
     rest.is_empty().then_some(Lsn(checkpoint))
 }
 
-/// The error a caller is given for what the store behind, or the journal,
-/// reported.
-fn told(e: BackError) -> StoreError {
-    match e {
-        BackError::Store(e) => e,
-        BackError::Damage(damage) => StoreError::Corrupt(damage.text()),
-    }
-}
-
 /// Whether `e` says the disk has no room.
 fn no_room(e: &StoreError) -> bool {
     match e {
@@ -95,6 +87,14 @@ fn no_room(e: &StoreError) -> bool {
         StoreError::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
         _ => false,
     }
+}
+
+/// The view as an error names it.
+fn view_name(config: &DiskViewConfig) -> String {
+    format!(
+        "the view {:?} of partition {}",
+        config.projection, config.partition
+    )
 }
 
 /// Figures of a [`DiskViewStore`], read with [`DiskViewStore::stats`].
@@ -130,6 +130,8 @@ pub struct DiskViewStats {
     pub installs: u64,
     /// The work the store behind owed after the last commit, in bytes.
     pub owed_bytes: u64,
+    /// The times damage was found in the view.
+    pub findings: u64,
 }
 
 /// A [`ViewStore`] for a view larger than memory.
@@ -152,7 +154,26 @@ pub struct DiskViewStats {
 /// reads go on, and the store must be opened again. A batch over a limit, a
 /// checkpoint behind the store's, and a disk with no room for the next
 /// segment of the journal are refused without stopping it.
+///
+/// Damage is stored data that fails its check where a write cut short
+/// cannot be the cause. Whoever finds it, the store or one of its readers,
+/// keeps the finding before the error is returned. From then on every call
+/// but [`ViewStore::checkpoint`] is refused with one text,
+/// [`StoreError::Corrupt`], that names the view, the file, the unit, what
+/// found the damage and when. [`DiskViewStore::damage`] gives the text.
+/// The repair is the operator's.
 pub struct DiskViewStore {
+    /// What the store shares with its readers: the tables, and what is
+    /// known of damage.
+    shared: Arc<Shared>,
+    /// All that takes a commit. A store has none when it reads nothing of
+    /// its view: the view was found damaged while it was opened.
+    front: Option<Front>,
+}
+
+/// The journal, the store behind and the bounds: all of a store that takes
+/// a commit.
+struct Front {
     shared: Arc<Shared>,
     config: DiskViewConfig,
     journal: Journal,
@@ -184,37 +205,51 @@ impl DiskViewStore {
     ///
     /// Settings a store cannot be opened with, an identity or a secret
     /// other than the view's, and a journal written with another size of
-    /// segment are [`StoreError::Invalid`]. A journal that is damaged is
-    /// [`StoreError::Corrupt`], with the place.
+    /// segment are [`StoreError::Invalid`].
+    ///
+    /// A view that opening finds damaged, in the journal or by the store
+    /// behind, is opened all the same: the store that is returned refuses
+    /// every call by the damage's name. [`DiskViewStore::damage`] says
+    /// which store was returned.
     pub fn open(
         dir: Arc<dyn Dir>,
         config: DiskViewConfig,
         back: &MemBackDisk,
     ) -> Result<DiskViewStore, StoreError> {
-        config.check()?;
-        let identity = Identity {
-            partition: config.partition,
-            projection: config.projection.clone(),
-            app_version: config.app_version.clone(),
-            cluster: config.cluster,
-            reads_only_through_step: config.reads_only_through_step,
-        };
-        let settings = BackSettings {
+        let settings = MemBackSettings {
             secret: config.journal_secret,
-            memory: back.clone(),
+            disk: back.clone(),
         };
-        let back = MemBack::open(Arc::clone(&dir), &identity, &settings).map_err(told)?;
-        DiskViewStore::over(&*dir, config, Box::new(back))
+        DiskViewStore::over::<MemBack>(dir, config, &settings, Arc::new(SystemClock::new()))
     }
 
-    /// Opens the front of a view over `back`, which is open.
-    fn over(
-        dir: &dyn Dir,
+    /// Opens the view kept in `dir` over a store behind it of kind `B`.
+    /// `clock` gives the time a finding of damage is recorded with.
+    fn over<B: Back + 'static>(
+        dir: Arc<dyn Dir>,
         config: DiskViewConfig,
-        back: Box<dyn Back>,
+        settings: &B::Settings,
+        clock: Arc<dyn Clock>,
     ) -> Result<DiskViewStore, StoreError> {
+        config.check()?;
+        let health = Health::new(clock, view_name(&config));
+        let identity = Identity {
+            partition: config.partition,
+            name: config.projection.clone(),
+            app_version: config.app_version.clone(),
+            cluster: config.cluster,
+            declared: u8::from(config.reads_only_through_step),
+        };
+        let back = match B::open(Arc::clone(&dir), &identity, settings) {
+            Ok(back) => back,
+            Err(BackError::Store(e)) => return Err(e),
+            Err(BackError::Damage(damage)) => {
+                health.record(damage, Lsn(0));
+                return Ok(DiskViewStore::unread(health, Lsn(0), &config));
+            }
+        };
         let (position, mark) = back.position();
-        let settings = JournalSettings {
+        let journal_settings = JournalSettings {
             secret: config.journal_secret,
             epoch: mark.epoch,
             segment_bytes: config.journal_segment_bytes,
@@ -225,17 +260,28 @@ impl DiskViewStore {
         // the checkpoint where it is.
         let mut active = Table::default();
         let mut checkpoint = position;
-        let journal = Journal::open(dir, &settings, mark.seq, &mut |_, record| match replay(
-            record,
-            &mut active,
-        ) {
-            Some(at) if at >= checkpoint => {
-                checkpoint = at;
-                true
+        let opened = Journal::open(
+            &*dir,
+            &journal_settings,
+            mark.seq,
+            &mut |_, record| match replay(record, &mut active) {
+                Some(at) if at >= checkpoint => {
+                    checkpoint = at;
+                    true
+                }
+                _ => false,
+            },
+        );
+        let journal = match opened {
+            Ok(journal) => journal,
+            Err(BackError::Store(e)) => return Err(e),
+            Err(BackError::Damage(damage)) => {
+                // Every record before the damage was whole: the view stood
+                // at the checkpoint of the last of them.
+                health.record(damage, checkpoint);
+                return Ok(DiskViewStore::unread(health, checkpoint, &config));
             }
-            _ => false,
-        })
-        .map_err(told)?;
+        };
 
         let account = Arc::new(Account::default());
         account.set_active(active.bytes());
@@ -245,11 +291,12 @@ impl DiskViewStore {
             version: back.version(),
             checkpoint,
         };
-        let mut store = DiskViewStore {
-            shared: Arc::new(Shared::new(state, account, config.scan_page_bytes)),
+        let shared = Arc::new(Shared::new(state, account, health, config.scan_page_bytes));
+        let mut front = Front {
+            shared: Arc::clone(&shared),
             config,
             journal,
-            back,
+            back: Box::new(back),
             epoch: mark.epoch,
             owed: None,
             begun_at: 0,
@@ -262,21 +309,103 @@ impl DiskViewStore {
         };
         // A journal left longer than its bound is not left so: the table
         // it filled is handed on before the first commit.
-        if store.full() && store.back.ready() {
-            store.hand_on().map_err(told)?;
+        if front.full() && front.back.ready() {
+            match front.hand_on() {
+                Ok(()) => {}
+                Err(BackError::Store(e)) => return Err(e),
+                Err(BackError::Damage(damage)) => {
+                    shared.health.record(damage, checkpoint);
+                }
+            }
         }
-        store.note_peaks();
-        Ok(store)
+        front.note_peaks();
+        Ok(DiskViewStore {
+            shared,
+            front: Some(front),
+        })
+    }
+
+    /// A store over a view of which nothing more is read, because `health`
+    /// knows it to be damaged. It answers `checkpoint` and refuses every
+    /// other call.
+    fn unread(health: Health, checkpoint: Lsn, config: &DiskViewConfig) -> DiskViewStore {
+        let shared = Shared::new(
+            State::unread(checkpoint),
+            Arc::new(Account::default()),
+            health,
+            config.scan_page_bytes,
+        );
+        DiskViewStore {
+            shared: Arc::new(shared),
+            front: None,
+        }
+    }
+
+    /// The damage the view is known to have: the text every call is
+    /// refused with, or `None` while none is known.
+    pub fn damage(&self) -> Option<String> {
+        self.shared.health.text()
     }
 
     /// Whether the store has stopped after a failed write or sync. Commits
     /// are then refused until it is opened again.
     pub fn is_failed(&self) -> bool {
-        self.failed
+        self.front.as_ref().is_some_and(|front| front.failed)
     }
 
-    /// The store's figures.
+    /// The store's figures. A store that reads nothing of its view has
+    /// none but the findings of damage.
     pub fn stats(&self) -> DiskViewStats {
+        let stats = match &self.front {
+            Some(front) => front.stats(),
+            None => DiskViewStats::default(),
+        };
+        DiskViewStats {
+            findings: self.shared.health.findings(),
+            ..stats
+        }
+    }
+
+    /// Reads everything the store behind the table holds and checks it.
+    /// Returns the position that store stands at: what was checked holds
+    /// every change up to it. The tables in memory and the journal are not
+    /// read. Damage it finds is recorded before the error is returned.
+    pub fn check(&self) -> Result<Lsn, StoreError> {
+        self.shared.health.refuse()?;
+        let version = Arc::clone(&self.shared.read().version);
+        for part in 0..version.parts() {
+            version.check(part).map_err(|e| self.shared.tell(e))?;
+        }
+        Ok(version.position())
+    }
+
+    /// Copies what the store behind the table holds durably into `to` and
+    /// syncs it. Returns the position the copy stands at: it holds every
+    /// change up to that position and none after it. The commits after it
+    /// are in the journal, which is not copied.
+    pub fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
+        self.front()?.backup(to)
+    }
+
+    /// All that takes a commit, unless the view is known to be damaged.
+    fn front(&self) -> Result<&Front, StoreError> {
+        self.shared.health.refuse()?;
+        // A store has none only over a view that is known to be damaged,
+        // and that was refused above.
+        self.front.as_ref().ok_or_else(|| stopped("view"))
+    }
+
+    /// As [`DiskViewStore::front`], to change it.
+    fn front_mut(&mut self) -> Result<&mut Front, StoreError> {
+        self.shared.health.refuse()?;
+        self.front.as_mut().ok_or_else(|| stopped("view"))
+    }
+}
+
+impl Front {
+    /// The figures of a store that takes commits, but for the findings of
+    /// damage.
+    fn stats(&self) -> DiskViewStats {
         let back = self.back.stats();
         DiskViewStats {
             active_bytes: self.shared.account.active(),
@@ -290,27 +419,16 @@ impl DiskViewStore {
             back_bytes: back.bytes,
             installs: back.installs,
             owed_bytes: self.owed_bytes,
+            findings: 0,
         }
     }
 
-    /// Reads everything the store behind the table holds and checks it.
-    /// Returns the position that store stands at: what was checked holds
-    /// every change up to it. The tables in memory and the journal are not
-    /// read.
-    pub fn check(&self) -> Result<Lsn, StoreError> {
-        let version = Arc::clone(&self.shared.read().version);
-        for part in 0..version.parts() {
-            version.check(part).map_err(told)?;
-        }
-        Ok(version.position())
-    }
-
-    /// Copies what the store behind the table holds durably into `to` and
-    /// syncs it. Returns the position the copy stands at: it holds every
-    /// change up to that position and none after it. The commits after it
-    /// are in the journal, which is not copied.
-    pub fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
-        let info = self.back.backup(to, None).map_err(told)?;
+    /// Copies what the store behind the table holds durably into `to`.
+    fn backup(&self, to: &dyn Dir) -> Result<Lsn, StoreError> {
+        let info = self
+            .back
+            .backup(to, None)
+            .map_err(|e| self.shared.tell(e))?;
         if info.mark.epoch != self.epoch || info.mark.seq > self.journal.last() {
             return Err(StoreError::Corrupt(format!(
                 "the copy stands at record {} of epoch {} of the journal, whose last record is \
@@ -450,20 +568,9 @@ impl DiskViewStore {
         self.peak_table_bytes = self.peak_table_bytes.max(tables);
         self.peak_journal_bytes = self.peak_journal_bytes.max(self.journal.bytes());
     }
-}
 
-impl ViewStore for DiskViewStore {
-    fn checkpoint(&self) -> Lsn {
-        self.shared.checkpoint()
-    }
-
-    /// Applies `batch` and moves the checkpoint, durably and as one.
-    ///
-    /// A checkpoint below the current one, a key or value over its limit
-    /// and a batch over its limit are [`StoreError::Invalid`]; none of
-    /// them stops the store or changes anything. The checkpoint may stay
-    /// where it is. When this returns an error, nothing that can be read
-    /// has changed.
+    /// A commit, step by step. The caller has asked whether the view is
+    /// known to be damaged.
     fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
         if self.failed {
             return Err(stopped("view"));
@@ -493,7 +600,12 @@ impl ViewStore for DiskViewStore {
                 // No room on the disk: nothing was written, and the store
                 // goes on.
                 Err(BackError::Store(e)) if no_room(&e) => return Err(e),
-                Err(e) => Err(told(e)),
+                Err(BackError::Store(e)) => Err(e),
+                // Recorded before it is told. Nothing was written, and
+                // every call from now on is refused by its name.
+                Err(BackError::Damage(damage)) => {
+                    return Err(self.shared.health.record(damage, current));
+                }
             };
             if let Err(e) = settled {
                 self.failed = true;
@@ -520,16 +632,39 @@ impl ViewStore for DiskViewStore {
 
         // The commit is durable and can be read. What fails from here on
         // stops the store and does not fail the commit: a commit that
-        // returns an error has changed nothing.
-        if self.maintain().is_err() {
-            self.failed = true;
+        // returns an error has changed nothing. Damage the store behind
+        // finds at its work is recorded before this returns, and every
+        // call after this one is refused by its name.
+        match self.maintain() {
+            Ok(()) => {}
+            Err(BackError::Store(_)) => self.failed = true,
+            Err(BackError::Damage(damage)) => {
+                self.shared.health.record(damage, checkpoint);
+            }
         }
         self.note_peaks();
         Ok(())
     }
+}
+
+impl ViewStore for DiskViewStore {
+    fn checkpoint(&self) -> Lsn {
+        self.shared.checkpoint()
+    }
+
+    /// Applies `batch` and moves the checkpoint, durably and as one.
+    ///
+    /// A checkpoint below the current one, a key or value over its limit
+    /// and a batch over its limit are [`StoreError::Invalid`]; none of
+    /// them stops the store or changes anything. The checkpoint may stay
+    /// where it is. When this returns an error, nothing that can be read
+    /// has changed.
+    fn commit(&mut self, batch: &ViewBatch, checkpoint: Lsn) -> Result<(), StoreError> {
+        self.front_mut()?.commit(batch, checkpoint)
+    }
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.shared.get(key).map_err(told)
+        self.shared.get(key)
     }
 
     fn scan(
@@ -537,6 +672,15 @@ impl ViewStore for DiskViewStore {
         prefix: &[u8],
         visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<(), StoreError> {
-        self.shared.scan(prefix, visit).map_err(told)
+        self.shared.scan(prefix, visit)
+    }
+
+    /// A reader other threads can use while this store takes commits, and
+    /// after the store has stopped or been dropped. Its scans go a page at
+    /// a time, as the store's own do.
+    fn reader(&self) -> Option<Arc<dyn ViewReader>> {
+        Some(Arc::new(Reader {
+            shared: Arc::clone(&self.shared),
+        }))
     }
 }
