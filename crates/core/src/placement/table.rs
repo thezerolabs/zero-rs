@@ -1,0 +1,209 @@
+//! The table: one slot for each partition and one for each node, and the
+//! merge that keeps the higher entry.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use super::{Entry, MAX_PARTITIONS, NodeEntry, NodeId, PlacementError};
+
+/// Where a slot's entry came from. At equal bytes the higher source is kept,
+/// whatever arrived first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Source {
+    /// The placement the fleet was formatted with.
+    Formation,
+    /// The hint file read at start.
+    Hint,
+    /// A peer's push or answer.
+    Sent,
+    /// The node's own replica: it holds the partition.
+    Own,
+}
+
+/// What a merge or write did to its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Merged {
+    /// The entry outranked the slot's and took its place.
+    Adopted,
+    /// The slot kept what it held.
+    Kept,
+    /// The slot's entry is at the largest count, so no correction can pass
+    /// it. Nothing changed.
+    AtLimit,
+}
+
+/// One partition's slot.
+#[derive(Clone, Debug)]
+pub struct Slot {
+    entry: Entry,
+    source: Source,
+    version: u64,
+}
+
+impl Slot {
+    /// The best entry the table has seen for the partition.
+    pub fn entry(&self) -> &Entry {
+        todo!()
+    }
+
+    /// Where it came from.
+    pub fn source(&self) -> Source {
+        todo!()
+    }
+
+    /// The table's version when this slot last changed.
+    pub fn version(&self) -> u64 {
+        todo!()
+    }
+}
+
+/// One node's slot.
+#[derive(Clone, Debug)]
+pub struct NodeSlot {
+    entry: NodeEntry,
+    source: Source,
+    version: u64,
+}
+
+impl NodeSlot {
+    /// The best entry the table has seen for the node.
+    pub fn entry(&self) -> &NodeEntry {
+        todo!()
+    }
+
+    /// Where it came from.
+    pub fn source(&self) -> Source {
+        todo!()
+    }
+
+    /// The table's version when this slot last changed.
+    pub fn version(&self) -> u64 {
+        todo!()
+    }
+}
+
+/// What one node knows of where the fleet's partitions are.
+///
+/// Each partition's slot holds the highest [`Entry`] seen for it, and each
+/// node's slot the highest [`NodeEntry`]. A merge is one compare and, if the
+/// entry is higher, one store. The table's version rises by one with each
+/// entry taken, and the slot carries the version at which it changed.
+#[derive(Clone, Debug)]
+pub struct Table {
+    pub(super) partitions: u32,
+    pub(super) slots: Vec<Option<Slot>>,
+    pub(super) nodes: BTreeMap<NodeId, NodeSlot>,
+    version: u64,
+}
+
+impl Table {
+    /// An empty table for `partitions` partitions, 1 to [`MAX_PARTITIONS`].
+    /// It takes one slot's room for each.
+    pub fn new(partitions: u32) -> Result<Table, PlacementError> {
+        todo!()
+    }
+
+    /// The count of partitions.
+    pub fn partitions(&self) -> u32 {
+        todo!()
+    }
+
+    /// The table's version: how many entries it has taken.
+    pub fn version(&self) -> u64 {
+        todo!()
+    }
+
+    /// Partition `p`'s slot, if anything has been taken for it.
+    pub fn get(&self, p: u32) -> Option<&Slot> {
+        todo!()
+    }
+
+    /// Node `node`'s slot, if anything has been taken for it.
+    pub fn node(&self, node: NodeId) -> Option<&NodeSlot> {
+        todo!()
+    }
+
+    /// The nodes' slots, by node number.
+    pub fn nodes(&self) -> impl Iterator<Item = &NodeSlot> {
+        self.nodes.values()
+    }
+
+    /// Takes `entry` if it outranks the slot's. At equal bytes the slot keeps
+    /// the higher of the two sources. Refused if the partition is outside the
+    /// table.
+    pub fn merge(&mut self, entry: Entry, source: Source) -> Result<Merged, PlacementError> {
+        todo!()
+    }
+
+    /// Takes `entry` if it outranks the node's slot, as [`Table::merge`].
+    pub fn merge_node(&mut self, entry: NodeEntry, source: Source) -> Merged {
+        todo!()
+    }
+
+    /// A holder writes its own entry for a partition it holds.
+    ///
+    /// If its (epoch, view) is not below the slot's, it takes the slot's
+    /// count when that is higher, so that a count raised against a wrong entry
+    /// carries on into the holder's newer ones. It writes only if the result
+    /// outranks the slot. Refused if the partition is outside the table.
+    pub fn write_own(&mut self, own: Entry) -> Result<Merged, PlacementError> {
+        todo!()
+    }
+
+    /// A primary corrects a slot that [disagrees](Entry::disagrees) with its
+    /// own entry once its check has found no higher epoch or view.
+    ///
+    /// The count is set against what the slot holds now, at the merge, as the
+    /// slot's count plus one, so the correction outranks it. At the largest
+    /// count nothing can pass the slot, and nothing changes. A slot that does
+    /// not disagree takes the ordinary [`Table::write_own`].
+    pub fn correct(&mut self, own: Entry) -> Result<Merged, PlacementError> {
+        todo!()
+    }
+
+    /// Whether the slot of `own`'s partition [disagrees](Entry::disagrees)
+    /// with it: what arms a primary's check. An empty slot does not.
+    pub fn disagrees(&self, own: &Entry) -> bool {
+        todo!()
+    }
+
+    fn index(&self, entry: &Entry) -> Result<usize, PlacementError> {
+        if entry.partition() < self.partitions {
+            Ok(entry.partition() as usize)
+        } else {
+            Err(PlacementError::Invalid("a partition outside the table"))
+        }
+    }
+
+    fn put(&mut self, p: usize, entry: Entry, source: Source) -> Merged {
+        match &mut self.slots[p] {
+            Some(slot) => match entry.cmp(&slot.entry) {
+                Ordering::Greater => {
+                    self.version += 1;
+                    *slot = Slot {
+                        entry,
+                        source,
+                        version: self.version,
+                    };
+                    Merged::Adopted
+                }
+                Ordering::Equal => {
+                    slot.source = slot.source.max(source);
+                    Merged::Kept
+                }
+                Ordering::Less => Merged::Kept,
+            },
+            empty => {
+                self.version += 1;
+                *empty = Some(Slot {
+                    entry,
+                    source,
+                    version: self.version,
+                });
+                Merged::Adopted
+            }
+        }
+    }
+}
