@@ -1151,6 +1151,8 @@ mod tests {
     fn a_batch_whose_removal_a_failed_directory_sync_left_in_doubt_never_comes_back_once_a_start_passed()
      {
         let mut doubted = 0;
+        // The seeds in which a start found a file the cut had emptied.
+        let mut emptied = 0;
         for seed in 0..32 {
             let disk = formatted(600 + seed);
             let (mut store, _, _) = boot(&disk);
@@ -1163,7 +1165,7 @@ mod tests {
             drop(store);
             doubted += u32::from(in_doubt(&disk));
             disk.crash_process();
-            let (mut store, found, _) = boot(&disk);
+            let (mut store, found, after_cut) = boot(&disk);
             assert_eq!(firsts(&found), [1, 2, 3], "seed {seed}");
             // The replica cuts again, and the batch after the cut is a
             // longer one this time: it holds the position of the batch
@@ -1182,10 +1184,15 @@ mod tests {
             assert_eq!(store.run(op), DiskDone::Done);
             drop(store);
             disk.crash();
-            let (_, found, _) = boot(&disk);
+            let (_, found, after_crash) = boot(&disk);
             assert_eq!(firsts(&found), [1, 2, 3, 4], "seed {seed}");
+            emptied += u32::from(after_cut.empty + after_crash.empty > 0);
         }
         assert!(doubted > 0, "no failed sync left a removal in doubt");
+        assert!(
+            emptied > 0,
+            "no start found a file the cut emptied, in {doubted} seeds in doubt"
+        );
     }
 
     #[test]
