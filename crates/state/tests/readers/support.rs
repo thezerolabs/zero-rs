@@ -119,8 +119,8 @@ impl Snapshot for MapVersion {
         lanes.fill(0);
         match self.table(table)?.get(key) {
             Some(value) => {
-                for (lane, bytes) in lanes.iter_mut().zip(value.chunks_exact(16)) {
-                    *lane = i128::from_le_bytes(bytes.try_into().unwrap());
+                for (lane, bytes) in lanes.iter_mut().zip(value.as_chunks::<16>().0) {
+                    *lane = i128::from_le_bytes(*bytes);
                 }
                 Ok(true)
             }
