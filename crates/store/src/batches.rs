@@ -1062,6 +1062,67 @@ mod tests {
     }
 
     #[test]
+    fn a_release_a_failed_directory_sync_left_in_doubt_leaves_no_gap_in_what_a_start_reports_without_a_trusted_superblock()
+     {
+        let mut gaps = 0;
+        for seed in 0..32 {
+            let disk = formatted(700 + seed);
+            let (mut store, _, _) = boot(&disk);
+            let frames = append(&mut store, 6, b"released");
+            let hash = |k: usize| check_batch(&frames[k]).unwrap().hash();
+            let state = SuperblockState {
+                cluster_id: 9,
+                view: 1,
+                voted_view: 1,
+                commit_lsn: Lsn(6),
+                commit_chain_hash: hash(5),
+                base: Lsn(4),
+                base_chain_hash: hash(3),
+                ..SuperblockState::default()
+            };
+            assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+            // The files go and the sync of the directory fails: which of
+            // the removals a crash of the machine keeps is settled then.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(store.run(DiskOp::Release { upto: 4 }), DiskDone::Failed);
+            drop(store);
+            // The process starts again on the machine's cache, which shows
+            // none of them.
+            disk.crash_process();
+            let (store, found, _) = boot(&disk);
+            assert_eq!(firsts(&found), [5, 6], "seed {seed}");
+            drop(store);
+            // The machine crashes, and the next start finds a copy of the
+            // superblock damaged: it names no base.
+            disk.crash();
+            let back: Vec<u64> = (1..=4)
+                .filter(|&first| disk.dir(LOG).exists(&batch_file(first)).unwrap())
+                .collect();
+            let gap = back.windows(2).any(|w| w[1] > w[0] + 1)
+                || back.last().is_some_and(|&last| last < 4);
+            gaps += u32::from(gap);
+            let mut sb = disk.dir(META).open(SUPERBLOCK_NAME).unwrap();
+            sb.write_at(100, &[0xa5; 8]).unwrap();
+            sb.sync().unwrap();
+            drop(sb);
+            let (_, found, _) = boot(&disk);
+            assert!(found.superblock.is_none(), "seed {seed}");
+            // What it reports follows on, batch after batch, to the end of
+            // the log.
+            let reported = firsts(&found);
+            assert!(
+                reported.ends_with(&[5, 6]),
+                "seed {seed}: {back:?} came back, {reported:?} reported"
+            );
+            assert!(
+                reported.windows(2).all(|w| w[1] == w[0] + 1),
+                "seed {seed}: {back:?} came back, {reported:?} reported"
+            );
+        }
+        assert!(gaps > 0, "no crash left a gap among the files released");
+    }
+
+    #[test]
     fn a_damaged_batch_written_again_is_whole_and_its_neighbours_are_untouched() {
         let disk = formatted(3);
         let (mut store, _, _) = boot(&disk);
