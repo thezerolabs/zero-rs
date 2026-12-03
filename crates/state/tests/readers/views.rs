@@ -12,6 +12,9 @@ use zr_core::Lsn;
 
 use crate::support::{AT, COUNTERS, EXPORT_HOLD, SCAN_HOLD, TABLE, VIEW_HOLD, World, key, value};
 
+/// Records read, each a key and its value, in the order read.
+type Records = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Reads `range` through `view` from after `after` to its end, in pages of
 /// `size` records. Returns the records read, and the error that stopped
 /// the stream, if any.
@@ -20,7 +23,7 @@ fn stream(
     range: KeyRange<'_>,
     after: Option<Vec<u8>>,
     size: usize,
-) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<ReadError>) {
+) -> (Records, Option<ReadError>) {
     let mut page = Page::new(size, 1 << 16);
     let mut cursor = after;
     let mut records = Vec::new();
@@ -196,7 +199,7 @@ fn stream_from(
     view: &View,
     range: KeyRange<'_>,
     after: Option<Vec<u8>>,
-) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<ReadError>) {
+) -> (Records, Option<ReadError>) {
     stream(view, range, after, 8)
 }
 
