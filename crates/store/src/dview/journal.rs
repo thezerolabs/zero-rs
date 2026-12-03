@@ -17,8 +17,9 @@
 //!   else goes into the segment.
 //! * A record is one frame: a batch header whose first position is the
 //!   record's number, whose view is the epoch, whose count is 1 and whose
-//!   parent is the chain hash of the record before; then the record's
-//!   length and the record, and zeros to the end of the unit.
+//!   parent is the chain hash of the record before, or 0 where the journal
+//!   was opened with that record gone; then the record's length and the
+//!   record, and zeros to the end of the unit.
 //! * A mark is one unit that says that every record up to the one it names
 //!   had been written and synced when it was written.
 //!
@@ -60,12 +61,15 @@
 //! Opening reads every segment and walks what lies on its units in order.
 //! The store behind the table says which record it holds everything up to;
 //! the journal answers for the records after that one, and nothing at or
-//! before it is ever damage. A whole record is kept when it follows the
-//! last one kept and names its chain hash. A unit that is nothing, and a
-//! record whose body fails, is passed over as a write a crash cut short,
-//! unless something written later shows that it was more than that: a mark
-//! that vouches for a record that is not there, or a record further on.
-//! That is damage, and it is reported with its place, never cut away.
+//! before it is ever damage. A whole record is kept when it follows the last
+//! one kept and names its chain hash; the first record the journal answers
+//! for is kept with a chain of 0 too, since a crash can bring back a segment
+//! whose removal was not synced, after an opening that found it gone wrote
+//! that record. A unit that is nothing, and a record whose body fails, is
+//! passed over as a write a crash cut short, unless something written later
+//! shows that it was more than that: a mark that vouches for a record that
+//! is not there, or a record further on. That is damage, and it is reported
+//! with its place, never cut away.
 
 use std::collections::VecDeque;
 use std::io;
@@ -433,11 +437,14 @@ impl Walk {
             // up, unless a later one already was.
             pos.is_none_or(|pos| seq > pos)
         } else if seq.checked_sub(1) == Some(self.after)
-            && pos.is_none_or(|pos| pos < self.after)
-            && (self.after > 0 || header.parent == 0)
+            && ((pos.is_none_or(|pos| pos < self.after) && (self.after > 0 || header.parent == 0))
+                || (pos == Some(self.after) && header.parent == 0))
         {
             // The first record the journal answers for, where the one
-            // before it is gone from the journal.
+            // before it is gone from the journal, or was when it was
+            // written: an opening that finds that record gone starts the
+            // chain again at 0, and a crash can bring back the segment that
+            // held it, since its removal is not synced.
             true
         } else {
             return self.broken(file, unit);
