@@ -245,6 +245,7 @@ impl LocalGroup {
             sum.dropped += s.dropped;
             sum.connects += s.connects;
             sum.refused += s.refused;
+            sum.abandoned += s.abandoned;
         }
         sum
     }
