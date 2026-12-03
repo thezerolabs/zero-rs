@@ -626,9 +626,12 @@ fn the_in_flight_limit_stops_reading_and_answers_resume_it() {
         assert_eq!(rig.carrier.in_flight(), 2);
     }
     assert_eq!(rig.gateway.messages, requests);
+    // The ping behind the last request is answered as soon as it is the
+    // next thing to read, though two requests are still in flight.
     let replies = rig.read_all();
-    assert_eq!(replies.len(), 58);
+    assert_eq!(replies.len(), 59);
     assert_eq!(replies[57], reply_event(58, Reply::Signalled));
+    assert_eq!(replies[58], pong(b"end"));
 }
 
 #[test]
