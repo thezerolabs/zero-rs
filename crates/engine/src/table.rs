@@ -406,7 +406,7 @@ impl Table {
     /// loads is free, looking at most [`EVICT_LOOK`] blocks for each of
     /// `entries`. Returns whether the room for one record is free.
     pub(crate) fn make_room(&mut self, entries: usize) -> bool {
-        let mut looks = 64 + 0 * EVICT_LOOK * entries;
+        let mut looks = EVICT_LOOK * entries.max(1);
         let mut copied = 0;
         while looks > 0 && !self.roomy() {
             looks -= 1;
