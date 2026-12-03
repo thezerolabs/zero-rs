@@ -76,6 +76,9 @@ struct Durable {
     full_after_wait: bool,
     /// The bytes the next backup writes before it fails, if it is to.
     failing_backup: Option<usize>,
+    /// Whether the next backup says it stands at a record of the journal
+    /// it does not hold.
+    misplaced_backup: bool,
 }
 
 impl Durable {
@@ -164,6 +167,7 @@ impl MemBackDisk {
             failing: None,
             full_after_wait: false,
             failing_backup: None,
+            misplaced_backup: false,
         };
         MemBackDisk {
             inner: Arc::new((Mutex::new(durable), Condvar::new())),
@@ -225,6 +229,13 @@ impl MemBackDisk {
     /// write that fails part of the way through does.
     pub fn fail_backup_after(&self, bytes: usize) {
         self.lock().failing_backup = Some(bytes);
+    }
+
+    /// The next backup says that it stands at a record of the journal a
+    /// million past the one the back holds: a store behind that breaks its
+    /// word.
+    pub fn misplace_next_backup(&self) {
+        self.lock().misplaced_backup = true;
     }
 
     /// The position a whole backup in `to` stands at, or `None` where `to`
@@ -534,7 +545,24 @@ impl Back for MemBack {
             };
             (bytes, info)
         };
-        let failing = self.disk.lock().failing_backup.take();
+        let (failing, misplaced) = {
+            let mut durable = self.disk.lock();
+            (
+                durable.failing_backup.take(),
+                mem::take(&mut durable.misplaced_backup),
+            )
+        };
+        let info = if misplaced {
+            BackupInfo {
+                mark: JournalMark {
+                    seq: info.mark.seq + 1_000_000,
+                    ..info.mark
+                },
+                ..info
+            }
+        } else {
+            info
+        };
         let mut file = to.create(BACKUP_NAME)?;
         if let Some(written) = failing {
             file.write_at(0, &bytes[..written.min(bytes.len())])?;

@@ -1010,6 +1010,23 @@ fn damage_a_check_finds_is_marked_before_it_is_told_and_refused_by_name_after_a_
 }
 
 #[test]
+fn damage_a_backup_finds_in_the_position_of_the_store_behind_is_marked_before_it_is_told() {
+    let disk = SimDisk::new(73, SimClock::new(0));
+    let back = MemBackDisk::new();
+    let store = filled(&disk, &back, 8);
+    back.misplace_next_backup();
+    let text = told(store.backup(&*disk.dir("copy")), "a backup");
+    marked_and_refused(&disk, &back, &orders(), store, &text, "a backup");
+    assert!(
+        text.contains(
+            "a backup found it in the mark of the journal the store behind keeps, which names \
+             record 1000008 of epoch "
+        ) && text.contains(" (changes from position 0 to 8) on "),
+        "{text}"
+    );
+}
+
+#[test]
 fn damage_the_store_behind_finds_at_its_work_is_marked_and_the_durable_commit_is_acknowledged() {
     let disk = SimDisk::new(64, SimClock::new(0));
     let back = MemBackDisk::new();
