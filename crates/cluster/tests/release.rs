@@ -1374,10 +1374,12 @@ fn kept_after_6(g: &mut Group, b: usize, committed: &[(Lsn, u64)]) {
 
 #[test]
 fn a_snapshot_whose_base_ends_a_batch_of_unknown_chain_hash_keeps_the_batches_after_it() {
-    // The batches at 5, 6 and 7 lost their headers, and the store of today
+    // The batches at 5 to 8 lost their headers, and the store of today
     // reports each by itself. The chain hash at 6 is not known: the header
-    // that would tell it is the one 7 lost.
-    let (mut g, b, committed) = below_the_peers_base(90, &[5, 6, 7], false);
+    // that would tell it is the one 7 lost. Nor is any after it, so no
+    // batch is repaired by its chain hash before the install, which would
+    // tell it.
+    let (mut g, b, committed) = below_the_peers_base(90, &[5, 6, 7, 8], false);
     install_at_6(&mut g, b);
 
     // Nothing shows that the batches after 6 are not the committed ones,
