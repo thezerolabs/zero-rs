@@ -1,10 +1,12 @@
-//! A replica whose disk lost or misplaced writes it had reported durable:
-//! its log has a hole, or ends before the commit point its superblock
-//! records. It may have acknowledged what it lost, so it cannot vouch for
-//! that log and takes no part in a view change with it. It recovers from
-//! its peers, as one whose disk was lost does, and catches up; its
-//! superblock says it is recovering before anything in its log changes, so
-//! that a stop on the way finds it recovering still.
+//! A replica whose disk lost or misplaced writes it had reported durable,
+//! where its log shows it: the log has a hole, or ends before the commit
+//! point its superblock records. It may have acknowledged what it lost, so
+//! it cannot vouch for that log and takes no part in a view change with
+//! it. It recovers from its peers, as one whose disk was lost does, and
+//! catches up; its superblock says it is recovering before anything in its
+//! log changes, so that a stop on the way finds it recovering still. A
+//! lost or misplaced write that leaves no such sign is not caught, and can
+//! lose committed batches.
 
 mod support;
 
