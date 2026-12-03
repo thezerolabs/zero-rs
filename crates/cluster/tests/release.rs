@@ -4,7 +4,9 @@
 //! short by damaged chunks and by a store that refuses what it was sent.
 //! Also where the log of a replica that cannot trust its superblock, or
 //! that is still recovering, starts; that a primary takes no snapshot past
-//! its commit point, and commits up to its standby's own.
+//! its commit point, and commits up to its standby's own; and what the
+//! install of a snapshot keeps of the batches after its base that lost
+//! their headers.
 
 mod support;
 
@@ -1303,6 +1305,135 @@ fn a_replica_beside_no_superblock_whose_first_batch_lost_its_header_and_whose_pe
     assert_eq!(g.nodes[b].installed, vec![Lsn(5)]);
     assert_eq!(g.replica(b).counters().anomalies, 0);
     for &(lsn, hash) in committed.iter().skip(5) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+/// A group as [`lost_headers`] leaves it, whose stopped backup's superblock
+/// records the commit point at 3, below the batches that lost their
+/// headers, and whose other replicas released their logs up to 6 and
+/// started again. Returns the group, the backup, and the positions and
+/// chain hashes committed.
+fn below_the_peers_base(seed: u64, lost: &[u64], runs: bool) -> (Group, usize, Vec<(Lsn, u64)>) {
+    let (mut g, b, committed) = lost_headers(seed, lost, runs);
+    let sb = g.nodes[b].store.superblock.expect("a superblock");
+    g.nodes[b].store.superblock = Some(SuperblockState {
+        commit_lsn: Lsn(3),
+        commit_chain_hash: committed[2].1,
+        ..sb
+    });
+    peers_release(&mut g, b, 6);
+    (g, b, committed)
+}
+
+/// Starts the backup and steps the group until it has installed its
+/// peers' snapshot at 6, which it does from its commit point at 3.
+fn install_at_6(g: &mut Group, b: usize) {
+    g.start(b);
+    assert_eq!(g.replica(b).commit(), Lsn(3));
+    assert!(
+        g.run_until(20_000, |g| !g.nodes[b].installed.is_empty()),
+        "it takes its peers' snapshot"
+    );
+    assert_eq!(g.nodes[b].installed, vec![Lsn(6)]);
+    assert_eq!(g.replica(b).base(), Lsn(6));
+}
+
+/// Where the log of replica `i` was cut: the truncations its store carried
+/// out, and those given to it and not yet carried out.
+fn cuts(g: &Group, i: usize) -> Vec<u64> {
+    let store = &g.nodes[i].store;
+    let given = store.pending.iter().filter_map(|op| match op {
+        DiskOp::Truncate { after } => Some(*after),
+        _ => None,
+    });
+    store.truncated.iter().copied().chain(given).collect()
+}
+
+/// Checks that the backup's log was kept after the base of the snapshot it
+/// installed, with the batch at 7 faulty and nothing acknowledged,
+/// committed or read past 6; then that the group settles, with nothing cut
+/// and the committed batches after 6 in the backup's log.
+fn kept_after_6(g: &mut Group, b: usize, committed: &[(Lsn, u64)]) {
+    assert_eq!(g.replica(b).head(), Lsn(8), "the batches after 6 stay");
+    assert_eq!(cuts(g, b), Vec::<u64>::new());
+    assert_eq!(g.replica(b).first_faulty(), Some(Lsn(7)));
+    assert_eq!(g.replica(b).commit(), Lsn(6));
+    assert_eq!(g.replica(b).readable(), Lsn(6));
+    assert!(g.replica(b).held() <= Lsn(6));
+
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(cuts(g, b), Vec::<u64>::new());
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in committed.iter().skip(6).chain(&more) {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+}
+
+#[test]
+fn a_snapshot_whose_base_ends_a_batch_of_unknown_chain_hash_keeps_the_batches_after_it() {
+    // The batches at 5, 6 and 7 lost their headers, and the store of today
+    // reports each by itself. The chain hash at 6 is not known: the header
+    // that would tell it is the one 7 lost.
+    let (mut g, b, committed) = below_the_peers_base(90, &[5, 6, 7], false);
+    install_at_6(&mut g, b);
+
+    // Nothing shows that the batches after 6 are not the committed ones,
+    // and the backup may have acknowledged them before it stopped: they
+    // stay, untrusted until its catch-up from 6 has judged them.
+    kept_after_6(&mut g, b, &committed);
+}
+
+#[test]
+fn a_snapshot_whose_base_lies_inside_a_run_without_headers_keeps_the_part_of_the_run_after_it() {
+    // The batches at 5, 6 and 7 lost their headers, and the store reports
+    // them as one batch over 5 to 7, inside which the snapshot's base lies.
+    // The store holds a batch that starts at 7: a batch ends at 6.
+    let (mut g, b, committed) = below_the_peers_base(91, &[5, 6, 7], true);
+    install_at_6(&mut g, b);
+    let rest = g.replica(b).batch_holding(Lsn(7)).unwrap();
+    assert_eq!(
+        (rest.first, rest.last, rest.intact),
+        (Lsn(7), Lsn(7), false)
+    );
+    kept_after_6(&mut g, b, &committed);
+}
+
+#[test]
+fn a_snapshot_whose_base_lies_inside_one_batch_without_a_header_cuts_the_log_after_its_base() {
+    // After 4 the backup's disk holds one batch over 5 to 7, of a view that
+    // is over, which only it wrote, and a batch at 8 that chains onto it;
+    // the first lost its header. The committed batches end at 5, 6 and 7.
+    let (mut g, b, committed) = below_the_peers_base(92, &[], false);
+    let store = &mut g.nodes[b].store;
+    for first in 5..=8 {
+        store.batches.remove(&first);
+    }
+    let mut records = Records::new();
+    records.push(b"of another log");
+    records.push(b"never");
+    records.push(b"committed");
+    let mut frame = Vec::new();
+    let hash = encode_batch(&mut frame, Lsn(5), 1, committed[3].1, &records);
+    store.batches.insert(5, Bytes::from(frame));
+    let mut records = Records::new();
+    records.push(b"after it");
+    let mut frame = Vec::new();
+    encode_batch(&mut frame, Lsn(8), 1, hash, &records);
+    store.batches.insert(8, Bytes::from(frame));
+    store.damage_header(5);
+    install_at_6(&mut g, b);
+
+    // The batch crosses 6, where a committed batch ends: it is shown to
+    // differ, and so is what chains onto it. The store holds no batch that
+    // starts at 7, and the log is cut after 6.
+    assert_eq!(g.replica(b).head(), Lsn(6));
+    assert_eq!(cuts(&g, b), vec![6]);
+    assert!(g.run_until(20_000, |g| g.settled()), "the group settles");
+    assert_eq!(g.replica(b).counters().anomalies, 0);
+    for &(lsn, hash) in committed.iter().skip(6) {
         assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
     }
 }
