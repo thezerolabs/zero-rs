@@ -194,7 +194,13 @@ pub struct RuntimeConfig {
     pub follower_threads: usize,
     /// How long a follower thread sleeps when it has caught up.
     pub follower_idle: Duration,
-    /// How many blob jobs may wait for the blob workers.
+    /// How many blob jobs may wait for the blob workers. One edge port's
+    /// jobs may take at most its share of these places, worked out from
+    /// this number as a port's share of a partition's queue is by default
+    /// (see [`RuntimeConfig::edge_share`], which is not applied here), and
+    /// one tenant's jobs on a port at most half of what the port's other
+    /// jobs leave; a job past either is refused as overloaded. The
+    /// embedding program's own blob jobs are bounded by this number alone.
     pub blob_queue: usize,
     /// How many threads do blob work. Each takes the next job when it is
     /// free, so a large blob being stored holds up only the thread storing
