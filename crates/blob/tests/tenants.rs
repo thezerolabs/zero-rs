@@ -71,11 +71,11 @@ fn keep(store: &mut dyn BlobStore, tenant: &[u8], content: &[u8]) -> Result<Blob
 }
 
 fn usage(staged: usize, staged_bytes: u64, added_bytes: u64) -> TenantUse {
-    TenantUse {
-        staged,
-        staged_bytes,
-        added_bytes,
-    }
+    let mut used = TenantUse::default();
+    used.staged = staged;
+    used.staged_bytes = staged_bytes;
+    used.added_bytes = added_bytes;
+    used
 }
 
 #[test]

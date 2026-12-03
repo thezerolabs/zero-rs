@@ -1509,12 +1509,11 @@ impl FileBlobStore {
             .get(&key)
             .copied()
             .unwrap_or_default();
-        let added_bytes = self.shared.added().get(&key).map_or(0, |added| added.bytes);
-        TenantUse {
-            staged,
-            staged_bytes,
-            added_bytes,
-        }
+        let mut used = TenantUse::default();
+        used.staged = staged;
+        used.staged_bytes = staged_bytes;
+        used.added_bytes = self.shared.added().get(&key).map_or(0, |added| added.bytes);
+        used
     }
 
     /// Whether `file` holds `blob`, checked from the first byte to the last:

@@ -40,10 +40,11 @@ fn a_tenants_use_of_a_blob_store_is_read_through_the_trait_after_one_staged_uplo
         store.finish_staged(id, Timestamp(1_000)).expect("staged");
         assert_eq!(
             store.tenant_use(b"a"),
-            Some(TenantUse {
-                staged: 1,
-                staged_bytes: 10,
-                added_bytes: 0,
+            Some({
+                let mut used = TenantUse::default();
+                used.staged = 1;
+                used.staged_bytes = 10;
+                used
             }),
             "{kind}"
         );
