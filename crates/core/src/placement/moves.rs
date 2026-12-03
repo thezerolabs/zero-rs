@@ -135,7 +135,8 @@ pub enum Stop {
     Committed,
     /// The primary refused to drop the change.
     ChangeDropRefused,
-    /// The move waited past its time limit and keeps its learner.
+    /// The move waited past its time limit and keeps its learner, if it has
+    /// one.
     TimedOut,
 }
 
@@ -303,13 +304,22 @@ impl MoveStep {
         }
     }
 
-    /// The step once the move has waited past its time limit: drop its
-    /// learner, unless told to keep it.
-    pub fn give_up(&self, _s: &MemberState) -> Step {
-        if self.keep_learner {
-            Step::Stop(Stop::TimedOut)
-        } else {
+    /// The step once the move has waited past its time limit, from what the
+    /// members show now.
+    ///
+    /// While it waits for another change to end before its transfer or its
+    /// registration, it drops its own learner, unless told to keep it.
+    /// Anywhere else it stops and keeps the learner: one catching up goes on
+    /// following until the rate is raised or the move is cancelled, and once
+    /// this move's change is registered the primary refuses the drop.
+    pub fn give_up(&self, s: &MemberState) -> Step {
+        let ours = s
+            .learner
+            .is_some_and(|l| l.record == Some((self.from, self.from_stint)));
+        if !self.keep_learner && ours && matches!(self.next(s), Step::Wait(Wait::OtherChange(_))) {
             Step::DropLearner
+        } else {
+            Step::Stop(Stop::TimedOut)
         }
     }
 
