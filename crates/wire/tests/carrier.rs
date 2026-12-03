@@ -1687,22 +1687,41 @@ fn a_request_id_used_twice_does_not_lose_a_slot() {
         position: position(1),
     };
     // The same id is subscribed twice before either is answered. The
-    // second is refused at once and takes no slot.
+    // second is refused at once and takes no slot. The refusal is under the
+    // id, so it ends the subscription the first is making, here and in the
+    // gateway (DX11906).
     rig.send(&message_frame(&Message::subscribe(1, "t")));
     rig.send(&message_frame(&Message::subscribe(1, "t")));
-    assert_eq!(rig.counts(), (1, 1));
-    rig.deliver(1, subscribed.clone());
-    rig.deliver(1, subscribed.clone());
-    assert_eq!(rig.counts(), (0, 1));
-
-    // A query borrows the id of the open subscription and is refused, by
-    // the carrier itself: the gateway is not handed it.
-    rig.send(&message_frame(&query(1)));
+    assert_eq!(bad_messages(&rig.read()), vec![1]);
     assert_eq!(rig.gateway.messages.len(), 1);
+    assert_eq!(rig.gateway.dropped, vec![1]);
+    assert_eq!(rig.counts(), (1, 0));
+    // The first is answered all the same, which frees its slot and opens
+    // nothing. A second answer frees nothing more.
+    rig.deliver(1, subscribed.clone());
+    assert_eq!(rig.counts(), (0, 0));
+    rig.deliver(1, subscribed.clone());
+    assert_eq!(rig.counts(), (0, 0));
+
+    // A query borrows the id of an open subscription and is refused, by
+    // the carrier itself: the gateway is not handed it. That ends the
+    // subscription too, and takes no slot.
+    rig.send(&message_frame(&Message::subscribe(2, "t")));
+    rig.deliver(2, subscribed.clone());
     assert_eq!(rig.counts(), (0, 1));
-    rig.send(&message_frame(&query(1)));
-    rig.deliver(1, answer(1));
-    assert_eq!(rig.counts(), (0, 1));
+    rig.read();
+    rig.send(&message_frame(&query(2)));
+    assert_eq!(bad_messages(&rig.read()), vec![2]);
+    assert_eq!(rig.gateway.messages.len(), 2);
+    assert_eq!(rig.gateway.dropped, vec![1, 2]);
+    assert_eq!(rig.counts(), (0, 0));
+    // The id names nothing now: a query under it is taken, and its answer
+    // frees the slot it took.
+    rig.send(&message_frame(&query(2)));
+    assert_eq!(rig.gateway.messages.len(), 3);
+    assert_eq!(rig.counts(), (1, 0));
+    rig.deliver(2, answer(1));
+    assert_eq!(rig.counts(), (0, 0));
 }
 
 #[test]
