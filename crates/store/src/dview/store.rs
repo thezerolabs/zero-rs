@@ -287,6 +287,13 @@ impl DiskViewStore {
             }
         };
 
+        // What the journal held when none of it went back into the table
+        // is not behind the table: the store behind holds all of it.
+        let begun_at = if journal.last() > mark.seq {
+            0
+        } else {
+            journal.written_bytes()
+        };
         let account = Arc::new(Account::default());
         account.set_active(active.bytes());
         let state = State {
@@ -303,7 +310,7 @@ impl DiskViewStore {
             back: Box::new(back),
             epoch: mark.epoch,
             owed: None,
-            begun_at: 0,
+            begun_at,
             failed: false,
             waits: 0,
             wait_nanos: 0,
