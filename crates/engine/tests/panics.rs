@@ -237,9 +237,9 @@ fn every_request_counts_as_taken_once_the_engine_holds_its_answer() {
     one_more(&e, &mut taken, "a command that is accepted");
     e.command(2, &a, None, UNWANTED);
     one_more(&e, &mut taken, "a command that is rejected");
-    e.query(3, &a, None, &1);
+    e.query(3, &a, None, 1);
     one_more(&e, &mut taken, "a query");
-    e.query(4, &a, Some(Lsn(99)), &1);
+    e.query(4, &a, Some(Lsn(99)), 1);
     one_more(&e, &mut taken, "a query that is refused");
     e.signal(5, b"a", Bytes::from_static(b"hi"));
     one_more(&e, &mut taken, "a signal");

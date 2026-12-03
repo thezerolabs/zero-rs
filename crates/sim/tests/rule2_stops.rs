@@ -281,7 +281,7 @@ fn one(seed: u64, failing: Failing) -> [u64; 7] {
             w.command(b"bob", None, Command::Withdraw(1))
         }),
         load.ask(&mut world, |w| w.command(b"carol", None, Command::Touch)),
-        load.ask(&mut world, |w| w.query(b"alice", None, &Query::Balance)),
+        load.ask(&mut world, |w| w.query(b"alice", None, Query::Balance)),
         load.ask(&mut world, |w| w.signal(b"alice", b"ping")),
         load.ask(&mut world, |w| w.subscribe(b"dave")),
         load.ask(&mut world, |w| {

@@ -1,7 +1,8 @@
 //! The partition state machine.
 
 use std::any::Any;
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -10,15 +11,19 @@ use bytes::Bytes;
 use zr_core::record::{RecordWriter, put_group_record, put_var};
 use zr_core::{
     App, DecideCtx, Hooks, IdemKey, Log, LogError, LogReader, Lsn, PartitionId, Position, QueryCtx,
-    Records, Refusal, RefusalCode, Timestamp,
+    ReadSet, Records, Refusal, RefusalCode, StateVersion, StateWrite, TableSpec, Timer, Timestamp,
+    limits,
 };
 
 use crate::catchup::{CatchUp, CaughtUp, Job, Jobs, MAX_PASSES, Part, SPLICE_MAX};
 use crate::error::EngineError;
 use crate::gather::Gather;
 use crate::idem::Place;
-use crate::part::Core;
+use crate::load::{LoadJob, Residency, Shape};
+use crate::park::{NONE, Park, Request};
+use crate::part::{Core, Stamps};
 use crate::subs::Subs;
+use crate::table::{MISSES_MAX, Misses, Reads, Sizes, Table, Writes, reserved};
 
 /// The largest record the record format can frame: a fact's length and a
 /// record's fact count are written in four bytes of seven bits each.
@@ -117,6 +122,33 @@ pub struct EngineConfig {
     /// tenant and principal a token of `zr-auth` carries, 255 bytes each,
     /// after the tenant's length in two bytes.
     pub idem_scope_bytes: usize,
+    /// For an application with tables: the bytes of the engine's table, its
+    /// entries and the ring that holds their keys and values, reserved and
+    /// touched at start.
+    pub state_table_bytes: usize,
+    /// For an application with tables: the most bytes of the table's
+    /// entries written above the newest version of the store, which the
+    /// table cannot give back until the store holds them. Past this less one
+    /// record's room, new commands are refused as overloaded, naming it.
+    pub pin_bytes: usize,
+    /// For an application with tables: the most range deletions held until
+    /// the store holds them.
+    pub range_slots: usize,
+    /// For an application with tables: the most requests set aside for data
+    /// not in memory. Past this a new one is refused as overloaded.
+    pub parked_commands_max: usize,
+    /// The most requests set aside for one tenant.
+    pub parked_per_tenant: usize,
+    /// The most bytes held by requests set aside and the loads they hold.
+    pub parked_commands_bytes: usize,
+    /// The loads the engine keeps, made at start: asked of the store and
+    /// not back, or held for a request set aside until it runs. A new
+    /// request that would need more than are free is refused as overloaded,
+    /// naming it; one set aside already waits for them.
+    pub loads_max: usize,
+    /// How long a request set aside waits for its loads, in milliseconds,
+    /// before it is refused as overloaded.
+    pub load_wait_ms: u32,
 }
 
 impl Default for EngineConfig {
@@ -138,6 +170,14 @@ impl Default for EngineConfig {
             retry_after_ms: 1,
             idem_scope: true,
             idem_scope_bytes: 512,
+            state_table_bytes: 256 << 20,
+            pin_bytes: 128 << 20,
+            range_slots: 1024,
+            parked_commands_max: 4096,
+            parked_per_tenant: 1024,
+            parked_commands_bytes: 64 << 20,
+            loads_max: 1024,
+            load_wait_ms: 2000,
         }
     }
 }
@@ -426,6 +466,24 @@ pub struct EngineStats {
     pub gathers: u64,
     /// Of those, the ones that began when the wait ran out.
     pub gather_timeouts: u64,
+    /// Runs of `decide` or `query` that missed data the engine's table does
+    /// not hold.
+    pub misses: u64,
+    /// Misses answered by the direct read of the store's tables in memory.
+    pub direct_reads: u64,
+    /// Loads asked of the store.
+    pub loads: u64,
+    /// Loads that came back read from a version below R, and were asked
+    /// again.
+    pub loads_dropped: u64,
+    /// Requests refused at a bound of the tables: a bound of requests set
+    /// aside, the room for one record, too many runs, or a load that did
+    /// not come.
+    pub table_refusals: u64,
+    /// Entries the engine's table evicted.
+    pub evicted: u64,
+    /// Requests set aside, now.
+    pub parked: usize,
     /// Outcomes of requests waiting for the disk, now.
     pub waiting: usize,
     /// Subscriptions held, now, those catching up from the log included.
@@ -570,6 +628,10 @@ pub struct Engine<A: App, T, H: Hooks<A> = ()> {
     body: Vec<u8>,
     lagging: Vec<T>,
     stats: EngineStats,
+    /// For an application with tables: the engine's table, its loads and
+    /// the requests set aside. `None` for one with none, which pays one
+    /// branch for it.
+    tables: Option<Box<Tables<A, T>>>,
 }
 
 impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
@@ -626,6 +688,15 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 core.applied
             )));
         }
+        if !core.app.tables().is_empty() && core.applied != last {
+            // Its tables are the store's, which the standby keeps; the
+            // engine holds what it reads of them and is built at the head.
+            return Err(EngineError::Snapshot(format!(
+                "an application with tables is opened at the head of its log, from its standby: \
+                 the state is at {} and the log ends at {last}",
+                core.applied
+            )));
+        }
         let first = log.first();
         if first > core.applied.next() {
             return Err(EngineError::Gap {
@@ -656,7 +727,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         let soft = cfg.max_batch_bytes.min(hard / 2).max(1);
         let gather = Gather::new(log.shares_full_flushes());
         let now = core.at;
+        // Not built yet.
+        let tables: Option<Box<Tables<A, T>>> = None;
         Ok(Engine {
+            tables,
             core,
             hooks,
             log,
@@ -834,7 +908,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if self.stopped.is_some() {
             return Err(LogError::Stopped);
         }
-        if !self.is_idle() {
+        if !self.is_idle() || self.tables.as_ref().is_some_and(|t| !t.park.is_empty()) {
             return Err(LogError::Busy);
         }
         self.log.close()
@@ -883,23 +957,27 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
 
     /// Whether there is nothing in flight, nothing to write and nothing
     /// waiting to be released. An idle engine needs no ticks until the next
-    /// message or [`Engine::next_timer`].
+    /// message or [`Engine::next_timer`]. For an application with tables, a
+    /// load handed back or a version given counts as a message; a request
+    /// set aside waits for one and leaves the engine idle.
     pub fn is_idle(&self) -> bool {
         self.flying.is_none()
             && self.change.is_none()
             && self.building.is_empty()
             && self.ready.is_empty()
             && self.held.is_empty()
+            && self.tables.as_ref().is_none_or(|t| t.is_idle())
     }
 
     /// When the earliest timer is due, or when the batch held back for more
     /// commands is to be written ([`Engine::is_gathering`]), whichever is
-    /// first.
+    /// first. For an application with tables, also when the oldest request
+    /// set aside for a load has waited `load_wait_ms`.
     pub fn next_timer(&self) -> Option<Timestamp> {
         if self.stopped.is_some() {
             None
         } else {
-            [self.core.timers.next_due(), self.gather.until()]
+            [self.next_due(), self.gather.until(), self.load_deadline()]
                 .into_iter()
                 .flatten()
                 .min()
@@ -926,6 +1004,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         s.durable = self.durable;
         s.stopped = self.stopped.is_some();
         (s.gathers, s.gather_timeouts) = self.gather.counts();
+        if let Some(t) = &self.tables {
+            s.parked = t.park.len();
+            s.evicted = t.table.evicted;
+            s.loads_dropped = t.dropped;
+        }
         s
     }
 
@@ -961,21 +1044,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // application's.
         let poisoned = self.inside;
         self.inside = true;
-        if idem.is_some() {
-            // The scope its idempotency key is remembered for: the tenant
-            // after its length, then the principal, so that no two callers
-            // have one scope. With scopes off it is taken only while the
-            // table holds an entry for one scope, which only a record written
-            // with them on makes.
-            self.scope.clear();
-            if self.cfg.idem_scope || self.core.idem.scoped() > 0 {
-                put_var(&mut self.scope, caller.tenant.len() as u64);
-                self.scope.extend_from_slice(caller.tenant);
-                self.scope.extend_from_slice(caller.principal);
-            }
-        }
+        self.stats.commands += 1;
+        self.take_scope(caller, idem.is_some());
         if idem.is_some() && self.cfg.idem_scope && self.scope.len() > self.cfg.idem_scope_bytes {
-            self.stats.commands += 1;
             let refusal = Refusal::new(
                 RefusalCode::BadMessage,
                 format!(
@@ -986,23 +1057,49 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 ),
             );
             self.refuse(token, refusal);
+        } else if let Some(refusal) = self.no_room() {
+            self.refuse(token, refusal);
+        } else if self.tables.is_some() {
+            self.offer(
+                caller,
+                Request::Command {
+                    token,
+                    idem,
+                    command,
+                },
+            );
         } else {
             self.decide(token, caller, idem, command);
         }
         self.inside = poisoned;
     }
 
+    /// Takes the scope a command's idempotency key is remembered for: the
+    /// tenant after its length, then the principal, so that no two callers
+    /// have one scope. With scopes off it is taken only while the table
+    /// holds an entry for one scope, which only a record written with them
+    /// on makes.
+    fn take_scope(&mut self, caller: &Caller<'_>, idem: bool) {
+        if idem {
+            self.scope.clear();
+            if self.cfg.idem_scope || self.core.idem.scoped() > 0 {
+                put_var(&mut self.scope, caller.tenant.len() as u64);
+                self.scope.extend_from_slice(caller.tenant);
+                self.scope.extend_from_slice(caller.principal);
+            }
+        }
+    }
+
+    /// Runs the hook and `decide` for a command whose turn it is, and
+    /// records what they decide. For an application with tables, hands the
+    /// command back when it is to be set aside instead (`Aside`).
     fn decide(
         &mut self,
         token: T,
         caller: &Caller<'_>,
         idem: Option<IdemKey>,
         command: A::Command,
-    ) {
-        self.stats.commands += 1;
-        if let Some(refusal) = self.no_room() {
-            return self.refuse(token, refusal);
-        }
+    ) -> Option<(Aside, Request<A, T>)> {
         let scope = (!self.scope.is_empty()).then_some(&self.scope[..]);
         let place = idem.map(|key| self.core.idem.place(key, caller.key, scope));
         if let Some(place) = place
@@ -1028,12 +1125,18 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // durable the reply reveals nothing that is not, so it waits for
             // nothing (D161).
             if lsn <= self.durable {
-                return self.ready_now(token, outcome);
+                self.ready_now(token, outcome);
+            } else {
+                self.hold(token, outcome);
             }
-            return self.hold(token, outcome);
+            return None;
         }
 
-        let ctx = DecideCtx::new(
+        // The tables are read through the engine's table, with a recorder of
+        // what it does not hold: a read it records makes the run a miss,
+        // whatever the hook and `decide` return.
+        let reads = self.tables.as_deref().map(Tables::reads);
+        let mut ctx = DecideCtx::new(
             self.now,
             self.cfg.partition,
             self.assigned.next(),
@@ -1041,25 +1144,41 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             caller.principal,
             caller.tenant,
         );
-        let replaced = match self.hooks.before_decide(&command, &ctx) {
-            Ok(replaced) => replaced,
-            Err(rejection) => {
-                self.stats.rejected += 1;
-                return self.hold(token, Outcome::Rejected(rejection));
-            }
-        };
-        let command = replaced.as_ref().unwrap_or(&command);
+        if let Some(reads) = &reads {
+            ctx = ctx.with_store(reads);
+        }
         self.facts.clear();
-        let reply = match self
-            .core
-            .app
-            .decide(&self.core.state, command, &ctx, &mut self.facts)
+        let decided = self
+            .hooks
+            .before_decide(&command, &ctx)
+            .and_then(|replaced| {
+                let decided_on = replaced.as_ref().unwrap_or(&command);
+                self.core
+                    .app
+                    .decide(&self.core.state, decided_on, &ctx, &mut self.facts)
+            });
+        if let Some(reads) = &reads
+            && (reads.missed()
+                || (decided.is_ok() && reads.named_missing(self.core.app.as_ref(), &self.facts)))
         {
+            // Nothing of the run is kept; it runs again once the data is in.
+            self.facts.clear();
+            return Some((
+                Aside::Missed,
+                Request::Command {
+                    token,
+                    idem,
+                    command,
+                },
+            ));
+        }
+        let reply = match decided {
             Ok(reply) => reply,
             Err(rejection) => {
                 self.facts.clear();
                 self.stats.rejected += 1;
-                return self.hold(token, Outcome::Rejected(rejection));
+                self.hold(token, Outcome::Rejected(rejection));
+                return None;
             }
         };
         if self.facts.is_empty() && idem.is_none() {
@@ -1067,7 +1186,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // not durable yet, so it waits for them like any other.
             self.stats.accepted += 1;
             let position = self.position();
-            return self.hold(
+            self.hold(
                 token,
                 Outcome::Accepted {
                     position,
@@ -1075,6 +1194,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     duplicate: false,
                 },
             );
+            return None;
         }
 
         self.reply.clear();
@@ -1083,12 +1203,26 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         }
         let lsn = match self.write_record(caller.key, place, None) {
             Ok(lsn) => lsn,
+            Err((Cause::Room, _)) if self.tables.is_some() && !self.building.is_empty() => {
+                // The record does not fit what is left of the batch: the run
+                // is lost, and the command waits for the next batch.
+                self.facts.clear();
+                return Some((
+                    Aside::NoRoom(framed_u32(self.record.len())),
+                    Request::Command {
+                        token,
+                        idem,
+                        command,
+                    },
+                ));
+            }
             Err((_, refusal)) => {
                 // The application accepted the command on a state that may
                 // hold records not yet durable, and the refusal tells as
                 // much, so it waits for them as a rejection would.
                 self.facts.clear();
-                return self.refuse_held(token, refusal);
+                self.refuse_held(token, refusal);
+                return None;
             }
         };
         self.stats.accepted += 1;
@@ -1106,6 +1240,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         );
         self.publish(caller.key, position);
         self.keep_for_hooks(lsn, caller.key);
+        None
     }
 
     /// Answers a query from the state.
@@ -1120,7 +1255,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     /// panic: this one query is refused `Internal` with what the panic
     /// said, and the engine goes on. A query has the state to read only, so
     /// nothing was left half done (DX11231).
-    pub fn query(&mut self, token: T, caller: &Caller<'_>, after: Option<Lsn>, query: &A::Query) {
+    pub fn query(&mut self, token: T, caller: &Caller<'_>, after: Option<Lsn>, query: A::Query) {
         self.check();
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
@@ -1131,16 +1266,55 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             // answer would.
             return self.refuse_held(token, Refusal::no_such_position());
         }
-        let ctx = QueryCtx::new(
+        if self.tables.is_some() {
+            self.offer(
+                caller,
+                Request::Query {
+                    token,
+                    after,
+                    query,
+                },
+            );
+            return;
+        }
+        self.answer(token, caller, after, query);
+    }
+
+    /// Answers a query whose turn it is. For an application with tables,
+    /// hands the query back when its run missed, to be set aside.
+    fn answer(
+        &mut self,
+        token: T,
+        caller: &Caller<'_>,
+        after: Option<Lsn>,
+        query: A::Query,
+    ) -> Option<Request<A, T>> {
+        let reads = self.tables.as_deref().map(Tables::reads);
+        let mut ctx = QueryCtx::new(
             self.cfg.partition,
             self.assigned,
             caller.key,
             caller.principal,
             caller.tenant,
         );
+        if let Some(reads) = &reads {
+            ctx = ctx.with_store(reads);
+        }
         let (app, state) = (&self.core.app, &self.core.state);
-        let answer = match catch_unwind(AssertUnwindSafe(|| app.query(state, query, &ctx))) {
-            Ok(answer) => answer,
+        let answered = catch_unwind(AssertUnwindSafe(|| app.query(state, &query, &ctx)));
+        if reads.as_ref().is_some_and(Reads::missed) {
+            return Some(Request::Query {
+                token,
+                after,
+                query,
+            });
+        }
+        match answered {
+            Ok(answer) => {
+                self.stats.queries += 1;
+                let position = self.position();
+                self.hold(token, Outcome::Answer { position, answer });
+            }
             Err(payload) => {
                 let refusal = Refusal::new(
                     RefusalCode::Internal,
@@ -1150,12 +1324,10 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     ),
                 );
                 // What the panic said came from reading the state.
-                return self.refuse_held(token, refusal);
+                self.refuse_held(token, refusal);
             }
-        };
-        self.stats.queries += 1;
-        let position = self.position();
-        self.hold(token, Outcome::Answer { position, answer });
+        }
+        None
     }
 
     /// Passes `payload` on to the subscribers of `key`, in order with that
@@ -1165,6 +1337,19 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         if let Some(refusal) = self.no_room() {
             return self.refuse(token, refusal);
         }
+        if self
+            .tables
+            .as_ref()
+            .is_some_and(|t| t.park.chain(key).is_some())
+        {
+            // Behind the requests set aside for its key, in order with them.
+            self.offer(&Caller::key(key), Request::Signal { token, payload });
+            return;
+        }
+        self.pass_on(token, key, payload);
+    }
+
+    fn pass_on(&mut self, token: T, key: &[u8], payload: Bytes) {
         self.stats.signals += 1;
         let position = self.position();
         self.push_to_subscribers(key, position, payload);
@@ -1494,7 +1679,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         // above it.
         let at = self.assigned.next();
         self.core
-            .commit(at, self.now, b"", None, None, b"", &[], false);
+            .commit(at, self.now, b"", None, None, b"", &[], false, None);
         self.assigned = at;
         self.stats.records += 1;
         if H::AFTER_COMMIT {
@@ -1566,6 +1751,7 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                 }
             }
         }
+        progress |= self.tables_turn();
         progress |= self.fire_timers();
         if self.flying.is_none()
             && let Some(change) = &mut self.change
@@ -1600,6 +1786,9 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.flying = Some(self.assigned);
                     self.gather.began(self.now, self.building.len());
                     self.building.clear();
+                    // A request set aside because its record did not fit the
+                    // batch now has an empty one.
+                    self.reruns();
                     progress = true;
                 }
                 Err(e) => {
@@ -1873,6 +2062,13 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             return Err((Cause::Room, Refusal::overloaded(self.cfg.retry_after_ms)));
         }
         let lsn = self.assigned.next();
+        // An application with tables writes them into the engine's table,
+        // from the room kept for one record.
+        let mut writes = self.tables.as_deref_mut().map(|t| Writes {
+            table: &mut t.table,
+            lsn,
+            count: 0,
+        });
         self.core.commit(
             lsn,
             self.now,
@@ -1882,7 +2078,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             &self.reply,
             &self.facts,
             false,
+            writes.as_mut().map(|w| w as &mut dyn StateWrite),
         );
+        if let Some(count) = writes.map(|w| w.count) {
+            self.tables_wrote(count);
+        }
         self.building.push(&self.record);
         self.assigned = lsn;
         self.stats.records += 1;
@@ -2095,11 +2295,22 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
     fn fire_timers(&mut self) -> bool {
         let mut fired = 0;
         while fired < self.cfg.timer_burst && self.batch_has_room() {
-            let Some(timer) = self.core.timers.peek_due(self.now).cloned() else {
+            let Some(timer) = self.due_timer().cloned() else {
                 break;
             };
             self.facts.clear();
             self.reply.clear();
+            if self.tables.is_some() {
+                // Its command is a request as any other: behind its key's
+                // chain, with the room made first, and set aside if its run
+                // misses (4.7). One that cannot be taken now leaves its timer
+                // due for a later tick.
+                if !self.offer_timer(&timer) {
+                    break;
+                }
+                fired += 1;
+                continue;
+            }
             if let Some(command) = self.core.app.on_timer(&self.core.state, &timer) {
                 let ctx = DecideCtx::new(
                     self.now,
@@ -2117,45 +2328,54 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
                     self.facts.clear();
                 }
             }
-            let lsn = match self.write_record(&timer.key, None, Some(timer.id)) {
-                Ok(lsn) => lsn,
-                Err((Cause::Record, _)) => {
-                    // What the timer led to can never be written, on this
-                    // tick or a later one: its record is too large, or the
-                    // application encoded a fact of it by taking away bytes
-                    // the record held before it. The timer is recorded as
-                    // fired with nothing else, without its key only if that
-                    // record can never be written with it, and counted as
-                    // dropped once that record is written. If there is no
-                    // room for it, the loop stops and the timer is tried
-                    // again on a later tick, from the start.
-                    self.facts.clear();
-                    let bare = match self.write_record(&timer.key, None, Some(timer.id)) {
-                        Err((Cause::Record, _)) => self.write_record(b"", None, Some(timer.id)),
-                        written => written,
-                    };
-                    match bare {
-                        Ok(lsn) => {
-                            self.stats.timers_dropped += 1;
-                            lsn
-                        }
-                        Err(_) => break,
-                    }
-                }
-                // No room in this batch, and it fires on a later tick, or no
-                // position left for any record.
-                Err((Cause::Room, _)) => break,
-            };
-            self.stats.timers_fired += 1;
-            let position = Position {
-                partition: self.cfg.partition,
-                lsn,
-            };
-            self.publish(&timer.key, position);
-            self.keep_for_hooks(lsn, &timer.key);
+            if !self.write_timer(&timer.key, timer.id) {
+                break;
+            }
             fired += 1;
         }
         fired > 0
+    }
+
+    /// Writes the record of a timer that fired, with what `self.facts`
+    /// holds, and passes it on. Returns false when there is no room for it
+    /// now: the timer stays due and is tried again on a later tick.
+    fn write_timer(&mut self, key: &[u8], id: u64) -> bool {
+        let lsn = match self.write_record(key, None, Some(id)) {
+            Ok(lsn) => lsn,
+            Err((Cause::Record, _)) => {
+                // What the timer led to can never be written, on this tick or
+                // a later one: its record is too large, or the application
+                // encoded a fact of it by taking away bytes the record held
+                // before it. The timer is recorded as fired with nothing
+                // else, without its key only if that record can never be
+                // written with it, and counted as dropped once that record is
+                // written. If there is no room for it, the loop stops and the
+                // timer is tried again on a later tick, from the start.
+                self.facts.clear();
+                let bare = match self.write_record(key, None, Some(id)) {
+                    Err((Cause::Record, _)) => self.write_record(b"", None, Some(id)),
+                    written => written,
+                };
+                match bare {
+                    Ok(lsn) => {
+                        self.stats.timers_dropped += 1;
+                        lsn
+                    }
+                    Err(_) => return false,
+                }
+            }
+            // No room in this batch, and it fires on a later tick, or no
+            // position left for any record.
+            Err((Cause::Room, _)) => return false,
+        };
+        self.stats.timers_fired += 1;
+        let position = Position {
+            partition: self.cfg.partition,
+            lsn,
+        };
+        self.publish(key, position);
+        self.keep_for_hooks(lsn, key);
+        true
     }
 
     /// Stops the engine after a storage error.
@@ -2284,6 +2504,983 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
         self.change = None;
         self.gather.end();
         self.commits.clear();
+        // Every request set aside is refused, and the one whose run was cut
+        // short by a panic; a timer's command is dropped. None of them was
+        // decided, so the refusal reveals nothing.
+        if let Some(t) = self.tables.as_deref_mut() {
+            let mut tokens = Vec::new();
+            t.drain(|token| tokens.push(token));
+            for token in tokens {
+                self.stats.refused += 1;
+                self.waiting += 1;
+                self.ready.push_back(Held {
+                    gate: Lsn::ZERO,
+                    class: Class::Request,
+                    token,
+                    outcome: Outcome::Refused(stopped()),
+                });
+            }
+        }
         self.stopped = Some(refusal);
+    }
+}
+
+// ---- an application with tables
+
+/// Runs of one request that may miss before it is refused.
+const RUNS_MAX: u8 = 8;
+
+/// Requests set aside that run again in one turn, oldest first.
+const RERUNS_A_TURN: usize = 64;
+
+const TABLES: &str = "the application has tables";
+const IN_SLOT: &str = "a load the engine holds is in its slot";
+
+/// Why a run was set aside.
+enum Aside {
+    /// It read data the engine's table does not hold.
+    Missed,
+    /// Its record, of these framed bytes, does not fit what is left of the
+    /// batch being built.
+    NoRoom(u32),
+}
+
+/// The framed bytes of an encoded record of `len` bytes, as a slot keeps
+/// them.
+fn framed_u32(len: usize) -> u32 {
+    u32::try_from(len + 4).unwrap_or(u32::MAX)
+}
+
+/// Why a request is turned away.
+#[derive(Clone, Copy)]
+enum Why {
+    /// A bound of the tables, by its name.
+    Bound(&'static str),
+    /// Its runs missed [`RUNS_MAX`] times.
+    Runs,
+    /// Its loads did not come within `load_wait_ms`.
+    Wait,
+}
+
+/// What the engine keeps for an application with tables: its table, the
+/// requests set aside for data the table does not hold, and their loads.
+struct Tables<A: App, T> {
+    table: Table,
+    /// What the run under way missed.
+    misses: RefCell<Misses>,
+    /// The records the run's facts name for `apply`.
+    named: RefCell<ReadSet>,
+    park: Park<A, T>,
+    /// The loads, each in its slot, or `None` while a loader has it.
+    jobs: Vec<Option<LoadJob>>,
+    free: Vec<u32>,
+    /// Loads asked and not handed out yet, in the order asked.
+    asked: VecDeque<u32>,
+    /// Loads handed back, installed at the start of the next turn.
+    back: VecDeque<u32>,
+    /// Requests that could not ask every load they need, with their turn,
+    /// in the order they found the pool empty.
+    starved: VecDeque<(u32, u32)>,
+    /// The newest version given and not taken yet.
+    newest: Option<Arc<dyn StateVersion>>,
+    /// The version taken: R is its position.
+    version: Option<Arc<dyn StateVersion>>,
+    residency: Arc<Residency>,
+    /// What `prefetch` names for a request being set aside.
+    hinted: ReadSet,
+    /// Timers whose commands are set aside, with their stamps: a timer is
+    /// not fired again while its stamp is the one set aside.
+    parked_timers: HashMap<u64, u64>,
+    /// The token of the request set aside whose run is under way, so that a
+    /// panic in it leaves its answer to the stop.
+    running: Option<T>,
+    /// `load_wait_ms`, in nanoseconds.
+    load_wait: u64,
+    /// Writes made since the hand last made room.
+    last_writes: usize,
+    /// Loads read below R and asked again.
+    dropped: u64,
+}
+
+impl<A: App, T> Tables<A, T> {
+    fn new(specs: &[TableSpec], cfg: &EngineConfig, applied: Lsn) -> Tables<A, T> {
+        let mut table = Table::new(
+            specs,
+            Sizes {
+                bytes: cfg.state_table_bytes,
+                pin_bytes: cfg.pin_bytes,
+                range_slots: cfg.range_slots,
+            },
+        );
+        // The engine is built at the head: nothing is written above it.
+        table.advance(applied);
+        let residency = Arc::new(Residency::new(
+            specs.iter().map(|s| s.id).collect(),
+            2 * table.slots(),
+        ));
+        table.tag(Arc::clone(&residency));
+        let loads = cfg.loads_max.clamp(1, (NONE - 1) as usize) as u32;
+        let parked = cfg.parked_commands_max.max(1);
+        Tables {
+            table,
+            misses: RefCell::new(Misses::new()),
+            named: RefCell::new(reserved(limits::RECORD_NAMED)),
+            park: Park::new(
+                cfg.parked_commands_max,
+                cfg.parked_per_tenant,
+                cfg.parked_commands_bytes,
+            ),
+            jobs: (0..loads).map(|slot| Some(LoadJob::new(slot))).collect(),
+            free: (0..loads).rev().collect(),
+            asked: VecDeque::with_capacity(loads as usize),
+            back: VecDeque::with_capacity(loads as usize),
+            starved: VecDeque::with_capacity(parked),
+            newest: None,
+            version: None,
+            residency,
+            hinted: reserved(MISSES_MAX),
+            parked_timers: HashMap::with_capacity(parked),
+            running: None,
+            load_wait: u64::from(cfg.load_wait_ms) * 1_000_000,
+            last_writes: 0,
+            dropped: 0,
+        }
+    }
+
+    /// The reader for one run, its recorder of misses cleared.
+    fn reads(&self) -> Reads<'_> {
+        self.misses.borrow_mut().clear();
+        Reads {
+            table: &self.table,
+            misses: &self.misses,
+            named: &self.named,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.park.has_ready()
+            && self.asked.is_empty()
+            && self.back.is_empty()
+            && self.newest.is_none()
+    }
+
+    /// Whether the timer's command is set aside with the stamp the timer
+    /// holds now.
+    fn parks_timer(&self, id: u64, stamps: &Stamps) -> bool {
+        stamps
+            .get(id)
+            .is_some_and(|stamp| self.parked_timers.get(&id) == Some(&stamp))
+    }
+
+    /// Takes the newest version given, if it is not older than R: R moves
+    /// up to it.
+    fn take_version(&mut self) -> bool {
+        let Some(version) = self.newest.take() else {
+            return false;
+        };
+        if version.position() >= self.table.r() {
+            self.table.advance(version.position());
+            self.version = Some(version);
+        }
+        true
+    }
+
+    /// Installs a load that came back, by the rule of the table, and holds
+    /// it for its request until the request runs.
+    fn install_back(&mut self, slot: u32) {
+        let Tables {
+            table,
+            park,
+            jobs,
+            free,
+            asked,
+            dropped,
+            ..
+        } = self;
+        let job = jobs[slot as usize].as_mut().expect(IN_SLOT);
+        let at = job.owner;
+        if !park.is_waiting(at, job.turn) || job.failed || !job.ran {
+            // Nothing waits for it, or the store failed it. A failed load is
+            // not asked again: its request is refused once `load_wait_ms`
+            // has passed.
+            free.push(slot);
+            return;
+        }
+        if !install_job(table, job) {
+            // Read from a version below R: asked again.
+            *dropped += 1;
+            asked.push_back(slot);
+            return;
+        }
+        job.evicted = table.evicted;
+        let bytes = job.held();
+        let s = park.slot_mut(at);
+        job.next = s.held;
+        s.held = slot;
+        s.out -= 1;
+        let ready = s.out == 0 && !s.starved;
+        park.charge(at, bytes);
+        if ready {
+            park.ready(at);
+        }
+    }
+
+    /// Wakes the requests that found the pool of loads empty, in order, as
+    /// loads come free and once their other loads are in.
+    fn wake_starved(&mut self) {
+        while !self.free.is_empty()
+            && let Some(&(at, turn)) = self.starved.front()
+        {
+            if !self.park.is_waiting(at, turn) || !self.park.slot(at).starved {
+                self.starved.pop_front();
+                continue;
+            }
+            if self.park.slot(at).out > 0 {
+                break;
+            }
+            self.starved.pop_front();
+            self.park.slot_mut(at).starved = false;
+            self.park.ready(at);
+        }
+    }
+
+    /// Reads what the run missed from the version's tables in memory, and
+    /// installs it. Returns whether the table now knows every miss, so the
+    /// run can go again at once. Never reads the disk.
+    fn read_directly(&mut self) -> bool {
+        let Some(version) = self.version.as_deref() else {
+            return false;
+        };
+        let misses = self.misses.get_mut();
+        let ranges = misses.set.ranges().next().is_some();
+        let x = version.position();
+        let mut all = true;
+        for (id, key) in misses.set.keys() {
+            if self.table.knows(id, key) {
+                continue;
+            }
+            if let Ok(value) = version.get_in_memory(id, key) {
+                self.table.install(id, key, value, x);
+            }
+            all &= self.table.knows(id, key);
+        }
+        all && !ranges
+    }
+
+    /// Asks the loads for what the run of the request at `at` missed, then
+    /// for what was hinted while loads are free. Returns how many it asked.
+    fn ask(&mut self, at: u32, now: Timestamp) -> u64 {
+        let turn = self.park.waiting(at, now);
+        let Tables {
+            table,
+            misses,
+            park,
+            jobs,
+            free,
+            asked,
+            starved,
+            hinted,
+            ..
+        } = self;
+        let misses = misses.get_mut();
+        let mut n: u16 = 0;
+        let mut short = false;
+        for (id, key) in misses.set.keys() {
+            if table.knows(id, key) {
+                continue;
+            }
+            if !ask_one(jobs, free, asked, at, turn, |job| job.ask_key(id, key)) {
+                short = true;
+                break;
+            }
+            n += 1;
+        }
+        if !short {
+            for ((id, range), &limit) in misses.set.ranges().zip(&misses.limits) {
+                if !ask_one(jobs, free, asked, at, turn, |job| {
+                    job.ask_range(id, range, limit);
+                }) {
+                    short = true;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        if !short {
+            // What the application named ahead, while loads are free: a hint
+            // never makes a request wait for one.
+            let keys = hinted.keys().take(MISSES_MAX);
+            for (id, key) in keys {
+                if table.knows(id, key) {
+                    continue;
+                }
+                if !ask_one(jobs, free, asked, at, turn, |job| job.ask_key(id, key)) {
+                    break;
+                }
+                n += 1;
+            }
+            for (id, range) in hinted.ranges().take(MISSES_MAX) {
+                if !table.ordered(id) {
+                    continue;
+                }
+                if !ask_one(jobs, free, asked, at, turn, |job| {
+                    job.ask_range(id, range, limits::RANGE_RECORDS);
+                }) {
+                    break;
+                }
+                n += 1;
+            }
+        }
+        hinted.clear();
+        let s = park.slot_mut(at);
+        s.out = n;
+        s.starved = short;
+        if short {
+            starved.push_back((at, turn));
+        } else if n == 0 {
+            park.ready(at);
+        }
+        u64::from(n)
+    }
+
+    /// Installs again what the request at `at` holds, before it runs again:
+    /// what the hand evicted since comes back without a load. A load is
+    /// installed again only if the hand has evicted something since it was
+    /// last installed, so one installed before R moved is not asked again
+    /// for that alone. Returns false when some of it was evicted, was read
+    /// below R and is asked again; the request waits for it.
+    fn reinstall(&mut self, at: u32, now: Timestamp) -> bool {
+        let Tables {
+            table,
+            park,
+            jobs,
+            asked,
+            dropped,
+            ..
+        } = self;
+        let mut j = park.slot(at).held;
+        let (mut kept, mut again, mut n, mut bytes) = (NONE, NONE, 0u16, 0usize);
+        while j != NONE {
+            let job = jobs[j as usize].as_mut().expect(IN_SLOT);
+            let next = job.next;
+            let known = job.evicted == table.evicted
+                || (job.shape == Shape::Key && table.knows(job.table, job.key()));
+            if known || install_job(table, job) {
+                job.evicted = table.evicted;
+                job.next = kept;
+                kept = j;
+            } else {
+                job.next = again;
+                again = j;
+                n += 1;
+                bytes += job.held();
+            }
+            j = next;
+        }
+        park.slot_mut(at).held = kept;
+        if again == NONE {
+            return true;
+        }
+        *dropped += u64::from(n);
+        park.release(at, bytes);
+        let turn = park.waiting(at, now);
+        while again != NONE {
+            let job = jobs[again as usize].as_mut().expect(IN_SLOT);
+            let next = std::mem::replace(&mut job.next, NONE);
+            job.turn = turn;
+            asked.push_back(again);
+            again = next;
+        }
+        park.slot_mut(at).out = n;
+        false
+    }
+
+    /// Puts back the request of the slot at `at` after a run that did not
+    /// end it.
+    fn put_back(&mut self, at: u32, request: Request<A, T>) {
+        if let Request::Timer { id, stamp, .. } = &request {
+            self.parked_timers.insert(*id, *stamp);
+        }
+        self.park.slot_mut(at).request = Some(request);
+    }
+
+    /// Frees the loads the request at `at` holds.
+    fn release_jobs(&mut self, at: u32) {
+        let s = self.park.slot_mut(at);
+        let mut j = std::mem::replace(&mut s.held, NONE);
+        s.out = 0;
+        s.starved = false;
+        while j != NONE {
+            let job = self.jobs[j as usize].as_mut().expect(IN_SLOT);
+            let next = std::mem::replace(&mut job.next, NONE);
+            self.free.push(j);
+            j = next;
+        }
+    }
+
+    /// Takes every request set aside and the one whose run was under way,
+    /// giving each token to `each`, and frees every load the engine holds. A
+    /// load a loader has comes back to the pool when it is handed back.
+    fn drain(&mut self, mut each: impl FnMut(T)) {
+        self.park.drain(|request| {
+            if let Some(token) = request.into_token() {
+                each(token);
+            }
+        });
+        if let Some(token) = self.running.take() {
+            each(token);
+        }
+        self.free.clear();
+        for (slot, job) in self.jobs.iter_mut().enumerate() {
+            if let Some(job) = job {
+                job.next = NONE;
+                self.free.push(slot as u32);
+            }
+        }
+        self.asked.clear();
+        self.back.clear();
+        self.starved.clear();
+        self.parked_timers.clear();
+        self.hinted.clear();
+    }
+}
+
+/// Takes a free load for the request at `at` in its turn `turn`, and asks
+/// it with `ask`. Returns false when the pool is empty.
+fn ask_one(
+    jobs: &mut [Option<LoadJob>],
+    free: &mut Vec<u32>,
+    asked: &mut VecDeque<u32>,
+    at: u32,
+    turn: u32,
+    ask: impl FnOnce(&mut LoadJob),
+) -> bool {
+    let Some(slot) = free.pop() else {
+        return false;
+    };
+    let job = jobs[slot as usize].as_mut().expect(IN_SLOT);
+    ask(job);
+    job.owner = at;
+    job.turn = turn;
+    job.next = NONE;
+    asked.push_back(slot);
+    true
+}
+
+/// Installs what a load read, by the rule of the table. Returns false when
+/// it was read below R.
+fn install_job(table: &mut Table, job: &LoadJob) -> bool {
+    match job.shape {
+        Shape::Key => {
+            let (key, value) = job.key_result();
+            table.install(job.table, key, value, job.x)
+        }
+        Shape::Range { .. } => {
+            let (low, records, high) = job.range_result();
+            table.install_range(job.table, low, records, high, job.x)
+        }
+    }
+}
+
+impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
+    // ---- the driver's side of the tables: not stable
+
+    /// Gives the engine a version of the partition's tables its standby
+    /// published, taken at the start of the next turn: R moves up to its
+    /// position. For an application with no tables it does nothing.
+    #[doc(hidden)]
+    pub fn take_version(&mut self, version: Arc<dyn StateVersion>) {
+        if let Some(t) = self.tables.as_deref_mut() {
+            t.newest = Some(version);
+        }
+    }
+
+    /// The next load to run, if any. The driver runs it against the newest
+    /// version it holds ([`LoadJob::run`]), off the partition thread, and
+    /// hands it back with [`Engine::loaded`].
+    #[doc(hidden)]
+    pub fn next_load(&mut self) -> Option<LoadJob> {
+        let t = self.tables.as_deref_mut()?;
+        while let Some(slot) = t.asked.pop_front() {
+            let job = t.jobs[slot as usize].as_ref().expect(IN_SLOT);
+            if t.park.is_waiting(job.owner, job.turn) {
+                return t.jobs[slot as usize].take();
+            }
+            // Its request left, or asked again.
+            t.free.push(slot);
+        }
+        None
+    }
+
+    /// Hands back a load from [`Engine::next_load`], run or failed. What it
+    /// read is installed at the start of the next turn.
+    #[doc(hidden)]
+    pub fn loaded(&mut self, job: LoadJob) {
+        let stopped = self.stopped.is_some();
+        let Some(t) = self.tables.as_deref_mut() else {
+            return;
+        };
+        let slot = job.slot;
+        assert!(
+            t.jobs[slot as usize].is_none(),
+            "a load was handed back that the engine holds"
+        );
+        t.jobs[slot as usize] = Some(job);
+        if stopped {
+            t.free.push(slot);
+        } else {
+            t.back.push_back(slot);
+        }
+    }
+
+    /// The tags that tell which keys the engine's table holds, for the edge
+    /// to send hints ahead of a command.
+    #[doc(hidden)]
+    pub fn residency(&self) -> Option<Arc<Residency>> {
+        self.tables.as_ref().map(|t| Arc::clone(&t.residency))
+    }
+
+    // ---- inside
+
+    fn tables_wrote(&mut self, count: usize) {
+        if let Some(t) = self.tables.as_deref_mut() {
+            t.last_writes += count;
+        }
+    }
+
+    /// When the earliest timer not set aside is due.
+    fn next_due(&self) -> Option<Timestamp> {
+        match &self.tables {
+            Some(t) if !t.parked_timers.is_empty() => self
+                .core
+                .timers
+                .in_order()
+                .find(|x| !t.parks_timer(x.id, &self.core.stamps))
+                .map(|x| x.due),
+            _ => self.core.timers.next_due(),
+        }
+    }
+
+    /// The earliest timer that is due and not set aside.
+    fn due_timer(&self) -> Option<&Timer> {
+        match &self.tables {
+            Some(t) if !t.parked_timers.is_empty() => self
+                .core
+                .timers
+                .in_order()
+                .take_while(|x| x.due <= self.now)
+                .find(|x| !t.parks_timer(x.id, &self.core.stamps)),
+            _ => self.core.timers.peek_due(self.now),
+        }
+    }
+
+    /// When the oldest request waiting for loads has waited `load_wait_ms`.
+    fn load_deadline(&self) -> Option<Timestamp> {
+        let t = self.tables.as_ref()?;
+        t.park
+            .oldest_wait()
+            .map(|since| Timestamp(since.0.saturating_add(t.load_wait)))
+    }
+
+    /// Makes room before a run: the hand works for the writes made since it
+    /// last did. Names the bound short of one record's room, for a request
+    /// that writes.
+    fn room_for(&mut self, writes: bool) -> Option<&'static str> {
+        let t = self.tables.as_deref_mut()?;
+        let entries = std::mem::take(&mut t.last_writes);
+        if t.table.make_room(entries) || !writes {
+            None
+        } else {
+            t.table.short()
+        }
+    }
+
+    /// Takes a request of an application with tables: behind the requests
+    /// set aside for its key, in order with them, or run now.
+    fn offer(&mut self, caller: &Caller<'_>, request: Request<A, T>) {
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        if t.park.chain(caller.key).is_none() {
+            self.run_fresh(caller, request);
+            return;
+        }
+        if let Some(full) = t.park.full(caller) {
+            self.turn_away(request, Why::Bound(full.name()));
+            return;
+        }
+        t.park.park(caller, request);
+        // Its answer is the engine's to give from here on.
+        self.taken += 1;
+    }
+
+    /// Runs a request no chain holds back: again at once while the direct
+    /// read finds what it missed, set aside otherwise. Returns false only
+    /// for a timer's command that cannot be taken now: its timer stays due.
+    fn run_fresh(&mut self, caller: &Caller<'_>, mut request: Request<A, T>) -> bool {
+        let mut runs = 0;
+        loop {
+            if let Some(bound) = self.room_for(request.writes()) {
+                return self.turn_away(request, Why::Bound(bound));
+            }
+            let Some((aside, back)) = self.run(caller, request) else {
+                return true;
+            };
+            if let Aside::NoRoom(needed) = aside {
+                // The run is lost to the batch, and not counted.
+                return self.set_aside(caller, back, runs, needed);
+            }
+            runs += 1;
+            self.stats.misses += 1;
+            if runs >= RUNS_MAX {
+                return self.turn_away(back, Why::Runs);
+            }
+            if self.tables.as_deref_mut().expect(TABLES).read_directly() {
+                self.stats.direct_reads += 1;
+                request = back;
+                continue;
+            }
+            return self.set_aside(caller, back, runs, 0);
+        }
+    }
+
+    /// Sets a request aside as the first of a new chain for its key: asking
+    /// the loads its run missed, or, when its record of `needed` framed
+    /// bytes did not fit what was left of the batch (`needed` > 0), ready
+    /// to run once it fits. Returns false only for a timer's command that
+    /// cannot be set aside: its timer stays due.
+    fn set_aside(
+        &mut self,
+        caller: &Caller<'_>,
+        request: Request<A, T>,
+        runs: u8,
+        needed: u32,
+    ) -> bool {
+        let ask = needed == 0;
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        if let Some(full) = t.park.full(caller) {
+            return self.turn_away(request, Why::Bound(full.name()));
+        }
+        if ask && t.misses.get_mut().set.len() > t.free.len() {
+            return self.turn_away(request, Why::Bound("loads_max"));
+        }
+        if request.token().is_some() {
+            // Its answer is the engine's to give from here on.
+            self.taken += 1;
+        }
+        if let Request::Timer { id, stamp, .. } = &request {
+            t.parked_timers.insert(*id, *stamp);
+        }
+        let (at, _) = t.park.park(caller, request);
+        let s = t.park.slot_mut(at);
+        s.runs = runs;
+        s.needed = needed;
+        if !ask {
+            t.park.ready(at);
+            return true;
+        }
+        // What the application names ahead is asked with what the run
+        // missed, once.
+        t.hinted.clear();
+        match &t.park.slot(at).request {
+            Some(Request::Command { command, .. } | Request::Timer { command, .. }) => {
+                self.core.app.prefetch(command, caller.key, &mut t.hinted);
+            }
+            Some(Request::Query { query, .. }) => {
+                self.core
+                    .app
+                    .prefetch_query(query, caller.key, &mut t.hinted);
+            }
+            _ => {}
+        }
+        self.stats.loads += t.ask(at, self.now);
+        true
+    }
+
+    /// Refuses a request at a bound of the tables, saying which. A timer's
+    /// command is dropped instead, and false returned: its timer stays due.
+    fn turn_away(&mut self, request: Request<A, T>, why: Why) -> bool {
+        let Some(token) = request.into_token() else {
+            return false;
+        };
+        self.stats.table_refusals += 1;
+        let mut refusal = Refusal::overloaded(self.cfg.retry_after_ms);
+        refusal.detail = match why {
+            Why::Bound(name) => format!("the partition is at its bound {name}"),
+            Why::Runs => format!("the request missed data in {RUNS_MAX} runs"),
+            Why::Wait => "the data the request needs did not load within load_wait_ms".into(),
+        };
+        self.refuse(token, refusal);
+        true
+    }
+
+    /// One run of a request whose turn it is. Hands the request back when
+    /// it is to be set aside.
+    fn run(
+        &mut self,
+        caller: &Caller<'_>,
+        request: Request<A, T>,
+    ) -> Option<(Aside, Request<A, T>)> {
+        match request {
+            Request::Command {
+                token,
+                idem,
+                command,
+            } => {
+                self.take_scope(caller, idem.is_some());
+                self.decide(token, caller, idem, command)
+            }
+            Request::Query {
+                token,
+                after,
+                query,
+            } => self
+                .answer(token, caller, after, query)
+                .map(|query| (Aside::Missed, query)),
+            Request::Signal { token, payload } => {
+                self.pass_on(token, caller.key, payload);
+                None
+            }
+            Request::Timer { id, stamp, command } => self.run_timer(caller.key, id, stamp, command),
+        }
+    }
+
+    /// Runs the command of a timer and writes its record. A timer cancelled
+    /// or set again since its command was set aside has another stamp, and
+    /// the command is dropped.
+    fn run_timer(
+        &mut self,
+        key: &[u8],
+        id: u64,
+        stamp: u64,
+        command: A::Command,
+    ) -> Option<(Aside, Request<A, T>)> {
+        if self.core.stamps.get(id) != Some(stamp) {
+            return None;
+        }
+        let reads = self.tables.as_deref().map(Tables::reads);
+        let mut ctx = DecideCtx::new(
+            self.now,
+            self.cfg.partition,
+            self.assigned.next(),
+            key,
+            b"",
+            b"",
+        );
+        if let Some(reads) = &reads {
+            ctx = ctx.with_store(reads);
+        }
+        self.facts.clear();
+        self.reply.clear();
+        let decided = self
+            .core
+            .app
+            .decide(&self.core.state, &command, &ctx, &mut self.facts);
+        if let Some(reads) = &reads
+            && (reads.missed()
+                || (decided.is_ok() && reads.named_missing(self.core.app.as_ref(), &self.facts)))
+        {
+            self.facts.clear();
+            return Some((Aside::Missed, Request::Timer { id, stamp, command }));
+        }
+        if decided.is_err() {
+            self.facts.clear();
+        }
+        if !self.write_timer(key, id) {
+            // No room in this batch: the run is lost, and it waits for the
+            // next.
+            let needed = framed_u32(self.record.len());
+            return Some((Aside::NoRoom(needed), Request::Timer { id, stamp, command }));
+        }
+        None
+    }
+
+    /// Whether the batch being built has room for one more record of
+    /// `needed` framed bytes, or of any size when `needed` is zero.
+    fn batch_fits(&self, needed: u32) -> bool {
+        self.batch_has_room()
+            && (needed == 0 || self.building.framed_len() + needed as usize <= self.hard)
+    }
+
+    /// Takes the command of a timer that is due. Returns false when it
+    /// cannot be taken now: the timer stays due.
+    fn offer_timer(&mut self, timer: &Timer) -> bool {
+        let Some(command) = self.core.app.on_timer(&self.core.state, timer) else {
+            // Its record says only that it fired, and changes no table.
+            return self.write_timer(&timer.key, timer.id);
+        };
+        let stamp = self.core.stamps.get(timer.id).unwrap_or(0);
+        let caller = Caller::key(&timer.key);
+        let request = Request::Timer {
+            id: timer.id,
+            stamp,
+            command,
+        };
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        if t.park.chain(&timer.key).is_none() {
+            return self.run_fresh(&caller, request);
+        }
+        if t.park.full(&caller).is_some() {
+            return false;
+        }
+        t.parked_timers.insert(timer.id, stamp);
+        t.park.park(&caller, request);
+        true
+    }
+
+    /// The start of a turn: the loads that came back, the newest version,
+    /// the requests whose loads are late, then the requests set aside that
+    /// can run again, oldest first.
+    fn tables_turn(&mut self) -> bool {
+        let now = self.now;
+        let Some(t) = self.tables.as_deref_mut() else {
+            return false;
+        };
+        // The loads that came in are installed before a newer version is
+        // taken, so that they are not dropped for falling below R.
+        let mut progress = false;
+        while let Some(slot) = t.back.pop_front() {
+            t.install_back(slot);
+            progress = true;
+        }
+        progress |= t.take_version();
+        if let Some(before) = now.0.checked_sub(t.load_wait) {
+            while let Some(at) = self
+                .tables
+                .as_deref_mut()
+                .expect(TABLES)
+                .park
+                .overdue(Timestamp(before))
+            {
+                self.give_up(at, Why::Wait);
+                progress = true;
+            }
+        }
+        self.tables.as_deref_mut().expect(TABLES).wake_starved();
+        progress | self.reruns()
+    }
+
+    /// Runs again the requests set aside that are ready, oldest first, up to
+    /// [`RERUNS_A_TURN`] of them, and until one cannot run now.
+    fn reruns(&mut self) -> bool {
+        let mut progress = false;
+        for _ in 0..RERUNS_A_TURN {
+            let Some(at) = self.tables.as_deref_mut().and_then(|t| t.park.next_ready()) else {
+                break;
+            };
+            if !self.rerun(at) {
+                break;
+            }
+            progress = true;
+        }
+        progress
+    }
+
+    /// Runs again the first request of a chain whose loads are in. Returns
+    /// false when it cannot run now, back at the front of those ready, and
+    /// the turn ends.
+    fn rerun(&mut self, at: u32) -> bool {
+        loop {
+            let t = self.tables.as_deref_mut().expect(TABLES);
+            if !t.park.is_used(at) {
+                return true;
+            }
+            let s = t.park.slot(at);
+            let writes = s.request.as_ref().is_some_and(Request::writes);
+            let needed = s.needed;
+            // A request set aside is never refused for room: it waits for it.
+            if self.room_for(writes).is_some() || (writes && !self.batch_fits(needed)) {
+                self.tables
+                    .as_deref_mut()
+                    .expect(TABLES)
+                    .park
+                    .ready_first(at);
+                return false;
+            }
+            let now = self.now;
+            let t = self.tables.as_deref_mut().expect(TABLES);
+            if !t.reinstall(at, now) {
+                return true;
+            }
+            let s = t.park.slot_mut(at);
+            s.needed = 0;
+            let request = s.request.take().expect("a request set aside");
+            let counted = request.token().is_some();
+            if let Request::Timer { id, stamp, .. } = &request
+                && t.parked_timers.get(id) == Some(stamp)
+            {
+                t.parked_timers.remove(id);
+            }
+            t.running = request.token().cloned();
+            let (bytes, key, principal) = t.park.take_caller(at);
+            let caller = Caller {
+                key: &bytes[..key],
+                principal: &bytes[key..principal],
+                tenant: &bytes[principal..],
+            };
+            let result = self.run(&caller, request);
+            let t = self.tables.as_deref_mut().expect(TABLES);
+            t.running = None;
+            t.park.give_caller(at, bytes);
+            let Some((aside, back)) = result else {
+                self.leave(at, counted);
+                return true;
+            };
+            t.put_back(at, back);
+            if let Aside::NoRoom(needed) = aside {
+                // The run is lost to the batch, and not counted. It runs
+                // again once its record fits, at the latest into the next
+                // batch, right after this one goes to the log.
+                t.park.slot_mut(at).needed = needed;
+                t.park.ready_first(at);
+                return false;
+            }
+            self.stats.misses += 1;
+            let s = t.park.slot_mut(at);
+            s.runs += 1;
+            if s.runs >= RUNS_MAX {
+                self.give_up(at, Why::Runs);
+                return true;
+            }
+            if t.read_directly() {
+                self.stats.direct_reads += 1;
+                continue;
+            }
+            self.stats.loads += t.ask(at, now);
+            return true;
+        }
+    }
+
+    /// Refuses the first request of a chain, or drops a timer's command,
+    /// and the chain's next request takes its place.
+    fn give_up(&mut self, at: u32, why: Why) {
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        let request = t
+            .park
+            .slot_mut(at)
+            .request
+            .take()
+            .expect("a request set aside");
+        let counted = request.token().is_some();
+        if let Request::Timer { id, stamp, .. } = &request
+            && t.parked_timers.get(id) == Some(stamp)
+        {
+            t.parked_timers.remove(id);
+        }
+        self.turn_away(request, why);
+        self.leave(at, counted);
+    }
+
+    /// Removes the first request of a chain, whose request has its answer:
+    /// its loads go back to the pool, and the next request of the chain is
+    /// ready to run.
+    fn leave(&mut self, at: u32, counted: bool) {
+        let t = self.tables.as_deref_mut().expect(TABLES);
+        t.release_jobs(at);
+        if let Some(next) = t.park.leave(at) {
+            t.park.ready(next);
+        }
+        if counted {
+            // Taken when it was set aside, and again with its answer.
+            self.taken -= 1;
+        }
     }
 }

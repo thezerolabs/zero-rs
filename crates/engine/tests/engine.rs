@@ -133,13 +133,13 @@ fn everything_that_could_reveal_an_undurable_fact_waits_with_it() {
     e.tick();
 
     let a = Caller::key(b"a");
-    e.query(2, &a, None, &Query::Balance);
+    e.query(2, &a, None, Query::Balance);
     e.command(3, &a, None, Command::Withdraw(100));
     e.command(4, &a, None, Command::Touch);
     e.subscribe(5, b"a");
     e.signal(6, b"a", Bytes::from_static(b"hi"));
     e.unsubscribe(5, b"a");
-    e.query(7, &Caller::key(b"other"), None, &Query::Total);
+    e.query(7, &Caller::key(b"other"), None, Query::Total);
     for _ in 0..5 {
         e.tick();
         assert!(drain(&mut e).is_empty());
@@ -189,7 +189,7 @@ fn what_rests_only_on_durable_state_comes_out_at_once() {
     assert_eq!(settle(&mut e), vec![(1, accepted(1, 5))]);
 
     let a = Caller::key(b"a");
-    e.query(2, &a, None, &Query::Balance);
+    e.query(2, &a, None, Query::Balance);
     e.command(3, &a, None, Command::Withdraw(6));
     e.command(4, &a, None, Command::Touch);
     assert_eq!(
@@ -280,7 +280,7 @@ fn a_failed_append_stops_the_partition_and_nothing_decided_on_it_is_released() {
     deposit(&mut e, 2, b"a", 7);
     e.tick();
     deposit(&mut e, 3, b"a", 1);
-    e.query(4, &a, None, &Query::Balance);
+    e.query(4, &a, None, Query::Balance);
     e.command(5, &a, None, Command::Withdraw(1000));
     e.subscribe(52, b"a");
     assert!(drain(&mut e).is_empty());
@@ -327,7 +327,7 @@ fn a_failed_append_stops_the_partition_and_nothing_decided_on_it_is_released() {
     // From here on everything is refused, and the log is left alone.
     let appends = log.appends();
     deposit(&mut e, 6, b"a", 1);
-    e.query(7, &a, None, &Query::Balance);
+    e.query(7, &a, None, Query::Balance);
     e.signal(8, b"a", Bytes::new());
     e.subscribe(9, b"a");
     e.unsubscribe(10, b"a");
@@ -689,7 +689,7 @@ fn a_full_engine_says_so_and_refuses() {
     }
     assert!(!e.can_accept());
     deposit(&mut e, 4, b"a", 1);
-    e.query(5, &Caller::key(b"a"), None, &Query::Balance);
+    e.query(5, &Caller::key(b"a"), None, Query::Balance);
     assert_eq!(
         e.state().balance(b"a"),
         3,
@@ -986,8 +986,8 @@ fn a_position_the_partition_has_not_reached_is_refused() {
     let mut e = open(&log);
     deposit(&mut e, 1, b"a", 5);
     let a = Caller::key(b"a");
-    e.query(2, &a, Some(Lsn(1)), &Query::Balance);
-    e.query(3, &a, Some(Lsn(2)), &Query::Balance);
+    e.query(2, &a, Some(Lsn(1)), Query::Balance);
+    e.query(3, &a, Some(Lsn(2)), Query::Balance);
     // The refusal tells how far the partition has gone, the deposit
     // counted, so it waits for the deposit to be durable as the answer does.
     let early = drain(&mut e);
@@ -1411,7 +1411,7 @@ fn random_run(e: &mut E, log: &MemLog, rng: &mut Rng, steps: u32) {
                 idem,
                 Command::Forget { id: rng.below(12) },
             ),
-            _ => e.query(step as u64, &caller, None, &Query::Total),
+            _ => e.query(step as u64, &caller, None, Query::Total),
         }
         if rng.chance(1, 4) {
             now += rng.range(1, 2_000);

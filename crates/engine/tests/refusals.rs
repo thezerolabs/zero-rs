@@ -74,7 +74,7 @@ fn drive(seed: u64, steps: u64, max_pad: u64) -> Seen {
             let caller = Caller::key(keys[rng.below(3) as usize]);
             if rng.below(4) == 0 {
                 let after = given[rng.below(given.len() as u64) as usize];
-                e.query(token, &caller, Some(after), &Query::Balance);
+                e.query(token, &caller, Some(after), Query::Balance);
             } else {
                 let pad = rng.below(max_pad + 1) as usize;
                 pads.insert(token, pad);
@@ -227,7 +227,7 @@ fn a_refusal_that_rests_on_records_not_yet_durable_waits_for_them() {
     assert!(e.can_accept());
     e.command(5, &a, None, Command::Pad(800));
     // After a position past the last one taken, the fourth.
-    e.query(6, &a, Some(Lsn(4)), &Query::Balance);
+    e.query(6, &a, Some(Lsn(4)), Query::Balance);
     e.subscribe_after(7, b"a", Lsn(4));
     let early = drain(&mut e);
     assert!(
@@ -275,7 +275,7 @@ fn a_refusal_that_rests_on_records_a_failed_append_loses_is_told_only_that_the_p
     e.command(3, &a, None, Command::Pad(2_000));
     e.command(4, &a, None, Command::Pad(300));
     e.command(5, &a, None, Command::Pad(800));
-    e.query(6, &a, Some(Lsn(4)), &Query::Balance);
+    e.query(6, &a, Some(Lsn(4)), Query::Balance);
     e.subscribe_after(7, b"a", Lsn(4));
     let mut out = drain(&mut e);
     log.hold(false);
@@ -314,7 +314,7 @@ fn a_refusal_that_rests_on_durable_records_alone_waits_for_nothing() {
     // out without a sync.
     log.hold(true);
     e.command(2, &a, None, Command::Pad(2_000));
-    e.query(3, &a, Some(Lsn(2)), &Query::Balance);
+    e.query(3, &a, Some(Lsn(2)), Query::Balance);
     e.subscribe_after(4, b"a", Lsn(2));
     let out = drain(&mut e);
     let tokens: Vec<u64> = out.iter().map(|(token, _)| *token).collect();

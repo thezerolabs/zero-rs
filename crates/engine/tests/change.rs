@@ -541,7 +541,7 @@ fn a_read_asked_after_a_change_waits_until_the_record_is_durable() {
     log.hold(true);
     let mut e = open(&log);
     assert_eq!(e.change(b"m"), Ok(Lsn(1)));
-    e.query(7, &Caller::key(b"a"), None, &Query::Balance);
+    e.query(7, &Caller::key(b"a"), None, Query::Balance);
     assert!(e.tick());
     assert!(drain(&mut e).is_empty(), "the record is not durable");
 

@@ -856,6 +856,13 @@ pub(crate) struct AtomicEngineStats {
     timers_dropped: AtomicU64,
     gathers: AtomicU64,
     gather_timeouts: AtomicU64,
+    misses: AtomicU64,
+    direct_reads: AtomicU64,
+    loads: AtomicU64,
+    loads_dropped: AtomicU64,
+    table_refusals: AtomicU64,
+    evicted: AtomicU64,
+    parked: AtomicUsize,
     waiting: AtomicUsize,
     subscriptions: AtomicUsize,
     remembered: AtomicUsize,
@@ -890,6 +897,13 @@ impl AtomicEngineStats {
             timers_dropped,
             gathers,
             gather_timeouts,
+            misses,
+            direct_reads,
+            loads,
+            loads_dropped,
+            table_refusals,
+            evicted,
+            parked,
             waiting,
             subscriptions,
             remembered,
@@ -914,6 +928,13 @@ impl AtomicEngineStats {
         self.timers_dropped.store(*timers_dropped, relaxed);
         self.gathers.store(*gathers, relaxed);
         self.gather_timeouts.store(*gather_timeouts, relaxed);
+        self.misses.store(*misses, relaxed);
+        self.direct_reads.store(*direct_reads, relaxed);
+        self.loads.store(*loads, relaxed);
+        self.loads_dropped.store(*loads_dropped, relaxed);
+        self.table_refusals.store(*table_refusals, relaxed);
+        self.evicted.store(*evicted, relaxed);
+        self.parked.store(*parked, relaxed);
         self.waiting.store(*waiting, relaxed);
         self.subscriptions.store(*subscriptions, relaxed);
         self.remembered.store(*remembered, relaxed);
@@ -942,6 +963,13 @@ impl AtomicEngineStats {
             timers_dropped: self.timers_dropped.load(relaxed),
             gathers: self.gathers.load(relaxed),
             gather_timeouts: self.gather_timeouts.load(relaxed),
+            misses: self.misses.load(relaxed),
+            direct_reads: self.direct_reads.load(relaxed),
+            loads: self.loads.load(relaxed),
+            loads_dropped: self.loads_dropped.load(relaxed),
+            table_refusals: self.table_refusals.load(relaxed),
+            evicted: self.evicted.load(relaxed),
+            parked: self.parked.load(relaxed),
             waiting: self.waiting.load(relaxed),
             subscriptions: self.subscriptions.load(relaxed),
             remembered: self.remembered.load(relaxed),
@@ -975,6 +1003,13 @@ mod tests {
             timers_dropped: 13,
             gathers: 20,
             gather_timeouts: 21,
+            misses: 22,
+            direct_reads: 23,
+            loads: 24,
+            loads_dropped: 25,
+            table_refusals: 26,
+            evicted: 27,
+            parked: 28,
             waiting: 14,
             subscriptions: 15,
             remembered: 16,

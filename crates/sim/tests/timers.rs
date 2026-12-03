@@ -229,7 +229,7 @@ fn a_timer_that_fired_does_not_fire_again_and_one_that_was_pending_fires_once() 
                 "a timer is left, or the ledger was reminded once more",
             );
         }
-        let token = world.query(b"anyone", None, &Query::Reminded);
+        let token = world.query(b"anyone", None, Query::Reminded);
         let outcomes = world.settle();
         if !matches!(answer(&world, &outcomes, token), Outcome::Answer { answer: Answer(n), .. } if *n == reminded)
         {
