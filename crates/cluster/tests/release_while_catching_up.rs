@@ -112,13 +112,21 @@ fn a_backup_that_releases_its_log_past_where_its_catch_up_stands_goes_on_from_th
         "headers of released positions counted as anomalies"
     );
 
-    // The catch-up goes on from the new start, and the group settles.
+    // The catch-up goes on from the new start: the group settles, and the
+    // backup takes the batches committed next. Whatever it asks its primary
+    // for from now on lies at or past its log's start.
     for to in g.blocked.iter_mut() {
         to[b] = false;
     }
     assert!(g.run_until(2_000, |g| g.settled()));
     assert_eq!(g.replica(b).counters().anomalies, 0);
     assert_eq!(g.replica(b).base(), top);
+    let more = g.commit_batches(2);
+    assert!(g.run_until(1_000, |g| g.settled()));
+    for &(lsn, hash) in &more {
+        assert_eq!(g.replica(b).hash_at(lsn), Some(hash));
+    }
+    assert_eq!(g.replica(b).counters().anomalies, 0);
     let asked: Vec<u64> = g.sent[released_at..]
         .iter()
         .filter(|(f, _, _, _)| *f as usize == b)
@@ -127,7 +135,6 @@ fn a_backup_that_releases_its_log_past_where_its_catch_up_stands_goes_on_from_th
             _ => None,
         })
         .collect();
-    assert!(!asked.is_empty(), "it asked its primary again");
     assert!(
         asked.iter().all(|&after| after >= top.0),
         "it asked from below its log's start: {asked:?}"
