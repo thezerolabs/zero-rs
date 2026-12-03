@@ -727,7 +727,9 @@ impl SegmentStore {
         partition: u32,
     ) -> io::Result<()> {
         if log.list()?.iter().any(|name| segment_of(name).is_some()) {
-            return Err(unsound("a new replica's directory holds segments"));
+            return Err(unsound(
+                "a new replica's log directory holds segments: remove them if the log they hold is not wanted, then format again",
+            ));
         }
         let mut superblock = Superblock::open(meta).map_err(log_io)?;
         let state = SuperblockState {
