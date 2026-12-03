@@ -1861,6 +1861,82 @@ fn the_cluster_check_catches_a_batch_found_again_after_a_cut_removed_it() {
     assert!(failure.breaks(ClusterRule::Cut), "{failure}");
 }
 
+#[test]
+fn the_cluster_check_catches_a_batch_found_again_after_a_cut_that_failed_and_a_start_that_did_not_find_it()
+ {
+    let seed = 85;
+    let mut world = started(commit_kept_at_view_start(seed, LogStore::Batches));
+    let p = world.primary().expect("a settled group has a primary");
+    commit_writes(&mut world, p, 3);
+    settle(&mut world);
+    world.isolate(p, true);
+    for _ in 0..4 {
+        let _ = world.write(p);
+        world.advance(MS);
+    }
+    for _ in 0..50 {
+        world.advance(MS);
+    }
+    // What the primary's disk holds of the batches its backups never saw.
+    let disk = world.disk(p).clone();
+    let kept: Vec<(u64, Vec<u8>)> = world
+        .batch_files(p)
+        .into_iter()
+        .filter_map(|first| {
+            disk.read_file(CLUSTER_LOG_DIR, &batch_file(first))
+                .map(|bytes| (first, bytes))
+        })
+        .collect();
+    let q = new_primary(&mut world, p);
+    commit_writes(&mut world, q, 1);
+    // The old primary's cut of them fails at its sync of the directory,
+    // and it stops. The crash at its next start is one of its process
+    // alone: it starts on the machine's cache, which shows the cut done.
+    let faults = disk.faults();
+    disk.set_faults(Faults {
+        crash_keep_cache: (1, 1),
+        ..faults.clone()
+    });
+    disk.fail_next_dir_syncs_in(CLUSTER_LOG_DIR, 1);
+    world.isolate(p, false);
+    let log = settle(&mut world);
+    disk.set_faults(faults);
+    assert_eq!(
+        disk.stats_in(CLUSTER_LOG_DIR).failed_dir_syncs,
+        1,
+        "{}",
+        world.tail(40)
+    );
+    assert!(world.report().stops >= 1, "{}", world.tail(40));
+    let end = log.last().map_or(0, |(lsn, _)| lsn.0);
+    world.crash(p);
+    // The last of the batches cut, past the end of the group's log, where
+    // no write began since, put back as it was.
+    let (first, bytes) = kept
+        .iter()
+        .filter(|(first, _)| *first > end)
+        .max_by_key(|(first, _)| *first)
+        .expect("a batch of the old primary lay past the group's log");
+    disk.undisturbed(|| {
+        let dir = disk.dir(CLUSTER_LOG_DIR);
+        let name = batch_file(*first);
+        let mut file = if dir.exists(&name).expect("a simulated directory answers") {
+            dir.open(&name).expect("the file is there")
+        } else {
+            dir.create(&name).expect("the name is free")
+        };
+        file.set_len(0).expect("an undisturbed disk sets lengths");
+        file.write_at(0, bytes).expect("an undisturbed disk writes");
+        file.sync().expect("an undisturbed disk syncs");
+        dir.sync().expect("an undisturbed disk syncs");
+    });
+    world.restart(p);
+    let failure = world
+        .check()
+        .expect_err("the check missed a batch found again after a cut that failed");
+    assert!(failure.breaks(ClusterRule::Cut), "{failure}");
+}
+
 /// A group of three on segments, on disks that tear every write a crash
 /// cuts short (in blocks of 4 KiB with `blocks`, in sectors without) and
 /// take long over each step of a write. Its primary takes a write that
