@@ -248,6 +248,43 @@ fn past_its_share_the_embedding_program_is_refused_and_counted_and_a_drop_of_its
 }
 
 #[test]
+fn drops_past_the_embedding_programs_share_leave_no_subscription_once_the_queue_drains() {
+    let log = MemLog::new();
+    let runtime = start(&log, |_| {});
+    let handle = runtime.handle();
+    let port = runtime.edge(|| {}).unwrap();
+    // Subscriptions to a key that the commands do not write, so that
+    // nothing published ends them.
+    let mut subscriptions = Vec::new();
+    for _ in 0..10 {
+        let mut subscription = handle.subscribe("bob");
+        assert!(matches!(
+            subscription.recv_timeout(LONG).unwrap(),
+            Some(Outcome::Subscribed { .. })
+        ));
+        subscriptions.push(subscription);
+    }
+    wait_for("the subscriptions to be counted", || {
+        handle.stats_snapshot(0).unwrap().engine.subscriptions == 10
+    });
+
+    // With its whole share in the queue, the embedding program lets them go.
+    log.hold(true);
+    let (calls, _) = flood(&handle);
+    drop(subscriptions);
+    log.hold(false);
+    let queued = calls.len();
+    assert_eq!(accepted_of(calls, RefusalCode::Overloaded), queued);
+
+    // Once the queue has drained, none of them is left in the engine.
+    wait_for("the subscriptions let go to end", || {
+        handle.stats_snapshot(0).unwrap().engine.subscriptions == 0
+    });
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
 fn a_share_of_the_whole_queue_holds_the_embedding_program_to_none_of_its_own() {
     let log = MemLog::new();
     let runtime = start(&log, |cfg| cfg.edge_share = NonZeroUsize::new(64));
