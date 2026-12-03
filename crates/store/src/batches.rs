@@ -879,8 +879,9 @@ impl LogReader for BatchReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use zr_core::{Lsn, Records};
-    use zr_io::{Faults, SimClock, SimDisk};
+    use zr_io::{Faults, IoBuf, SimClock, SimDisk};
     use zr_wal::encode_batch;
 
     const LOG: &str = "log";
@@ -1202,6 +1203,196 @@ mod tests {
             ];
             assert_eq!(before, after, "seed {seed}: a neighbour changed");
         }
+    }
+
+    /// Makes the disk lie about one sync of a file: the `k`-th, counted
+    /// from 0, of those made through the handles of one [`LiesOnce`].
+    #[derive(Clone)]
+    struct Lies {
+        disk: SimDisk,
+        /// The chances of a lost and of a misdirected write at that sync.
+        lost: (u64, u64),
+        astray: (u64, u64),
+        k: u64,
+        syncs: Arc<AtomicU64>,
+    }
+
+    impl Lies {
+        fn sync(&self, file: &mut dyn File) -> io::Result<()> {
+            if self.syncs.fetch_add(1, Ordering::Relaxed) != self.k {
+                return file.sync();
+            }
+            let kept = self.disk.faults();
+            self.disk.set_faults(Faults {
+                lost_write: self.lost,
+                misdirected_write: self.astray,
+                ..kept.clone()
+            });
+            let out = file.sync();
+            self.disk.set_faults(kept);
+            out
+        }
+    }
+
+    /// A directory of the simulated disk whose files' syncs go through
+    /// [`Lies`].
+    struct LiesOnce {
+        dir: Arc<dyn Dir>,
+        lies: Lies,
+    }
+
+    /// A file of a [`LiesOnce`].
+    struct LyingFile {
+        file: Box<dyn File>,
+        lies: Lies,
+    }
+
+    impl LiesOnce {
+        fn wrap(&self, file: Box<dyn File>) -> Box<dyn File> {
+            Box::new(LyingFile {
+                file,
+                lies: self.lies.clone(),
+            })
+        }
+    }
+
+    impl Dir for LiesOnce {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.dir.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.dir.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.wrap(self.dir.open(name)?))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            Ok(self.wrap(self.dir.create(name)?))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.dir.remove(name)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.dir.rename(from, to)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.dir.sync()
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.dir.subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.dir.begin_prepare(name, len)
+        }
+    }
+
+    impl File for LyingFile {
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.file.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.file.write_at(offset, data)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.lies.sync(&mut *self.file)
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.file.begin_write_sync(offset, buf)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            self.file.poll_write_sync()
+        }
+    }
+
+    /// Starts the store on `disk` with its `k`-th sync of a file in the
+    /// log lying as `lost` and `astray` say, crashes the machine, and
+    /// starts it again. Returns how many syncs of files the first start
+    /// made, what the second found, and whether the crash left the file of
+    /// the batch at `last` other than it was before the first.
+    fn lied_to(
+        disk: &SimDisk,
+        last: u64,
+        (lost, astray): ((u64, u64), (u64, u64)),
+        k: u64,
+    ) -> (u64, Boot, BootStats, bool) {
+        let before = disk.read_file(LOG, &batch_file(last));
+        let syncs = Arc::new(AtomicU64::new(0));
+        let log = LiesOnce {
+            dir: disk.dir(LOG),
+            lies: Lies {
+                disk: disk.clone(),
+                lost,
+                astray,
+                k,
+                syncs: syncs.clone(),
+            },
+        };
+        let (store, _, _) = BatchStore::boot(Arc::new(log), disk.dir(META)).unwrap();
+        drop(store);
+        disk.crash();
+        let changed = disk.read_file(LOG, &batch_file(last)) != before;
+        let (_, found, stats) = boot(disk);
+        (syncs.load(Ordering::Relaxed), found, stats, changed)
+    }
+
+    #[test]
+    fn a_start_loses_no_batch_to_one_write_of_its_own_that_the_disk_lies_about() {
+        let lies = [
+            ("lost", ((1, 1), (0, 1))),
+            ("misdirected", ((0, 1), (1, 1))),
+        ];
+        let mut changed = [0u32; 2];
+        for (l, (how, lie)) in lies.into_iter().enumerate() {
+            // A first start of the log, and a start after another.
+            for again in [false, true] {
+                for seed in 0..8 {
+                    let fresh = || {
+                        let disk = formatted(900 + seed);
+                        let (mut store, _, _) = boot(&disk);
+                        append(&mut store, 3, &[7u8; 900]);
+                        drop(store);
+                        if again {
+                            drop(boot(&disk));
+                        }
+                        disk
+                    };
+                    let (syncs, ..) = lied_to(&fresh(), 3, lie, u64::MAX);
+                    assert!(syncs > 0);
+                    for k in 0..syncs {
+                        let told = format!("{how}, again {again}, seed {seed}, sync {k}");
+                        let (_, found, stats, change) = lied_to(&fresh(), 3, lie, k);
+                        changed[l] += u32::from(change);
+                        assert_eq!(firsts(&found), [1, 2, 3], "{told}");
+                        assert!(found.batches[..2].iter().all(|b| b.intact), "{told}");
+                        assert_eq!(stats.dropped, 0, "{told}");
+                    }
+                }
+            }
+        }
+        assert!(
+            changed.iter().all(|&c| c > 0),
+            "no lie changed the last batch's file: {changed:?}"
+        );
     }
 
     #[test]
