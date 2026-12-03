@@ -196,7 +196,8 @@ fn refuse(why: impl ToString) -> io::Error {
 pub struct BootStats {
     /// Batches found faulty.
     pub faulty: u64,
-    /// Appends that never completed, dropped.
+    /// Appends that never completed, and files of batches a removal
+    /// emptied, dropped.
     pub dropped: u64,
     /// Persist records written for batches that lacked a whole one.
     pub recorded: u64,
@@ -396,6 +397,17 @@ impl BatchStore {
         for (i, (first, name)) in names.iter().enumerate() {
             let mut file = log.open(name)?;
             let bytes = read_all(&*file)?;
+            if bytes.is_empty() {
+                // No append that completed left this: it writes the batch
+                // and syncs it before it answers. It is an append that
+                // never wrote, or a batch a removal emptied, whose name a
+                // crash brought back after a sync of the directory failed.
+                // The removal is finished: the replica asked for it.
+                drop(file);
+                log.remove(name)?;
+                stats.dropped += 1;
+                continue;
+            }
             let frame = bytes.get(BATCH_AT as usize..).unwrap_or(&[]);
             let record = record_of(&bytes, *first);
             match check_batch(frame) {
@@ -662,6 +674,31 @@ impl BatchStore {
         Ok(next.is_none_or(|n| n == header.last().0 + 1))
     }
 
+    /// Removes the first file of `left`, and syncs the directory. With
+    /// `empty`, the file is first emptied and synced so: a crash that
+    /// forgets the removal, after a sync of the directory that failed,
+    /// brings back an empty file, which a start takes out, and never the
+    /// batch. Done once `left` is.
+    fn remove_next(&mut self, left: &mut Vec<String>, empty: bool) -> io::Result<Option<DiskDone>> {
+        let Some(name) = left.first().cloned() else {
+            return Ok(Some(DiskDone::Done));
+        };
+        if empty {
+            let mut file = self.log.open(&name)?;
+            file.set_len(0)?;
+            file.sync()?;
+        }
+        self.log.remove(&name)?;
+        self.log.sync()?;
+        left.remove(0);
+        self.stats.removed += 1;
+        Ok(if left.is_empty() {
+            Some(DiskDone::Done)
+        } else {
+            None
+        })
+    }
+
     /// One phase of the work under way. Returns the report once it is done.
     fn phase(&mut self, job: &mut Job, phase: u32) -> io::Result<Option<DiskDone>> {
         match job {
@@ -687,20 +724,8 @@ impl BatchStore {
                 }
                 Ok(Some(DiskDone::Done))
             }
-            Job::Truncate { left } | Job::Remove { left } => {
-                let Some(name) = left.first().cloned() else {
-                    return Ok(Some(DiskDone::Done));
-                };
-                self.log.remove(&name)?;
-                self.log.sync()?;
-                left.remove(0);
-                self.stats.removed += 1;
-                Ok(if left.is_empty() {
-                    Some(DiskDone::Done)
-                } else {
-                    None
-                })
-            }
+            Job::Truncate { left } => self.remove_next(left, false),
+            Job::Remove { left } => self.remove_next(left, true),
             Job::Read { first } => {
                 self.stats.read += 1;
                 let bytes = match self.log.open(&batch_file(*first)) {
