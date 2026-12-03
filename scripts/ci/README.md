@@ -11,6 +11,13 @@ Two scripts hold everything that is checked:
 Each prints one line for every step and exits 1 if any step failed. The head of each script
 lists its steps and the variables that size them.
 
+The gate also prints the totals of its tests (`gate: tests: binaries N passed M failed F ignored I`) and each step's exit. The test
+step stops after `GATE_TEST_LIMIT` seconds (2700 by default) and says so. A caller that must have
+io_uring sets `ZR_EXPECT_URING=1` in the environment of the call, as the build server's crontab
+does; the gate passes it through and never sets it. A machine that runs the gate needs about
+1 GiB of free memory beyond what the build uses: the engine's `record_limit` test takes about
+512 MiB and the core's test of a fact that is too long about 256 MiB.
+
 This directory holds a definition for each of two runners. Each only calls those two scripts.
 **The build server is the runner this project uses.** Nothing in the repository turns itself on:
 the runs start when the crontab is installed on the server as described below. The definition

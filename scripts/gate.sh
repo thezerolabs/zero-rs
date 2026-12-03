@@ -17,6 +17,16 @@
 #       Runs the steps named. With none named, runs those of GATE_STEPS, or all of them in the
 #       order above.
 #
+# The test step (and the msrv step when it runs the tests) has a time limit, GATE_TEST_LIMIT
+# seconds (default 2700, which is 45 minutes; 0 sets none; it needs the `timeout` command, and
+# without one no limit is set). When the limit is hit the step fails, and the gate prints a line
+# that says so and the last lines of the step's output: a test that hangs shows there.
+#
+# When every step has run the gate prints one line for each step with its exit code, a line
+# "gate: tests: binaries N passed M failed F ignored I" summed over the test step's log, and
+# then "gate: passed" or "gate: FAILED:" with the names of the steps that failed. The exit is 0
+# only when all steps passed.
+#
 # The output of each step goes to target/gate/<step>.log (GATE_LOGS). A step that fails prints
 # the lines of its log that say what failed, what each test that failed printed (its panic
 # message included), and then the end of the log. The next run overwrites the log, so a failure
@@ -25,9 +35,12 @@
 # Needs the stable toolchain with rustfmt and clippy. The msrv step also needs an installed
 # toolchain whose version is the rust-version of Cargo.toml; it never installs one, and fails,
 # naming the toolchains it found, when there is none. (ZR_MSRV replaces the version it reads, for
-# trying that failure.) The script says nothing about the machine it runs on: what a runner has to
-# declare, such as ZR_EXPECT_URING=1 where io_uring must be there, is set where the runner is
-# defined, under scripts/ci/.
+# trying that failure.) The script says nothing about the machine it runs on and sets nothing for
+# it: what a runner has to declare is set where the runner is defined, under scripts/ci/, or in
+# the environment of the call. ZR_EXPECT_URING=1 says that io_uring must be there, so that a run
+# in which the log fell back to plain writes fails instead of passing on the slower path; the
+# tests read it, and the script passes it through as it is. Set it only on a machine whose kernel
+# allows io_uring.
 #
 # Steps that wait for what they would run. Each becomes a name in `steps` and a function below:
 #   deny    cargo deny check with deny.toml, once cargo-deny is installed
@@ -36,6 +49,17 @@ set -u
 root="$(cd "$(dirname "$0")/.." && pwd)"
 logs="${GATE_LOGS:-$root/target/gate}"
 steps="lock fmt clippy test doc fuzz msrv"
+limit="${GATE_TEST_LIMIT:-2700}"
+
+# limited <command>...: the command, under the time limit of the tests when there is one. Exit 124
+# (or 137, when it had to be killed) means the limit was hit.
+limited() {
+  if [ "$limit" -gt 0 ] && command -v timeout > /dev/null; then
+    timeout -k 30 "$limit" "$@"
+  else
+    "$@"
+  fi
+}
 
 step_lock() {
   cargo metadata --locked --format-version 1 > /dev/null &&
@@ -52,7 +76,7 @@ step_clippy() {
 }
 
 step_test() {
-  cargo test --workspace --all-features --no-fail-fast
+  limited cargo test --workspace --all-features --no-fail-fast
 }
 
 step_doc() {
@@ -108,7 +132,7 @@ step_msrv() {
     return 0
   fi
   echo "msrv: testing with the toolchain $use ($have), for rust-version $want"
-  RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
+  limited env RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN="$use" cargo test --workspace --all-features --no-fail-fast
 }
 
 # counts <log>: the tests a log reports, summed over its test binaries, if it reports any.
@@ -130,6 +154,12 @@ run() {
     return
   fi
   echo "gate: $1: FAILED with exit $code, ${took}s$(counts "$log")"
+  case "$1:$code" in
+    test:124 | test:137 | msrv:124 | msrv:137)
+      echo "gate: $1: HIT ITS TIME LIMIT OF ${limit}s (GATE_TEST_LIMIT): a test hung; the last lines of its output:"
+      tail -n 6 "$log" | cut -c1-300
+      ;;
+  esac
   grep -E '^(error|warning)|^test .* FAILED$|panicked at|^Diff in ' "$log" | head -n 40
   # The test harness gives back what a failed test printed between `---- <name> stdout ----`
   # and the list that starts with `failures:`.
@@ -137,6 +167,12 @@ run() {
   echo "gate: $1: the end of $log:"
   tail -n 25 "$log"
   failed="$failed $1"
+}
+
+# tests <log>: the one line of totals the coordinator reads.
+tests() {
+  awk '/^test result:/ { p += $4; f += $6; i += $8; n += 1 }
+    END { if (n) printf "gate: tests: binaries %d passed %d failed %d ignored %d\n", n, p, f, i }' "$1"
 }
 
 [ "$#" -gt 0 ] || set -- ${GATE_STEPS:-$steps}
@@ -151,10 +187,17 @@ for step in "$@"; do
 done
 mkdir -p "$logs"
 failed=""
+report=""
 test_passed=no
+rm -f "$logs/test.counts"
 for step in "$@"; do
   run "$step"
+  report="$report gate: summary: $step exit $code
+"
+  [ "$step" = test ] && tests "$logs/test.log" > "$logs/test.counts"
 done
+[ -s "$logs/test.counts" ] && cat "$logs/test.counts"
+printf '%s' "$report" | sed 's/^ //'
 if [ -n "$failed" ]; then
   echo "gate: FAILED:$failed"
   exit 1
