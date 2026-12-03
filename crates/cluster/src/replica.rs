@@ -633,6 +633,11 @@ pub struct Replica {
     base_after: u64,
     // As primary.
     acks: Vec<u64>,
+    /// For each backup heard recovering in this view, the heartbeat round
+    /// after the one this replica had reached then: an acknowledgement that
+    /// carries an earlier round was sent before the backup started again,
+    /// and counts for nothing. 0 for one not heard recovering.
+    recovered: Vec<u64>,
     rounds: Vec<u64>,
     round: u64,
     reads: VecDeque<ReadWait>,
@@ -779,6 +784,7 @@ impl Replica {
             held: base,
             base_after: 0,
             acks: vec![0; n],
+            recovered: vec![0; n],
             rounds: vec![0; n],
             round: 0,
             reads: VecDeque::new(),
@@ -1839,6 +1845,7 @@ impl Replica {
             });
         }
         self.acks.fill(0);
+        self.recovered.fill(0);
         self.rounds.fill(0);
         self.round = 0;
         self.leases.fill(0);
@@ -2046,7 +2053,8 @@ impl Replica {
         }
         let j = from as usize;
         self.rounds[j] = self.rounds[j].max(round);
-        if head > self.acks[j] && self.log.hash_at(head) == Some(hash) {
+        if head > self.acks[j] && round >= self.recovered[j] && self.log.hash_at(head) == Some(hash)
+        {
             self.acks[j] = head;
         }
         // The backup promised after it saw `round`, so after the round was
@@ -2657,6 +2665,7 @@ impl Replica {
         self.install = None;
         self.status = Status::Normal;
         self.acks.fill(0);
+        self.recovered.fill(0);
         self.rounds.fill(0);
         self.leases.fill(0);
         self.heard.fill(now);
@@ -2701,10 +2710,13 @@ impl Replica {
             return;
         }
         // What the sender acknowledged before it started again may have
-        // gone with its disk: no batch is committed on it from now on. It
-        // counts again once the sender acknowledges anew.
+        // gone with its disk: no batch is committed on it from now on, nor
+        // on an acknowledgement of its earlier life that arrives late, which
+        // cannot carry a round sent after this. It counts again once the
+        // sender acknowledges anew, having seen such a round.
         if self.is_primary() {
             self.acks[from as usize] = 0;
+            self.recovered[from as usize] = self.round + 1;
         }
         let body = Body::RecoveryResponse {
             nonce,
