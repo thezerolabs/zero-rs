@@ -295,6 +295,73 @@ fn requests_that_name_no_tenant_are_held_as_a_tenant_is_once_the_edge_carries_te
 }
 
 #[test]
+fn a_tenant_whose_drops_wait_at_the_edge_keeps_no_other_tenant_out() {
+    let log = MemLog::new();
+    let runtime = start(&log);
+    let handle = runtime.handle();
+    let mut port = runtime.edge(|| {}).unwrap();
+    assert_eq!(port.share(), 28);
+
+    // A tenant subscribes to a key the commands do not write, each
+    // subscription seen made before the next is asked for.
+    let subscriptions = 20;
+    for request in 1..=subscriptions {
+        port.subscribe_for(1, request, "a", "bob", None).unwrap();
+        wait_for("the subscription", || match port.poll() {
+            Some(EdgeEvent::Outcome {
+                outcome: Outcome::Subscribed { .. },
+                ..
+            }) => true,
+            Some(_) => panic!("the subscription was answered with something else"),
+            None => false,
+        });
+    }
+
+    // While the partition takes nothing, the tenant fills what it may hold
+    // with commands, and its connection closes: its subscriptions are
+    // dropped.
+    log.hold(true);
+    fill_the_engine(&runtime, &mut port);
+    let (sent, _) = flood(&mut port, 2, "a");
+    for request in 1..=subscriptions {
+        port.drop_subscription(1, request, "bob");
+    }
+    let other = port.command(3, 1, of("b", "alice"), None, Command::Deposit(1));
+    port.flush();
+    log.hold(false);
+
+    assert!(
+        other.is_ok(),
+        "a tenant's drops kept another tenant out ({sent} commands sent, {} drops waiting at the edge): {:?}",
+        port.undropped(),
+        other.err()
+    );
+
+    // Every command is answered, and every drop goes in the end.
+    let mut accepted = 0;
+    wait_for("the answers and the drops", || {
+        while let Some(event) = port.poll() {
+            match event {
+                EdgeEvent::Outcome {
+                    outcome: Outcome::Accepted { .. },
+                    ..
+                } => accepted += 1,
+                EdgeEvent::Outcome {
+                    request, outcome, ..
+                } => panic!("request {request} of the edge was answered {outcome:?}"),
+                _ => panic!("the edge was answered with something other than an outcome"),
+            }
+        }
+        accepted == 4 + sent + 1 && port.undropped() == 0
+    });
+    wait_for("the subscriptions to end", || {
+        handle.stats_snapshot(0).unwrap().engine.subscriptions == 0
+    });
+    drop(port);
+    runtime.shutdown();
+}
+
+#[test]
 fn a_tenants_part_set_at_the_share_leaves_the_share_alone_to_bound_it() {
     let log = MemLog::new();
     let runtime = Runtime::builder(Ledger)
