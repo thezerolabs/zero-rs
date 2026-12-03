@@ -2481,6 +2481,61 @@ fn open_end_repaired(seed: u64) {
     rules_kept(&mut world);
 }
 
+/// The power of a group of three goes. One replica starts again with its
+/// last batch unreadable, header and all, above the commit point its
+/// superblock records: what a power cut leaves of a batch whose last write
+/// it tears in blocks of 4 KiB, and what damage at rest leaves too, for the
+/// start cannot tell the two apart. Another replica lost its disk and
+/// recovers from its peers. The third holds every batch whole, that one
+/// with them. The batch the first cannot read is whole on a replica of the
+/// group, so the group must settle with it, and with the log it had.
+#[test]
+fn a_cluster_replica_whose_last_batch_cannot_be_read_gets_it_from_the_peer_that_holds_it_while_another_recovers_a_lost_disk()
+ {
+    for seed in 150..153 {
+        let mut world = calm(seed, 3);
+        let p = world.primary().expect("a settled group has a primary");
+        commit_writes(&mut world, p, 20);
+        let before = settle(&mut world);
+        let unreadable = p;
+        let lost = (p + 1) % 3;
+        let whole = (p + 2) % 3;
+        let tail = *world
+            .batch_files(unreadable)
+            .last()
+            .expect("the group has committed batches");
+        for i in 0..3 {
+            world.crash(i);
+        }
+        assert!(world.corrupt_batch(unreadable, tail, 10, 0x01));
+        assert!(world.corrupt_batch(unreadable, tail, BATCH_AT + 10, 0x01));
+        world.lose_disk(lost);
+        for i in [unreadable, whole, lost] {
+            world.restart(i);
+        }
+        let r = world
+            .replica(unreadable)
+            .expect("the replica with the unreadable batch started");
+        assert!(
+            r.first_faulty() == Some(Lsn(tail)) && r.commit() < Lsn(tail),
+            "seed {seed}: replica {unreadable} started with its first faulty batch at {:?} and \
+             its commit point at {}, not with the batch at {tail} faulty above it",
+            r.first_faulty(),
+            r.commit()
+        );
+        match world.settle(SETTLE) {
+            Ok(after) => assert_eq!(after, before, "seed {seed}: the log after the power cut"),
+            Err(v) => panic!(
+                "seed {seed}: the batch at {tail}, unreadable on replica {unreadable}, is whole on \
+                 replica {whole}, and replica {lost} recovers a lost disk; the group did not \
+                 settle: {v}\n{}",
+                world.tail(40)
+            ),
+        }
+        rules_kept(&mut world);
+    }
+}
+
 #[test]
 fn a_backup_whose_log_ends_in_a_batch_that_lost_its_header_and_its_end_has_it_repaired_and_appends_go_on()
  {
