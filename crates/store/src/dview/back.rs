@@ -233,6 +233,11 @@ pub(crate) trait Back: Send {
 
     /// Every change up to this position, and every journal record up to
     /// this mark, is in the back, durably.
+    ///
+    /// It may move between any two calls, not only in [`Back::step`] or
+    /// [`Back::wait`]: a back may make a set durable by work of its own on
+    /// another thread. The front looks at it before it hands a set on, lets
+    /// go of the set it names, and never hands a set on while one is owed.
     fn position(&self) -> (Lsn, JournalMark);
 
     /// Takes a sorted set of changes that ends at `upto` and at journal
@@ -257,11 +262,17 @@ pub(crate) trait Back: Send {
     fn step(&mut self, budget: u64) -> Result<Owed, BackError>;
 
     /// Whether [`Back::install`] would take a set now: false while an
-    /// install is owed or while the back is at a bound of its own.
+    /// install is owed or while the back is at a bound of its own. Like
+    /// [`Back::position`], it may change between any two calls. The front
+    /// hands a set on only when this is true and no set is owed, which it
+    /// knows by `position`, not by this.
     fn ready(&self) -> bool;
 
     /// Does owed work, waiting where it must, until [`Back::ready`] is
-    /// true. The front calls it only at its own hard bound.
+    /// true and [`Back::position`] names the set that was owed. The front
+    /// calls it only at its own hard bound. It may report no room on the
+    /// disk only when it has left the back able to be asked again, and it
+    /// may have made the owed set durable before it did.
     fn wait(&mut self) -> Result<(), BackError>;
 
     /// The back as it is now, for readers. Later steps do not change what

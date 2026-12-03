@@ -334,7 +334,7 @@ impl DiskViewStore {
         };
         // A journal left longer than its bound is not left so: the table
         // it filled is handed on before the first commit.
-        if front.full() && front.back.ready() {
+        if front.may_hand_on() {
             match front.hand_on() {
                 Ok(()) => {}
                 Err(BackError::Store(e)) => return Err(e),
@@ -555,9 +555,19 @@ impl Front {
             || self.behind().saturating_add(record) >= self.config.journal_bound()
     }
 
+    /// Whether the table that takes commits is to be handed on now: it is
+    /// full, no table is owed, and the store behind is ready.
+    fn may_hand_on(&self) -> bool {
+        self.owed.is_none() && self.full() && self.back.ready()
+    }
+
     /// Freezes the table that takes commits and hands it to the store
     /// behind, which is ready for it. A new table takes the commits.
     fn hand_on(&mut self) -> Result<(), BackError> {
+        debug_assert!(
+            self.owed.is_none(),
+            "a table is handed on while the one before it is owed"
+        );
         let seq = self.journal.last();
         let (table, upto) = {
             let mut state = self.shared.write();
@@ -603,8 +613,14 @@ impl Front {
     /// What a commit does once it is durable and applied: hands the table
     /// on if it is full, has the store behind do its share of work, and
     /// looks after the journal.
+    ///
+    /// The store behind may have made the table it owes durable since the
+    /// last look, in a wait or by work of its own between two calls: that
+    /// table is let go of first. A table is never handed on while the one
+    /// before it is owed, whatever the store behind says of itself.
     fn maintain(&mut self) -> Result<(), BackError> {
-        if self.full() && self.back.ready() {
+        self.settle()?;
+        if self.may_hand_on() {
             self.hand_on()?;
         }
         let owed = self.back.step(self.config.step_cap_bytes)?;
@@ -659,20 +675,40 @@ impl Front {
             return Ok(());
         }
 
+        // A table the store behind has made durable since the last look
+        // is let go of before anything else.
+        if let Err(e) = self.settle() {
+            self.failed = true;
+            return Err(e);
+        }
         // The one place a commit waits for more than its own sync: the
         // table this batch would fill cannot be handed on while the one
         // before it is owed, and a second table is never frozen.
-        if !self.back.ready() && self.would_fill(growth(batch), self.journal.record_bytes(size)) {
+        let blocked = self.owed.is_some() || !self.back.ready();
+        if blocked && self.would_fill(growth(batch), self.journal.record_bytes(size)) {
             let began = Instant::now();
             let waited = self.back.wait();
             let nanos = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.waits += 1;
             self.wait_nanos = self.wait_nanos.saturating_add(nanos);
             let settled = match waited {
-                Ok(()) => self.settle(),
+                Ok(()) => self.settle().and_then(|()| match self.owed {
+                    // The wait said the table it owed is durable, and the
+                    // store behind does not name it: a second table would
+                    // be one more than the bound.
+                    Some(seq) => Err(StoreError::Invalid(format!(
+                        "the store behind returned from its wait and does not hold record {seq} \
+                         of the journal, which it owes"
+                    ))),
+                    None => Ok(()),
+                }),
                 // No room on the disk: nothing was written, and the store
-                // goes on.
-                Err(BackError::Store(e)) if no_room(&e) => return Err(e),
+                // goes on. The wait may have made the table it owed durable
+                // before it found no room; if so, it is let go of here.
+                Err(BackError::Store(e)) if no_room(&e) => match self.settle() {
+                    Ok(()) => return Err(e),
+                    Err(settle_error) => Err(settle_error),
+                },
                 Err(BackError::Store(e)) => Err(e),
                 // Recorded before it is told. Nothing was written, and
                 // every call from now on is refused by its name.
