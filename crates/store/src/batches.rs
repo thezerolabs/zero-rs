@@ -1059,6 +1059,75 @@ mod tests {
         assert!(found.batches.iter().all(|b| b.intact));
     }
 
+    /// Whether the names the log's directory shows differ from those a
+    /// crash of the machine now would leave.
+    fn in_doubt(disk: &SimDisk) -> bool {
+        let mut shown = disk.dir(LOG).list().unwrap();
+        let mut kept = disk.durable_names(LOG);
+        shown.sort_unstable();
+        kept.sort_unstable();
+        shown != kept
+    }
+
+    #[test]
+    fn a_batch_whose_removal_a_failed_directory_sync_left_in_doubt_never_comes_back_once_a_start_passed()
+     {
+        let mut doubted = 0;
+        for seed in 0..32 {
+            let disk = formatted(700 + seed);
+            let (mut store, _, _) = boot(&disk);
+            append(&mut store, 6, b"removed");
+            // The removal takes 5 first, and the sync of the directory
+            // after it fails: the store stops.
+            disk.fail_next_dir_syncs_in(LOG, 1);
+            assert_eq!(
+                store.run(DiskOp::Remove { first: 4, last: 5 }),
+                DiskDone::Failed
+            );
+            drop(store);
+            doubted += u32::from(in_doubt(&disk));
+            // The process starts again on the machine's cache, and the
+            // replica acts on what its start shows; then the machine
+            // crashes.
+            disk.crash_process();
+            let (store, found, _) = boot(&disk);
+            let shown = firsts(&found);
+            drop(store);
+            disk.crash();
+            let (_, found, _) = boot(&disk);
+            let again = firsts(&found);
+            assert!(
+                again.iter().all(|first| shown.contains(first)),
+                "seed {seed}: a start found {shown:?}, and the next {again:?}"
+            );
+            assert!(found.batches.iter().all(|b| b.intact), "seed {seed}");
+        }
+        assert!(doubted > 0, "no failed sync left a removal in doubt");
+    }
+
+    #[test]
+    fn a_start_takes_out_an_empty_file_of_a_batch_wherever_it_lies() {
+        let disk = formatted(41);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 5, b"kept");
+        drop(store);
+        // What a removal that emptied 3 and 5 leaves where a crash brought
+        // their names back.
+        for first in [3, 5] {
+            let mut file = disk.dir(LOG).open(&batch_file(first)).unwrap();
+            file.set_len(0).unwrap();
+            file.sync().unwrap();
+        }
+        let (store, found, stats) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 4]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.dropped, 2);
+        drop(store);
+        disk.crash();
+        let (_, found, _) = boot(&disk);
+        assert_eq!(firsts(&found), [1, 2, 4], "the names are gone for good");
+    }
+
     #[test]
     fn what_a_store_ran_whole_survives_a_crash_and_reads_back() {
         let disk = formatted(1);
