@@ -1735,6 +1735,151 @@ mod tests {
         assert_eq!(stats.uncopied, 1);
     }
 
+    /// A directory of the simulated disk on a volume whose quota is used
+    /// up where the disk is full: its calls fail as a full quota fails
+    /// them, not as a full disk does.
+    struct Quota(Arc<dyn Dir>);
+
+    /// A file of a [`Quota`].
+    struct QuotaFile(Box<dyn File>);
+
+    fn over_quota(e: io::Error) -> io::Error {
+        if e.kind() == io::ErrorKind::StorageFull {
+            io::Error::new(io::ErrorKind::QuotaExceeded, "simulated full quota")
+        } else {
+            e
+        }
+    }
+
+    impl Dir for Quota {
+        fn list(&self) -> io::Result<Vec<String>> {
+            self.0.list()
+        }
+
+        fn exists(&self, name: &str) -> io::Result<bool> {
+            self.0.exists(name)
+        }
+
+        fn open(&self, name: &str) -> io::Result<Box<dyn File>> {
+            let file = self.0.open(name).map_err(over_quota)?;
+            Ok(Box::new(QuotaFile(file)))
+        }
+
+        fn create(&self, name: &str) -> io::Result<Box<dyn File>> {
+            let file = self.0.create(name).map_err(over_quota)?;
+            Ok(Box::new(QuotaFile(file)))
+        }
+
+        fn remove(&self, name: &str) -> io::Result<()> {
+            self.0.remove(name).map_err(over_quota)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            self.0.rename(from, to).map_err(over_quota)
+        }
+
+        fn sync(&self) -> io::Result<()> {
+            self.0.sync().map_err(over_quota)
+        }
+
+        fn subdir(&self, name: &str) -> io::Result<Arc<dyn Dir>> {
+            self.0.subdir(name)
+        }
+
+        fn begin_prepare(&self, name: &str, len: u64) -> Box<dyn zr_io::Pending> {
+            self.0.begin_prepare(name, len)
+        }
+    }
+
+    impl File for QuotaFile {
+        fn len(&self) -> io::Result<u64> {
+            self.0.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read_at(offset, buf)
+        }
+
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+            self.0.write_at(offset, data).map_err(over_quota)
+        }
+
+        fn sync(&mut self) -> io::Result<()> {
+            self.0.sync().map_err(over_quota)
+        }
+
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
+            self.0.set_len(len).map_err(over_quota)
+        }
+
+        fn begin_write_sync(&mut self, offset: u64, buf: IoBuf) -> io::Result<()> {
+            self.0.begin_write_sync(offset, buf).map_err(over_quota)
+        }
+
+        fn poll_write_sync(&mut self) -> Option<(IoBuf, io::Result<()>)> {
+            self.0.poll_write_sync()
+        }
+    }
+
+    #[test]
+    fn a_start_on_a_volume_whose_quota_is_used_up_reports_every_batch() {
+        let disk = formatted(1340);
+        let (mut store, _, _) = boot(&disk);
+        append(&mut store, 3, &[3u8; 2000]);
+        drop(store);
+        // A first start has no spare: the copy needs room the quota does
+        // not give.
+        disk.set_room(Some(0));
+        let log = Arc::new(Quota(disk.dir(LOG)));
+        let (_, found, stats) = BatchStore::boot(log, disk.dir(META))
+            .unwrap_or_else(|e| panic!("a start on a full quota failed: {e}"));
+        assert_eq!(firsts(&found), [1, 2, 3]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.dropped, 0);
+        assert_eq!(stats.uncopied, 1);
+    }
+
+    #[test]
+    fn a_start_on_a_volume_whose_quota_is_used_up_makes_the_spare_as_long_as_the_quota_lets_it() {
+        let disk = formatted(1341);
+        let (mut store, _, _) = boot(&disk);
+        let frames = append(&mut store, 3, &[3u8; 500]);
+        drop(store);
+        // The spare is made as long as the files of these batches.
+        drop(boot(&disk));
+        // A longer batch, and after it one as long as the first three.
+        let (mut store, _, _) = boot(&disk);
+        let parent = check_batch(&frames[2]).unwrap().hash();
+        let (four, hash) = frame(4, parent, &[4u8; 5000]);
+        let op = DiskOp::Append {
+            first: 4,
+            frame: four,
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        let (five, _) = frame(5, hash, &[5u8; 500]);
+        let op = DiskOp::Append {
+            first: 5,
+            frame: five,
+        };
+        assert_eq!(store.run(op), DiskDone::Done);
+        drop(store);
+        let longest = disk.read_file(LOG, &batch_file(4)).unwrap().len();
+        // The last batch's copy fits in the spare; the spare made again
+        // after it, as long as the longest batch, does not fit.
+        disk.set_room(Some(0));
+        let log = Arc::new(Quota(disk.dir(LOG)));
+        let (_, found, stats) = BatchStore::boot(log, disk.dir(META))
+            .unwrap_or_else(|e| panic!("a start on a full quota failed: {e}"));
+        assert_eq!(firsts(&found), [1, 2, 3, 4, 5]);
+        assert!(found.batches.iter().all(|b| b.intact));
+        assert_eq!(stats.uncopied, 0);
+        let spare = disk.read_file(LOG, SPARE).map_or(0, |bytes| bytes.len());
+        assert!(
+            spare < longest,
+            "the spare is {spare} bytes, as long as the longest batch's file"
+        );
+    }
+
     #[test]
     fn a_failed_write_stops_the_store_and_what_follows_fails() {
         let disk = formatted(4);
