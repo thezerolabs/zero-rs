@@ -69,15 +69,17 @@
 //! share), so that one tenant on a port cannot keep the port's other tenants
 //! out of the partition: past it the tenant's request is refused as
 //! overloaded, and the port's other requests still enter up to its share.
-//! The tenant is the one the gateway's checks gave the request. The port
-//! keeps a second mark, with its tenant, for each request it counts under a
-//! tenant, counts those marks of each tenant in each partition, and takes
-//! them off that count as it lets the marks go, so a tenant's count, like
-//! the port's, may be too high for a while and is never too low, and the
-//! port reads what the partition has taken only once one of them has
-//! reached its bound. Nothing is kept by request for it, and a request that
-//! names no tenant keeps only its own mark, as it did before tenants were
-//! counted.
+//! The tenant is the one the gateway's checks gave the request. In each
+//! partition a tenant counted there has a slot of its own, taken when its
+//! first request is counted, which is the only time its name is copied, and
+//! given up when it has no request left in the queue. Each mark keeps the
+//! slot of the tenant it is counted under, requests that name none under a
+//! slot of their own, and gives the place back by that slot as the port lets
+//! the mark go, so a tenant's count, like the port's, may be too high for a
+//! while and is never too low, and the port reads what the partition has
+//! taken only once one of them has reached its bound. The tenant a request
+//! names is found in its partition by comparing it with the one found last,
+//! and only when they differ by a hash. Nothing is kept by request for it.
 //!
 //! With [`RuntimeConfig::tenant_in_flight`] the port also counts the
 //! requests of each tenant that wait for their answers, blob jobs included,
@@ -476,15 +478,11 @@ impl<A: App> EdgePort<A> {
         self.shared.next_edge.load(Ordering::Relaxed)
     }
 
-    /// The tenant to count a request under: `tenant` while tenants are
-    /// counted, in the queue or while their requests wait, and otherwise
-    /// none.
-    fn counted(&self, tenant: &SmallBytes) -> SmallBytes {
-        if self.places.counts_tenants() {
-            tenant.clone()
-        } else {
-            SmallBytes::new()
-        }
+    /// The tenant to count a request of `tenant` under while it waits for
+    /// its answer: none unless tenants are counted so
+    /// ([`RuntimeConfig::tenant_in_flight`](crate::RuntimeConfig::tenant_in_flight)).
+    fn waiting(&self, tenant: &SmallBytes) -> Option<SmallBytes> {
+        (self.places.tenant_limit.is_some() && !tenant.is_empty()).then(|| tenant.clone())
     }
 
     /// Whether a partition has stopped.
@@ -509,48 +507,57 @@ impl<A: App> EdgePort<A> {
         }
     }
 
-    /// Queues `request`, sent under `id`, the connection and its request id,
-    /// for `partition`, and counts it under `tenant` (see
-    /// [`EdgePort::counted`]). It is refused if the tenant has its most
-    /// waiting, if drops or unsubscribes wait at the port for the partition
-    /// and cannot all go first, if it would take the tenant past its part of
-    /// the port's share of the partition's queue, or the port past that
-    /// share.
-    fn send(
-        &mut self,
-        id: (u64, u64),
-        partition: PartitionId,
-        tenant: SmallBytes,
-        request: Request<A>,
-    ) -> Result<(), Refusal> {
+    /// Whether a request of `tenant` for `partition` may be sent, and if so
+    /// the slot to count it under in the partition's queue. It is refused if
+    /// the tenant has its most waiting, if drops or unsubscribes wait at the
+    /// port for the partition and cannot all go first, if it would take the
+    /// tenant past its part of the port's share of the partition's queue, or
+    /// the port past that share.
+    fn admit(&mut self, partition: PartitionId, tenant: &SmallBytes) -> Result<u32, Refusal> {
         let retry = self.shared.cfg.engine.retry_after_ms;
         if let Err(blocked) = self.send_held(partition) {
-            self.places.admit_tenant(&tenant, retry)?;
+            self.places.admit_tenant(tenant, retry)?;
             return Err(self.refuse_blocked(partition, blocked));
         }
         let ports = self.ports();
         let part = &self.shared.parts[partition as usize];
         self.places
-            .admit(partition, &tenant, ports, retry, || part.tx.taken())?;
+            .admit(partition, tenant, ports, retry, || part.tx.taken())
+    }
+
+    /// Queues `request`, sent under `id`, the connection and its request id,
+    /// for `partition`, once [`EdgePort::admit`] has given it `slot`, and
+    /// counts it under `waiting` until its answer (see
+    /// [`EdgePort::waiting`]).
+    fn send(
+        &mut self,
+        id: (u64, u64),
+        partition: PartitionId,
+        slot: u32,
+        waiting: Option<SmallBytes>,
+        request: Request<A>,
+    ) -> Result<(), Refusal> {
         match self.shared.enqueue(partition, request) {
             Ok(()) => {
                 self.outstanding += 1;
-                if self.places.tenant_limit.is_some() {
-                    self.places.sent(id, false, tenant.clone());
+                if let Some(tenant) = waiting {
+                    self.places.sent(id, false, tenant);
                 }
-                self.queued(partition, tenant);
+                self.queued(partition, slot);
                 Ok(())
             }
-            Err((_, refusal)) => Err(refusal),
+            Err((_, refusal)) => {
+                self.places.unused(partition, slot);
+                Err(refusal)
+            }
         }
     }
 
-    /// Counts a request of `tenant` (none if empty) just put in
-    /// `partition`'s queue, until the partition takes it, and notes the
-    /// partition to be woken.
-    fn queued(&mut self, partition: PartitionId, tenant: SmallBytes) {
+    /// Counts a request just put in `partition`'s queue under `slot` until
+    /// the partition takes it, and notes the partition to be woken.
+    fn queued(&mut self, partition: PartitionId, slot: u32) {
         let mark = self.shared.parts[partition as usize].tx.pushed();
-        self.places.queued_for(partition, mark, tenant);
+        self.places.queued_in(partition, mark, slot);
         self.touch(partition);
     }
 
@@ -605,7 +612,8 @@ impl<A: App> EdgePort<A> {
             tenant,
         } = from;
         let partition = self.shared.partition_of(&key);
-        let counted = self.counted(&tenant);
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
         let message = Request::Command {
             to,
             key,
@@ -614,7 +622,7 @@ impl<A: App> EdgePort<A> {
             idem,
             command,
         };
-        self.send((conn, request), partition, counted, message)
+        self.send((conn, request), partition, slot, waiting, message)
     }
 
     /// Offers a query. With `after`, it is refused unless the partition has
@@ -639,7 +647,8 @@ impl<A: App> EdgePort<A> {
             tenant,
         } = from;
         let partition = self.shared.partition_of(&key);
-        let counted = self.counted(&tenant);
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
         let message = Request::Query {
             to,
             key,
@@ -648,7 +657,7 @@ impl<A: App> EdgePort<A> {
             after,
             query,
         };
-        self.send((conn, request), partition, counted, message)
+        self.send((conn, request), partition, slot, waiting, message)
     }
 
     /// Passes `payload` on to the subscribers of `key`, as
@@ -680,9 +689,11 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        let counted = self.counted(&tenant.into());
+        let tenant = tenant.into();
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
         let message = Request::Signal { to, key, payload };
-        self.send((conn, request), partition, counted, message)
+        self.send((conn, request), partition, slot, waiting, message)
     }
 
     /// Subscribes the request to `key`. Items and notices for it come back
@@ -729,9 +740,11 @@ impl<A: App> EdgePort<A> {
         let to = self.token(conn, request);
         let key = key.into();
         let partition = self.shared.partition_of(&key);
-        let counted = self.counted(&tenant.into());
+        let tenant = tenant.into();
+        let slot = self.admit(partition, &tenant)?;
+        let waiting = self.waiting(&tenant);
         let message = Request::Subscribe { to, key, after };
-        self.send((conn, request), partition, counted, message)
+        self.send((conn, request), partition, slot, waiting, message)
     }
 
     /// Ends the subscription that was made with this connection, request and
@@ -799,7 +812,7 @@ impl<A: App> EdgePort<A> {
             if self.places.has_room(partition, ports, || part.tx.taken()) {
                 match self.shared.enqueue(partition, request) {
                     Ok(()) => {
-                        self.queued(partition, SmallBytes::new());
+                        self.queued(partition, NO_TENANT);
                         return Ok(true);
                     }
                     Err((request, refusal)) => {
@@ -844,7 +857,7 @@ impl<A: App> EdgePort<A> {
             match self.shared.enqueue(partition, request) {
                 Ok(()) => {
                     self.held_count -= 1;
-                    self.queued(partition, SmallBytes::new());
+                    self.queued(partition, NO_TENANT);
                 }
                 Err((request, refusal)) => {
                     if !self.shared.parts[at].tx.is_closed() {
@@ -1106,13 +1119,58 @@ enum Waiting {
     },
 }
 
-/// One of a port's requests counted under a tenant that may still be in a
-/// partition's queue.
+/// One of a port's requests that may still be in a partition's queue.
 struct TenantMark {
-    /// The request's mark, as the port keeps it for the share.
+    /// How many requests the queue had been given just after this one went
+    /// in: it is out of the queue once the partition has taken as many.
     at: usize,
-    /// The tenant it is counted under.
+    /// The slot of the tenant it is counted under in that partition
+    /// ([`Slots`]): [`NO_TENANT`] for one counted under none.
+    slot: u32,
+}
+
+/// The slot of the requests counted under no tenant, in every partition.
+/// It is never given up.
+const NO_TENANT: u32 = 0;
+
+/// No slot: what [`Slots::last`] holds when it knows none.
+const NO_SLOT: u32 = u32::MAX;
+
+/// One tenant as a port counts its requests in one partition's queue.
+struct Counted {
+    /// The tenant, kept from when it took the slot until it gives it up.
     tenant: SmallBytes,
+    /// How many of the port's marks in the queue are this tenant's.
+    in_queue: usize,
+}
+
+/// The tenants a port counts in one partition's queue, each in a slot of
+/// its own, so that a mark keeps the slot's number and not the tenant, and
+/// gives its place back by that number. A tenant takes a slot when its first
+/// request is counted, which is the only time its name is copied, and gives
+/// it up when it has no mark left in the queue.
+struct Slots {
+    /// The slots, the first of them [`NO_TENANT`]'s.
+    counted: Vec<Counted>,
+    /// The slots given up, to be given again.
+    free: Vec<u32>,
+    /// The slot last found for a tenant, or [`NO_SLOT`]: the next request
+    /// is most often the same tenant's, and is found by comparing its name
+    /// with the slot's, with no hash.
+    last: u32,
+}
+
+impl Slots {
+    fn new() -> Slots {
+        Slots {
+            counted: vec![Counted {
+                tenant: SmallBytes::new(),
+                in_queue: 0,
+            }],
+            free: Vec::new(),
+            last: NO_SLOT,
+        }
+    }
 }
 
 /// What a port counts of its requests (see the module's documentation).
@@ -1128,20 +1186,17 @@ struct Places {
     share: usize,
     share_ports: u32,
     /// For each partition, a mark for each of this port's requests that may
-    /// still be in its queue, oldest first: how many requests the queue had
-    /// been given just after this one went in. The request is out of the
-    /// queue once the partition has taken as many.
-    in_queue: Box<[VecDeque<usize>]>,
+    /// still be in its queue, oldest first, with the slot of the tenant it
+    /// is counted under.
+    in_queue: Box<[VecDeque<TenantMark>]>,
     /// A tenant's part of the share set in the configuration, if one is.
     tenant_share: Option<usize>,
-    /// For each partition, the mark and the tenant of each request in
-    /// `in_queue` that is counted under a tenant, oldest first. Kept apart,
-    /// so that a request that names no tenant keeps only its mark.
-    tenant_marks: Box<[VecDeque<TenantMark>]>,
-    /// For each partition, how many of the marks in `tenant_marks` each
-    /// tenant has. A tenant is taken off when it has none, so there are
+    /// For each partition, the tenants counted in its queue, by slot.
+    slots: Box<[Slots]>,
+    /// For each partition, the slot of each tenant counted in its queue. A
+    /// tenant is taken off when it has no mark left there, so there are
     /// never more tenants than marks.
-    in_queue_by_tenant: Box<[HashMap<SmallBytes, usize>]>,
+    in_queue_by_tenant: Box<[HashMap<SmallBytes, u32>]>,
     /// The most requests of one tenant that may wait for their answers, if
     /// tenants are counted.
     tenant_limit: Option<usize>,
@@ -1177,7 +1232,7 @@ impl Places {
             share_ports: 1,
             in_queue: (0..partitions).map(|_| VecDeque::new()).collect(),
             tenant_share: None,
-            tenant_marks: (0..partitions).map(|_| VecDeque::new()).collect(),
+            slots: (0..partitions).map(|_| Slots::new()).collect(),
             in_queue_by_tenant: (0..partitions).map(|_| HashMap::new()).collect(),
             tenant_limit,
             tenants: HashMap::new(),
@@ -1232,10 +1287,74 @@ impl Places {
 
     /// How many of the marks in `partition`'s queue are `tenant`'s.
     fn in_queue_of(&self, partition: PartitionId, tenant: &SmallBytes) -> usize {
-        self.in_queue_by_tenant[partition as usize]
-            .get(tenant.as_slice())
-            .copied()
-            .unwrap_or(0)
+        match self.in_queue_by_tenant[partition as usize].get(tenant.as_slice()) {
+            Some(&slot) => self.slots[partition as usize].counted[slot as usize].in_queue,
+            None => 0,
+        }
+    }
+
+    /// The slot of `tenant` in `partition`, if it has one: the one last
+    /// found if the names match, with no hash, and otherwise the one the
+    /// map holds, which is then the one last found.
+    fn slot_of(&mut self, partition: PartitionId, tenant: &SmallBytes) -> Option<u32> {
+        let slots = &mut self.slots[partition as usize];
+        if slots.last != NO_SLOT && slots.counted[slots.last as usize].tenant == *tenant {
+            return Some(slots.last);
+        }
+        let slot = *self.in_queue_by_tenant[partition as usize].get(tenant.as_slice())?;
+        slots.last = slot;
+        Some(slot)
+    }
+
+    /// The slot to count a request of `tenant` for `partition` under:
+    /// [`NO_TENANT`] if it names none or tenants are not counted in the
+    /// queue under `part`, and otherwise the tenant's, which it takes if it
+    /// has none yet.
+    fn slot_for(
+        &mut self,
+        partition: PartitionId,
+        tenant: &SmallBytes,
+        part: Option<usize>,
+    ) -> u32 {
+        if tenant.is_empty() || part.is_none() {
+            return NO_TENANT;
+        }
+        if let Some(slot) = self.slot_of(partition, tenant) {
+            return slot;
+        }
+        let slots = &mut self.slots[partition as usize];
+        let counted = Counted {
+            tenant: tenant.clone(),
+            in_queue: 0,
+        };
+        let slot = match slots.free.pop() {
+            Some(slot) => {
+                slots.counted[slot as usize] = counted;
+                slot
+            }
+            None => {
+                slots.counted.push(counted);
+                (slots.counted.len() - 1) as u32
+            }
+        };
+        slots.last = slot;
+        self.in_queue_by_tenant[partition as usize].insert(tenant.clone(), slot);
+        slot
+    }
+
+    /// Gives up `slot` of `partition` if it has no mark left in the queue,
+    /// as a slot that was taken for a request that did not go in has not.
+    fn unused(&mut self, partition: PartitionId, slot: u32) {
+        let slots = &mut self.slots[partition as usize];
+        if slot == NO_TENANT || slots.counted[slot as usize].in_queue > 0 {
+            return;
+        }
+        let tenant = std::mem::take(&mut slots.counted[slot as usize].tenant);
+        self.in_queue_by_tenant[partition as usize].remove(tenant.as_slice());
+        slots.free.push(slot);
+        if slots.last == slot {
+            slots.last = NO_SLOT;
+        }
     }
 
     /// Whether a request counted under `tenant` may be sent; refused as
@@ -1263,7 +1382,9 @@ impl Places {
     /// sent: refused as overloaded if the tenant has its most waiting, if
     /// the tenant has its whole part of the port's share of the partition's
     /// queue in use, or if the port has the whole share in use (see
-    /// [`Places::has_room`]).
+    /// [`Places::has_room`]). If it may, gives the slot to count it under
+    /// once it is queued, taken for the tenant if it had none: see
+    /// [`Places::unused`] for one that is not queued after all.
     fn admit(
         &mut self,
         partition: PartitionId,
@@ -1271,7 +1392,7 @@ impl Places {
         ports: u32,
         retry_after_ms: u32,
         taken: impl FnOnce() -> usize,
-    ) -> Result<(), Refusal> {
+    ) -> Result<u32, Refusal> {
         self.admit_tenant(tenant, retry_after_ms)?;
         let share = self.share(ports);
         let part = if tenant.is_empty() {
@@ -1279,22 +1400,31 @@ impl Places {
         } else {
             self.part(share)
         };
-        let at_part = |places: &Places| {
-            part.is_some_and(|part| places.in_queue_of(partition, tenant) >= part)
-        };
-        let at_share = |places: &Places| places.in_queue[partition as usize].len() >= share;
-        if at_part(self) || at_share(self) {
-            // The counts may be too high: let go of the marks the partition
-            // has passed, and look again.
-            self.let_go(partition, taken());
-            if at_part(self) {
-                return Err(self.refuse_part(retry_after_ms));
-            }
-            if at_share(self) {
-                return Err(self.refuse_share(retry_after_ms));
+        // A tenant's marks are some of the port's, so below its part and
+        // below the share no request can be refused, and its slot is not
+        // looked at.
+        let total = self.in_queue[partition as usize].len();
+        if total >= part.map_or(share, |part| part.min(share)) {
+            let at_part = |places: &mut Places| match part {
+                Some(part) => places.slot_of(partition, tenant).is_some_and(|slot| {
+                    places.slots[partition as usize].counted[slot as usize].in_queue >= part
+                }),
+                None => false,
+            };
+            let at_share = |places: &Places| places.in_queue[partition as usize].len() >= share;
+            if at_part(self) || at_share(self) {
+                // The counts may be too high: let go of the marks the
+                // partition has passed, and look again.
+                self.let_go(partition, taken());
+                if at_part(self) {
+                    return Err(self.refuse_part(retry_after_ms));
+                }
+                if at_share(self) {
+                    return Err(self.refuse_share(retry_after_ms));
+                }
             }
         }
-        Ok(())
+        Ok(self.slot_for(partition, tenant, part))
     }
 
     /// Whether the port has fewer than its share of requests in
@@ -1318,20 +1448,19 @@ impl Places {
 
     /// Lets go of the marks of requests that are out of `partition`'s queue
     /// once the partition has taken `taken` requests from it, and takes
-    /// them off their tenants' counts.
+    /// them off their tenants' counts by slot; a tenant left with none gives
+    /// its slot up.
     fn let_go(&mut self, partition: PartitionId, taken: usize) {
-        let marks = &mut self.in_queue[partition as usize];
-        while marks.front().is_some_and(|&mark| out_of_queue(mark, taken)) {
-            marks.pop_front();
-        }
-        let tagged = &mut self.tenant_marks[partition as usize];
-        let tenants = &mut self.in_queue_by_tenant[partition as usize];
-        while tagged
-            .front()
-            .is_some_and(|mark| out_of_queue(mark.at, taken))
-        {
-            if let Some(TenantMark { tenant, .. }) = tagged.pop_front() {
-                give_back(tenants, &tenant);
+        let at = partition as usize;
+        while let Some(&TenantMark { at: mark, slot }) = self.in_queue[at].front() {
+            if !out_of_queue(mark, taken) {
+                break;
+            }
+            self.in_queue[at].pop_front();
+            let counted = &mut self.slots[at].counted[slot as usize];
+            counted.in_queue -= 1;
+            if counted.in_queue == 0 {
+                self.unused(partition, slot);
             }
         }
     }
@@ -1358,32 +1487,32 @@ impl Places {
     /// which had then been given `mark` requests.
     #[cfg(test)]
     fn queued(&mut self, partition: PartitionId, mark: usize) {
-        self.queued_for(partition, mark, SmallBytes::new());
+        self.queued_in(partition, mark, NO_TENANT);
     }
 
     /// Notes a request of `tenant` just put in `partition`'s queue, which
     /// had then been given `mark` requests, and counts it under the tenant
     /// while a tenant's part is less than the share.
+    #[cfg(test)]
     fn queued_for(&mut self, partition: PartitionId, mark: usize, tenant: SmallBytes) {
-        self.in_queue[partition as usize].push_back(mark);
-        if tenant.is_empty() || self.part(self.last_share()).is_none() {
-            return;
-        }
-        let counts = &mut self.in_queue_by_tenant[partition as usize];
-        match counts.get_mut(tenant.as_slice()) {
-            Some(count) => *count += 1,
-            None => {
-                counts.insert(tenant.clone(), 1);
-            }
-        }
-        self.tenant_marks[partition as usize].push_back(TenantMark { at: mark, tenant });
+        let part = self.part(self.last_share());
+        let slot = self.slot_for(partition, &tenant, part);
+        self.queued_in(partition, mark, slot);
+    }
+
+    /// Notes a request just put in `partition`'s queue, which had then been
+    /// given `mark` requests, counted under `slot`, as
+    /// [`Places::admit`] gave it.
+    fn queued_in(&mut self, partition: PartitionId, mark: usize, slot: u32) {
+        self.in_queue[partition as usize].push_back(TenantMark { at: mark, slot });
+        self.slots[partition as usize].counted[slot as usize].in_queue += 1;
     }
 
     /// How many of the port's requests may still be in `partition`'s queue
     /// once the partition has taken `taken` requests from it.
     fn in_queue(&self, partition: PartitionId, taken: usize) -> usize {
         let marks = &self.in_queue[partition as usize];
-        marks.len() - marks.partition_point(|&mark| out_of_queue(mark, taken))
+        marks.len() - marks.partition_point(|mark| out_of_queue(mark.at, taken))
     }
 
     /// Counts, under its tenant, a request sent under `id` that waits for
@@ -2255,6 +2384,11 @@ mod tests {
             (default.part(28), default.part(3), default.part(1)),
             (Some(14), Some(1), None)
         );
+    }
+
+    #[test]
+    fn a_mark_keeps_its_tenants_slot_in_sixteen_bytes_whatever_the_tenant() {
+        assert_eq!(std::mem::size_of::<TenantMark>(), 16);
     }
 
     #[test]
