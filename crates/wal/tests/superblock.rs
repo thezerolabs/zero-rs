@@ -542,6 +542,31 @@ fn the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
     assert_eq!(open(&disk).unwrap().state(), &state(3));
 }
 
+#[test]
+fn the_name_of_the_copy_an_open_takes_is_durable_before_the_other_is_written_over() {
+    let disk = sim(9);
+    let mut sb = open(&disk).unwrap();
+    // The first write makes the twin, and the sync of its first half fails:
+    // the write stops before the directory is synced.
+    disk.fail_next_syncs(1);
+    assert!(sb.write(&state(2)).is_err());
+    drop(sb);
+    assert!(
+        !disk.durable_names(DIR).iter().any(|n| n == TWIN),
+        "the twin is in its directory for good before any open"
+    );
+    // The process starts again and the machine did not stop: the twin, at
+    // generation 1, reads back from the cache, and the open writes the first
+    // file over. A crash that then forgot the twin and tore the first file
+    // would leave no whole copy.
+    let sb = open(&disk).unwrap();
+    assert_eq!(held(&sb), (2, state(2)));
+    assert!(
+        disk.durable_names(DIR).iter().any(|n| n == TWIN),
+        "the open wrote over the first file while the twin it took could still be forgotten"
+    );
+}
+
 /// What one seed of the soak saw happen.
 #[derive(Default)]
 struct Soaked {
@@ -894,6 +919,36 @@ fn a_byte_set_in_the_area_that_must_be_understood_stops_the_open_and_nothing_is_
             set_whole(&disk, copy, at, 0x01);
             refused(&disk, &format!("byte {at} of {}", name(copy)));
         }
+    }
+}
+
+#[test]
+fn the_time_of_the_incarnation_lies_at_88_to_96_and_set_stops_the_open_naming_it() {
+    // A copy written holds it at zero.
+    let disk = written(31, &state(2));
+    for copy in 0..2 {
+        assert_eq!(u64_at(&bytes(&disk, copy), 88), 0, "{}", name(copy));
+    }
+    for copy in 0..2 {
+        for at in [88, 91, 95] {
+            let disk = written(31, &state(2));
+            set_whole(&disk, copy, at, 0x01);
+            let said = refused(&disk, &format!("byte {at} of {}", name(copy)));
+            assert!(
+                said.contains("incarnation_at"),
+                "byte {at} of {}: {said}",
+                name(copy)
+            );
+        }
+        // The area that must be understood starts after it.
+        let disk = written(31, &state(2));
+        set_whole(&disk, copy, 96, 0x01);
+        let said = refused(&disk, &format!("byte 96 of {}", name(copy)));
+        assert!(
+            said.contains("byte 96") && !said.contains("incarnation_at"),
+            "byte 96 of {}: {said}",
+            name(copy)
+        );
     }
 }
 
