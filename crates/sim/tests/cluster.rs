@@ -1642,10 +1642,13 @@ fn store_of_cuts(seed: u64, segments: bool) -> LogStore {
 /// backups while it takes three writes of its own; the backups go on in a
 /// view of their own and commit two writes; once linked again it cuts its
 /// three batches and writes the group's two. With `again` true, it is a
-/// backup whose third and second last batches lost their headers and the
-/// copies of them while it was down: above the commit point it starts
-/// from, it cannot tell them from its primary's, and cuts them and the
-/// last batch, then is sent the same three batches again.
+/// backup whose last two batches lost their headers and every copy of
+/// them while it was down: above the commit point it starts from, and
+/// with no batch after them whose header holds their chain hashes, it
+/// cannot tell them from its primary's, and cuts them, then is sent the
+/// same batches again. (With a whole batch after them, its header tells
+/// their chain hashes and they are repaired in place, uncut, on either
+/// store.)
 fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
     let mut world = started(commit_kept_at_view_start(
         seed,
@@ -1659,9 +1662,16 @@ fn crash_across_a_cut(seed: u64, segments: bool, again: bool) -> u64 {
         let files = world.batch_files(i);
         assert!(files.len() >= 5, "seed {seed}: {files:?}");
         world.crash(i);
-        for &first in &files[files.len() - 3..files.len() - 1] {
-            assert!(world.corrupt_batch(i, first, 10, 0x01));
-            assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+        let lost = &files[files.len() - 2..];
+        if segments {
+            // Every part that tells a header: the frame's own and the copy
+            // each mark holds, in whichever segment it lies.
+            lose_headers(&mut world, i, lost, 0x01, seed);
+        } else {
+            for &first in lost {
+                assert!(world.corrupt_batch(i, first, 10, 0x01));
+                assert!(world.corrupt_batch(i, first, BATCH_AT + 10, 0x01));
+            }
         }
         world.restart(i);
         i
