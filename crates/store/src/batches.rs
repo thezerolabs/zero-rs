@@ -180,11 +180,20 @@ fn read_all(file: &dyn File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Whether `e` says the disk has no room: it is full, or the quota of the
+/// user or the volume is used up.
+fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 /// Writes `bytes`, all of the file of a batch, into the spare as an append
 /// writes a batch, each step synced: the length, with a first sector that
 /// is no persist record; then the record; then the batch. Returns the
-/// length the spare had, none if there was no spare. Fails with
-/// [`io::ErrorKind::StorageFull`] if the disk has no room for it.
+/// length the spare had, none if there was no spare. Fails with an error
+/// that says there is no room (`no_room`) if the disk has none for it.
 fn copy_into_spare(log: &dyn Dir, bytes: &[u8]) -> io::Result<u64> {
     let mut spare = if log.exists(SPARE)? {
         log.open(SPARE)?
@@ -215,12 +224,12 @@ fn make_spare(log: &dyn Dir, len: u64) -> io::Result<()> {
         let n = (len - at).min(zeros.len() as u64);
         match spare.write_at(at, &zeros[..n as usize]) {
             Ok(()) => at += n,
-            Err(e) if e.kind() == io::ErrorKind::StorageFull => break,
+            Err(e) if no_room(&e) => break,
             Err(e) => return Err(e),
         }
     }
     match spare.sync() {
-        Err(e) if e.kind() == io::ErrorKind::StorageFull => Ok(()),
+        Err(e) if no_room(&e) => Ok(()),
         done => done,
     }
 }
@@ -253,8 +262,8 @@ pub struct BootStats {
     /// disk.
     pub empty: u64,
     /// Starts that could not copy the file of the log's last batch for
-    /// want of room on the disk: its name is left as the write that made it
-    /// left it.
+    /// want of room, the disk full or a quota used up: its name is left as
+    /// the write that made it left it.
     pub uncopied: u64,
 }
 
@@ -422,8 +431,8 @@ impl BatchStore {
     /// the disk than the file it replaces, and a start on a full disk
     /// makes it. On a file system that writes every change to new blocks
     /// (copy on write) the copy can still need room. When the disk has no
-    /// room for it, the start leaves the last file as it is, its name as
-    /// the write that made it left it, and counts it
+    /// room for it, full or over a quota, the start leaves the last file as
+    /// it is, its name as the write that made it left it, and counts it
     /// ([`BootStats::uncopied`]).
     pub fn boot(
         log: Arc<dyn Dir>,
@@ -544,7 +553,7 @@ impl BatchStore {
                     log.rename(SPARE, name)?;
                     make_spare(&*log, had.max(longest))?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::StorageFull => stats.uncopied += 1,
+                Err(e) if no_room(&e) => stats.uncopied += 1,
                 Err(e) => return Err(e),
             }
         }
