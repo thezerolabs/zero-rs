@@ -3175,6 +3175,30 @@ mod tests {
     }
 
     #[test]
+    fn a_release_of_several_segments_syncs_each_once_and_the_directory_once() {
+        let disk = formatted(15);
+        // Three batches to a segment: the first nine fill three.
+        let (mut store, _, _) = boot_n(&disk, 12);
+        let frames = append(&mut store, 10, b"release");
+        let header = check_batch(&frames[8]).unwrap();
+        let state = released(&header);
+        assert_eq!(store.run(DiskOp::Superblock(state)), DiskDone::Done);
+        let before = disk.stats_in(LOG);
+        assert_eq!(store.run(DiskOp::Release { upto: 9 }), DiskDone::Done);
+        let after = disk.stats_in(LOG);
+        // Each of the three emptied with a sync of its own, and all three
+        // removed with one sync of the directory.
+        assert_eq!(after.syncs - before.syncs, 3);
+        assert_eq!(after.dir_syncs - before.dir_syncs, 1);
+        assert_eq!(report(&agrees(&disk, 12, &store)), want(&frames[9..]));
+        drop(store);
+        disk.crash();
+        let (_, found, stats) = boot_n(&disk, 12);
+        assert_eq!(report(&found), want(&frames[9..]));
+        assert_eq!(stats.leftovers, 0);
+    }
+
+    #[test]
     fn a_release_hides_batches_at_once_and_removes_the_segments_that_hold_nothing_later() {
         let disk = formatted(13);
         let (mut store, _, _) = boot_n(&disk, 12);
