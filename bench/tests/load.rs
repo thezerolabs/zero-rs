@@ -262,6 +262,77 @@ fn every_subscriber_is_sent_what_its_key_is_sent() {
 }
 
 #[test]
+fn each_client_of_a_network_run_sends_however_late_it_first_runs() {
+    let runtime = runtime(2);
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .listen(Protocol::Native, "127.0.0.1:0".parse().expect("address"))
+        .configure(|c| c.edges = 2)
+        .start()
+        .expect("the server did not start");
+    let addr = server.addr(Protocol::Native).expect("a native listener");
+    let load = Load::deposits(7);
+    let mut sent = 0;
+    // A client's clock starts when its thread first runs, and its first
+    // commands go out at that instant, so even a run of a nanosecond sends
+    // from each of its 2 clients: one, one at a time; as many as its depth
+    // holds, one to a frame; and as many whole batches as its depth holds.
+    // And no more, as no reply comes within a nanosecond.
+    for (depth, batch, each) in [(1, 0, 1), (4, 0, 4), (4, 2, 4)] {
+        let run = format!("depth {depth}, batch {batch}");
+        let report = network(addr, 2, &load, Duration::from_nanos(1), depth, batch);
+        assert_eq!(
+            (report.ops, report.failed),
+            (2 * each, 0),
+            "{run}: {report}"
+        );
+        assert_eq!(report.latency.count(), 2 * each, "{run}: {report}");
+        sent += report.ops;
+        assert_eq!(balances(&handle, load.keys), sent, "{run}");
+    }
+    server.shutdown();
+    drop(handle);
+    runtime.shutdown();
+}
+
+#[test]
+fn each_client_of_an_http3_run_sends_however_late_it_first_runs() {
+    let runtime = runtime(2);
+    let handle = runtime.handle();
+    let server = Server::builder(&runtime)
+        .tls(TlsSettings::self_signed(&["localhost"]).expect("a certificate"))
+        .listen(Protocol::Http3, "127.0.0.1:0".parse().expect("address"))
+        .start()
+        .expect("the server did not start");
+    let addr = server.addr(Protocol::Http3).expect("an HTTP/3 listener");
+    let load = Load::deposits(7);
+    // As over the native protocol: one request from each of 2 clients.
+    let report = h3(addr, 2, &load, Duration::from_nanos(1));
+    assert_eq!((report.ops, report.failed), (2, 0), "{report}");
+    assert_eq!(report.latency.count(), 2, "{report}");
+    assert_eq!(balances(&handle, load.keys), 2);
+    server.shutdown();
+    drop(handle);
+    runtime.shutdown();
+}
+
+#[test]
+fn each_thread_of_a_group_loop_sends_however_late_it_first_runs() {
+    let group = LocalGroup::start(2, &[]).expect("the group did not start");
+    group.wait_ready(PATIENCE).expect("the group became ready");
+    // As in a closed loop: 3 commands from each of 2 threads, each
+    // answered. A command whose primary stepped down is answered
+    // `NotLeader`.
+    let report = group_loop(&group, 2, 3, &Load::deposits(7), Duration::from_nanos(1));
+    assert_eq!(report.ops, 6, "{report}");
+    assert_eq!(report.latency.count(), 6, "{report}");
+    for why in report.refused.keys() {
+        assert_eq!(why, "NotLeader", "{report}");
+    }
+    group.shutdown();
+}
+
+#[test]
 fn the_subscribers_of_a_group_are_sent_what_its_primaries_commit() {
     // Enough keys that one caller with one command at a time cannot send
     // any of them more than a subscription's buffer holds.
