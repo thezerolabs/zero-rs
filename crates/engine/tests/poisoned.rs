@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use zr_core::{
-    App, ApplyCtx, CodecError, DecideCtx, Hooks, LogError, Lsn, PartitionId, QueryCtx, Refusal,
-    RefusalCode,
+    App, ApplyCtx, CodecError, DecideCtx, Hooks, LogError, Lsn, PartitionId, Promise, QueryCtx,
+    Refusal, RefusalCode,
 };
 use zr_testkit::MemLog;
 
@@ -170,6 +170,7 @@ const CALLS: &[(&str, &str)] = &[
     ("partition", "reads"),
     ("assigned", "reads"),
     ("durable", "reads"),
+    ("settled", "reads"),
     ("now", "reads"),
     ("is_stopped", "reads"),
     ("stop_reason", "reads"),
@@ -192,6 +193,10 @@ const CALLS: &[(&str, &str)] = &[
     ("subscribe_after", "refused"),
     ("unsubscribe", "refused"),
     ("change", "refused"),
+    ("command_with", "refused"),
+    ("query_with", "refused"),
+    ("subscribe_with", "refused"),
+    ("subscribe_after_with", "refused"),
     ("close", "error"),
     ("reader", "error"),
     ("set_time", "nothing"),
@@ -204,6 +209,7 @@ const CALLS: &[(&str, &str)] = &[
     ("end_subscriptions", "nothing"),
     ("tick", "nothing"),
     ("next_outcome", "nothing"),
+    ("next_released", "nothing"),
 ];
 
 /// Makes every call a driver can make on `e`, in which the application has
@@ -220,9 +226,13 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.subscribe(13, b"a");
     e.subscribe_after(14, b"a", Lsn(0));
     e.unsubscribe(15, b"a");
+    e.command_with(16, &a, None, 1, Promise::Replicated);
+    e.query_with(17, &a, None, &0, Promise::Replicated);
+    e.subscribe_with(18, b"a", Promise::Replicated);
+    e.subscribe_after_with(19, b"a", Lsn(0), Promise::Replicated);
     assert!(!e.tick());
     let out = drain(e);
-    for token in 10..=15 {
+    for token in 10..=19 {
         let given = answers(&out, token);
         assert_eq!(given.len(), 1, "request {token}: {out:?}");
         let refusal = given[0]
@@ -254,6 +264,7 @@ fn every_later_call_is_refused<H: Hooks<Moody>>(e: &mut E<H>) -> Vec<(u64, Out)>
     e.end_subscriptions(Refusal::new(RefusalCode::ShuttingDown, "over"));
     assert!(!e.tick());
     assert!(drain(e).is_empty());
+    assert!(e.next_released().is_none());
     assert!(e.is_idle());
     assert!(e.next_timer().is_none());
     // No call that returned made the engine whole again.
