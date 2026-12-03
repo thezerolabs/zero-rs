@@ -11,7 +11,8 @@
 //!   the table in memory. Its size does not depend on the size of the view.
 //! * The journal keeps every commit the store behind does not hold. Opening
 //!   reads it and puts those commits back into the table; nothing is ever
-//!   cut from it.
+//!   cut from it, and what cannot be the trace of a crash is reported as
+//!   damage with its place.
 //! * Memory is bounded by the settings: one table that takes commits and at
 //!   most one that is handed on. A commit that would need a third waits for
 //!   the store behind, and the wait is counted.
