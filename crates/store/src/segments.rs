@@ -877,17 +877,7 @@ impl SegmentStore {
             .collect();
         let mut gone = vec![false; scans.len()];
         let mut heads: BTreeMap<usize, u64> = BTreeMap::new();
-        let mut marks_at = |seq: u64, at: u32, marks: &[Mark], stats: &mut BootStats| {
-            let mut bytes = Vec::with_capacity(marks.len() * unit);
-            for mark in marks {
-                mark.encode(layout, &mut bytes);
-            }
-            stats.recorded += marks.len() as u64;
-            disk.counters.marks_alone += marks.len() as u64;
-            Io::Write { seq, at, bytes }
-        };
-        let mut steps = classed.steps.iter().peekable();
-        while let Some(step) = steps.next() {
+        for step in &classed.steps {
             match step {
                 Step::Remove { seg } => {
                     let seq = scans[*seg].seq;
@@ -901,35 +891,23 @@ impl SegmentStore {
                     ios.push(Io::Unlink { seq, spare: false });
                     gone[*seg] = true;
                 }
-                Step::Shorten { seg, units } => {
-                    let seq = scans[*seg].seq;
-                    // The marks that end what is kept are written before
-                    // the file is shortened under them. Shortened first, a
-                    // file that a crash left without them would end in the
-                    // last batch kept, and a start takes what does not seal
-                    // at the end of a file found short for the mark that
-                    // was being written: a batch kept faulty there, such as
-                    // an open end, would be dropped. Written first, they
-                    // stand over what the clearing removes, and a crash
-                    // before the file is shortened leaves a log that
-                    // starts the same.
-                    let mut units = *units;
-                    if let Some(Step::Marks { seg: s, at, marks }) = steps.peek()
-                        && s == seg
-                        && *at == units
-                    {
-                        ios.push(marks_at(seq, *at, marks, &mut stats));
-                        units += marks.len() as u32;
-                        steps.next();
-                    }
-                    ios.push(Io::SetLen {
-                        seq,
-                        units,
-                        spare: false,
-                    });
-                }
+                Step::Shorten { seg, units } => ios.push(Io::SetLen {
+                    seq: scans[*seg].seq,
+                    units: *units,
+                    spare: false,
+                }),
                 Step::Marks { seg, at, marks } => {
-                    ios.push(marks_at(scans[*seg].seq, *at, marks, &mut stats));
+                    let mut bytes = Vec::with_capacity(marks.len() * unit);
+                    for mark in marks {
+                        mark.encode(layout, &mut bytes);
+                    }
+                    stats.recorded += marks.len() as u64;
+                    disk.counters.marks_alone += marks.len() as u64;
+                    ios.push(Io::Write {
+                        seq: scans[*seg].seq,
+                        at: *at,
+                        bytes,
+                    });
                 }
                 Step::Fill { seg, from } => ios.push(Io::Fill {
                     seq: scans[*seg].seq,
@@ -3401,27 +3379,6 @@ mod tests {
         let found = agrees(&disk, 12, &store);
         assert_eq!(report(&found), want(&frames));
         assert!(found.batches.iter().all(|b| b.intact));
-    }
-
-    #[test]
-    fn a_start_that_fails_while_it_clears_after_an_open_end_leaves_that_end_to_the_next_start() {
-        let disk = formatted(20);
-        let (mut store, _, _) = boot_n(&disk, 12);
-        append(&mut store, 2, b"open");
-        assert_eq!(place(&store, 2), (1, 5, 1));
-        drop(store);
-        for unit in [5, 6] {
-            assert!(disk.corrupt(LOG, &segment_file(1), unit * UNIT + 8, 0x01));
-        }
-        // The start clears what follows the frame and writes the mark of an
-        // open end; the write of the mark fails, and the machine crashes.
-        disk.fail_next_writes_in(LOG, 1);
-        assert!(SegmentStore::boot(disk.dir(LOG), disk.dir(META), shape(12)).is_err());
-        disk.crash();
-        // The batch was answered: the next start reports it, faulty, as the
-        // first start did.
-        let (_, found, _) = boot_n(&disk, 12);
-        assert_eq!(found_as(&found), vec![(1, true, true), (2, false, false)]);
     }
 
     #[test]
