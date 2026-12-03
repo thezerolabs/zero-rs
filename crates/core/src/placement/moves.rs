@@ -121,7 +121,9 @@ pub enum Step {
 pub enum Stop {
     /// `from`, of the move's stint, is not a member: the move did not commit,
     /// or it did and `from` has been added back since under another stint,
-    /// so that nothing is to be forgotten.
+    /// so that nothing is to be forgotten. Where the move did not commit, its
+    /// learner was dropped first ([`Step::DropLearner`]) unless it was told
+    /// to keep it.
     FromNotMember,
     /// The target is already a member.
     ToMember,
@@ -219,22 +221,22 @@ impl MoveStep {
 
     /// The member that leaves.
     pub fn from(&self) -> NodeId {
-        todo!()
+        self.from
     }
 
     /// Its stint.
     pub fn from_stint(&self) -> u64 {
-        todo!()
+        self.from_stint
     }
 
     /// The node that joins.
     pub fn to(&self) -> NodeId {
-        todo!()
+        self.to
     }
 
     /// The target's stint, if its join has answered.
     pub fn to_stint(&self) -> Option<u64> {
-        todo!()
+        self.to_stint
     }
 
     /// The target's stint: the one the join answered, or else that of the
@@ -245,6 +247,13 @@ impl MoveStep {
                 .filter(|l| l.record == Some((self.from, self.from_stint)))
                 .map(|l| l.stint)
         })
+    }
+
+    /// Whether the learner at the target is this move's: its record names
+    /// `from` and `from_stint`.
+    fn has_learner(&self, s: &MemberState) -> bool {
+        s.learner
+            .is_some_and(|l| l.record == Some((self.from, self.from_stint)))
     }
 
     /// Whether `change` is this move's.
@@ -295,6 +304,11 @@ impl MoveStep {
                 } else {
                     Step::Forget
                 };
+            }
+            // `from` left by another change: this move's learner, if it is
+            // there, goes first, unless told to keep it.
+            Ends::FromGone if !self.keep_learner && self.has_learner(s) => {
+                return Step::DropLearner;
             }
             Ends::FromGone => return Step::Stop(Stop::FromNotMember),
             Ends::Open => {}
@@ -349,10 +363,10 @@ impl MoveStep {
     /// following until the rate is raised or the move is cancelled, and once
     /// this move's change is registered the primary refuses the drop.
     pub fn give_up(&self, s: &MemberState) -> Step {
-        let ours = s
-            .learner
-            .is_some_and(|l| l.record == Some((self.from, self.from_stint)));
-        if !self.keep_learner && ours && matches!(self.next(s), Step::Wait(Wait::OtherChange(_))) {
+        if !self.keep_learner
+            && self.has_learner(s)
+            && matches!(self.next(s), Step::Wait(Wait::OtherChange(_)))
+        {
             Step::DropLearner
         } else {
             Step::Stop(Stop::TimedOut)
@@ -378,9 +392,7 @@ impl MoveStep {
                 Step::DropChange
             };
         }
-        if s.learner
-            .is_some_and(|l| l.record == Some((self.from, self.from_stint)))
-        {
+        if self.has_learner(s) {
             return Step::DropLearner;
         }
         Step::Done
