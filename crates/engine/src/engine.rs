@@ -1707,8 +1707,11 @@ impl<A: App, T: Clone + PartialEq, H: Hooks<A>> Engine<A, T, H> {
             }
         }
         // Read after the poll, so that a log of one point is durable where
-        // its append just completed.
-        let durable = self.log.durable();
+        // its append just completed. It may pass the batch in flight, whose
+        // completion is not yet collected, but never what the engine has
+        // given the log: records another writer put there are not taken for
+        // its own (as at open).
+        let durable = self.log.durable().min(self.flying.unwrap_or(self.settled));
         if durable > self.durable {
             self.durable = durable;
             self.run_after_commit();
