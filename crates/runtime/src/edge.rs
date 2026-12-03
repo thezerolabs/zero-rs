@@ -2288,6 +2288,12 @@ impl Places {
     /// [`Places::admit`] gave it.
     fn queued_in(&mut self, partition: PartitionId, mark: usize, slot: u32) {
         let at = partition as usize;
+        // The mark is counted under its slot first, so that a move of the
+        // base, which lets go of the marks it leaves behind, cannot give up
+        // the slot this one is counted under ([`Places::unused`]).
+        if slot != NO_TENANT {
+            self.slots[at].counted[slot as usize].in_queue += 1;
+        }
         let count = match u32::try_from(mark.wrapping_sub(self.in_queue[at].base)) {
             Ok(count) => count,
             Err(_) => self.rebase(partition, mark),
@@ -2296,7 +2302,6 @@ impl Places {
         marks.marks.push_back(TenantMark { at: count, slot });
         if slot != NO_TENANT {
             marks.named += 1;
-            self.slots[at].counted[slot as usize].in_queue += 1;
         }
     }
 
