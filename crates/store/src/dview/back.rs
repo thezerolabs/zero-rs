@@ -20,6 +20,7 @@ use zr_core::{Lsn, PartitionId, StoreError};
 use zr_io::Dir;
 
 use super::table::{Change, Table};
+use crate::util::le_u64;
 
 /// A place in the journal: a record of one life of the view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,6 +31,30 @@ pub(crate) struct JournalMark {
     pub epoch: u64,
     /// The number of the record, from 1; 0 before the first.
     pub seq: u64,
+}
+
+/// The size of a [`JournalMark`] where a store keeps one.
+pub(crate) const JOURNAL_MARK_BYTES: usize = 16;
+
+impl JournalMark {
+    /// The mark as a store keeps it beside its position: the epoch and
+    /// then the number of the record, 8 bytes each, little-endian. The
+    /// encoding is fixed: what one version of a store wrote, every later
+    /// one reads.
+    pub(crate) fn to_bytes(self) -> [u8; JOURNAL_MARK_BYTES] {
+        let mut bytes = [0; JOURNAL_MARK_BYTES];
+        bytes[..8].copy_from_slice(&self.epoch.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.seq.to_le_bytes());
+        bytes
+    }
+
+    /// The mark that `bytes` hold. Every 16 bytes are a mark.
+    pub(crate) fn from_bytes(bytes: [u8; JOURNAL_MARK_BYTES]) -> JournalMark {
+        JournalMark {
+            epoch: le_u64(&bytes, 0),
+            seq: le_u64(&bytes, 8),
+        }
+    }
 }
 
 /// What a store is, which the back records when the store is made and
@@ -270,4 +295,34 @@ pub(crate) trait BackVersion: Send + Sync {
     /// Reads all of part `part` and checks it; says where the first
     /// damage is.
     fn check(&self, part: usize) -> Result<(), BackError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_journal_mark_is_kept_as_its_epoch_and_then_its_record_number_in_sixteen_bytes() {
+        let mark = JournalMark {
+            epoch: 0x0102_0304_0506_0708,
+            seq: 0x1112_1314_1516_1718,
+        };
+        assert_eq!(
+            mark.to_bytes(),
+            [
+                0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13,
+                0x12, 0x11
+            ]
+        );
+        for mark in [
+            mark,
+            JournalMark { epoch: 1, seq: 0 },
+            JournalMark {
+                epoch: u64::MAX,
+                seq: u64::MAX,
+            },
+        ] {
+            assert_eq!(JournalMark::from_bytes(mark.to_bytes()), mark);
+        }
+    }
 }

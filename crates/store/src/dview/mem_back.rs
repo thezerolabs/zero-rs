@@ -17,7 +17,7 @@ use zr_io::Dir;
 
 use super::back::{
     Back, BackError, BackStats, BackVersion, BackupInfo, ChangeIter, Damage, Entry, FoundBy,
-    Identity, JournalMark, LogAnchor, Owed,
+    Identity, JOURNAL_MARK_BYTES, JournalMark, LogAnchor, Owed,
 };
 use super::table::{Change, Table, entry_size};
 
@@ -50,8 +50,9 @@ struct Durable {
     /// The sum of the sizes of the entries.
     bytes: u64,
     position: Lsn,
-    epoch: u64,
-    seq: u64,
+    /// The journal mark that goes with the position, in the bytes a store
+    /// on disk keeps it in.
+    mark: [u8; JOURNAL_MARK_BYTES],
     /// The calls of `step` an install takes to become durable.
     steps: u32,
     /// While set, steps do nothing.
@@ -68,6 +69,11 @@ struct Durable {
 }
 
 impl Durable {
+    /// The journal mark that goes with the position.
+    fn mark(&self) -> JournalMark {
+        JournalMark::from_bytes(self.mark)
+    }
+
     /// The damage whoever reads the entry of `key` finds, or, with no key,
     /// whoever reads everything: an error if an entry is spoiled and it is
     /// that one. It is reported as a block of a file would be, in file 1,
@@ -139,8 +145,7 @@ impl MemBackDisk {
             entries: Arc::new(Entries::new()),
             bytes: 0,
             position: Lsn(0),
-            epoch: 0,
-            seq: 0,
+            mark: JournalMark { epoch: 0, seq: 0 }.to_bytes(),
             steps: steps.max(1),
             held: false,
             waiting: 0,
@@ -271,7 +276,7 @@ impl MemBack {
         durable.entries = Arc::new(entries);
         durable.bytes = bytes;
         durable.position = pending.upto;
-        durable.seq = pending.mark.seq;
+        durable.mark = pending.mark.to_bytes();
     }
 
     /// Refuses every call that would do work once the back has stopped.
@@ -316,7 +321,7 @@ impl Back for MemBack {
                         identity: identity.clone(),
                         secret: settings.secret,
                     });
-                    durable.epoch = 1;
+                    durable.mark = JournalMark { epoch: 1, seq: 0 }.to_bytes();
                 }
                 Some(made) => {
                     let was = &made.identity;
@@ -342,13 +347,9 @@ impl Back for MemBack {
                     made.identity.declared = identity.declared;
                 }
             }
-            let mark = JournalMark {
-                epoch: durable.epoch,
-                seq: durable.seq,
-            };
             (
                 MemBack::durable_version(&disk, &durable),
-                (durable.position, mark),
+                (durable.position, durable.mark()),
             )
         };
         Ok(MemBack {
@@ -379,10 +380,11 @@ impl Back for MemBack {
             .into());
         }
         let durable = self.disk.lock();
-        if mark.epoch != durable.epoch {
+        let epoch = durable.mark().epoch;
+        if mark.epoch != epoch {
             return Err(StoreError::Invalid(format!(
-                "the back was handed changes of epoch {} of the journal and is in epoch {}",
-                mark.epoch, durable.epoch
+                "the back was handed changes of epoch {} of the journal and is in epoch {epoch}",
+                mark.epoch
             ))
             .into());
         }
@@ -450,19 +452,18 @@ impl Back for MemBack {
         Arc::clone(&self.version) as Arc<dyn BackVersion>
     }
 
-    /// One file, `back`: the magic `ZRVM`, the position, the epoch and the
-    /// number of the journal record, the anchor (a byte that says whether
-    /// there is one, then its three fields), the number of entries, each
-    /// entry as the lengths of its key and value and then both, and the
-    /// CRC-32C of all of it.
+    /// One file, `back`: the magic `ZRVM`, the position, the journal mark
+    /// in its 16 bytes (the epoch and the number of the record), the anchor
+    /// (a byte that says whether there is one, then its three fields), the
+    /// number of entries, each entry as the lengths of its key and value
+    /// and then both, and the CRC-32C of all of it.
     fn backup(&self, to: &dyn Dir, anchor: Option<LogAnchor>) -> Result<BackupInfo, BackError> {
         let (bytes, info) = {
             let durable = self.disk.lock();
             let mut bytes = Vec::new();
             bytes.extend_from_slice(&BACKUP_MAGIC);
             bytes.extend_from_slice(&durable.position.0.to_le_bytes());
-            bytes.extend_from_slice(&durable.epoch.to_le_bytes());
-            bytes.extend_from_slice(&durable.seq.to_le_bytes());
+            bytes.extend_from_slice(&durable.mark);
             let anchor = anchor.unwrap_or(LogAnchor {
                 first: Lsn(0),
                 count: 0,
@@ -482,10 +483,7 @@ impl Back for MemBack {
             bytes.extend_from_slice(&crc.to_le_bytes());
             let info = BackupInfo {
                 position: durable.position,
-                mark: JournalMark {
-                    epoch: durable.epoch,
-                    seq: durable.seq,
-                },
+                mark: durable.mark(),
             };
             (bytes, info)
         };
