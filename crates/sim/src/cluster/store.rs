@@ -106,8 +106,9 @@ enum Inner {
         log: Arc<dyn Dir>,
         pending: Option<batches::Pending>,
     },
+    /// The store of segments is boxed: it is twice the size of the other.
     Segments {
-        store: SegmentStore,
+        store: Box<SegmentStore>,
         pending: Option<segments::Pending>,
     },
 }
@@ -201,7 +202,7 @@ impl ReplicaStore {
                 store.track_held();
                 store.poll_writes();
                 let inner = Inner::Segments {
-                    store,
+                    store: Box::new(store),
                     pending: None,
                 };
                 (inner, boot, stats)

@@ -1577,10 +1577,12 @@ fn a_new_group_keeps_its_logs_in_the_store_zr_sim_store_names() {
     }
 }
 
+/// Whether a part is of one kind, given whether its file holds a frame.
+type OfKind = fn(PartKind, bool) -> bool;
+
 /// The kinds of part of a log of segments that damage is aimed at, each
-/// with whether a part is of that kind, given whether its file holds a
-/// frame.
-const AIMS: [(&str, fn(PartKind, bool) -> bool); 8] = [
+/// with whether a part is of that kind.
+const AIMS: [(&str, OfKind); 8] = [
     ("segment header", |k, _| k == PartKind::SegmentHeader),
     ("mark", |k, _| k == PartKind::Mark),
     ("copy of a header in a mark", |k, _| {
