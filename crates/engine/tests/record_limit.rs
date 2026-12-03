@@ -474,6 +474,10 @@ fn each_dropped_timer_is_counted_once_and_waits_for_one_append_at_most() {
     assert_eq!(e.next_timer(), None);
 }
 
+/// After a tick: the appends ended since the timers fell due, the timers
+/// fired, and the records the log holds.
+type Step = (u64, u64, usize);
+
 /// What a run of three due timers waits for, when none of their records fits
 /// beside another's: on a log that takes 1,024 bytes at once, each leads to a
 /// record too large and is written as its bare record of 729 bytes, under
@@ -485,7 +489,7 @@ fn each_dropped_timer_is_counted_once_and_waits_for_one_append_at_most() {
 /// appends had ended since, how many of the timers had fired and how many
 /// records the log held; then which timer each record of the log is, in
 /// order. Each tick but the first ends the append in flight.
-fn due_behind_due_timers(in_flight: bool) -> (Vec<(u64, u64, usize)>, Vec<Option<u64>>) {
+fn due_behind_due_timers(in_flight: bool) -> (Vec<Step>, Vec<Option<u64>>) {
     let log = MemLog::with_max_batch(SMALL);
     let mut e = open(&log);
     e.set_time(Timestamp(10));
